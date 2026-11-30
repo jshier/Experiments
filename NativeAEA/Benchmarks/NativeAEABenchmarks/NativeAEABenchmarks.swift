@@ -1,4 +1,5 @@
 import Benchmark
+import BytesCompression
 import BytesTestSupport
 import Disk
 import Foundation
@@ -342,5 +343,285 @@ let benchmarks: @Sendable () -> Void = {
         for _ in benchmark.scaledIterations {
             try await blackHole(archive.extract(to: destination, options: options))
         }
+    }
+
+    // MARK: Single compressed files
+
+    // One stream decoded by one task into 1 MiB pieces that Disk's writers write (`CompressedFile`, 2026-11-27): mixed
+    // text and random bytes, 8 and 32 MiB, so mallocs that grow with the stream (per piece, per decoder chunk) show as
+    // a difference between the two sizes (none: 128–131 for either, the pool, tasks, and destination). 10 iterations,
+    // into one directory. Thresholds: `Thresholds/NativeAEABenchmarks.CompressedFile-*`.
+    for format in CompressedFixtures.Format.allCases {
+        for mebibytes in [8, 32] {
+            Benchmark(
+                // No spaces: these rows have malloc thresholds (package-benchmark#373).
+                "CompressedFile-\(format)-\(mebibytes)MiB",
+                configuration: .init(
+                    metrics: threadedMetrics + [.throughput],
+                    warmupIterations: 1,
+                    maxDuration: .seconds(3),
+                    maxIterations: 10,
+                    // Counts vary by one or two between processes (the cooperative pool's threads): a growth per
+                    // piece (8 or 32 of them) is past this.
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 4])],
+                    setup: {
+                        _ = try CompressedFixtures.file(format, mebibytes: mebibytes)
+                        Fixtures.removeOutput()
+                    },
+                    teardown: { Fixtures.removeOutput() }
+                )
+            ) { (benchmark: Benchmark) async throws in
+                let file = try CompressedFile(path: CompressedFixtures.file(format, mebibytes: mebibytes))
+                defer { file.close() }
+                let destination = try Destination(FilePath(Fixtures.output.appending(path: "single-\(UUID().uuidString)").path))
+                defer { destination.close() }
+                let options = AEAExtractionOptions()
+                benchmark.startMeasurement()
+                for iteration in benchmark.scaledIterations {
+                    try await blackHole(file.extract(into: destination, name: "out-\(iteration)", options: options))
+                }
+            }
+        }
+    }
+
+    // MARK: tar and cpio
+
+    // Many small files (1,000 and 4,000 of 1–3 KB), so mallocs per entry show as the difference between the two
+    // sizes. Each iteration extracts into its own directory, removed in the teardown.
+    for format in StreamFixtures.Format.allCases {
+        for files in [1_000, 4_000] {
+            Benchmark(
+                "StreamArchive-\(format)-\(files)files",
+                configuration: .init(
+                    metrics: threadedMetrics,
+                    warmupIterations: 1,
+                    maxDuration: .seconds(3),
+                    maxIterations: 10,
+                    // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
+                    setup: {
+                        _ = try StreamFixtures.file(format, files: files)
+                        Fixtures.removeOutput()
+                    },
+                    teardown: { Fixtures.removeOutput() }
+                )
+            ) { (benchmark: Benchmark) async throws in
+                let archive = try StreamArchive(path: StreamFixtures.file(format, files: files))
+                defer { archive.close() }
+                let options = AEAExtractionOptions()
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    let destination = try Destination(FilePath(Fixtures.output.appending(path: "stream-\(UUID().uuidString)").path))
+                    defer { destination.close() }
+                    try await blackHole(archive.extract(into: destination, options: options))
+                }
+            }
+        }
+    }
+
+    // Headers alone, parsed from memory (the extraction rows above are file-system work, blind to a header's
+    // instructions): 4,000 of each kind, every field varied.
+    for kind in CpioHeaderFixtures.Kind.allCases {
+        Benchmark(
+            "Parse headers: cpio \(kind) 4,000",
+            configuration: .init(metrics: [.wallClock, .instructions, .mallocCountTotal], setup: { _ = CpioHeaderFixtures.headers(kind) })
+        ) { benchmark in
+            let headers = CpioHeaderFixtures.headers(kind)
+            let size = kind.headerSize
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                let bytes = headers.span.bytes
+                var sum = 0
+                var offset = 0
+                while offset < bytes.byteCount {
+                    let header = bytes.extracting(offset..<(offset &+ size))
+                    let parsed = try kind == .odc ? Cpio.parseHeader(header) : Cpio.parseNewcHeader(header)
+                    sum &+= parsed.ino &+ parsed.mode &+ parsed.fileSize &+ parsed.nameSize &+ parsed.mtime
+                    offset &+= size
+                }
+                blackHole(sum)
+            }
+        }
+    }
+
+    // MARK: The SDK-shaped set
+
+    // The sdk-shaped set's archives NativeAEA reads (`Tools/test-data fetch sdk-shaped`; NativeArchives/Fixtures/
+    // sdk-shaped): 6,649 items, 91 MB of a macOS SDK's headers and frameworks, as `aa archive` (LZFSE), `/usr/bin/tar
+    // -czf`, and `ditto -c -z` make them. About a third of a second an extraction: 3 iterations, each into its own
+    // directory, removed in the teardown. Thresholds: `Thresholds/NativeAEABenchmarks.SDK-*`.
+    for (row, name) in SDKFixtures.archives {
+        Benchmark(
+            // No spaces: these rows have malloc thresholds (package-benchmark#373).
+            "SDK-\(row)",
+            configuration: .init(
+                metrics: threadedMetrics,
+                warmupIterations: 1,
+                maxDuration: .seconds(10),
+                maxIterations: 3,
+                // The counts vary by up to a few dozen between processes (tens of thousands: the archives' extended
+                // attributes, every item's `com.apple.provenance`, cost mallocs each); one more per entry (6,649, 9–24%)
+                // is far past 1%.
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(relative: [.p90: 1.0])],
+                setup: {
+                    _ = try TestData.file(set: SDKFixtures.set, name: name) // Says which fetch to run.
+                    Fixtures.removeOutput()
+                },
+                teardown: { Fixtures.removeOutput() }
+            )
+        ) { (benchmark: Benchmark) async throws in
+            let path = FilePath(TestData.directory(set: SDKFixtures.set).appending(path: name).path)
+            let options = AEAExtractionOptions()
+            if name.hasSuffix(".aar") {
+                let archive = try AppleArchiveFile(path: path)
+                defer { archive.close() }
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    let destination = try Destination(FilePath(Fixtures.output.appending(path: "sdk-\(UUID().uuidString)").path))
+                    defer { destination.close() }
+                    try await blackHole(archive.extract(into: destination, options: options))
+                }
+            } else {
+                let archive = try StreamArchive(path: path)
+                defer { archive.close() }
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    let destination = try Destination(FilePath(Fixtures.output.appending(path: "sdk-\(UUID().uuidString)").path))
+                    defer { destination.close() }
+                    try await blackHole(archive.extract(into: destination, options: options))
+                }
+            }
+        }
+    }
+}
+
+/// The sdk-shaped set's archives NativeAEA reads: each row's name (no dots: the thresholds' file names) and its file.
+enum SDKFixtures {
+    static let set = "sdk-shaped"
+    static let archives = [("aar", "sdk.aar"), ("tar-gz", "sdk.tar.gz"), ("cpgz", "sdk.cpgz")]
+}
+
+/// tar and cpio archives of many small files, made on first use by the system's `tar` (pax) and `cpio` (odc) in the
+/// temporary directory: the walkers' work per entry.
+enum StreamFixtures {
+    enum Format: String, CaseIterable {
+        case tar, cpio
+    }
+
+    static let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeAEABenchmarkFixtures.noindex")
+
+    /// The archive of `count` files of 1–3 KB in 10 directories, made if missing.
+    static func file(_ format: Format, files count: Int) throws -> FilePath {
+        let archive = directory.appending(path: "files-\(count).\(format.rawValue)")
+        if FileManager.default.fileExists(atPath: archive.path) { return FilePath(archive.path) }
+        let tree = directory.appending(path: "files-\(count)")
+        var names = ["files-\(count)"]
+        for index in 0..<count {
+            let folder = tree.appending(path: "d\(index % 10)")
+            if index < 10 {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                names.append("files-\(count)/d\(index)")
+            }
+            try Data(SampleBytes.text(1_000 + index % 2_000, seed: UInt64(index))).write(to: folder.appending(path: "f\(index).txt"))
+            names.append("files-\(count)/d\(index % 10)/f\(index).txt")
+        }
+        switch format {
+        case .tar:
+            _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "pax", "-f", archive.path, "files-\(count)"], in: directory)
+        case .cpio:
+            _ = try ExternalTool.run("/usr/bin/cpio", ["-o", "-H", "odc", "-O", archive.path], in: directory, input: Array((names.joined(separator: "\n") + "\n").utf8))
+        }
+        try? FileManager.default.removeItem(at: tree)
+        return FilePath(archive.path)
+    }
+}
+
+/// cpio headers back to back, without names or data: odc's 76 bytes (octal) and newc's 110 (hexadecimal, mixed case),
+/// each field a different number.
+enum CpioHeaderFixtures {
+    enum Kind: String, CaseIterable, CustomStringConvertible {
+        case odc, newc
+
+        var headerSize: Int { self == .odc ? 76 : 110 }
+        var description: String { rawValue }
+    }
+
+    static let odc = make(.odc)
+    static let newc = make(.newc)
+
+    static func headers(_ kind: Kind) -> [UInt8] { kind == .odc ? odc : newc }
+
+    private static func make(_ kind: Kind) -> [UInt8] {
+        var random = SplitMix64(seed: kind == .odc ? 0x6F64_63 : 0x6E65_7763)
+        /// `value` in `radix`, with leading zeros to `width` digits (and every other letter capitalized in hex).
+        func field(_ value: UInt64, _ radix: Int, _ width: Int) -> String {
+            let digits = String(value, radix: radix, uppercase: value & 1 == 1)
+            return String(repeating: "0", count: width - digits.count) + digits
+        }
+        var text = ""
+        for _ in 0..<4_000 {
+            let mode = 0o100000 | random.next() & 0o7777
+            switch kind {
+            case .odc:
+                text += "070707"
+                for width in [6, 6] {
+                    text += field(random.next() & 0o77777, 8, width)
+                } // dev, ino
+                text += field(mode, 8, 6)
+                for width in [6, 6, 6, 6] {
+                    text += field(random.next() & 0o77777, 8, width)
+                } // uid, gid, nlink, rdev
+                text += field(random.next() & 0o777_7777_7777, 8, 11) // mtime
+                text += field(1 + random.next() % 255, 8, 6) // namesize
+                text += field(random.next() & 0o7777_7777, 8, 11) // filesize
+            case .newc:
+                text += "070701" + field(random.next() & 0xFFFF_FFFF, 16, 8) + field(mode, 16, 8)
+                for _ in 0..<4 {
+                    text += field(random.next() & 0xFFFF, 16, 8)
+                } // uid, gid, nlink, mtime
+                text += field(random.next() & 0xFF_FFFF, 16, 8) // filesize
+                for _ in 0..<4 {
+                    text += field(random.next() & 0xFF, 16, 8)
+                } // dev, rdev major and minor
+                text += field(1 + random.next() % 255, 16, 8) + field(0, 16, 8) // namesize, check
+            }
+        }
+        return Array(text.utf8)
+    }
+}
+
+/// Single compressed files for the benchmarks, made on first use in the temporary directory (system tools for bzip2
+/// and xz, BytesCompression's encoders for gzip and Zstandard) from fixed bytes.
+enum CompressedFixtures {
+    enum Format: String, CaseIterable {
+        case gz, bz2, xz, zst
+    }
+
+    static let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeAEABenchmarkFixtures.noindex")
+
+    /// The compressed file, made if missing: half text, half random bytes.
+    static func file(_ format: Format, mebibytes: Int) throws -> FilePath {
+        let packed = directory.appending(path: "mixed-\(mebibytes).\(format.rawValue)")
+        if FileManager.default.fileExists(atPath: packed.path) { return FilePath(packed.path) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let half = mebibytes << 19
+        let bytes = SampleBytes.text(half, seed: 41) + SampleBytes.random(half, seed: 42)
+        let plain = directory.appending(path: "mixed-\(mebibytes)")
+        switch format {
+        case .gz:
+            var compressor = try Compressor(for: .deflate(.gzip))
+            try Data(compressor.compressAll(bytes.span.bytes)).write(to: packed)
+        case .zst:
+            var compressor = try Compressor(for: .zstd())
+            try Data(compressor.compressAll(bytes.span.bytes)).write(to: packed)
+        case .bz2:
+            try Data(bytes).write(to: plain)
+            _ = try ExternalTool.run("/usr/bin/bzip2", ["-k", "-f", plain.path])
+        case .xz:
+            try Data(bytes).write(to: plain)
+            _ = try ExternalTool.run("/usr/bin/compression_tool", ["-encode", "-a", "lzma", "-i", plain.path, "-o", packed.path])
+        }
+        try? FileManager.default.removeItem(at: plain)
+        return FilePath(packed.path)
     }
 }

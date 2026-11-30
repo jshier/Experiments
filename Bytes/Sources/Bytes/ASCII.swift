@@ -381,6 +381,76 @@ public extension GenericBytesReader {
         return result
     }
 
+    /// Reads a number written as exactly `digitCount` ASCII hexadecimal digits (`0`–`9`, `a`–`f`, `A`–`F`), most
+    /// significant first: a cpio (newc) header's fields.
+    ///
+    /// ```swift
+    /// let inode = try reader.read(Int.self, asciiHexDigits: 8)
+    /// ```
+    ///
+    /// Up to 8 digits are one 8-byte load while 8 bytes remain, checked and combined in a few word operations
+    /// (pairs by a shift of 4, fours of 8, eights of 16); up to 16, two.
+    ///
+    /// - Parameters:
+    ///   - type: The integer type to read, such as `Int.self`.
+    ///   - digitCount: How many digits, 1 through 16.
+    /// - Returns: The number.
+    /// - Throws: ``BytesError/insufficientData`` if fewer than `digitCount` bytes remain;
+    ///   ``BytesError/invalidValue`` if one isn't a hexadecimal digit, `digitCount` isn't 1 through 16, or `I` can't
+    ///   represent the number. Nothing is consumed either way.
+    @inlinable @inline(always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger>(_ type: I.Type, asciiHexDigits digitCount: Int) throws(BytesError) -> I {
+        guard digitCount >= 1 && digitCount <= 16 else { throw .invalidValue }
+        _assumeInvariant()
+        let start = position
+        let remaining = span.byteCount &- _byteOffset
+        let value: UInt64
+        if _bitOffset == 0 && digitCount <= 8 && likely(remaining >= 8) {
+            // Unsafe: an unchecked load. Safe: 8 bytes remain (just checked).
+            let word = UInt64(littleEndian: unsafe Load.rawBytes(UInt64.self, from: span, at: _byteOffset))
+            // The bytes past the field shifted out the top; the lanes shifted in are zeros: valid, and worth 0.
+            let shift = UInt64(64 &- 8 &* digitCount)
+            guard _ASCIIDigits.hexInvalid(word) &<< shift == 0 else { throw .invalidValue }
+            _byteOffset &+= digitCount
+            value = _ASCIIDigits.combineHex(_ASCIIDigits.hexValues(word) &<< shift)
+        } else if _bitOffset == 0 && digitCount > 8 && likely(remaining >= digitCount) {
+            // Two loads: the first `digitCount - 8` digits, then the last 8. Unsafe: unchecked loads. Safe:
+            // `digitCount` (9 or more) bytes remain, so both 8-byte loads are inside the span.
+            let first = UInt64(littleEndian: unsafe Load.rawBytes(UInt64.self, from: span, at: _byteOffset))
+            let last = UInt64(littleEndian: unsafe Load.rawBytes(UInt64.self, from: span, at: _byteOffset &+ digitCount &- 8))
+            let shift = UInt64(128 &- 8 &* digitCount)
+            guard (_ASCIIDigits.hexInvalid(first) &<< shift) | _ASCIIDigits.hexInvalid(last) == 0 else { throw .invalidValue }
+            _byteOffset &+= digitCount
+            value = _ASCIIDigits.combineHex(_ASCIIDigits.hexValues(first) &<< shift) &<< 32
+                | _ASCIIDigits.combineHex(_ASCIIDigits.hexValues(last))
+        } else {
+            // Near the end of the data, or past a bit boundary: a digit at a time.
+            guard remainingByteCount >= digitCount else { throw .insufficientData }
+            var number: UInt64 = 0
+            for _ in 0..<digitCount {
+                // Can't throw: `digitCount` bytes remain. 16 hex digits are 64 bits, so nothing overflows.
+                let byte = try read(UInt8.self)
+                let digit: UInt8
+                switch byte {
+                case 0x30...0x39: digit = byte &- 0x30
+                case 0x41...0x46: digit = byte &- 0x37
+                case 0x61...0x66: digit = byte &- 0x57
+                default:
+                    rewind(to: start)
+                    throw .invalidValue
+                }
+                number = number &<< 4 | UInt64(digit)
+            }
+            value = number
+        }
+        guard let result = I(exactly: value) else {
+            rewind(to: start)
+            throw .invalidValue
+        }
+        return result
+    }
+
     /// Consumes the next `T.byteCount` bytes if they're the integer `expected`, stored in `byteOrder`: a magic
     /// number as a format's specification writes it, with its byte order, rather than as bytes in memory order.
     ///
@@ -429,6 +499,34 @@ enum _ASCIIDigits {
         let fours = (pairs & 0x0000_FFFF_0000_FFFF) &<< 6 | (pairs &>> 16) & 0x0000_FFFF_0000_FFFF
         return (fours & 0xFFFF_FFFF) &<< 12 | fours &>> 32
     }
+
+    /// The lanes of `word` that aren't ASCII hexadecimal digits, as each lane's high bit. With the high bits set
+    /// aside, no lane carries into the next: a digit is `byte ^ 0x30` in 0...9 (adding 0x76 leaves the high bit
+    /// clear), a letter `(byte | 0x20) ^ 0x60` in 1...6 (adding 0x7F sets it, adding 0x79 doesn't); every sum is
+    /// at most 0xFE.
+    @inlinable @inline(__always)
+    static func hexInvalid(_ word: UInt64) -> UInt64 {
+        let low = word & 0x7F7F_7F7F_7F7F_7F7F
+        let notDigit = (low ^ 0x3030_3030_3030_3030) &+ 0x7676_7676_7676_7676
+        let letter = (low | 0x2020_2020_2020_2020) ^ 0x6060_6060_6060_6060
+        let notLetter = ~(letter &+ 0x7F7F_7F7F_7F7F_7F7F) | (letter &+ 0x7979_7979_7979_7979)
+        return (word | notDigit & notLetter) & 0x8080_8080_8080_8080
+    }
+
+    /// Each lane's digit value, for lanes `hexInvalid` passed: the low nibble, plus 9 for a letter (bit 6 set).
+    @inlinable @inline(__always)
+    static func hexValues(_ word: UInt64) -> UInt64 {
+        (word & 0x0F0F_0F0F_0F0F_0F0F) &+ ((word &>> 6) & 0x0101_0101_0101_0101) &* 9
+    }
+
+    /// Eight hexadecimal digit values, most significant in the low byte, as a number: pairs (shift 4), fours (8),
+    /// then all eight (16). Each step's halves have no bits in common, so an OR adds them.
+    @inlinable @inline(__always)
+    static func combineHex(_ values: UInt64) -> UInt64 {
+        let pairs = (values & 0x00FF_00FF_00FF_00FF) &<< 4 | (values &>> 8) & 0x00FF_00FF_00FF_00FF
+        let fours = (pairs & 0x0000_FFFF_0000_FFFF) &<< 8 | (pairs &>> 16) & 0x0000_FFFF_0000_FFFF
+        return (fours & 0xFFFF_FFFF) &<< 16 | fours &>> 32
+    }
 }
 
 public extension GenericBytesWriter {
@@ -454,6 +552,61 @@ public extension GenericBytesWriter {
             remaining /= 10
         }
         guard remaining == 0 else { throw .invalidValue }
+        try write(digits.span.bytes.extracting(first: digitCount))
+    }
+
+    /// Writes `value` as exactly `digitCount` ASCII octal digits, most significant first, with leading zeros: the
+    /// counterpart of ``GenericBytesReader/read(_:asciiOctalDigits:)``.
+    ///
+    /// - Parameters:
+    ///   - value: A number from 0 to 8^`digitCount` − 1.
+    ///   - digitCount: How many digits, 1 through 21.
+    /// - Throws: ``BytesError/invalidValue`` if `value` is negative or needs more digits, or `digitCount` isn't 1
+    ///   through 21; ``BytesError/insufficientCapacity`` if fewer than `digitCount` bytes are free. Nothing is
+    ///   written either way.
+    @inlinable
+    @_lifetime(self: copy self)
+    mutating func write<I: BinaryInteger>(_ value: I, asciiOctalDigits digitCount: Int) throws(BytesError) {
+        // 21 digits are 63 bits, so the shift is at most 63.
+        guard digitCount >= 1 && digitCount <= 21, value >= 0, let number = UInt64(exactly: value),
+              number &>> UInt64(3 &* digitCount) == 0 else { throw .invalidValue }
+        var digits = InlineArray<21, UInt8>(repeating: 0x30)
+        var remaining = number
+        var index = digitCount
+        while index > 0 {
+            index &-= 1
+            digits[index] = 0x30 | UInt8(truncatingIfNeeded: remaining & 7)
+            remaining &>>= 3
+        }
+        try write(digits.span.bytes.extracting(first: digitCount))
+    }
+
+    /// Writes `value` as exactly `digitCount` ASCII hexadecimal digits, most significant first, with leading zeros:
+    /// the counterpart of ``GenericBytesReader/read(_:asciiHexDigits:)``.
+    ///
+    /// - Parameters:
+    ///   - value: A number from 0 to 16^`digitCount` − 1.
+    ///   - digitCount: How many digits, 1 through 16.
+    ///   - uppercase: Whether to write `A`–`F` rather than `a`–`f`.
+    /// - Throws: ``BytesError/invalidValue`` if `value` is negative or needs more digits, or `digitCount` isn't 1
+    ///   through 16; ``BytesError/insufficientCapacity`` if fewer than `digitCount` bytes are free. Nothing is
+    ///   written either way.
+    @inlinable
+    @_lifetime(self: copy self)
+    mutating func write<I: BinaryInteger>(_ value: I, asciiHexDigits digitCount: Int, uppercase: Bool = false) throws(BytesError) {
+        // 16 digits hold every `UInt64`; a shift of 64 would wrap (`&>>`), so it's checked only below 16.
+        guard digitCount >= 1 && digitCount <= 16, value >= 0, let number = UInt64(exactly: value),
+              digitCount == 16 || number &>> UInt64(4 &* digitCount) == 0 else { throw .invalidValue }
+        let letters: UInt8 = uppercase ? 0x37 : 0x57 // "A" − 10, "a" − 10.
+        var digits = InlineArray<16, UInt8>(repeating: 0x30)
+        var remaining = number
+        var index = digitCount
+        while index > 0 {
+            index &-= 1
+            let digit = UInt8(truncatingIfNeeded: remaining & 0xF)
+            digits[index] = digit &+ (digit < 10 ? 0x30 : letters)
+            remaining &>>= 4
+        }
         try write(digits.span.bytes.extracting(first: digitCount))
     }
 }

@@ -95,11 +95,20 @@ struct GeneratedCertificates {
              "-days", "30", "-extfile", "openssl.cnf", "-extensions", "leaf", "-out", "rsa-leaf.pem"],
             ["req", "-x509", "-new", "-key", "rsa.key", "-subj", "/CN=RSA Root", "-sha512", "-days", "30", "-config", "openssl.cnf",
              "-extensions", "rsa", "-out", "rsa-root.pem"],
+            // RSASSA-PSS: a leaf the RSA root signs with PSS (SHA-256, salt 32), and a root whose key is id-RSASSA-PSS
+            // with parameters (SHA-384, MGF1-SHA-384, salt 48), self-signed with them.
+            ["x509", "-req", "-in", "rsa-leaf.csr", "-CA", "rsa-root.pem", "-CAkey", "rsa.key", "-set_serial", "17", "-sha256",
+             "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:32", "-days", "30", "-extfile", "openssl.cnf",
+             "-extensions", "leaf", "-out", "pss-leaf.pem"],
+            ["genpkey", "-algorithm", "RSA-PSS", "-pkeyopt", "rsa_keygen_bits:2048", "-pkeyopt", "rsa_pss_keygen_md:sha384",
+             "-pkeyopt", "rsa_pss_keygen_mgf1_md:sha384", "-pkeyopt", "rsa_pss_keygen_saltlen:48", "-out", "pss.key"],
+            ["req", "-x509", "-new", "-key", "pss.key", "-subj", "/CN=PSS Root", "-sha384", "-sigopt", "rsa_pss_saltlen:48",
+             "-days", "30", "-config", "openssl.cnf", "-extensions", "rsa", "-out", "pss-root.pem"],
         ]
         for step in steps {
             guard (try? ExternalTool.output(openssl, step, in: directory)) != nil else { return nil }
         }
-        for name in ["root", "intermediate", "leaf", "rsa-leaf", "rsa-root"] {
+        for name in ["root", "intermediate", "leaf", "rsa-leaf", "rsa-root", "pss-leaf", "pss-root"] {
             files[name] = directory.appendingPathComponent("\(name).pem")
         }
     }
@@ -371,9 +380,9 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         let intermediate = try X509Certificate(derEncoded: intermediateDER.span.bytes)
         let root = try X509Certificate(derEncoded: rootDER.span.bytes)
         // Each is issued by the next: names match byte for byte, and signatures verify with the parsed keys.
-        let leafIssuedByIntermediate = leaf.issuer.der.equals(intermediate.subject.der)
+        let leafIssuedByIntermediate = leaf.issuer.der.bytesEqual(intermediate.subject.der)
         #expect(leafIssuedByIntermediate)
-        let intermediateIssuedByRoot = intermediate.issuer.der.equals(root.subject.der)
+        let intermediateIssuedByRoot = intermediate.issuer.der.bytesEqual(root.subject.der)
         #expect(intermediateIssuedByRoot)
         let rootSelfIssued = root.isSelfIssued
         #expect(rootSelfIssued)
@@ -444,7 +453,7 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         } else {
             Issue.record("intermediate: no extended key usage")
         }
-        let intermediateIssuedByRoot = intermediate.issuer.der.equals(root.subject.der)
+        let intermediateIssuedByRoot = intermediate.issuer.der.bytesEqual(root.subject.der)
         #expect(intermediateIssuedByRoot)
         let intermediateSelfIssued = intermediate.isSelfIssued
         #expect(!intermediateSelfIssued)
@@ -483,6 +492,23 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         #expect(rsaRoot.basicConstraints == X509BasicConstraints(isCertificateAuthority: true, pathLengthConstraint: nil))
         #expect(rsaRoot.keyUsage == [.digitalSignature, .nonRepudiation, .keyEncipherment, .dataEncipherment])
         #expect(verifies(rsaRoot, issuedBy: rsaRoot) == true)
+
+        // RSASSA-PSS, as OpenSSL signs it: a leaf the RSA root signed with PSS, and a root whose key is id-RSASSA-PSS
+        // with parameters, which then sign nothing else.
+        let pssLeafDER = try generated.der("pss-leaf"), pssRootDER = try generated.der("pss-root")
+        let pssLeaf = try X509Certificate(derEncoded: pssLeafDER.span.bytes)
+        let pssRoot = try X509Certificate(derEncoded: pssRootDER.span.bytes)
+        #expect(pssLeaf.signatureAlgorithm == .rsassaPSS)
+        let pssLeafSigned = pssLeaf.isSigned(by: rsaRoot), pssLeafByIntermediate = pssLeaf.isSigned(by: intermediate)
+        #expect(pssLeafSigned)
+        #expect(!pssLeafByIntermediate)
+        #expect(pssRoot.publicKeyAlgorithm == .rsassaPSS)
+        let pssRootKey = try RSA.PublicKey(certificate: pssRoot)
+        #expect(pssRootKey.isPSSOnly)
+        #expect(pssRootKey.pssParameters == RSA.PSSParameters(digestAlgorithm: .sha384, saltByteCount: 48))
+        let pssRootSigned = pssRoot.isSigned(by: pssRoot), rsaRootByPSSKey = rsaRoot.isSigned(by: pssRoot)
+        #expect(pssRootSigned)
+        #expect(!rsaRootByPSSKey)
     }
 
     /// Every prefix of real certificates throws; random byte flips throw or parse, and whatever parses can be read

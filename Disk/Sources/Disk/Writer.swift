@@ -31,6 +31,9 @@ public struct FileOutput: ~Copyable {
     let deferred: Bool
     let finalMode: mode_t
     let stagingCapacity: Int
+    /// Where the file's device and inode are recorded when it's made (a file the passes reopen), or `nil`.
+    let identities: FileIdentities?
+    let identity: Int
 
     /// The writer writing this file: 0 to ``ExtractionSettings/writers`` − 1. A source with state per writer (a decoder's
     /// tables) keeps one per index: no writer uses two at once, and each index is used by one writer at a time.
@@ -71,8 +74,10 @@ public struct FileOutput: ~Copyable {
     init(
         core: consuming WriterCore, limiter: AsyncLimiter?, timings: WorkTimings?, progress: ExtractionProgress.Slot?,
         directory: Int32, leaf: Int, pathCount: Int, size: Int?, metadata: EntryMetadata, storage: Storage, deferred: Bool,
-        stagingCapacity: Int, writerIndex: Int = 0
+        stagingCapacity: Int, writerIndex: Int = 0, identities: FileIdentities? = nil, identity: Int = -1
     ) {
+        self.identities = identity >= 0 ? identities : nil
+        self.identity = identity
         self.core = core
         self.limiter = limiter
         self.timings = timings
@@ -104,6 +109,14 @@ public struct FileOutput: ~Copyable {
     @inline(__always)
     private func leave() {
         limiter?.release()
+    }
+
+    /// Records the file just created (a file the passes reopen by path: ``FileIdentities``).
+    @inline(__always)
+    private func recordIdentity(_ descriptor: Int32) {
+        guard let identities else { return }
+        var info = stat()
+        if Sys.fstat(descriptor, &info) == 0 { identities.record(identity, info) }
     }
 
     // MARK: Writing
@@ -171,6 +184,8 @@ public struct FileOutput: ~Copyable {
 
     /// After the source's last write: checks the size and finishes a streamed file.
     mutating func complete() async throws(DiskError) {
+        // Streamed bytes are counted as they're written (skipped or not).
+        let counted = mode == .streaming ? bytesWritten : 0
         switch mode {
         case .initial:
             guard expectedSize ?? 0 == 0 else {
@@ -191,7 +206,12 @@ public struct FileOutput: ~Copyable {
         case .done:
             try finishWhole()
         }
-        if result != .skipped { progress?.add(entries: 1, bytes: uncountedBytes) }
+        if result != .skipped {
+            progress?.add(entries: 1, bytes: uncountedBytes)
+        } else {
+            // Something kept there (`ExistingItemPolicy.skip`): done all the same, its bytes with it.
+            progress?.add(entries: 1, bytes: max(0, (expectedSize ?? bytesWritten) - counted))
+        }
         uncountedBytes = 0
     }
 
@@ -251,6 +271,7 @@ public struct FileOutput: ~Copyable {
             result = .skipped
             return
         }
+        recordIdentity(descriptor)
         do throws(DiskError) {
             // Unsafe: `data` to `write`. Safe: the caller's `count` bytes (or `nil`), still valid; `form` is what
             // `prepare` made from them above, its bytes still in the core's output (nothing has used it since).
@@ -285,6 +306,7 @@ public struct FileOutput: ~Copyable {
             result = .skipped
             return
         }
+        recordIdentity(created)
         file = OwnedDescriptor(adopting: created, kind: .fileBeingWritten)
         let chunkCount = (count + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
         core.reserveTable(chunkCount + 1)
@@ -336,8 +358,9 @@ public struct FileOutput: ~Copyable {
             result = .skipped
             return
         }
+        recordIdentity(created)
         file = OwnedDescriptor(adopting: created, kind: .fileBeingWritten)
-        if case let .compressed(policy) = storage, let size = expectedSize, size < 1 << 32, policy.codec.types.fork != 0,
+        if case let .compressed(policy) = storage, let size = expectedSize, Decmpfs.forkFits(size: size), policy.codec.types.fork != 0,
            !policy.skips(size: size, first: first.extracting(first: min(first.byteCount, 8))) {
             self.policy = policy
             let chunkCount = (size + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
@@ -485,9 +508,17 @@ struct Writer<Source: ContentSource>: ~Copyable {
         // own `PATH_MAX + 1` bytes (`init`), all `pop` needs; no one else writes them, and the context keeps them
         // allocated across the wait.
         while let (job, pathCount) = unsafe await context.queue.pop(pathInto: pathBuffer) {
+            var made = false
             if !context.isStopped {
                 switch job.kind {
-                case .file: await writeFile(job, pathCount: pathCount)
+                case .file:
+                    if job.sequence >= 0, let states = context.jobStates, !states.start(job.sequence) {
+                        // Superseded by a later entry at the same item (`.keepLast`): skipped, done as far as progress
+                        // goes.
+                        slot?.add(entries: 1, bytes: max(0, job.size))
+                    } else {
+                        made = await writeFile(job, pathCount: pathCount)
+                    }
                 case .piece: await writePiece(job)
                 }
             } else if job.kind == .piece {
@@ -495,6 +526,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
                 context.largeFiles[job.largeFile].failTurns()
                 await pieceDone(job.largeFile)
             }
+            // Skipped (stopped, superseded) or written: a later entry waiting for it goes on.
+            if job.sequence >= 0 { context.jobStates?.finish(job.sequence, made: made) }
             source.release(job.contents)
             for index in 0..<job.bridge.count {
                 source.release(job.bridge[index].contents)
@@ -502,12 +535,15 @@ struct Writer<Source: ContentSource>: ~Copyable {
         }
     }
 
-    private nonisolated(nonsending) mutating func writeFile(_ job: WriteJob<Source.Contents>, pathCount: Int) async {
+    /// Writes a file: `true` if it's there afterwards.
+    private nonisolated(nonsending) mutating func writeFile(_ job: WriteJob<Source.Contents>, pathCount: Int) async -> Bool {
+        if job.after >= 0, await !setAside(job) { return false }
+        var made = false
         var output = FileOutput(
             core: takeCore(), limiter: context.fileSystem, timings: timings, progress: slot, directory: job.directory,
-            leaf: job.leaf, pathCount: pathCount, size: job.size >= 0 ? job.size : nil, metadata: job.metadata,
+            leaf: job.leaf, pathCount: job.asidePath > 0 ? job.asidePath - 1 : pathCount, size: job.size >= 0 ? job.size : nil, metadata: job.metadata,
             storage: job.storage, deferred: job.deferred, stagingCapacity: context.options.stagingCapacity,
-            writerIndex: index
+            writerIndex: index, identities: job.identity >= 0 ? context.identities : nil, identity: job.identity
         )
         do throws(EntryError<Source.Failure>) {
             let started = timings != nil ? MonotonicClock.now : 0
@@ -519,18 +555,46 @@ struct Writer<Source: ContentSource>: ~Copyable {
                 throw .disk(error)
             }
             context.counters.count(output.result, bytes: output.bytesWritten)
+            made = output.result != .skipped
         } catch {
             output.abandon()
             context.fail(error, path: output.core.pathRef.string, tag: job.tag)
         }
         core = output.takeCore()
+        return made
+    }
+
+    /// A file that replaces an earlier one at the same item (`.keepLast`): waits for the earlier job (outside any
+    /// permit; it was popped before this one, so a writer has it or is done with it), then sets its item aside through
+    /// this file's own spelling: removed, or kept under a hidden name for the links to it. `false` if the extraction
+    /// stopped or the move failed (recorded).
+    private nonisolated(nonsending) func setAside(_ job: WriteJob<Source.Contents>) async -> Bool {
+        let outcome = await context.jobStates?.wait(job.after) ?? .made
+        if outcome == .stopped || context.isStopped { return false }
+        guard outcome == .made else { return true }
+        let context = context
+        // Unsafe: the earlier item's path and the job's, C strings in this writer's path buffer. Safe: `pop` wrote the
+        // job's path, a NUL, the earlier path (`job.asidePath` on), and a NUL there; nothing changes the buffer until
+        // the next job.
+        let earlier = unsafe pathBuffer.advanced(by: job.asidePath).assumingMemoryBound(to: CChar.self)
+        let path = unsafe PathRef(cString: pathBuffer.assumingMemoryBound(to: CChar.self))
+        do throws(DiskError) {
+            try await context.fileSystem.withPermit { () throws(DiskError) in
+                // Unsafe: `earlier` and `path` to `setAside`. Safe: as above, read during the call.
+                try unsafe context.destination.setAside(context.destination.root, earlier, sequence: job.after, hidden: job.hide, probe: context.probe, path: path)
+            }
+        } catch {
+            context.fail(.disk(error), path: path.string, tag: job.tag)
+            return false
+        }
+        return true
     }
 
     // MARK: Pieces of large files
 
     /// Writes one piece of a large file.
     ///
-    /// Plain, a piece is one `pwrite` at its offset, in any order. Compressed, pieces go into the fork in order (chunk
+    /// Plain, a piece is one `pwrite` at its offset, in its turn (pieces in order). Compressed, pieces go into the fork in order (chunk
     /// offsets are cumulative), but they compress in parallel, before their turn: each chunk's output moves back over
     /// the piece's own consumed input (no other job reads those bytes), so a piece needs no memory of its own and its
     /// turn is only the writes. If output would reach input not yet compressed, the rest is compressed after the turn,
@@ -569,7 +633,14 @@ struct Writer<Source: ContentSource>: ~Copyable {
         let data = try unsafe Self.pieceBase(context.source, job.contents, count: job.count)
         if state.progress.failed { throw .invalidMetadata("an earlier piece of the file failed, \(state.pathRef.string)") }
         guard let policy = state.policy else {
-            // Plain: each piece writes its own range, in any order.
+            // Plain: each piece writes its own range, one at a time in order. APFS serializes one file's writes, and
+            // writers taking turns at the lock (and extending the file out of order) cost 40% more than one writer.
+            let turnStarted = timings != nil ? MonotonicClock.now : 0
+            guard await state.waitForTurn(job.piece) != nil else {
+                throw .invalidMetadata("an earlier piece of the file failed, \(state.pathRef.string)")
+            }
+            timings?.add(.turn, since: turnStarted)
+            defer { state.passTurn(forkOffset: nil) }
             try await context.fileSystem.withPermit { () throws(DiskError) in
                 // Unsafe: `data` to `writeFully`. Safe: the piece's `job.count` bytes, held by the job (above), across
                 // the wait before this too; read during the call.
@@ -799,6 +870,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
             // storage, and the planner doesn't reuse the slot until its index is released, below.
             _ = unsafe Sys.unlinkat(state.directory, state.path.base.advanced(by: state.leaf).assumingMemoryBound(to: CChar.self), AT_SYMLINK_NOFOLLOW_ANY)
         }
+        // A later entry at the same item, waiting for this file, goes on.
+        if state.sequence >= 0 { context.jobStates?.finish(state.sequence, made: ok) }
         context.fileSystem.release()
         timings?.add(.largeFileFinish, since: started)
         context.freeLargeFiles.release(index)

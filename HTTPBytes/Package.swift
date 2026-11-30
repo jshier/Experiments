@@ -58,8 +58,6 @@ let package = Package(
             dependencies: [
                 "HTTPBytes",
                 .product(name: "Bytes", package: "Bytes"),
-                // `@BinaryRecord` frame headers, `@BitFields` flags.
-                .product(name: "BytesMacros", package: "Bytes"),
             ],
             swiftSettings: strictSettings
         ),

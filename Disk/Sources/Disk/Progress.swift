@@ -31,14 +31,42 @@ public final class ExtractionProgress: Sendable {
         }
     }
 
+    /// What the extraction is doing, for a client to say ("Finishing", "Stopping"): set by `Extraction.run` and by the
+    /// code around it (opening an archive, publishing, discarding). One relaxed atomic, read with the counters.
+    public enum Stage: UInt8, Sendable, Hashable {
+        /// Opening the archive, making the destination.
+        case preparing
+        /// Planning and writing entries (`Extraction.run`).
+        case extracting
+        /// The passes after the writers: links, metadata, directories.
+        case finishing
+        /// Moving a staging directory into place.
+        case publishing
+        /// Stopping and setting aside what was made (a failure or a cancellation).
+        case discarding
+        /// Over: ``readings(every:)`` ends after the reading that says so.
+        case done
+    }
+
     /// Slots handed to workers by index (wrapping).
     let slots: [Slot]
     private let expected: Mutex<(entries: Int, bytes: Int)>
+    private let stageValue = Atomic<UInt8>(Stage.preparing.rawValue)
 
     /// Progress against `expectedEntries` and `expectedBytes` (0: unknown).
     public init(expectedEntries: Int = 0, expectedBytes: Int = 0) {
         slots = (0..<64).map { _ in Slot() }
         expected = Mutex((expectedEntries, expectedBytes))
+    }
+
+    /// What the extraction is doing now. Acquiring: a reading that sees a stage sees the counts made before it was set.
+    public var stage: Stage { Stage(rawValue: stageValue.load(ordering: .acquiring)) ?? .preparing }
+
+    /// Says what the extraction is doing now (releasing: the counts before it are seen with it). `Extraction.run` sets
+    /// ``Stage/extracting`` and ``Stage/finishing``; the code around it sets the rest, ``Stage/done`` included (which
+    /// ends ``readings(every:)``): `NativeArchives`' expansion and the command-line tools do.
+    public func setStage(_ stage: Stage) {
+        stageValue.store(stage.rawValue, ordering: .releasing)
     }
 
     /// Sets the totals, when they're learned after the extraction starts.
@@ -85,13 +113,77 @@ public final class ExtractionProgress: Sendable {
         /// Done, from 0 to 1, by bytes and entries together; `nil` when neither total is known. Never less than an
         /// earlier reading's.
         public var fraction: Double?
+        /// What the extraction was doing.
+        public var stage: Stage
 
-        public init(entries: Int = 0, bytes: Int = 0, expectedEntries: Int = 0, expectedBytes: Int = 0, fraction: Double? = nil) {
+        public init(
+            entries: Int = 0, bytes: Int = 0, expectedEntries: Int = 0, expectedBytes: Int = 0, fraction: Double? = nil,
+            stage: Stage = .preparing
+        ) {
             self.entries = entries
             self.bytes = bytes
             self.expectedEntries = expectedEntries
             self.expectedBytes = expectedBytes
             self.fraction = fraction
+            self.stage = stage
+        }
+    }
+
+    /// A reading every `interval` (the first at once), until the stage is ``Stage/done`` (that reading is the last) or
+    /// the task iterating is cancelled: what a command-line tool's progress line and an app's poll read. Nothing is
+    /// published per entry; each reading sums the slots. Disk never sets ``Stage/done`` itself (it doesn't know whether
+    /// more archives follow): the code driving the extraction does, or cancels the iterating task.
+    public func readings(every interval: Duration) -> AsyncStream<Reading> {
+        readings(every: interval, clock: ContinuousClock())
+    }
+
+    /// ``readings(every:)`` on `clock` (a test's).
+    public func readings(every interval: Duration, clock: some Clock<Duration>) -> AsyncStream<Reading> {
+        let state = ReadingsState()
+        return AsyncStream(unfolding: { [self] in
+            switch state.step.add(1, ordering: .relaxed).oldValue {
+            case 0: break
+            case _ where state.ended.load(ordering: .relaxed): return nil
+            default:
+                do { try await clock.sleep(for: interval) } catch { return nil }
+            }
+            let reading = read()
+            if reading.stage == .done { state.ended.store(true, ordering: .relaxed) }
+            return reading
+        })
+    }
+
+    /// A readings stream's own state: whether it has yielded its first reading, and its last.
+    private final class ReadingsState: Sendable {
+        let step = Atomic<Int>(0)
+        let ended = Atomic<Bool>(false)
+    }
+
+    /// The bytes written per second, from readings taken at a fixed interval: what a progress line or row shows.
+    ///
+    /// Bytes are the counter's (each file's own bytes as its writer finishes them, before any APFS compression), so a
+    /// compressed archive reads faster than the archive file is consumed, and entries without contents (directories,
+    /// links, a `.xip`'s hard links) add nothing: the rate falls while they're made. The window is ``windowTicks``
+    /// readings: long enough to smooth the writers' bursts (a large file lands at once), short enough to follow a change.
+    public enum Rate {
+        /// The intervals a rate is averaged over (2 s at 250 ms).
+        public static let windowTicks = 8
+
+        /// `samples` with `bytes` appended, trimmed to the window (one more sample than intervals).
+        public static func recording(_ bytes: Int, in samples: [Int]) -> [Int] {
+            var samples = samples
+            samples.append(bytes)
+            if samples.count > windowTicks + 1 { samples.removeFirst(samples.count - windowTicks - 1) }
+            return samples
+        }
+
+        /// The rate over `samples` (the counter at successive readings, oldest first, `interval` apart): `nil` with
+        /// fewer than two samples, or if the counter went backwards (an extraction started over).
+        public static func bytesPerSecond(samples: [Int], interval: Duration) -> Double? {
+            guard samples.count >= 2, let first = samples.first, let last = samples.last, last >= first else { return nil }
+            let seconds = Double(samples.count - 1) * (interval / .seconds(1))
+            guard seconds > 0 else { return nil }
+            return Double(last - first) / seconds
         }
     }
 
@@ -110,8 +202,11 @@ public final class ExtractionProgress: Sendable {
     /// been walked; more as archives are added), and the fraction with them: a reading's fraction is never less than
     /// an earlier one's (kept in an atomic, whatever the weight), so a bar never goes back. Several clients may read.
     public func read(entryWeight: Int = ExtractionProgress.defaultEntryWeight) -> Reading {
+        // The stage first: counts loaded after it include everything counted before it was set (a final `done` reading
+        // has the final counts).
+        let stage = stage
         let (entryTotal, byteTotal) = expected.withLock { $0 }
-        var reading = Reading(entries: entries, bytes: bytes, expectedEntries: entryTotal, expectedBytes: byteTotal)
+        var reading = Reading(entries: entries, bytes: bytes, expectedEntries: entryTotal, expectedBytes: byteTotal, stage: stage)
         if let fraction = Self.fraction(entries: reading.entries, of: entryTotal, bytes: reading.bytes, of: byteTotal, entryWeight: entryWeight) {
             let (_, kept) = furthest.max(fraction.bitPattern, ordering: .relaxed)
             reading.fraction = Double(bitPattern: kept)

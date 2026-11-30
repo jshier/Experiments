@@ -16,10 +16,9 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeAEA", targets: ["NativeAEA"]),
-        .executable(name: "nunarchiver", targets: ["nunarchiver"]),
+        // The command-line tool is `nunarchive`, in ../NativeArchives (every format, on the archive layer).
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.8.2"),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
@@ -48,19 +47,6 @@ let package = Package(
             ],
             swiftSettings: strictSettings
         ),
-        .executableTarget(
-            name: "nunarchiver",
-            dependencies: [
-                "NativeAEA",
-                // `ExtractionProgress`, for `--progress`.
-                .product(name: "Disk", package: "Disk"),
-                // `String(hexadecimal:)`, `withPriority`.
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesAsync", package: "Bytes"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-            ],
-            swiftSettings: strictSettings
-        ),
         .testTarget(
             name: "NativeAEATests",
             dependencies: [
@@ -73,6 +59,8 @@ let package = Package(
                 .product(name: "BytesAsync", package: "Bytes"),
                 // The decoding engine's source protocol, for a source that cancels its consumer (CancellationTests).
                 .product(name: "BytesCompressionAsync", package: "BytesCompression"),
+                // Encoders for single compressed files' fixtures (gzip, Zstandard: CompressedFileTests).
+                .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),

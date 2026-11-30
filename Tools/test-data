@@ -22,8 +22,9 @@
 #                         HMAC-SHA1/SHA256, HKDF-SHA256/SHA384, ECDSA P-256/SHA-256 and P-384/SHA-384 (DER and
 #                         P1363 signatures), ECDH P-256 and P-384, and RSA PKCS #1 v1.5 signatures (2048, 3072,
 #                         and 4096 bits with SHA-256/384/512, and the signature-generation sets' 1024–4096-bit
-#                         keys with SHA-1 among their hashes): edge cases and known attacks. Used by BytesCrypto's
-#                         tests.
+#                         keys with SHA-1 among their hashes), X25519, Ed25519, HPKE with X25519, HMAC-SHA3, and
+#                         RSA-PSS (2048–4096 bits, salt lengths 0 to 64, with and without parameters, mixed hashes):
+#                         edge cases and known attacks. Used by BytesCrypto's tests.
 #   rfc8448               RFC 8448, "Example Handshake Traces for TLS 1.3": every secret, key, and protected record
 #                         of real handshakes. Used by BytesCrypto's TLS tests.
 #   rfc9180               RFC 9180's (HPKE) test vectors, from the CFRG draft's repository: every intermediate value
@@ -54,6 +55,8 @@
 #                         fuzz/http1-corpus from it.
 #   cursed-http           public/cursed-http (MIT): fbparse.h and fbresp.h, SIMD HTTP/1 head parsers (a C reference for
 #                         HTTPBytes' benchmarks), and tests/top1k, real requests and responses from the Tranco top 1,000.
+#   swift-crypto          apple/swift-crypto 5.2.0 (Apache-2.0, at b0b1963), unpacked: the source swift-crypto-boring
+#                         patches.
 # Repository snapshots are `*.unpack.tar.gz` files: unpacked (top directory stripped) into a staging directory beside
 # the set's, with the set's downloaded files, then swapped in for the set's directory. Its `.unpacked` marker holds the
 # tarballs' SHA-256s and a manifest of every file (SHA-256) and link: a set whose files no longer match (one deleted or
@@ -96,12 +99,29 @@
 #                         `zip -y`, plus names that collide only by case; and manifests of what `aa extract` and
 #                         `ditto -x -k` make of each, for NativeAEA's and NativeZip's coverage tests and benchmarks
 #                         (Disk/Fixtures/archive-coverage; about 100 MB, 20 s; makes and detaches a small disk image).
+#   mac-encodings         MacBinary I–III, BinHex 4.0, uuencode and begin-base64, AppleSingle and AppleDouble files
+#                         (Perl encoders written from the specifications, and the system's uuencode), with what Apple's
+#                         tools and unar make of each (reference/manifest.tsv), for NativeMacEncodings' fixture tests.
+#   native7z-formats      7z archives from 7-Zip (7zz) with every coder and filter Native7z reads (LZMA, LZMA2, PPMd,
+#                         BCJ/BCJ2/ARM64/…, Delta, Deflate, bzip2, AES with encrypted headers), solid and not, with
+#                         7zz's listing and extracted tree as manifests, for Native7z's tests.
+#   swift-crypto-boring   The swift-crypto set made to build on BoringSSL on Darwin (where it is otherwise CryptoKit):
+#                         its CryptoKit and CommonCrypto gates forced off, BoringSSL linked, `CCryptoBoringSSL` a product,
+#                         a `NoAsm` trait for BoringSSL's portable C; the package CryptoComparison measures against
+#                         (CryptoComparison/TestDataGenerators; needs the swift-crypto set fetched first).
+#   sdk-shaped            Real-shaped archives of a fixed ~90 MB part of Xcode's macOS SDK (usr/include and 14
+#                         frameworks with their symbolic links, 22 levels, APFS-compressed files) with a hard-link
+#                         overlay: `aa archive`, `ditto -c -k`, Info-ZIP `zip -r -y`, `tar -czf`, `ditto -c -z` (cpgz),
+#                         and `7zz a` (when installed), with manifests of what `aa extract`, `ditto -x`, bsdtar, and
+#                         `7zz x` make of each, for the archive packages' bulk tests and benchmarks
+#                         (NativeArchives/Fixtures/sdk-shaped; about 150 MB, a minute; made again for a new SDK).
 #
 # To add a set: add lines to DOWNLOADS (set, URL, SHA-256, file name) or a line to GENERATED (set, generator
-# script relative to the repository, the sets it reads, and the tools whose paths and versions matter (lz4, xz with
-# Homebrew's liblzma, zstd with Homebrew's libzstd, python3, openssl, clang, macos by product and build version), each
-# list separated by commas or `-`), and describe it above. A generated set that reads another generated set comes
-# after it in GENERATED. Generators run with a fixed PATH, Homebrew's bin then /usr/bin:/bin:/usr/sbin:/sbin
+# script relative to the repository, then after commas any files outside its directory it reads (hashed with it), the
+# sets it reads, and the tools whose paths and versions matter (lz4, xz with Homebrew's liblzma, zstd with Homebrew's
+# libzstd, python3, openssl, clang, 7zz, macos by product and build version, sdk: Xcode's macOS SDK by path, version,
+# and build), each list separated by commas or `-`), and describe it above. A generated set that reads another
+# generated set comes after it in GENERATED. Generators run with a fixed PATH, Homebrew's bin then /usr/bin:/bin:/usr/sbin:/sbin
 # (TESTDATA_GENERATOR_PATH replaces it), and their tools are looked up there, so the same tools run, and hash alike,
 # whatever PATH the fetch had. TESTDATA_HOMEBREW_DIR replaces Homebrew's prefix (tests point it at fake libraries).
 #
@@ -134,6 +154,7 @@ swift-binary-parsing $SBP/QOI/antelope.qoi f5fd4d31e810037d9bf1486def2feecfa4fa1
 wycheproof $WP/aes_gcm_test.json 985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7 aes_gcm_test.json
 wycheproof $WP/chacha20_poly1305_test.json fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d chacha20_poly1305_test.json
 wycheproof $WP/hmac_sha1_test.json b521c6180a862247986392d3cb49b511fc7fe790e75bee236f84e36ca290c7c0 hmac_sha1_test.json
+wycheproof $WP/hmac_sha224_test.json 9b3a2470fe5bc8aa2d3e55f19772dc1f88fda897863ed4eaa4d8536c244c320b hmac_sha224_test.json
 wycheproof $WP/hmac_sha256_test.json 2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f hmac_sha256_test.json
 wycheproof $WP/hkdf_sha256_test.json bb2b462a38b251cb52a2aede706d6d4b62b26864f4e80c95497507ddb07c5f1e hkdf_sha256_test.json
 wycheproof $WP/hkdf_sha384_test.json 69ff6ea3657bb9c1b8cdffbbb4e7832353d08fd15c0d9997b03f7a6b180e3678 hkdf_sha384_test.json
@@ -158,6 +179,30 @@ wycheproof $WP/rsa_pkcs1_1536_sig_gen_test.json 251da3f00f11cba07f8e89c94363e25e
 wycheproof $WP/rsa_pkcs1_2048_sig_gen_test.json 587b3d27d3429f2118cb02818da4d08eb3f36f50c747939eb550fae4337ccbf0 rsa_pkcs1_2048_sig_gen_test.json
 wycheproof $WP/rsa_pkcs1_3072_sig_gen_test.json 45153219d486fd135d35aa968a957a0c015c7829e8dc59bea5f87e6c30912677 rsa_pkcs1_3072_sig_gen_test.json
 wycheproof $WP/rsa_pkcs1_4096_sig_gen_test.json f13eadbec6c45291cb33e6b2fa0a0c2b862d0bd2eaec29f930d3b78067cd48c7 rsa_pkcs1_4096_sig_gen_test.json
+wycheproof $WP/x25519_test.json 35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d x25519_test.json
+wycheproof $WP/ed25519_test.json ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3 ed25519_test.json
+wycheproof $WP/hpke_x25519_decrypt_test.json 191cac36573d996fb792298a0368e4272dd4d761dcf628593ec129b553a48a58 hpke_x25519_decrypt_test.json
+wycheproof $WP/hpke_x25519_encap_test.json c77686bef493473500b8080dd1408260a4de63ea71dff5007576e439e8437d59 hpke_x25519_encap_test.json
+wycheproof $WP/hpke_x25519_sequence_test.json 9149b05ef21c2639dbe61e25d545b0c614d300bc1b0cbc0c95ad1a6237c21caf hpke_x25519_sequence_test.json
+wycheproof $WP/hmac_sha3_256_test.json 8f1bad7c725c0f6325ea975ddd661f51663862823cd07084b230efe0f6a0ed6b hmac_sha3_256_test.json
+wycheproof $WP/hmac_sha3_384_test.json 66423781ae4aa991b8b457b7736659604fffd46688001ca749f444da18f06728 hmac_sha3_384_test.json
+wycheproof $WP/hmac_sha3_512_test.json 60cd4c3be286a9c6ce49d93ce6901762e3cd0ebbfc4f08ccfd5f2b595c641860 hmac_sha3_512_test.json
+wycheproof $WP/rsa_pss_2048_sha256_mgf1_0_test.json b22a8d9a2e7e47f681d0ff1d1a55455daaf325d989c64ad005f848bd50b9b4c0 rsa_pss_2048_sha256_mgf1_0_test.json
+wycheproof $WP/rsa_pss_2048_sha256_mgf1_0_params_test.json 3c3cc9f83b8fc16d6234468cbef249b118728e5763ce92eb43e5b7f1b50991d9 rsa_pss_2048_sha256_mgf1_0_params_test.json
+wycheproof $WP/rsa_pss_2048_sha256_mgf1_32_test.json 7f6efafc160f4816b96cbf1c12188a31051d7e3f001e27505d9edb5f2a0e325c rsa_pss_2048_sha256_mgf1_32_test.json
+wycheproof $WP/rsa_pss_2048_sha256_mgf1_32_params_test.json d22d10a3ac770f8318a590a0ef1e41dd9b00538f57f6c446ce658e99528f89c9 rsa_pss_2048_sha256_mgf1_32_params_test.json
+wycheproof $WP/rsa_pss_2048_sha384_mgf1_48_test.json 66d464778b0b2f683a1d1a20e94f77e9472b8cc393b45f423fa08a48e677063c rsa_pss_2048_sha384_mgf1_48_test.json
+wycheproof $WP/rsa_pss_2048_sha512_mgf1sha256_32_params_test.json 842aeb908eeb6c2a9c384cbc2d9179aa6e8d31052ba3e5835795e512693e9929 rsa_pss_2048_sha512_mgf1sha256_32_params_test.json
+wycheproof $WP/rsa_pss_3072_sha256_mgf1_32_test.json cca48433e6d1accb57f65b3396c4f4dd93c776467101c3f0948e74c283fd4749 rsa_pss_3072_sha256_mgf1_32_test.json
+wycheproof $WP/rsa_pss_3072_sha256_mgf1_32_params_test.json 29680dac6b482c0aaaae9829ef62c4a28a659266ab7be7e858e2b6f1496ba01b rsa_pss_3072_sha256_mgf1_32_params_test.json
+wycheproof $WP/rsa_pss_4096_sha256_mgf1_32_test.json e627cbf5139a01e0a446c4fe15911f6268224fdd3ef4a1eb714b3942b5686410 rsa_pss_4096_sha256_mgf1_32_test.json
+wycheproof $WP/rsa_pss_4096_sha384_mgf1_48_test.json d632649a7630f7c267eda576714ca11cf0ff068d6622f576b8701f923c112577 rsa_pss_4096_sha384_mgf1_48_test.json
+wycheproof $WP/rsa_pss_4096_sha512_mgf1_32_test.json af1e1c1c593edf91be3e9880927231d57f9df082f2d8caec2a61d9874ade101f rsa_pss_4096_sha512_mgf1_32_test.json
+wycheproof $WP/rsa_pss_4096_sha512_mgf1_32_params_test.json 441cb394da0dd37998758014de859644db276611992f057423ac7a1c90013f06 rsa_pss_4096_sha512_mgf1_32_params_test.json
+wycheproof $WP/rsa_pss_4096_sha512_mgf1_64_test.json c93ceaa56a190c9fd4707441c5c6a75839f108202d88aec891697f9623042547 rsa_pss_4096_sha512_mgf1_64_test.json
+wycheproof $WP/rsa_pss_4096_sha512_mgf1_64_params_test.json bcac95454269a5599ae9de4e5f595a985b59471a1a32ec7fdfc50b8b129eb2cc rsa_pss_4096_sha512_mgf1_64_params_test.json
+wycheproof $WP/rsa_pss_misc_test.json 1fac515f67fea8ccbf44ea08fde2de00cd76169f774a54ce2994c9963c31e84f rsa_pss_misc_test.json
+wycheproof $WP/rsa_pss_misc_params_test.json 02c876f0170b5fc1251a9221b290667b87673f6ae75c8dfd6878158107f537ef rsa_pss_misc_params_test.json
 rfc8448 https://www.rfc-editor.org/rfc/rfc8448.txt 6564d1376d1ec744fc7a9993da15ebc1b9be361908b166091f47ef605c537fba rfc8448.txt
 c-references https://github.com/lzfse/lzfse/archive/e634ca58b4821d9f3d560cdc6df5dec02ffc93fd.tar.gz ca98aa6644d44500e3315858daa747ce15bd06d49e3edb12a5458e5525e8ebdb lzfse-e634ca5.tar.gz
 c-references https://github.com/eafer/libzbitmap/archive/2fcb0809f5879697c6f97df8058e9f7b1df96e0d.tar.gz 6ad591404538f0ea2dfcba9037333da6c890cf0085291d628834347f9acdcc24 libzbitmap-2fcb080.tar.gz
@@ -175,6 +220,7 @@ http-garden https://raw.githubusercontent.com/narfindustries/http-garden/b417e80
 httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5914a736ef3a556748fef709b/src/lib.rs 0db3bde8cd474b0bc0493fdf1c03a478f9e08b88cbd096fb5407674ed3dfdb36 lib.rs
 httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5914a736ef3a556748fef709b/tests/uri.rs 62664aa2db82b2b24174ef74b7b00b675806608bfcb64763f97b639b62dd3701 uri.rs
 http-parser https://raw.githubusercontent.com/nodejs/http-parser/ec8b5ee63f0e51191ea43bb0c6eac7bfbff3141d/test.c 5fb25742a1bafc286ebf0af35c36b854fdc8152537719d5bd38b81a15e9256f7 test.c
+swift-crypto https://github.com/apple/swift-crypto/archive/b0b1963823fe828065ef49c09c8c9489f43cf7be.tar.gz b1dc2f90e77987046ff1b58c2da185cd7adb136ad30ecec9d99b0bc8e2ea2f19 swift-crypto-5.2.0.unpack.tar.gz
 h2o https://github.com/h2o/h2o/archive/d3e43fcf00c3e6b17826b95d2d362d646185918a.tar.gz 23706494c2ad840ff4786c4d18fd8438e369399afc98e5f6038c42cca71cf838 h2o-d3e43fc.tar.gz
 "
 GENERATED="
@@ -191,6 +237,10 @@ picohttpparser-cases HTTPBytes/Fixtures/picohttpparser/make-cases.sh picohttppar
 h2o-http1-corpus HTTPBytes/Fixtures/h2o/make-corpus.sh h2o,llhttp clang
 http-top1k HTTPBytes/Fixtures/top1k/make-top1k.sh cursed-http -
 archive-coverage Disk/Fixtures/archive-coverage/make-archives.sh - python3,openssl,macos
+mac-encodings NativeMacEncodings/Tests/NativeMacEncodingsTests/Fixtures/make-fixtures.sh - unar,perl,macos
+native7z-formats Native7z/Tests/Native7zTests/Fixtures/make-fixtures.sh - 7zz,macos
+sdk-shaped NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh,Disk/Fixtures/archive-coverage/manifest.py - python3,7zz,macos,sdk
+swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring.sh swift-crypto -
 "
 STAMP=".generator"
 MARKER=".unpacked"
@@ -201,7 +251,11 @@ generated_sets() { echo "$GENERATED" | perl -ane 'print "$F[0]\n" if @F'; }
 is_generated() { grep -qxF -- "$1" <<< "$(generated_sets)"; }
 # DOWNLOADS lines of SET: "set url sum file".
 downloads_of() { echo "$DOWNLOADS" | perl -sane 'print if @F && $F[0] eq $set' -- -set="$1"; }
-generator_of() { echo "$GENERATED" | perl -sane 'print "$F[1]\n" if @F && $F[0] eq $set' -- -set="$1"; }
+generator_of() { echo "$GENERATED" | perl -sane 'print((split /,/, $F[1])[0], "\n") if @F && $F[0] eq $set' -- -set="$1"; }
+# The files outside its directory SET's generator reads (after the generator, by commas), one a line.
+generator_extras_of() {
+    echo "$GENERATED" | perl -sane 'my @f = split /,/, $F[1]; print map { "$_\n" } @f[1 .. $#f] if @F && $F[0] eq $set' -- -set="$1"
+}
 # The sets SET's generator reads, one a line.
 inputs_of() {
     echo "$GENERATED" | perl -sane 'print map { "$_\n" } split /,/, $F[2] if @F > 2 && $F[0] eq $set && $F[2] ne "-"' -- -set="$1"
@@ -234,6 +288,11 @@ tool_version() {
     case "$1" in
         macos)
             echo "tool macos: $(sw_vers -productVersion 2> /dev/null || true) $(sw_vers -buildVersion 2> /dev/null || true)"
+            return 0 ;;
+        sdk)
+            echo "tool sdk: $(xcrun --sdk macosx --show-sdk-path 2> /dev/null || echo missing)" \
+                "$(xcrun --sdk macosx --show-sdk-version 2> /dev/null || true)" \
+                "$(xcrun --sdk macosx --show-sdk-build-version 2> /dev/null || true)"
             return 0 ;;
         clang)
             path="$(xcrun --find clang 2> /dev/null || true)"
@@ -806,15 +865,19 @@ input_state() {
 }
 
 # A hash of what SET's generator makes it from: every file in the generator's directory (its scripts, and whatever
-# they read), Tools/lib/testdata.sh (the guard the generators source), and the state of each input set.
+# they read), the files outside it named after it in GENERATED, Tools/lib/testdata.sh (the guard the generators
+# source), and the state of each input set.
 generator_hash() {
-    local set="$1" dir files input tool
+    local set="$1" dir files input tool extra
     dir="$(dirname "$EXPERIMENTS_DIR/$(generator_of "$set")")"
     files="$(cd "$dir" && find . -type f ! -name '.*' | LC_ALL=C sort)" || return 1
     {
         while IFS= read -r file; do
             [[ -n "$file" ]] && (cd "$dir" && shasum -a 256 "$file")
         done <<< "$files"
+        for extra in $(generator_extras_of "$set"); do
+            echo "extra $extra $(library_sum "$EXPERIMENTS_DIR/$extra")"
+        done
         echo "lib/testdata.sh $(sha256 "$TOOLS_DIR/lib/testdata.sh")"
         for tool in $(tools_of "$set"); do tool_version "$tool"; done
         for input in $(inputs_of "$set"); do

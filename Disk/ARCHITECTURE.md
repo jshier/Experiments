@@ -19,6 +19,7 @@ All paths below are under `Sources/Disk/`.
 | APFS compression | `Storage`, `StoragePolicy`, `DiskCodec`, `ChunkEncoders`, `ForkUnpacker` (`Decmpfs.swift`) | `decmpfs` forms and Apple's storage rules; the chunks' codecs through BytesCompression's `Compressor` and `Decompressor` (`DiskCodec.compressionFormat`, `.decompressionFormat`: BytesCompression/ARCHITECTURE.md §1) |
 | One file | `FileWriter`, `WriterCore` (`FileWriter.swift`) | Compress, then make: the steps every writer runs |
 | The scheduler | `Extraction`, `Planner`, `ContentSource`/`PieceSource`, `FileOutput`, `ExtractionSettings`, `ExtractionReport`, `ExtractionProgress` (`Extraction.swift`, `Planner.swift`, `Writer.swift`, `PostPasses.swift`, `Sources.swift`, `Progress.swift`) | A whole tree, in parallel |
+| Duplicates | `DuplicatePolicy`, `TopLevelNames`, `PlannedItem`, `LinkReservation`; `ClaimTable`, `NameFold`, `ProbeDirectory`, `JobStates` (`Claims.swift`, `JobStates.swift`) | Entries that are one item on the volume (§6) |
 | Single files | `MappedFile`, `OutputFile` (`Files.swift`) | Outside a destination: the archive a client reads, mapped; one file written at the caller's path |
 | Primitives | `JobQueue` (`JobQueue.swift`); BytesAsync's `AsyncLimiter`, `AsyncIndexPool`, `AsyncLatch`, `WaiterQueue`, `Continuation`; Bytes' `RawStorage` | Waits as `Mutex` state plus a continuation; memory made once |
 | Counting | `Sys`, `SyscallCounter` (`Syscalls.swift`) | Every file system call through one wrapper, counted with the `SyscallCounting` trait |
@@ -45,7 +46,10 @@ descriptor:
 - **Directories** have no flag-taking `mkdirat`: the scheduler's planner makes each parent before its contents and
   remembers it (`DirectoryTable`), checking any it didn't make with `fstatat(AT_SYMLINK_NOFOLLOW_ANY)`; a directory is
   made only under a parent this destination made or checked. A link where a directory goes is an error (or, with
-  `.replace`, unlinked: replaced, never followed). A parent the archive doesn't list (ZIP archives often list none) is
+  `.replace`, unlinked: replaced, never followed). A directory that was there without its owner's read, write, or
+  search (a user's read-only folder) is lent them (0700) for the entries that go in it and gets its own mode back at
+  the end (`DirectoryOutcome.lent`, `DirectoryFix.restoresMode`; after a failure too, without the directory pass),
+  unless the archive lists it (then the listing's mode is set). A parent the archive doesn't list (ZIP archives often list none) is
   made 0755 less the umask on the way to its first entry and, with a quarantine, gets it at the end like everything
   else extracted (`DirectoryFix.quarantineOnly`: one `setxattr`, nothing without a quarantine). A directory the
   archive lists only after something made it, or that was there already, gets the entry's mode at the end whatever
@@ -53,9 +57,39 @@ descriptor:
 - **Symbolic links, FIFOs, devices** (`symlinkat`, `mkfifoat`, `mknodat` take no flags): in their parent, opened
   `O_NOFOLLOW_ANY | O_RESOLVE_BENEATH`, by name.
 - **Hard links:** one `linkat(root, target, root, path, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)`, and only to a
-  file the plan wrote (`Planner.hardLink(_:to:)` takes the target's `EntryToken`).
-- **Metadata by path:** `setattrlistat(… FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)` on a link itself; the quarantine of a
-  directory by its absolute path (`F_GETPATH` of the root, resolved) with `XATTR_NOFOLLOW_ANY`.
+  file the plan wrote (`Planner.hardLink(_:to:)` takes the target's `EntryToken`). A link the volume refuses (`ENOTSUP`
+  on exFAT and FAT, `EMLINK`) is a copy, made after the deferred pass so the target is finished: the target opened
+  `O_NOFOLLOW_ANY | O_RESOLVE_BENEATH`, the copy created like any file, `fcopyfile(DATA | XATTR)`, the quarantine, the
+  ACL, then mode, times, and flags in one `fsetattrlist` (`copyRefusedHardLink`; removed if anything fails).
+- **What the volume can't hold** isn't a failure (`VolumeShortfalls`, counted on the destination and shared with
+  reopened ones): a quarantine it refuses, a hard link copied, a symbolic link or special file it refuses (skipped),
+  flags it refuses (dropped on a retry). The destination reads the volume's capabilities once: files are written plain
+  where it has no `decmpfs`, and `onlyItem` ignores `._NAME` beside `NAME` where extended attributes live in
+  AppleDouble files.
+- **A full volume** is `ENOSPC` or `EDQUOT` (`DiskError.isVolumeFull`), and on exFAT and FAT also `EINVAL` where the
+  volume shows it full (`VolumeSpace`, only on a failure: a write's `EINVAL` when the free bytes are below what the
+  call needed, a create's when the name is valid UTF-8 and less than a cluster is free; a 256 KB exFAT image answers
+  `EINVAL` with 32 KiB shown free). Nothing is refused before writing: no reference tool does, and "important usage"
+  capacity reads 0 on disk images.
+- **Metadata by path:** `setattrlistat(… FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)` on a link itself. Nothing is set by an
+  absolute path: a directory's quarantine goes through a descriptor opened from the destination's (it went by the
+  path `F_GETPATH` gave when the destination was opened, which a rename of the destination made another directory's).
+- **What the passes reopen is what was made.** The passes after the writers reopen files by path (deferred metadata,
+  attachments by path, a refused hard link's copy). `O_NOFOLLOW_ANY` refuses links but not a hard link to someone
+  else's file put at the path by another user who can write the directory, so each such file's device and inode are
+  recorded when it's made (`FileIdentities`: the writer's `fstat` on the new descriptor, only for deferred files: one
+  per file measured +0.8–1.3% of the small-file rows' instructions; where the volume's inodes are stable,
+  `VOL_CAP_FMT_PERSISTENTOBJECTIDS`: not exFAT or FAT, whose inode numbers changed after a file was written) and
+  checked when it's reopened, with its link count (no more names than the plan made: the check attachments by path to
+  a file planned without them get alone). A mismatch is refused
+  (`.refused`, "replaced after it was written"); a deferred file its writer didn't make (`.skip` kept what was there)
+  is left alone.
+- **Symbolic links within the destination** (`.withinDestination`): a target is followed as the kernel follows it
+  (`LinkResolution`), a component at a time, and a component that names another link is replaced by that link's
+  target (32 at most, `MAXSYMLINKS`): checked lexically, `a/b -> ..` then `a/escape -> b/..` left the destination.
+  An extraction checks every link, and every hard link to one (at its own depth), against the whole plan (its links,
+  then what's on disk) before any is made, so their order doesn't matter (`Planner.refuseLinksLeavingDestination`);
+  the synchronous `makeSymbolicLink` checks against the links on disk when it's called.
 
 `DirectoryResolution.descriptors` opens each directory and makes its contents relative to it (one component per call);
 `.paths` (default) names everything from the root. Every flag-taking call refuses links either way. The difference is
@@ -65,15 +99,30 @@ link in between and have one empty directory made where the link points (nothing
 refuses the link). `.descriptors` closes that window at the cost of an `open` and a descriptor per directory (equal
 here, +3% for Xcode's 30,000 in NativeAEA; RESULTS.md).
 
-`Destination.staging(for:)` makes `.NAME.partial-XXXXXX` beside the final name; `publish(as:uniquing:)` renames it into
-place with `RENAME_EXCL` (`NAME 2`, `NAME 3` when taken, as the Finder names them) and `discard()` removes it
-(`TreeRemoval`: descriptors, `O_NOFOLLOW`, flags and read-only modes cleared on the way). What an app shows the user
-appears all at once, or not at all.
+`Destination.staging(for:)` makes `.NAME.partial-HOST.PID.START.RANDOM` beside the final name (this Mac, the process
+and its start time, so `sweepAbandoned(in:)` takes only what an ended process of this Mac left; `discard()` renames the
+tree aside to `.NAME.discarded-…` and removes it in the background, holding its descriptor; a staging directory whose
+destination fails to open, its quarantine refused, is removed again); `publish(as:uniquing:)` renames it into
+place with `RENAME_EXCL` (`NAME 2`, `NAME 3` when taken, as the Finder names them; where the volume has no
+`RENAME_EXCL`, exFAT and FAT, over a placeholder made exclusively: `renameExclusively`), only beside itself (a `final`
+whose parent is another directory, by device and inode, is refused), lifting locking flags its root entry gave it for
+the rename (`EPERM`) and putting them back; and `discard()` removes it (`TreeRemoval`: descriptors, `O_NOFOLLOW`, flags
+and read-only modes cleared on the way). What an app shows the user appears all at once, or not at all.
+
+`TreeRemoval` is iterative, its levels on the heap: a path can be 512 directories deep, and removals run on a dispatch
+queue's 512 KB stacks, where a frame per level overflowed at about 380. It keeps at most 32 directories open
+(`defaultDescriptorBudget`: an app's soft limit is 256 descriptors, and one per level left the whole tree there), closing
+the shallowest open level when it goes deeper; coming back up, a closed parent is reopened through its child's `..`
+(checked to be the same directory, device and inode) or, failing that, one name at a time from the nearest open
+ancestor, and its listing resumes after the entries it kept. `d_name` is read in place, never copied.
 
 `publishUnwrapped(as:)` is Archive Utility's rule on top of that (measured against it, RESULTS.md 2026-11-21): a
 staging directory holding exactly one item has that item renamed out beside it under its own name (`hello.txt`, then
 `hello 2.txt`; a read-only directory is lent its owner's write bit for the rename, since its `..` changes) and is then
-removed; anything else is published as the folder. The folder keeps the staging directory's 0700, as Archive Utility's
+removed; anything else is published as the folder. Given the extraction's `TopLevelNames` (`publishUnwrapped(as:topLevel:)`,
+from `ExtractionReport.topLevelNames`), the archive's names decide first, as Archive Utility counts them: several
+top-level names publish the folder even when one item came out (a dropped duplicate, a failed entry); one name still
+needs one item there (a refused link or a skipped device publishes the folder). The folder keeps the staging directory's 0700, as Archive Utility's
 folders have, unless the plan had an entry for the root (`planner.directory` with the empty path: the destination
 wasn't made with that entry's mode, so the directory pass sets it, with its times); it's quarantined when the
 options say (`quarantinesDestination`, applied when the staging directory is made). `Destination.isCaseSensitive` is the volume's answer (`fpathconf`), for clients
@@ -89,7 +138,8 @@ don't apply (the path is the caller's, links in it followed as `open` follows th
   truncates faults on some volumes: on FAT and exFAT a read past the new end raises `SIGBUS` (675 of 676 pages, an
   exFAT image), while APFS and HFS+ keep the mapping's bytes, cold pages too (C probes, 2026-11-23). So `init(path:)`
   maps the file itself on APFS and HFS+ and, elsewhere, a private copy: `fcopyfile` into an unlinked temporary file
-  on the internal volume (`Source.automatic`; `.file` and `.copy` force either). From a cold exFAT image the copy and
+  on the internal volume (`Source.automatic`; `.file` and `.copy` force either), mapped as far as the copy goes (a
+  file cut short between its open and the copy made a shorter copy, and the mapping, sized at the open, faulted). From a cold exFAT image the copy and
   its first pass took 94 ms for 256 MB against 137 ms of page faults on the file; cached, 131 against 12. A clone
   would cost nothing to make but has its own page cache (1.5 s against 46 ms for a cached gigabyte), and FAT has none.
   Removing the media under a mapping of an APFS volume's file presumably still faults (not tested): only reading
@@ -123,7 +173,14 @@ refused unless allowed; symbolic link targets anywhere or only inside (`Symbolic
 
 Files with extended attributes or an ACL (`attachments: true`), and hard-link targets with locking flags, are left
 owner-writable with only `UF_COMPRESSED` set (`fchflags`); the pass after the writers applies the blobs, then the rest
-in one call, so their times are set after the flags (`DestinationTests.flagsAloneThenTimes`).
+in one call, so their times are set after the flags (`DestinationTests.flagsAloneThenTimes`). It reopens each by path
+and checks it's the file its writer made (§2). Attachments given by path come to a file its writer already finished:
+lent owner-write and its locks for the calls (as before), and opened write-only when its mode denies its owner read,
+or after lending read by path when it denies both. A resource fork among a compressed file's attributes (AppleDouble
+from a ZIP, cpio, or tar carries one) makes the kernel decompress the file when it's set (data intact,
+`UF_COMPRESSED` gone): the report counts it plain (it counted it compressed), and the flags put back don't claim
+compression. (`ditto --hfsCompression` onto APFS left a file with a fork, and one without, uncompressed: no reference
+for what Apple's tools do here.)
 Directories get their mode, times, flags, and attachments last of all, deepest first, each depth in parallel.
 
 ## 4. APFS compression
@@ -140,6 +197,12 @@ byte for byte Compression's; zlib (3) inline only (its fork form, type 4, didn't
 | `.xipExpand` | no | fork's 4 KiB blocks ≤ 4/5 of the file's | the chunk's size | ≤ 16 KiB, PNGs | `xip --expand`, byte for byte (NativeAEA) |
 | `.lzvnForks` | no | same | same | PNGs | an archive's own `AFT` 7/8 |
 | `.zlibInline` | yes | < 93% | 64 KiB | — | |
+
+A fork's offsets (its table's entries, `fsetxattr`'s position) are 32-bit: a file is compressed into one only while
+its fork fits however its chunks compress (`Decmpfs.forkFits`: every chunk raw, a marker and its bytes, behind the
+table, the fork ends at `(chunks + 1) * 4 + size + chunks`; at most 65,531 chunks and 15 bytes, about 4 GiB less 320
+KiB), on every path (whole, streamed, in pieces); a larger one is written plain. The streamed path allowed up to 4 GiB and trapped storing an entry past it; the wrappers' positions
+fail (`EFBIG`) rather than wrap.
 
 `StoragePolicy.forArchivedType(_:)` maps an archive's `AFT` field. Whether a fork pays is decided on the whole file: a
 file in memory that doesn't pay is written plain from memory; a streamed one, or a large file written in pieces, is
@@ -169,7 +232,7 @@ sequenceDiagram
     W->>L: release()
     W->>S: release(contents)
     P->>P: plan ends: close queue, await writers
-    P->>K: hard links, special files, symbolic links, deferred metadata, directories (lanes of width)
+    P->>K: hard links, special files, symbolic links, deferred metadata, refused links' copies, directories (lanes of width)
 ```
 
 `Extraction.run(into:source:settings:_:)` is `@concurrent`; everything inside is `nonisolated(nonsending)`. It starts the
@@ -196,14 +259,18 @@ as it threw it, in `DiskError.source(any Error)` (`sourceError`).
 `MemorySource` (an `@unsafe` initializer over a mapped or held buffer) is the source for contents already in memory.
 
 **Large files in pieces** (`PieceSource`, `Planner.beginLargeFile`, `piece(_:of:at:count:)`): NativeAEA's design.
-The planner opens the file, and each piece is a job; plain pieces are `pwrite`s in any order; compressed pieces compress
-in parallel, in place over their own consumed input, and write the fork in order (each waits its turn, a `Mutex` plus
-continuations). A piece in which no chunk ends is held (`retain`) by the job of the piece that completes its chunk (a
+The planner opens the file, and each piece is a job; every piece writes in its turn, in order (a `Mutex` plus
+continuations): plain pieces are `pwrite`s (APFS serializes one file's writes, and racing for them costs 40%: RESULTS.md,
+2026-11-27, later); compressed pieces compress in parallel first, in place over their own consumed input, then write the
+fork. A piece in which no chunk ends is held (`retain`) by the job of the piece that completes its chunk (a
 bridge, up to 8 pieces); the job carries the bridged pieces' byte count, so the progress counts them when it's written.
 The bridge's first piece is held in the job itself (`Bridge`: 72 bytes more per queued job), so a bridge of one piece,
 the only kind pieces of at least a chunk make (NativeAEA's segments), allocates nothing; only pieces smaller than a chunk
 make longer bridges, whose further pieces go in an array. The writer reads the bridge once, gathering the head chunk's
 start from the bridged pieces' tails into its chunk buffer before any wait.
+Pieces must tile the file: each starts where the last ended, holds a byte at least (a streamed file's last may be
+empty), and ends within its size; one that doesn't fails the file (`.invalidMetadata`, recorded for its tag or
+stopping), as does a plan that returns with the file still open (it was dropped without a word).
 The last job's completion finishes the file (the whole-file storage decision, the header, the attributes, `close`); 128
 slots, since a slot is held until its last piece is written, behind the queue. A slot is made the first time the planner
 takes it (`LargeFileTable`): an extraction without large files makes none. `LargeFileToken.entry` and `isCompressed`
@@ -218,7 +285,8 @@ have blocked: for a job, a permit, and a fork's turn. After a failure or cancell
 skipping the work, so every content is released and the planner's pushes land.
 
 **The queue** (`JobQueue`) is a ring of jobs plus a ring of path bytes: the planner's path is copied in by `push` and
-out by `pop`, into the writer's NUL-terminated buffer. Jobs leave in order, so the path ring's tail is always the oldest
+out by `pop`, into the writer's NUL-terminated buffer (two paths for a file that replaces an earlier one, §6: its own,
+a NUL, and the earlier item's; the writer's buffer holds both). Jobs leave in order, so the path ring's tail is always the oldest
 path; nothing is allocated per job. The job ring is allocated uninitialized (a slot is initialized by `push` and moved
 out by `pop`), so its pages are touched only as far as jobs fill it. A planner waiting for room is woken at a low-water
 mark, once the queue is down to half its jobs and half its path bytes (an empty queue always is), not by every pop: it
@@ -237,10 +305,88 @@ all). Tests check no descriptor is left open under the destination and every con
 
 **Progress** (`ExtractionProgress`): per-worker slots of two relaxed atomics on their own cache lines; one add per
 entry (files: entries and bytes together; large files: bytes per piece, a bridged piece's with the piece that writes it).
+An entry skipped because something is kept there (`ExistingItemPolicy.skip`) counts done, with its bytes.
 A client polls `entries`, `bytes`, and `fractionCompleted`; nothing is published. Totals are set (`setExpected`) or
 added to as a client learns them (`addExpected`: NativeZip's extractor, an archive at a time).
 
-## 6. Concurrency rules followed
+## 6. Entries that are one item
+
+Two entries can be one item on the destination's volume: one path named twice, or names the volume folds together
+(`Readme.txt` and `README.txt` where case folds; `é` composed and decomposed on every Mac volume). No folding function
+matches every volume (APFS folds σ/ς and ß/ss, which `lowercased()` doesn't; HFS+ keeps the Kelvin sign apart from K;
+exFAT keeps combining marks in different orders apart; FAT folds no non-ASCII case), so **the planner finds candidates
+and the volume decides** (`Claims.swift`):
+
+- **Claims.** Every planned path is claimed (`ClaimTable`, open addressing, about 48 bytes a claim plus the path, kept
+  in the planner's arena) under a deliberately generous fold (`NameFold`): ASCII capitals lowered eight bytes at a time,
+  anything else through Core Foundation (uppercased, then case, diacritic, and width folding, then NFKD, and the
+  characters HFS+ ignores removed: APFS folds case fully, which lowercasing alone misses for U+0345, U+1C80–1C88,
+  and the Greek iota subscripts), hashed with
+  `Hasher` (keyed per process). An ASCII name allocates nothing; a non-ASCII one allocates once (its string, for
+  Core Foundation's validation; the mutable string and the folded bytes are reused) and costs about 28 K instructions
+  (RESULTS.md). Invalid UTF-8 is hashed as it is. A claim is taken only once its entry's plan succeeded.
+  Directories are claimed in `ensureDirectory`, so only on a `DirectoryTable` miss.
+- **Confirming.** A claim with the same hash is only a candidate. The volume confirms: the parents are the same
+  directory (equal bytes, or `fstatat` inodes), and the names collide when created in a private probe directory
+  (`ProbeDirectory`: `open(O_CREAT | O_EXCL)` of the first name, then the second; `EEXIST` means one name; both
+  unlinked through the spelling that made each). The probe directory (`.probe.partial-…`, a staging name, so a sweep
+  takes one a crash leaves: in a destination that isn't a staging directory, only when its client sweeps that
+  directory too, `sweepAbandoned(in:)` on it) is made on the first need and removed before the directories' metadata pass (the
+  destination's times stay the archive's), or at the end of a failed run. Names whose parent is on another volume (a
+  mount point inside the destination) are probed in a short-lived probe directory on that volume. A probe create that
+  fails for anything but a name the volume can't hold is an error, naming the destination. Exact on every volume type, unknown ones
+  included, at a few calls per candidate and none otherwise.
+- **The rule** (`ExtractionSettings.duplicates`, `DuplicatePolicy`; the default `.keepLast`): `.keepFirst` drops the
+  later entry (contents released, counted done in the progress and in `ExtractionReport.duplicatesDropped`);
+  `.keepLast` replaces the earlier; `.fail` fails the later without stopping (`failWithoutStopping`: listed, and thrown
+  once everything else is extracted when `stopsOnFirstFailure` is on). Directories merge under every rule, with one
+  directory fix per folded path (the first listing's, the last's under `.keepLast`). A directory never replaces a file
+  and a file never replaces a directory (the later is dropped or fails); an entry beneath a path a file or link claims
+  is the directory that path would need (`ensureDirectory` checks the claim before `mkdir`); under `.keepLast` a
+  directory replaces a symbolic link (not a special file). An entry whose plan fails after it replaced another (its
+  `mkdir` or `create`) leaves the claim vacant: passed over, so the next entry there neither drops nor replaces again.
+- **Replacing** (`displace`): a queued file is superseded (its writer skips it); one under way, or done, is waited for
+  by the later file's writer and then set aside through its own spelling (exFAT finds a case-folded name, and FAT a
+  decomposed one, only through the spelling that made it): renamed into the probe directory (`rN`, locking flags
+  cleared if the rename needs it) and unlinked (on another volume, `EXDEV`: unlinked where it is; one kept hidden for
+  the names linked to it can't go there, and the later entry fails with `EXDEV`: a mount point inside the destination
+  holding a replaced hard-link target, left as it is). `.replace` of an
+  earlier extraction's item (`existingItems`) unlinks through the other normalizations too where the entry's spelling
+  finds it but can't unlink it (exFAT). Only the extraction's own item is set aside (its job ended `made`),
+  whatever `existingItems` says. A link, hard link, or special file is struck from the post-pass lists. A later link
+  or special file that replaces a file sets it aside after the writers (`setAsideReplaced`, before the hard-link
+  pass); a large file the planner opens waits in the planner, before its `create`. Whatever a replaced or dropped
+  entry carried goes with it: its deferred record, attachments given by path (struck through a chain on the claim;
+  `._NAME` right after a dropped or refused entry goes with it too), its directory fix.
+- **Hard links.** A dropped or replaced file that other names link to (planned `hardLinked`, or named by a tar link by
+  path; dropped for its own name or for its parent's) is still written, under a hidden name in the probe directory
+  (`hN`), and its links (planned, and planned later
+  through its token: `redirects`; and by path, resolved after the replacement) are made from there; its deferred
+  metadata goes there too. The hidden name goes with the probe directory, after the links and copies are made: unlinked
+  first, a lock or a deny-delete ACL lifted through a descriptor and put back on the inode the links share. A tar link
+  by path to an entry dropped or refused (kept as a `.dropped` claim, which no other lookup sees) goes with it; one to
+  a symbolic link is made after the symbolic links and links the link itself (another symbolic link where the volume
+  refuses hard links). A link by path to a name resolves to the entry the volume
+  says is there now (the survivor), and a link to a link to its file.
+- **Clients' answers.** `Planner.claim(at:)` says what's planned at a path (kind, modification time), folded and
+  confirmed the same way, for a client's own decisions (NativeZip's `-n`, `-f`, `-u`); `reserveSymbolicLink` and
+  `fillSymbolicLink` claim a link's path in archive order when its target comes later (Native7z). The planner counts the
+  archive's top-level names as planned (`TopLevelNames`: first components, exact bytes, the root entry left out,
+  dropped duplicates included) for `publishUnwrapped(as:topLevel:)`.
+
+**Job states** (`JobStates`, `.keepLast` only): every file job (and large file) has a sequence number and one byte of
+state (queued, started, made, unmade, superseded; a waited bit on top) in chunks of 16,384 allocated as jobs are pushed,
+through a chunk directory allocated once (zeroed pages) and never moved. A writer starts a job with a
+compare-and-exchange from queued (superseded: skipped, counted done, `unmade` stored) and ends it with an exchange to
+`made` or `unmade`; if the old value has the waited bit, it takes the lock and resumes the job's waiters. A waiter
+takes the lock, sets the waited bit by compare-and-exchange (returning at once if the job is done), and appends its
+continuation before unlocking: no lost wake-up. Waits are outside any file-system permit; jobs are popped in push
+order, so the job waited for was popped earlier and a writer has it or is done with it. Jobs skipped after a stop
+store their end too, and a stop (a failure, cancellation) resumes every waiter (`ExtractionContext.fail`), so a
+replacement never outlives its extraction. A file planned while a large file is still open can't replace it (its
+pieces come later): it fails (a link or special file can: it sets the file aside after the writers).
+
+## 7. Concurrency rules followed
 
 - Internal async functions `nonisolated(nonsending)`; the entry point `@concurrent`.
 - Waits are `Mutex` state plus a continuation, taken synchronously under the lock when nothing has to wait, checked
@@ -257,7 +403,7 @@ added to as a client learns them (`addExpected`: NativeZip's extractor, an archi
 - Settings are `ExtractionSettings` (it was `ExtractionOptions`, which NativeZip's public options type shares a name
   with).
 
-## 7. Counting calls
+## 8. Counting calls
 
 Every file system call goes through `Sys` (`Syscalls.swift`). With the `SyscallCounting` trait each wrapper adds one to
 an atomic per kind; without it (the default) the wrappers are the calls. `SyscallCounter` reads them; the
@@ -269,7 +415,7 @@ it sets, for the task that sets it and the tasks it starts) and record every des
 Release builds compile none of it. Tests reach the paths a working volume rarely takes (a refused quarantine, a full
 disk, a failed link) and check `doubleCloses` and `leftOpen` are empty.
 
-## 8. Descriptor lifetimes
+## 9. Descriptor lifetimes
 
 A descriptor is closed where the code decides its use ends, never whenever its owner happens to be destroyed: the
 extraction's descriptors when Disk's last pass returns, a file's after its last write, a client's destination when the

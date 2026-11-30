@@ -8,7 +8,11 @@ import Synchronization
 /// Directories are made at once (each file's parent exists before the file is queued; parents an archive doesn't list
 /// are made too). Files are queued for the writers. Links, special files, extended attributes, ACLs, and directories'
 /// final metadata are recorded and made after the writers. Paths, link targets, and blobs are copied into one arena,
-/// and the write queue copies each file's path into its own ring: nothing is allocated per entry.
+/// and the write queue copies each file's path into its own ring: nothing is allocated per entry (an ASCII path's
+/// claim included; a non-ASCII one's folding allocates).
+///
+/// Every planned path is claimed (``ExtractionSettings/duplicates``): an entry that's the same item as an earlier one
+/// on the destination's volume is dropped, replaces it, or fails, by the policy.
 ///
 /// Every method checks first whether the extraction has stopped (a failure, cancellation) and throws its error if so.
 /// With ``ExtractionSettings/stopsOnFirstFailure`` off, an entry that fails is recorded and the method returns
@@ -42,23 +46,84 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     // The large file being planned.
     private var largeFile = -1
     private var largePiece = 0
+    /// Where its next piece starts.
+    private var largeNext = 0
     private var largeBridge = Bridge<Source.Contents>()
     /// Bytes of the bridge's pieces that have no job.
     private var largeBridgedBytes = 0
 
+    // Duplicates.
+    let policy: DuplicatePolicy
+    private var claims = ClaimTable()
+    /// A non-ASCII name's folded bytes.
+    private var foldScratch: NameFold.Scratch?
+    /// What a directory made on the way to the current entry collided with: `parent()` throws its error, and the entry
+    /// is dropped or refused (``entryFailed(_:tag:count:bytes:attachments:)``).
+    private var collision: Collision?
+    /// The claim the last `ensureDirectory` made or merged into.
+    private var lastDirectoryClaim = -1
+    /// Whether an entry listed the archive's root, and its fix (or -1).
+    private var rootListed = false
+    private var rootFix = -1
+    /// The last entry dropped as a duplicate: its path in the arena (attachments by path for it are dropped too).
+    private var lastDropped = (start: -1, count: 0)
+    /// Hard-link targets moved to hidden names (a superseded file other names link to): arena offset to arena offset.
+    private var redirects: [Int: Int] = [:]
+    /// Earlier items later entries set aside (``DuplicatePolicy/keepLast``): a few per archive at most.
+    var asides: [PendingAside] = []
+    /// Two paths for a job: its own and the earlier item's it sets aside.
+    private var twoPaths: RawStorage?
+    /// The archive's top-level names.
+    var topLevel = TopLevelNames()
+    /// Whether the directory pass ran to its end (else directories that were there get their modes back without it).
+    var directoriesDone = false
+
+    private enum Collision {
+        /// Dropped (``DuplicatePolicy/keepFirst``).
+        case drop
+        /// Failed without stopping.
+        case refuse(DiskError)
+    }
+
+    /// What the claims say about an entry.
+    private enum Decision {
+        /// No earlier entry is the same item: claim it.
+        case claim
+        /// Directories, merged: the earlier's claim.
+        case merge(Int)
+        case drop
+        case refuse(DiskError)
+        /// The entry replaces the earlier one (``DuplicatePolicy/keepLast``): its claim.
+        case replace(Int)
+    }
+
     struct LinkRecord {
         var path: Int
         var count: Int
+        /// The target in the arena, or -1 while a reserved link has none (``Planner/fillSymbolicLink(_:target:)``).
         var target: Int
         var metadata: EntryMetadata
         var deferred: Int
         var tag: Int
+        /// Replaced by a later entry: not made.
+        var struck = false
+        /// An earlier item to set aside before it's made, after the writers (an index in `asides`), or -1.
+        var aside = -1
+        /// Struck because its target failed (``Planner/fillSymbolicLink(_:target:)``): what it replaced is still set
+        /// aside (it was counted replaced).
+        var targetFailed = false
     }
 
     struct HardLinkRecord {
         var path: Int
         var target: Int
         var tag: Int
+        var struck = false
+        var aside = -1
+        /// Its target is a symbolic link (a tar link to one): made after the symbolic links, linking the link itself.
+        var toLink = false
+        /// The target file's slot in ``FileIdentities`` (checked before a refused link is copied), or -1.
+        var targetIdentity = -1
     }
 
     struct SpecialRecord {
@@ -67,6 +132,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var kind: SpecialFileKind
         var metadata: EntryMetadata
         var tag: Int
+        var struck = false
+        var aside = -1
     }
 
     struct DeferredEntry {
@@ -78,6 +145,17 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var extendedAttributes = 0..<0
         var accessControlList = 0..<0
         var tag: Int
+        /// Only attachments, for an entry planned earlier without them (``addAttachments(attributes:accessControlList:toPath:tag:)``):
+        /// its mode, times, and flags are left as its writer set them.
+        var attachmentsOnly = false
+        /// Its entry was dropped or replaced: not applied.
+        var struck = false
+        /// The attachments-by-path record before this one for the same claim, or -1.
+        var previous = -1
+        /// The file's slot in ``FileIdentities``, or -1 (attachments by path to a file planned without them).
+        var identity = -1
+        /// Attachments by path: the path (in the arena) of the file planned there, for the links made to it; or -1.
+        var file = -1
     }
 
     struct DirectoryFix {
@@ -93,6 +171,11 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var setsMode = false
         /// A parent the archive didn't list, made on the way to an entry: it gets the quarantine, nothing else.
         var quarantineOnly = false
+        /// A later listing of the same directory replaced it (``DuplicatePolicy/keepLast``).
+        var struck = false
+        /// A directory that was there, lent its owner's permissions (0700) for its contents: its mode is put back, and
+        /// nothing else (it isn't the extraction's).
+        var restoresMode: mode_t?
     }
 
     init(_ context: ExtractionContext<Source>) {
@@ -101,6 +184,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         root = context.destination.root
         directories = DirectoryTable()
         progress = context.options.progress?.slot(0)
+        policy = context.options.duplicates
         arena.reserveCapacity(1 << 16)
     }
 
@@ -112,13 +196,72 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         if context.isStopped, let failure = context.stoppingDiskFailure { throw failure }
     }
 
-    /// An entry failed: stops (throws) or records it, by the options.
-    private func entryFailed(_ error: DiskError, tag: Int) throws(DiskError) {
+    /// An entry failed: stops (throws) or records it, by the options. An entry whose parent collided with an earlier
+    /// entry (``collision``) is dropped or refused instead, as the policy says.
+    ///
+    /// - Parameters:
+    ///   - count: The entry's path length (the path buffer).
+    ///   - bytes: Its contents' size, for the progress of a dropped or refused entry.
+    ///   - attachments: Whether the entry was planned with attachments: the token returned takes them (and ignores
+    ///     them).
+    /// - Returns: A token for a dropped or refused entry's attachments, or ``EntryToken/none``.
+    @discardableResult
+    private mutating func entryFailed(_ error: DiskError, tag: Int, count: Int = 0, bytes: Int = 0, attachments: Bool = false) throws(DiskError) -> EntryToken {
+        if let collision {
+            self.collision = nil
+            switch collision {
+            case .drop: return dropped(count, bytes: bytes, attachments: attachments)
+            case let .refuse(error): return refused(error, count: count, tag: tag, bytes: bytes, attachments: attachments)
+            }
+        }
         if context.options.stopsOnFirstFailure {
             context.fail(.disk(error), path: currentPath, tag: tag)
             throw error
         }
         context.fail(.disk(error), path: currentPath, tag: tag)
+        return .none
+    }
+
+    /// The current entry is dropped as a duplicate: counted (and done, in the progress).
+    private mutating func dropped(_ count: Int, bytes: Int, attachments: Bool, countsProgress: Bool = true) -> EntryToken {
+        report.duplicatesDropped += 1
+        if countsProgress { progress?.add(entries: 1, bytes: bytes) }
+        if count > 0 {
+            lastDropped = (storePath(count), count)
+            claimDropped(count, start: lastDropped.start)
+        }
+        return attachments ? ignoredAttachments() : .none
+    }
+
+    /// The current entry fails without stopping the extraction (done, in the progress). Its attachments by path that
+    /// follow go with it, as a dropped entry's do.
+    private mutating func refused(_ error: DiskError, count: Int, tag: Int, bytes: Int, attachments: Bool, countsProgress: Bool = true) -> EntryToken {
+        context.failWithoutStopping(.disk(error), path: currentPath, tag: tag)
+        if countsProgress { progress?.add(entries: 1, bytes: bytes) }
+        if count > 0 {
+            lastDropped = (storePath(count), count)
+            claimDropped(count, start: lastDropped.start)
+        }
+        return attachments ? ignoredAttachments() : .none
+    }
+
+    /// A file planned `hardLinked` whose parent collided (``collision``): dropped or refused as the policy says, but
+    /// written under a hidden name (its links made from there), so its progress comes from its writer. `false` if no
+    /// collision is pending (the error is the entry's own).
+    private mutating func hiddenAfterCollision(_ count: Int, tag: Int, bytes: Int) -> Bool {
+        guard let collision else { return false }
+        self.collision = nil
+        switch collision {
+        case .drop: _ = dropped(count, bytes: bytes, attachments: false, countsProgress: false)
+        case let .refuse(error): _ = refused(error, count: count, tag: tag, bytes: bytes, attachments: false, countsProgress: false)
+        }
+        return true
+    }
+
+    /// A token whose attachments go nowhere (a struck record): for an entry that won't be made.
+    private mutating func ignoredAttachments() -> EntryToken {
+        deferred.append(DeferredEntry(kind: .file, path: 0, count: 0, metadata: EntryMetadata(), tag: -1, struck: true))
+        return EntryToken(deferred: deferred.count - 1, path: -1)
     }
 
     // Unsafe (both properties below): the path buffer as a C string, which `PathRef` measures (`strlen`); `currentRef`
@@ -144,6 +287,18 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         // Unsafe: stores the NUL after the path. Safe: offset `count`, at most `PATH_MAX - 1`, within the buffer.
         unsafe path.base.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
         return count
+    }
+
+    /// Counts the entry's first component among the archive's top-level names (the root entry left out).
+    @inline(__always)
+    private mutating func noteTopLevel(_ count: Int) {
+        guard count > 0, !topLevel.hasOthers else { return }
+        let bytes = Self.prefix(path, count)
+        var end = 0
+        while end < count, bytes.load(fromByteOffset: end, as: UInt8.self) != 0x2F {
+            end += 1
+        }
+        topLevel.add(bytes.extracting(0..<end))
     }
 
     /// The first `count` bytes of `storage` (the path buffer or the last parent's), borrowing the storage, not the
@@ -197,7 +352,9 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         return resolved >= 0 ? (resolved, slash + 1) : (root, 0)
     }
 
-    /// Makes (or checks) the directory whose path is the first `count` bytes of the path buffer, and its parents.
+    /// Makes (or checks) the directory whose path is the first `count` bytes of the path buffer, and its parents. Its
+    /// claim is checked first (only here, on a `DirectoryTable` miss): a file, link, or special file planned at that
+    /// path stops it (``collision``), unless the policy replaces it.
     ///
     /// - Parameter listed: Whether the archive lists the directory (``directory(_:metadata:attachments:tag:)`` records
     ///   what it gets at the end). A parent made on the way to an entry isn't listed: if this call makes it, it gets
@@ -211,10 +368,40 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         unsafe path.base.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
         defer { unsafe path.base.storeBytes(of: saved, toByteOffset: count, as: UInt8.self) }
         let (directory, leaf) = try parent(count)
+        let hash = fold(count)
+        var merged = -1
+        var replacing = -1
+        switch try decide(findClaim(count, hash: hash), later: .directory, count: count) {
+        case .claim: break
+        case let .merge(index): merged = index
+        case .drop:
+            collision = .drop
+            throw .notADirectory(currentPath)
+        case let .refuse(error):
+            collision = .refuse(error)
+            throw error
+        case let .replace(index):
+            // A symbolic link or special file (made after the writers: nothing there yet), struck. One that was to set a
+            // file aside first stands for that file, which a directory doesn't replace.
+            if pendingAside(of: index) {
+                collision = .refuse(.notADirectory(currentPath))
+                throw .notADirectory(currentPath)
+            }
+            _ = try displace(index)
+            replacing = index
+        }
         // Unsafe: the name's C string in the path buffer. Safe: `leaf` is within the prefix, NUL-terminated above.
         let name = unsafe path.base.advanced(by: leaf).assumingMemoryBound(to: CChar.self)
-        // Unsafe: passes it on. Safe: valid for the call (the buffer is the planner's).
-        let made = try unsafe destination.makeDirectory(directory, name, mode: mode, path: currentRef)
+        let outcome: Destination.DirectoryOutcome
+        do throws(DiskError) {
+            // Unsafe: passes it on. Safe: valid for the call (the buffer is the planner's).
+            outcome = try unsafe destination.makeDirectory(directory, name, mode: mode, path: currentRef)
+        } catch {
+            // The link it replaced is struck and counted: a later entry there finds nothing planned.
+            if replacing >= 0 { claims[replacing].kind = .vacant }
+            throw error
+        }
+        let made = outcome == .made
         madeLastDirectory = made
         var descriptor: Int32 = -1
         if destination.options.directoryResolution == .descriptors {
@@ -224,11 +411,35 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             if descriptor < 0 { descriptor = -1 }
         }
         directories.insert(Self.prefix(path, count), descriptor: descriptor)
+        var stored = -1
+        if merged >= 0 {
+            lastDirectoryClaim = merged
+        } else {
+            stored = storePath(count)
+            let claim = Claim(hash: hash, start: stored, count: count, kind: .directory, index: -1)
+            if replacing >= 0 {
+                claims[replacing] = claim
+                lastDirectoryClaim = replacing
+            } else {
+                lastDirectoryClaim = claims.insert(claim)
+            }
+        }
         if made, !listed, destination.options.quarantine != nil {
             fixes.append(DirectoryFix(
-                path: storePath(count), count: count, descriptor: descriptor, metadata: EntryMetadata(), depth: depth(count),
+                path: stored >= 0 ? stored : storePath(count), count: count, descriptor: descriptor, metadata: EntryMetadata(), depth: depth(count),
                 deferred: -1, tag: -1, quarantineOnly: true
             ))
+        }
+        if case let .lent(mode) = outcome, !listed {
+            // One that was there, read-only (the user's): its mode put back at the end, unless the archive lists it
+            // (then the listing's mode is set, and this fix struck: `directory(_:metadata:attachments:tag:)`).
+            fixes.append(DirectoryFix(
+                path: stored >= 0 ? stored : storePath(count), count: count, descriptor: descriptor, metadata: EntryMetadata(), depth: depth(count),
+                deferred: -1, tag: -1, restoresMode: mode
+            ))
+            if claims[lastDirectoryClaim].flags & Claim.listed == 0, claims[lastDirectoryClaim].index < 0 {
+                claims[lastDirectoryClaim].index = Int32(fixes.count - 1)
+            }
         }
         return descriptor
     }
@@ -243,10 +454,242 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         return slashes + (count > 0 ? 1 : 0)
     }
 
+    // MARK: Claims
+
+    /// The generous fold's hash of the path buffer's first `count` bytes.
+    @inline(__always)
+    private mutating func fold(_ count: Int) -> UInt64 {
+        NameFold.hash(Self.prefix(path, count), scratch: &foldScratch)
+    }
+
+    /// The claim the volume says is the same item as the path buffer's first `count` bytes (NUL-terminated there), or
+    /// -1. Candidates are claims with the same hash; each is confirmed by the volume (`Destination.sameItem`).
+    ///
+    /// - Parameter dropped: Find only entries dropped or refused as duplicates (else they're passed over).
+    private mutating func findClaim(_ count: Int, hash: UInt64, dropped: Bool = false) throws(DiskError) -> Int {
+        var cursor = claims.cursor(hash)
+        while let index = claims.next(hash, &cursor) {
+            let kind = claims[index].kind
+            guard kind != .vacant, (kind == .dropped) == dropped else { continue }
+            if try sameItem(count, as: index) { return index }
+        }
+        return -1
+    }
+
+    /// Claims the current entry (its first `count` bytes in the path buffer, stored at `start`) as dropped or refused.
+    private mutating func claimDropped(_ count: Int, start: Int) {
+        claims.insert(Claim(hash: fold(count), start: start, count: count, kind: .dropped, index: -1))
+    }
+
+    /// Whether claim `index`'s path and the path buffer's first `count` bytes are one item on the volume.
+    private func sameItem(_ count: Int, as index: Int) throws(DiskError) -> Bool {
+        let claim = claims[index]
+        let earlierCount = Int(claim.count)
+        let earlier = arena.span.bytes.extracting(claim.start..<(claim.start + earlierCount))
+        // The same bytes: one item on every volume.
+        if earlierCount == count, earlier.bytesEqual(Self.prefix(path, count)) { return true }
+        let destination = destination, probe = context.probe
+        // Unsafe: the path buffer as a C string. Safe: it holds `count` bytes and a NUL (the caller's contract), and
+        // nothing changes it during the call below.
+        let current = unsafe path.base.assumingMemoryBound(to: CChar.self)
+        // Unsafe (the next two): the earlier path's NUL-terminated copy, and `current`, to `sameItem`. Safe: the copy
+        // is valid inside the body; `current` as above.
+        return try unsafe CString.with(earlier) { earlierPath throws(DiskError) -> Bool in
+            try unsafe destination.sameItem(earlierPath, count: earlierCount, current, count: count, probe: probe)
+        }
+    }
+
+    /// What the policy does with an entry of kind `later` given the claim it collides with (`found`, or -1).
+    private func decide(_ found: Int, later: ClaimKind, count: Int) -> Decision {
+        guard found >= 0 else { return .claim }
+        let earlier = claims[found].kind
+        if earlier == .directory, later == .directory { return .merge(found) }
+        switch policy {
+        case .keepFirst:
+            return .drop
+        case .fail:
+            return .refuse(later == .directory ? .notADirectory(currentPath) : .exists(currentPath))
+        case .keepLast:
+            // A file never replaces a directory, and a directory never replaces a file (a symbolic link, yes: the
+            // plan's rule; a special file isn't a link, so it stays and the directory fails).
+            if earlier == .directory { return .refuse(.exists(currentPath)) }
+            if later == .directory, earlier != .symbolicLink { return .refuse(.notADirectory(currentPath)) }
+            // The large file being planned can't be waited for by a file (its pieces come after this entry); links and
+            // special files set it aside after the writers.
+            if later == .file, earlier == .largeFile, largeFile >= 0, context.largeFiles[largeFile].sequence == Int(claims[found].index) {
+                return .refuse(.exists(currentPath))
+            }
+            return .replace(found)
+        }
+    }
+
+    /// Whether the entry of claim `index` (a link, hard link, or special file) is to set an earlier file aside first.
+    private func pendingAside(of index: Int) -> Bool {
+        let claim = claims[index]
+        let record = Int(claim.index)
+        return switch claim.kind {
+        case .symbolicLink: links[record].aside >= 0
+        case .hardLink: hardLinks[record].aside >= 0
+        case .special: specials[record].aside >= 0
+        default: false
+        }
+    }
+
+    /// Takes the entry of claim `index` out of the plan, for the later entry that replaces it
+    /// (``DuplicatePolicy/keepLast``): a queued file superseded (its writer skips it), one under way to be waited for
+    /// and set aside, a link or special file struck; whatever it carried (its deferred record, attachments by path)
+    /// struck with it. A file other names link to is kept, under a hidden name.
+    ///
+    /// - Returns: What the later entry sets aside before it's made (an index in `asides`), or -1: nothing.
+    private mutating func displace(_ index: Int) throws(DiskError) -> Int {
+        let claim = claims[index]
+        report.duplicatesDropped += 1
+        let inherited: Int
+        switch claim.kind {
+        case .file, .largeFile:
+            let sequence = Int(claim.index)
+            _ = try context.probe.make(in: destination)
+            let hidden = claim.flags & Claim.linked != 0 ? try hide(index) : -1
+            if hidden < 0 {
+                strike(claim)
+                if claim.kind == .file, let states = context.jobStates, states.supersede(sequence) {
+                    // Its writer skips it (counting it done); what it was to set aside first is the later entry's now.
+                    return Int(claim.aside)
+                }
+            }
+            asides.append(PendingAside(after: sequence, hide: hidden, path: claim.start, count: Int(claim.count)))
+            return asides.count - 1
+        case .symbolicLink:
+            let record = Int(claim.index)
+            links[record].struck = true
+            if links[record].deferred >= 0 { deferred[links[record].deferred].struck = true }
+            inherited = links[record].aside
+        case .hardLink:
+            let record = Int(claim.index)
+            hardLinks[record].struck = true
+            inherited = hardLinks[record].aside
+        case .special:
+            let record = Int(claim.index)
+            specials[record].struck = true
+            inherited = specials[record].aside
+        case .directory, .vacant, .dropped:
+            preconditionFailure("a directory isn't replaced, and vacant and dropped claims aren't found")
+        }
+        // A link or special file: struck (done, as far as progress goes); a file it was to set aside first is the later
+        // entry's to set aside now.
+        strike(claim)
+        progress?.add(entries: 1, bytes: 0)
+        return inherited
+    }
+
+    /// Strikes a replaced entry's deferred record and its attachments by path.
+    private mutating func strike(_ claim: Claim) {
+        if claim.deferred >= 0 { deferred[Int(claim.deferred)].struck = true }
+        var record = Int(claim.attachments)
+        while record >= 0 {
+            deferred[record].struck = true
+            record = deferred[record].previous
+        }
+    }
+
+    /// A replaced file that other names link to: kept as a hidden name in the probe directory, its links (planned, and
+    /// planned later through its token) made from there, its deferred metadata and attachments applied there.
+    ///
+    /// - Returns: The hidden name's number.
+    private mutating func hide(_ index: Int) throws(DiskError) -> Int {
+        let number = context.probe.nextHidden()
+        let (offset, count) = storeHiddenPath(number)
+        let from = claims[index].start
+        redirects[from] = offset
+        for link in hardLinks.indices where hardLinks[link].target == from {
+            hardLinks[link].target = offset
+        }
+        // Its metadata and attachments by path go where it goes.
+        if claims[index].deferred >= 0 {
+            deferred[Int(claims[index].deferred)].path = offset
+            deferred[Int(claims[index].deferred)].count = count
+        }
+        var record = Int(claims[index].attachments)
+        while record >= 0 {
+            deferred[record].path = offset
+            deferred[record].count = count
+            record = deferred[record].previous
+        }
+        return number
+    }
+
+    /// Appends the probe directory's hidden name `number` (`PROBE/hN`) to the arena, NUL-terminated: its offset and
+    /// length.
+    private mutating func storeHiddenPath(_ number: Int) -> (offset: Int, count: Int) {
+        let offset = arena.count
+        arena.append(contentsOf: context.probe.name)
+        arena.append(0x2F)
+        // Unsafe: the name's C string, measured and copied. Safe: NUL-terminated, valid inside the body.
+        unsafe ProbeDirectory.withName(0x68, number) { name in
+            let length = unsafe strlen(name)
+            unsafe arena.append(contentsOf: UnsafeRawBufferPointer(start: name, count: length))
+        }
+        let count = arena.count - offset
+        arena.append(0)
+        return (offset, count)
+    }
+
+    /// Puts the probe directory's next hidden name (`PROBE/hN`) in the path buffer, for an entry that's written though
+    /// it's dropped (other names link to it): its length, and where it's made (the probe directory, and the name's
+    /// offset).
+    private mutating func setHiddenPath() throws(DiskError) -> (count: Int, directory: Int32, leaf: Int) {
+        let probe = try context.probe.make(in: destination)
+        let number = context.probe.nextHidden()
+        let name = context.probe.name
+        name.span.bytes.withUnsafeBytes { bytes in
+            // Unsafe: copies the probe directory's name into the path buffer. Safe: a staging name, under 255 bytes,
+            // into the buffer's `PATH_MAX + 1`; valid inside `withUnsafeBytes`.
+            unsafe path.base.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+        }
+        // Unsafe: the slash after it. Safe: within the buffer (as above).
+        unsafe path.base.storeBytes(of: 0x2F, toByteOffset: name.count, as: UInt8.self)
+        // Unsafe: the name's C string (below). Safe: as there.
+        let count = unsafe ProbeDirectory.withName(0x68, number) { hidden in
+            // Unsafe: measures the name and copies it, with its NUL, after the slash. Safe: NUL-terminated, at most 22
+            // bytes, within the buffer after the probe directory's name.
+            let length = unsafe strlen(hidden)
+            unsafe (path.base + name.count + 1).copyMemory(from: hidden, byteCount: length + 1)
+            return name.count + 1 + length
+        }
+        return (count, probe, name.count + 1)
+    }
+
+    /// Where a hard link to the file of claim `index` points: its path, or the hidden name it was moved to.
+    func linkTarget(_ offset: Int) -> Int {
+        redirects.isEmpty ? offset : redirects[offset] ?? offset
+    }
+
+    /// What the extraction has planned at `entry` so far (folded and confirmed by the volume as entries are), or `nil`:
+    /// for a client's own decisions about a later entry (NativeZip's `-n`, `-f`, `-u`, its prompt) before it looks at
+    /// the disk.
+    public mutating func claim(at entry: EntryPath) throws(DiskError) -> PlannedItem? {
+        try checkStopped()
+        let count = setPath(entry)
+        guard count > 0 else { return nil }
+        let found = try findClaim(count, hash: fold(count))
+        guard found >= 0 else { return nil }
+        let claim = claims[found]
+        let kind: PlannedItem.Kind = switch claim.kind {
+        case .directory: .directory
+        case .file, .largeFile: .file
+        case .symbolicLink: .symbolicLink
+        case .hardLink: .hardLink
+        case .special, .vacant, .dropped: .other
+        }
+        return PlannedItem(kind: kind, modification: claim.modification)
+    }
+
     // MARK: Entries
 
     /// Makes a directory (and missing parents) now; its permissions, times, flags, and attachments are applied after
-    /// everything else, deepest first.
+    /// everything else, deepest first. A directory the volume already has from an earlier entry (the same path, or a
+    /// spelling it folds together) merges with it: the first listing's metadata applies (the last's under
+    /// ``DuplicatePolicy/keepLast``).
     ///
     /// - Parameters:
     ///   - entry: Its path in the destination.
@@ -257,28 +700,55 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     public mutating func directory(_ entry: EntryPath, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> EntryToken {
         try checkStopped()
         let count = setPath(entry)
+        noteTopLevel(count)
         let final = destination.finalMode(metadata.mode, default: 0o755)
         var descriptor: Int32 = -1
         // Whether its mode is what `mkdir` made of this entry's: so for a directory this call makes. One that was
         // there, or was made as some entry's parent before the archive listed it, or the destination itself (an
         // entry for the archive's root: a staging directory is 0700), has another mode: it's set at the end.
         var hasItsMode = count > 0
+        var claimIndex = -1
         if count > 0 {
             do throws(DiskError) {
                 if let known = directories.lookup(Self.prefix(path, count)) {
                     descriptor = known
                     hasItsMode = false
+                    claimIndex = try findClaim(count, hash: fold(count))
                 } else {
                     descriptor = try ensureDirectory(count, mode: final & 0o777, listed: true)
                     hasItsMode = madeLastDirectory
+                    claimIndex = lastDirectoryClaim
                 }
             } catch {
-                try entryFailed(error, tag: tag)
-                return .none
+                return try entryFailed(error, tag: tag, count: count, attachments: attachments)
             }
         }
         report.directories += 1
         progress?.add(entries: 1, bytes: 0)
+        // A directory that was there, lent its owner's permissions on the way to an earlier entry: the listing's mode is
+        // set instead of the one it had.
+        if claimIndex >= 0, claims[claimIndex].flags & Claim.listed == 0, claims[claimIndex].index >= 0 {
+            fixes[Int(claims[claimIndex].index)].struck = true
+            claims[claimIndex].index = -1
+        }
+        // One fix per folded path: the first listing's, or under `.keepLast` the last's.
+        let listedBefore = count > 0 ? claimIndex >= 0 && claims[claimIndex].flags & Claim.listed != 0 : rootListed
+        if listedBefore {
+            guard policy == .keepLast else { return attachments ? ignoredAttachments() : .none }
+            let earlierFix = count > 0 ? Int(claims[claimIndex].index) : rootFix
+            if earlierFix >= 0 {
+                fixes[earlierFix].struck = true
+                if fixes[earlierFix].deferred >= 0 { deferred[fixes[earlierFix].deferred].struck = true }
+            }
+        }
+        if claimIndex >= 0 {
+            claims[claimIndex].flags |= Claim.listed
+            claims[claimIndex].index = -1
+            claims[claimIndex].modification = metadata.times.modification
+        } else if count == 0 {
+            rootListed = true
+            rootFix = -1
+        }
         let created = destination.createdMode(final | 0o700)
         let quarantined = destination.options.quarantine != nil && (count > 0 || destination.options.quarantinesDestination)
         let needsFix = !hasItsMode || final != created || !metadata.times.isEmpty || destination.finalFlags(metadata.flags, compressed: false) != 0
@@ -294,6 +764,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             path: stored, count: count, descriptor: descriptor, metadata: metadata, depth: depth(count), deferred: deferredIndex,
             tag: tag, setsMode: !hasItsMode
         ))
+        if claimIndex >= 0 { claims[claimIndex].index = Int32(fixes.count - 1) }
+        if count == 0 { rootFix = fixes.count - 1 }
         return EntryToken(deferred: deferredIndex, path: -1)
     }
 
@@ -325,102 +797,406 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             context.source.release(contents)
             throw error
         }
-        let count = setPath(entry)
-        let resolved: (directory: Int32, leaf: Int)
+        var count = setPath(entry)
+        noteTopLevel(count)
+        let bytes = max(0, size ?? 0)
+        var resolved: (directory: Int32, leaf: Int) = (root, 0)
+        // A dropped or refused file other names link to (its own path, or its parent's, collides) is written under a
+        // hidden name, its links made from there.
+        var hidden = false
         do throws(DiskError) {
             guard count > 0 else { throw .unsafePath("") }
             resolved = try parent(count)
         } catch {
-            context.source.release(contents)
-            try entryFailed(error, tag: tag)
-            return .none
+            guard hardLinked, hiddenAfterCollision(count, tag: tag, bytes: bytes) else {
+                context.source.release(contents)
+                return try entryFailed(error, tag: tag, count: count, bytes: bytes, attachments: attachments)
+            }
+            hidden = true
         }
+        // The claims: dropped, refused, replacing an earlier entry, or new.
+        var hash: UInt64 = 0
+        var replacing = -1
+        var aside = -1
+        do throws(DiskError) {
+            if !hidden { hash = fold(count) }
+            switch hidden ? .claim : try decide(findClaim(count, hash: hash), later: .file, count: count) {
+            case .claim: break
+            case .merge: preconditionFailure("a file doesn't merge")
+            case let .replace(index):
+                aside = try displace(index)
+                replacing = index
+            case .drop:
+                guard hardLinked else {
+                    context.source.release(contents)
+                    return dropped(count, bytes: bytes, attachments: attachments)
+                }
+                _ = dropped(count, bytes: bytes, attachments: false, countsProgress: false)
+                hidden = true
+            case let .refuse(error):
+                guard hardLinked else {
+                    context.source.release(contents)
+                    return refused(error, count: count, tag: tag, bytes: bytes, attachments: attachments)
+                }
+                _ = refused(error, count: count, tag: tag, bytes: bytes, attachments: false, countsProgress: false)
+                hidden = true
+            }
+            if hidden {
+                let place = try setHiddenPath()
+                count = place.count
+                resolved = (place.directory, place.leaf)
+            }
+        } catch {
+            context.source.release(contents)
+            return try entryFailed(error, tag: tag, count: count, bytes: bytes, attachments: attachments)
+        }
+        let stored = storePath(count)
         var token = EntryToken.none
         let defers = attachments || (hardLinked && metadata.flags & Self.lockingFlags != 0)
+        var deferredIndex = -1
+        // A file the deferred pass reopens by path: its writer records what it made (where the volume's inodes are
+        // stable). A hard-link target that isn't deferred records nothing: only a copy for a link the volume refuses
+        // (`EMLINK` on APFS: the target then has 65,535 names) would check it, and a `fstat` a file measured +1%.
+        let identity = defers && destination.identifiesFiles ? context.identities.next() : -1
         if defers || hardLinked {
-            let stored = storePath(count)
-            var deferredIndex = -1
             if defers {
-                deferred.append(DeferredEntry(kind: .file, path: stored, count: count, metadata: metadata, tag: tag))
+                deferred.append(DeferredEntry(kind: .file, path: stored, count: count, metadata: metadata, tag: tag, identity: identity))
                 deferredIndex = deferred.count - 1
             }
-            token = EntryToken(deferred: deferredIndex, path: hardLinked ? stored : -1)
+            token = EntryToken(deferred: deferredIndex, path: hardLinked ? stored : -1, identity: identity)
         }
         var job = WriteJob<Source.Contents>(kind: .file, contents: contents)
+        job.identity = identity
         job.directory = resolved.directory
         job.leaf = resolved.leaf
         job.size = size ?? -1
         job.metadata = metadata
-        job.storage = storage
+        // Plain where the volume can't hold compression (exFAT, FAT): `UF_COMPRESSED` would fail there.
+        job.storage = destination.compresses ? storage : .plain
         job.deferred = defers
         job.tag = tag
-        // Closed only after the plan: the push lands.
-        // Unsafe: a buffer over the path buffer's first `count` bytes, to `push`, across its waits. Safe: the entry's
-        // path (`setPath`), in the planner's own buffer, which nothing changes until `push` returns (the planner is
-        // suspended in this call); the queue copies the bytes into its ring before then.
-        _ = unsafe await context.queue.push(job, path: unsafe UnsafeRawBufferPointer(start: path.base, count: count))
+        if !hidden {
+            if let states = context.jobStates { job.sequence = states.next() }
+            var claim = Claim(hash: hash, start: stored, count: count, kind: .file, index: job.sequence)
+            claim.flags = hardLinked ? Claim.linked : 0
+            claim.deferred = Int32(deferredIndex)
+            claim.aside = Int32(aside)
+            claim.modification = metadata.times.modification
+            if replacing >= 0 { claims[replacing] = claim } else { claims.insert(claim) }
+        }
+        guard aside >= 0 else {
+            // Closed only after the plan: the push lands.
+            // Unsafe: a buffer over the path buffer's first `count` bytes, to `push`, across its waits. Safe: the
+            // entry's path (`setPath`), in the planner's own buffer, which nothing changes until `push` returns (the
+            // planner is suspended in this call); the queue copies the bytes into its ring before then.
+            _ = unsafe await context.queue.push(job, path: unsafe UnsafeRawBufferPointer(start: path.base, count: count))
+            return token
+        }
+        // The earlier item's path goes with the job, after its own and a NUL: its writer sets it aside through it.
+        let earlier = asides[aside]
+        job.after = earlier.after
+        job.hide = earlier.hide
+        job.asidePath = count + 1
+        let paths = twoPaths ?? RawStorage(byteCount: 2 * (Int(PATH_MAX) + 1), alignment: RawStorage.small)
+        twoPaths = paths
+        // Unsafe (the next three): the entry's path, a NUL, and the earlier path into `paths`. Safe: each under
+        // `PATH_MAX` bytes (the arena's copy of an entry's path, `earlier.count` bytes at `earlier.path`), so both and
+        // the NUL fit its `2 * (PATH_MAX + 1)`; the arena isn't changed during the copy.
+        unsafe paths.base.copyMemory(from: path.base, byteCount: count)
+        unsafe paths.base.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
+        arena.withUnsafeBytes { unsafe (paths.base + count + 1).copyMemory(from: $0.baseAddress! + earlier.path, byteCount: earlier.count) }
+        // Unsafe: a buffer over `paths`' first bytes, to `push`, across its waits. Safe: the planner's own storage,
+        // written just above, unchanged until `push` returns (the planner is suspended in this call).
+        _ = unsafe await context.queue.push(job, path: unsafe UnsafeRawBufferPointer(start: paths.base, count: count + 1 + earlier.count))
         return token
+    }
+
+    /// Checks a link's or special file's path (its parent made) against the claims: `nil` if it's dropped or refused
+    /// (done), else the claim it replaces (-1: none), its hash, and what it sets aside first.
+    private mutating func checkRecorded(
+        _ count: Int, kind: ClaimKind, tag: Int, attachments: Bool, token: inout EntryToken, found known: (hash: UInt64, claim: Int)? = nil
+    ) throws(DiskError) -> (replacing: Int, hash: UInt64, aside: Int)? {
+        let hash = known?.hash ?? fold(count)
+        let found = if let known { known.claim } else { try findClaim(count, hash: hash) }
+        switch decide(found, later: kind, count: count) {
+        case .claim: return (-1, hash, -1)
+        case .merge: preconditionFailure("only directories merge")
+        case let .replace(index):
+            return try (index, hash, displace(index))
+        case .drop:
+            token = dropped(count, bytes: 0, attachments: attachments)
+            return nil
+        case let .refuse(error):
+            token = refused(error, count: count, tag: tag, bytes: 0, attachments: attachments)
+            return nil
+        }
     }
 
     /// Records a symbolic link, made after everything else (so nothing is written through it).
     @discardableResult
     public mutating func symbolicLink(_ entry: EntryPath, target: RawSpan, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> EntryToken {
+        let reservation = try reserveSymbolicLink(entry, metadata: metadata, attachments: attachments, tag: tag)
+        try fillSymbolicLink(reservation, target: target)
+        return reservation.entry
+    }
+
+    /// Claims a symbolic link's path now, in archive order, for a link whose target comes later
+    /// (``fillSymbolicLink(_:target:)``; Native7z decodes links' targets after the files around them): it drops,
+    /// replaces, or fails as any entry does here, and a later entry at the same item replaces or loses to it.
+    ///
+    /// A reservation never filled fails when the links are made.
+    public mutating func reserveSymbolicLink(_ entry: EntryPath, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> LinkReservation {
         try checkStopped()
         let count = setPath(entry)
+        noteTopLevel(count)
+        var token = EntryToken.none
+        let checked: (replacing: Int, hash: UInt64, aside: Int)?
         do throws(DiskError) {
             guard count > 0 else { throw .unsafePath("") }
-            guard target.byteCount < Int(PATH_MAX) else { throw .invalidMetadata("a link target of \(target.byteCount) bytes") }
             _ = try parent(count)
+            checked = try checkRecorded(count, kind: .symbolicLink, tag: tag, attachments: attachments, token: &token)
         } catch {
-            try entryFailed(error, tag: tag)
-            return .none
+            return try LinkReservation(record: -1, entry: entryFailed(error, tag: tag, count: count, attachments: attachments))
         }
+        guard let checked else { return LinkReservation(record: -1, entry: token) }
         let stored = storePath(count)
-        let targetOffset = arena.count
-        // Unsafe: appends the closure's raw buffer to the arena. Safe: the target span's own bytes, valid inside
-        // `withUnsafeBytes`; the array copies them before the closure returns.
-        target.withUnsafeBytes { unsafe arena.append(contentsOf: $0) }
-        arena.append(0)
         var deferredIndex = -1
         if attachments {
             deferred.append(DeferredEntry(kind: .link, path: stored, count: count, metadata: metadata, tag: tag))
             deferredIndex = deferred.count - 1
         }
-        links.append(LinkRecord(path: stored, count: count, target: targetOffset, metadata: metadata, deferred: deferredIndex, tag: tag))
-        return EntryToken(deferred: deferredIndex, path: -1)
+        links.append(LinkRecord(path: stored, count: count, target: -1, metadata: metadata, deferred: deferredIndex, tag: tag, aside: checked.aside))
+        var claim = Claim(hash: checked.hash, start: stored, count: count, kind: .symbolicLink, index: links.count - 1)
+        claim.modification = metadata.times.modification
+        let claimIndex: Int
+        if checked.replacing >= 0 {
+            claims[checked.replacing] = claim
+            claimIndex = checked.replacing
+        } else {
+            claimIndex = claims.insert(claim)
+        }
+        return LinkReservation(record: links.count - 1, entry: EntryToken(deferred: deferredIndex, path: -1), claim: claimIndex)
+    }
+
+    /// Gives a reserved symbolic link (``reserveSymbolicLink(_:metadata:attachments:tag:)``) its target. A reservation
+    /// for a link that was dropped or failed takes it and does nothing.
+    public mutating func fillSymbolicLink(_ reservation: LinkReservation, target: RawSpan) throws(DiskError) {
+        try checkStopped()
+        // Dropped, failed, or already replaced by a later entry (which took over what it was to set aside).
+        guard reservation.record >= 0, reservation.record < links.count, !links[reservation.record].struck else { return }
+        guard target.byteCount < Int(PATH_MAX) else {
+            let link = links[reservation.record]
+            links[reservation.record].struck = true
+            links[reservation.record].targetFailed = true
+            // Nothing will be there: a later entry at its path isn't a duplicate (unless a later entry replaced it).
+            let claim = reservation.claim
+            if claim >= 0, claims[claim].kind == .symbolicLink, Int(claims[claim].index) == reservation.record { claims[claim].kind = .vacant }
+            let error = DiskError.invalidMetadata("a link target of \(target.byteCount) bytes")
+            // Unsafe: the link's path, from the arena. Safe: `storePath`'s NUL-terminated copy.
+            let name = arena.withUnsafeBytes { unsafe PathRef(cString: $0.baseAddress!.advanced(by: link.path).assumingMemoryBound(to: CChar.self)).string }
+            context.fail(.disk(error), path: name, tag: link.tag)
+            if context.options.stopsOnFirstFailure { throw error }
+            return
+        }
+        let targetOffset = arena.count
+        // Unsafe: appends the closure's raw buffer to the arena. Safe: the target span's own bytes, valid inside
+        // `withUnsafeBytes`; the array copies them before the closure returns.
+        target.withUnsafeBytes { unsafe arena.append(contentsOf: $0) }
+        arena.append(0)
+        links[reservation.record].target = targetOffset
     }
 
     /// Records another name for a file planned with `hardLinked` (so only files this extraction writes can be linked),
-    /// made after the writers (`linkat` relative to the destination, following no link in either path).
+    /// made after the writers (`linkat` relative to the destination, following no link in either path). A link that's
+    /// the same item as its file is already there.
     public mutating func hardLink(_ entry: EntryPath, to file: EntryToken, tag: Int = 0) throws(DiskError) {
         try checkStopped()
         let count = setPath(entry)
+        noteTopLevel(count)
+        var token = EntryToken.none
+        let checked: (replacing: Int, hash: UInt64, aside: Int)?
         do throws(DiskError) {
             guard count > 0 else { throw .unsafePath("") }
             guard file.path >= 0 else { throw .refused("a hard link to a file not planned as hardLinked: \(currentPath)") }
             _ = try parent(count)
+            // A link at its own file's item: the file is there.
+            let hash = fold(count)
+            let found = try findClaim(count, hash: hash)
+            if found >= 0, claims[found].start == file.path, claims[found].kind == .file || claims[found].kind == .largeFile {
+                progress?.add(entries: 1, bytes: 0)
+                return
+            }
+            checked = try checkRecorded(count, kind: .hardLink, tag: tag, attachments: false, token: &token, found: (hash, found))
         } catch {
-            try entryFailed(error, tag: tag)
+            try entryFailed(error, tag: tag, count: count)
             return
         }
-        hardLinks.append(HardLinkRecord(path: storePath(count), target: file.path, tag: tag))
+        guard let checked else { return }
+        let stored = storePath(count)
+        hardLinks.append(HardLinkRecord(path: stored, target: linkTarget(file.path), tag: tag, aside: checked.aside, targetIdentity: file.identity))
+        let claim = Claim(hash: checked.hash, start: stored, count: count, kind: .hardLink, index: hardLinks.count - 1)
+        if checked.replacing >= 0 { claims[checked.replacing] = claim } else { claims.insert(claim) }
+    }
+
+    /// Adds extended attributes (Disk's blob form) and an ACL to an entry planned earlier without attachments, by its
+    /// path: what an archive's AppleDouble entry after its file carries (`ditto`'s cpio writes `._NAME` after `NAME`).
+    /// Applied after the writers, with the other deferred files' attachments; the entry's mode, times, and flags are
+    /// left as they were made. An entry that isn't there by then (not extracted, or failed) is passed over; one dropped
+    /// as a duplicate just before, or replaced later, takes its attachments with it.
+    public mutating func addAttachments(attributes: RawSpan, accessControlList: RawSpan, toPath entry: EntryPath, tag: Int = 0) throws(DiskError) {
+        try checkStopped()
+        let count = setPath(entry)
+        guard count > 0, attributes.byteCount > 0 || accessControlList.byteCount > 0 else { return }
+        // The entry just dropped: its attachments go with it.
+        if lastDropped.start >= 0, lastDropped.count == count,
+           arena.span.bytes.extracting(lastDropped.start..<(lastDropped.start + count)).bytesEqual(Self.prefix(path, count)) {
+            return
+        }
+        let found = try findClaim(count, hash: fold(count))
+        var record = DeferredEntry(kind: .file, path: storePath(count), count: count, metadata: EntryMetadata(), tag: tag, attachmentsOnly: true)
+        if found >= 0 {
+            // Struck with its entry if that's replaced.
+            record.previous = Int(claims[found].attachments)
+            claims[found].attachments = Int32(deferred.count)
+            // Checked as its entry is: what its writer made (if it recorded that), with the names linked to it.
+            if claims[found].kind == .file || claims[found].kind == .largeFile {
+                record.file = claims[found].start
+                if claims[found].deferred >= 0 { record.identity = deferred[Int(claims[found].deferred)].identity }
+            }
+        }
+        if attributes.byteCount > 0 {
+            let start = arena.count
+            arena.append(copying: attributes)
+            record.extendedAttributes = start..<arena.count
+        }
+        if accessControlList.byteCount > 0 {
+            let start = arena.count
+            arena.append(copying: accessControlList)
+            record.accessControlList = start..<arena.count
+        }
+        deferred.append(record)
+    }
+
+    /// Records another name for the entry at `target`, an earlier entry's path (a tar archive's hard links name their
+    /// target by path, not by a planned file), made after the writers as ``hardLink(_:to:tag:)``'s are: `linkat` within
+    /// the destination, following no link in either path. The target is the entry the volume says is at that path now
+    /// (the survivor of duplicates), and a link to a link links its file. A target the extraction didn't make (or that
+    /// isn't there by then) fails the link, as `tar` fails it.
+    public mutating func hardLink(_ entry: EntryPath, toPath target: EntryPath, tag: Int = 0) throws(DiskError) {
+        try checkStopped()
+        let targetCount = setPath(target)
+        guard targetCount > 0 else {
+            // The failure names the link.
+            let count = setPath(entry)
+            try entryFailed(.unsafePath(""), tag: tag, count: count)
+            return
+        }
+        // A link to itself: the file is already there (bsdtar leaves it).
+        if entry.bytes.bytesEqual(target.bytes) {
+            progress?.add(entries: 1, bytes: 0)
+            return
+        }
+        let targetClaim: Int
+        let targetOffset: Int
+        // The target was dropped or refused as a duplicate (or beneath one): its name, for the link's failure.
+        var droppedTarget: String?
+        do throws(DiskError) {
+            let hash = fold(targetCount)
+            targetClaim = try findClaim(targetCount, hash: hash)
+            if targetClaim < 0, try findClaim(targetCount, hash: hash, dropped: true) >= 0 { droppedTarget = currentPath }
+        } catch {
+            let count = setPath(entry)
+            try entryFailed(error, tag: tag, count: count)
+            return
+        }
+        // A link to a symbolic link links the link itself (bsdtar's), so it's made after the symbolic links.
+        var toLink = false
+        // The target file's slot, if it was planned deferred (a copy, where the volume refuses the link, checks it).
+        var targetIdentity = -1
+        if targetClaim >= 0 {
+            let claim = claims[targetClaim]
+            switch claim.kind {
+            case .file, .largeFile:
+                claims[targetClaim].flags |= Claim.linked
+                targetOffset = linkTarget(claim.start)
+                if claim.deferred >= 0 { targetIdentity = deferred[Int(claim.deferred)].identity }
+            case .hardLink:
+                // A chain's first file (the pass makes links in any order).
+                targetOffset = hardLinks[Int(claim.index)].target
+                toLink = hardLinks[Int(claim.index)].toLink
+                targetIdentity = hardLinks[Int(claim.index)].targetIdentity
+            case .symbolicLink:
+                targetOffset = claim.start
+                toLink = true
+            default:
+                targetOffset = claim.start
+            }
+        } else {
+            targetOffset = storePath(targetCount)
+        }
+        let count = setPath(entry)
+        noteTopLevel(count)
+        if let droppedTarget {
+            // Nothing is extracted at the target: the link goes with it (as dropped, or failing without stopping).
+            if policy == .keepFirst {
+                _ = dropped(count, bytes: 0, attachments: false)
+            } else {
+                _ = refused(.refused("a hard link to \(droppedTarget), which isn't extracted"), count: count, tag: tag, bytes: 0, attachments: false)
+            }
+            return
+        }
+        var token = EntryToken.none
+        let checked: (replacing: Int, hash: UInt64, aside: Int)?
+        do throws(DiskError) {
+            guard count > 0 else { throw .unsafePath("") }
+            _ = try parent(count)
+            // The link is its target's item (a name the volume folds together with it): already there.
+            let hash = fold(count)
+            let found = try findClaim(count, hash: hash)
+            if found >= 0, found == targetClaim {
+                progress?.add(entries: 1, bytes: 0)
+                return
+            }
+            checked = try checkRecorded(count, kind: .hardLink, tag: tag, attachments: false, token: &token, found: (hash, found))
+        } catch {
+            try entryFailed(error, tag: tag, count: count)
+            return
+        }
+        guard let checked else { return }
+        let stored = storePath(count)
+        // Resolved again: replacing an entry (above) may have moved the target to a hidden name (`t/a`, `t/b` → `t/a`,
+        // then `t/A` → `t/b`: `A` replaces `a`, which `b` links to).
+        hardLinks.append(HardLinkRecord(
+            path: stored, target: linkTarget(targetOffset), tag: tag, aside: checked.aside, toLink: toLink, targetIdentity: targetIdentity
+        ))
+        let claim = Claim(hash: checked.hash, start: stored, count: count, kind: .hardLink, index: hardLinks.count - 1)
+        if checked.replacing >= 0 { claims[checked.replacing] = claim } else { claims.insert(claim) }
     }
 
     /// Records a FIFO or device, made after the writers (devices: as root, with ``DestinationOptions/allowsDevices``).
     public mutating func specialFile(_ entry: EntryPath, _ kind: SpecialFileKind, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
         try checkStopped()
         let count = setPath(entry)
+        noteTopLevel(count)
+        var token = EntryToken.none
+        let checked: (replacing: Int, hash: UInt64, aside: Int)?
         do throws(DiskError) {
             guard count > 0 else { throw .unsafePath("") }
             if case .fifo = kind {} else if !destination.options.allowsDevices {
                 throw .refused("a device: \(currentPath)")
             }
             _ = try parent(count)
+            checked = try checkRecorded(count, kind: .special, tag: tag, attachments: false, token: &token)
         } catch {
-            try entryFailed(error, tag: tag)
+            try entryFailed(error, tag: tag, count: count)
             return
         }
-        specials.append(SpecialRecord(path: storePath(count), count: count, kind: kind, metadata: metadata, tag: tag))
+        guard let checked else { return }
+        let stored = storePath(count)
+        specials.append(SpecialRecord(path: stored, count: count, kind: kind, metadata: metadata, tag: tag, aside: checked.aside))
+        var claim = Claim(hash: checked.hash, start: stored, count: count, kind: .special, index: specials.count - 1)
+        claim.modification = metadata.times.modification
+        if checked.replacing >= 0 { claims[checked.replacing] = claim } else { claims.insert(claim) }
     }
 
     /// Adds extended attributes (an `XAT` blob, ``ExtendedAttributeBlob``) to an entry planned with `attachments`.
@@ -438,6 +1214,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         try checkStopped()
         guard entry.deferred >= 0, entry.deferred < deferred.count else { throw .refused("attachments for an entry planned without them") }
         let index = entry.deferred
+        // A dropped or replaced entry's: nothing to keep.
+        if deferred[index].struck { return }
         var range = isACL ? deferred[index].accessControlList : deferred[index].extendedAttributes
         if !range.isEmpty, !(lastBlob.entry == index && lastBlob.isACL == isACL && lastBlob.end == arena.count) {
             // Not contiguous with the earlier part: move that to the end first (blobs are self-delimiting entries).
@@ -459,7 +1237,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
 
     /// Opens a file whose contents come in pieces (``piece(_:of:at:count:)``), in order, as they arrive: each piece is a
     /// job, so pieces are written (and compressed, in parallel) while later ones are still coming. Suspends while all
-    /// large-file slots (`ExtractionSettings.largeFileSlots`, 128) are in use.
+    /// large-file slots (`ExtractionSettings.largeFileSlots`, 128) are in use, and, when it replaces an earlier file
+    /// still being written (``DuplicatePolicy/keepLast``), until that's done.
     ///
     /// - Parameters:
     ///   - entry: Its path in the destination.
@@ -478,32 +1257,97 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ) async throws(DiskError) -> LargeFileToken where Source: PieceSource {
         try checkStopped()
         precondition(largeFile < 0, "a large file is already open")
-        let count = setPath(entry)
-        let resolved: (directory: Int32, leaf: Int)
+        var count = setPath(entry)
+        noteTopLevel(count)
+        let bytes = size == LargeFileToken.unknownSize ? 0 : size
+        var resolved: (directory: Int32, leaf: Int) = (root, 0)
+        // As for `file`: written under a hidden name if its parent collides and other names link to it.
+        var hidden = false
         do throws(DiskError) {
             guard count > 0 else { throw .unsafePath("") }
             resolved = try parent(count)
         } catch {
-            try entryFailed(error, tag: tag)
-            return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: .none)
+            guard hardLinked, hiddenAfterCollision(count, tag: tag, bytes: bytes) else {
+                let token = try entryFailed(error, tag: tag, count: count, bytes: bytes, attachments: attachments)
+                return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: token)
+            }
+            hidden = true
         }
+        var hash: UInt64 = 0
+        var replacing = -1
+        do throws(DiskError) {
+            if !hidden { hash = fold(count) }
+            switch hidden ? .claim : try decide(findClaim(count, hash: hash), later: .largeFile, count: count) {
+            case .claim: break
+            case .merge: preconditionFailure("a file doesn't merge")
+            case let .replace(index):
+                let aside = try displace(index)
+                replacing = index
+                if aside >= 0 {
+                    // The earlier file is under way: waited for here, outside any permit, then set aside through its
+                    // own spelling.
+                    let earlier = asides[aside]
+                    switch await context.jobStates?.wait(earlier.after) ?? .made {
+                    case .stopped:
+                        try checkStopped()
+                        throw .stopped
+                    case .made:
+                        let destination = destination, probe = context.probe, current = currentRef
+                        // Unsafe: the earlier path's NUL-terminated copy, and this entry's path (for messages), to
+                        // `setAside`. Safe: the copy is valid inside the body; the path buffer holds this entry's path,
+                        // unchanged during the call.
+                        try unsafe CString.with(arena.span.bytes.extracting(earlier.path..<(earlier.path + earlier.count))) { name throws(DiskError) in
+                            try unsafe destination.setAside(destination.root, name, sequence: earlier.after, hidden: earlier.hide, probe: probe, path: current)
+                        }
+                    case .unmade:
+                        break
+                    }
+                }
+            case .drop:
+                guard hardLinked else {
+                    let token = dropped(count, bytes: bytes, attachments: attachments)
+                    return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: token)
+                }
+                _ = dropped(count, bytes: bytes, attachments: false, countsProgress: false)
+                hidden = true
+            case let .refuse(error):
+                guard hardLinked else {
+                    let token = refused(error, count: count, tag: tag, bytes: bytes, attachments: attachments)
+                    return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: token)
+                }
+                _ = refused(error, count: count, tag: tag, bytes: bytes, attachments: false, countsProgress: false)
+                hidden = true
+            }
+            if hidden {
+                let place = try setHiddenPath()
+                count = place.count
+                resolved = (place.directory, place.leaf)
+            }
+        } catch {
+            // Stopped while it waited: the extraction's failure, not this entry's.
+            try checkStopped()
+            let token = try entryFailed(error, tag: tag, count: count, bytes: bytes, attachments: attachments)
+            return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: token)
+        }
+        let stored = storePath(count)
         var token = EntryToken.none
         let defers = attachments || (hardLinked && metadata.flags & Self.lockingFlags != 0)
+        var deferredIndex = -1
+        let identity = defers && destination.identifiesFiles ? context.identities.next() : -1
         if defers || hardLinked {
-            let stored = storePath(count)
-            var deferredIndex = -1
             if defers {
-                deferred.append(DeferredEntry(kind: .file, path: stored, count: count, metadata: metadata, tag: tag))
+                deferred.append(DeferredEntry(kind: .file, path: stored, count: count, metadata: metadata, tag: tag, identity: identity))
                 deferredIndex = deferred.count - 1
             }
-            token = EntryToken(deferred: deferredIndex, path: hardLinked ? stored : -1)
+            token = EntryToken(deferred: deferredIndex, path: hardLinked ? stored : -1, identity: identity)
         }
         // `nil` only from a closed pool, and this one is never closed.
         guard let index = await context.freeLargeFiles.acquire() else { preconditionFailure("the large-file slots were closed") }
         let state = context.largeFiles.make(index)
         // Unsafe: copies the path and its NUL from the path buffer into the slot's path storage. Safe: `count + 1`
-        // bytes, at most `PATH_MAX`, which `setPath` wrote (nothing has changed them since); the slot's storage is
-        // `PATH_MAX + 1` bytes, and no writer reads it now: the planner holds `index`, and no job names it yet.
+        // bytes, at most `PATH_MAX`, which `setPath` (or `setHiddenPath`) wrote (nothing has changed them since); the
+        // slot's storage is `PATH_MAX + 1` bytes, and no writer reads it now: the planner holds `index`, and no job
+        // names it yet.
         unsafe state.path.base.copyMemory(from: path.base, byteCount: count + 1)
         state.pathCount = count
         state.directory = resolved.directory
@@ -513,16 +1357,18 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         state.mode = destination.finalMode(metadata.mode, default: 0o644)
         state.deferred = defers
         state.tag = tag
-        state.chunkCount = (size + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
+        state.sequence = -1
+        state.chunkCount = size == LargeFileToken.unknownSize ? 0 : (size + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
         state.policy = nil
-        // Fork offsets are 32-bit; pieces must be big enough for a chunk's pieces to fit a bridge.
-        if case let .compressed(policy) = storage, size < 1 << 31, minimumPieceSize * (Bridge<Source.Contents>.capacity - 1) >= Decmpfs.chunkSize,
+        // Fork offsets are 32-bit (`Decmpfs.forkFits`); pieces must be big enough for a chunk's pieces to fit a bridge.
+        // (A streamed file's unknown size is past the limit: plain.)
+        if case let .compressed(policy) = storage, destination.compresses, Decmpfs.forkFits(size: size), minimumPieceSize * (Bridge<Source.Contents>.capacity - 1) >= Decmpfs.chunkSize,
            policy.codec.types.fork != 0, !policy.skips(size: size, first: first.extracting(first: min(8, first.byteCount))) {
             state.policy = policy
         }
         state.resetTurns(forkOffset: (state.chunkCount + 1) * 4)
         state.outstanding.store(1, ordering: .relaxed)
-        // Opened here, so pieces can be written in any order.
+        // Opened here, so no piece's writer waits for the file to exist.
         // Unsafe: a C string from `leaf` bytes into the slot's path. Safe: the path copied above, NUL-terminated;
         // `leaf` is where its last component starts (`parent`), before the NUL; bytes are `CChar`-compatible.
         let name = unsafe state.path.base.advanced(by: resolved.leaf).assumingMemoryBound(to: CChar.self)
@@ -531,29 +1377,86 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             // extraction and isn't changed during the call; `createFile` doesn't keep it.
             let descriptor = try unsafe destination.createFile(resolved.directory, name, mode: destination.creationMode(state.mode), path: state.pathRef)
             guard descriptor >= 0 else { throw .exists(currentPath) }
+            if identity >= 0 {
+                var info = stat()
+                if Sys.fstat(descriptor, &info) == 0 { context.identities.record(identity, info) }
+            }
             state.file.adopt(OwnedDescriptor(adopting: descriptor, kind: .largeFile))
         } catch {
             context.freeLargeFiles.release(index)
-            try entryFailed(error, tag: tag)
-            return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: .none)
+            if deferredIndex >= 0 { deferred[deferredIndex].struck = true }
+            // What it replaced is out of the plan and counted: a later entry there finds nothing planned.
+            if replacing >= 0 { claims[replacing].kind = .vacant }
+            let token = try entryFailed(error, tag: tag)
+            return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: token)
+        }
+        if !hidden {
+            // Under way from here: a later entry at this item waits for it.
+            if let states = context.jobStates {
+                state.sequence = states.next()
+                states.markStarted(state.sequence)
+            }
+            var claim = Claim(hash: hash, start: stored, count: count, kind: .largeFile, index: state.sequence)
+            claim.flags = hardLinked ? Claim.linked : 0
+            claim.deferred = Int32(deferredIndex)
+            claim.modification = metadata.times.modification
+            if replacing >= 0 { claims[replacing] = claim } else { claims.insert(claim) }
         }
         largeFile = index
         largePiece = 0
+        largeNext = 0
         largeBridge = Bridge()
         largeBridgedBytes = 0
         return LargeFileToken(slot: index, size: size, isCompressed: state.policy != nil, entry: token)
     }
 
+    /// Opens a file whose size isn't known until its last piece (a single compressed stream's output): pieces come in
+    /// order as they're decoded, the last marked (``piece(_:of:at:count:isLast:)``), and it's written plain (APFS
+    /// compression needs the chunk count first). Otherwise as ``beginLargeFile(_:size:metadata:storage:first:minimumPieceSize:attachments:hardLinked:tag:)``.
+    public mutating func beginStreamedFile(
+        _ entry: EntryPath, metadata: EntryMetadata = .init(), attachments: Bool = false, hardLinked: Bool = false, tag: Int = 0
+    ) async throws(DiskError) -> LargeFileToken where Source: PieceSource {
+        try await beginLargeFile(
+            entry, size: LargeFileToken.unknownSize, metadata: metadata, storage: .plain, first: RawSpan(), minimumPieceSize: 0,
+            attachments: attachments, hardLinked: hardLinked, tag: tag
+        )
+    }
+
     /// Queues the next piece of a large file: `count` bytes at `fileOffset` (pieces in order, the last ending at the
     /// file's size). Takes `contents`, as ``file(_:size:contents:metadata:storage:attachments:hardLinked:tag:)`` does.
-    public mutating func piece(_ contents: Source.Contents, of file: LargeFileToken, at fileOffset: Int, count: Int) async throws(DiskError) where Source: PieceSource {
+    ///
+    /// Each piece starts where the last ended (the first at 0), holds at least a byte (a streamed file's last may be
+    /// empty), and ends within the file's size: one that doesn't fails the file (``DiskError/invalidMetadata(_:)``:
+    /// thrown, or recorded for its tag), which is removed.
+    ///
+    /// - Parameter isLast: For a streamed file (``beginStreamedFile(_:metadata:attachments:hardLinked:tag:)``), whether
+    ///   this piece is its last: its end is the file's size. Ignored for a file whose size was given.
+    public mutating func piece(
+        _ contents: Source.Contents, of file: LargeFileToken, at fileOffset: Int, count: Int, isLast streamEnds: Bool = false
+    ) async throws(DiskError) where Source: PieceSource {
         guard file.slot >= 0, file.slot == largeFile, !context.isStopped else {
             context.source.release(contents)
             try checkStopped()
             return
         }
         let state = context.largeFiles[file.slot]
-        let isLast = fileOffset + count == file.size
+        let isStreamed = file.size == LargeFileToken.unknownSize
+        let (end, overflows) = fileOffset.addingReportingOverflow(count)
+        guard fileOffset == largeNext, count > 0 || (isStreamed && streamEnds && count == 0), !overflows, isStreamed || end <= file.size else {
+            context.source.release(contents)
+            let name = state.pathRef.string
+            let expected = isStreamed ? "" : " of \(file.size)"
+            let error = DiskError.invalidMetadata("a piece of \(count) bytes at \(fileOffset), where byte \(largeNext)\(expected) was next: \(name)")
+            // The file fails (removed once no piece of it is left), and the failure stops the extraction or is listed.
+            await abandonOpenFile()
+            context.fail(.disk(error), path: name, tag: state.tag)
+            if context.options.stopsOnFirstFailure { throw error }
+            return
+        }
+        largeNext = end
+        let isLast = isStreamed ? streamEnds : fileOffset + count == file.size
+        // A streamed file's size, now that it's known: read by the writer that finishes the file, after this job.
+        if isStreamed, isLast { state.size = fileOffset + count }
         let chunkSize = Decmpfs.chunkSize
         if state.policy != nil, !isLast, (fileOffset + count) / chunkSize == fileOffset / chunkSize {
             // No chunk ends in this piece: no job. Its bytes go to the piece that completes the chunk, which counts them
@@ -567,7 +1470,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         job.piece = largePiece
         job.fileOffset = fileOffset
         job.count = count
-        job.size = file.size
+        job.size = isStreamed && isLast ? fileOffset + count : file.size
         job.tag = state.tag
         if state.policy != nil {
             job.bridge = largeBridge
@@ -589,8 +1492,12 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         if isLast { largeFile = -1 }
     }
 
-    /// After a failure mid-file: releases what the planner holds and closes the file if no piece is left.
-    mutating func abandonOpenFile() async {
+    /// After a failure mid-file, or a plan that ended before a file's last piece: releases what the planner holds and
+    /// closes the file if no piece is left (it's removed).
+    ///
+    /// - Parameter planReturned: The plan returned without a failure: an open file is one the plan didn't finish, a
+    ///   failure of its own (recorded for its tag, or stopping the extraction), not dropped silently.
+    mutating func abandonOpenFile(planReturned: Bool = false) async {
         for index in 0..<largeBridge.count {
             context.source.release(largeBridge[index].contents)
         }
@@ -598,6 +1505,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         largeBridgedBytes = 0
         guard largeFile >= 0 else { return }
         let state = context.largeFiles[largeFile]
+        if planReturned, !context.isStopped {
+            let name = state.pathRef.string
+            context.fail(.disk(.invalidMetadata("the plan ended before the file's last piece: \(name)")), path: name, tag: state.tag)
+        }
         state.failTurns()
         let index = largeFile
         largeFile = -1
@@ -607,6 +1518,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             // copied the path there NUL-terminated, with `leaf` where its last component starts; no piece is left
             // (the count just reached 0), so only the planner uses the slot until its index is released, below.
             _ = unsafe Sys.unlinkat(state.directory, state.path.base.advanced(by: state.leaf).assumingMemoryBound(to: CChar.self), AT_SYMLINK_NOFOLLOW_ANY)
+            if state.sequence >= 0 { context.jobStates?.finish(state.sequence, made: false) }
             context.freeLargeFiles.release(index)
         }
     }
@@ -614,6 +1526,105 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     func closeDirectories() {
         directories.closeAll()
     }
+
+    // MARK: Symbolic links that stay inside
+
+    /// With ``SymbolicLinkPolicy/withinDestination`` (after the writers, before any link is made): every planned
+    /// symbolic link, and every hard link to one (another name for the link, at its own depth), is followed through the
+    /// plan's other links and those already in the destination (``LinkResolution``); one that leaves the destination is
+    /// refused: struck (what it replaced still set aside, as for a link whose target failed) and its failure recorded.
+    /// Against the whole plan, so the order of the links doesn't matter.
+    mutating func refuseLinksLeavingDestination() throws(DiskError) {
+        guard destination.options.symbolicLinks == .withinDestination, !links.isEmpty else { return }
+        for index in links.indices where !links[index].struck && links[index].target >= 0 {
+            let link = links[index]
+            if try stays(link: Array(arena[link.path..<(link.path + link.count)]), target: arenaString(at: link.target)) { continue }
+            links[index].struck = true
+            links[index].targetFailed = true
+            if link.deferred >= 0 { deferred[link.deferred].struck = true }
+            try refuseLink(at: link.path, tag: link.tag)
+        }
+        for index in hardLinks.indices where hardLinks[index].toLink && !hardLinks[index].struck {
+            let link = hardLinks[index]
+            guard let target = try linkTarget(at: arenaString(at: link.target)) else { continue }
+            if try stays(link: arenaString(at: link.path), target: target) { continue }
+            hardLinks[index].struck = true
+            try refuseLink(at: link.path, tag: link.tag)
+        }
+    }
+
+    /// Whether a link at `link` to `target` stays inside, followed through the links it meets.
+    private mutating func stays(link: [UInt8], target: [UInt8]) throws(DiskError) -> Bool {
+        var resolution = LinkResolution(link: link, target: target)
+        while true {
+            switch resolution.next() {
+            case .inside: return true
+            case .outside: return false
+            case .lookUp: if let next = try linkTarget(at: resolution.resolved) { resolution.follow(next) }
+            }
+        }
+    }
+
+    /// The target of the symbolic link at `path` once the links are made: the plan's (a hard link to a link has its
+    /// link's), else one already in the destination; `nil` if it isn't a link.
+    private mutating func linkTarget(at path: [UInt8], depth: Int = 0) throws(DiskError) -> [UInt8]? {
+        let count = path.count
+        guard count > 0, count < Int(PATH_MAX) else { return nil }
+        // Unsafe (the next two): copies the path into the path buffer and stores its NUL. Safe: `count` bytes under
+        // `PATH_MAX`, and the NUL, within the buffer's `PATH_MAX + 1`; the array's buffer is valid inside the closure.
+        path.withUnsafeBytes { unsafe self.path.base.copyMemory(from: $0.baseAddress!, byteCount: count) }
+        unsafe self.path.base.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
+        let found = try findClaim(count, hash: fold(count))
+        if found >= 0 {
+            let claim = claims[found]
+            switch claim.kind {
+            case .symbolicLink:
+                let link = links[Int(claim.index)]
+                return link.target >= 0 ? arenaString(at: link.target) : nil
+            case .hardLink where hardLinks[Int(claim.index)].toLink && depth == 0:
+                // A chain names its first link (`hardLink(_:toPath:tag:)`): one step.
+                return try linkTarget(at: arenaString(at: hardLinks[Int(claim.index)].target), depth: 1)
+            default:
+                break
+            }
+        }
+        return destination.existingLinkTarget(path)
+    }
+
+    /// The NUL-terminated bytes at `offset` in the arena, without the NUL.
+    private func arenaString(at offset: Int) -> [UInt8] {
+        var end = offset
+        while arena[end] != 0 {
+            end += 1
+        }
+        return Array(arena[offset..<end])
+    }
+
+    /// Records a link refused for leaving the destination: it stops the extraction or is listed, as the settings say.
+    private func refuseLink(at path: Int, tag: Int) throws(DiskError) {
+        let name = String(decoding: arenaString(at: path), as: UTF8.self)
+        let error = DiskError.refused("a symbolic link out of the destination: \(name)")
+        context.fail(.disk(error), path: name, tag: tag)
+        if context.options.stopsOnFirstFailure { throw error }
+    }
+}
+
+/// What an extraction has planned at a path (``Planner/claim(at:)``).
+public struct PlannedItem: Sendable, Hashable {
+    public enum Kind: Sendable, Hashable { case file, directory, symbolicLink, hardLink, other }
+    public var kind: Kind
+    /// The entry's modification time, if it had one.
+    public var modification: Timestamp?
+}
+
+/// A symbolic link's claimed path, waiting for its target (``Planner/reserveSymbolicLink(_:metadata:attachments:tag:)``).
+public struct LinkReservation: Sendable, Hashable {
+    /// The link's record, or -1 (dropped, or failed).
+    let record: Int
+    /// The link's entry: to add extended attributes to it (planned with `attachments`).
+    public let entry: EntryToken
+    /// Its claim, or -1.
+    var claim = -1
 }
 
 // MARK: - The directory table

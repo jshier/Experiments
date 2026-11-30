@@ -1,0 +1,1096 @@
+public import Bytes
+import BytesAsync
+public import BytesCompression
+public import Synchronization
+
+// One compressed stream whose units decode independently (an `.xz` file's blocks, a `.zst` file's frames, a `.bz2`
+// file's blocks) decoded by several tasks at once, and handed out exactly as `StreamBlockSource` hands out a stream it
+// decodes on one task: in order, in full pool buffers but the last. `ParallelStreamSource.make` chooses between them.
+//
+// The tasks (one discarding task group in `run()`):
+// - A producer finds the units and queues them in order: an `.xz` file's from its indexes (read when the source is
+//   made), a `.zst` file's by walking its frame and block headers, a `.bz2` file's by scanning for the block magic.
+// - Decoders take a free slot (a buffer the size of the largest unit), then the next unit (in that order, as
+//   `ParallelBlockDecoder`'s take a buffer, then a block: the unit the emitter waits for always has a slot), decode it
+//   into the slot, and publish it in a ring (unit `i` at `i % slots`: the units taken and not yet emitted are
+//   consecutive and hold a slot each, so no two share a place).
+// - The emitter (`run()`'s own task) takes the units in order, checks what spans them (bzip2's chain of blocks and
+//   streams), copies (or, for bzip2, run-length decodes) each into pool buffers, and queues the full ones for the
+//   consumer, as `StreamBlockSource` does.
+//
+// Memory: the slots, a read buffer and a decoder per task, and the emitter's streaming decoder for Zstandard frames it
+// decodes in order (at the first), all made once; nothing per unit.
+
+/// A compressed stream decoded in order into a pool's blocks: ``StreamBlockSource`` (one task), or
+/// ``ParallelStreamSource`` (independent units decoded at once). ``ParallelStreamSource/make(stage:format:file:blockSize:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``
+/// chooses.
+public protocol StreamingBlockSource<Failure>: OrderedBlockSource {
+    /// Compressed bytes consumed so far, in stream order: a progress fraction of a stream whose decoded size isn't
+    /// known.
+    var consumedInput: Atomic<Int> { get }
+}
+
+extension StreamBlockSource: StreamingBlockSource {}
+
+/// One compressed stream of independent units decoded by several tasks at once, and handed out as
+/// ``StreamBlockSource`` hands out a stream: blocks in order, each filled to ``BlockBufferPool/blockCapacity`` but the
+/// last, failures in stream order (``BlockDecodingError/decoding(_:block:kind:)`` of kind ``BlockKind/stream``, naming
+/// the block being filled), and the same stop, cancellation, and release.
+///
+/// The units, and how each is found:
+/// - **`.xz` blocks**, from the streams' indexes, read from the file's end when the source is made (as `xz --list`
+///   does). Each block is decoded on its own: its header, its LZMA2 data, its padding, and its check (CRC-32 or CRC-64)
+///   are checked, and its sizes against its index record. What the streaming decoder checks of the streams (headers,
+///   footers, indexes, padding) is checked when they're located.
+/// - **Zstandard frames**, by walking their headers and block headers. A frame too large for a slot, and anything
+///   that doesn't walk as a frame, is decoded in order by the streaming decoder (which reports what's wrong).
+/// - **bzip2 blocks**, by scanning for their 48-bit magic at every bit (it has no index). A match is decoded where it
+///   is, and accepted only where the stream's previous block ended exactly (or after its stream's header); the
+///   emitter reads the stream headers and end markers itself, and checks each block's CRC (as it undoes its run-length
+///   coding) and each stream's combined CRC. Matches inside compressed data are decoded and dropped; past a budget of
+///   such waste (a quarter of the file), the rest is decoded in order. Trailing bytes after a stream that don't start
+///   another are ignored, as the streaming decoder ignores them.
+///
+/// A unit's failure is reported when the emitter reaches it, with nothing of the unit handed out (the streaming
+/// decoder hands out what it decoded of a block before its check fails).
+public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBlockSource, @unchecked Sendable {
+    // Unchecked: the constants are `Sendable`; the ring and the waits are under `results`' lock, the rest atomics, a
+    // mutex, and BytesAsync's queues and pools. Slots are written only by the task holding one (a decoder, then the
+    // emitter after it's published).
+    public typealias Failure = Stage.Failure
+
+    public let pool: BlockBufferPool
+    public var pools: [BlockBufferPool] { [pool] }
+    public let counters = BlockDecodingCounters()
+    public let consumedInput = Atomic<Int>(0)
+    /// Decoder tasks.
+    public let decoderCount: Int
+
+    /// Slots held now (for tests: 0 once ``run()`` has returned).
+    package var slotsInUse: Int { slotsHeld.load(ordering: .relaxed) }
+
+    /// bzip2: the bytes of false matches decoders may decode (matches of the block magic inside blocks, which a hostile
+    /// file can fill with them) before the rest is decoded in order: a quarter of the file, and 8 MiB. Set before
+    /// ``run()`` (tests set it to 0).
+    package var wasteBudget: Int
+
+    /// Units the emitter decoded itself, in order: bzip2 blocks past the waste budget (or where no match was decoded),
+    /// Zstandard frames too large for a slot (and the rest of a stream the walk couldn't read). 0 for a regular file
+    /// (for tests: the scan missed none, the frames fit).
+    package let unitsDecodedInOrder = Atomic<Int>(0)
+
+    /// Zstandard: streaming decoders the emitter made for the frames it decodes in order (for tests: at most one, made
+    /// at the first, whatever the count).
+    package let inlineDecodersMade = Atomic<Int>(0)
+
+    /// bzip2: the bytes scanned for matches at a time (tests make it small, so magics straddle its ends).
+    package var scanChunk = 4 << 20
+
+    let stage: Stage
+    let file: Range<Int>
+    let plan: Plan
+    /// A slot's bytes: the largest unit the decoders take.
+    let slotCapacity: Int
+    /// A decoder's read buffer's bytes.
+    let readCapacity: Int
+    /// Every slot, `slotCapacity` bytes each, in one storage (one storage per slot was 2 mallocs each: 25 a stream).
+    let slotStorage: RawStorage
+    let freeSlots: AsyncIndexPool
+    let slotsHeld = Atomic<Int>(0)
+    let jobs: AsyncQueue<UnitJob>
+    let results: Mutex<Results>
+    /// Full blocks for the consumer, in order.
+    let queue: AsyncQueue<Published>
+    let failure = Mutex<Failure?>(nil)
+    let stopped = Atomic<Bool>(false)
+    /// No more units are needed (the emitter is done, decodes the rest itself, or the source is stopped): the producer
+    /// and the decoders stop.
+    let finished = Atomic<Bool>(false)
+
+    /// The units and how to decode them.
+    enum Plan: Sendable {
+        case xz([XZBlockLocation])
+        /// The format's window limit, and its size hint: no frame's window is larger (as decoding in order bounds them).
+        case zstd(maximumWindowSize: Int, sizeHint: Int?)
+        case bzip2
+    }
+
+    /// A unit to decode.
+    struct UnitJob: Sendable {
+        var index: Int
+        /// Its bytes in the stage's input (bzip2: from the byte its magic starts in).
+        var offset: Int
+        var count: Int
+        /// bzip2: the bit of the first byte its magic starts at.
+        var bit = 0
+        /// xz: its uncompressed size; zstd: the most its frame decodes to.
+        var rawSize = 0
+        /// xz: its index record's unpadded size, and its stream's check type.
+        var unpadded = 0
+        var checkType = 0
+        /// bzip2: the bytes read end at the next match, and can be read to the largest block's size if decoding needs
+        /// more (the match was false).
+        var extendable = false
+        /// zstd: decoded by the emitter, streaming (too large for a slot, or not a frame the walk could read).
+        var inline = false
+    }
+
+    /// A unit decoded (or failed), in a slot.
+    struct UnitResult: Sendable {
+        var job: UnitJob
+        var slot: Int
+        /// The bytes in the slot (bzip2: the block's bytes before its run-length coding is undone).
+        var produced = 0
+        var error: BytesError?
+        var readFailure: Failure?
+        /// bzip2: the bit after the block, in the stage's input, and its stored CRC.
+        var endBit = 0
+        var storedCRC: UInt32 = 0
+        /// bzip2: whether `produced` bytes are the block's as handed out (or its bytes before its run-length coding is
+        /// undone).
+        var expanded = false
+        /// bzip2: the block's length before its run-length coding is undone (what its stream's level limits).
+        var blockLength = 0
+    }
+
+    /// The ring of published units and the emitter's wait, under one lock.
+    struct Results: ~Copyable {
+        var ring: [UnitResult?]
+        /// The units produced, once the producer has finished; and why it stopped early, if it failed.
+        var endIndex = Int.max
+        var producerFailure: Failure?
+        /// Stopped or finished: publishing releases the slot, and the emitter's wait ends.
+        var closed = false
+        var emitter: Continuation<Void, Never>?
+        var waitingFor = -1
+
+        init(count: Int) {
+            ring = Array(repeating: nil, count: count)
+            emitter = nil
+        }
+    }
+
+    /// What the emitter finds for a unit.
+    enum Next {
+        case result(UnitResult)
+        /// Past the last unit (with the producer's failure, if it failed there).
+        case end(Failure?)
+        case stopped
+    }
+
+    /// A full block for the consumer.
+    struct Published: Sendable {
+        var index: Int
+        var buffer: Int
+        var rawOffset: Int
+        var rawSize: Int
+    }
+
+    /// The block the emitter is filling.
+    struct Cursor {
+        var index = 0
+        var rawOffset = 0
+        var buffer = -1
+        var filled = 0
+    }
+
+    init(
+        stage: Stage, file: Range<Int>, plan: Plan, sizing: BlockPoolSizing, blockSize: Int, decoders: Int, slotCount: Int,
+        slotCapacity: Int, readCapacity: Int
+    ) {
+        self.stage = stage
+        self.file = file
+        self.plan = plan
+        pool = BlockBufferPool(sizing: sizing, blockCapacity: blockSize)
+        queue = AsyncQueue(capacity: max(1, sizing.bufferCount))
+        decoderCount = decoders
+        self.slotCapacity = slotCapacity
+        self.readCapacity = readCapacity
+        slotStorage = RawStorage(byteCount: slotCount * slotCapacity)
+        freeSlots = AsyncIndexPool(count: slotCount, waiters: decoders)
+        jobs = AsyncQueue(capacity: decoders * 2 + 2, waiters: decoders)
+        results = Mutex(Results(count: slotCount))
+        wasteBudget = file.count / 4 + (8 << 20)
+    }
+
+    /// Slot `slot`'s first byte (`slotCapacity` bytes from it are the slot's).
+    @unsafe @inline(__always)
+    func slotBase(_ slot: Int) -> UnsafeMutableRawPointer {
+        // Unsafe: an offset within the slots' storage, `slot` below the slot count.
+        unsafe slotStorage.base + slot * slotCapacity
+    }
+
+    // MARK: Running
+
+    public nonisolated(nonsending) func run() async {
+        await withDiscardingTaskGroup { group in
+            group.addTask { await self.produce() }
+            for _ in 0..<decoderCount {
+                group.addTask { await self.decode() }
+            }
+            await emit()
+        }
+        // Units published after the emitter stopped taking them.
+        let left: [Int] = results.withLock { state in
+            var left: [Int] = []
+            for position in state.ring.indices {
+                if let result = state.ring[position] { left.append(result.slot) }
+                state.ring[position] = nil
+            }
+            return left
+        }
+        for slot in left {
+            releaseSlot(slot)
+        }
+    }
+
+    /// The emitter: hands out the units' bytes in order, then ends the consumer's queue (or stops with the failure).
+    nonisolated(nonsending) func emit() async {
+        var cursor = Cursor()
+        do throws(Failure) {
+            switch plan {
+            case .xz, .zstd: try await emitUnits(&cursor)
+            case .bzip2: try await emitBZip2(&cursor)
+            }
+            try await finishOutput(&cursor)
+            // All of it, for progress (indexes, footers, and trailing bytes included), as the source decoding in order
+            // counts it.
+            consumedInput.store(file.count, ordering: .relaxed)
+        } catch {
+            if cursor.buffer >= 0 { pool.release(cursor.buffer) }
+            stop(error)
+            return
+        }
+        // Done: the producer and decoders stop (bzip2's trailing bytes aren't scanned), and the consumer drains the
+        // queue, then gets `nil` (not stopped: a stream with trailing bytes is whole).
+        finished.store(true, ordering: .relaxed)
+        closeResults()
+        jobs.close()
+        freeSlots.close()
+        queue.close()
+    }
+
+    // MARK: Consuming
+
+    public nonisolated(nonsending) func nextBlock() async throws(Failure) -> DecodedBlock? {
+        let started = MonotonicClock.now
+        let block = await queue.pop()
+        counters.wait.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
+        if let block {
+            return DecodedBlock(index: block.index, buffer: BlockBufferPool.Buffer(adopting: block.buffer, in: pool), rawOffset: block.rawOffset, rawSize: block.rawSize)
+        }
+        if let failure = failure.withLock({ $0 }) { throw failure }
+        if stopped.load(ordering: .relaxed) { throw Failure(.cancelled) }
+        return nil
+    }
+
+    public func stop(_ failure: Failure?) {
+        self.failure.withLock { if $0 == nil { $0 = failure ?? Failure(.cancelled) } }
+        stopped.store(true, ordering: .relaxed)
+        finished.store(true, ordering: .relaxed)
+        pool.close()
+        queue.close()
+        jobs.close()
+        freeSlots.close()
+        closeResults()
+    }
+
+    public func releaseUnconsumed() {
+        queue.drain { pool.release($0.buffer) }
+    }
+
+    /// Ends the emitter's wait, and makes later publishing release its slot.
+    func closeResults() {
+        let emitter: Continuation<Void, Never>? = results.withLock { state in
+            state.closed = true
+            return state.emitter.take()
+        }
+        emitter?.resume()
+    }
+
+    func releaseSlot(_ slot: Int) {
+        slotsHeld.subtract(1, ordering: .relaxed)
+        freeSlots.release(slot)
+    }
+
+    // MARK: The ring
+
+    /// Publishes a decoded unit (or its failure) for the emitter.
+    func publish(_ result: UnitResult) {
+        var accepted = true
+        let emitter: Continuation<Void, Never>? = results.withLock { state in
+            guard !state.closed else {
+                accepted = false
+                return nil
+            }
+            state.ring[result.job.index % state.ring.count] = result
+            guard state.waitingFor == result.job.index else { return nil }
+            state.waitingFor = -1
+            return state.emitter.take()
+        }
+        if !accepted { releaseSlot(result.slot) }
+        emitter?.resume()
+    }
+
+    /// The producer is done: `count` units, and its failure after them, if any.
+    func finishProducing(_ count: Int, failure: Failure? = nil) {
+        let emitter: Continuation<Void, Never>? = results.withLock { state in
+            state.endIndex = count
+            state.producerFailure = failure
+            guard state.waitingFor >= count else { return nil }
+            state.waitingFor = -1
+            return state.emitter.take()
+        }
+        emitter?.resume()
+        jobs.close()
+    }
+
+    /// Unit `index`, once it's published (taking it out of the ring: its slot is the emitter's to release), or the end.
+    nonisolated(nonsending) func result(for index: Int) async -> Next {
+        while true {
+            if let next = results.withLock({ Self.take(index, &$0) }) { return next }
+            await wait(in: results) { state, continuation in
+                // Checked again under the lock publishing, finishing, and stopping take: no wakeup is lost.
+                if Self.isReady(index, state) { return () }
+                precondition(state.emitter == nil, "ParallelStreamSource: one emitter")
+                state.emitter = continuation.take()
+                state.waitingFor = index
+                return nil
+            }
+        }
+    }
+
+    static func isReady(_ index: Int, _ state: borrowing Results) -> Bool {
+        state.closed || index >= state.endIndex || state.ring[index % state.ring.count]?.job.index == index
+    }
+
+    static func take(_ index: Int, _ state: inout Results) -> Next? {
+        let position = index % state.ring.count
+        if let result = state.ring[position], result.job.index == index {
+            state.ring[position] = nil
+            return .result(result)
+        }
+        if state.closed { return .stopped }
+        if index >= state.endIndex { return .end(state.producerFailure) }
+        return nil
+    }
+
+    // MARK: Producing
+
+    nonisolated(nonsending) func produce() async {
+        switch plan {
+        case let .xz(blocks):
+            for (index, block) in blocks.enumerated() {
+                guard !finished.load(ordering: .relaxed) else { return }
+                let job = UnitJob(
+                    index: index, offset: file.lowerBound + block.offset, count: block.storedSize, rawSize: block.uncompressedSize,
+                    unpadded: block.unpaddedSize, checkType: block.checkType
+                )
+                guard await jobs.push(job) else { return }
+            }
+            finishProducing(blocks.count)
+        case .zstd:
+            await produceFrames()
+        case .bzip2:
+            await produceBZip2Matches()
+        }
+    }
+
+    /// Walks the Zstandard frames (skippable frames skipped), queueing each; a frame too large for a slot, or the rest
+    /// from anything that doesn't walk as a frame, is queued to be decoded in order by the emitter.
+    nonisolated(nonsending) func produceFrames() async {
+        var index = 0
+        var position = file.lowerBound
+        // The headers are read through a window of the file, refilled only when a header falls outside it: a read per
+        // 3-byte block header was a `pread` each through a file stage (2,521 calls for a 32 MiB stream of 4.5 KB
+        // blocks, against 131 in order). A refill reads 64 KiB after a block under 8 KiB (headers that close share a
+        // read: 476 calls; 4 KiB reads left 1,350), otherwise 4 KiB: past larger blocks a read per header costs less
+        // than copying the blocks between them.
+        let windowCapacity = 64 << 10
+        let header = RawStorage(byteCount: windowCapacity, alignment: RawStorage.small)
+        // The window's place in the file, and the offset last asked for (the block before a header is the distance).
+        var window = (start: 0, count: 0, last: file.lowerBound)
+        // The offset in `header` of `count` bytes at file `offset` (at most 4 KiB, within the file, and past the last
+        // offset asked for), read into the window first if they aren't there.
+        func read(_ offset: Int, _ count: Int, _ window: inout (start: Int, count: Int, last: Int)) throws(Failure) -> Int {
+            let gap = offset - window.last
+            window.last = offset
+            if offset >= window.start, offset + count <= window.start + window.count { return offset - window.start }
+            let fill = min(gap < 8 << 10 ? windowCapacity : 4 << 10, file.upperBound - offset)
+            // Unsafe: the window storage's first `fill` bytes (at most its capacity), this task's own.
+            try unsafe stage.read(at: offset, into: UnsafeMutableRawBufferPointer(start: header.base, count: fill))
+            window.start = offset
+            window.count = fill
+            return 0
+        }
+        do throws(Failure) {
+            while position < file.upperBound {
+                guard !finished.load(ordering: .relaxed) else { return }
+                // The frame at `position`: its size and bound, or `nil` for the rest decoded in order.
+                var frame: (size: Int, bound: Int, skippable: Bool)?
+                walk: do {
+                    let available = file.upperBound - position
+                    let headerCount = min(18, available)
+                    let at = try read(position, headerCount, &window)
+                    guard let parsed = try? ZstdFrameHeader(parsing: header.bytes(at..<(at + headerCount))) else { break walk }
+                    if parsed.isSkippable {
+                        let size = Int(parsed.contentSize ?? 0)
+                        guard size <= available - 8 else { break walk }
+                        frame = (8 + size, 0, true)
+                        break walk
+                    }
+                    guard case let .zstd(maximumWindowSize, _) = plan, parsed.dictionaryID == 0, parsed.windowSize <= UInt64(maximumWindowSize) else {
+                        break walk
+                    }
+                    let blockMaximum = parsed.blockSizeMaximum
+                    var offset = parsed.headerSize
+                    var bound = 0
+                    while true {
+                        guard available - offset >= 3 else { break walk }
+                        let at = try read(position + offset, 3, &window)
+                        let bytes = header.bytes(at..<(at + 3))
+                        let blockHeader = Int(bytes.load(fromByteOffset: 0, as: UInt8.self)) | Int(bytes.load(fromByteOffset: 1, as: UInt8.self)) << 8
+                            | Int(bytes.load(fromByteOffset: 2, as: UInt8.self)) << 16
+                        offset += 3
+                        let size = blockHeader >> 3
+                        switch (blockHeader >> 1) & 3 {
+                        case 0:
+                            guard size <= blockMaximum, size <= available - offset else { break walk }
+                            offset += size
+                            bound += size
+                        case 1:
+                            guard size <= blockMaximum, available - offset >= 1 else { break walk }
+                            offset += 1
+                            bound += size
+                        case 2:
+                            guard size <= available - offset else { break walk }
+                            offset += size
+                            bound += blockMaximum
+                        default:
+                            break walk
+                        }
+                        if blockHeader & 1 != 0 { break }
+                    }
+                    if parsed.hasChecksum {
+                        guard available - offset >= 4 else { break walk }
+                        offset += 4
+                    }
+                    // The content size, if stated, bounds it as well.
+                    if let contentSize = parsed.contentSize { bound = Int(min(UInt64(bound), contentSize)) }
+                    frame = (offset, bound, false)
+                }
+                guard let frame else {
+                    // The rest, decoded in order: the streaming decoder reports what's wrong (or decodes it).
+                    _ = await jobs.push(UnitJob(index: index, offset: position, count: file.upperBound - position, inline: true))
+                    index += 1
+                    break
+                }
+                if frame.skippable {
+                    position += frame.size
+                    continue
+                }
+                let inline = frame.bound > slotCapacity || frame.size > readCapacity
+                guard await jobs.push(UnitJob(index: index, offset: position, count: frame.size, rawSize: frame.bound, inline: inline)) else { return }
+                index += 1
+                position += frame.size
+            }
+            finishProducing(index)
+        } catch {
+            finishProducing(index, failure: error)
+        }
+    }
+
+    /// The bytes from a bzip2 block's start that may be its: its largest size, and the next 8 bytes.
+    static var bzip2Reach: Int { BZip2BlockDecoder.maximumCompressedSize + 16 }
+
+    /// Scans the stream for bzip2's block magic and queues each match, its bytes up to the next match (and 8 bytes) or
+    /// the largest block's size, whichever comes first.
+    nonisolated(nonsending) func produceBZip2Matches() async {
+        let chunk = max(64, scanChunk)
+        // Unsafe: the stage's mapping, if it has one: valid while the engine's tasks run (its rule).
+        let mapped = unsafe mappedInput()
+        let buffer: RawStorage? = unsafe mapped == nil ? RawStorage(byteCount: chunk) : nil
+        var index = 0
+        var pending: Int? // A match whose job waits for the next match.
+        var searchFrom = file.lowerBound << 3
+        var start = file.lowerBound
+        func job(_ bit: Int, next: Int?) -> UnitJob {
+            let offset = bit >> 3
+            let reach = min(file.upperBound, offset + Self.bzip2Reach)
+            let end = min(reach, next.map { ($0 >> 3) + 8 } ?? reach)
+            return UnitJob(index: index, offset: offset, count: end - offset, bit: bit & 7, extendable: end < reach)
+        }
+        do throws(Failure) {
+            while start < file.upperBound {
+                guard !finished.load(ordering: .relaxed) else { return }
+                let end = min(file.upperBound, start + chunk)
+                let scanStarted = MonotonicClock.now
+                // The chunk's bytes: mapped, or read.
+                let base: UnsafeRawPointer
+                if let mapped = unsafe mapped {
+                    // Unsafe: within the mapping of the stream, which the stage keeps while the engine runs.
+                    unsafe base = mapped.baseAddress! + (start - file.lowerBound)
+                } else {
+                    // Unsafe: `end - start` bytes (at most the chunk) of the scan buffer, this task's own.
+                    try unsafe stage.read(at: start, into: UnsafeMutableRawBufferPointer(start: buffer!.base, count: end - start))
+                    unsafe base = UnsafeRawPointer(buffer!.base)
+                }
+                // Unsafe: a span over the chunk's bytes, read above; it ends before the next read.
+                let bytes = unsafe RawSpan(_unsafeStart: base, byteCount: end - start)
+                var from = max(searchFrom, start << 3) - (start << 3)
+                while let bit = BZip2BlockScan.next(in: bytes, fromBit: from) {
+                    let absolute = (start << 3) + bit
+                    if let previous = pending {
+                        guard await jobs.push(job(previous, next: absolute)) else { return }
+                        index += 1
+                    }
+                    pending = absolute
+                    searchFrom = absolute + 1
+                    from = bit + 1
+                }
+                counters.read.add(MonotonicClock.nanoseconds(since: scanStarted), ordering: .relaxed)
+                // A match with no other within a block's reach: its bytes are known.
+                if let previous = pending, end >= (previous >> 3) + Self.bzip2Reach {
+                    guard await jobs.push(job(previous, next: nil)) else { return }
+                    index += 1
+                    pending = nil
+                }
+                if end == file.upperBound { break }
+                // The next chunk overlaps this one by 7 bytes: a magic that didn't fit is found there.
+                start = end - 7
+            }
+            if let previous = pending {
+                guard await jobs.push(job(previous, next: nil)) else { return }
+                index += 1
+            }
+            finishProducing(index)
+        } catch {
+            finishProducing(index, failure: error)
+        }
+    }
+
+    /// The stream's bytes, if the stage maps its input.
+    func mappedInput() -> UnsafeRawBufferPointer? {
+        // Unsafe: the stage's mapping of the stream, valid while the engine's tasks run (its rule).
+        unsafe stage.storedBytes(of: BlockJob(index: 0, rawOffset: 0, rawSize: file.count, storedSize: file.count, fileOffset: file.lowerBound))
+    }
+
+    // MARK: Decoding
+
+    /// A decoder task: takes a slot, then the next unit, and decodes it into the slot.
+    nonisolated(nonsending) func decode() async {
+        // Unsafe: the stage's mapping, if it has one: valid while the engine's tasks run (its rule).
+        let mapped = unsafe mappedInput()
+        var readBuffer: RawStorage?
+        switch plan {
+        case .xz:
+            var decoder = LZMA2Decoder()
+            while let (slot, job) = await nextJob() {
+                var result = UnitResult(job: job, slot: slot)
+                let started = MonotonicClock.now
+                do throws(Failure) {
+                    let input = try unsafe read(job, mapped: mapped, buffer: &readBuffer)
+                    // Unsafe: the slot's first `rawSize` bytes (at most its capacity: the largest block), this task's own
+                    // until it's published; the input, valid for the call (read above, or mapped).
+                    let output = unsafe UnsafeMutableRawBufferPointer(start: slotBase(slot), count: job.rawSize)
+                    do throws(BytesError) {
+                        try unsafe decoder.decodeXZBlock(RawSpan(_unsafeBytes: input), unpaddedSize: job.unpadded, checkType: job.checkType, into: output)
+                        result.produced = job.rawSize
+                    } catch {
+                        result.error = error
+                    }
+                } catch {
+                    result.readFailure = error
+                }
+                counters.busy.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
+                publish(result)
+            }
+        case let .zstd(_, sizeHint):
+            var decoder = ZstdDecoder()
+            while let (slot, job) = await nextJob() {
+                var result = UnitResult(job: job, slot: slot)
+                let started = MonotonicClock.now
+                if !job.inline {
+                    do throws(Failure) {
+                        let input = try unsafe read(job, mapped: mapped, buffer: &readBuffer)
+                        do throws(BytesError) {
+                            // Unsafe: the slot (its capacity at least the frame's bound), this task's own until it's
+                            // published; the input, valid for the call. Its window as decoding in order bounds it (the
+                            // frame's, and the hint's): the same frames fail.
+                            let start = slot * slotCapacity
+                            result.produced = try unsafe slotStorage.withOutputRawSpan(overwriting: start..<(start + slotCapacity)) { output throws(BytesError) -> Int in
+                                _ = try unsafe decoder.decompressAll(RawSpan(_unsafeBytes: input), into: &output, sizeHint: sizeHint)
+                                return output.byteCount
+                            }
+                        } catch {
+                            result.error = error
+                        }
+                    } catch {
+                        result.readFailure = error
+                    }
+                }
+                counters.busy.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
+                publish(result)
+            }
+        case .bzip2:
+            var decoder = BZip2BlockDecoder()
+            // Where a block's CRC is checked, its bytes expanded a piece at a time: made for the first block whose runs
+            // overflow its slot (most streams have none).
+            var check: RawStorage?
+            while let (slot, job) = await nextJob() {
+                let started = MonotonicClock.now
+                var result = UnitResult(job: job, slot: slot)
+                var job = job
+                while true {
+                    do throws(Failure) {
+                        let input = try unsafe read(job, mapped: mapped, buffer: &readBuffer)
+                        do throws(BytesError) {
+                            // Unsafe: the input, valid for the call (read above, or mapped).
+                            let block = try unsafe decoder.decodeBlock(RawSpan(_unsafeBytes: input), atBit: job.bit)
+                            // Unsafe: the slot (this task's own until it's published), its capacity.
+                            let room = unsafe UnsafeMutableRawBufferPointer(start: slotBase(slot), count: slotCapacity)
+                            do throws(BytesError) {
+                                // Its bytes as they are handed out, CRC checked (most blocks: a few MiB at most).
+                                result.produced = try unsafe decoder.expand(block, into: room)
+                                result.expanded = true
+                            } catch .insufficientCapacity {
+                                // Runs too long for the slot: its bytes before their run-length coding is undone (at
+                                // most 900,000, in the slot's 4 MiB), the CRC checked a piece at a time, expanded where
+                                // they're handed out.
+                                let scratch = check ?? RawStorage(byteCount: 64 << 10)
+                                check = scratch
+                                // Unsafe: the task's own check buffer, and the slot.
+                                try unsafe decoder.verify(block, scratch: UnsafeMutableRawBufferPointer(start: scratch.base, count: scratch.byteCount))
+                                unsafe decoder.copyBlock(block, to: room.baseAddress!)
+                                result.produced = block.length
+                                result.expanded = false
+                            }
+                            result.blockLength = block.length
+                            result.endBit = (job.offset << 3) + block.endBit
+                            result.storedCRC = block.storedCRC
+                            result.error = nil
+                        } catch {
+                            result.error = error
+                        }
+                    } catch {
+                        result.readFailure = error
+                    }
+                    // Cut short at a false match: once more, as far as a block can reach.
+                    guard result.error != nil, job.extendable else { break }
+                    job.count = min(file.upperBound, job.offset + Self.bzip2Reach) - job.offset
+                    job.extendable = false
+                }
+                // As read: the waste budget counts a false match's bytes, extended or not.
+                result.job = job
+                counters.busy.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
+                publish(result)
+            }
+        }
+    }
+
+    /// A free slot, then the next unit (`nil` once there are no more, or none are needed).
+    nonisolated(nonsending) func nextJob() async -> (slot: Int, job: UnitJob)? {
+        guard !Task.isCancelled, !finished.load(ordering: .relaxed), let slot = await freeSlots.acquire() else { return nil }
+        slotsHeld.add(1, ordering: .relaxed)
+        // A closed queue still hands out what it holds: checked after.
+        guard let job = await jobs.pop(), !finished.load(ordering: .relaxed) else {
+            releaseSlot(slot)
+            return nil
+        }
+        return (slot, job)
+    }
+
+    /// `job`'s bytes: in the mapping, or read into `buffer` (made, or grown, to hold them).
+    func read(_ job: UnitJob, mapped: UnsafeRawBufferPointer?, buffer: inout RawStorage?) throws(Failure) -> UnsafeRawBufferPointer {
+        if let mapped = unsafe mapped {
+            // Unsafe: within the stream's mapping (the job's bytes are in the stream), valid while the engine runs.
+            return unsafe UnsafeRawBufferPointer(rebasing: mapped[(job.offset - file.lowerBound)..<(job.offset - file.lowerBound + job.count)])
+        }
+        if buffer == nil || buffer!.byteCount < job.count { buffer = RawStorage(byteCount: max(readCapacity, job.count)) }
+        let storage = buffer!
+        let started = MonotonicClock.now
+        // Unsafe: `count` bytes of the task's own read buffer (at least that large: above).
+        let destination = unsafe UnsafeMutableRawBufferPointer(start: storage.base, count: job.count)
+        try unsafe stage.read(at: job.offset, into: destination)
+        counters.read.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
+        return UnsafeRawBufferPointer(destination)
+    }
+
+    // MARK: Emitting
+
+    /// xz blocks and Zstandard frames: each unit as it is, in order.
+    nonisolated(nonsending) func emitUnits(_ cursor: inout Cursor) async throws(Failure) {
+        var unit = 0
+        // Zstandard frames decoded here, in order: one decoder for all of them, made at the first.
+        var inline: ChunkedDecompressor?
+        while true {
+            switch await result(for: unit) {
+            case .stopped:
+                throw Failure(.cancelled)
+            case let .end(failure):
+                if let failure { throw failure }
+                return
+            case let .result(result):
+                do throws(Failure) {
+                    if let failure = result.readFailure { throw failure }
+                    if result.job.inline {
+                        if inline == nil {
+                            inline = ChunkedDecompressor()
+                            inlineDecodersMade.add(1, ordering: .relaxed)
+                        }
+                        try await streamInline(result.job, &inline!, &cursor)
+                        unitsDecodedInOrder.add(1, ordering: .relaxed)
+                    } else {
+                        if let error = result.error { throw Failure(.decoding(error, block: cursor.index, kind: .stream)) }
+                        // Unsafe: the slot's decoded bytes, the emitter's until it releases the slot (below).
+                        try await unsafe copyOut(UnsafeRawPointer(slotBase(result.slot)), count: result.produced, &cursor)
+                    }
+                } catch {
+                    releaseSlot(result.slot)
+                    throw error
+                }
+                releaseSlot(result.slot)
+                consumedInput.store(result.job.offset + result.job.count - file.lowerBound, ordering: .relaxed)
+                unit += 1
+            }
+        }
+    }
+
+    /// Copies `count` bytes into pool buffers from `cursor`, publishing each that fills.
+    nonisolated(nonsending) func copyOut(_ source: UnsafeRawPointer, count: Int, _ cursor: inout Cursor) async throws(Failure) {
+        var copied = 0
+        while copied < count {
+            let room = try await unsafe room(&cursor)
+            let take = min(count - copied, room.count)
+            // Unsafe: `take` bytes of the room (this emitter's buffer) from the source's `count` (the caller's rule).
+            unsafe room.baseAddress!.copyMemory(from: source + copied, byteCount: take)
+            copied += take
+            try await advance(&cursor, by: take)
+        }
+    }
+
+    /// The free part of the block being filled (a new pool buffer if none is).
+    nonisolated(nonsending) func room(_ cursor: inout Cursor) async throws(Failure) -> UnsafeMutableRawBufferPointer {
+        if cursor.buffer < 0 {
+            guard let taken = await pool.acquire() else { throw Failure(.cancelled) }
+            cursor.buffer = taken.detach()
+            cursor.filled = 0
+        }
+        // Unsafe: the rest of the block's room in the emitter's pool buffer (the pool's memory, while the pool lives).
+        return unsafe UnsafeMutableRawBufferPointer(start: pool.blockBase(cursor.buffer) + cursor.filled, count: pool.blockCapacity - cursor.filled)
+    }
+
+    /// Counts `count` bytes written into the block being filled, publishing it when it's full.
+    nonisolated(nonsending) func advance(_ cursor: inout Cursor, by count: Int) async throws(Failure) {
+        cursor.filled += count
+        guard cursor.filled == pool.blockCapacity else { return }
+        try await publishBlock(&cursor)
+    }
+
+    nonisolated(nonsending) func publishBlock(_ cursor: inout Cursor) async throws(Failure) {
+        let block = Published(index: cursor.index, buffer: cursor.buffer, rawOffset: cursor.rawOffset, rawSize: cursor.filled)
+        cursor.buffer = -1
+        cursor.index += 1
+        cursor.rawOffset += cursor.filled
+        cursor.filled = 0
+        guard await queue.push(block) else {
+            // Stopped: the queue no longer takes blocks.
+            pool.release(block.buffer)
+            throw Failure(.cancelled)
+        }
+    }
+
+    /// The last block, if it has anything.
+    nonisolated(nonsending) func finishOutput(_ cursor: inout Cursor) async throws(Failure) {
+        guard cursor.buffer >= 0 else { return }
+        if cursor.filled > 0 {
+            try await publishBlock(&cursor)
+        } else {
+            pool.release(cursor.buffer)
+            cursor.buffer = -1
+        }
+    }
+
+    /// Decodes `job`'s bytes in order with the streaming decoder `chunks` (the emitter's, reused: its buffers and state
+    /// kept), into pool buffers from `cursor`: a Zstandard frame too large for a slot, or the rest of a stream the walk
+    /// couldn't read as frames.
+    nonisolated(nonsending) func streamInline(_ job: UnitJob, _ chunks: inout ChunkedDecompressor, _ cursor: inout Cursor) async throws(Failure) {
+        guard case let .zstd(maximumWindowSize, sizeHint) = plan else { return }
+        chunks.stageInput()
+        do throws(BytesError) {
+            try chunks.start(.zstd(maximumWindowSize: maximumWindowSize, sizeHint: sizeHint), decodedSize: nil)
+        } catch {
+            throw Failure(.decoding(error, block: cursor.index, kind: .stream))
+        }
+        var offset = job.offset
+        let end = job.offset + job.count
+        var target = 0
+        let stage = stage
+        while true {
+            if Task.isCancelled || stopped.load(ordering: .relaxed) { throw Failure(.cancelled) }
+            let step: ChunkedDecompressor.Step
+            do throws(BytesError) {
+                // Unsafe: the step holds a pointer into the decompressor's buffer `target`, read below before the next
+                // call into that buffer.
+                unsafe step = try chunks.nextChunk(into: target)
+            } catch {
+                throw Failure(.decoding(error, block: cursor.index, kind: .stream))
+            }
+            // Unsafe: the step's pointer, read in the `.chunk` case before the next call into buffer `target`.
+            switch unsafe step {
+            case .needsInput:
+                var readFailure: Failure?
+                do throws(BytesError) {
+                    let added = try chunks.fillInput { room in
+                        let count = min(room.byteCount, end - offset)
+                        guard count > 0 else { return 0 }
+                        do throws(Failure) {
+                            // Unsafe: `count` bytes of the room, written by the stage's read, within the closure.
+                            try room.withUnsafeMutableBytes { bytes throws(Failure) in
+                                try unsafe stage.read(at: offset, into: UnsafeMutableRawBufferPointer(rebasing: bytes[0..<count]))
+                            }
+                        } catch {
+                            readFailure = error
+                            return 0
+                        }
+                        return count
+                    }
+                    offset += added
+                } catch {
+                    throw Failure(.decoding(error, block: cursor.index, kind: .stream))
+                }
+                if let readFailure { throw readFailure }
+                consumedInput.store(offset - file.lowerBound, ordering: .relaxed)
+            case let .chunk(bytes, finished):
+                // Unsafe: the chunk, valid until the next call into buffer `target`, after this copy.
+                try await unsafe copyOut(bytes.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!, count: bytes.count, &cursor)
+                if finished { return }
+                target ^= 1
+            }
+        }
+    }
+
+    // MARK: bzip2's chain
+
+    /// bzip2: the stream headers and end markers read here, each block the match where the one before it ended (or
+    /// decoded here, past the waste budget or where no match was decoded), its bytes run-length decoded into pool
+    /// buffers with its CRC checked, and each stream's combined CRC.
+    nonisolated(nonsending) func emitBZip2(_ cursor: inout Cursor) async throws(Failure) {
+        var chain = BZip2Chain(file: file)
+        var position = file.lowerBound
+        var first = true
+        var candidate = 0
+        // Bytes of false matches decoded: past the budget, the rest is decoded here, in order.
+        var waste = 0
+        let wasteBudget = wasteBudget
+        var inOrder = false
+        // A match taken from the ring that's past the block looked for: a later block's, or false.
+        var lookahead: UnitResult?
+        defer { if let lookahead { releaseSlot(lookahead.slot) } }
+        func failed(_ error: BytesError, _ cursor: Cursor) -> Failure { Failure(.decoding(error, block: cursor.index, kind: .stream)) }
+        streams: while true {
+            // The stream's header, on a byte. (The first is checked when the source is made: the file is larger.)
+            if file.upperBound - position < 4 {
+                if first { throw failed(.insufficientData, cursor) }
+                break streams
+            }
+            let level = try chain.level(stage, at: position)
+            guard let level else {
+                if first { throw failed(.invalidValue, cursor) }
+                break streams // Trailing bytes that aren't a stream: ignored.
+            }
+            first = false
+            var bit = (position + 4) << 3
+            var combined: UInt32 = 0
+            while true {
+                guard bit + 48 <= file.upperBound << 3 else { throw failed(.insufficientData, cursor) }
+                let magic = try chain.bits(stage, at: bit, count: 48)
+                if magic == BZip2Chain.endMagic {
+                    guard bit + 80 <= file.upperBound << 3 else { throw failed(.insufficientData, cursor) }
+                    let stored = try UInt32(truncatingIfNeeded: chain.bits(stage, at: bit + 48, count: 32))
+                    guard stored == combined else { throw failed(.checksumMismatch, cursor) }
+                    position = (bit + 80 + 7) >> 3
+                    consumedInput.store(position - file.lowerBound, ordering: .relaxed)
+                    continue streams
+                }
+                guard magic == BZip2Chain.blockMagic else { throw failed(.invalidValue, cursor) }
+                // The block at `bit`: the decoders' match there, or decoded here.
+                var block: UnitResult?
+                matches: while !inOrder {
+                    let next: Next
+                    if let held = lookahead.take() {
+                        next = .result(held)
+                    } else {
+                        next = await result(for: candidate)
+                        if case .result = next { candidate += 1 }
+                    }
+                    switch next {
+                    case .stopped:
+                        throw Failure(.cancelled)
+                    case let .end(failure):
+                        // No match left: a read that failed, or (never: the scan finds every magic) one missed.
+                        if let failure { throw failure }
+                        break matches
+                    case let .result(result):
+                        let at = (result.job.offset << 3) + result.job.bit
+                        if at > bit {
+                            // Not this block's (the scan missed none, so a block decoded here; never in practice).
+                            lookahead = result
+                            break matches
+                        }
+                        if at == bit {
+                            block = result
+                            break matches
+                        }
+                        // A false match, inside the block before.
+                        waste += result.job.count
+                        releaseSlot(result.slot)
+                        if waste > wasteBudget {
+                            // The rest in order, here: the producer and decoders stop (what they publish now is
+                            // released at the end).
+                            inOrder = true
+                            finished.store(true, ordering: .relaxed)
+                            jobs.close()
+                            // Decoders waiting for a slot (all of them held by matches in the ring) end now, not when
+                            // the emitter finishes.
+                            freeSlots.close()
+                        }
+                    }
+                }
+                // The block's length before its run-length coding is undone, and its bytes: as handed out (`count`), or
+                // to expand (`length`).
+                let length: Int, endBit: Int, storedCRC: UInt32, expanded: Int?
+                let bytes: UnsafeRawPointer
+                if let block {
+                    do throws(Failure) {
+                        if let failure = block.readFailure { throw failure }
+                        if let error = block.error { throw failed(error, cursor) }
+                    } catch {
+                        releaseSlot(block.slot)
+                        throw error
+                    }
+                    (length, endBit, storedCRC) = (block.blockLength, block.endBit, block.storedCRC)
+                    expanded = block.expanded ? block.produced : nil
+                    // Unsafe: the slot's address; the emitter's until it releases the slot, after the expansion.
+                    unsafe bytes = UnsafeRawPointer(slotBase(block.slot))
+                } else {
+                    let decoded = try chain.decode(stage, at: bit, block: cursor.index)
+                    unitsDecodedInOrder.add(1, ordering: .relaxed)
+                    (length, endBit, storedCRC, expanded) = (decoded.length, decoded.endBit, decoded.storedCRC, nil)
+                    // Unsafe: the chain's own block buffer, unchanged until its next decode, after the expansion.
+                    unsafe bytes = UnsafeRawPointer(chain.block.base)
+                }
+                do throws(Failure) {
+                    guard length <= level * 100_000 else { throw failed(.invalidValue, cursor) }
+                    // Its CRC was checked where it was decoded: nothing of a damaged block is handed out.
+                    if let expanded {
+                        // Unsafe: the slot's bytes, the emitter's until it releases the slot (below).
+                        try await unsafe copyOut(bytes, count: expanded, &cursor)
+                    }
+                    var expander = BZip2RunExpander()
+                    while expanded == nil, !expander.isDone(length) {
+                        let room = try await unsafe room(&cursor)
+                        let written: Int
+                        do throws(BytesError) {
+                            // Unsafe: the block's `length` bytes (its slot, or the chain's own buffer, which the emitter
+                            // holds), and the room in its pool buffer.
+                            written = try unsafe expander.expand(bytes, length: length, into: room, checksum: false)
+                        } catch {
+                            throw failed(error, cursor)
+                        }
+                        try await advance(&cursor, by: written)
+                    }
+                } catch {
+                    if let block { releaseSlot(block.slot) }
+                    throw error
+                }
+                if let block { releaseSlot(block.slot) }
+                combined = (combined << 1 | combined >> 31) ^ storedCRC
+                bit = endBit
+                consumedInput.store((bit >> 3) - file.lowerBound, ordering: .relaxed)
+            }
+        }
+    }
+
+    /// What the emitter reads of a bzip2 stream itself: stream headers, magics and end markers, and blocks it decodes
+    /// in order (past the waste budget). The buffers and decoder for those blocks are made by the first one: a regular
+    /// stream has none, and they were 8 mallocs and about 11 MB made per stream (the decoder's 8 MB workspace).
+    struct BZip2Chain: ~Copyable {
+        static var blockMagic: UInt64 { 0x3141_5926_5359 }
+        static var endMagic: UInt64 { 0x1772_4538_5090 }
+
+        /// A block's compressed bytes, its bytes decoded (before its run-length coding is undone), the CRC's scratch,
+        /// and the decoder.
+        final class InOrder {
+            let input = RawStorage(byteCount: ParallelStreamSource.bzip2Reach)
+            let block = RawStorage(byteCount: 1 << 20)
+            let check = RawStorage(byteCount: 64 << 10)
+            var decoder = BZip2BlockDecoder()
+        }
+
+        let file: Range<Int>
+        let small = RawStorage(byteCount: 16, alignment: RawStorage.small)
+        private var inOrder: InOrder?
+
+        init(file: Range<Int>) {
+            self.file = file
+        }
+
+        /// The last block ``decode(_:at:block:)`` decoded (its bytes before the run-length coding is undone).
+        var block: RawStorage {
+            guard let inOrder else { preconditionFailure("bzip2's chain read before a block was decoded in order") }
+            return inOrder.block
+        }
+
+        struct Decoded {
+            var length: Int
+            var endBit: Int
+            var storedCRC: UInt32
+        }
+
+        /// The 8 bytes at `offset`, big-endian (zeros past the stream's end).
+        func window(_ stage: Stage, at offset: Int) throws(Failure) -> UInt64 {
+            let count = max(0, min(8, file.upperBound - offset))
+            // Unsafe: the small storage's 16 bytes, this emitter's own: zeroed, then `count` (at most 8) read into them.
+            unsafe small.base.initializeMemory(as: UInt8.self, repeating: 0, count: 16)
+            if count > 0 {
+                try unsafe stage.read(at: offset, into: UnsafeMutableRawBufferPointer(start: small.base, count: count))
+            }
+            return UInt64(bigEndian: unsafe small.base.load(as: UInt64.self))
+        }
+
+        /// The level of the stream header (`BZh1` through `BZh9`) at `position`, or `nil` if there's none.
+        func level(_ stage: Stage, at position: Int) throws(Failure) -> Int? {
+            let header = try window(stage, at: position) >> 32
+            guard header >> 8 == 0x42_5A_68, header & 0xFF >= 0x31, header & 0xFF <= 0x39 else { return nil }
+            return Int(header & 0xFF) - 0x30
+        }
+
+        /// `count` (1 through 56) bits at bit `bit` of the stage's input.
+        func bits(_ stage: Stage, at bit: Int, count: Int) throws(Failure) -> UInt64 {
+            try (window(stage, at: bit >> 3) << UInt64(bit & 7)) >> UInt64(64 - count)
+        }
+
+        /// Decodes the block at bit `bit` into ``block``.
+        mutating func decode(_ stage: Stage, at bit: Int, block index: Int) throws(Failure) -> Decoded {
+            let offset = bit >> 3
+            let count = min(file.upperBound, offset + ParallelStreamSource.bzip2Reach) - offset
+            let parts = inOrder ?? InOrder()
+            inOrder = parts
+            // A local, so the span below borrows it for the whole block.
+            let input = parts.input
+            // Unsafe: `count` bytes (at most its size) of the chain's own input storage.
+            try unsafe stage.read(at: offset, into: UnsafeMutableRawBufferPointer(start: input.base, count: count))
+            do throws(BytesError) {
+                let decoded = try parts.decoder.decodeBlock(input.bytes(0..<count), atBit: bit & 7)
+                // Unsafe: the chain's own check buffer.
+                try unsafe parts.decoder.verify(decoded, scratch: UnsafeMutableRawBufferPointer(start: parts.check.base, count: parts.check.byteCount))
+                // Unsafe: the chain's block storage holds 1 MiB, more than a block's 900,000 bytes.
+                unsafe parts.decoder.copyBlock(decoded, to: parts.block.base)
+                return Decoded(length: decoded.length, endBit: (offset << 3) + decoded.endBit, storedCRC: decoded.storedCRC)
+            } catch {
+                throw Failure(.decoding(error, block: index, kind: .stream))
+            }
+        }
+    }
+}

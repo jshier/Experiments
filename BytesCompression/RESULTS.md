@@ -8,6 +8,111 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-11-28, later: allocations and system calls in the parallel sources, ParallelDeflate, and prefixes
+
+A survey (`~/Scratch/compression-alloc-survey.noindex`, its probe package `probes.noindex`: rows `P:*`, run with
+`swift package --package-path … benchmark --filter 'P:…'`) ranked eight findings; four are fixed. Before is the
+survey's run of the same probes and the gates' thresholds before this work; after is this code, the same machine.
+
+| Row | Before | After |
+|---|---|---|
+| `Allocations:Stream_zstd_parallel_8MiB` / `32MiB` (gate) | 151 / 159 mallocs | 136 / 136 |
+| `Allocations:Stream_xz_parallel_8MiB` / `32MiB` (gate) | 162 / 164 | 139 / 142 |
+| `Allocations:Stream_bzip2_parallel_8MiB` / `32MiB` (gate) | 171 / 176 | 132 / 135 |
+| `P:StreamFile_zstd_32MiB_d10` (a `pread` stage, as NativeAEA's) | 2,521 syscalls, 149 M instructions, 17 ms CPU | 476, 142 M, 16 ms |
+| `P:StreamMemory_zstd_32MiB_d10` (the same from memory) | 131 syscalls, 138 M | 127, 139 M |
+| `P:ParallelDeflate_stream_16_flushes`, 16 KiB flushes (`AllocProbe pstream 20 16384`) | 5 mallocs a flush in `compressWindow` | 0 |
+| NativeAEA `decodedPrefix(512)`, 64 KB streams (`P:aeaPrefix512_*` less `P:aeaOpen_*`; before: `P:prefix512_*`, the old code's replica) | xz 6 mallocs (5 large, 2.9 MB), gzip 7, zstd 7, bzip2 5, LZFSE 5 | xz 4 (3), gzip 5 (3), zstd 5 (4), bzip2 3 (2), LZFSE 4 (3) |
+
+- **Slots carved from one storage** (`ParallelStreamSource`: `slotStorage`, `slotBase(_:)`): a `RawStorage` per slot
+  was 2 mallocs each (12 slots at 10 decoders).
+- **bzip2's in-order machinery made lazily**: `BZip2Chain`'s input, block, check, and decoder (8 mallocs and 3.4 MB,
+  plus an 8 MB workspace) live in a class made the first time a block decodes in order (a regular file has none), and
+  each decoder task's 64 KiB `check` buffer the first time a block's runs overflow its slot.
+- **The zstd frame walk reads through a window** (`produceFrames`): a stage read per 3-byte block header was a `pread`
+  each through a file. A fixed 4 KiB window left 1,350 calls (this fixture's blocks are 4.5 KB: Bytes' encoder at
+  level 3), 16 KiB 669, 64 KiB 407; CPU and wall time equal for all three (16 ms, 2.3 ms). A fixed 64 KiB window would
+  copy half of a file of libzstd's 128 KiB blocks to read their headers, so a refill reads 64 KiB only after a block
+  under 8 KiB and 4 KiB otherwise (one read per header past large blocks, as the 4 KiB window did): 476 calls here.
+  The rest of the gap to memory is the decoders' unit reads, inherent to a `pread` stage.
+  `ParallelStreamSourceTests.zstdHeaderWindow` sweeps tiny-block frames over 48 shifts so headers end every read at
+  every offset; claiming 2 bytes more than a read filled fails it (a precondition), where the unshifted stream alone
+  passed.
+- **ParallelDeflate's one-chunk round runs on the calling thread**: `concurrentPerform` cost a closure box, two block
+  copies, and libdispatch's continuations (5 mallocs) and about 3 system calls a round. A 64 KiB flush on 10 lanes is
+  still two 32 KiB chunks in parallel (`job(byteCount:)` splits to 32 KiB to use the lanes), so the probe's 64 KiB
+  flushes keep 80 mallocs; flushes up to 32 KiB (SocketStream's messages mostly) allocate nothing. The rest would need
+  `dispatch_apply_f`, unavailable in Swift: a C shim and an unsafe context pointer for about 3 mallocs a round
+  (Open-Items 39).
+- **NativeAEA's `CompressedFile.decodedPrefix(_:)`** made a `ChunkedDecompressor` (two 1.31 MB buffers and 256 KiB of
+  staging) and decoded a whole chunk (up to 1 MiB) for 512 bytes. Streaming formats now decode into the prefix through
+  a `Decompressor` and a read buffer of a unit's size (at least 64 KiB); the others keep the chunked path. Two things
+  the first version got wrong, both caught by the new checks in `CompressedFileTests`: `.Z` reports `.finished`
+  wherever its input runs out (the end rule is `DecompressionFormat.endIsFinal(unconsumed:inputEnded:)`, now public),
+  and a cut stream must fail as the chunked path did (a one-block LZ4 frame cut short has no decodable prefix), not
+  return fewer bytes. Instructions are equal on these 64 KB streams (the old chunk was the whole stream: xz 5,059 →
+  5,050 K, gzip 549 → 551 K); on a longer stream the new path stops at the prefix where the old one decoded up to
+  1 MiB. What's left: the decoder's state, the read buffer, and the prefix.
+
+Not done (findings 5, 6, 8): task frames overflowing their first slab (1–2 a task), the shape analysis' small arrays
+(about 8 an xz stream), and making codecs (Brotli's decoder 13 mallocs; clients reuse theirs). Open-Items 40.
+
+## 2026-11-28: one block-header layout for zstd, one footer check for xz (baseline `consolidate-zstd`)
+
+Writeups/Macros-Plan-2026-11-28.md, phase 7 (the record macros stay out of BytesCompression: swift-syntax builds from
+source here). `ZstdBlockHeader` holds the layout the two decoders, the frame walker, and the encoder share;
+`XZStreamFooter` the checks `checkFooter`, the block finder, and the size estimate share. The small zstd decode rows
+(L3 at 1–64 KB, L19 at 4 KB) are equal or lower than `step6-zstd-window-new` (a flat 1–2 K: noise under 100 K, not one
+block header).
+
+## 2026-11-27: multi-unit streams decoded in parallel (`ParallelStreamSource`; times provisional: load 25–474)
+
+Step 6 of `Writeups/Archives-Plan-2026-11-27.md`. `ParallelStreamSource.make` (BytesCompressionAsync) returns a parallel
+source when a stream has independent units, `StreamBlockSource` otherwise, with the same output contract (blocks in
+order, full but the last, carry region, `consumedInput`, failures as `.stream`): xz blocks located from the indexes
+read from the end (each block's header, padding, and CRC-32/CRC-64 checked against its record); Zstandard frames by
+walking frame and block headers; bzip2 blocks by a vectorized scan for the 48-bit magic at every bit offset, a match
+accepted only where the previous block ended (false matches decoded and dropped, their waste budgeted to a quarter of
+the file), each block's CRC checked before any of it is handed out. Anything irregular decodes in order. NativeAEA's
+`CompressedFile` and `StreamArchive` use it.
+
+| Benchmark (p50) | Instructions in order → parallel | Wall in order → parallel |
+|---|---|---|
+| Stream source xz 8 / 32 MiB | 637 → 636 M / 2,596 → 2,594 M | 72 → 23 ms / 304 → 68 ms |
+| Stream source zstd 8 / 32 MiB | 35 → 34 M / 142 → 139 M | 3.3 → 1.1 ms / 14 → 5.2 ms |
+| Stream source bzip2 8 / 32 MiB | 434 → 459 M / 1,766 → 1,864 M | 68 → 26 ms / 282 → 87 ms |
+
+End to end on `~/Scratch/archives-measure.noindex/single` (instructions and cycles from `/usr/bin/time -l`):
+
+| Input | Ours, parallel | Ours, in order | The tool |
+|---|---|---|---|
+| `big.bin.xz` (85 blocks) | 10.67 G instructions, 4.16 G cycles | 10.76 G, 4.01 G | `xz -dc -T0`: 16.3 G, 8.96 G |
+| `big.bin.bz2` (one stream) | 114.9 G, 50.9 G cycles | 111.6 G, 49.1 G | `bzip2`/`pbzip2`: one core, about 30 s |
+| pbzip2-made `big.bin.bz2` | 114.7 G, 51.4 G cycles | — | `pbzip2 -dc -p10`: 226 G, 111 G |
+| pzstd-made `big.bin.zst` (127 frames) | 9.52 G, 3.07 G cycles | 9.06 G | `zstd -dc`: 9.88 G; `pzstd -d`: 9.86 G |
+
+Mallocs per decode don't grow with the stream (8 → 32 MiB: xz 162 → 164, zstd 151 → 159, bzip2 171 → 176;
+thresholds in `Thresholds/`). The idle wall times are in the plan's step-6 table. Not done: BGZF gzip, xz's SHA-256
+check (on either path: BytesCompression doesn't depend on BytesCrypto).
+
+### Review fixes (baselines `step6-zstd-window-old` → `step6-zstd-window-new`)
+
+`ZstdDecoder.decompressAll` (the parallel source's frames) now bounds matches by each frame's window (and the format's
+size hint), as streaming does: its history's start moves to the window before each compressed block, nothing per
+sequence. Every one-shot row (`Zstd decode L1/L3/L19 …: Bytes`, Silesia and 1–64 KB) has the same instructions at the
+table's precision (dickens L3 136 M, mozilla L3 477 M, x-ray L19 164 M; the largest change, dickens L19 4 KB, 82 → 83 K).
+Also: an LZ4 `-BD` frame's blocks no longer reach into the previous frame; a block deferred for an emptier buffer is
+placed by the next call (a caller keeping more history than 64 KiB waited forever); Zstandard frames too large for a
+slot share one streaming decoder; bzip2's waste budget counts a retried false match's extended read. Stream mallocs:
+zstd 159–163 at 8 MiB and 159–160 at 32 MiB (thresholds 151 and 159; xz, untouched, 163 against 162: the decoders that
+take a unit, and so make their read buffers, vary with scheduling). The six `Allocations:Stream_*` rows now carry a
+tolerance of 16 (`StreamSourceFixtures.allocations`): within it, all pass; something per unit would grow 4x from 8 to
+32 MiB.
+
+Idle, through `nunarchive -d` (the plan's step-6 table): `big.bin.xz` 277 ms against `xz -dc -T0` 963, `big.bin.bz2`
+1.95 s against `pbzip2` 29.4, the pbzip2-made file 2.67 s against 3.70, the pzstd-made file 189 ms against `pzstd -dc`
+242 (it tied before Disk wrote one file's pieces in order: Disk/RESULTS.md).
+
 ## 2026-11-25, latest: Errors, `Compressor`, detection, and limits that aren't reservations (open items 27, 25, 24, 15; baselines `api-before` → `api-after`)
 
 Plan, its two adversarial reviews, and what changed: `../Writeups/API-Items-Plan-2026-11-25.md`.

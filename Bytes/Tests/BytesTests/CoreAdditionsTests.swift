@@ -254,6 +254,176 @@ import Testing
         #expect(try header.read(Int.self, asciiOctalDigits: 11) == 0o1750)
     }
 
+    /// The digit `byte` spells, or `nil`: the obvious decoding the word-at-a-time reader must agree with.
+    static func hexDigit(_ byte: UInt8) -> UInt64? {
+        switch byte {
+        case 0x30...0x39: UInt64(byte - 0x30)
+        case 0x41...0x46: UInt64(byte - 0x37)
+        case 0x61...0x66: UInt64(byte - 0x57)
+        default: nil
+        }
+    }
+
+    @Test func hexFieldsOfEveryWidth() throws {
+        var random = SplitMix64(seed: 16)
+        let alphabet = Array("0123456789abcdefABCDEF".utf8)
+        for count in 1...16 {
+            for _ in 0..<20 {
+                let digits = (0..<count).map { _ in alphabet[Int(random.next() % UInt64(alphabet.count))] }
+                let expected = digits.reduce(UInt64(0)) { $0 << 4 | Self.hexDigit($1)! }
+                // Ending at the data's end (the digit-at-a-time path below 8 bytes), then followed by more bytes.
+                for trailing in [0, 1, 7, 8] {
+                    let data = digits + [UInt8](repeating: 0x20, count: trailing)
+                    var reader = BytesReader(data.span)
+                    #expect(try reader.read(UInt64.self, asciiHexDigits: count) == expected, "\(count) + \(trailing)")
+                    let remainingByteCount = reader.remainingByteCount
+                    #expect(remainingByteCount == trailing)
+                }
+                // Starting mid-byte (the bit cursor's slow path).
+                let shifted = BitWriterHelper.shiftedByNibble(digits)
+                var reader = BytesReader(shifted.span)
+                _ = try reader.read(Nibble.self)
+                #expect(try reader.read(UInt64.self, asciiHexDigits: count) == expected)
+            }
+        }
+        // Every digit in every lane: "0123456789abcdef" read 8 at a time from each offset, both cases.
+        for text in ["0123456789abcdef0123456", "0123456789ABCDEF0123456"] {
+            let data = Array(text.utf8)
+            for offset in 0...(data.count - 8) {
+                var reader = BytesReader(data.span)
+                try reader.skip(byteCount: offset)
+                let expected = data[offset..<(offset + 8)].reduce(UInt64(0)) { $0 << 4 | Self.hexDigit($1)! }
+                #expect(try reader.read(UInt64.self, asciiHexDigits: 8) == expected, "\(text) at \(offset)")
+            }
+        }
+    }
+
+    /// Every byte value at every position, on each path: one load (≤ 8 digits, 8 bytes left), two (9–16), and a
+    /// digit at a time (fewer than 8 bytes left): accepted exactly when it's a hexadecimal digit, consuming nothing
+    /// when not.
+    @Test func hexAcceptsExactlyTheDigits() throws {
+        for (count, trailing) in [(1, 7), (3, 5), (8, 0), (8, 8), (9, 0), (12, 4), (16, 0), (5, 0)] {
+            for position in 0..<count {
+                for byte in UInt8.min...UInt8.max {
+                    var data = [UInt8](repeating: 0x35, count: count + trailing) // "5"s
+                    data[position] = byte
+                    var reader = BytesReader(data.span)
+                    if let digit = Self.hexDigit(byte) {
+                        var expected: UInt64 = 0
+                        for index in 0..<count {
+                            expected = expected << 4 | (index == position ? digit : 5)
+                        }
+                        #expect(try reader.read(UInt64.self, asciiHexDigits: count) == expected)
+                    } else {
+                        #expect(throws: BytesError.invalidValue, "\(count) \(position) \(byte)") {
+                            _ = try reader.read(UInt64.self, asciiHexDigits: count)
+                        }
+                        let remainingByteCount = reader.remainingByteCount
+                        #expect(remainingByteCount == count + trailing)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func hexLimitsAndOverflow() throws {
+        let data = Array("1ff".utf8)
+        var reader = BytesReader(data.span)
+        #expect(throws: BytesError.invalidValue) { _ = try reader.read(UInt8.self, asciiHexDigits: 3) } // 511
+        #expect(try reader.read(UInt16.self, asciiHexDigits: 3) == 0x1FF)
+        var short = BytesReader(data.span)
+        #expect(throws: BytesError.insufficientData) { _ = try short.read(Int.self, asciiHexDigits: 4) }
+        #expect(throws: BytesError.invalidValue) { _ = try short.read(Int.self, asciiHexDigits: 17) }
+        #expect(throws: BytesError.invalidValue) { _ = try short.read(Int.self, asciiHexDigits: 0) }
+        // 16 digits fill a `UInt64`; `Int` can't hold the top bit.
+        let full = Array("ffffffffffffffff".utf8)
+        var wide = BytesReader(full.span)
+        #expect(throws: BytesError.invalidValue) { _ = try wide.read(Int.self, asciiHexDigits: 16) }
+        let remainingByteCount = wide.remainingByteCount
+        #expect(remainingByteCount == 16)
+        #expect(try wide.read(UInt64.self, asciiHexDigits: 16) == .max)
+        // Overflowing the type on the one-load path (8 bytes left) consumes nothing too.
+        let wideWithMore = Array("1ff     ".utf8)
+        var fast = BytesReader(wideWithMore.span)
+        #expect(throws: BytesError.invalidValue) { _ = try fast.read(UInt8.self, asciiHexDigits: 3) }
+        let fastRemaining = fast.remainingByteCount
+        #expect(fastRemaining == 8)
+        // An invalid byte read at a bit offset (the slow path), consuming nothing.
+        let shifted = BitWriterHelper.shiftedByNibble(Array("12g4".utf8))
+        var offset = BytesReader(shifted.span)
+        _ = try offset.read(Nibble.self)
+        let before = offset.remainingByteCount
+        #expect(throws: BytesError.invalidValue) { _ = try offset.read(Int.self, asciiHexDigits: 4) }
+        let after = offset.remainingByteCount
+        #expect(after == before)
+        // A newc header's fields.
+        let newc = Array("070701000002E5000081A4".utf8)
+        var header = BytesReader(newc.span)
+        try header.skip(byteCount: 6)
+        #expect(try header.read(Int.self, asciiHexDigits: 8) == 0x2E5)
+        #expect(try header.read(Int.self, asciiHexDigits: 8) == 0o100644)
+    }
+
+    @Test func octalAndHexWritersRoundTrip() throws {
+        /// `value` in `radix`, with leading zeros to `count` digits.
+        func padded(_ value: UInt64, radix: Int, uppercase: Bool = false, to count: Int) -> [UInt8] {
+            let digits = String(value, radix: radix, uppercase: uppercase)
+            return Array((String(repeating: "0", count: max(0, count - digits.count)) + digits).utf8)
+        }
+        var random = SplitMix64(seed: 21)
+        for count in 1...21 {
+            for _ in 0..<20 {
+                let value = count == 21 ? random.next() >> 1 : random.next() & ((1 << (3 * count)) - 1)
+                var storage = [UInt8](repeating: 0, count: count)
+                var span = storage.mutableSpan
+                var writer = AlignedBytesWriter(&span)
+                try writer.write(value, asciiOctalDigits: count)
+                _ = consume writer
+                _ = consume span
+                #expect(storage == padded(value, radix: 8, to: count))
+                var reader = BytesReader(storage.span)
+                #expect(try reader.read(UInt64.self, asciiOctalDigits: count) == value)
+            }
+        }
+        for count in 1...16 {
+            for uppercase in [false, true] {
+                let value = count == 16 ? random.next() : random.next() & ((1 << (4 * count)) - 1)
+                var storage = [UInt8](repeating: 0, count: count)
+                var span = storage.mutableSpan
+                var writer = AlignedBytesWriter(&span)
+                try writer.write(value, asciiHexDigits: count, uppercase: uppercase)
+                _ = consume writer
+                _ = consume span
+                #expect(storage == padded(value, radix: 16, uppercase: uppercase, to: count))
+                var reader = BytesReader(storage.span)
+                #expect(try reader.read(UInt64.self, asciiHexDigits: count) == value)
+            }
+        }
+        // Too many digits for the count, negative values, and counts out of range write nothing.
+        var storage = [UInt8](repeating: 0, count: 4)
+        var span = storage.mutableSpan
+        var writer = AlignedBytesWriter(&span)
+        #expect(throws: BytesError.invalidValue) { try writer.write(0o10, asciiOctalDigits: 1) }
+        #expect(throws: BytesError.invalidValue) { try writer.write(0x10, asciiHexDigits: 1) }
+        #expect(throws: BytesError.invalidValue) { try writer.write(-1, asciiHexDigits: 2) }
+        #expect(throws: BytesError.invalidValue) { try writer.write(1, asciiOctalDigits: 22) }
+        #expect(throws: BytesError.invalidValue) { try writer.write(1, asciiHexDigits: 17) }
+        // The limits: 21 octal digits hold 63 bits, 16 hex digits all 64.
+        #expect(throws: BytesError.invalidValue) { try writer.write(UInt64(1) << 63, asciiOctalDigits: 21) }
+        #expect(throws: BytesError.insufficientCapacity) { try writer.write(1, asciiHexDigits: 5) }
+        let byteCount = writer.byteCount
+        #expect(byteCount == 0)
+        _ = consume writer
+        _ = consume span
+        var full = [UInt8](repeating: 0, count: 16)
+        var fullSpan = full.mutableSpan
+        var fullWriter = AlignedBytesWriter(&fullSpan)
+        try fullWriter.write(UInt64.max, asciiHexDigits: 16)
+        _ = consume fullWriter
+        _ = consume fullSpan
+        #expect(full == Array("ffffffffffffffff".utf8))
+    }
+
     @Test func decimalDigitsUpToALimit() throws {
         func read(_ text: String, upTo limit: Int) throws(BytesError) -> (Int, Int) {
             let data = Array(text.utf8)

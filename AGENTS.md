@@ -23,12 +23,16 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz, bzip2, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
 | `MQTT` | MQTT 5 packets on Bytes | `Benchmarks/RESULTS.md` |
 | `SocketStream` | MQTT over sockets with a PR toolchain's I/O, compressed and TLS-encrypted through Bytes pipelines | `RESULTS.md` |
-| `NativeZipArchive` | ZIP extraction, every method and encryption in Swift; `ZipExtractor`; `nunzip`; typed `throws(ZipError)` | `Benchmarks/RESULTS.md` |
-| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, extracted as `aa extract`/`xip --expand` do; `nunarchiver`; `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
+| `NativeZipArchive` | ZIP extraction, every method and encryption in Swift; `ZipExtractor`; typed `throws(ZipError)` | `Benchmarks/RESULTS.md` |
+| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, extracted as `aa extract`/`xip --expand` do; `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
+| `Native7z` | 7z extraction (every coder 7-Zip writes, AES), folders in parallel through Disk | `RESULTS.md` |
+| `NativeMacEncodings` | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble decoded through Disk | `RESULTS.md` |
+| `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `nunarchive` | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `PLAN.md`, `WRITEUP.md` |
 | `Nunarchiver` | macOS app (TCA26, Xcode project) replacing Archive Utility; build with its `build.sh` | — |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md` |
+| `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
 | `NativeISO8601`, `*Benchmark` | Smaller benchmarks | READMEs |
 
 Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark); baselines in each
@@ -48,10 +52,14 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
 - **No warnings** in sources, tests, or benchmarks with Xcode's toolchain (unless the warning is the experiment):
   `swift build --build-tests` after touching files (an incremental build doesn't repeat warnings for files it doesn't
   recompile). In tests, `#expect(throws:) { _ = try … }`.
-- After renaming or moving public API, check Bytes' DocC links: `swift build --target Bytes -Xswiftc
-  -emit-symbol-graph -Xswiftc -emit-symbol-graph-dir -Xswiftc /abs/sg`, then `xcrun docc convert
-  Sources/Bytes/Bytes.docc --additional-symbol-graph-dir /abs/sg --output-path /abs/out --analyze`, and look for
-  "doesn't exist". Link reader/writer members on `GenericBytesReader`/`GenericBytesWriter`.
+- After renaming or moving public API, check the DocC links of the module (catalogs: Bytes, BytesCrypto,
+  BytesCompression, BytesCompressionAsync): `swift build --target MODULE -Xswiftc -emit-symbol-graph -Xswiftc
+  -emit-symbol-graph-dir -Xswiftc /abs/sg`, copy only `MODULE.symbols.json` and `MODULE@*.symbols.json` into their own
+  directory (a dependency's graph makes docc see several main modules), then `xcrun docc convert
+  Sources/MODULE/MODULE.docc --additional-symbol-graph-dir /abs/sg-MODULE --output-path /abs/out --analyze
+  --diagnostics-file /abs/d.json`, and look for "doesn't exist" naming the module's own symbols (links into other
+  modules, such as `BytesError` from BytesCompression, never resolve in one module's build; non-public symbols can't be
+  linked from public docs: write them in code voice). Link reader/writer members on `GenericBytesReader`/`GenericBytesWriter`.
 - **Swift style**: public API `@inlinable` (measure: it changes codegen), `sending` over `@Sendable` where it fits,
   every `unsafe` expression with a comment saying why it's safe.
 - New Xcode projects and targets: set `SWIFT_DEFAULT_ACTOR_ISOLATION` to `nonisolated` (templates say `MainActor`);
@@ -69,10 +77,10 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
 - **SwiftFormat**: `swiftformat .` from the root (options and their reasons in `.swiftformat`) at the end of every
   change set, after tests pass; then only `swift build --build-tests` per package (and Nunarchiver's `build.sh`), no
   warnings. Never while another agent edits the tree. Agents format the files they changed before reporting. Known
-  traps: `redundantParens` turns `!(unsafe f())` into unparseable `!unsafe f()` (write `unsafe !f()`); the `isEmpty`
-  rule breaks types with `count` but no `isEmpty` (add one; keep tuple counts out of `count == 0`); `redundantSelf`
+  traps: `redundantParens` turns `!(unsafe f())` into unparseable `!unsafe f()` (write `unsafe !f()`); `redundantSelf`
   can drop a TCA26 `@FeatureEnvironment` `self.` (`// swiftformat:disable:next redundantSelf`). Bug reports:
-  `~/Scratch/swiftformat-bugs.noindex/`.
+  `~/Scratch/swiftformat-bugs.noindex/`. The `isEmpty` rule is off: write `isEmpty` yourself where it's cheaper than
+  `count == 0` (a collection whose `count` walks or computes), and measure when unsure.
 - **Edit/Write for file changes**, not `sed -i` or scripts; jq for JSON, yq for XML/YAML/TOML, no inline Python; never
   `rm -rf "$VAR"` without checking the variable. The Edit tool drops trailing whitespace from its strings (it glued
   `packagevar`, `structName`, `=try` in three batch edits): end replacements at a non-space character, and after a
@@ -140,7 +148,8 @@ One line each; the reference is `Tools/README.md`.
 | `loops FILE\|--target PKG TARGET PATTERN [--require OPS] [--forbid OPS]` | Natural and irreducible loops of matching functions with a verdict (`vector128`, `scalar`, `+lane-moves`, `+calls`); an assertion with `--require`/`--forbid`. PATTERN is a regex on demangled names without parameter types: anchor it (`…:\)`) |
 | `remarks` | Swift's own LLVM optimization remarks (vectorized or why not; `--passes sil-inliner`, `inline`, …) |
 | `swiftc-target PKG TARGET -- ARGS` | A target's exact `swiftc` command plus yours: SIL, IR, assembly with real flags |
-| `calls FILE\|--target … PATTERN [--callee REGEX] [--sum]` | Static call sites per caller and callee; exit 1 when nothing matches (that's the answer to "no `swift_retain`") |
+| `calls FILE\|--target … PATTERN [--callee REGEX] [--sum] [--branches]` | Static call sites per caller and callee; exit 1 when nothing matches (that's the answer to "no `swift_retain`"); `--branches`: conditional branches and their direction, constant-time code's review list |
+| `ct-check --variant V… -- PROGRAM ARGS` | Constant time by counts: a program's retired instructions per secret (`{}` in ARGS), minimum of repeats, against the noise; Bytes' `CryptoTiming` is the driver |
 | `sil-trace` | SIL instructions matching MATCH after every pass that changed them |
 | `mca` | llvm-mca on the loop `loops` finds; a lower bound (Apple models derive from Cyclone) |
 | `bn` | Binary Ninja's MCP server from the shell; `loop-il` prints loops' IL |
@@ -221,6 +230,10 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   XxxBulkTests` sharing a static helper with the fast test; the fast form keeps every edge case.
 - **Tests import modules plainly**: no `@testable`, no `@_spi`, no `-enable-testing`. What a test needs is `package`
   (or `public`, by the access rule above).
+- **BytesCrypto changes run the portable builds' suites too** (`swift test --traits Portable --scratch-path
+  .build-portable` and `--disable-default-traits --scratch-path .build-portable-no-c`): the fallback code (bitsliced
+  AES, the Swift P-256 product, portable SHA) is the only code there, and the default build tests only its block
+  functions.
 - **Small groups first, the whole suite last**: `swift build --build-tests`, then `swift test --skip-build --filter
   'Suite/'` (several `--filter`s work) plus clients' suites; the full set once at the end.
 - **Shared helpers are Bytes' support products**, not copies: `BytesTestSupport` (`SplitMix64`, `SampleBytes`,

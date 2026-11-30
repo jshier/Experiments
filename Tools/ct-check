@@ -1,0 +1,105 @@
+#!/bin/bash
+# ct-check — whether a program retires the same work for every secret: constant time, checked by counts. PROGRAM runs
+# once per variant and repeat, with each `{}` in its arguments replaced by the variant (a secret's name or value), and
+# prints `count<TAB>NAME<TAB>VALUE` lines for what it measured around its loop (Bytes/Benchmarks/CryptoTiming prints
+# the instructions and cycles `proc_pid_rusage` counted). Kernel work billed to the process adds noise, never removes
+# any, so each variant's count is its minimum over the repeats; the noise is the largest gap between a variant's two
+# smallest runs (one run interrupted more can't widen it: the largest spread did, and hid a real difference).
+#
+# usage: Tools/ct-check [--repeats R] [--per N] [--tolerance T] [--compare NAME]... --variant V [--variant V]...
+#                       -- PROGRAM ARGS...
+#
+#   --repeats R      runs per variant (default 5)
+#   --per N          operations per run: counts print per operation (default 1)
+#   --tolerance T    per-operation difference always accepted (default 0)
+#   --compare NAME   the counts compared (default `instructions`); others (cycles) print for information
+#
+# Output, tab-separated: `variant NAME COUNT…` per variant (minimum per operation), then per compared count
+# `spread NAME BETWEEN NOISE verdict`, verdict `same` when the spread between variants is within max(T, 3 × noise),
+# else `differs`. Exit 1 when any compared count differs, 2 for bad usage, a run that fails or prints no counts, or a
+# compared name no run printed.
+#
+# Counts: exact within a run, but the kernel's interrupts and page faults land on whatever runs, so a few hundred
+# instructions per operation of noise are normal at microsecond operations; a secret-dependent branch per window or
+# limb shows above it. The exact check is static: no conditional branch on secrets in the compiled code (Tools/loops,
+# objdump), which this complements.
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+repeats=5
+per=1
+tolerance=0
+compare=()
+variants=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --repeats) need_value "$@"; need_number "$1" "$2"; repeats="$2"; shift ;;
+        --per) need_value "$@"; need_number "$1" "$2"; per="$2"; shift ;;
+        --tolerance) need_value "$@"; need_decimal "$1" "$2"; tolerance="$2"; shift ;;
+        --compare) need_value "$@"; compare+=("$2"); shift ;;
+        --variant) need_value "$@"; variants+=("$2"); shift ;;
+        -h|--help) usage ;;
+        --) shift; break ;;
+        *) die "unknown option $1 (PROGRAM goes after --)" ;;
+    esac
+    shift
+done
+[[ $# -ge 1 ]] || die "no PROGRAM (after --)"
+[[ ${#variants[@]} -ge 2 ]] || die "at least two --variant values to compare"
+[[ "$repeats" -ge 1 && "$per" -ge 1 ]] || die "--repeats and --per are at least 1"
+[[ ${#compare[@]} -ge 1 ]] || compare=(instructions)
+
+results="$(mktemp)" || die "no temporary file"
+trap 'rm -f "$results"' EXIT
+for variant in "${variants[@]}"; do
+    for ((run = 1; run <= repeats; run++)); do
+        command=()
+        for argument in "$@"; do
+            command+=("${argument//\{\}/$variant}")
+        done
+        output="$("${command[@]}")" || die "run failed: ${command[*]}"
+        counts="$(printf '%s\n' "$output" | grep -E $'^count\t' || true)"
+        [[ -n "$counts" ]] || die "no count lines from: ${command[*]}"
+        while IFS=$'\t' read -r _ name value; do
+            printf '%s\t%s\t%s\n' "$variant" "$name" "$value" >> "$results"
+        done <<< "$counts"
+    done
+done
+
+perl -e '
+    use strict; use warnings;
+    $SIG{__DIE__} = sub { print STDERR "error: $_[0]"; exit 2 };
+    my ($file, $per, $tolerance, $compared, @order) = @ARGV;
+    my %compare = map { $_ => 1 } split /,/, $compared;
+    my (%runs, @names, %seen);
+    open my $in, "<", $file or die;
+    while (<$in>) {
+        chomp; my ($variant, $name, $value) = split /\t/;
+        push @{$runs{$variant}{$name}}, $value;
+        push @names, $name unless $seen{$name}++;
+    }
+    my (%min, %noise);
+    for my $variant (@order) {
+        my @line = ("variant", $variant);
+        for my $name (@names) {
+            my @values = sort { $a <=> $b } @{$runs{$variant}{$name} // []};
+            die "no $name for $variant\n" unless @values;
+            $min{$name}{$variant} = $values[0] / $per;
+            # The gap between the two smallest runs: noise that a single spike (one run interrupted more) cannot widen.
+            my $gap = @values > 1 ? ($values[1] - $values[0]) / $per : 0;
+            $noise{$name} = $gap if !defined $noise{$name} || $gap > $noise{$name};
+            push @line, $name, sprintf("%.1f", $values[0] / $per);
+        }
+        print join("\t", @line), "\n";
+    }
+    for my $name (sort keys %compare) { die "no count named $name (the program printed: @names)\n" unless $seen{$name} }
+    my $failed = 0;
+    for my $name (grep { $compare{$_} } @names) {
+        my @values = sort { $a <=> $b } values %{$min{$name}};
+        my $between = $values[-1] - $values[0];
+        my $limit = $tolerance > 3 * $noise{$name} ? $tolerance : 3 * $noise{$name};
+        my $verdict = $between <= $limit ? "same" : "differs";
+        $failed = 1 if $verdict eq "differs";
+        printf "spread\t%s\t%.1f\t%.1f\t%s\n", $name, $between, $noise{$name}, $verdict;
+    }
+    exit $failed;
+' "$results" "$per" "$tolerance" "$(IFS=,; echo "${compare[*]}")" "${variants[@]}"

@@ -1,5 +1,6 @@
 internal import SwiftCompilerPlugin
 internal import SwiftDiagnostics
+internal import SwiftParser
 public import SwiftSyntax
 internal import SwiftSyntaxBuilder
 public import SwiftSyntaxMacros
@@ -63,6 +64,23 @@ struct MarkedProperty {
         guard case let .argumentList(arguments) = marker?.arguments else { return nil }
         return arguments.first { $0.label?.text == label }?.expression
     }
+
+    /// The marker's arguments, labeled or not, in order.
+    var arguments: [LabeledExprSyntax] {
+        guard case let .argumentList(arguments) = marker?.arguments else { return [] }
+        return Array(arguments)
+    }
+
+    /// The variadic argument that starts at the one labeled `label`: it and the unlabeled ones after it.
+    func variadicArguments(_ label: String) -> [ExprSyntax] {
+        var values: [ExprSyntax] = []
+        var collecting = false
+        for argument in arguments {
+            if argument.label?.text == label { collecting = true } else if argument.label != nil { collecting = false }
+            if collecting { values.append(argument.expression) }
+        }
+        return values
+    }
 }
 
 extension DeclGroupSyntax {
@@ -83,7 +101,7 @@ extension DeclGroupSyntax {
                 }
                 let marker = variable.attributes.compactMap { $0.as(AttributeSyntax.self) }.first {
                     let name = $0.attributeName.as(IdentifierTypeSyntax.self)?.name.text
-                    return name == "Flag" || name == "Field"
+                    return name == "Flag" || name == "Field" || name == "Magic"
                 }
                 properties.append(MarkedProperty(name: name, type: type, marker: marker, declaration: variable))
             }
@@ -96,6 +114,13 @@ extension DeclGroupSyntax {
         modifiers.contains { $0.name.text == "public" || $0.name.text == "package" }
             ? (modifiers.first { $0.name.text == "public" || $0.name.text == "package" }!.name.text + " ") : ""
     }
+}
+
+/// The attributes every generated member carries: `@inline(always)` (SE-0496, a guarantee: `@inline(__always)` is a
+/// hint the SIL inliner once declined for a 17-field record, which then returned through memory), plus `@inlinable`
+/// when the type is visible outside its module. `access` is `accessPrefix`.
+func inliningAttributes(_ access: String) -> String {
+    access.isEmpty ? "@inline(always) " : "@inlinable @inline(always) "
 }
 
 /// The kind of value a field holds, from its declared type.
@@ -125,4 +150,45 @@ extension ExprSyntax {
         }
         return trimmedDescription
     }
+
+    /// The value of an integer literal (decimal, `0x`, `0o`, `0b`, with `_`s), or `nil` for anything else.
+    var integerLiteralValue: UInt64? {
+        guard let literal = self.as(IntegerLiteralExprSyntax.self) else { return nil }
+        let text = literal.literal.text.filter { $0 != "_" }
+        for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] where text.hasPrefix(prefix) {
+            return UInt64(text.dropFirst(2), radix: radix)
+        }
+        return UInt64(text)
+    }
+
+    /// The bytes of a string literal without interpolations, its escapes decoded, or `nil` for anything else.
+    var stringLiteralBytes: [UInt8]? {
+        guard let literal = self.as(StringLiteralExprSyntax.self), let value = literal.representedLiteralValue else { return nil }
+        return Array(value.utf8)
+    }
+}
+
+/// The width of a byte group named in source (`Byte` 1, `Byte2` … `Byte16`), or `nil`.
+func byteGroupWidth(_ name: String) -> Int? {
+    if name == "Byte" { return 1 }
+    guard name.hasPrefix("Byte"), let width = Int(name.dropFirst(4)), (2...16).contains(width) else { return nil }
+    return width
+}
+
+/// `bytes` (1 to 16, in memory order) as an expression of their group: `(0x78 as Byte)`, or
+/// `Byte4(littleEndian: 0x2172_6178)` (the first byte least significant), which the compiler folds to a constant.
+func byteGroupExpression(_ bytes: [UInt8]) -> String {
+    guard bytes.count > 1 else { return "(0x\(hex(bytes[0], width: 2)) as Byte)" }
+    var digits = ""
+    for (index, byte) in bytes.reversed().enumerated() {
+        if index > 0 && index % 2 == 0 { digits += "_" }
+        digits += hex(byte, width: 2)
+    }
+    return "Byte\(bytes.count)(littleEndian: 0x\(digits))"
+}
+
+/// `value` in uppercase hexadecimal, with leading zeros to `width` digits.
+func hex(_ value: UInt8, width: Int) -> String {
+    let digits = String(value, radix: 16, uppercase: true)
+    return String(repeating: "0", count: max(0, width - digits.count)) + digits
 }

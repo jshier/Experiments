@@ -3,13 +3,16 @@ internal import Bytes
 // Keys and ECDSA signatures, generic over the curve: parsing (X9.63, SEC 1, PKCS #8, SubjectPublicKeyInfo, PEM),
 // ECDSA verification (SEC 1, 4.1.4), and ECDH (SEC 1, 3.3.1). `P256` and `P384` wrap these in concrete types.
 //
-// What runs in constant time: everything that touches a private key: deriving its public key and ECDH, which
-// multiply by the secret scalar with `JacobianPoint.multiply` (fixed windows, masked table reads, the addition's
-// special cases chosen by masks), then convert to affine coordinates with a Fermat inversion. Checked in the compiled
-// code (Xcode 27.3, 2026-11-18): P-256's `multiply` has six conditional branches, on the table-building loop's
-// counter and its index's parity, the select and window loops' counters, the first window, and the stack guard; the
-// table reads are `csel`s; `doubled` and `affineX` branch only
-// on the stack guard, and the inversion's `power` only on its public exponent. Parsing a private key checks its range
+// What runs in constant time: everything that touches a private key: deriving its public key (and signing's k·G),
+// by the generator's comb (`JacobianPoint.multiplyGenerator`: signed 7-bit digits, every table entry read under a
+// `cmeq` mask, the mixed addition's special cases chosen by masks) where the curve has one (P-256), else by
+// `JacobianPoint.multiply`; and ECDH, by `multiply` (signed 5-bit windows, masked reads of all 16 entries, the
+// special cases by masks); then affine coordinates by a Fermat inversion (P-256's an addition chain). Checked in
+// the compiled code (Xcode 27.3, 2026-11-28, default and no-C builds): `combMultiply` branches only on its window
+// counter and position, `combSelect` is `cmeq`/`and`/`orr` over a fixed 64 entries, `multiply`'s table read is
+// `cmp`/`csel`/`bit` over all 16 entries, `doubled`, `addingReportingDoubling`, and `addingAffine` branch only on the
+// stack guard, and the inversions only on loop counters or public exponents; `Tools/ct-check` counts are the same
+// for every secret (public key, signing per nonce and per key, ECDH, both curves). Parsing a private key checks its range
 // with ordinary comparisons, and comparing an embedded public key with the derived one isn't constant-time
 // either: both only say whether a key is well formed. Verification handles nothing secret and isn't constant-time.
 
@@ -38,6 +41,29 @@ func leftPad(_ magnitude: RawSpan, to count: Int, into output: inout MutableRawS
         output.storeBytes(of: 0, toByteOffset: index, as: UInt8.self)
     }
     output.copyBytes(from: magnitude.extracting(droppingFirst: start), toByteOffset: count &- significant)
+}
+
+/// `count` bytes filled by `write`: the fixed-size forms of keys and signatures.
+@inline(__always)
+func inlineBytes<let count: Int>(_ write: (inout MutableRawSpan) -> Void) -> InlineArray<count, UInt8> {
+    var bytes = InlineArray<count, UInt8>(repeating: 0)
+    var span = bytes.mutableSpan
+    var raw = MutableRawSpan(mutating: &span)
+    write(&raw)
+    return bytes
+}
+
+/// The first `count` bytes of `bytes` (a multiple of 8) from `generator`, a 64-bit draw for every 8 bytes.
+@inline(__always)
+func randomFill<let size: Int, G: RandomNumberGenerator>(
+    _ bytes: inout InlineArray<size, UInt8>, count: Int, using generator: inout G
+) {
+    precondition(count % 8 == 0 && count <= size)
+    var span = bytes.mutableSpan
+    var raw = MutableRawSpan(mutating: &span)
+    for offset in stride(from: 0, to: count, by: 8) {
+        raw.storeBytes(of: generator.next().littleEndian, toByteOffset: offset, as: UInt64.self)
+    }
 }
 
 // MARK: - Public keys
@@ -101,10 +127,10 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable {
         return bytes
     }
 
-    /// ECDSA verification (SEC 1, 4.1.4) of a signature over a digest.
-    func isValid(_ signature: ECSignatureCore<C>, digest: RawSpan) -> Bool {
-        // e: the digest's leftmost bits, as many as n has (n's bit length is a whole number of bytes on both
-        // curves), as an integer, reduced mod n (a digest of n's length is below 2n). A shorter digest is its value.
+    /// e of SEC 1 (RFC 6979's bits2int(h) mod n): the digest's leftmost bits, as many as n has (n's bit length is a
+    /// whole number of bytes on both curves), as an integer, reduced mod n (a digest of n's length is below 2n). A
+    /// shorter digest is its value.
+    static func digestScalar(_ digest: RawSpan) -> C.Scalar {
         let count = C.byteCount
         var padded = InlineArray<48, UInt8>(repeating: 0)
         do {
@@ -113,7 +139,12 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable {
             var raw = MutableRawSpan(mutating: &span)
             raw.copyBytes(from: digest.extracting(first: take), toByteOffset: count &- take)
         }
-        let e = C.Scalar(reducingBigEndian: padded.span.bytes.extracting(first: count))
+        return C.Scalar(reducingBigEndian: padded.span.bytes.extracting(first: count))
+    }
+
+    /// ECDSA verification (SEC 1, 4.1.4) of a signature over a digest.
+    func isValid(_ signature: ECSignatureCore<C>, digest: RawSpan) -> Bool {
+        let e = Self.digestScalar(digest)
         let w = signature.s.invertedVariableTime // s is public.
         let u1 = (e * w).canonicalWords
         let u2 = (signature.r * w).canonicalWords
@@ -140,6 +171,11 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
     /// r and s, both in [1, n − 1].
     let r: C.Scalar
     let s: C.Scalar
+
+    init(r: C.Scalar, s: C.Scalar) {
+        self.r = r
+        self.s = s
+    }
 
     /// A scalar in [1, n − 1] from a big-endian magnitude of at most ``PrimeCurve/byteCount`` significant bytes.
     static func scalar(_ magnitude: RawSpan) throws(BytesError) -> C.Scalar {
@@ -184,9 +220,14 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
         var bytes = [UInt8](repeating: 0, count: 2 &* C.byteCount)
         var span = bytes.mutableSpan
         var output = MutableRawSpan(mutating: &span)
+        writeRaw(to: &output)
+        return bytes
+    }
+
+    /// r ‖ s at the start of `output` (2 × ``PrimeCurve/byteCount`` bytes).
+    func writeRaw(to output: inout MutableRawSpan) {
         r.write(bigEndianTo: &output, at: 0)
         s.write(bigEndianTo: &output, at: C.byteCount)
-        return bytes
     }
 
     /// The ECDSA-Sig-Value DER, SEQUENCE { INTEGER r, INTEGER s }.
@@ -216,23 +257,32 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
 
     /// d from exactly ``PrimeCurve/byteCount`` big-endian bytes, and Q = dG.
     init(scalar bytes: RawSpan) throws(BytesError) {
-        guard bytes.byteCount == C.byteCount, let value = C.Scalar(bigEndian: bytes), value.zeroMask == 0 else {
-            throw .invalidValue
+        // All of it with data-independent timing: d's conversions as well as dG.
+        let (scalar, point) = try withDataIndependentTiming { () throws(BytesError) -> (InlineArray<6, UInt64>, AffinePoint<C>) in
+            guard bytes.byteCount == C.byteCount, let value = C.Scalar(bigEndian: bytes), value.zeroMask == 0 else {
+                throw .invalidValue
+            }
+            let scalar = value.canonicalWords
+            // dG for d in [1, n − 1] is never the identity.
+            guard let point = JacobianPoint<C>.multiplyGenerator(by: scalar).affine else { throw .invalidValue }
+            return (scalar, point)
         }
-        scalar = value.canonicalWords
-        // dG for d in [1, n − 1] is never the identity.
-        guard let point = JacobianPoint<C>.multiply(C.generator, by: scalar).affine else { throw .invalidValue }
+        self.scalar = scalar
         publicKey = ECPublicKeyCore(point: point)
     }
 
-    /// A random key from `generator`, which must be cryptographically secure.
+    /// A random key from `generator`, which must be cryptographically secure, drawn 64 bits at a time.
     init<G: RandomNumberGenerator>(using generator: inout G) {
         var bytes = InlineArray<48, UInt8>(repeating: 0)
+        // The candidates (the accepted d among them) cleared on the way out, as every other copy of d is.
+        defer {
+            var span = bytes.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            secureZero(&raw)
+        }
         while true {
             // Rejection sampling: uniform in [1, n − 1] (n is close to 2^bits on both curves, so this rarely loops).
-            for index in 0..<C.byteCount {
-                bytes[index] = generator.next()
-            }
+            randomFill(&bytes, count: C.byteCount, using: &generator)
             if let key = try? Self(scalar: bytes.span.bytes.extracting(first: C.byteCount)) {
                 self = key
                 return
@@ -328,10 +378,18 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
     init(pem: String) throws(BytesError) {
         // The DER bound to a local first: `.span` of a throwing call's result crashes the LLVM verifier at -Onone
         // (~/Scratch/swift-bugs/28).
-        if let der = try PEM.decodeAll(pem, label: "EC PRIVATE KEY").first {
+        // The decoded DER holds d: cleared once parsed (the PEM text, a `String`, can't be).
+        var documents = try PEM.decodeAll(pem, label: "EC PRIVATE KEY")
+        defer {
+            for index in documents.indices {
+                secureZero(&documents[index])
+            }
+        }
+        if let der = documents.first {
             try self.init(sec1: der.span.bytes)
         } else {
-            let der = try PEM.decode(pem, label: "PRIVATE KEY")
+            var der = try PEM.decode(pem, label: "PRIVATE KEY")
+            defer { secureZero(&der) }
             try self.init(pkcs8: der.span.bytes)
         }
     }
@@ -354,18 +412,35 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
         var bytes = [UInt8](repeating: 0, count: C.byteCount)
         var span = bytes.mutableSpan
         var output = MutableRawSpan(mutating: &span)
+        writeRaw(to: &output)
+        return bytes
+    }
+
+    /// d, big-endian, at the start of `output` (``PrimeCurve/byteCount`` bytes).
+    func writeRaw(to output: inout MutableRawSpan) {
         for index in 0..<(C.byteCount / 8) {
             output.storeBytes(of: scalar[index].bigEndian, toByteOffset: C.byteCount &- 8 &* (index &+ 1), as: UInt64.self)
         }
-        return bytes
+    }
+
+    /// Calls `body` with d, big-endian, in a stack buffer cleared afterwards.
+    func withRaw<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+        // 48 bytes: P-384's; a longer curve (P-521's 66) needs a larger buffer.
+        precondition(C.byteCount <= 48, "withRaw's buffer holds scalars of up to 48 bytes")
+        var bytes = InlineArray<48, UInt8>(repeating: 0)
+        var span = bytes.mutableSpan
+        var output = MutableRawSpan(mutating: &span)
+        writeRaw(to: &output)
+        defer { secureZero(&output) }
+        return try body(output.bytes.extracting(first: C.byteCount))
     }
 
     /// ECDH: the x coordinate of dQ, big-endian, at the start of `output` (``PrimeCurve/byteCount`` bytes).
     /// Constant-time in d.
     func sharedSecret(with other: ECPublicKeyCore<C>, into output: inout MutableRawSpan) {
-        let product = JacobianPoint<C>.multiply(other.point, by: scalar)
-        // Q is a valid point (checked when parsed) of prime order n, and d is in [1, n − 1]: dQ isn't the identity.
-        product.affineX.write(bigEndianTo: &output, at: 0)
+        // Q is a valid point (checked when parsed) of prime order n, and d is in [1, n − 1]: dQ isn't the identity. The
+        // secret's conversion out of Montgomery form (`write`) inside the data-independent timing too.
+        withDataIndependentTiming { JacobianPoint<C>.multiply(other.point, by: scalar).affineX.write(bigEndianTo: &output, at: 0) }
     }
 }
 
@@ -410,24 +485,29 @@ enum ECVerification<C: PrimeCurve> {
         for index in 1..<8 {
             qTable[index] = qTable[index &- 1] + twice
         }
-        let gTable = C.generatorTable
-        var accumulator = Point.identity
-        for index in (0...bits).reversed() {
-            if !accumulator.isIdentity { accumulator = accumulator.doubled }
-            let g = Int(gDigits[index])
-            if g > 0 {
-                accumulator = accumulator.adding(gTable[g &>> 1])
-            } else if g < 0 {
-                let multiple = gTable[(0 &- g) &>> 1]
-                accumulator = accumulator.adding(AffinePoint(x: multiple.x, y: multiple.y.negated))
+        // The pointer reads below assume all 64 odd multiples: a curve whose table is short would read past it.
+        precondition(C.generatorOddMultiples.count == 64 &* 2 &* C.Field.limbCount, "The odd-multiples table has the wrong size")
+        // Unsafe: G's odd multiples (literal data), read inside the closure, at indices below 64 (the NAF's digits are
+        // odd and below 2⁷ in magnitude).
+        return C.generatorOddMultiples.withUnsafeBufferPointer { gTable in
+            let limbs = C.Field.limbCount
+            var accumulator = Point.identity
+            for index in (0...bits).reversed() {
+                if !accumulator.isIdentity { accumulator = accumulator.doubled }
+                let g = Int(gDigits[index])
+                if g != 0 {
+                    let entry = unsafe gTable.baseAddress! + ((g < 0 ? 0 &- g : g) &>> 1) &* 2 &* limbs
+                    let x = unsafe C.Field(montgomeryLimbs: entry), y = unsafe C.Field(montgomeryLimbs: entry + limbs)
+                    accumulator = accumulator.adding(AffinePoint(x: x, y: g < 0 ? y.negated : y))
+                }
+                let q = Int(qDigits[index])
+                if q > 0 {
+                    accumulator = accumulator + qTable[q &>> 1]
+                } else if q < 0 {
+                    accumulator = accumulator + qTable[(0 &- q) &>> 1].negated
+                }
             }
-            let q = Int(qDigits[index])
-            if q > 0 {
-                accumulator = accumulator + qTable[q &>> 1]
-            } else if q < 0 {
-                accumulator = accumulator + qTable[(0 &- q) &>> 1].negated
-            }
+            return accumulator
         }
-        return accumulator
     }
 }

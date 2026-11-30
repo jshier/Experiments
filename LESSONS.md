@@ -11,9 +11,12 @@ Where to look:
   "Apple's formats, curves…", "A second machine", "Masked tables, word loads, and narrowing", "Block loads, `cmeq`, and
   dense candidates", "Twelve AES chains…", "Patterns from registers…".
 - Inlining, allocations, codegen traps, typed throws: "Allocations, concurrency, and codegen", "Compression and
-  crypto", "The 2026-11-18 pass", "Every zip method in Swift", "Making decoders…".
+  crypto", "The 2026-11-18 pass", "Every zip method in Swift", "Making decoders…", "The record macros' expansions"
+  (forced inlining and its callers, `~Escapable` records, generated names), "Signing, constant time by counts, and
+  partial specialization" (a generic parameter left free unspecializes the rest).
+- Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
-  storage…".
+  storage…". Secrets (clearing, where `~Copyable` spreads): "One AEAD protocol, fixed-size keys, and secrets".
 - Compression codecs: "Compression and crypto", "Apple Encrypted Archives and the LZMA decoder", "Xcode's `.xip`…",
   "Every zip method in Swift", "Zstandard encoding", "One-shot reuse and gzip members", "The fix plan", "Small inputs
   and making coders", "Matching libzstd 1.6.0's encoder cycle for cycle", "Errors that say what failed…".
@@ -25,12 +28,21 @@ Where to look:
   (cancellation as `CancellableError`).
 - File systems, extraction, Apple's archive tools, Archive Utility: "Apple Encrypted Archives…", "Xcode's `.xip`…",
   "The Disk package and the Nunarchiver app", "Matching Archive Utility", "The survey's bugs", "The archive-coverage
-  set".
+  set", "exFAT, FAT, and what a volume refuses" (hard links, flags, compression, exclusive renames, AppleDouble),
+  "Decoding multi-unit streams in parallel" (one file's writes in order), "Names an archive repeats…" (folding per
+  volume, spellings on exFAT/FAT, what each tool keeps), "Disk as a whole, reviewed" (deep trees, re-opens by path,
+  link chains, exact bounds).
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
 - The app (TCA26, SwiftUI, AppKit): "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app".
 - Tooling, Instruments, LLDB, the Edit tool's traps: "Every zip method in Swift", "The second cleanup pass", "The
   survey's bugs", "Masked tables…".
 - Memory footprint, malloc's caching, `mmap`/`madvise`: "Giving memory back, and positions past 2^32".
+- Allocations and system calls per extraction or stream (boxed elements, folding in place, read-ahead windows,
+  `concurrentPerform`): "Allocations and system calls in Disk and the parallel sources".
+- Crypto performance against assembly (carry chains, flags spills, register assignment of destructive instructions,
+  latency against throughput at short sizes, bitsliced AES, combining parallel MACs): "Beating BoringSSL: what Swift
+  can and can't reach". Stored `InlineArray`s indexed by a variable, header C under `optsize`, Apple's DIT API,
+  documenting as a way to find work: "Variable indices into stored arrays, and what writing the docs found".
 
 ## Vectorization on ARM64
 
@@ -1345,8 +1357,10 @@ Items 7 and 8; numbers in `Bytes/Benchmarks/RESULTS.md`, plan and review in
 `Writeups/AES-Depth-and-Async-Append-Plan-2026-11-26.md`.
 
 - **Count every vector µop, not just the bound you're attacking**: 12 AES chains gave −18% (AES-128) and −25% (AES-256),
-  not the 1.5x of counting rounds alone; once the chains don't bind, the counter, the last round, and the final XOR
-  (about 12.5 µops a block besides the rounds) do. `aese`+`aesmc` fuse into one slot: 152 of them ran in 33 cycles.
+  not the 1.5x of counting rounds alone; once the chains don't bind, every vector µop does: the rounds, the counter,
+  the last round, and the final XOR, about 12.5 a block in all (corrected 2026-11-29: this said "besides the rounds").
+  `aese`+`aesmc` fuse into one slot. (A count here of "152 of them in 33 cycles" was dropped 2026-11-29: 4.6 a cycle is
+  above the 3.7–3.95 pairs a cycle measured, and the record doesn't say what was counted.)
 - **Specialize a kernel per key size and layout** with an `@inline(__always)` body called with constants from one
   `@inline(never)` switch: the last keys become real registers (a `(lastKey, finalKey)` select cost two copies), and
   12 states plus 15 keys fit with no spill. Check fusion in the disassembly: every `aesmc vN` right after `aese vN`.
@@ -1385,3 +1399,532 @@ Item 9; numbers in `Bytes/Benchmarks/RESULTS.md`, plan and review in `Writeups/I
   about 98% (−11%, libdeflate's count). A pipe-bound estimate isn't a reason to skip the measurement.
 - **Exact minimums from a baseline** (`.statistics.histogram.minNonZeroValue` per row) settle millisecond rows that
   `bench-table` rounds to two digits; compare them against a control row (libdeflate) in the same runs.
+
+## exFAT, FAT, and what a volume refuses (2026-11-27)
+
+The survey's extraction bugs; probes, review, and outcome in `Writeups/Extraction-Volumes-Plan-2026-11-27.md`, numbers
+in `Disk/RESULTS.md`. `hdiutil` images on macOS 27.2.
+
+- **exFAT and FAT refuse far more than hard links**: `link` and `mkfifo` are `ENOTSUP`; of the user flags only
+  `UF_HIDDEN` and `UF_IMMUTABLE` stick (`UF_NODUMP`, `APPEND`, `OPAQUE`, `COMPRESSED`, `TRACKED`, `DATAVAULT`:
+  `EINVAL`); there's no `decmpfs` (`VOL_CAP_FMT_DECMPFS_COMPRESSION` off), so a `.xip` failed at its first compressed
+  file; and `renameatx_np(RENAME_EXCL)` is `ENOTSUP`, so publishing a staging directory failed whatever the archive
+  held. Symbolic links, `lchmod`, times, and extended attributes (AppleDouble) work; modes all read 0700. Ask the volume
+  (`fgetattrlist` capabilities) once per destination, and retry what a volume refuses without it.
+- **Every item on such a volume has a `._NAME` file** (the kernel's `com.apple.provenance` alone makes one), listed by
+  `readdir`; a rename of `NAME` takes it along. Anything counting a directory's items (unwrapping one top-level item)
+  must see past it, only where `VOL_CAP_INT_EXTENDED_ATTR` is off.
+- **`fcopyfile`'s metadata isn't Disk's**: `COPYFILE_STAT`/`ALL` rewrite the quarantine (agent dropped, time set to
+  now), and `COPYFILE_SECURITY` copies `uchg` before the quarantine can be set. `COPYFILE_DATA | COPYFILE_XATTR` keeps a
+  compressed source compressed on APFS/HFS+ (and sets `UF_COMPRESSED`: keep it when setting flags afterwards, or the
+  copy reads empty) and decompresses onto exFAT.
+- **`EPERM` from `linkat` isn't the volume**: a locked (`uchg`) target gives it on every volume. A fallback keyed on it
+  would hide an ordering bug as silent copies.
+- **A copy standing in for a hard link has to wait for the deferred pass**, which gives hard-linked files with locking
+  flags, extended attributes, or an ACL their metadata after the writers.
+- **Fault injection didn't find the publish bug; a real exFAT image did** on its first run. Both: faults for the error
+  paths in the fast set, one image there too (2 s), the matrix of four in bulk (7 s).
+- **`hdiutil create -fs MS-DOS` at 64 MB is FAT16**: name `MS-DOS FAT32`. `hdiutil create`/`attach`/`detach` now warn
+  that they're deprecated for `diskutil image`; exit statuses are unchanged.
+- **Xcode can keep a stale product module of a local package**: after a file was added to Disk, Nunarchiver's build
+  emitted Disk's module but never copied it to `Products/Debug/Disk.swiftmodule` (still two days old), so NativeAEA
+  failed with "cannot find 'VolumeShortfalls' in scope" while `swift build` passed. Compare the product's date with
+  `Intermediates.noindex/Disk.build/…/Disk.swiftmodule`; removing the product module directory made the next build copy
+  it. It happened again after the next Disk change (a link error, the old `discard()`), so `Nunarchiver/build.sh` now
+  checks after every build: a product module older than its intermediate is removed and the build run once more.
+- **ZipCrypto's check is one byte**: about 1 wrong password in 256 passes it and decrypts garbage, failing the entry's
+  decoding or CRC. The app asked again only on `.incorrectPassword`, so its password test failed 1 run in 256; an
+  encrypted entry failing either way now asks again. Find such a password with `passwordMatches` in a loop (about 256
+  tries) for a deterministic test.
+  - **…but not when it's damage**: "asks again" alone made a damaged archive with the right password say "the password
+    is incorrect" forever (the step-4 review). Each file has its own check byte: two or more passing means the password
+    is right (1 in 65,536 otherwise), so the failure is damage. Ask again only when at most one vouches, and stop
+    after three prompts.
+
+## One archive layer, two tools, and the app (2026-11-27)
+
+`NativeArchives` (Writeups/Archives-Plan-2026-11-27.md, steps 4 and 5).
+
+- **A moved tool is checked against its old binary, output and exit status and tree**: a script running both on every
+  archive of a set in every mode, and on prompts, wildcards, and errors, diffing all three. 44 cases, 0 differences,
+  rerun after every fix.
+- **A tool that cleans up in the background must wait before exiting**: a discard renamed aside and removed on a queue
+  returns at once, but a process that exits then leaves the hidden tree (19,000 files in the review's probe). Wait at
+  exit, say so, and let a second Ctrl-C skip it.
+- **A progress line on standard error collides with everything else on the terminal**: prompts (`readpassphrase`
+  writes to the tty) and messages on either stream. Pause drawing from a prompt's question to its answer, erase the line
+  before other output, end it (or erase it) before a failure is printed.
+- **`script(1)` sends EOF when its input ends**: a probe piping answers into it must keep the pipe open (`sleep` after
+  the last answer), or the program's next read gets EOF and it looks like the prompt lost the answer.
+- **ArgumentParser's validation errors exit 64** (`EX_USAGE`), not 2: say so in the help, or map them.
+- **Swift 6.4.4 crashed in LLVM's verifier** ("Instruction does not dominate all uses", a `swift_bridgeObjectRelease`
+  of a phi) on `try String(hexadecimal: f().span.bytes)` in a function with typed throws, `f` throwing and returning an
+  array: binding the array to a `let` first compiles. Not reduced or reported yet.
+- **The Edit tool's trailing-space trap struck again** (`public ` → `package ` glued `packagestatic`): replace
+  `public static` with `package static`, never a bare keyword with its space.
+- **Disk's large files needed their size first** (APFS compression's chunk table is sized by it); a single compressed
+  stream's size is known only at its end. `Planner.beginStreamedFile` writes such a file plain, its pieces in order,
+  the last one marked (`piece(…, isLast: true)`), its size set then.
+
+## tar and cpio (2026-11-27)
+
+NativeAEA's `TarWalker` and generalized `CpioWalker` (`Writeups/Archives-Plan-2026-11-27.md`, step 6).
+
+- **The archivers' own quirks decide the tests**: macOS `tar`'s ustar and gnutar carry no extended attributes (pax
+  does, as AppleDouble `._` entries before each item and, with `--mac-metadata`, as records); bsdcpio has no `crc`
+  format; `ditto -c` writes its `._` entries *after* their items, with the item's link count; `ditto` and macOS
+  `tar`'s pax read a FIFO's contents (they block forever on one), bsdcpio and ustar don't.
+- **An AppleDouble entry after its item needs Disk to attach by path** (`Planner.addAttachments(…toPath:)`): the item
+  is planned before its `._` entry is read. Applied in the deferred pass, mode and times left as written; a symbolic
+  link (`ELOOP`) passed over.
+- **tar names hard links' targets by path**: `Planner.hardLink(_:toPath:)` stores the target's path in the arena, as a
+  token's link does; no table of every path in the walker.
+- **macOS `tar` puts `com.apple.provenance` on every entry** (a pax `LIBARCHIVE.xattr` and `SCHILY.xattr` record, and
+  a `._` AppleDouble entry): left out, compared as bytes before anything is made, or it's 20 mallocs an entry. It's
+  the system's attribute; Disk's AppleDouble reader leaves it out for ZIP too.
+- **`firstRange(of:)` on `[UInt8]` allocated as it searched** (200 an entry in a pax header); `removeLast()` on an
+  `ArraySlice` of a shared array copies it. Byte loops and narrowed ranges instead: tar's per-entry mallocs went from
+  23 to none (308 → 316 for 1,000 → 4,000 files), instructions down a third.
+- **`??` with a throwing right side rethrows untyped** in a typed-throws function: spell it out with `if let`.
+- **A grep pipeline buffers a hung test's output**: run long suites as `Tools/job`s and read the log; `sample` on the
+  test process (0% CPU) showed the archiver blocked on the FIFO, not our code.
+- **The step-6 review found what every tool-made archive passed** (`TarEdgeTests` builds tars byte by byte):
+  - Numbers: 19 pax digits and `position + size` overflowed (a trap on a hostile tar); a pax or base-256 size reserved
+    as claimed (a petabyte when listing, whose limit was `.max`). Digits capped at 18, sizes at 2^60, gathers at
+    256 MiB, reservations at 1 MiB until the bytes come.
+  - The archive's own `com.apple.quarantine` (pax, AppleDouble-less `XAT`, `.aar` too) replaced the extraction's:
+    Disk's deferred pass set it after the writer's. It now skips the archive's whenever the extraction sets one.
+  - Attributes by path after a file is finished (`ditto -c`'s `._NAME` after a read-only `NAME`) failed `EACCES`:
+    owner-write and `UF_IMMUTABLE`/`UF_APPEND` are lent for the calls, and those records run after the full ones.
+  - Hard links by path made in parallel lanes: a link to a link's name raced its target (301-link chain). The planner
+    resolves a chain to its first file.
+  - Detection: a tar whose first member is named `bvx2…`/`BZh9…`/`PK…` is a tar by its checksum, checked first; a
+    gzipped text starting `070701` isn't cpio unless the whole first header parses and its name's NUL is in place.
+  - Also: tars without end blocks whatever the last size; GNU's negative base-256 times; `._.` (the root); v7
+    directories; `._NAME` without the AppleDouble magic is a file (the header is carried when its magic is in the
+    next chunk); empty attribute names passed over; a link to itself kept.
+  - Left as they are: links resolve to a path's last state (an archive naming one path twice), a hard link to a
+    symbolic link (links before symlinks), gzip's trailing garbage is an error (gzip warns), cpio `crc` sums unchecked.
+
+## Decoding multi-unit streams in parallel (2026-11-27)
+
+BytesCompressionAsync's `ParallelStreamSource` (BytesCompression/RESULTS.md).
+
+- **Decode a unit whole into a slot, hand it out in order from one emitter.** LZMA and Zstandard need their window, so
+  a unit can't be decoded straight into the consumer's pool buffers; decoding ahead needs about decoders × unit size of
+  memory however it's arranged (`xz -T0` holds as much). Decoders take a slot, then the next unit, so the units in
+  flight are consecutive and a ring indexed by unit % slots needs no more checks.
+- **Find independent units without decoding**: xz's indexes from the end, Zstandard's frame and block headers, bzip2's
+  48-bit magic at every bit. Fall back to the in-order decoder for anything irregular, so errors stay that decoder's.
+- **bzip2 false matches are cheap to make on purpose** (the symbol map after a block's header can spell the magic):
+  accept a block only where the previous one ended; budget the wasted decoding and decode in order past it.
+- **Check a block before handing out any of it**: expanding into the slot in the decoder, CRC included, also halved
+  the emitter's work (+2.9% instructions against serial on 1 GB, from +9.8%).
+- **A fallback can hide a bug from tests**: with the scan's chunk overlap removed, the in-order fallback decoded the
+  missed blocks and every test passed; a counter of fallback decodes asserted at 0 caught it.
+- **"protocol witness for Equatable.== in conformance Int" in a profile can be an inlined scope, not a call**: a
+  `Range` iterator's compare carries the witness's debug scope. Confirm with `Tools/calls` (no call sites) and `sample`
+  before chasing it.
+- **Rolled loops over an `InlineArray` of SIMD constants stay rolled** (through memory, about 150 instructions per 16
+  bytes); spelled out with locals: 16 `cmeq`, constants rematerialized with `movi`.
+- **One file's writes go one at a time, in order** (APFS, M1 Max, 1 GiB in 1 MiB `pwrite`s; probe in
+  `~/Scratch/step6-parallel.noindex/probe-pwrite`): one thread 234 ms; 4–8 threads on the same file 323–331 ms (1.4x),
+  truncated to its size first 264–270, preallocated (`F_PREALLOCATE`) 321–377, in piece order (turns) 246–253. Disk
+  wrote a large plain file's pieces in any order, so `nunarchive` lost to `pzstd -dc > file` (275 ± 40 ms against
+  242) though it decoded 27% faster (`-t`: 131 against 167). Plain pieces now take turns, as compressed ones did:
+  197 ± 7.5 ms, and a 1 GB file from a tar 162 ms with 8 writers (was 266 ± 69; 160 with one). When a decoder wins
+  and the extraction doesn't, time the writer counts (`--writer-threads 1`) before the decoder.
+- **Two decoders of one format must refuse the same streams** (review, 2026-11-27): Zstandard's one-shot decoder had the
+  whole frame as history and never checked offsets against the frame's window (streaming does, through its window's
+  size), so frames decoded one-shot in slots took what decoding in order refused; the format's size hint was dropped
+  too. One-shot now moves its history's start to the window before each block: per block, nothing per sequence, the
+  instruction counts unchanged. The two still differ within a block past the window (libzstd's do too): test matches
+  well past it, and break the bound once to see the test fail.
+- **A per-unit fallback is easy to make a per-unit allocation**: each frame too large for a slot made its own
+  `ChunkedDecompressor` (2.5 MB of buffers). Keep one, made at the first, and count how many were made in a test.
+- **Budget what a retry read, not what the first try planned**: bzip2's waste budget added a false match's count cut at
+  the next match, though its decoder had read on to a block's reach.
+
+## The classic Mac encodings (2026-11-27)
+
+NativeMacEncodings (its RESULTS.md).
+
+- **Archive Utility shells out for the old Mac formats**: it runs `/usr/bin/macbinary`, `/usr/bin/binhex`,
+  `/usr/bin/applesingle` (one Apple tool under three names) and `uudecode -p`. `strings` on an app finds what it runs;
+  measure those tools directly (scriptable, no dialogs).
+- **Apple's tools have bugs not to copy**: `binhex` fails on any non-ASCII name (EEXIST); `macbinary` sets the
+  modification time to the creation time; `applesingle` refuses the specification's 4-byte Mac file info entry and
+  ignores version 1's dates. Flag masks measured bit by bit: 0x4EFF (MacBinary), 0xAC4E (BinHex, AppleSingle).
+- **MacBinary I has no checksum: "the forks fit the file" is its strongest check**; with it none of 17,092 real `.bin`
+  files matched.
+- **Swift 6.4.4's optimizer crashed** (CopyPropagation, "Found ownership error", release only) on
+  `MutableRawSpan(_unsafeStart: storage.base, …)` with `storage` a class in a `~Copyable` struct, in a `mutating`
+  method: binding `let base = storage.base` first compiles. Not reduced or reported
+  (`~/Scratch/step6-mac.noindex/compiler-crash/BinHex-crashing.swift`).
+- **A job queued just before a planner failure is skipped by Disk's writers**: a "nothing left on disk" test needs the
+  failure late enough that the job was written.
+- **6-bit alphabets with gaps**: a 96-byte window of complemented values (a `tbl` of 64 and two `tbx` of 16) keeps
+  BinHex's kernel at `vector128`; uuencode is arithmetic, `(c − 32) & 63`.
+- **`#expect(slice == array)` compiled and always failed** (`ArraySlice` against `Array`): convert first.
+- **Every format's resource fork goes through `maximumResourceForkSize`** (2026-11-27, review): MacBinary's skipped it
+  (its fork is copied into Disk's plan like the others'); the limit test now runs every format with a fork.
+
+## 7z extraction (2026-11-27)
+
+Native7z (its RESULTS.md).
+
+- **`7zz x` on macOS**: refuses links that point through other links ("Dangerous link via another link", exit 2)
+  unless given `-snld20`; a `\` is part of a name, not a separator; modes are the archived ones less the umask,
+  directories always owner-writable; links get their times.
+- **7zz's multithreaded LZMA2 encoder resets the dictionary every 4 dictionaries** (128 MiB at the default 32 MiB):
+  each such block decodes on its own, so one solid folder decodes in parallel (7zz `t` does the same).
+- **Raw LZMA2 can go through the xz decoder** behind a stream and block header you make; never feed it an index, and
+  stop at the coder's output size. (A raw `DecompressionFormat.lzma2` would save two CRCs per folder: proposed.)
+- **Believe declared sizes only as far as the packed bytes can expand**: a table sized from a claimed size grew to
+  26 GB on a hand-made 2^62-byte folder. Bound every coder size at parse time.
+- **A 7z folder has one binding fewer than it has coders**, so a coder loop always leaves coders unreachable from the
+  output: check reachability, not just indices.
+- **Arrays stored in a decoder struct check their uniqueness on every write**: PPMd's 256-byte mask reset made 256
+  calls per escape; raw tables with a `nonmutating set` removed them.
+- **Decoders that run ahead and FIFO writers deadlock unless buffers are reserved in segment order**: the earliest
+  unwritten segment must always hold its buffers. (Breaking the order failed no test: the race needs a worker
+  preempted between claiming a segment and reserving for it.)
+- **7zAES's key derivation (2^19 SHA-256 rounds) takes about 1 s per open in debug**: tests that reopen
+  encrypted-header archives need a stride there.
+- **Review fixes (2026-11-27, later)**: a coder declaring 0 inputs left its folder with no pack stream, and a size
+  check indexed pack offsets that weren't there (refused at parse now); LZMA2's dictionary byte is checked in
+  `FolderDecoder.check`, which every path runs before decoding or splitting into blocks (the block split read it raw).
+  A link's claimed size made its capture buffer before decoding (176 bytes of archive took 2 GB): links of 4 × `PATH_MAX`
+  or more are refused at planning, and their chunks used and given back as a file's.
+- **A password check that's only plausible isn't proof**: a Copy folder under 7zAES accepts any key's first bytes.
+  `checkPassword()` decodes the smallest first file (≤ 4 MiB, with a CRC) of an encrypted folder when there is one, and
+  an encrypted header that matched its CRC proves the password too (7-Zip uses one for everything): after either,
+  failures in encrypted folders are damage, not `incorrectPassword` (`isPasswordVerified`). Errors that aren't the
+  password's (an unsupported method) are thrown, not `false`.
+- **Duplicate claims key on the cleaned path**: `EntryPath.sanitize` drops `.` and empty components without setting
+  `adjusted`, so keying on the raw name let `./a` race `a`. Keys are `String`s, which compare by canonical equivalence:
+  NFC and NFD spellings are one claim (one file on APFS too); case collisions aren't (cross-format, planned separately).
+- **`7zz x` names an unnamed file after the archive** (its name less the last extension, or with `~` when it has none)
+  and skips an unnamed directory; a file named `.`/`..` becomes `_`. Native7z does the first and reports the second as
+  a failure (`unsafePath`) rather than skipping it silently.
+
+## Streaming block formats, `.Z`, and XXH32 (2026-11-27)
+
+BytesCompression's `LZWDecoder`, `LZ4FrameDecoder`, `AppleFrameStream` (BytesCompression/RESULTS.md).
+
+- **A block format streams by where each block goes, not by a resumable block decoder**: decode straight into the
+  chunk when the block fits the room left; end the chunk early when it would fit an empty one; decode it apart (a
+  window after a copy of the history) only when it fits none. Collect partial compressed blocks rather than declaring a
+  block-sized unit, which would have become every pipeline's buffer size. Streaming cost 0.8–1.6% instructions.
+- **Apple's LZ4 and LZFSE blocks reach into earlier blocks**: breaking the history made Compression's own streams
+  fail. `lz4 -BD` blocks only do with `--single-thread` (multithreaded jobs start fresh): tests need that flag.
+- **XXH32: four scalar chains beat one vector** (a SIMD4 of lanes is one dependent chain: 2.34 → 1.48 ms per 10 MB);
+  keeping the word's multiply off the lane's chain gave 1.26 ms. LLVM's SLP vectorizer kept re-vectorizing the lanes
+  (from word loads, a `SIMD4`, adjacent stores): read 64-bit halves, store lanes apart, re-check with `Tools/loops`.
+- **Long matches at offsets under 16**: store the 16-byte period pattern every multiple of the offset rather than
+  re-reading what was just stored (that copy was 26% of LZ4's time on binary data).
+- **compress(1)**: writes nothing for empty input; macOS's `uncompress` and `gzip -d` refuse code widths under 12
+  though `compress -b 9` writes them; a cut-short group's padding is stale buffer bytes, not zeros.
+- **Comparing a Swift CLI with C tools at 1 MB is comparing startup** (about 10 M cycles for an empty run): measure
+  cycles per process and subtract an empty run.
+- **A failed rebuild after reverting a deliberate break leaves the broken test binary**: `--skip-build` then tests the
+  break.
+- **A dependent LZ4 frame starts with no history** (review, 2026-11-27): libLZ4 gives every frame an empty dictionary.
+  Matches may reach only the frame's own output in the buffer (`min(end, decodedInFrame)`), in the caller's buffer and
+  in the window alike; reaching the whole buffer read the previous frame's output.
+- **"Wait for an emptier buffer" needs a progress rule the caller can't defeat**: deciding from the numbers alone (more
+  than the least history in the buffer means output) mistook a caller keeping 256 KiB of history for output, and
+  deferred its block every call. A block now waits once (a flag): the next call places it, in the window if needed.
+
+## Names an archive repeats, full and read-only volumes (2026-11-28)
+
+Step 7 (`Writeups/Leftovers-Plan-2026-11-27.md`; numbers in Disk/RESULTS.md, NativeAEA/RESULTS.md, Native7z/RESULTS.md,
+NativeZipArchive/Benchmarks/RESULTS.md).
+
+- **No folding function matches every volume**: APFS folds full case (σ/ς, ß/ss) and composes; HFS+ keeps Kelvin and K
+  apart and ignores some characters; exFAT folds case but no diacritics; FAT folds no non-ASCII case. Find candidates
+  with a fold more generous than any volume (uppercase, case/width/diacritic fold, ignorables stripped), and let the
+  volume decide: the parents' inodes, then two `O_EXCL` creates in a probe directory. NFC/NFD are one name on all five
+  volume types, FAT included.
+- **exFAT and FAT find an item only through the spelling that made it** for rename and unlink, though `stat` and an
+  exclusive create see either: exFAT for case pairs, FAT for NFC/NFD (it lists a composed name decomposed, then
+  `rename` through the listed name fails `ENOENT`). Every rename or unlink of an item the extraction made goes through
+  its own spelling (the claim's path), and a rename through a listed name retries the other normalizations on
+  `ENOENT` (`Destination.publishUnwrapped`).
+- **What the tools do with a name twice**: the command-line tools keep the last (`aa extract` and `ditto` keep the
+  first entry's spelling and, for `aa`, its attributes, with the later contents; bsdtar the later spelling; bsdtar
+  replaces a file with a later directory, the others don't); Archive Utility keeps the first (aar varies); unzip asks,
+  `-n` keeps the first silently, `-f` on in-archive duplicates extracts nothing; 7zz asks, `-y` keeps the last and
+  replaced a directory with a file, then failed what was beneath. bsdcpio keeps the first. `xip --expand` refuses any
+  `.xip` Apple didn't sign, so it can't be probed with made ones.
+- **Archive Utility counts names for one item or a folder from the archive**, not the disk: duplicates dropped still
+  count; zip and 7z names counted decomposed, tar/aar/cpio as stored.
+- **Unspecialized `filter` and `sort` on large structs box every element**: two `filter`s and a `filter`+`sorted` over
+  Disk's post-pass records cost about 4 mallocs a file and 17 a directory (SDK-shaped aar 36,712 → 654 mallocs with
+  index arrays instead). `--allocation-stacks` showed `_ArrayProtocol.filter<A>` and `_stableSortImpl`. Collect
+  indices (`[Int]`) and sort those.
+- **`benchmark thresholds update` writes `./Thresholds` under the working directory**, not the package's, and a file
+  for every row (all metrics): pass `--path PKG/Thresholds`, keep only the rows and metrics meant (this repository's
+  files hold `mallocCountTotal` alone). `--package-path` doesn't change it.
+- **Foundation's `Process` decomposes its arguments**: a test passing NFC and NFD names to a tool got one name twice.
+  Pass non-ASCII names through a file or `bash printf %b`.
+- **`ditto` reads Info-ZIP's DOS time, not its extended timestamp** (odd seconds round up), and gives symbolic links
+  and the directories it makes the extraction's time.
+- **A test's orderings are forced, not repeated**: gates holding one entry's writer (earlier held, later held, both
+  queued behind a held file with one writer) caught what 20 repetitions didn't.
+- **`nunarchive -d` doubled ZIP's progress totals**: it set them from the central directory, and NativeZip (and
+  Native7z) add their own. Each format sets its totals; nothing above it should.
+
+## Disk as a whole, reviewed (2026-11-28, review 3)
+
+Disk/RESULTS.md, "2026-11-28, review 3: the package as a whole" (14 findings, all fixed).
+
+- **Recursion on a dispatch queue overflows**: its threads have 512 KB stacks; removing a tree recursively crashed at
+  about 380 levels (a hostile archive's paths allow 512), and with a GUI app's 256-descriptor limit left everything.
+  Walk iteratively with a descriptor budget; reopen a closed parent through the child's `..` (checked by device and
+  inode), which is one call where walking down from an open ancestor is quadratic.
+- **`withUnsafePointer(to: entry.pointee.d_name)` copies the 1 KB name**: take its address with
+  `MemoryLayout<dirent>.offset(of: \.d_name)`.
+- **exFAT and FAT inode numbers change after a file is written**: trust identity checks only where the volume reports
+  `VOL_CAP_FMT_PERSISTENTOBJECTIDS`.
+- **A re-open by path can land on a file swapped in**: `O_NOFOLLOW_ANY` stops links, not a hard link to someone else's
+  file in a directory another user can write. A pass that re-opens by path checks device, inode, and link count. One
+  `fstat` per small file costs about 1% of instructions and 25% more syscalls: record identity only where a later pass
+  re-opens.
+- **`com.apple.decmpfs` is invisible to `fgetxattr` without `XATTR_SHOWCOMPRESSION`**, and setting
+  `com.apple.ResourceFork` on an APFS-compressed file decompresses it.
+- **A worst-case size bound must be exact**: written with full chunks (`chunks * (chunkSize + 1)`) it was too strict,
+  and a boundary test built on it passed against the code that trapped. Test at the exact bound.
+- **Lexical symbolic-link checks are bypassed by chains** (`a/b -> ..`, then `a/escape -> b/..`), and a hard link to a
+  symbolic link resolves its target from the new name's directory: resolve each component through the plan's links.
+- **A mode-0200 file still takes `fsetxattr` through an `O_WRONLY` descriptor**; mode 0000 needs read lent by path.
+- **`fcopyfile` from a file truncated mid-copy makes a shorter copy**: size a mapping from the copy, not the original.
+- **Wall-clock watchdogs in tests fail under parallel load**: five packages' tests at once starved one for 30 s and
+  its watchdog failed 39,558 waits. Watch progress (no wait ending for 30 s) and report the hung item once.
+- **Moving calls onto the `Sys` wrappers changes `SyscallFaults`' `cancelAtCall` counts**.
+
+## The record macros' expansions (2026-11-28)
+
+Writeups/Macros-Plan-2026-11-28.md (plan, two reviews, progress); numbers in NativeAEA/RESULTS.md,
+NativeZipArchive/Benchmarks/RESULTS.md, Bytes/Benchmarks/RESULTS.md.
+
+- **Forcing a callee inline can push its caller over the hint**: with `@BinaryRecord`'s initializer `@inline(always)`,
+  Bytes' generic `read(_:)` wrapper around it stayed a call (`specialized GenericBytesReader.read<A>`) under its own
+  `@inline(__always)`. Make the wrappers `@inline(always)` too, and check the call site with `Tools/calls`, not the
+  callee.
+- **A function of many forced-inline calls still calls its trivial callees**: newc's header parser with 13
+  `read(_:asciiHexDigits:)` (`@inline(always)`) keeps `RawSpan.byteCount`, `extracting`, and the reader's initializer as
+  calls, so the per-field bounds checks don't fold (LESSONS 2026-11-23 again). Reshaping the input read cost 3% more.
+- **A `switch` per digit mispredicts**: hexadecimal fields a digit at a time ran 11.6 ms for 260,000 fields, the SWAR
+  reader 0.52 ms (22×) on 4.8× fewer instructions; validation per lane needs only the lane's high bit cleared first
+  (`(b ^ 0x30) + 0x76` for digits, `(b | 0x20) ^ 0x60` in 1…6 for letters).
+- **A large `~Escapable` struct is destroyed through its value witness**: 17 integers and 3 `RawSpan`s, stored to the
+  stack and `outlined destroy`ed every iteration, in its own module too; up to about 3 spans and an `Int` stay in
+  registers. Keep variable parts in small view structs beside an escapable fixed record. Even clean, the one-bounds-check
+  shape saved 0.3% on ZIP's directory: the extra loads weren't the cost.
+- **Macros must emit expressions, not interpret their text**: the byte order of an integer magic was taken from the
+  attribute's spelling (`hasSuffix("littleEndian")`), so a constant order came out swapped, silently. Emit
+  `ByteN(value, order)` and let the compiler fold it.
+- **Generated code needs names no property can take**: `record`, `writer`, `start`, and `<field>Index` collided with
+  properties; a prefix for fixed names (`__record`) and a suffix for per-field ones (`<field>__`) can't meet, where
+  `__<field>` met `__record` for a field named `record`. Write properties through `self.`.
+- **swift-syntax has no prebuilt for this toolchain** (`.build/prebuilts/swift-syntax/603.0.2` is empty though
+  prebuilts are on): every package using `BytesMacros` builds it from source, ~3 minutes, again on each debug/release
+  flip. Keep the macros out of low packages (BytesCompression, Disk) that everything else builds.
+- **A record macro's feature pays only with clients**: three of the planned expansions (trailing spans, client errors,
+  merged magics) had no record that gained from them once measured or traced through; plan each expansion with its
+  migrations and drop it when they don't pay.
+
+## One AEAD protocol, fixed-size keys, and secrets (2026-11-28, later)
+
+Writeups/Codecs-Crypto-Plan-2026-11-28.md (phase 2); numbers in Bytes/Benchmarks/RESULTS.md.
+
+- **An enum over two ciphers costs nothing when its methods are `@inline(__always)`**: TLS's and HPKE's switch moved
+  into one `KeyedAEAD` with the same instructions on every row; a protocol existential would have dispatched per call.
+- **A `~Copyable` secret spreads to whatever holds it**: NativeAEA's public `AEADecryptionKey` enum, NativeArchives'
+  credentials, and the app would all have become `~Copyable` (pattern matches turned into consuming switches) for one
+  wiped key. An immutable `final class` cleared in `deinit` wipes the same bytes once, when the last copy goes. Keep
+  secrets inline where something hot or zero-allocation holds them (cipher states, TLS's and HPKE's), and clear only
+  what lives long.
+- **Clear with `memset_s`/`explicit_bzero`, not a store**: clearing memory about to be freed or leave scope is a dead
+  store the optimizer may drop. BytesCrypto's `secureZero` is the one place it's done (scrypt's scratch, `SecretBytes`,
+  `withRawRepresentation`'s stack buffer).
+- **Wiping one copy is only as good as the copies on the way**: the review found the key still in the file's bytes and
+  in PEM's decoded DER after `SecretBytes` took its copy. Trace a secret from where it's read and clear every buffer
+  the code owns; say plainly which (a `String`) can't be.
+- **Choose by exhaustive `switch`, not `==`**: `chaCha: suite == .chaCha20Poly1305SHA256` would make any new suite
+  AES-GCM without a compiler error.
+
+## Signing, constant time by counts, and partial specialization (2026-11-28, latest)
+
+Writeups/Codecs-Crypto-Plan-2026-11-28.md (phase 3); numbers in Bytes/Benchmarks/RESULTS.md.
+
+- **One generic parameter left unbound keeps everything below it unspecialized**: `signature<H>(digest:hashedWith:)`
+  called from another module with `H` generic ran its curve arithmetic unspecialized too, though the curve was concrete:
+  14.9 M instructions a P-256 signature against 2.0 M. Swift doesn't specialize partially. Split such a function: the
+  part generic in the free parameter alone (the nonce's HMAC), and the heavy part called from where every type is known.
+  `Tools/calls --callee 'specialized|witness'` and an instruction count per operation find it.
+- **Instruction counts from `proc_pid_rusage` include the kernel's work for the process**: 170 instructions per
+  operation of noise between identical runs, 1,400 before a warm-up pass took the page faults and first-use costs.
+  Take each secret's minimum over repeats (noise only adds), compare it with the noise, and prove the check with a
+  positive control (verification, variable-time by design, differs by 3,400 per operation). Counts catch paths of
+  different length; equal-length secret branches need the static list (`Tools/calls --branches`, each forward branch
+  traced to its compare).
+- **PSTATE.DIT is nearly free on Apple's cores**: within noise on signing and ECDH (+0.1–0.2% cycles). Set it by the
+  register's generic name (`S3_3_C4_C2_5`) so it assembles for any target, and only where `hw.optional.arm.FEAT_DIT`
+  says the CPU has it (the instruction traps otherwise).
+- **A key's algorithm identifier is a restriction**: an `id-RSASSA-PSS` key verifies PSS only, and with its stated
+  parameters only (RFC 4055); test that PKCS #1 v1.5 and other parameters fail with such a key, as the Wycheproof
+  `_params` sets allow.
+- **`#expect` can't take a `RawSpan` argument, and a `#require` on an optional parameter's value is a no-op**: bind
+  results to locals first; unwrap what must not be nil before passing it where nil means "the default".
+- **Noise as the widest spread lets one outlier hide the signal**: one interrupted run widened `ct-check`'s limit
+  past a real 500-instruction difference. Measure noise robustly (the gap between the two smallest runs), and test the
+  check with an outlier as well as a positive control.
+- **A test that fails for the wrong reason proves nothing**: "salt + 1 must fail" passed because a longer salt also
+  breaks decoding, while the rule it meant (the key's salt as a minimum) was wrong. Test a restriction with a signature
+  that's otherwise valid.
+- **Disassembler operands aren't positional by kind**: `tbz w0, #0x3, 0x38` has two hex numbers; the branch target is
+  the last operand.
+- **DIT set around the computation, not part of it**: wrap the whole loop that touches secrets (nonce generation and
+  conversions too), and check the compiled code for arithmetic after the restore (a volatile `msr` orders memory, not
+  registers).
+- **Strict memory safety on a class with pointer storage**: the class is flagged ("has storage involving unsafe types")
+  until it's `@safe` (it hides the pointer behind a safe interface) or `@unsafe`; every read of the stored pointer, even
+  `.count`, then needs `unsafe`, and `withUnsafeBytes` on a span doesn't.
+- **A nested type shadows a module-level one of the same name**: `HPKE.AEAD` (an enum of identifiers) hides the
+  `AEAD` protocol inside `HPKE`; it resolves as intended there, but a public protocol of that name would need
+  qualifying wherever the two meet.
+
+## Beating BoringSSL: what Swift can and can't reach (2026-11-28, later)
+
+Writeups/Crypto-Performance-Plan-2026-11-28.md (progress, phases 3–9); numbers in CryptoComparison/RESULTS.md.
+
+- **Borrows through UInt128's bit 127 compile badly**: `sbb` as `(a − b − borrow) >> 127` on UInt128 became five
+  instructions a limb (`subs`, `ngc`, `adds`, `adc`, `asr`); two `subtractingReportingOverflow` calls become one `sbcs`.
+  P-256's ECDH lost 13% of its instructions to that alone. Additions through UInt128 compile fine (`adcs`).
+- **Interleaved carry chains make LLVM save the flags** (`mrs`/`msr NZCV`): folding a chain into its neighbor removed
+  the saves (−10% instructions) and cost 3.5% of the cycles (the rounds then waited on each other). Judge carry-chain
+  changes by cycles; clang's `__builtin_addcll` in an `always_inline` C function did better than any Swift form (−12%
+  cycles an ECDH), while a plain C CIOS Montgomery product for RSA was twice as slow as the Swift product scanning.
+- **C in a module header is compiled by Swift's LLVM, with its limits**: a helper with loops over computed bounds
+  (`count` parameters) stayed rolled with the limbs in stack arrays, and a helper taking `uint64_t z[9]` by pointer cost
+  8% more cycles than the same code in one function. Constant bounds, one function.
+- **Dedicated squares and fewer instructions can lose**: P-256's square (10 products instead of 16) took fewer
+  instructions and more cycles in Swift and in C; its doubling shifts form one serial chain. Count cycles, not
+  instructions, for anything latency-bound.
+- **A destructive instruction run on a just-copied register costs latency**: SHA-256's `sha256h` is tied to its first
+  operand, so the abcd it overwrites must be copied for `sha256h2`. LLVM ties `sha256h` to the copy: 93 cycles a block;
+  BoringSSL's assignment (copy for `sha256h2`'s source, both in place) 85 in a C probe that pins it. No source order
+  changes LLVM's choice; only inline assembly does. `Tools/cpu-probe insn sha` gives the latencies.
+- **At short sizes, the shortest chain wins, not the fewest instructions**: ChaCha20's key block in scalar code (four
+  independent quarter rounds of 1-cycle operations) beat the 4-lane vector pass (2–3-cycle operations in one chain) for
+  an empty message, 0.12 against 0.30 µs, while the vector pass won from 16 bytes (it also makes the keystream). GCM's
+  short path is limited by loop exits mispredicted between calls of different lengths (`Tools/counters`: 12.8% of
+  cycles discarded), not by AES or GHASH.
+- **A struct's fields stay in registers; an `InlineArray` passed through helpers is copied**: bitsliced AES with its
+  eight planes in an `InlineArray<8, UInt64>` made 33 `memcpy` calls a batch (22 ms a megabyte); as eight fields, 4.3 ms,
+  ahead of BoringSSL's C. Read large constant tables (the round keys) through a pointer taken once.
+- **Inserting bytes into a vector one at a time is a dependent chain**: a 13-byte TLS header padded that way cost more
+  than its GHASH. Overlapping word loads shifted into place (8+8, 4+4, bytes below 4) read any 1–15 bytes without
+  reading past them.
+- **Parallel MACs combine by powers**: chunk c's GHASH from zero is g_c; the whole is y ← y·Hᴸ ⊕ g_c in order (L its
+  blocks), Poly1305 likewise mod 2¹³⁰ − 5 with rᴸ, which isn't clamped: the general product needs 26-bit limbs (the
+  64-bit absorb's trick relies on the clamp). A product's rare final carry escaped whole-message differential tests;
+  a direct test at the limbs' extremes against schoolbook arithmetic caught it. Test arithmetic directly, not only
+  through the protocol built on it.
+- **Constructed inputs reach "rare" branches**: RSA's long division adds back with probability of order 2/b (Knuth),
+  about once in 2⁶³ steps for random inputs with 64-bit limbs; Hacker's Delight's divmnu case (normalized top limbs 2⁶³ − 1 and 2⁶³ over 2⁶³, 0, …, 1) reaches it every
+  time, so the test fails when the add-back is removed. And prove before claiming: the ladder's last-window doubling
+  case, believed reachable at k = n − 2, needs m ≡ n (mod 32) for a 1…16 digit, impossible for both curves' orders.
+- **Inline-asm-free AES on 64-bit is bitsliced**: BearSSL's `aes_ct64` port matched FIPS 197 and 600 random
+  comparisons on its first run; check each block position, since the transposes place blocks differently.
+
+## BytesCrypto against BoringSSL, and a regression nobody saw (2026-11-28, last)
+
+Writeups/Crypto-Performance-Plan-2026-11-28.md; numbers in Bytes/Benchmarks/RESULTS.md.
+
+- **A function past the inliner's budget keeps `InlineArray`'s index checks as calls**, even for constant indices:
+  P-256's ladder, with point doubling and addition inlined into it, had 5,383 calls to `specialized
+  InlineArray<>._checkIndex` and ran 2.4× the instructions it had two days before. Nothing in its source changed but
+  access levels (`internal` → `package`), which moved the inliner's decisions. Out-of-line point operations, each small
+  enough to fold its checks, brought it back. Check hot functions with `Tools/calls --callee _checkIndex`; compare
+  instruction counts against old baselines after any sweeping change, even an access-level one.
+- **Ask the old baselines first**: `Tools/bench-table PKG --metric Instructions OLD NEW` across the history found the
+  regression in seconds; a plan built on today's numbers alone had blamed the whole gap to BoringSSL on missing tables.
+- **swift-crypto on Darwin is CryptoKit** (5.x has no switch); its BoringSSL build needs its `canImport(CryptoKit)` and
+  `canImport(CommonCrypto)` gates forced, BoringSSL linked on Darwin, and a macOS 26 minimum. `OPENSSL_NO_ASM` gives
+  BoringSSL's portable C (AES-GCM 1 MB 155 → 8,276 µs), the fair competitor for portable builds.
+- **Swift's `Builtin` reaches `aese`, `aesmc`, `sha256h`, and `pmull`** (`pmull64` is one `pmull.1q`), not overloaded
+  intrinsics (`tbl1`); the C shims are `always_inline` already, so this changes which module holds them, not the code.
+
+## Allocations and system calls in Disk and the parallel sources (2026-11-28, last)
+
+Numbers in Disk/RESULTS.md and BytesCompression/RESULTS.md ("allocations and system calls"); surveys in
+`~/Scratch/disk-alloc-survey.noindex` and `~/Scratch/compression-alloc-survey.noindex`.
+
+- **`contains(where:)` across a module can box every element**: Disk's post passes called it with a key path on an
+  array of structs from another module, unspecialized, a malloc per element (4,195 for 2,000 hard links). An index
+  loop, or `@inlinable` callers that let it specialize; `Tools/allocations --history` names the frame.
+- **CoreFoundation can fold without allocating**: a reused `CFMutableString` pointed at the caller's UTF-16 buffer
+  (`CFStringSetExternalCharactersNoCopy`) folds in place; when the fold outgrows the buffer CF reallocates it, which
+  `CFStringGetCharactersPtr` returning another pointer reveals (then fall back). Differential-test the in-place path
+  against the copying one on names whose fold grows.
+- **Make a path's directories from the full path down**: `mkdirat` of the whole path first, recursing to the parent
+  only on `ENOENT`, costs one call where everything or nothing but the leaf exists (most extractions), against one per
+  level before.
+- **A read-ahead window should follow the gap between reads**: the zstd walk's headers are a block apart. A fixed
+  window too small leaves a `pread` per header for small blocks; too large copies every large block between headers.
+  Read far ahead only after a small gap; a refill starting at the offset asked for means the window's end is hit only
+  by chance, so a test needs a sweep of shifts (a leading skippable frame a byte longer each time) to reach it.
+- **`DispatchQueue.concurrentPerform` allocates every call** (a closure box, two block copies, libdispatch's
+  continuations: 5 mallocs, about 3 system calls); `dispatch_apply_f` is unavailable in Swift. Run a one-item round on
+  the calling thread.
+- **Measure before believing a fix took**: the ParallelDeflate change targeted one-chunk rounds, but the probe's
+  64 KiB flushes were split into two 32 KiB chunks (the job sizing spreads short input over lanes), so its count
+  didn't move until the probe flushed 16 KiB.
+- **A streaming decoder's `.finished` isn't always the end**: `.Z` reports it wherever its input runs out, and the
+  concatenating formats when a stream ends with more to come; ask `DecompressionFormat.endIsFinal(unconsumed:
+  inputEnded:)`. And input ending inside a stream is a failure, never a shorter result.
+- **`fgetxattr` into a buffer smaller than the value may work, until it doesn't**: reading `com.apple.decmpfs`'s
+  16-byte header succeeded from the kernel's cached header and failed `ERANGE` (once in 300) when the file system
+  answered, for an inline file whose value is longer. Read a prefix only where the call promises it (the resource
+  fork's `position`); otherwise handle `ERANGE`. A test that fails once in hundreds: `swift test --repeat-until fail
+  --maximum-repetitions N`, then print what the call returned.
+
+## Variable indices into stored arrays, and what writing the docs found (2026-11-29)
+
+Numbers in CryptoComparison/RESULTS.md "2026-11-29: round 2"; plan, review, and counts in
+`Writeups/Crypto-Performance-Round2-2026-11-29.md`.
+
+- **A stored `InlineArray` indexed by a variable is copied to the stack for the access**, around every round of a
+  loop: `AES.encryptBlocks` (`roundKeys[round]`) and `AESGCM.absorbAggregated` (`powers[count − 1 − index]`) moved the
+  whole array through memory each iteration. Cycles fell far more than instructions when it went (a 64-byte GCM seal:
+  −38% instructions, −66% cycles): each copy's loads wait on its stores (store-to-load forwarding). Read such tables at
+  constant indices: all the keys into `let`s and a `switch` on the count (`batches12` had found the same), or one
+  value-generic specialization per count. A local copy of the array (`let keys = roundKeys`) doesn't help (LLVM merges
+  it back), and neither does going through its `span` (a `memcpy` of the whole struct). Look for `ldp`/`stp` pairs of
+  q-registers around each round in `objdump`.
+- **The Release configuration compiles a module header's C with `optsize`**: SwiftPM's Xcode-style Release build
+  gives the header functions `optsize`, and LLVM doesn't fully unroll under it. Inlined into Swift, they take the
+  caller's attributes and unroll; only an out-of-line copy (a protocol witness) stays rolled. Read the function's
+  attributes in the IR (`Tools/swiftc-target … -emit-ir`) before blaming the C. A first reading of the out-of-line copy
+  (rolled loops, called with `bl`) as "the product is rolled everywhere" was wrong: check the hot callers with
+  `Tools/calls --callee` and `Tools/loops`.
+- **DIT on Apple platforms**: `timingsafe_enable_if_supported()`/`timingsafe_restore_if_supported(_:)` (macOS 15.2, iOS
+  18.2) check the CPU, put the speculation barrier Apple asks for after the write, and nest. Swift's `Darwin` doesn't
+  export them: wrap them in a C header. An enable and restore cost about 38 ns on an M1 Max (20 for a bare `msr` pair):
+  nothing on a signature, a third of a short AEAD message.
+- **`@inline(__always)` on a function a caller grew past was ignored three times in one function**
+  (`Poly1305.blocks` in `ChaCha20Poly1305.seal`): `@inline(always)`, and no nested function capturing `var`s (one cost a
+  `swift_beginAccess` call per message).
+- **A carry written as a `Bool` can become a branch, depending on where it's inlined**: Poly1305's `(c ? 1 : 0)`
+  compiled to `adds; b.lo` in some inlined copies and `cset` in others of the same function, so a MAC over secret
+  state branched on its carries. Take carries as a 128-bit sum's top word (`UInt128(a) &+ UInt128(b)`, then `&>> 64`),
+  and check every inlined copy with `Tools/calls --branches`: each `b.lo`/`b.hs` must follow a compare of a length or
+  offset, never an `adds` on secret data. Constant time can cost: the empty ChaCha20-Poly1305 seal lost 20 ns, the
+  serial carry chain replacing a branch the core had predicted.
+- **Writing the documentation was a performance review.** Explaining each path, with its listing, to a reader found
+  four leads in an afternoon that two optimization phases had walked past: the key copies, the out-of-line calls, the
+  capture, and a stale comment that sent the docs the wrong way. Describe the code from its object file, not from its
+  comments, and treat every "why is this here" as a measurement to take.

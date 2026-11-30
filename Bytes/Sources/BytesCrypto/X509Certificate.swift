@@ -155,18 +155,7 @@ public struct X509Certificate: ~Escapable {
     }
 
     /// Whether the issuer and subject names are the same bytes (a root, or a self-issued intermediate).
-    public var isSelfIssued: Bool { layout.issuer.count == layout.subject.count && issuer.der.equals(subject.der) }
-}
-
-package extension RawSpan {
-    /// Whether two spans hold the same bytes.
-    func equals(_ other: RawSpan) -> Bool {
-        guard byteCount == other.byteCount else { return false }
-        for index in 0..<byteCount where byteOffsetLoad(index) != other.byteOffsetLoad(index) {
-            return false
-        }
-        return true
-    }
+    public var isSelfIssued: Bool { layout.issuer.count == layout.subject.count && issuer.der.bytesEqual(subject.der) }
 }
 
 /// The basic constraints extension (RFC 5280, 4.2.1.9).
@@ -536,7 +525,7 @@ struct X509Layout: Sendable {
         serialNumber = serial.contents
         // The inner signature algorithm must be the outer one (RFC 5280, 4.1.1.2).
         let innerAlgorithm = try reader.readASN1Element(.sequence)
-        guard der.extracting(innerAlgorithm.range).equals(der.extracting(outerAlgorithm.range)) else { throw .invalidValue }
+        guard der.extracting(innerAlgorithm.range).bytesEqual(der.extracting(outerAlgorithm.range)) else { throw .invalidValue }
         let issuerName = try reader.readASN1Element(.sequence)
         try Self.checkName(der, issuerName)
         issuer = issuerName.range
@@ -594,7 +583,7 @@ struct X509Layout: Sendable {
             let parts = try Self.extensionParts(der, element)
             let identifier = der.extracting(parts.identifier)
             for index in 0..<count {
-                guard !der.extracting(seen[index]).equals(identifier) else { throw .invalidValue }
+                guard !der.extracting(seen[index]).bytesEqual(identifier) else { throw .invalidValue }
             }
             seen[count] = parts.identifier
             count &+= 1
@@ -797,10 +786,21 @@ public extension X509Certificate {
 
 // MARK: - Signatures
 
+extension X509Certificate {
+    /// RSASSA-PSS-params from the signature algorithm's parameters element (a SEQUENCE, tag and length included).
+    static func pssParameters(_ element: RawSpan) throws(BytesError) -> RSA.PSSParameters {
+        var reader = AlignedBytesReader(element)
+        let contents = try reader.readASN1Contents(.sequence)
+        try reader.expectASN1End()
+        return try RSA.PSSParameters(der: contents)
+    }
+}
+
 public extension X509Certificate {
     /// Whether this certificate's signature verifies with `issuer`'s public key: RSA PKCS #1 v1.5
-    /// (`sha1WithRSAEncryption`, `sha256WithRSAEncryption`, `sha384WithRSAEncryption`, `sha512WithRSAEncryption`, their
-    /// parameters `NULL` or absent) with an RSA key of 1024 to 4096 bits, or ECDSA (`ecdsaWithSHA256`, `ecdsaWithSHA384`,
+    /// (`sha1WithRSAEncryption`, `sha224WithRSAEncryption`, `sha256WithRSAEncryption`, `sha384WithRSAEncryption`,
+    /// `sha512WithRSAEncryption`, their parameters `NULL` or absent) or RSASSA-PSS (SHA-256, SHA-384, or SHA-512 with
+    /// MGF1 over the same hash) with an RSA key of 1024 to 4096 bits, or ECDSA (`ecdsaWithSHA256`, `ecdsaWithSHA384`,
     /// `ecdsaWithSHA512`) with a P-256 or P-384 key.
     ///
     /// Only the signature is checked: a chain needs the names, validity, and constraints checked too, and its root
@@ -834,6 +834,19 @@ public extension X509Certificate {
             }
             guard let key = try? RSA.PublicKey(certificate: issuer) else { return false }
             return key.isValidSignature(signature, for: tbsCertificate, digestAlgorithm: digestAlgorithm)
+        }
+        if algorithm == .rsassaPSS {
+            // RFC 4055, 3.1: RSASSA-PSS-params are required here. Accepted: SHA-256, SHA-384, or SHA-512, with MGF1
+            // over the same hash (what certificates use; RFC 8017 recommends it), any salt length, the trailer 0xBC.
+            guard let element = signatureAlgorithmParameters,
+                  let parameters = try? Self.pssParameters(element),
+                  parameters.maskDigestAlgorithm == parameters.digestAlgorithm,
+                  let key = try? RSA.PublicKey(certificate: issuer) else { return false }
+            switch parameters.digestAlgorithm {
+            case .sha256, .sha384, .sha512: break
+            case .sha1, .sha224: return false
+            }
+            return key.isValidPSSSignature(signature, for: tbsCertificate, parameters: parameters)
         }
         let digestAlgorithm: RSA.DigestAlgorithm
         switch algorithm {

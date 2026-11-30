@@ -1,3 +1,4 @@
+import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
@@ -54,6 +55,59 @@ import Testing
             #expect(info.st_mtimespec.tv_sec == 1_500_000_000)
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["Tree", "Tree 2"])
+    }
+
+    /// Locked items (`uchg`, as an archive's flags make them) aren't renamed (`EPERM`): a single file, a read-only
+    /// locked directory, and a folder its root entry locked are published with their flags lifted for the rename and
+    /// put back after.
+    @Test func publishesLockedItems() async throws {
+        let directory = try TemporaryDirectory()
+        defer {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.url.path)) ?? [] {
+                _ = chflags(directory.path(name).path(percentEncoded: false), 0)
+            }
+            directory.remove()
+        }
+        let locked = UInt32(UF_IMMUTABLE)
+        let file = try staging(for: directory.filePath("File"), quarantined: false)
+        try await extract([("only.txt", [1, 2, 3])], into: file, metadata: EntryMetadata(flags: locked))
+        #expect(try file.publishUnwrapped(as: directory.filePath("File")) == directory.filePath("only.txt"))
+        #expect(stat(directory.path("only.txt")).map { $0.st_flags & locked } == locked)
+        let tree = try staging(for: directory.filePath("Tree"), quarantined: false)
+        try withPath("Tree/inner") { try tree.makeDirectory($0) }
+        try withPath("Tree") { try tree.finishDirectory($0, metadata: EntryMetadata(mode: 0o555, flags: locked)) }
+        #expect(try tree.publishUnwrapped(as: directory.filePath("Tree")) == directory.filePath("Tree"))
+        #expect(stat(directory.path("Tree")).map { ($0.st_flags & locked, $0.st_mode & 0o7777) } ?? (0, 0) == (locked, 0o555))
+        let folder = try staging(for: directory.filePath("Folder"), quarantined: false)
+        try await Extraction.run(into: folder, source: ArraySource([[1], [2]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try planner.directory(EntryPath(), metadata: EntryMetadata(flags: locked))
+            _ = try await planFile(&planner, "a", index: 0, size: 1)
+            _ = try await planFile(&planner, "b", index: 1, size: 1)
+        }
+        #expect(try folder.publish(as: directory.filePath("Folder")) == directory.filePath("Folder"))
+        #expect(stat(directory.path("Folder")).map { $0.st_flags & locked } == locked)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["Folder", "Tree", "only.txt"])
+    }
+
+    /// Publishing renames within the staging directory's parent: given another parent, it went there anyway and said it
+    /// went to the other. Refused now; the same parent by another spelling is that parent.
+    @Test func publishesOnlyBesideTheStagingDirectory() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        try FileManager.default.createDirectory(at: directory.path("sub"), withIntermediateDirectories: false)
+        for unwrapped in [false, true] {
+            let staging = try staging(for: directory.filePath("Result"), quarantined: false)
+            var writer = FileWriter(staging)
+            for name in ["a", "b"] {
+                try withPath(name) { try writer.writeFile($0, contents: ([1] as [UInt8]).span.bytes) }
+            }
+            #expect(throws: DiskError.self) {
+                _ = unwrapped ? try staging.publishUnwrapped(as: directory.filePath("sub/Result")) : try staging.publish(as: directory.filePath("sub/Result"))
+            }
+            let published = unwrapped ? try staging.publishUnwrapped(as: directory.filePath("sub/../Result")) : try staging.publish(as: directory.filePath("sub/../Result"))
+            #expect(published.lastComponent?.string == (unwrapped ? "Result 2" : "Result"))
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path("sub").path).isEmpty)
     }
 
     /// Several items go in a folder named after the archive: 0700 and quarantined, as Archive Utility's.
@@ -162,6 +216,60 @@ import Testing
             let read = try #require(accessControlListText(of: directory.path(name)), "\(name)")
             #expect(read.contains("everyone:12:deny:delete"), "\(name): \(read)")
             #expect(read.contains("root:0:allow,file_inherit:read,write"), "\(name): \(read)")
+        }
+    }
+}
+
+/// Taken names made unique as Archive Utility makes them, names that are dots and an extension included.
+@Suite(.diskLifetimes) struct UniquingTests {
+    /// `..gz` taken becomes `..gz 2`, not `. 2.gz` (its base would be `.`); `.zip` (no base) and `...gz` (base `..`)
+    /// the same; `notes.txt` stays `notes 2.txt`. Through both publishing paths: the folder (`publish`) and one item
+    /// moved out (`publishUnwrapped`).
+    @Test(arguments: ["..gz", "...gz", ".zip", "notes.txt"])
+    func takenNamesAreUniquedWhole(_ name: String) throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let expected = name == "notes.txt" ? "notes 2.txt" : "\(name) 2"
+        for unwrapped in [false, true] {
+            let folder = directory.path(unwrapped ? "items" : "folders")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let final = FilePath(folder.appending(path: name).path(percentEncoded: false))
+            var published: [String] = []
+            for round in 0..<2 {
+                let staging = try Destination.staging(for: final)
+                var writer = FileWriter(staging)
+                try withPath(unwrapped ? name : "inside") { try writer.writeFile($0, contents: ([UInt8(round)] as [UInt8]).span.bytes) }
+                let place = unwrapped ? try staging.publishUnwrapped(as: final) : try staging.publish(as: final)
+                published.append(place.lastComponent?.string ?? "")
+            }
+            #expect(published == [name, expected], "\(unwrapped ? "unwrapped" : "folder"): \(published)")
+        }
+    }
+}
+
+/// Publishing on every volume type, images made with `hdiutil`.
+@Suite(.bulk, .diskLifetimes) struct PublishBulkTests {
+    /// A single item named with a non-ASCII character, composed and decomposed, is moved out on every volume: FAT lists
+    /// a composed name decomposed but renames it only through the composed spelling (step 7's matrix found 7z's `é.txt`
+    /// failing there).
+    @Test(.timeLimit(.minutes(1)), arguments: TestVolume.FileSystem.allCases)
+    func movesOutANonASCIIItem(_ fileSystem: TestVolume.FileSystem) throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let volume = try TestVolume(fileSystem, in: directory.url)
+        defer { volume.remove() }
+        let final = FilePath(volume.path("Archive").path(percentEncoded: false))
+        // Each spelling twice: the second of each is a taken name (`EEXIST` first, then `NAME 2` through the spelling
+        // that renames: FAT renames only through the one that made the item).
+        for (round, name) in ["\u{E9}.txt", "\u{E9}.txt", "e\u{301}.txt", "e\u{301}.txt"].enumerated() {
+            let staging = try Destination.staging(for: final)
+            var writer = FileWriter(staging)
+            try withPath(name) { try writer.writeFile($0, contents: ([UInt8(round)] as [UInt8]).span.bytes, metadata: EntryMetadata(mode: 0o644)) }
+            let published = try staging.publishUnwrapped(as: final)
+            let item = try #require(published.lastComponent?.string, "\(fileSystem): \(published)")
+            // The volume decides whether the second is `é 2.txt` (one name) or `é.txt` (two).
+            #expect(item.decomposedStringWithCanonicalMapping.hasPrefix("e\u{301}"), "\(fileSystem): \(item)")
+            #expect(try readItem(at: URL(filePath: published.string)).contents == [UInt8(round)], "\(fileSystem): \(item)")
         }
     }
 }

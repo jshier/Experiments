@@ -58,9 +58,22 @@ public struct AEAStatistics: Sendable {
     /// doors, ports, metadata entries, and devices without root.
     public var specialFiles = 0
     public var skippedEntries = 0
-    /// Items made without the quarantine because their volume can't hold extended attributes (Disk's
-    /// `ExtractionReport.unquarantinedItems`).
-    public var unquarantinedItems = 0
+    /// Entries left out of an extraction because another entry is the same item on the destination's volume (one path
+    /// twice, or names the volume folds together), by `AEAExtractionOptions.disk.duplicates` (Disk's
+    /// `ExtractionReport.duplicatesDropped`): later ones dropped (`.keepFirst`), earlier ones replaced (`.keepLast`).
+    /// Counted among ``entries`` and done in the progress; directories that merge aren't counted.
+    public var duplicatesDropped = 0
+    /// An extraction's top-level names as planned (Disk's `ExtractionReport.topLevelNames`: each entry's first
+    /// component, exact bytes, the root entry left out, dropped duplicates included): Archive Utility's count for
+    /// publishing one item unwrapped (`Destination.publishUnwrapped(as:topLevel:)`).
+    public var topLevelNames = TopLevelNames()
+    /// Entries that failed without stopping the extraction (Disk's `ExtractionReport.failures`): duplicates refused by
+    /// `.fail` when `AEAExtractionOptions.disk.stopsOnFirstFailure` is off (with it on, the first is thrown once
+    /// everything else is extracted), and any entry's failure with it off.
+    public var failures: [EntryFailure<Never>] = []
+    /// What the volume couldn't hold (Disk's `ExtractionReport.shortfalls`): items unquarantined, hard links made as
+    /// copies, items not made, flags dropped (exFAT and FAT have no hard links or FIFOs and keep few flags).
+    public var shortfalls = VolumeShortfalls()
     /// Seconds from start to end.
     public var seconds = 0.0
     /// Seconds the decoders were busy, summed, and the part spent reading.
@@ -191,13 +204,16 @@ struct ListingSink: ArchiveSink, ~Copyable {
         case .symbolicLink: statistics.symbolicLinks += 1
         default: statistics.otherEntries += 1
         }
-        if entry.hardLinkCluster != nil { statistics.hardLinks += 1 }
+        if entry.hardLinkCluster != nil || entry.hardLinkTarget != nil { statistics.hardLinks += 1 }
         if entry.extendedAttributes != nil { statistics.withExtendedAttributes += 1 }
         if entry.accessControlList != nil { statistics.withAccessControlLists += 1 }
-        if let body { body(AAEntry(header: entry, path: string(entry.path) ?? "", linkTarget: string(entry.linkTarget))) }
+        if let body {
+            body(AAEntry(header: entry, path: string(entry.path) ?? "", linkTarget: string(entry.linkTarget ?? entry.hardLinkTarget)))
+        }
     }
 
     nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {}
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError) {}
     nonisolated(nonsending) mutating func endEntry() async throws(AEAError) {}
+    mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError) {}
 }

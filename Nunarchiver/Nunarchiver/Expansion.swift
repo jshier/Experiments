@@ -1,5 +1,7 @@
 import ComposableArchitecture
+import Disk
 import Foundation
+import NativeArchives
 
 /// One archive being expanded: a row in the progress window.
 ///
@@ -33,7 +35,7 @@ import Foundation
 
         /// Bytes written to disk per second over the last ticks, once two readings exist.
         public var bytesPerSecond: Double? {
-            Throughput.bytesPerSecond(samples: byteSamples, interval: Archiver.pollInterval)
+            ExtractionProgress.Rate.bytesPerSecond(samples: byteSamples, interval: Archiver.pollInterval)
         }
     }
 

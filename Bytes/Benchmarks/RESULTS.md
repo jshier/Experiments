@@ -19,6 +19,99 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-11-28, last: phase 3's primitives against swift-crypto 5.2.0 and BoringSSL (M1 Max, idle)
+
+swift-crypto on Darwin re-exports CryptoKit for everything in `Crypto` (no switch builds its BoringSSL backend there in
+5.x), so its ECDSA is CryptoKit's; its `CryptoExtras` RSA runs on BoringSSL on every platform. BoringSSL (the
+`CCryptoBoringSSL` that swift-crypto 5.2.0 ships, with its assembly) is also called directly: what swift-crypto runs on
+Linux, without its wrappers. swift-crypto has no SHA-224. One interleaved run of a clone of this package
+(`~/Scratch/swiftcrypto-compare.noindex/Bytes`, `Benchmarks/BytesBenchmarks/SwiftCryptoComparison.swift`, swift-crypto
+cloned beside it with its BoringSSL target made a product); p50:
+
+| Row (64-byte message) | Bytes | CryptoKit = swift-crypto on Darwin | BoringSSL (swift-crypto off Darwin) | Security / CommonCrypto |
+|---|---:|---:|---:|---:|
+| ECDSA sign P-256 | 168 µs, 2.04 M instr. | 127 µs, 1.93 M | **18 µs, 0.17 M** | — |
+| ECDSA sign P-384 | 548 µs, 8.23 M | 338 µs, 4.49 M | 377 µs, 5.76 M | — |
+| RSA-PSS verify 2048, SHA-256 | 17 µs, 0.30 M | — | swift-crypto: 15 µs, 0.20 M | 193 µs, 2.81 M |
+| RSA-PSS verify 4096, SHA-256 | 58 µs, 1.03 M | — | swift-crypto: 51 µs, 0.70 M | 679 µs, 9.92 M |
+| SHA-224, 1 MB | 501 µs, 1.64 M | — (none) | 447 µs, 1.91 M | CommonCrypto 436 µs, 1.96 M |
+
+- **P-256 signing is 9× behind BoringSSL**: its `ecp_nistz256` multiplies the generator by comb tables precomputed
+  for it (a fixed-base multiplication of additions alone), in Montgomery form, with assembly field arithmetic. Ours
+  (and CryptoKit's) multiply by the generator as by any point. P-384, where BoringSSL has no such tables, is 1.45× behind
+  it, the field arithmetic's gap measured before (RESULTS-ecc.md). Open-Items 41.
+- **RSA-PSS verification** is 1.1–1.15× behind BoringSSL (its Montgomery multiplication in assembly) and 10–12× ahead
+  of Security.
+- **SHA-224** runs the fewest instructions but is 12–15% slower than both: SHA-256's block function, so SHA-256's gap
+  (not investigated here: instructions aren't the limit, so `Tools/counters` would be the next step).
+
+## 2026-11-28, latest: ECDSA signing, RSA-PSS, SHA-224, and constant time checked (M1 Max)
+
+Writeups/Codecs-Crypto-Plan-2026-11-28.md, phase 3. Signing, RSA-PSS, and SHA-224 are `package` (no client outside
+Bytes), so their rows are in `BytesBenchmarks` here (baseline `cc-phase3`; SHA-224's numbers below were measured in
+BytesCompression's `CompressionBenchmarks`, baseline `cc-sha224`, before it became `package` and its rows moved here).
+
+| Row | Bytes | Reference | Instructions (Bytes / reference) |
+|---|---:|---:|---:|
+| ECDSA sign P-256 (hedged), 64 B | 165 µs | CryptoKit 126 µs | 2.04 M / 1.93 M |
+| ECDSA sign P-256, RFC 6979 from a SHA-256 digest | 167 µs | — | 2.04 M |
+| ECDSA sign P-384 (hedged), 64 B | 542 µs | CryptoKit 338 µs | 8.23 M / 4.49 M |
+| RSA-PSS verify 2048 SHA-256, 64 B | 18 µs | Security 193 µs | 0.30 M / 2.81 M |
+| SHA-224 1 MB | 476 µs | CommonCrypto 423 µs | 1.64 M / 1.96 M |
+
+Signing and PSS verification allocate nothing (two new zero gates). P-384's gap is its field arithmetic's (ECDH and
+verification have it too, RESULTS-ecc.md). SHA-224 is SHA-256's block function: the same instructions to the thousand.
+
+The generic signing entry, `signature(digest:hashedWith:)`, first cost 14.9 M instructions a P-256 signature: called
+from another module with `H` generic, its whole body, the curve arithmetic included, ran unspecialized (Swift doesn't
+specialize partially). The nonce generator stays generic in `H`; the curve arithmetic is called from P256/P384, where the
+curve is concrete: 2.04 M.
+
+Constant time (`Tools/ct-check` with `CryptoTiming`, 5 repeats, 8 secrets: 1, 2, n−1, n−2, 2^(bits−1)−1, 2^(bits−1),
+two random): instructions per operation the same across secrets for P-256 and P-384 ECDH, signing with a given nonce,
+signing with RFC 6979's nonce per key, and key derivation (after the review's fixes: spreads 92–221 instructions against
+noise of 55–315 per 1.9–8.3 M, the noise now the gap between each secret's two smallest runs; the positive control, ECDSA
+verification over different digests, differs by 3,459 against noise 63).
+Statically (`Tools/calls --branches`, each forward branch traced to its compare): P-256 and P-384 `multiply`, the
+scalar inversion (`power` over n), and the signing step branch only on loop counters, the first window, bounds traps, the
+stack guard, the public exponent's bits, and x(kG) ≥ n, r = 0, s = 0 (all public once the signature is). No C value
+barrier needed. PSTATE.DIT (data-independent timing) costs +0.08% cycles on a P-256 signature and +0.2% on a P-384 ECDH,
+both within noise: set around every private-key and nonce operation.
+
+**HMAC clears its padded key** (the phase 3 review): `memset_s` once per HMAC made, about 60 instructions
+(BytesCompression baselines `cc-hmac-nowipe` → `cc-hmac-wipe-block`): HMAC-SHA256 over 64-byte messages, a MAC made
+per message, 21.0 → 22.0 M (+4.8%, still 15× fewer than CryptoKit's 341 M); HKDF-SHA256 32 B ×1000 2.43 → 2.55 M
+(+5.2%); bulk HMAC and PBKDF2 (one MAC, copied per iteration) unchanged; allocation gates 0. Clearing only the block
+(64 of the buffer's 128 bytes) saved 10 K of the 137 K: the call is the cost. Kept: the buffer is the key itself (TLS's
+secrets go through it).
+
+## 2026-11-28, later: one AEAD protocol for TLS and HPKE; fixed-size key forms; `SecretBytes` (M1 Max)
+
+Writeups/Codecs-Crypto-Plan-2026-11-28.md, phase 2 (baselines `cc-before-aead` → `cc-after-aead` in
+BytesCompression's `CompressionBenchmarks`). TLS's and HPKE's ciphers dispatch through one `KeyedAEAD` enum and one
+nonce helper; ChaCha20-Poly1305 compares tags with `constantTimeEquals`; X.509 and PEM compare names with
+`bytesEqual`. Instructions are the same on all 28 AEAD, TLS, and HPKE rows (AES-128-GCM seal 16 KB 2.976 M, ChaCha
+seal 16 KB 8.774 M, HPKE open 1.97 M, TLS seal 4 MB 13 M AES and 36 M ChaCha); the four allocation gates stay at 0.
+One time moved (TLS AES at 8 lanes, +38%) with the same instructions: lane scheduling on a loaded machine.
+
+`HPKE.Sender` keeps its encapsulated key inline (`encapsulatedKeyBytes`) rather than in an array; public keys,
+signatures, and private keys' raw form have fixed-size or scoped forms (`x963Bytes`, `compressedBytes`, `rawBytes`,
+`withRawRepresentation`). Not measured as rows: each removes one array per call.
+
+## 2026-11-28: hexadecimal fields by word; record macros (M1 Max)
+
+Writeups/Macros-Plan-2026-11-28.md. `read(_:asciiHexDigits:)` validates and combines 8 digits per 8-byte load (as the
+octal reader does); `write(_:asciiOctalDigits:)` and `write(_:asciiHexDigits:uppercase:)` are new.
+
+| Row | Instructions | Time |
+|---|---:|---:|
+| ASCII: 260,000 hex fields, read(_:asciiHexDigits:) | 9.11 M | 0.52 ms |
+| ASCII: 260,000 hex fields, a digit at a time (a `switch` per digit) | 44 M | 11.6 ms |
+
+The digit-at-a-time loop mispredicts on mixed-case digits (22× slower on 4.8× the instructions). The macros' generated
+members and `BinaryRecords.swift`'s wrappers are `@inline(always)`; "Zip directory, macro records: Bytes" in
+BinaryParsingComparison: 199 K → 199 K instructions.
+
 ## 2026-11-27, later: short back-references from registers, Base64's complemented window, CRC-32 with 12 lanes (M1 Max)
 
 Open item 9, the M1 Max notes' "not tried" ideas (plan and review: `Writeups/Item-9-Plan-2026-11-27.md`). Times
@@ -84,8 +177,9 @@ the nine loops; every `aesmc` right after its `aese` (1,188 pairs, checked in th
 
 Both now beat CommonCrypto. The new kernel's p50 swung between runs (AES-128 79 and 69 µs, AES-256 90 and 102) while
 the old one's didn't; p25 agreed. The gain is the review's estimate, not the notes' 1.5x: about 12.5 vector µops a
-block besides the AES rounds bind once the chains don't (`Writeups/M1-Max-vs-M3-Ultra.md`'s "AES kernels" counted the
-rounds alone).
+block in all, the AES rounds included, bind once the chains don't (`Writeups/M1-Max-vs-M3-Ultra.md`'s "AES kernels"
+counted the rounds alone). (Corrected 2026-11-29: this said "besides the AES rounds"; the plan's arithmetic, 37–38
+cycles per 192 bytes at four vector µops a cycle, counts 12.5 in all.)
 
 **AES-GCM's stitched loops: not changed.** They run about 65 cycles a group of 128 bytes against 32 for the AES
 chains, so more chains can't help. The review's reading, a GHASH chain through `y` (stack round trip, the reduction in
@@ -1079,7 +1173,8 @@ cycles for the last, and a group of 128 bytes takes about ten rounds of 3 cycles
 4 bytes a cycle or 12.8 GB/s at 3.21 GHz. The measured AES-128-CTR (12 GB/s at 1 MB) is at that bound. The units would
 take 12 blocks in about as many cycles (a round of 12 is 3 cycles of issue at 4 a cycle), about 1.5x; 11 round keys and
 12 states fit in 32 registers. Not tried (the first write-up said "about 90% of the bound, little left to find", from
-the 2.7-a-cycle reading).
+the 2.7-a-cycle reading). (Done 2026-11-27: `counterModeBatches12`, −18% AES-128-CTR, −25% AES-256-CTR at 1 MB; see that
+day's section.)
 
 Memory, `Tools/cpu-probe latency` (pointer chase, one pointer per 128-byte line in random order across 16 KB pages, so
 working sets beyond the TLBs' reach include page walks; two runs agreed within 1 ns except 8 MB, 8.9–10.0):

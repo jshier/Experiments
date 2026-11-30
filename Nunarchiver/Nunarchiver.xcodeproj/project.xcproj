@@ -25,6 +25,9 @@
       "path": "../NativeAEA",
     }, {
       "kind": "local",
+      "path": "../NativeArchives",
+    }, {
+      "kind": "local",
       "path": "../NativeZipArchive",
     }, {
       "kind": "remote",
@@ -77,12 +80,8 @@
           "product-name": "Disk",
           "build-phase": { "build-phase": "frameworks" },
         }, {
-          "package": "NativeAEA",
-          "product-name": "NativeAEA",
-          "build-phase": { "build-phase": "frameworks" },
-        }, {
-          "package": "NativeZipArchive",
-          "product-name": "NativeZip",
+          "package": "NativeArchives",
+          "product-name": "NativeArchives",
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "package": "TCA26",

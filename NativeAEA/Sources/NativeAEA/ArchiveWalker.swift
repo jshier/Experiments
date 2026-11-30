@@ -18,6 +18,9 @@ protocol ArchiveSink: ~Copyable {
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError)
     /// The current entry's blobs are complete.
     nonisolated(nonsending) mutating func endEntry() async throws(AEAError)
+    /// Extended attributes and an ACL for the entry at `path`, from an AppleDouble entry that isn't next to it (`ditto`'s
+    /// cpio puts `._NAME` after `NAME`): applied after the files are written.
+    mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError)
 }
 
 /// The blobs an entry may carry besides its contents.

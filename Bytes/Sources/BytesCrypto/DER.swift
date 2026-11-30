@@ -173,8 +173,8 @@ public enum PEM {
             let endLabelStart = end &+ Byte9.byteCount
             let blockLabel = text.extracting(labelStart..<labelEnd)
             guard let endLabelEnd = text.firstByteOffset(of: dashes, from: endLabelStart),
-                  blockLabel.equals(text.extracting(endLabelStart..<endLabelEnd)) else { throw .invalidValue }
-            if blockLabel.equals(wanted.span.bytes) {
+                  blockLabel.bytesEqual(text.extracting(endLabelStart..<endLabelEnd)) else { throw .invalidValue }
+            if blockLabel.bytesEqual(wanted.span.bytes) {
                 try documents.append(decodeBase64(text.extracting(bodyStart..<end)))
             }
             offset = endLabelEnd &+ Byte5.byteCount

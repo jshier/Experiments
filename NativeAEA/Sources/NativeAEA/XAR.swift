@@ -14,7 +14,7 @@ import BytesMacros
 /// A XAR header's fixed fields (28 bytes; a header may be longer, holding a checksum algorithm's name).
 @BinaryRecord(.bigEndian)
 struct XARHeaderRecord {
-    @Field(Byte4.self, expecting: 0x7861_7221) var magic: UInt32 // "xar!"
+    @Magic(ascii: "xar!") var magic: Magic
     @Field(Byte2.self) var headerSize: Int
     @Field(Byte2.self) var version: Int
     @Field(Byte8.self) var tocCompressedSize: Int

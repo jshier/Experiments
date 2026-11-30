@@ -58,6 +58,13 @@ public struct AEAExtractionOptions: Sendable {
     ///
     /// Once the walk has read the whole stream, both totals become exact: the entries to make and the bytes of the
     /// files to write (each hard-linked file once). The walk runs ahead of the writers, so that's well before the end.
+    /// Entries dropped or replaced as duplicates count done, so the progress still reaches its totals.
+    ///
+    /// `duplicates` says what happens when two entries are one item on the destination's volume (one path twice, or
+    /// names it folds together: case, NFC and NFD). The default, `.keepLast`, is what the command-line tools do: `aa
+    /// extract`, bsdtar, and `ditto -x` keep the later entry (`aa` and `ditto` under the first's name, bsdtar and Disk
+    /// under the later's). bsdcpio keeps the first without `-u`, as it keeps any existing file; Archive Utility keeps
+    /// the first (`.keepFirst`). ``AEAStatistics/duplicatesDropped`` counts what was left out.
     public var disk = ExtractionSettings()
     /// How files are stored: compressed as the archive asks, or not.
     public var diskCompression = DiskCompressionMode.archived
@@ -159,8 +166,12 @@ public extension AEAArchive {
 public enum StreamFormat: Sendable {
     /// Apple Archive (`AA01`/`YAA1` entries): `.aea` and `.aar`.
     case appleArchive
-    /// cpio (odc): a `.xip`'s content.
+    /// cpio (odc): a `.xip`'s content, extracted as `xip --expand` extracts it.
+    case xipCpio
+    /// cpio (odc, newc, crc): a `.cpio` or `.cpgz`.
     case cpio
+    /// tar (v7, ustar, pax, GNU): a `.tar` or a compressed tar.
+    case tar
 }
 
 extension StreamFormat {
@@ -168,7 +179,9 @@ extension StreamFormat {
     nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
         switch self {
         case .appleArchive: try await ArchiveWalker.walk(source, into: &sink)
-        case .cpio: try await CpioWalker.walk(source, into: &sink)
+        case .xipCpio: try await CpioWalker.walk(source, into: &sink, policy: .xip)
+        case .cpio: try await CpioWalker.walk(source, into: &sink, policy: .archive)
+        case .tar: try await TarWalker.walk(source, into: &sink)
         }
     }
 }
@@ -247,7 +260,7 @@ public enum Extractor {
             report = try await Extraction.run(into: destination, source: SegmentContents(pool: pool), settings: settings) {
                 (planner: inout Planner<SegmentContents>) async throws(AEAError) in
                 // The sink holds the planner while the walk runs, and hands it back after.
-                var sink = ExtractionSink(planner, pool: pool, options: options, keepsDirectoryTimes: format != .cpio || options.restoresXIPDirectoryTimes)
+                var sink = ExtractionSink(planner, pool: pool, options: options, keepsDirectoryTimes: format != .xipCpio || options.restoresXIPDirectoryTimes)
                 var failure: AEAError?
                 do throws(AEAError) {
                     try await format.walk(source, into: &sink)
@@ -273,7 +286,10 @@ public enum Extractor {
         compression.add(to: &statistics.filesByDiskCompression)
         statistics.specialFiles = report.specialFiles
         statistics.skippedEntries += report.skipped
-        statistics.unquarantinedItems = report.unquarantinedItems
+        statistics.duplicatesDropped = report.duplicatesDropped
+        statistics.topLevelNames = report.topLevelNames
+        statistics.failures = report.failures
+        statistics.shortfalls = report.shortfalls
         statistics.phaseSeconds = report.phaseSeconds
         statistics.writerWork = report.writerSeconds
         statistics.writeSeconds = report.writerSeconds.values.reduce(0, +)
@@ -484,6 +500,13 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         do throws(DiskError) {
             let entryPath = try EntryPath(validating: pathStorage.span.bytes.extracting(0..<pathCount))
             switch type {
+            case .regularFile where entry.hardLinkTarget != nil:
+                // Another name for an earlier entry, by its path: linked after the writers.
+                statistics.hardLinks += 1
+                let target = entry.hardLinkTarget! // The case's condition.
+                try planner.hardLink(entryPath, toPath: EntryPath(validating: header.extracting(target.offset..<(target.offset + target.count))), tag: tag)
+                skipContents = true
+                plannedEntries += 1
             case .regularFile:
                 let size = entry.data?.count ?? 0
                 statistics.files += 1
@@ -628,6 +651,16 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             extendedAttributes = (offset == 0 ? start : extendedAttributes.lowerBound)..<blobs.count
         case .accessControlList:
             accessControlList = (offset == 0 ? start : accessControlList.lowerBound)..<blobs.count
+        }
+    }
+
+    mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError) {
+        // The root's (`._.` with no root entry to merge into): the folder is the extraction's, as Disk leaves it.
+        guard path.byteCount > 0 else { return }
+        do throws(DiskError) {
+            try planner.addAttachments(attributes: attributes, accessControlList: accessControlList, toPath: EntryPath(validating: path))
+        } catch {
+            throw AEAError(error)
         }
     }
 

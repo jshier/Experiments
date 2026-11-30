@@ -1,0 +1,48 @@
+# ``BytesCompression``
+
+Compression codecs in Swift on Bytes' readers and writers: DEFLATE, zlib, and gzip; Brotli; Zstandard; LZMA, LZMA2, and
+xz; bzip2; LZ4; and Apple's LZFSE, LZVN, LZBITMAP, and LZRAVEN, with the containers that name them.
+
+## Overview
+
+Most code needs two types. ``Compressor`` encodes and ``Decompressor`` decodes any format named by a
+``CompressionFormat`` or ``DecompressionFormat``, one-shot or streaming, reused across streams without allocating again.
+``DecompressionFormat`` can also be detected from a stream's first bytes. ``ChunkedDecompressor`` decodes a stream that
+arrives in pieces into output you hand it in pieces.
+
+The per-format coders (``DeflateEncoder``, ``BrotliDecoder``, ``ZstdEncoder``, …) are what those two use, for code that
+needs a format's own settings. Decoders bound their output and memory by what the input can expand to; encoders allocate
+when made and not again.
+
+## Topics
+
+### Choosing a codec
+
+- ``Compressor``
+- ``Decompressor``
+- ``CompressionFormat``
+- ``DecompressionFormat``
+- ``ChunkedDecompressor``
+
+### DEFLATE, zlib, and gzip
+
+- ``DeflateFormat``
+- ``DeflateEncoder``
+- ``DeflateDecoder``
+- ``ParallelDeflateEncoder``
+- ``ParallelDeflateDecoder``
+- ``GzipHeader``
+
+### Brotli and Zstandard
+
+- ``BrotliEncoder``
+- ``BrotliDecoder``
+- ``ZstdEncoder``
+- ``ZstdDecoder``
+
+### LZMA and Apple's containers
+
+- ``LZMAProperties``
+- ``AppleArchiveCompression``
+- ``PBZ``
+- ``PBZError``

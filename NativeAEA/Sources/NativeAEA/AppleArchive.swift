@@ -69,6 +69,9 @@ public struct AAEntryHeader: Sendable, Equatable {
     /// Hard link, clone, and identical-data cluster ids.
     public var hardLinkCluster: UInt64?
     public var cloneCluster: UInt64?
+    /// Another name for the entry at this path (a range of the header's bytes, as `path` is): a tar archive's hard
+    /// link, which names an earlier entry rather than a cluster. Not an Apple Archive field.
+    public var hardLinkTarget: AAHeaderRange?
     /// The file's contents: offset from the end of the header (after earlier blobs) and size.
     public var data: AAHeaderRange?
     /// Extended attributes (`XAT`): offset from the end of the header and size.
@@ -120,24 +123,15 @@ public enum AppleArchive {
     @inline(__always)
     public static func headerByteCount(_ bytes: RawSpan) throws(AEAError) -> Int {
         var reader = AlignedBytesReader(bytes)
-        // Reads in typed `do`s, checks outside them: an untyped `do` boxes every error it rethrows.
-        let magic: UInt32
+        // A typed `do`, the checks outside it: an untyped `do` boxes every error it rethrows.
+        let prefix: EntryPrefix
         do throws(BytesError) {
-            magic = try reader.read(Byte4.self, .bigEndian)
+            prefix = try reader.read(EntryPrefix.self)
         } catch {
-            throw .invalidArchive("truncated header")
+            throw .invalidArchive(error == .mismatch ? "no entry magic" : "truncated header")
         }
-        guard magic == Byte4(ascii: "AA01").bigEndian || magic == Byte4(ascii: "YAA1").bigEndian else {
-            throw .invalidArchive("no entry magic")
-        }
-        let count: Int
-        do throws(BytesError) {
-            count = try Int(reader.read(Byte2.self, .littleEndian))
-        } catch {
-            throw .invalidArchive("truncated header")
-        }
-        guard count >= minimumHeaderByteCount else { throw .invalidArchive("header size \(count)") }
-        return count
+        guard prefix.size >= minimumHeaderByteCount else { throw .invalidArchive("header size \(prefix.size)") }
+        return prefix.size
     }
 
     /// Parses one entry's header.

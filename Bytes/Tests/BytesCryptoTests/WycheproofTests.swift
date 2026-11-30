@@ -115,18 +115,31 @@ struct HKDFVectors: Decodable {
     let testGroups: [Group]
 }
 
-/// Seals or opens with one of the AEADs, as the vectors need.
-protocol TestedAEAD {
-    init(key: RawSpan)
-    func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8>
-    func open(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan) throws(BytesError)
-}
-
-extension AESGCM: TestedAEAD {}
-extension ChaCha20Poly1305: TestedAEAD {}
-
 @Suite struct WycheproofTests {
-    func check<A: TestedAEAD>(_ type: A.Type, _ file: String, keySizes: Set<Int>? = nil) throws {
+    /// A tag of any length but 16 is refused before anything is decrypted (the vectors here are all 16-byte tags).
+    func checkTagLengths<A: AEAD>(_ type: A.Type, keyByteCount: Int) {
+        let aead = A(key: [UInt8](repeating: 7, count: keyByteCount).span.bytes)
+        let nonce = [UInt8](repeating: 1, count: 12)
+        for tagCount in [0, 15, 17, 32] {
+            var message = [UInt8](repeating: 3, count: 20)
+            var span = message.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            let tag = [UInt8](repeating: 0, count: tagCount)
+            let result = Result { () throws(BytesError) in
+                try aead.open(&raw, nonce: nonce.span.bytes, authenticating: RawSpan(), tag: tag.span.bytes)
+            }
+            #expect(throws: BytesError.invalidValue, "\(A.self), a \(tagCount)-byte tag") { try result.get() }
+            #expect(message == [UInt8](repeating: 3, count: 20))
+        }
+    }
+
+    @Test func tagLengths() {
+        checkTagLengths(AESGCM.self, keyByteCount: 16)
+        checkTagLengths(AESGCM.self, keyByteCount: 32)
+        checkTagLengths(ChaCha20Poly1305.self, keyByteCount: 32)
+    }
+
+    func check<A: AEAD>(_ type: A.Type, _ file: String, keySizes: Set<Int>? = nil) throws {
         let vectors = try wycheproof(file, as: AEADVectors.self)
         var tested = 0
         for group in vectors.testGroups where group.ivSize == 96 && group.tagSize == 128 {
@@ -183,6 +196,7 @@ extension ChaCha20Poly1305: TestedAEAD {}
     }
 
     @Test func hmacSHA1() throws { try checkMAC(SHA1.self, "hmac_sha1_test.json") }
+    @Test func hmacSHA224() throws { try checkMAC(BytesCrypto.SHA224.self, "hmac_sha224_test.json") }
     @Test func hmacSHA256() throws { try checkMAC(BytesCrypto.SHA256.self, "hmac_sha256_test.json") }
 
     func checkHKDF<H: BytesCrypto.HashFunction>(_ hash: H.Type, _ file: String) throws {

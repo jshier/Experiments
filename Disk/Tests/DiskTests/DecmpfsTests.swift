@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
@@ -141,6 +142,56 @@ import Testing
         #expect(!policy.pays(4096 * 4 + 1, 4096 * 5))
     }
 
+    /// A resource fork among a compressed file's attachments (AppleDouble from a ZIP, cpio, or tar carries one): setting
+    /// it makes the kernel decompress the file (its data intact, `UF_COMPRESSED` gone, the fork the archive's). The
+    /// report said it was stored compressed; it says plain now, for files compressed inline and in a fork, with
+    /// attachments planned or given by path.
+    @Test(arguments: [false, true])
+    func aResourceForkDecompressesAndIsCountedSo(_ byPath: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let files = [testBytes(200_000, seed: 1, compressible: true), [UInt8](repeating: 0x61, count: 20_000)]
+        var blob = ExtendedAttributeBlob()
+        let fork = Array("RESOURCE FORK DATA".utf8)
+        blob.append(name: "com.apple.ResourceFork", value: fork.span.bytes)
+        let report = try await Extraction.run(into: destination, source: ArraySource(files)) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            for (index, name) in ["forked", "inline"].enumerated() {
+                let token = try await planFile(&planner, name, index: index, size: files[index].count, storage: .compressed(.appleArchive), attachments: !byPath)
+                if byPath {
+                    try withPath(name) { path throws(DiskError) in
+                        try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
+                    }
+                } else {
+                    try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
+                }
+            }
+        }
+        #expect(report.files == 2)
+        #expect(report.plainFiles == 2)
+        #expect(report.forkFiles == 0)
+        #expect(report.inlineFiles == 0)
+        for (index, name) in ["forked", "inline"].enumerated() {
+            let item = try readItem(at: directory.path("out/" + name), including: [.contents, .flags])
+            #expect(item.contents == files[index] && item.isCompressed == false, "\(name)")
+            #expect(extendedAttribute("com.apple.ResourceFork", of: directory.path("out/" + name)) == fork, "\(name)")
+        }
+    }
+
+    /// The one limit every path (whole, streamed, in pieces) compresses under: the worst-case fork, every chunk raw
+    /// behind a table of `chunks + 1` offsets, fits 32-bit offsets. 65,531 chunks and 15 bytes do (the fork ends at
+    /// `UInt32.max`); one byte more doesn't (it ends at 2^32, where a streamed incompressible file trapped storing its
+    /// end in the table).
+    @Test func forksFitThirtyTwoBitOffsets() {
+        let largest = 65_531 * 65_536 + 15
+        #expect(Decmpfs.forkFits(size: largest))
+        #expect((65_532 + 1) * 4 + largest + 65_532 == Int(UInt32.max))
+        #expect(!Decmpfs.forkFits(size: largest + 1))
+        #expect(Decmpfs.forkFits(size: 0) && Decmpfs.forkFits(size: 1) && Decmpfs.forkFits(size: 1 << 31))
+        #expect(!Decmpfs.forkFits(size: 1 << 32) && !Decmpfs.forkFits(size: Int.max) && !Decmpfs.forkFits(size: -1))
+    }
+
     /// zlib (type 3) inline, read back through the kernel; files whose attribute wouldn't fit stay plain.
     @Test func zlibInline() throws {
         let directory = try TemporaryDirectory()
@@ -183,5 +234,52 @@ import Testing
             #expect(try readItem(at: mine).contents == bytes)
             #expect(decmpfsStoredBytes(mine) == decmpfsStoredBytes(directory.path("whole/\(path)")), "\(path)")
         }
+    }
+}
+
+/// One buffer of random bytes written until `size` (a streamed file far bigger than memory needs to be).
+private final class RepeatingSource: ContentSource, @unchecked Sendable {
+    // Unchecked: immutable after `init`.
+    let buffer: [UInt8]
+    let size: Int
+
+    init(size: Int) {
+        buffer = testBytes(1 << 20, seed: 9, compressible: false)
+        self.size = size
+    }
+
+    func write(_ contents: Int, to output: inout FileOutput) async throws(EntryError<Never>) {
+        var written = 0
+        let buffer = buffer
+        while written < size {
+            let count = min(buffer.count, size - written)
+            do throws(DiskError) {
+                let span = buffer.span.bytes.extracting(0..<count)
+                try await output.write(span)
+            } catch {
+                throw .disk(error)
+            }
+            written += count
+        }
+    }
+
+    func release(_ contents: Int) {}
+}
+
+@Suite(.bulk, .diskLifetimes) struct DecmpfsBulkTests {
+    /// A streamed, incompressible file one byte past the fork's limit (`Decmpfs.forkFits`) is written plain: its fork's
+    /// next table entry trapped past 4 GiB. Opt-in: it writes 4 GiB (`DISK_HUGE=1`).
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["DISK_HUGE"] != nil, "writes a 4 GiB file: set DISK_HUGE=1"))
+    func aStreamedFilePastTheForkLimitIsPlain() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let size = 65_531 * 65_536 + 16
+        let report = try await Extraction.run(into: destination, source: RepeatingSource(size: size)) { (planner: inout Planner<RepeatingSource>) throws(DiskError) in
+            let name = Array("huge".utf8)
+            _ = try await planner.file(EntryPath(validating: name.span.bytes), size: size, contents: 0, storage: .compressed(.appleArchive))
+        }
+        #expect(report.plainFiles == 1 && report.fileBytes == size)
     }
 }

@@ -99,9 +99,13 @@ struct ArchiveStreamWriter {
         entry(Self.common("D", path, mode: mode))
     }
 
-    /// A file; `diskCompression` and `flags` as Xcode's archive has them (`AFT1` 14, `FLG1` 0x20).
-    mutating func file(_ path: String, _ data: [UInt8], mode: UInt16 = 0o644, diskCompression: UInt8? = nil, flags: UInt8? = nil) {
+    /// A file; `diskCompression` and `flags` as Xcode's archive has them (`AFT1` 14, `FLG1` 0x20); `cluster`, a hard-link
+    /// cluster (`HLC8`: every name of one file carries it, the first with the contents).
+    mutating func file(
+        _ path: String, _ data: [UInt8], mode: UInt16 = 0o644, diskCompression: UInt8? = nil, flags: UInt8? = nil, cluster: UInt64? = nil
+    ) {
         var fields = Self.common("F", path, mode: mode)
+        if let cluster { fields += Self.field("HLC", "8", cluster, as: Byte8.self) }
         if data.count < 65_536 {
             fields += Self.field("DAT", "A", UInt16(data.count), as: Byte2.self)
         } else {

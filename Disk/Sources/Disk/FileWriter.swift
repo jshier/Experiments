@@ -31,8 +31,19 @@ struct WriterCore: ~Copyable {
     private var stagingStorage: RawStorage?
     private var chunkStorage: RawStorage?
     private let stagingCapacity: Int
-    let encoders = ChunkEncoders()
+    private var encodersStorage: ChunkEncoders?
     private var unpacker: ForkUnpacker?
+
+    /// The chunk encoders, made on the first compressed file: a writer of plain files never makes them (one malloc per
+    /// writer that got a job, before).
+    var encoders: ChunkEncoders {
+        mutating get {
+            if let encodersStorage { return encodersStorage }
+            let made = ChunkEncoders()
+            encodersStorage = made
+            return made
+        }
+    }
 
     /// Compressed output: a batch of chunks, then a slot for one more (pieces compress there before moving output in
     /// place); also room for the header before an inline attribute and a one-batch file's table before its chunks.
@@ -76,8 +87,9 @@ struct WriterCore: ~Copyable {
     }
 
     static let outputCapacity = (Decmpfs.batchChunks + 2) * (Decmpfs.chunkSize + 1) + (Decmpfs.batchChunks + 2) * 4 + 64
-    /// A path buffer's size: a path under `PATH_MAX` bytes and its NUL.
-    static var pathCapacity: Int { Int(PATH_MAX) + 1 }
+    /// A path buffer's size: two paths under `PATH_MAX` bytes and their NULs (a job's own, and the earlier item's it
+    /// sets aside under ``DuplicatePolicy/keepLast``).
+    static var pathCapacity: Int { 2 * (Int(PATH_MAX) + 1) }
 
     /// Scratch with its own path buffer.
     init(_ destination: Destination, stagingCapacity: Int) {
@@ -136,7 +148,9 @@ struct WriterCore: ~Copyable {
         // `data` is `count` bytes the caller keeps valid for the call. The output (`outputCapacity` bytes) holds a table
         // of up to 18 entries and 18 chunks of a chunk and one byte each, the most `compress` writes, and 64 bytes.
         // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
-        guard case let .compressed(policy) = storage, let data = unsafe data, count > 0 else { return .plain }
+        guard case let .compressed(policy) = storage, destination.compresses, let data = unsafe data, count > 0, Decmpfs.forkFits(size: count) else {
+            return .plain
+        }
         // Unsafe: a span over the file's first bytes, with no lifetime the compiler can check. Safe: at most `count`
         // of the caller's bytes; `skips` only reads it, during the call.
         if unsafe policy.skips(size: count, first: RawSpan(_unsafeStart: data, byteCount: min(count, 8))) { return .plain }

@@ -274,20 +274,35 @@ public struct SHA1: HashFunction {
                 w[index] = UInt32(bigEndian: words[index])
             }
             var (a, b, c, d, e) = (h0, h1, h2, h3, h4)
-            for round in 0..<80 {
+            // Five rounds at a time with the variables renamed instead of shifted (each round changes only e and b:
+            // the next round's a is this one's e), the round function fixed for each 20-round phase; the rolled loop
+            // shifted five words and chose the function every round.
+            @inline(__always) func word(_ round: Int) -> UInt32 {
                 let index = round & 15
                 if round >= 16 {
                     let mixed = w[(round &- 3) & 15] ^ w[(round &- 8) & 15] ^ w[(round &- 14) & 15] ^ w[index]
                     w[index] = mixed.rotatedLeft(by: 1)
                 }
-                let (f, k): (UInt32, UInt32) = switch round {
-                case 0..<20: ((b & c) | (~b & d), 0x5A82_7999)
-                case 20..<40: (b ^ c ^ d, 0x6ED9_EBA1)
-                case 40..<60: ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC)
+                return w[index]
+            }
+            @inline(__always) func round(_ a: UInt32, _ b: inout UInt32, _ c: UInt32, _ d: UInt32, _ e: inout UInt32,
+                                         _ phase: Int, _ round: Int) {
+                let (f, k): (UInt32, UInt32) = switch phase {
+                case 0: (d ^ (b & (c ^ d)), 0x5A82_7999)
+                case 1: (b ^ c ^ d, 0x6ED9_EBA1)
+                case 2: ((b & c) | (d & (b | c)), 0x8F1B_BCDC)
                 default: (b ^ c ^ d, 0xCA62_C1D6)
                 }
-                let temp = a.rotatedLeft(by: 5) &+ f &+ e &+ k &+ w[index]
-                (e, d, c, b, a) = (d, c, b.rotatedLeft(by: 30), a, temp)
+                e &+= a.rotatedLeft(by: 5) &+ f &+ k &+ word(round)
+                b = b.rotatedLeft(by: 30)
+            }
+            for group in stride(from: 0, to: 80, by: 5) {
+                let phase = group / 20
+                round(a, &b, c, d, &e, phase, group)
+                round(e, &a, b, c, &d, phase, group &+ 1)
+                round(d, &e, a, b, &c, phase, group &+ 2)
+                round(c, &d, e, a, &b, phase, group &+ 3)
+                round(b, &c, d, e, &a, phase, group &+ 4)
             }
             h0 &+= a; h1 &+= b; h2 &+= c; h3 &+= d; h4 &+= e
         }
@@ -409,6 +424,10 @@ public struct SHA256: HashFunction {
                 abcd = bytes_sha256h(abcd, efgh, wk)
                 efgh = bytes_sha256h2(efgh, previous, wk)
             }
+            // (92.8 cycles a block over 1 MB against the libraries' ~83: LLVM ties `sha256h` to a fresh copy of abcd,
+            // and the instruction run on a just-copied register costs the difference. BoringSSL copies abcd for
+            // `sha256h2`'s source and runs both in place: 85.1 cycles in a C probe with that register use pinned by
+            // inline assembly, which this repository doesn't write. Reordering, or `sha256h2` first, changed nothing.)
             quad(w0, c0); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
             quad(w1, c1); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
             quad(w2, c2); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
@@ -446,25 +465,108 @@ public struct SHA256: HashFunction {
             }
             var (a, b, c, d) = (state[0], state[1], state[2], state[3])
             var (e, f, g, h) = (state[4], state[5], state[6], state[7])
-            for round in 0..<64 {
-                let index = round & 15
-                if round >= 16 {
-                    let w15 = w[(round &- 15) & 15], w2 = w[(round &- 2) & 15]
+            // Eight rounds at a time with the variables renamed instead of shifted (each round changes only d and h:
+            // the next round's a is this one's h), as C implementations unroll it; the rolled loop shifted eight words
+            // a round and branched on the schedule. Choice and majority in their four- and three-operation forms.
+            // Rounds 0–15 read the block's words; each later pass of 16 extends the schedule in place, word j of the
+            // pass at index j (a constant in each written-out round).
+            @inline(__always) func word(_ base: Int, _ j: Int) -> UInt32 {
+                if base > 0 {
+                    let w15 = w[(j &+ 1) & 15], w2 = w[(j &+ 14) & 15]
                     let s0 = w15.rotatedRight(by: 7) ^ w15.rotatedRight(by: 18) ^ (w15 &>> 3)
                     let s1 = w2.rotatedRight(by: 17) ^ w2.rotatedRight(by: 19) ^ (w2 &>> 10)
-                    w[index] = w[index] &+ s0 &+ w[(round &- 7) & 15] &+ s1
+                    w[j] = w[j] &+ s0 &+ w[(j &+ 9) & 15] &+ s1
                 }
-                let sum1 = e.rotatedRight(by: 6) ^ e.rotatedRight(by: 11) ^ e.rotatedRight(by: 25)
-                let choice = (e & f) ^ (~e & g)
-                let temp1 = h &+ sum1 &+ choice &+ k[round] &+ w[index]
-                let sum0 = a.rotatedRight(by: 2) ^ a.rotatedRight(by: 13) ^ a.rotatedRight(by: 22)
-                let majority = (a & b) ^ (a & c) ^ (b & c)
-                let temp2 = sum0 &+ majority
-                (h, g, f, e, d, c, b, a) = (g, f, e, d &+ temp1, c, b, a, temp1 &+ temp2)
+                return w[j] &+ k[base &+ j]
             }
+            @inline(__always) func round(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: inout UInt32, _ e: UInt32, _ f: UInt32,
+                                         _ g: UInt32, _ h: inout UInt32, _ base: Int, _ j: Int) {
+                let sum1 = e.rotatedRight(by: 6) ^ e.rotatedRight(by: 11) ^ e.rotatedRight(by: 25)
+                let temp1 = h &+ sum1 &+ (g ^ (e & (f ^ g))) &+ word(base, j)
+                let sum0 = a.rotatedRight(by: 2) ^ a.rotatedRight(by: 13) ^ a.rotatedRight(by: 22)
+                d &+= temp1
+                h = temp1 &+ sum0 &+ ((a & b) | (c & (a | b)))
+            }
+            @inline(__always) func sixteen(_ base: Int) {
+                round(a, b, c, &d, e, f, g, &h, base, 0); round(h, a, b, &c, d, e, f, &g, base, 1)
+                round(g, h, a, &b, c, d, e, &f, base, 2); round(f, g, h, &a, b, c, d, &e, base, 3)
+                round(e, f, g, &h, a, b, c, &d, base, 4); round(d, e, f, &g, h, a, b, &c, base, 5)
+                round(c, d, e, &f, g, h, a, &b, base, 6); round(b, c, d, &e, f, g, h, &a, base, 7)
+                round(a, b, c, &d, e, f, g, &h, base, 8); round(h, a, b, &c, d, e, f, &g, base, 9)
+                round(g, h, a, &b, c, d, e, &f, base, 10); round(f, g, h, &a, b, c, d, &e, base, 11)
+                round(e, f, g, &h, a, b, c, &d, base, 12); round(d, e, f, &g, h, a, b, &c, base, 13)
+                round(c, d, e, &f, g, h, a, &b, base, 14); round(b, c, d, &e, f, g, h, &a, base, 15)
+            }
+            sixteen(0)
+            sixteen(16)
+            sixteen(32)
+            sixteen(48)
             state[0] &+= a; state[1] &+= b; state[2] &+= c; state[3] &+= d
             state[4] &+= e; state[5] &+= f; state[6] &+= g; state[7] &+= h
         }
+    }
+}
+
+// MARK: - SHA-224
+
+/// SHA-224 (FIPS 180-4): SHA-256's block function from other initial values, its digest the first 28 bytes. RFC 6979's
+/// deterministic ECDSA lists it among its hashes.
+public struct SHA224: HashFunction {
+    /// The state words H0…H7: the second 32 bits of the fractional parts of the 9th through 16th primes' square roots.
+    @usableFromInline package var state: InlineArray<8, UInt32> = [
+        0xC105_9ED8, 0x367C_D507, 0x3070_DD17, 0xF70E_5939, 0xFFC0_0B31, 0x6858_1511, 0x64F9_8FA7, 0xBEFA_4FA4,
+    ]
+    @usableFromInline var buffer = HashBuffer<64>()
+
+    /// 64.
+    @inlinable public static var blockByteCount: Int { 64 }
+    /// 28.
+    @inlinable public static var digestByteCount: Int { 28 }
+
+    /// A hash of nothing yet.
+    @inlinable public init() {}
+
+    /// Adds `bytes` to the message.
+    ///
+    /// - Parameter bytes: The next bytes of the message.
+    @inlinable
+    public mutating func update(_ bytes: RawSpan) {
+        var state = state
+        buffer.absorb(bytes) { SHA256.compress(&state, blocks: $0) }
+        self.state = state
+    }
+
+    /// Finishes the message and writes its 28-byte digest to the start of `digest`.
+    ///
+    /// - Parameter digest: Room for at least 28 bytes.
+    @inlinable
+    public mutating func finalize(into digest: inout MutableRawSpan) {
+        var state = state
+        buffer.pad(lengthByteCount: 8) { SHA256.compress(&state, blocks: $0) }
+        writeBigEndian(state, count: 7, into: &digest)
+    }
+
+    /// Finishes the message and returns its digest.
+    ///
+    /// - Returns: The 28-byte digest.
+    @inlinable
+    public mutating func finalize() -> InlineArray<28, UInt8> {
+        var digest = InlineArray<28, UInt8>(repeating: 0)
+        var span = digest.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        finalize(into: &bytes)
+        return digest
+    }
+
+    /// The digest of `bytes`.
+    ///
+    /// - Parameter bytes: The whole message.
+    /// - Returns: The 28-byte digest.
+    @inlinable
+    public static func hash(_ bytes: RawSpan) -> InlineArray<28, UInt8> {
+        var hash = SHA224()
+        hash.update(bytes)
+        return hash.finalize()
     }
 }
 

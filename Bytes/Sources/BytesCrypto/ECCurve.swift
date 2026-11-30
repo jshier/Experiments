@@ -5,14 +5,19 @@ internal import Bytes
 // checking that a public key is on the curve is all the validation it needs.
 //
 // Points are Jacobian (X : Y : Z), x = X/Z², y = Y/Z³, for both kinds of scalar multiplication:
-// - Constant time (ECDH, deriving public keys): a fixed 4-bit window, table entries read under masks, and the
-//   addition formula's two possible special cases (an accumulator still at the identity, a zero window) resolved
-//   by selection rather than branches (`JacobianPoint.multiply`).
-// - Verification, where everything is public: width-w NAFs of both scalars, a static table of G's odd multiples
-//   (affine, for mixed additions), and formulas that branch on their special cases.
+// - Constant time, a variable point (ECDH): signed 5-bit Booth windows (digits −16…16, five doublings and one
+//   addition a window) over a table of 1P…16P, entries read under masks, and the addition formula's possible special
+//   cases (an accumulator still at the identity, a zero digit, an addition that is a doubling) resolved by selection
+//   rather than branches (`JacobianPoint.multiply`).
+// - Constant time, the generator (signing, key generation, public keys): P-256's comb, 37 signed 7-bit windows over
+//   literal tables of 64 affine entries each, every entry of a window scanned under a mask (`multiplyGenerator`,
+//   `combSelect`); P-384, which has no comb, uses `multiply`.
+// - Verification, where everything is public: width-w NAFs of both scalars (digits below 2ʷ, BoringSSL's convention),
+//   a static table of G's odd multiples (affine, for mixed additions), and formulas that branch on their special
+//   cases.
 // (The first version used Renes, Costello, and Batina's complete projective formulas, branch-free by construction:
-// doubling costs 8 multiplications and 3 squarings there against Jacobian's 3 and 5, and ECDH took 28% more
-// instructions. Benchmarks/RESULTS-ecc.md.)
+// doubling costs 8 multiplications and 3 squarings there against Jacobian's 3 and 5. Jacobian coordinates with the
+// special cases masked removed 28% of ECDH's instructions: Benchmarks/RESULTS-ecc.md, "What worked".)
 
 // MARK: - Moduli
 
@@ -135,8 +140,14 @@ protocol PrimeCurve: Sendable {
     static var order: InlineArray<6, UInt64> { get }
     /// The curve's object identifier, as keys name it.
     static var objectIdentifier: ASN1ObjectIdentifier { get }
-    /// G, 3G, 5G, …, 127G in affine coordinates, for verification's width-7 NAF of u₁. Computed on first use.
-    static var generatorTable: [AffinePoint<Self>] { get }
+    /// G, 3G, 5G, …, 127G in affine coordinates (Montgomery form, x's limbs then y's), for verification's width-7 NAF
+    /// of u₁: literal data (ECGeneratorTables.swift), not computed on first use (a lazy global read in every
+    /// verification).
+    static var generatorOddMultiples: [UInt64] { get }
+    /// The generator's fixed-base comb (``JacobianPoint/multiplyGenerator(by:)``): for each 7-bit window i, 1·2⁷ⁱG …
+    /// 64·2⁷ⁱG in affine coordinates, as ``generatorOddMultiples`` lays them out; empty where a curve has none (the
+    /// ladder then).
+    static var generatorComb: [UInt64] { get }
 }
 
 extension PrimeCurve {
@@ -146,7 +157,7 @@ extension PrimeCurve {
 
 /// P-256 (secp256r1, prime256v1).
 package enum P256Curve: PrimeCurve {
-    package typealias Field = Residue<4, P256FieldModulus>
+    package typealias Field = P256Field
     package typealias Scalar = Residue<4, P256OrderModulus>
     typealias Hash = SHA256
 
@@ -169,7 +180,8 @@ package enum P256Curve: PrimeCurve {
 
     static var order: InlineArray<6, UInt64> { @inline(__always) get { P256OrderModulus.modulus } }
     static var objectIdentifier: ASN1ObjectIdentifier { .prime256v1 }
-    static let generatorTable = JacobianPoint<P256Curve>.oddMultiples(of: generator, count: 64)
+    package static var generatorOddMultiples: [UInt64] { p256GeneratorOddMultiples }
+    package static var generatorComb: [UInt64] { p256GeneratorComb }
 }
 
 /// P-384 (secp384r1).
@@ -205,7 +217,8 @@ package enum P384Curve: PrimeCurve {
 
     static var order: InlineArray<6, UInt64> { @inline(__always) get { P384OrderModulus.modulus } }
     static var objectIdentifier: ASN1ObjectIdentifier { .secp384r1 }
-    static let generatorTable = JacobianPoint<P384Curve>.oddMultiples(of: generator, count: 64)
+    package static var generatorOddMultiples: [UInt64] { p384GeneratorOddMultiples }
+    package static var generatorComb: [UInt64] { [] }
 }
 
 // MARK: - Affine points
@@ -315,23 +328,34 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
 
     /// 2P: "dbl-2001-b" for a = −3 (3 multiplications, 5 squarings). A prime-order curve has no point with y = 0,
     /// and the identity's Z stays 0, so there is no special case.
+    ///
+    /// Out of line, as ``addingDistinct(_:)``: inlined into ``multiply(_:by:)``'s ladder, the field arithmetic's
+    /// `InlineArray` index checks stayed calls (5,383 of them, the ladder past the inliner's budget), and ECDH took
+    /// 2.4× the instructions it had.
     var doubled: Self {
-        let delta = z.squared
-        let gamma = y.squared
-        let beta = x * gamma
-        let product = (x - delta) * (x + delta)
-        let alpha = product.doubled + product
-        let fourBeta = beta.doubled.doubled
-        let x3 = alpha.squared - fourBeta.doubled
-        let z3 = (y + z).squared - gamma - delta
-        let y3 = alpha * (fourBeta - x3) - gamma.squared.doubled.doubled.doubled
-        return Self(x: x3, y: y3, z: z3)
+        @inline(never) get {
+            let delta = z.squared
+            let gamma = y.squared
+            let beta = x * gamma
+            let product = (x - delta) * (x + delta)
+            let alpha = product.doubled + product
+            let fourBeta = beta.doubled.doubled
+            let x3 = alpha.squared - fourBeta.doubled
+            let z3 = (y + z).squared - gamma - delta
+            let y3 = alpha * (fourBeta - x3) - gamma.squared.doubled.doubled.doubled
+            return Self(x: x3, y: y3, z: z3)
+        }
     }
 
     /// P + Q for P ≠ ±Q, neither the identity: "add-2007-bl" without its special cases, so without branches.
-    /// (The result is garbage with Z = 0 otherwise.)
+    /// (The result is garbage with Z = 0 otherwise.) Out of line: see ``doubled``.
     @inline(__always)
-    func addingDistinct(_ q: Self) -> Self {
+    func addingDistinct(_ q: Self) -> Self { addingReportingDoubling(q).sum }
+
+    /// ``addingDistinct(_:)``, and all ones in `doubling` when P = Q (neither the identity), where the sum is garbage
+    /// and 2P is wanted (P = −Q gives Z = 0: the identity, correctly). Without branches.
+    @inline(never)
+    func addingReportingDoubling(_ q: Self) -> (sum: Self, doubling: UInt64) {
         let z1z1 = z.squared
         let z2z2 = q.z.squared
         let u1 = x * z2z2
@@ -346,7 +370,7 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
         let x3 = r.squared - j - v.doubled
         let y3 = r * (v - x3) - (s1 * j).doubled
         let z3 = ((z + q.z).squared - z1z1 - z2z2) * h
-        return Self(x: x3, y: y3, z: z3)
+        return (Self(x: x3, y: y3, z: z3), h.zeroMask & r.zeroMask)
     }
 
     /// `b` where `mask` is all ones, `a` where it's 0: constant-time.
@@ -355,39 +379,70 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
         Self(x: .select(a.x, b.x, mask: mask), y: .select(a.y, b.y, mask: mask), z: .select(a.z, b.z, mask: mask))
     }
 
-    /// k·P in constant time: a fixed 4-bit window from the top, each window's multiple of P read from the table
-    /// of 1P…15P by visiting every entry under a mask, and the additions' special cases chosen with masks too.
-    /// The same instructions run for every k: four doublings and one addition per window.
+    /// k·P in constant time: signed 5-bit windows from the top (Booth's recoding, BoringSSL's `booth_recode_w5`: digits
+    /// −16…16), each window's multiple |d|·P read from the table of 1P…16P by visiting every entry under a mask and
+    /// negated under a mask, and the additions' special cases chosen with masks too. The same instructions run for
+    /// every k: five doublings and one addition per window, 52 windows for P-256 (77 for P-384). (Unsigned 4-bit
+    /// windows took 64 additions for P-256: 12 more, about 5% of an ECDH's products.)
     ///
-    /// The only special cases that can arise are an accumulator still at the identity (leading zero windows) and
-    /// a zero window: for k < n, the accumulator before window j's addition is 16k'·P with 16k' < n, and the entry
-    /// is d·P with 0 < d < 16, so 16k' = ±d (mod n) only when k' = 0. The addition formula's result is replaced in
-    /// those cases, by selection. Doubling needs no case: the identity's Z stays 0.
+    /// The special cases: an accumulator still at the identity (leading zero windows: the entry is the sum), a zero
+    /// digit (the accumulator stays), and, in the last window only, the accumulator equal to the entry (the doubling).
+    /// Before window j's addition the accumulator is 32k'·P, k' the signed digits above; for every window but the
+    /// last, |32k'| < 2^(bits − 3) is far below n and the entry's |d| ≤ 16, so 32k' = ±d (mod n) only for k' = 0. In
+    /// the last window 32k' = k − d: equal to the entry when k ≡ 2d, which for d < 0 means k = n − 2m with the last
+    /// digit d = −m (1 ≤ m ≤ 16). A negative last digit is t − 32 for k's low five bits t, and t = (n − 2m) mod 32 =
+    /// 32 − m means m ≡ n (mod 32): 17 for P-256's n (low byte 0x51), 19 for P-384's (0x73), both outside 1…16, so it
+    /// can't happen for either curve. The doubling is still computed and selected there (one doubling an ECDH, 0.2%),
+    /// so the ladder stays right for any order; the tests can't reach it. Opposite points need k ≡ 0. (They'd give Z = 0 from the formula: the
+    /// identity, correctly.) Doubling needs no case: the identity's Z stays 0.
     ///
     /// - Parameter scalar: k's limbs, least significant first: below n, the curve's order.
     static func multiply(_ point: AffinePoint<C>, by scalar: InlineArray<6, UInt64>) -> Self {
-        var table = InlineArray<16, Self>(repeating: .identity)
+        var table = InlineArray<17, Self>(repeating: .identity)
         table[1] = Self(point)
-        for index in 2..<16 {
+        for index in 2...16 {
             // Small multiples of a point of prime order n are distinct and never the identity.
             table[index] = index & 1 == 0 ? table[index &>> 1].doubled : table[index &- 1].addingDistinct(table[1])
         }
         var accumulator = Self.identity
-        let windows = C.byteCount &* 2
+        let windows = (C.byteCount &* 8 &+ 5) / 5
         for window in (0..<windows).reversed() {
             if window != windows &- 1 {
-                accumulator = accumulator.doubled.doubled.doubled.doubled
+                accumulator = accumulator.doubled.doubled.doubled.doubled.doubled
             }
-            let nibble = (scalar[window &>> 4] &>> UInt64((window & 15) &* 4)) & 0xF
+            // Bits 5·window − 1 … 5·window + 4 (bit −1 is 0); a value v of the 6 bits gives digit ⌈v/2⌉ for v < 32
+            // and −⌈(63 − v)/2⌉ above.
+            let bits = windowBits(scalar, window: window)
+            let sign = ~((bits &>> 5) &- 1)
+            var digit = (64 &- bits &- 1) & sign | bits & ~sign
+            digit = (digit &>> 1) &+ (digit & 1)
             var entry = Self.identity
-            for index in 1..<16 {
-                entry = select(entry, table[index], mask: zeroMask(UInt64(index) ^ nibble))
+            for index in 1...16 {
+                entry = select(entry, table[index], mask: zeroMask(UInt64(index) ^ digit))
             }
-            let sum = accumulator.addingDistinct(entry)
-            let chosen = select(sum, entry, mask: accumulator.z.zeroMask)
-            accumulator = select(chosen, accumulator, mask: zeroMask(nibble))
+            entry = Self(x: entry.x, y: C.Field.select(entry.y, entry.y.negated, mask: 0 &- (sign & 1)), z: entry.z)
+            let (sum, doubling) = accumulator.addingReportingDoubling(entry)
+            var result = sum
+            if window == 0 {
+                result = select(sum, accumulator.doubled, mask: doubling)
+            }
+            result = select(result, entry, mask: accumulator.z.zeroMask)
+            accumulator = select(result, accumulator, mask: zeroMask(digit))
         }
         return accumulator
+    }
+
+    /// The 5-bit window `window`'s 6 bits of `scalar`: bits 5·window − 1 through 5·window + 4 (bits past the scalar's
+    /// six limbs are 0).
+    @inline(__always)
+    static func windowBits(_ scalar: InlineArray<6, UInt64>, window: Int) -> UInt64 {
+        let start = 5 &* window &- 1
+        if start < 0 { return (scalar[0] &<< 1) & 0x3F }
+        let limb = start &>> 6, shift = start & 63
+        guard limb < 6 else { return 0 }
+        var value = scalar[limb] &>> UInt64(shift)
+        if shift > 58, limb &+ 1 < 6 { value |= scalar[limb &+ 1] &<< UInt64(64 &- shift) }
+        return value & 0x3F
     }
 
     /// The affine x coordinate, X/Z², with a constant-time inversion. (0 for the identity.)
@@ -448,13 +503,14 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
         return Self(x: x3, y: y3, z: z3)
     }
 
-    /// P, 3P, 5P, …, (2·count − 1)P in affine coordinates, with one inversion for all (Montgomery's trick).
-    static func oddMultiples(of point: AffinePoint<C>, count: Int) -> [AffinePoint<C>] {
+    /// P, (1 + step)P, (1 + 2·step)P, … (`count` of them) in affine coordinates, with one inversion for all
+    /// (Montgomery's trick): the odd multiples with `step` 2, all of them with 1. For making tables (variable-time).
+    static func multiples(of point: AffinePoint<C>, count: Int, step: Int) -> [AffinePoint<C>] {
         var multiples = [Self(point)]
         multiples.reserveCapacity(count)
-        let twice = Self(point).doubled
+        let increment = step == 2 ? Self(point).doubled : Self(point)
         for index in 1..<count {
-            multiples.append(multiples[index &- 1] + twice)
+            multiples.append(multiples[index &- 1] + increment)
         }
         // prefix[i] = Z₀⋯Zᵢ; then walk back with the inverse of the whole product.
         var prefix = [C.Field](repeating: .one, count: count)
@@ -472,6 +528,188 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
             result[index] = AffinePoint(x: multiples[index].x * zInverseSquared, y: multiples[index].y * zInverseSquared * zInverse)
         }
         return result
+    }
+}
+
+// MARK: - The generator's fixed-base comb
+
+extension JacobianPoint {
+    /// The comb's windows: 7 bits each, signed (Booth's recoding), covering the scalar's bits and one more: 37 for
+    /// P-256, 55 for P-384.
+    static var combWindows: Int { @inline(__always) get { (C.byteCount &* 8 &+ 7) / 7 } }
+    /// Each window's table: 1, 2, …, 64 times its weight 2⁷ⁱG.
+    static var combEntries: Int { @inline(__always) get { 64 } }
+
+    /// k·G in constant time, for k below n (private keys, nonces): with the curve's comb (``PrimeCurve/generatorComb``),
+    /// one mixed addition per window and no doublings; without one, ``multiply(_:by:)``.
+    ///
+    /// Each window's signed digit d (|d| ≤ 64; Booth's recoding of bits 7i − 1 … 7i + 6, BoringSSL's `booth_recode_w7`)
+    /// selects |d|·2⁷ⁱG by visiting all 64 entries under a mask, negates it under a mask when d < 0, and adds it with the
+    /// branch-free formula. Its special cases, chosen with masks: an accumulator still at the identity (the entry is the
+    /// sum), a zero digit (the accumulator stays), and, in the last window only, the accumulator equal to the entry (the
+    /// doubling). Before the last window the sum of the windows so far, below 64/127 · 2⁷ⁱ in magnitude, is less than
+    /// any entry |d|·2⁷ⁱ ≥ 2⁷ⁱ, and their sum or difference is below 65 · 2⁷ⁱ < n (the window below the last: 7i ≤ 245
+    /// for P-256, 371 for P-384), so neither equal nor opposite points meet there. In the last window they'd meet for
+    /// k ≡ 2·d·2⁷ⁱ (d that window's digit); for P-256 no such k has d as its top digit (an exhaustive check in review
+    /// found none for d = 1…64), so the doubling computed and selected there is defensive (one doubling a call), kept
+    /// so the comb stays right for any curve's tables.
+    /// (Opposite points give Z = 0 from the formula: the identity, correctly.)
+    ///
+    /// - Parameter scalar: k's limbs, least significant first: below n.
+    static func multiplyGenerator(by scalar: InlineArray<6, UInt64>) -> Self {
+        let table = C.generatorComb
+        guard !table.isEmpty else { return multiply(C.generator, by: scalar) }
+        // The pointer reads below assume the whole comb: a curve whose table is short would read past it.
+        precondition(table.count == combWindows &* combEntries &* 2 &* C.Field.limbCount, "The comb table has the wrong size")
+        // Unsafe: the comb's literal storage, read inside the closure only (see `combMultiply`).
+        return table.withUnsafeBufferPointer { buffer in
+            unsafe combMultiply(buffer.baseAddress!, by: scalar)
+        }
+    }
+
+    /// ``multiplyGenerator(by:)`` with the comb at `table`: ``combWindows`` × ``combEntries`` entries of 2 ×
+    /// `limbCount` limbs.
+    @unsafe
+    static func combMultiply(_ table: UnsafePointer<UInt64>, by scalar: InlineArray<6, UInt64>) -> Self {
+        let limbs = C.Field.limbCount
+        let stride = 2 &* limbs
+        let windows = combWindows
+        var accumulator = Self.identity
+        for window in 0..<windows {
+            // Bits 7i − 1 … 7i + 6 (bit −1 is 0): the window and the top bit of the one below.
+            let bits = combBits(scalar, window: window)
+            // Booth's recoding: a value v of the 8 bits gives digit ⌈v/2⌉ for v < 128 and −⌈(255 − v)/2⌉ above.
+            let sign = ~((bits &>> 7) &- 1)
+            var digit = (256 &- bits &- 1) & sign | bits & ~sign
+            digit = (digit &>> 1) &+ (digit & 1)
+            let negative = 0 &- (sign & 1)
+            // Unsafe: the window's 64 entries, inside the table (see `combEntries`).
+            let (x, y) = unsafe combSelect(table + window &* combEntries &* stride, digit: digit)
+            let entryY = C.Field.select(y, y.negated, mask: negative)
+            let (sum, doubling) = accumulator.addingAffine(x: x, y: entryY)
+            var result = sum
+            if window == windows &- 1 {
+                result = select(sum, accumulator.doubled, mask: doubling)
+            }
+            result = select(result, Self(x: x, y: entryY, z: .one), mask: accumulator.z.zeroMask)
+            accumulator = select(result, accumulator, mask: zeroMask(digit))
+        }
+        return accumulator
+    }
+
+    /// The comb window `window`'s 8 bits of `scalar`: bits 7·window − 1 through 7·window + 6.
+    @inline(__always)
+    static func combBits(_ scalar: InlineArray<6, UInt64>, window: Int) -> UInt64 {
+        let start = 7 &* window &- 1
+        if start < 0 { return (scalar[0] &<< 1) & 0xFF }
+        let limb = start &>> 6, shift = start & 63
+        var value = scalar[limb] &>> UInt64(shift)
+        if shift > 56, limb &+ 1 < 6 { value |= scalar[limb &+ 1] &<< UInt64(64 &- shift) }
+        return value & 0xFF
+    }
+
+    /// The entry `digit` (1…64; 0 selects nothing: zeros) of the window at `entries`, visiting all 64 under masks: each
+    /// entry's 2 × `limbs` limbs read as 128-bit vectors and ANDed with the mask into the accumulator (NEON loads,
+    /// `and`, `orr`; selecting limb by limb through the field type took twice the instructions).
+    @unsafe @inline(never)
+    static func combSelect(_ entries: UnsafePointer<UInt64>, digit: UInt64) -> (C.Field, C.Field) {
+        let limbs = C.Field.limbCount // a constant in each specialization
+        // Up to 12 limbs (P-384's x and y): six vectors.
+        var sum = InlineArray<6, SIMD2<UInt64>>(repeating: .zero)
+        let vectors = limbs // 2 × limbs limbs, two to a vector
+        // Unsafe: the window's 64 entries of 2 × `limbs` limbs, read as raw memory within them.
+        let raw = unsafe UnsafeRawPointer(entries)
+        // The mask from a vector compare (`cmeq`, constant time) of a running index with the digit.
+        let target = SIMD2<UInt64>(repeating: digit), one = SIMD2<UInt64>(repeating: 1)
+        let allOnes = SIMD2<UInt64>(repeating: ~0)
+        var index = SIMD2<UInt64>.zero
+        for entry in 0..<64 {
+            index &+= one
+            let mask = SIMD2<UInt64>.zero.replacing(with: allOnes, where: index .== target)
+            let base = entry &* vectors &* 16
+            for vector in 0..<vectors {
+                sum[vector] |= unsafe raw.loadUnaligned(fromByteOffset: base &+ vector &* 16, as: SIMD2<UInt64>.self) & mask
+            }
+        }
+        var selected = InlineArray<12, UInt64>(repeating: 0)
+        for vector in 0..<vectors {
+            selected[2 &* vector] = sum[vector][0]
+            selected[2 &* vector &+ 1] = sum[vector][1]
+        }
+        // Unsafe: the selected limbs, x's then y's, read inside the closure.
+        return selected.span.withUnsafeBufferPointer { buffer in
+            (unsafe C.Field(montgomeryLimbs: buffer.baseAddress!), unsafe C.Field(montgomeryLimbs: buffer.baseAddress! + limbs))
+        }
+    }
+
+    /// P + (x, y) with the second point affine: "madd-2007-bl" (7 multiplications, 4 squarings) without branches, and
+    /// all ones where the points are equal (the formula's result is then wrong: the caller doubles instead). For P the
+    /// identity the result is garbage; for opposite points it's the identity (Z = 0).
+    @inline(never)
+    func addingAffine(x x2: C.Field, y y2: C.Field) -> (Self, doubling: UInt64) {
+        let z1z1 = z.squared
+        let u2 = x2 * z1z1
+        let s2 = y2 * z * z1z1
+        let h = u2 - x
+        let r = (s2 - y).doubled
+        let hh = h.squared
+        let i = hh.doubled.doubled
+        let j = h * i
+        let v = x * i
+        let x3 = r.squared - j - v.doubled
+        let y3 = r * (v - x3) - (y * j).doubled
+        let z3 = (z + h).squared - z1z1 - hh
+        return (Self(x: x3, y: y3, z: z3), h.zeroMask & r.zeroMask)
+    }
+}
+
+/// The curves' precomputed tables, made from their arithmetic (variable-time: the points are public): what
+/// `CryptoTables` writes out as ECGeneratorTables.swift, and what the tests check that file against.
+package enum ECGeneratorTables {
+    /// The comb of ``JacobianPoint/multiplyGenerator(by:)``: window by window, 1·2⁷ⁱG … 64·2⁷ⁱG, x's limbs then y's.
+    static func comb<C: PrimeCurve>(_: C.Type) -> [UInt64] {
+        typealias Point = JacobianPoint<C>
+        var table: [UInt64] = []
+        table.reserveCapacity(Point.combWindows &* Point.combEntries &* 2 &* C.Field.limbCount)
+        var base = Point(C.generator)
+        for _ in 0..<Point.combWindows {
+            for point in Point.multiples(of: base.affine!, count: Point.combEntries, step: 1) {
+                point.x.appendMontgomeryLimbs(to: &table)
+                point.y.appendMontgomeryLimbs(to: &table)
+            }
+            for _ in 0..<7 {
+                base = base.doubled
+            }
+        }
+        return table
+    }
+
+    /// G, 3G, …, 127G, x's limbs then y's: verification's table.
+    static func oddMultiples<C: PrimeCurve>(_: C.Type) -> [UInt64] {
+        var table: [UInt64] = []
+        for point in JacobianPoint<C>.multiples(of: C.generator, count: 64, step: 2) {
+            point.x.appendMontgomeryLimbs(to: &table)
+            point.y.appendMontgomeryLimbs(to: &table)
+        }
+        return table
+    }
+
+    /// The tables, by name, as ECGeneratorTables.swift holds them.
+    package static var all: [(name: String, values: [UInt64])] {
+        [
+            ("p256GeneratorComb", comb(P256Curve.self)),
+            ("p256GeneratorOddMultiples", oddMultiples(P256Curve.self)),
+            ("p384GeneratorOddMultiples", oddMultiples(P384Curve.self)),
+        ]
+    }
+
+    /// The tables ECGeneratorTables.swift holds, by name (for the tests' comparison).
+    package static var literal: [(name: String, values: [UInt64])] {
+        [
+            ("p256GeneratorComb", p256GeneratorComb),
+            ("p256GeneratorOddMultiples", p256GeneratorOddMultiples),
+            ("p384GeneratorOddMultiples", p384GeneratorOddMultiples),
+        ]
     }
 }
 

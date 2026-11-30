@@ -1,0 +1,668 @@
+import Bytes
+import BytesBase64
+import BytesCompressionAsync
+import Darwin
+import Disk
+
+// tar: 512-byte headers, each entry's data padded to 512, two zero blocks at the end (often missing, or followed by a
+// record's padding). The forms read:
+//
+// - v7: name 100, mode 8, uid 8, gid 8, size 12, mtime 12, checksum 8, type 1, link name 100 (octal ASCII fields).
+// - ustar (POSIX, `ustar\0` `00` at 257): adds user and group names, device major and minor, and a 155-byte prefix
+//   joined to the name with `/`.
+// - GNU (`ustar ` ` \0`): long names and link targets in `L` and `K` entries before the one they name; numbers too large
+//   for octal in base 256 (the first byte's high bit set). Its prefix area holds other fields: not a prefix.
+// - pax: `x` entries before the one they describe, holding `LENGTH KEY=VALUE\n` records (path, linkpath, size, times
+//   with fractions, uid, gid, extended attributes as `SCHILY.xattr.NAME` raw or `LIBARCHIVE.xattr.NAME` Base64); `g`
+//   entries' global records (skipped, as most readers do).
+//
+// macOS `tar` stores a file's extended attributes and resource fork as an AppleDouble entry `._NAME` just before it
+// (copyfile's): merged into the entry, as Archive Utility merges them, never written as a file.
+
+public enum Tar {
+    static let blockSize = 512
+
+    /// Whether `block` (the first 512 bytes of a stream) is a tar header: `ustar` at 257, or a valid v7 checksum on a
+    /// block that isn't all zeros.
+    public static func startsAnArchive(_ block: RawSpan) -> Bool {
+        guard block.byteCount >= blockSize else { return false }
+        let header = block.extracting(0..<blockSize)
+        if header.extracting(257..<262).hasPrefix(Byte5(ascii: "ustar")) { return checksumMatches(header) }
+        return !isZero(header) && checksumMatches(header)
+    }
+
+    /// The sum of a header's bytes, its checksum field counted as spaces, against the field: unsigned (POSIX), or
+    /// signed (what some old tars wrote).
+    static func checksumMatches(_ header: RawSpan) -> Bool {
+        // Bytes summed eight at a time into 16-bit lanes (64 words of at most 2 × 255 per lane: no overflow).
+        var lanes: UInt64 = 0
+        var signedAdjustment = 0
+        for word in stride(from: 0, to: blockSize, by: 8) {
+            let value = UInt64(littleEndian: header.load(fromByteOffset: word, as: UInt64.self))
+            lanes &+= (value & 0x00FF_00FF_00FF_00FF) &+ (value &>> 8 & 0x00FF_00FF_00FF_00FF)
+            // Bytes with the high bit, for the signed sum: 256 less each.
+            signedAdjustment &+= (value & 0x8080_8080_8080_8080).nonzeroBitCount
+        }
+        lanes = (lanes & 0x0000_FFFF_0000_FFFF) &+ (lanes &>> 16 & 0x0000_FFFF_0000_FFFF)
+        var sum = Int((lanes & 0xFFFF_FFFF) &+ (lanes &>> 32))
+        // The field itself counts as eight spaces.
+        for offset in 148..<156 {
+            let byte = Int(header.load(fromByteOffset: offset, as: UInt8.self))
+            sum -= byte
+            if byte >= 0x80 { signedAdjustment -= 1 }
+        }
+        sum += 8 * 0x20
+        guard let stored = try? number(header, at: 148, count: 8) else { return false }
+        return stored == sum || stored == sum - 256 * signedAdjustment
+    }
+
+    static func isZero(_ block: RawSpan) -> Bool {
+        var any: UInt64 = 0
+        for word in stride(from: 0, to: blockSize, by: 8) {
+            any |= block.load(fromByteOffset: word, as: UInt64.self)
+        }
+        return any == 0
+    }
+
+    /// A numeric field: octal ASCII (leading spaces, then digits, ended by a space, a NUL, or the field's end), or
+    /// base 256 (GNU's, for values octal can't hold: the first byte's high bit set, then big-endian bytes; two's
+    /// complement with 0xFF first for a negative one, which only a time may be: GNU tar's times before 1970).
+    static func number(_ header: RawSpan, at offset: Int, count: Int, signed: Bool = false) throws(AEAError) -> Int {
+        let first = header.load(fromByteOffset: offset, as: UInt8.self)
+        if first & 0x80 != 0 {
+            // Values past 63 bits are refused, and negative ones (0xFF first) but for times.
+            guard first == 0x80 || (signed && first == 0xFF) else { throw .invalidArchive("a tar number in base 256 that's negative") }
+            var value = first == 0xFF ? -1 : 0
+            for index in (offset + 1)..<(offset + count) {
+                guard value < 1 << 55, value >= -(1 << 55) else { throw .invalidArchive("a tar number past 63 bits") }
+                value = value &<< 8 | Int(header.load(fromByteOffset: index, as: UInt8.self))
+            }
+            return value
+        }
+        var index = offset, value = 0, digits = 0
+        let end = offset + count
+        while index < end, header.load(fromByteOffset: index, as: UInt8.self) == 0x20 {
+            index += 1
+        }
+        while index < end {
+            let byte = header.load(fromByteOffset: index, as: UInt8.self)
+            if byte == 0 || byte == 0x20 { break }
+            guard byte >= 0x30, byte <= 0x37 else { throw .invalidArchive("a tar field that isn't octal") }
+            digits += 1
+            guard digits <= 21 else { throw .invalidArchive("a tar number past 63 bits") }
+            value = value &<< 3 | Int(byte &- 0x30)
+            index += 1
+        }
+        return value
+    }
+
+    /// A NUL-terminated field's length (its width when it fills it).
+    static func stringCount(_ header: RawSpan, at offset: Int, width: Int) -> Int {
+        for index in 0..<width where header.load(fromByteOffset: offset + index, as: UInt8.self) == 0 {
+            return index
+        }
+        return width
+    }
+}
+
+/// Walks a tar stream across decoded chunks, routing its entries to an ``ArchiveSink`` as Apple Archive entries: the
+/// same extraction and listing as `.aar` and cpio.
+///
+/// Headers are 512-byte blocks at multiples of 512: one cut by a chunk's end is copied into the next buffer's carry
+/// region. File contents go to the sink as spans of the buffers, never copied. Long names, pax records, and AppleDouble
+/// entries are gathered into the walker's own buffers (reused: no allocation per entry once they've grown), bounded by
+/// the sink's `maximumMetadataByteCount`.
+struct TarWalker: ~Copyable {
+    /// What the bytes after a header are, until the next header.
+    enum Body {
+        /// A file's contents, to the sink.
+        case contents
+        /// Gathered into `gathered`, then used: a pax record set (local or global), a GNU long name or link target, or
+        /// an AppleDouble entry for the next entry.
+        case paxLocal, paxGlobal, longName, longLink, appleDouble
+        /// Read past.
+        case skipped
+    }
+
+    /// The next entry's overrides, from pax records or GNU long-name entries before it.
+    struct Pending {
+        var path: [UInt8]?
+        var linkPath: [UInt8]?
+        var size: Int?
+        var modificationTime: (seconds: Int64, nanoseconds: UInt32)?
+        var creationTime: (seconds: Int64, nanoseconds: UInt32)?
+        var uid: Int?
+        var gid: Int?
+        /// Extended attributes, in Disk's blob form (Apple Archive's `XAT`).
+        var attributes = ExtendedAttributeBlob()
+
+        var isEmpty: Bool {
+            path == nil && linkPath == nil && size == nil && modificationTime == nil && creationTime == nil && uid == nil && gid == nil
+                && attributes.bytes.isEmpty
+        }
+    }
+
+    /// The most a GNU long name or link target may be (a path is at most `PATH_MAX`; padding and a NUL more).
+    static let maximumLongName = 64 << 10
+    /// The largest entry (`2^60`: positions in the stream never overflow).
+    static let maximumEntrySize = 1 << 60
+    /// The most a gathered body (pax records, an AppleDouble entry) may be, whatever the sink allows.
+    static let maximumGathered = 256 << 20
+    /// What's reserved for a gathered body before its bytes come (more as they do).
+    static let gatherReservation = 1 << 20
+
+    var pending = Pending()
+    /// An AppleDouble entry's attributes and ACL, and the path of the entry they belong to (its `._` removed).
+    var appleDouble: (target: [UInt8], attributes: [UInt8], accessControlList: [UInt8])?
+    /// The bytes a gathered body is read into.
+    var gathered: [UInt8] = []
+    /// An AppleDouble entry's target path, built here (reused).
+    var targetBuffer: [UInt8] = []
+    /// The pax records being read have `SCHILY.xattr.` attributes (so libarchive's Base64 copies are skipped).
+    var hasRawAttributes = false
+    /// The entry's path and link target, as the sink gets them (the header range's bytes).
+    var entryBytes: [UInt8] = []
+    let maximumMetadataByteCount: Int
+
+    init(maximumMetadataByteCount: Int) {
+        self.maximumMetadataByteCount = min(maximumMetadataByteCount, Self.maximumGathered)
+        entryBytes.reserveCapacity(2 * Int(PATH_MAX) + 2)
+    }
+
+    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
+        var walker = TarWalker(maximumMetadataByteCount: sink.maximumMetadataByteCount)
+        try await walker.walk(source, into: &sink)
+    }
+
+    nonisolated(nonsending) mutating func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
+        let pool = source.pool
+        var position = 0 // In the stream.
+        var inHeader = true
+        var ended = false
+        var body = Body.skipped
+        var dataStart = 0, dataEnd = 0 // The current entry's body in the stream.
+        var previous: DecodedBlock?
+        var previousStart = 0
+        var carry = 0
+        var streamEnd = 0
+        while let chunk = try await source.nextBlock() {
+            let buffer = chunk.buffer.index, segment = chunk.index
+            let start = chunk.rawOffset
+            let end = start + chunk.rawSize
+            streamEnd = end
+            if carry > 0, let from = previous?.buffer.index {
+                // The partial header (and the padding before it) goes just before this chunk's bytes.
+                pool.carry(carry, from: from, at: position - previousStart, to: buffer)
+                carry = 0
+            }
+            previousStart = start
+            previous = consume chunk // Releases the one before.
+            if ended { continue } // Zero blocks and a record's padding after the end.
+
+            while true {
+                if inHeader {
+                    let headerStart = (position + Tar.blockSize - 1) & ~(Tar.blockSize - 1)
+                    if end - headerStart < Tar.blockSize {
+                        carry = end - position
+                        break
+                    }
+                    let header = pool.bytes(buffer, at: headerStart - start, count: Tar.blockSize)
+                    if Tar.isZero(header) {
+                        // The end: what follows is the second zero block and padding.
+                        position = headerStart + Tar.blockSize
+                        ended = true
+                        break
+                    }
+                    guard Tar.checksumMatches(header) else { throw .invalidArchive("a tar header's checksum doesn't match") }
+                    // The first bytes after the header, as far as this chunk has them (an AppleDouble entry's magic).
+                    let bodyStart = headerStart + Tar.blockSize
+                    let following = pool.bytes(buffer, at: bodyStart - start, count: min(end - bodyStart, 4))
+                    guard let size = try entry(header, following: following, buffer: buffer, into: &sink, body: &body) else {
+                        // Its first bytes are in the next chunk: the header is carried there and read again.
+                        carry = end - position
+                        break
+                    }
+                    position = bodyStart
+                    if let made = emitted {
+                        emitted = nil
+                        try await give(made, into: &sink)
+                        entryOpen = true
+                    }
+                    dataStart = position
+                    dataEnd = position + size
+                    if size == 0 {
+                        try await finishBody(body, into: &sink)
+                        continue
+                    }
+                    inHeader = false
+                }
+                let stop = min(dataEnd, end)
+                if position < stop {
+                    let bytes = pool.bytes(buffer, at: position - start, count: stop - position)
+                    switch body {
+                    case .contents:
+                        try await sink.data(bytes, offset: position - start, fileOffset: position - dataStart, buffer: buffer, segment: segment)
+                    case .skipped:
+                        break
+                    default:
+                        gathered.append(copying: bytes)
+                    }
+                }
+                position = stop
+                guard position == dataEnd else { break }
+                try await finishBody(body, into: &sink)
+                inHeader = true
+            }
+        }
+        // Ended by its zero block, or by the stream ending between entries (many tars lack the zero blocks): after an
+        // entry's data, with no more than its padding (or part of it) left, not inside the next header.
+        let nextHeader = (position + Tar.blockSize - 1) & ~(Tar.blockSize - 1)
+        guard ended || (inHeader && nextHeader >= streamEnd) else { throw .invalidArchive("the tar stream ends inside an entry") }
+        try attachUnmatched(into: &sink)
+    }
+
+    /// Gives the sink the entry `entry(_:…)` made: its header (the path and link target in `entryBytes`), then its
+    /// blobs.
+    nonisolated(nonsending) mutating func give<Sink: ArchiveSink & ~Copyable>(
+        _ made: (entry: AAEntryHeader, attributes: [UInt8], accessControlList: [UInt8], buffer: Int), into sink: inout Sink
+    ) async throws(AEAError) {
+        // A local copy of the array (no bytes copied), so the span doesn't borrow `self`.
+        let bytes = entryBytes
+        try await sink.entry(made.entry, header: bytes.span.bytes, buffer: made.buffer)
+        if !made.attributes.isEmpty { try sink.metadata(.extendedAttributes, made.attributes.span.bytes, offset: 0) }
+        if !made.accessControlList.isEmpty { try sink.metadata(.accessControlList, made.accessControlList.span.bytes, offset: 0) }
+    }
+
+    /// After an entry's body: the entry ended for the sink (whatever its body: contents, or data read past), or a
+    /// gathered body used.
+    nonisolated(nonsending) mutating func finishBody<Sink: ArchiveSink & ~Copyable>(_ body: Body, into sink: inout Sink) async throws(AEAError) {
+        if entryOpen {
+            entryOpen = false
+            try await sink.endEntry()
+            return
+        }
+        switch body {
+        case .contents, .skipped:
+            break
+        case .paxLocal:
+            try parsePax(local: true)
+        case .paxGlobal:
+            try parsePax(local: false)
+        case .longName:
+            pending.path = Self.withoutNUL(gathered)
+        case .longLink:
+            pending.linkPath = Self.withoutNUL(gathered)
+        case .appleDouble:
+            let parsed = AppleDouble(gathered, skippingQuarantine: true, keepsResourceFork: true)
+            if let target = appleDouble?.target {
+                appleDouble = (target, parsed?.attributes.bytes ?? [], parsed?.accessControlList ?? [])
+            }
+        }
+    }
+
+    /// An AppleDouble entry whose next entry wasn't its own: its attachments given by path (applied after the files).
+    mutating func attachUnmatched<Sink: ArchiveSink & ~Copyable>(into sink: inout Sink) throws(AEAError) {
+        guard let held = appleDouble else { return }
+        appleDouble = nil
+        guard !held.attributes.isEmpty || !held.accessControlList.isEmpty else { return }
+        try sink.attachments(attributes: held.attributes.span.bytes, accessControlList: held.accessControlList.span.bytes, toPath: held.target.span.bytes)
+    }
+
+    /// A GNU long name's bytes up to its NUL.
+    static func withoutNUL(_ bytes: [UInt8]) -> [UInt8] {
+        guard let end = bytes.firstIndex(of: 0) else { return bytes }
+        return Array(bytes[..<end])
+    }
+
+    /// One header: an entry given to the sink, or a body to gather or skip. Sets `body`.
+    ///
+    /// - Parameter following: The body's first bytes, as many of its first 4 as the chunk has.
+    /// - Returns: The size of the body that follows, or `nil` (nothing done) if a `._NAME` entry's first 4 bytes are
+    ///   needed and `following` doesn't have them: whether it's AppleDouble.
+    mutating func entry<Sink: ArchiveSink & ~Copyable>(
+        _ header: RawSpan, following: RawSpan, buffer: Int, into sink: inout Sink, body: inout Body
+    ) throws(AEAError) -> Int? {
+        let type = header.load(fromByteOffset: 156, as: UInt8.self)
+        let headerSize = try Tar.number(header, at: 124, count: 12)
+        guard headerSize <= Self.maximumEntrySize else { throw .invalidArchive("a tar entry of \(headerSize) bytes") }
+        gathered.removeAll(keepingCapacity: gathered.capacity <= Self.gatherReservation)
+        func gather(_ kind: Body, limit: Int) throws(AEAError) -> Int {
+            guard headerSize <= limit else { throw .invalidArchive("a tar \(kind) entry of \(headerSize) bytes") }
+            // Reserved up to a point: the bytes must come before more is.
+            gathered.reserveCapacity(min(headerSize, Self.gatherReservation))
+            body = kind
+            return headerSize
+        }
+        switch type {
+        case UInt8(ascii: "x"): return try gather(.paxLocal, limit: maximumMetadataByteCount)
+        case UInt8(ascii: "g"): return try gather(.paxGlobal, limit: maximumMetadataByteCount)
+        case UInt8(ascii: "L"): return try gather(.longName, limit: Self.maximumLongName)
+        case UInt8(ascii: "K"): return try gather(.longLink, limit: Self.maximumLongName)
+        case UInt8(ascii: "S"): throw .invalidArchive("sparse files (GNU tar's type S) aren't supported")
+        case UInt8(ascii: "M"): throw .invalidArchive("multivolume tar archives aren't supported")
+        case UInt8(ascii: "V"), UInt8(ascii: "N"):
+            // A volume label, an old GNU long-name record: nothing to make.
+            body = .skipped
+            return headerSize
+        default: break
+        }
+        let size = pending.size ?? headerSize
+        guard size <= Self.maximumEntrySize else { throw .invalidArchive("a tar entry of \(size) bytes") }
+        let isUstar = header.extracting(257..<263).hasPrefix(Byte6(ascii: "ustar\0"))
+
+        // The path: a long name, a pax `path`, or the prefix and the name.
+        entryBytes.removeAll(keepingCapacity: true)
+        if let path = pending.path {
+            entryBytes.append(contentsOf: path)
+        } else {
+            let prefixCount = isUstar ? Tar.stringCount(header, at: 345, width: 155) : 0
+            if prefixCount > 0 {
+                entryBytes.append(copying: header.extracting(345..<(345 + prefixCount)))
+                entryBytes.append(0x2F)
+            }
+            entryBytes.append(copying: header.extracting(0..<Tar.stringCount(header, at: 0, width: 100)))
+        }
+        var (pathOffset, pathCount) = Self.normalized(entryBytes, 0, entryBytes.count)
+        let isDirectoryName = entryBytes.last == 0x2F
+        if isDirectoryName, pathCount > 0, entryBytes[pathOffset + pathCount - 1] == 0x2F { pathCount -= 1 }
+        // The link target, after the path.
+        let linkOffset = entryBytes.count
+        if let link = pending.linkPath {
+            entryBytes.append(contentsOf: link)
+        } else {
+            entryBytes.append(copying: header.extracting(157..<(157 + Tar.stringCount(header, at: 157, width: 100))))
+        }
+        let linkCount = entryBytes.count - linkOffset
+
+        let entryType: AAEntryType = switch type {
+        // A v7 directory: a regular file's type with a name ending in `/` (as bsdtar reads it).
+        case UInt8(ascii: "0"), 0, UInt8(ascii: "7"): isDirectoryName && type != UInt8(ascii: "7") ? .directory : .regularFile
+        case UInt8(ascii: "1"): .regularFile
+        case UInt8(ascii: "2"): .symbolicLink
+        case UInt8(ascii: "3"): .characterDevice
+        case UInt8(ascii: "4"): .blockDevice
+        case UInt8(ascii: "5"), UInt8(ascii: "D"): .directory
+        case UInt8(ascii: "6"): .fifo
+        // Other types are regular files (POSIX's rule for readers).
+        default: .regularFile
+        }
+
+        // macOS tar's `._NAME` AppleDouble entry: gathered for the entry it precedes. (One that isn't AppleDouble, by its
+        // magic, is the file it is.)
+        let path = entryBytes[pathOffset..<(pathOffset + pathCount)]
+        let pathBytes = entryBytes
+        if entryType == .regularFile, type != UInt8(ascii: "1"), size >= 4, size <= maximumMetadataByteCount,
+           Self.appleDoubleTarget(pathBytes.span.bytes.extracting(pathOffset..<(pathOffset + pathCount)), into: &targetBuffer) {
+            guard following.byteCount >= 4 else { return nil }
+            if AppleDouble.hasMagic(following) {
+                // One before it that matched nothing: by path, wherever its entry was.
+                try attachUnmatched(into: &sink)
+                appleDouble = (targetBuffer, [], [])
+                pending = Pending()
+                gathered.reserveCapacity(min(size, Self.gatherReservation))
+                body = .appleDouble
+                return size
+            }
+        }
+
+        var entry = AAEntryHeader()
+        entry.byteCount = Tar.blockSize
+        entry.type = entryType
+        entry.path = AAHeaderRange(offset: pathOffset, count: pathCount)
+        entry.mode = try UInt16(truncatingIfNeeded: Tar.number(header, at: 100, count: 8) & 0o7777)
+        // (Not `??`: its autoclosure rethrows untyped.)
+        let uid = if let uid = pending.uid { uid } else { try Tar.number(header, at: 108, count: 8) }
+        let gid = if let gid = pending.gid { gid } else { try Tar.number(header, at: 116, count: 8) }
+        entry.uid = UInt32(truncatingIfNeeded: uid)
+        entry.gid = UInt32(truncatingIfNeeded: gid)
+        if let time = pending.modificationTime {
+            entry.modificationTime = time
+        } else {
+            entry.modificationTime = try (Int64(Tar.number(header, at: 136, count: 12, signed: true)), 0)
+        }
+        entry.creationTime = pending.creationTime
+        switch entryType {
+        case .regularFile where type == UInt8(ascii: "1"):
+            let (offset, count) = Self.normalized(entryBytes, linkOffset, linkCount)
+            entry.hardLinkTarget = AAHeaderRange(offset: offset, count: count)
+        case .regularFile:
+            entry.data = AAHeaderRange(offset: 0, count: size)
+            entry.blobByteCount = size
+        case .symbolicLink:
+            entry.linkTarget = AAHeaderRange(offset: linkOffset, count: linkCount)
+        case .characterDevice, .blockDevice:
+            let major = try Tar.number(header, at: 329, count: 8), minor = try Tar.number(header, at: 337, count: 8)
+            entry.device = UInt64(truncatingIfNeeded: (major & 0xFF) << 24 | (minor & 0xFF_FFFF))
+        default:
+            break
+        }
+        // The attributes: pax's, then an AppleDouble entry's for this path.
+        var attributes = pending.attributes.bytes
+        var accessControlList: [UInt8] = []
+        if let appleDouble, appleDouble.target.elementsEqual(path) {
+            attributes += appleDouble.attributes
+            accessControlList = appleDouble.accessControlList
+            self.appleDouble = nil
+        } else {
+            try attachUnmatched(into: &sink)
+        }
+        if !attributes.isEmpty { entry.extendedAttributes = AAHeaderRange(offset: 0, count: attributes.count) }
+        if !accessControlList.isEmpty { entry.accessControlList = AAHeaderRange(offset: 0, count: accessControlList.count) }
+        pending = Pending()
+
+        // The sink's calls are async; this one isn't: the walk gives the entry to the sink (`emit`) right after.
+        emitted = (entry, attributes, accessControlList, buffer)
+        body = entryType == .regularFile && entry.hardLinkTarget == nil ? .contents : .skipped
+        return size
+    }
+
+    /// The entry `entry(_:…)` made, for the walk to give the sink: its header, attributes, and ACL.
+    var emitted: (entry: AAEntryHeader, attributes: [UInt8], accessControlList: [UInt8], buffer: Int)?
+    /// The sink has an entry that hasn't ended: its body's end ends it.
+    var entryOpen = false
+
+    /// `bytes[offset..<offset + count]` without leading `/` and `./` (bsdtar strips them, saying so; Disk refuses `..`):
+    /// its new offset and count.
+    static func normalized(_ bytes: [UInt8], _ offset: Int, _ count: Int) -> (offset: Int, count: Int) {
+        var offset = offset, count = count
+        while count > 0 {
+            if bytes[offset] == 0x2F {
+                offset += 1
+                count -= 1
+            } else if count >= 2, bytes[offset] == 0x2E, bytes[offset + 1] == 0x2F {
+                offset += 2
+                count -= 2
+            } else {
+                break
+            }
+        }
+        if count == 1, bytes[offset] == 0x2E { count = 0 }
+        return (offset, count)
+    }
+
+    /// Whether `path` is an AppleDouble entry's (its last component starts with `._`); if so, the path it belongs to (that
+    /// component without `._`) replaces `target`'s bytes (a buffer the caller reuses: no allocation once it's grown).
+    static func appleDoubleTarget(_ path: RawSpan, into target: inout [UInt8]) -> Bool {
+        let count = path.byteCount
+        var componentStart = 0
+        for index in stride(from: count - 1, through: 0, by: -1) where path.load(fromByteOffset: index, as: UInt8.self) == 0x2F {
+            componentStart = index + 1
+            break
+        }
+        guard count - componentStart > 2, path.load(fromByteOffset: componentStart, as: UInt8.self) == 0x2E,
+              path.load(fromByteOffset: componentStart + 1, as: UInt8.self) == 0x5F
+        else { return false }
+        target.removeAll(keepingCapacity: true)
+        if count - componentStart == 3, path.load(fromByteOffset: componentStart + 2, as: UInt8.self) == 0x2E {
+            // `._.`, the directory it's in (macOS `tar -C dir .` writes `._.` for the root, whose path is empty).
+            target.append(copying: path.extracting(0..<max(0, componentStart - 1)))
+            return true
+        }
+        target.append(copying: path.extracting(0..<componentStart))
+        target.append(copying: path.extracting((componentStart + 2)..<count))
+        return true
+    }
+
+    /// Reads the gathered pax records (`LENGTH KEY=VALUE\n`) into `pending` (local ones; global ones are read past).
+    mutating func parsePax(local: Bool) throws(AEAError) {
+        let records = gathered
+        // libarchive writes each attribute twice, `LIBARCHIVE.xattr.` (Base64) and `SCHILY.xattr.` (raw): the raw one is
+        // read when it's there.
+        // (A byte search: `firstRange(of:)` allocated as it searched, 200 times an entry.)
+        hasRawAttributes = Self.containsRawAttribute(records)
+        var index = 0
+        while index < records.count {
+            // The length: decimal digits, a space; it counts the whole record, itself and the newline included.
+            var length = 0, cursor = index
+            while cursor < records.count, records[cursor] != 0x20 {
+                let digit = records[cursor]
+                guard digit >= 0x30, digit <= 0x39, length < 1 << 40 else { throw .invalidArchive("a pax record's length isn't a number") }
+                length = length * 10 + Int(digit - 0x30)
+                cursor += 1
+            }
+            guard length > cursor - index + 1, index + length <= records.count, records[index + length - 1] == 0x0A else {
+                // Trailing NULs (padding some writers leave) end the records.
+                if records[index...].allSatisfy({ $0 == 0 }) { return }
+                throw .invalidArchive("a malformed pax record")
+            }
+            let fieldStart = cursor + 1, recordEnd = index + length - 1
+            guard let equals = records[fieldStart..<recordEnd].firstIndex(of: 0x3D) else { throw .invalidArchive("a pax record without =") }
+            if local { try apply(key: records[fieldStart..<equals], value: records[(equals + 1)..<recordEnd]) }
+            index += length
+        }
+    }
+
+    /// Whether `records` holds a `SCHILY.xattr.` key (its `S` after a record's space).
+    static func containsRawAttribute(_ records: [UInt8]) -> Bool {
+        // 13 bytes: a small string, no allocation.
+        let key = "SCHILY.xattr.".utf8
+        let count = key.count
+        guard records.count > count else { return false }
+        for start in 1..<(records.count - count) where records[start] == 0x53 && records[start - 1] == 0x20 {
+            var matches = true
+            for (offset, byte) in key.enumerated() where records[start + offset] != byte {
+                matches = false
+                break
+            }
+            if matches { return true }
+        }
+        return false
+    }
+
+    /// One pax record's effect on the next entry.
+    mutating func apply(key: ArraySlice<UInt8>, value: ArraySlice<UInt8>) throws(AEAError) {
+        func isKey(_ name: String) -> Bool { key.elementsEqual(name.utf8) }
+        func integer() throws(AEAError) -> Int {
+            // At most 18 digits: no overflow (sizes are then bounded by the entry's maximum).
+            guard !value.isEmpty, value.count <= 18, value.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else {
+                throw .invalidArchive("a pax number that isn't one")
+            }
+            return value.reduce(0) { $0 * 10 + Int($1 - 0x30) }
+        }
+        func time() throws(AEAError) -> (seconds: Int64, nanoseconds: UInt32) {
+            // Seconds, maybe negative, then up to nine digits of fraction.
+            var seconds: Int64 = 0, nanoseconds: UInt32 = 0, negative = false, index = value.startIndex
+            if index < value.endIndex, value[index] == 0x2D {
+                negative = true
+                index += 1
+            }
+            var digits = 0
+            while index < value.endIndex, value[index] != 0x2E {
+                let digit = value[index]
+                guard digit >= 0x30, digit <= 0x39, digits < 18 else { throw .invalidArchive("a pax time that isn't one") }
+                seconds = seconds * 10 + Int64(digit - 0x30)
+                digits += 1
+                index += 1
+            }
+            if index < value.endIndex {
+                index += 1
+                var scale: UInt32 = 100_000_000
+                while index < value.endIndex {
+                    let digit = value[index]
+                    guard digit >= 0x30, digit <= 0x39 else { throw .invalidArchive("a pax time that isn't one") }
+                    nanoseconds += UInt32(digit - 0x30) * scale
+                    scale /= 10
+                    index += 1
+                }
+            }
+            return negative ? (-seconds - (nanoseconds > 0 ? 1 : 0), nanoseconds > 0 ? 1_000_000_000 - nanoseconds : 0) : (seconds, nanoseconds)
+        }
+        if isKey("path") {
+            pending.path = Array(value)
+        } else if isKey("linkpath") {
+            pending.linkPath = Array(value)
+        } else if isKey("size") {
+            pending.size = try integer()
+        } else if isKey("mtime") {
+            pending.modificationTime = try time()
+        } else if isKey("LIBARCHIVE.creationtime") {
+            pending.creationTime = try time()
+        } else if isKey("uid") {
+            pending.uid = try integer()
+        } else if isKey("gid") {
+            pending.gid = try integer()
+        } else if key.starts(with: "SCHILY.xattr.".utf8) {
+            // Provenance is the system's, never restored (macOS `tar` writes it for every item): left out before
+            // anything is made of it.
+            guard !key.dropFirst(13).elementsEqual("com.apple.provenance".utf8) else { return }
+            let name = String(decoding: key.dropFirst(13), as: UTF8.self)
+            let bytes = Array(value)
+            pending.attributes.append(name: name, value: bytes.span.bytes)
+        } else if key.starts(with: "LIBARCHIVE.xattr.".utf8) {
+            // The name percent-encoded, the value Base64: written beside `SCHILY.xattr.` by libarchive, so only when
+            // that one is missing.
+            guard !hasRawAttributes, !key.dropFirst(17).elementsEqual("com.apple.provenance".utf8) else { return }
+            guard let name = Self.percentDecoded(key.dropFirst(17)) else { throw .invalidArchive("a pax attribute name that isn't encoded") }
+            guard !Self.contains(pending.attributes.bytes, name: name) else { return }
+            let text = Array(value)
+            let decoded: [UInt8]
+            do throws(LocatedBytesError) {
+                decoded = try Base64.decodedBytes(text.span.bytes, padding: text.count % 4 == 0)
+            } catch {
+                throw .invalidArchive("a pax attribute value that isn't Base64")
+            }
+            pending.attributes.append(name: name, value: decoded.span.bytes)
+        } else if key.starts(with: "GNU.sparse.".utf8) {
+            throw .invalidArchive("sparse files (pax GNU.sparse) aren't supported")
+        }
+    }
+
+    /// `%XX` sequences decoded, as libarchive encodes attribute names (UTF-8 kept).
+    static func percentDecoded(_ bytes: ArraySlice<UInt8>) -> String? {
+        var out: [UInt8] = []
+        var index = bytes.startIndex
+        func hex(_ byte: UInt8) -> UInt8? {
+            switch byte {
+            case 0x30...0x39: byte - 0x30
+            case 0x41...0x46: byte - 0x37
+            case 0x61...0x66: byte - 0x57
+            default: nil
+            }
+        }
+        while index < bytes.endIndex {
+            if bytes[index] == 0x25 {
+                guard index + 2 < bytes.endIndex, let high = hex(bytes[index + 1]), let low = hex(bytes[index + 2]) else { return nil }
+                out.append(high << 4 | low)
+                index += 3
+            } else {
+                out.append(bytes[index])
+                index += 1
+            }
+        }
+        return String(validating: out, as: UTF8.self)
+    }
+
+    /// Whether Disk's attribute blob has an attribute `name`.
+    static func contains(_ blob: [UInt8], name: String) -> Bool {
+        var index = 0
+        let target = Array(name.utf8)
+        while index + 4 <= blob.count {
+            let size = Int(blob[index]) | Int(blob[index + 1]) << 8 | Int(blob[index + 2]) << 16 | Int(blob[index + 3]) << 24
+            guard size > 4, index + size <= blob.count else { return false }
+            let nameStart = index + 4
+            if let end = blob[nameStart..<(index + size)].firstIndex(of: 0), blob[nameStart..<end].elementsEqual(target) { return true }
+            index += size
+        }
+        return false
+    }
+}

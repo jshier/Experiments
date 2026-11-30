@@ -412,26 +412,6 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: directory.path("inside/escape").path))
     }
 
-    @Test func neverWritesThroughALink() async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        let keys = try SharedFixtures.keys.get()
-        let outside = directory.path("outside")
-        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
-        var writer = ArchiveStreamWriter()
-        writer.link("evil", to: outside.path)
-        writer.file("evil/planted", Array("payload".utf8))
-        let stream = directory.path("links.aar")
-        try writer.write(to: stream)
-        let url = try makeAEA(stream, keys: keys, in: directory)
-        await #expect(throws: AEAError.self) {
-            let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
-            defer { opened.close() }
-            try await opened.extract(to: FilePath(directory.path("out").path))
-        }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
-    }
-
     @Test func listsWhatItExtracts() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

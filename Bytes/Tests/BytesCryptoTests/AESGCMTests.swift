@@ -44,7 +44,7 @@ import Testing
 
     /// Empty plaintext, empty associated data, or both (the tag alone authenticates): the specification's test case 1,
     /// CryptoKit for each key length, and opening back, forged tags rejected.
-    @Test(arguments: [16, 32])
+    @Test(arguments: [16, 24, 32])
     func emptyPlaintextAndAAD(keyLength: Int) throws {
         if keyLength == 16 {
             let case1 = seal([UInt8](repeating: 0, count: 16), [UInt8](repeating: 0, count: 12), [], [])
@@ -73,7 +73,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [16, 32])
+    @Test(arguments: [16, 24, 32])
     func matchesCryptoKit(keyLength: Int) throws {
         var rng = SplitMix64(seed: UInt64(keyLength))
         let key = rng.bytes(keyLength)
@@ -94,6 +94,68 @@ import Testing
             try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: ours.tag.span.bytes)
             #expect(message == plaintext)
         }
+    }
+
+    /// Long additional data (eight-block groups, then the rest aggregated) with messages around the tail's sizes.
+    @Test(arguments: [16, 24, 32])
+    func longAdditionalDataMatchesCryptoKit(keyLength: Int) throws {
+        var rng = SplitMix64(seed: 0x6C6F_6E67 &+ UInt64(keyLength))
+        let key = rng.bytes(keyLength)
+        for aadLength in [112, 127, 128, 129, 143, 144, 255, 256, 257, 300, 1000] {
+            for length in [0, 1, 15, 16, 17, 112, 127, 128, 129, 143, 144, 255] {
+                let nonce = rng.bytes(12)
+                let aad = rng.bytes(aadLength)
+                let plaintext = rng.bytes(length)
+                let ours = seal(key, nonce, plaintext, aad)
+                let theirs = try CryptoKit.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad)
+                #expect(ours.ciphertext == Array(theirs.ciphertext), "\(length) bytes, \(aadLength) of AAD")
+                #expect(ours.tag == Array(theirs.tag), "\(length) bytes, \(aadLength) of AAD")
+                let aead = AESGCM(key: key.span.bytes)
+                var message = ours.ciphertext
+                var span = message.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: ours.tag.span.bytes)
+                #expect(message == plaintext)
+            }
+        }
+    }
+
+    /// Forgeries of short messages (the one-pass tail path, under 128 bytes, every keystream pass size) are refused,
+    /// and the message is left as it was: an altered byte at each end, and an altered tag.
+    @Test(arguments: [0, 1, 15, 16, 17, 33, 64, 95, 127])
+    func rejectsShortForgeries(length: Int) {
+        var rng = SplitMix64(seed: UInt64(length) &+ 31)
+        let key = rng.bytes(16), nonce = rng.bytes(12), aad = rng.bytes(13), plaintext = rng.bytes(length)
+        let sealed = seal(key, nonce, plaintext, aad)
+        let aead = AESGCM(key: key.span.bytes)
+        func open(_ ciphertext: [UInt8], _ tag: [UInt8]) -> (BytesError?, [UInt8]) {
+            var message = ciphertext
+            var span = message.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            do throws(BytesError) {
+                try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                return (nil, message)
+            } catch {
+                return (error, message)
+            }
+        }
+        var forgeries: [([UInt8], [UInt8])] = []
+        var tag = sealed.tag
+        tag[15] ^= 1
+        forgeries.append((sealed.ciphertext, tag))
+        for index in Set([0, length - 1]) where length > 0 {
+            var altered = sealed.ciphertext
+            altered[index] ^= 0x40
+            forgeries.append((altered, sealed.tag))
+        }
+        for (ciphertext, tag) in forgeries {
+            let (error, message) = open(ciphertext, tag)
+            #expect(error == .mismatch, "\(length) bytes")
+            #expect(message == ciphertext, "\(length) bytes: a forged message is left as it was")
+        }
+        let (error, message) = open(sealed.ciphertext, sealed.tag)
+        #expect(error == nil)
+        #expect(message == plaintext)
     }
 
     @Test func rejectsForgeries() {
@@ -145,6 +207,20 @@ import Testing
         for _ in 0..<500 {
             let x = FieldElement(low: rng.next(), high: rng.next()), y = FieldElement(low: rng.next(), high: rng.next())
             #expect(AESGCM.multiply(x, y) == FieldElement.multiplyPortably(x, y))
+            #expect(FieldElement.multiplyByIntegerProducts(x, y) == FieldElement.multiplyPortably(x, y))
+        }
+        // The integer products at the masks' extremes: all ones, single bits at every position of each half.
+        let max = UInt64.max
+        var edges = [FieldElement(low: max, high: max), FieldElement(low: 0, high: 0), FieldElement(low: max, high: 0),
+                     FieldElement(low: 0, high: max)]
+        for bit in 0..<64 {
+            edges.append(FieldElement(low: 1 << UInt64(bit), high: 0))
+            edges.append(FieldElement(low: 0, high: 1 << UInt64(bit)))
+        }
+        for a in edges {
+            for b in edges.prefix(12) {
+                #expect(FieldElement.multiplyByIntegerProducts(a, b) == FieldElement.multiplyPortably(a, b))
+            }
         }
         // The identity: 1 is the block 0x80, 0, …, 0 (the coefficient of x⁰ is the first bit).
         let one = FieldElement(low: 0, high: 1 << 63)

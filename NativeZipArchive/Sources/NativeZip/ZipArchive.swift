@@ -146,8 +146,10 @@ public struct ZipArchive: Sendable {
         }
     }
 
+    /// The archive's path.
+    public let path: FilePath
     /// The archive's file URL.
-    public let url: URL
+    public var url: URL { URL(filePath: path.string) }
     /// Every entry in the central directory, in archive order.
     public let entries: [ZipEntry]
     /// The archive comment, decoded like entry names.
@@ -161,23 +163,31 @@ public struct ZipArchive: Sendable {
     ///
     /// Memory-maps the file and parses the central directory; entry contents aren't read until requested.
     ///
-    /// - Parameter url: The archive's file URL.
+    /// - Parameter path: The archive's path.
     /// - Throws: ``ZipError/disk(_:)`` with Disk's error (`.system("open", path: PATH, .noSuchFileOrDirectory)`, say)
     ///   if the file can't be opened or mapped; ``ZipError/notAZipArchive`` if there's no end of central directory
     ///   record; ``ZipError/multiDiskUnsupported`` for a spanned archive; ``ZipError/truncated(_:)``,
     ///   ``ZipError/badSignature(_:)``, or ``ZipError/invalidRecord(_:_:)`` if the central directory is damaged.
-    public init(url: URL) throws(ZipError) {
-        self.url = url
+    ///
+    /// The mapping lives as long as the archive and its copies (they share it): it's unmapped when the last goes, not
+    /// by a `close()`, which a copy (an extraction's job) would outlive.
+    public init(path: FilePath) throws(ZipError) {
+        self.path = path
         // Memory-map the archive (Disk's `MappedFile`) so large files aren't read into RAM up front. Everything
         // below parses `file.bytes` (a RawSpan) in place.
         let file: MappedFile
         do throws(DiskError) {
-            file = try MappedFile(path: FilePath(url.path(percentEncoded: false)))
+            file = try MappedFile(path: path)
         } catch {
             throw ZipError(error)
         }
         self.file = file
         (entries, comment, leadingByteCount) = try Self.readDirectory(file.bytes)
+    }
+
+    /// Opens and indexes the archive at a file URL: ``init(path:)`` for Foundation's callers.
+    public init(url: URL) throws(ZipError) {
+        try self.init(path: FilePath(url.path(percentEncoded: false)))
     }
 }
 
@@ -240,50 +250,42 @@ extension ZipArchive {
         var comment = ""
         do throws(BytesError) {
             var eocd = try LittleEndianBytesReader(archive, atByteOffset: eocdOffset)
-            var record = try eocd.readSection(byteCount: 22)
-            try record.expect(Signature.endOfCentralDirectory)
-            let diskNumber = try record.read(UInt16.self)
-            let directoryDisk = try record.read(UInt16.self)
-            try record.skip(byteCount: 2) // entries on this disk
-            location = try CentralDirectoryLocation(
-                entryCount: UInt64(record.read(UInt16.self)),
-                size: UInt64(record.read(UInt32.self)),
-                offset: UInt64(record.read(UInt32.self)),
+            let record = try eocd.read(EndOfCentralDirectory.self)
+            location = CentralDirectoryLocation(
+                entryCount: UInt64(record.entryCount),
+                size: UInt64(record.size),
+                offset: UInt64(record.offset),
                 followingRecord: UInt64(eocdOffset)
             )
             // The comment, or as much of it as there is.
-            let commentLength = try Int(record.read(UInt16.self))
-            comment = try decodeName(Span(viewing: eocd.read(byteCount: min(commentLength, eocd.remainingByteCount))))
+            comment = try decodeName(Span(viewing: eocd.read(byteCount: min(record.commentLength, eocd.remainingByteCount))))
 
             // ZIP64: saturated fields mean the real values live in the ZIP64 EOCD record, which a
             // fixed-size locator immediately before the classic EOCD points to.
-            if location.isSaturated, eocdOffset >= 20 {
-                var locator = try LittleEndianBytesReader(archive, atByteOffset: eocdOffset - 20)
-                if try locator.read(Byte4.self) == Signature.zip64Locator {
-                    try locator.skip(byteCount: 4) // disk containing the ZIP64 EOCD
-                    // The recorded offset doesn't count prepended data; the record usually sits right before
-                    // the locator (56 bytes, without extensible data).
-                    var recordOffset = try locator.read(UInt64.self)
-                    let usual = UInt64(eocdOffset - 20) &- 56
-                    if !hasSignature(archive, Signature.zip64EndOfCentralDirectory, at: recordOffset),
-                       eocdOffset >= 76, hasSignature(archive, Signature.zip64EndOfCentralDirectory, at: usual) {
-                        recordOffset = usual
-                    }
-                    var zip64 = try LittleEndianBytesReader(archive, atByteOffset: recordOffset)
-                    try zip64.expect(Signature.zip64EndOfCentralDirectory)
-                    try zip64.skip(byteCount: 8 + 2 + 2 + 4 + 4 + 8) // record size, versions, disks, entries on disk
-                    location.entryCount = try zip64.read(UInt64.self)
-                    location.size = try zip64.read(UInt64.self)
-                    location.offset = try zip64.read(UInt64.self)
-                    location.followingRecord = recordOffset
-                    // Bounded as the entries' sizes and offsets are (`maximumSize`).
-                    guard location.entryCount < maximumSize, location.size < maximumSize, location.offset < maximumSize else {
-                        throw BytesError.invalidValue
-                    }
-                    return (location, comment)
+            if location.isSaturated, eocdOffset >= 20,
+               var reader = try? LittleEndianBytesReader(archive, atByteOffset: eocdOffset - 20),
+               let locator = try? reader.read(Zip64Locator.self) { // Another signature: no ZIP64 records.
+                // The recorded offset doesn't count prepended data; the record usually sits right before
+                // the locator (56 bytes, without extensible data).
+                var recordOffset = locator.recordOffset
+                let usual = UInt64(eocdOffset - 20) &- 56
+                if !hasSignature(archive, Signature.zip64EndOfCentralDirectory, at: recordOffset),
+                   eocdOffset >= 76, hasSignature(archive, Signature.zip64EndOfCentralDirectory, at: usual) {
+                    recordOffset = usual
                 }
+                var zip64 = try LittleEndianBytesReader(archive, atByteOffset: recordOffset)
+                let zip64Record = try zip64.read(Zip64EndOfCentralDirectory.self)
+                location.entryCount = zip64Record.entryCount
+                location.size = zip64Record.size
+                location.offset = zip64Record.offset
+                location.followingRecord = recordOffset
+                // Bounded as the entries' sizes and offsets are (`maximumSize`).
+                guard location.entryCount < maximumSize, location.size < maximumSize, location.offset < maximumSize else {
+                    throw BytesError.invalidValue
+                }
+                return (location, comment)
             }
-            spansDisks = diskNumber != 0 || directoryDisk != 0
+            spansDisks = record.diskNumber != 0 || record.directoryDisk != 0
         } catch {
             throw error.zipError("end of central directory")
         }
@@ -782,13 +784,9 @@ public extension ZipArchive {
     internal static func payload(of entry: ZipEntry, in archive: RawSpan) throws(ZipError) -> RawSpan {
         do throws(BytesError) {
             var reader = try LittleEndianBytesReader(archive, atByteOffset: entry.localHeaderOffset)
-            var header = try reader.readSection(byteCount: 30)
-            try header.expect(Signature.localFile)
-            try header.skip(byteCount: 2 + 2 + 2 + 2 + 2 + 4 + 4 + 4) // version, flags, method, time, date, CRC, sizes
+            let header = try reader.read(LocalFileHeader.self)
             // The local name/extra lengths can differ from the central directory's, so use these.
-            let nameLength = try Int(header.read(UInt16.self))
-            let extraLength = try Int(header.read(UInt16.self))
-            try reader.skip(byteCount: nameLength + extraLength)
+            try reader.skip(byteCount: header.nameLength + header.extraLength)
             return try reader.read(byteCount: entry.compressedSize)
         } catch {
             throw error.zipError("local file header for '\(entry.path)'")

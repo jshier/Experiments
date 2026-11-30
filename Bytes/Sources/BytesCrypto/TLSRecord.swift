@@ -22,11 +22,7 @@ package enum TLSRecord {
 
     /// The per-record nonce: the IV XOR the 64-bit sequence number, big-endian, in its last 8 bytes.
     static func nonce(_ iv: InlineArray<12, UInt8>, sequence: UInt64) -> InlineArray<12, UInt8> {
-        var nonce = iv
-        for index in 0..<8 {
-            nonce[4 &+ index] ^= UInt8(truncatingIfNeeded: sequence &>> UInt64(56 &- 8 &* index))
-        }
-        return nonce
+        perMessageNonce(iv, sequence: sequence)
     }
 
     /// The KeyUpdate message (RFC 8446, 4.6.3): type 24, length 1, `update_not_requested` (0) or
@@ -34,29 +30,13 @@ package enum TLSRecord {
     static func keyUpdate(requested: Bool) -> InlineArray<5, UInt8> { [24, 0, 0, 1, requested ? 1 : 0] }
 }
 
-/// The suite's AEAD, keyed.
-enum TLSRecordAEAD: Sendable {
-    case aesGCM(AESGCM)
-    case chaCha(ChaCha20Poly1305)
-
+extension KeyedAEAD {
+    /// The suite's AEAD, keyed.
     init(keys: TLSTrafficKeys) {
-        switch keys.suite {
-        case .aes128GCMSHA256, .aes256GCMSHA384: self = .aesGCM(AESGCM(key: keys.keyBytes))
-        case .chaCha20Poly1305SHA256: self = .chaCha(ChaCha20Poly1305(key: keys.keyBytes))
-        }
-    }
-
-    func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
-        switch self {
-        case let .aesGCM(aead): aead.seal(&message, nonce: nonce, authenticating: aad)
-        case let .chaCha(aead): aead.seal(&message, nonce: nonce, authenticating: aad)
-        }
-    }
-
-    func open(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan) throws(BytesError) {
-        switch self {
-        case let .aesGCM(aead): try aead.open(&message, nonce: nonce, authenticating: aad, tag: tag)
-        case let .chaCha(aead): try aead.open(&message, nonce: nonce, authenticating: aad, tag: tag)
+        // Exhaustive: a new suite must say which cipher it is.
+        self = switch keys.suite {
+        case .aes128GCMSHA256, .aes256GCMSHA384: .aesGCM(AESGCM(key: keys.keyBytes))
+        case .chaCha20Poly1305SHA256: .chaCha20Poly1305(ChaCha20Poly1305(key: keys.keyBytes))
         }
     }
 }
@@ -66,7 +46,7 @@ enum TLSRecordAEAD: Sendable {
 public struct TLSRecordProtection: Sendable {
     /// The cipher suite.
     public let suite: TLSCipherSuite
-    var aead: TLSRecordAEAD
+    var aead: KeyedAEAD
     var iv: InlineArray<12, UInt8>
     /// The next record's sequence number.
     public private(set) var sequence: UInt64 = 0
@@ -81,7 +61,7 @@ public struct TLSRecordProtection: Sendable {
     /// - Parameter keys: The traffic keys.
     public init(keys: TLSTrafficKeys) {
         suite = keys.suite
-        aead = TLSRecordAEAD(keys: keys)
+        aead = KeyedAEAD(keys: keys)
         iv = keys.iv
         secret = nil
         recordLimit = keys.suite.recordLimit
@@ -96,7 +76,7 @@ public struct TLSRecordProtection: Sendable {
     public init(secret: TLSSecret, recordLimit: UInt64? = nil) {
         let keys = TLSTrafficKeys(secret: secret)
         suite = secret.suite
-        aead = TLSRecordAEAD(keys: keys)
+        aead = KeyedAEAD(keys: keys)
         iv = keys.iv
         self.secret = secret
         self.recordLimit = recordLimit ?? secret.suite.recordLimit
@@ -112,7 +92,7 @@ public struct TLSRecordProtection: Sendable {
         guard let current = secret else { preconditionFailure("Updating keys needs the traffic secret") }
         let next = current.updated
         let keys = TLSTrafficKeys(secret: next)
-        aead = TLSRecordAEAD(keys: keys)
+        aead = KeyedAEAD(keys: keys)
         iv = keys.iv
         secret = next
         sequence = 0

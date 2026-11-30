@@ -7,6 +7,157 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-11-28, step 8: record macros, cpio headers by word (baselines `macro-before` → `macro-p2b` … `macro-p6`, M1 Max)
+
+Writeups/Macros-Plan-2026-11-28.md. New rows: "Parse headers: cpio odc 4,000" and "… newc 4,000" (headers alone,
+parsed from memory: the extraction rows are file-system work).
+
+| Row | Before | After | |
+|---|---:|---:|---|
+| Parse headers: cpio newc 4,000 | 8.806 M instr, 965 µs | 2.501 M, 135 µs | the hex reader (`read(_:asciiHexDigits:)`), forced inline |
+| Parse headers: cpio odc 4,000 | 1.045 M, 49 µs | 1.045 M, 49 µs | `OdcHeader` (`@Magic`, `@Field(octal:)`) |
+| Parse headers: synthetic segment 0 | 75 K | 75 K | `EntryPrefix` (`@Magic(oneOf: "AA01", "YAA1")`) |
+| Open and verify: synthetic | 1.848 M | 1.848 M | `@Magic` in `PrologueHead`, `XARHeaderRecord` |
+
+newc's parser keeps the reader's initializer and span getters as calls (13 forced-inline reads outgrow the inliner);
+taking its 104 bytes as generated records do measured 2.578 M (+3.1%) with the same calls (`macro-review`), so it
+stayed. `HeaderErrorTests` pins every root header, prologue, XAR header, and entry prefix error.
+
+## 2026-11-27/28, step 7: an archive's own duplicate names (baselines `step7-before` → `step7-after`, M1 Max, under load)
+
+`Writeups/Leftovers-Plan-2026-11-27.md`, decisions 2 and 6. Disk decides what two entries that are one item do
+(`ExtractionSettings.duplicates`, folded and confirmed by the volume); NativeAEA's walkers pass every entry on whole,
+and its options carry the policy (`AEAExtractionOptions.disk`). No code here changed for the policy itself;
+`AEAStatistics` gained `duplicatesDropped`, `topLevelNames` (Disk's report: Archive Utility's one-item-or-a-folder
+count), and `failures` (entries failed without stopping: `.fail`'s duplicates with `stopsOnFirstFailure` off).
+
+**The default, `.keepLast`, is the command-line tools'** (probes in `~/Scratch/step7-aea.noindex/probes` and the plan's
+measurements): `aa extract` (aar, and cpio, which `xip --expand` reads with the same library; `xip --expand` itself
+refuses any `.xip` Apple didn't sign), bsdtar, and `ditto -x` keep the later entry; bsdcpio keeps the first without
+`-u`, as it keeps any existing file; Archive Utility keeps the first (`.keepFirst`, NativeArchives' expansion). Where
+they differ from Disk, checked by `DuplicateTests.matchesTheReferenceTools` and `CoverageBulkTests`:
+
+| Case | Reference tool | Ours (`.keepLast`) |
+|---|---|---|
+| `Readme.txt` then `README.txt` | `aa`, `ditto`: the first's name, the later's contents; bsdtar: the later's name | the later's name (bsdtar's) |
+| A file `data`, then a directory `DATA/` and `DATA/x.txt` | bsdtar unlinks the file and makes the directory; `aa`, `ditto` fail the directory | a directory never replaces a file: both fail without stopping (thrown at the end) |
+| A link `Link`, then a file `link` (collisions.aar) | `aa` makes links last: its link outlives the file | in archive order: the file |
+| A replaced file with attributes and `uchg` | `aa`: the later's contents and flags, **the first's attributes** (`user.second` lost) | the later's contents, flags, and attributes only |
+| A link `evil` (outside), then `evil/planted` | `aa`: `evil` a directory holding `planted`, the link failed (exit 1); bsdtar, bsdcpio: the link, `planted` refused | `.keepLast`: `aa`'s tree, no failure; `.keepFirst`: the link, `planted` dropped; `.fail`: the link, `planted` refused. Nothing written outside under any |
+
+**Cost** (process-wide instructions and mallocs; other agents were building, so times aren't compared):
+
+| Row | Instructions | Mallocs |
+|---|---:|---:|
+| StreamArchive-cpio-1000files | 1.051 → 1.052 G (+0.1%) | 302 → 338 |
+| StreamArchive-cpio-4000files | 4.251 → 4.211 G (−0.9%) | 308 → 350 |
+| StreamArchive-tar-1000files | 1.070 → 1.061 G (−0.8%) | 308 → 345 |
+| StreamArchive-tar-4000files | 4.312 → 4.289 G (−0.5%) | 316 → 358 |
+| CompressedFile-{gz,zst,xz,bz2} (8 and 32 MiB) | 32 M–3.2 G, unchanged | 130/131/137/278 → 139/142/145/287 |
+
+The planner's claims cost nothing these rows resolve (−0.9% to +0.1%: under the plan's 1% budget, on the serial
+walkers, where the planner runs on the walking task). Mallocs rise by a fixed 8–11 per extraction (one entry) and
+36–42 for 1,000–4,000 entries, and by 11–14 rather than 6–9 from 1,000 to 4,000 entries: Disk's claims table and arena
+doubling, its job states' chunk directory (Disk/RESULTS.md), never per entry. Thresholds re-taken with these numbers
+(their tolerances unchanged: ±4, ±6).
+
+**The SDK-shaped set** (`Tools/test-data fetch sdk-shaped`: 6,649 items, 91 MB of a macOS SDK), new rows (3
+iterations; times provisional):
+
+| Row | Instructions | Mallocs | Wall |
+|---|---:|---:|---:|
+| SDK-aar (`aa archive`, LZFSE) | 12.0 G | 36,712 | 0.72 s |
+| SDK-tar-gz (`/usr/bin/tar -czf`) | 11.0 G | 76,208 | 0.63 s |
+| SDK-cpgz (`ditto -c -z`) | 7.9 G | 27,533 | 0.43 s |
+
+Mallocs per item here (4–11) are the items' extended attributes: every item carries `com.apple.quarantine` (and
+`com.apple.provenance`, left out) in the archive. `--allocation-stacks`: in SDK-tar-gz, about 5 per item in
+`TarWalker.apply(key:value:)` (the pax `SCHILY.xattr.com.apple.quarantine`: its name, value, and record) and about 1 at
+`TarWalker.swift:443`; in both rows, about 4 per deferred file in Disk's `deferredPass` (PostPasses.swift:293–294:
+two `deferred.filter`s, unspecialized, a copy of each element boxed) and 9.6 K for 565 directories in
+`directoryPass`'s `filter` and `sorted(by:)` (line 408, boxed copies per comparison): 26 K and 10 K of SDK-aar's 37 K.
+Step 7 split the deferred pass's one `filter` into two and added the directory pass's: proposed to Disk (index loops,
+or filtering indices). Thresholds: ±1% (one more malloc an item is 9–24%).
+
+**Tests** (`DuplicateTests`; bulk `DuplicateBulkTests`, `SDKShapedBulkTests`, `CoverageBulkTests.collidingNamesByPolicy`):
+the five cases (one path twice, a case pair, NFC then NFD, a directory twice with two modes, a file and a directory in
+both orders) in aar, tar, and cpio under each policy, names exact, the counts, the progress at its totals and
+`topLevelNames`; with failures expected, again with `stopsOnFirstFailure` (the same tree, then a throw); against `aa`,
+bsdtar, `ditto`, bsdcpio on the same archives; on case-sensitive APFS, HFS+, and exFAT images (bulk). aar and cpio
+hard-link clusters whose first name drops (written hidden, linked from there) or is replaced; tar links to dropped and
+replaced names (the tree bsdtar makes, link groups included); `._NAME` after a dropped or replaced entry (ditto's
+layout); a replaced entry with attributes and `uchg` (made by `aa archive`); one writer; `collisions.aar` against
+`aa`'s manifest under each policy; the SDK-shaped `.aar`, `.tar.gz`, `.cpgz` against their reference manifests (the
+listed differences: plain files where `aa` and bsdtar compress again, `ditto`'s extraction times on links). Broken once
+each, and seen failing: the statistics not copied from Disk's report (134 issues), the policy not passed to Disk
+(105), the cluster's first name not planned `hardLinked` (30), a cluster's later names left out of the progress's
+total (6).
+
+## 2026-11-27, later: tar, cpio, parallel decoding, the review (M1 Max, idle)
+
+Step 6's rest (`Writeups/Archives-Plan-2026-11-27.md` has every table and the review). `StreamArchive` walks tar and cpio
+(`TarWalker`, `CpioWalker`), plain or compressed; `CompressedFile` and `StreamArchive` decode through
+BytesCompressionAsync's `ParallelStreamSource` (xz blocks, Zstandard frames, bzip2 blocks at once). Through
+`nunarchive -d`, against each format's tools (`hyperfine`, warm cache, output on the same SSD):
+
+| | nunarchive | Fastest other |
+|---|---:|---|
+| `.xz` (multi-block) / `.bz2` / `.zst` (pzstd's) / `.gz`, 1 GB | **277 ms / 1.95 s / 189 ms / 762 ms** | `xz` 963 / `pbzip2` 29.4 s / `pzstd` 242 / `libdeflate-gunzip` 871 |
+| A `.tar` / `.tar.xz` / `.tar.bz2` | **0.99 / 1.05 / 1.22 s** | `gtar` 3.2 / 3.2 / 6.0 |
+| C `.tar` / `.tar.gz` / `.tar.zst` | **174 / 764 / 768 ms** | `bsdtar` 249 / 1,085 / 913 |
+| A / B / C `.cpgz` | **1.02 s / 252 ms / 764 ms** | `ditto -x` 11.6 s / 320 / 985 |
+
+- **The single files' xz and bz2 rows went parallel** (the findings of the section below): `.xz` 1,333 → 277 ms
+  (`xz -T0` 963), `.bz2` 14.9 → 1.95 s.
+- **Disk now writes one file's pieces in order** (Disk/RESULTS.md, same date): APFS serializes one file's writes, and
+  writers racing for them cost 40%; it was the last loss (pzstd's file, 275 ± 40 against 242 ms before).
+- **Mallocs**: `StreamArchive-{tar,cpio}-{1000,4000}files` flat (no malloc per entry; the review's fixes added none);
+  `CompressedFile-bz2` 278/279 and `-xz` 137/138 at 8/32 MiB (re-taken: the parallel source's decoders, made once),
+  gz and zst unchanged.
+- **The review** (13 findings in the walkers and Disk, all with tests in `TarEdgeTests`): LESSONS.md, "tar and cpio".
+
+## 2026-11-27: single compressed files (`CompressedFile`; baseline `single-files`, M1 Max)
+
+Step 6 of `Writeups/Archives-Plan-2026-11-27.md`: `.gz`, `.bz2`, `.xz`, `.zst`, and `.lzma` decoded in order by
+BytesCompressionAsync's `StreamBlockSource` (one task, a `ChunkedDecompressor`, copied into 1 MiB pool buffers) and
+written by Disk's writers as one file in pieces (`Planner.beginStreamedFile`: the size is known only when the stream
+ends, so each piece is queued when the next arrives). Through `nunarchive -d`, against each format's tools, `hyperfine`
+(warm cache, output on the same SSD; fixtures in `~/Scratch/archives-measure.noindex/single`, every one decoded byte
+for byte first):
+
+| 1 GB, half text, half random (corpus C) | nunarchive | system tools | Homebrew's |
+|---|---:|---|---|
+| `.gz` (gzip -6) | **797 ms** | `gzip -dc` 1,185 ms | `libdeflate-gunzip` 1,099, `pigz -dc` 1,379 |
+| `.zst` (zstd -3) | **782 ms** | — | `zstd -dc` 834 |
+| `.xz` (xz -T0 -3: 24 blocks) | 1,333 ms | `compression_tool -decode -a lzma` 2,467 | `xz -dc` **706** |
+| `.bz2` (bzip2 -9) | **14.9 s** | `bzip2 -dc` 31.2 s | `pbzip2 -dc` 30.0 |
+
+| 100 MB of text (corpus B's) | nunarchive | system tools | Homebrew's |
+|---|---:|---|---|
+| `.gz` | 141 ms | `gzip -dc` 194 | `libdeflate-gunzip` **137**, `pigz` 192 |
+| `.zst` | 139 ms | — | `zstd -dc` **137** |
+| `.xz` (5.9 MB) | 220 ms | `compression_tool` 354 | `xz -dc` **93** |
+| `.lzma` (0.75 MB) | **63 ms** | — | `xz --format=lzma -dc` 87 |
+| `.bz2` | **555 ms** | `bzip2 -dc` 2,002 | `pbzip2 -dc` 1,927 |
+
+- **Every system tool is beaten on every format**, by 1.4–3.6x. Of Homebrew's, `libdeflate-gunzip` and `zstd` are
+  even on text (within 3%) and behind on the 1 GB file; `xz` wins on `.xz` (1.9x and 2.4x): xz 5.x decodes a
+  multi-block file's blocks in parallel (136 MiB resident), where one stream is one task here. Per core we're ahead:
+  the same text as `.lzma` (one block) decodes in 52 ms against xz's 60 (`-t`, no output). Multi-block xz in parallel
+  (its index gives every block's place and size) is the finding to work on, with an unspecialized `Int ==` witness on
+  the xz path (6% of its samples).
+- **bzip2** is twice as fast as `bzip2` on one core already (BytesCompression's decoder); its blocks start at bit
+  boundaries with no index, so a parallel decoder has to find them (as `lbzip2` does): the other finding.
+- **No allocation per piece or chunk**: mallocs per extraction are 128–131 at 8 and at 32 MiB in every format
+  (`CompressedFile-*` rows, thresholds in `Thresholds/`, ±4). The copy from the decoder's chunk into a pool buffer
+  stays (measured inside these times: gzip's 1 GB at 1.3 GB/s end to end).
+
+| `CompressedFile-…` (8 → 32 MiB, mixed) | gz | zst | xz | bz2 |
+|---|---:|---:|---:|---:|
+| Wall time | 3.7 → 14 ms | 4.4 → 17 ms | 21 → 78 ms | 112 → 445 ms |
+| Instructions | 33 → 136 M | 56 → 225 M | 204 → 748 M | 782 → 3,120 M |
+| Mallocs | 130 → 130 | 130 → 131 | 129 → 129 | 128 → 128 |
+
 ## 2026-11-25: buffer leases and the standard library's `Continuation` (baselines `async-before` → `async-after`, M1 Max)
 
 Open items 6 and 26 (`Writeups/Async-Leases-Plan-2026-11-25.md`): a `DecodedBlock` is noncopyable and holds its buffer

@@ -37,6 +37,9 @@ public enum AEAError: Error, Sendable, Equatable, CustomStringConvertible {
     /// A `pbz` block (an `.aar`'s, a `.xip`'s content's, or one of a `pbz` stream inside an archive's segments) didn't
     /// decompress to its recorded size: the decoder's error, as for ``decompressionFailed(segment:_:)``.
     case blockDecompressionFailed(block: Int, BytesError)
+    /// A compressed stream around an archive (a `.cpgz`'s gzip, a `.tar.xz`'s xz) or a single compressed file didn't
+    /// decompress: the decoder's error, and how far the decoded bytes had got (in blocks of the walker's size).
+    case streamDecompressionFailed(block: Int, BytesError)
     /// The segment compression isn't one this reader decodes.
     case unsupportedCompression(UInt8)
     /// The Apple Archive stream inside is malformed.
@@ -67,8 +70,11 @@ public enum AEAError: Error, Sendable, Equatable, CustomStringConvertible {
             "block \(block) uses a feature of its compression this reader doesn't support"
         case let .decompressionFailed(segment, why): "segment \(segment) failed to decompress: \(why)"
         case let .blockDecompressionFailed(block, why): "block \(block) failed to decompress: \(why)"
+        case .streamDecompressionFailed(_, .unsupported): "the compressed stream uses a feature this reader doesn't support"
+        case let .streamDecompressionFailed(_, why): "the compressed stream failed to decompress: \(why)"
         case let .unsupportedCompression(byte): "unsupported segment compression '\(Unicode.Scalar(byte))'"
-        case let .invalidArchive(why): "invalid Apple Archive stream: \(why)"
+        // (The reason names the format: an Apple Archive's, a tar's, or a cpio's.)
+        case let .invalidArchive(why): "invalid archive: \(why)"
         case let .unsafePath(path): "unsafe path: \(path)"
         case let .disk(error): error.description
         case .cancelled: "cancelled"
@@ -106,6 +112,7 @@ extension AEAError: BlockDecodingFailure {
         case .cancelled: self = .cancelled
         case let .decoding(error, block, .indexed): self = .decompressionFailed(segment: block, error)
         case let .decoding(error, block, .pbz), let .decoding(error, block, .slice): self = .blockDecompressionFailed(block: block, error)
+        case let .decoding(error, block, .stream): self = .streamDecompressionFailed(block: block, error)
         case .notCompressed: self = .unsupportedCompression(AppleArchiveCompression.none.rawValue)
         case let .framing(error): self = .invalidArchive(error.description)
         }

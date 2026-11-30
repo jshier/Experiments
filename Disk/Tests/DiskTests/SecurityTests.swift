@@ -165,6 +165,124 @@ import Testing
         }
     }
 
+    /// Links checked one at a time stayed inside, but chains left: `a/b -> ..` and `a/escape -> b/..` each climb no
+    /// higher than the destination alone, and `out/a/escape` was out's parent; a link already in the destination
+    /// (`pre -> ..`) did the same for `x -> pre`. Each target is now followed through the links it meets, those of the
+    /// directory (the synchronous calls) and, in an extraction, the whole plan's, in whichever order they come.
+    @Test func symbolicLinkChainsStayWithinTheDestination() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var options = DestinationOptions()
+        options.symbolicLinks = .withinDestination
+        let out = directory.filePath("out")
+        let destination = try Destination(out, options: options)
+        defer { destination.close() }
+        try withPath("a/b") { try destination.makeSymbolicLink($0, to: Array("..".utf8).span.bytes) }
+        #expect(throws: DiskError.self) { try withPath("a/escape") { try destination.makeSymbolicLink($0, to: Array("b/..".utf8).span.bytes) } }
+        #expect(symlink("..", out.string + "/pre") == 0)
+        #expect(throws: DiskError.self) { try withPath("x") { try destination.makeSymbolicLink($0, to: Array("pre/y".utf8).span.bytes) } }
+        // A chain that stays: `c/d -> ../a/b/f` is `a/b/f`, and `a/b` is the destination.
+        try withPath("c/d") { try destination.makeSymbolicLink($0, to: Array("../a/b/f".utf8).span.bytes) }
+
+        // An extraction, the escaping link planned first (`b` isn't a link yet), names folded (`A/b` is `a/b` on a
+        // case-insensitive volume), and a hard link to a link at another depth (`l2` names `a/b/l`'s target from the
+        // top: two levels above it).
+        for stops in [false, true] {
+            let tree = directory.filePath("tree-\(stops)")
+            let planned = try Destination(tree, options: options)
+            defer { planned.close() }
+            var settings = ExtractionSettings()
+            settings.stopsOnFirstFailure = stops
+            let links: [(String, String)] = [("a/escape", "b/.."), ("A/b", ".."), ("a/c/l", "../../x"), ("a/ok", "b/a/c")]
+            let caseSensitive = planned.isCaseSensitive
+            do throws(ExtractionError<DiskError, DecodingFailure>) {
+                let report = try await Extraction.run(into: planned, source: ArraySource([]), settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                    for (path, target) in links {
+                        try withPath(path) { path throws(DiskError) in _ = try planner.symbolicLink(path, target: Array(target.utf8).span.bytes) }
+                    }
+                    try withPath("l2") { link throws(DiskError) in
+                        try withPath("a/c/l") { target throws(DiskError) in try planner.hardLink(link, toPath: target) }
+                    }
+                }
+                #expect(!stops)
+                let refused = Set(report.failures.map(\.path))
+                #expect(refused == (caseSensitive ? ["l2"] : ["a/escape", "l2"]), "\(refused)")
+                #expect(report.symbolicLinks == (caseSensitive ? 4 : 3) && report.hardLinks == 0)
+            } catch {
+                #expect(stops, "\(error)")
+                if case let .disk(disk) = error, case .refused = disk {} else { Issue.record("\(error)") }
+            }
+            // Nothing in the tree resolves outside it.
+            let root = try #require(realpath(tree.string, nil))
+            defer { free(root) }
+            let prefix = String(cString: root) + "/"
+            for name in ["a/escape", "l2", "a/ok", "a/c/l"] {
+                guard let resolved = realpath(tree.string + "/" + name, nil) else { continue }
+                defer { free(resolved) }
+                #expect(String(cString: resolved).hasPrefix(prefix) || String(cString: resolved) == String(cString: root), "\(name)")
+            }
+        }
+    }
+
+    /// The passes after the writers reopen deferred files by path. Another user who can write the directory can unlink
+    /// one once its writer is done and link a file of the user's there instead (`O_NOFOLLOW_ANY` doesn't stop a hard
+    /// link): the archive's mode and attributes landed on that file (0o600 became 0o666, with `user.planted`). Each
+    /// file the passes reopen is checked against what its writer made (device and inode), and one with more names than
+    /// planned is refused too (attachments by path to a file its writer didn't record). A deferred file the writer
+    /// skipped (`.skip`, something kept there) isn't the extraction's either: left alone.
+    @Test func deferredMetadataLandsOnlyOnWhatWasWritten() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var blob = ExtendedAttributeBlob()
+        blob.append(name: "user.planted", value: Array("archive's".utf8).span.bytes)
+        for byPath in [false, true] {
+            let original = directory.path("victim-\(byPath).txt").path(percentEncoded: false)
+            FileManager.default.createFile(atPath: original, contents: Data("secret".utf8))
+            #expect(chmod(original, 0o600) == 0)
+            var options = DestinationOptions()
+            options.permissions = .exact
+            let out = directory.filePath("out-\(byPath)")
+            let destination = try Destination(out, options: options)
+            defer { destination.close() }
+            // The swap, as soon as the writer has made the file (it finishes it through its descriptor). A deferred
+            // file's victim keeps one name (its own unlinked too: only the identity tells); attachments by path, whose
+            // file's writer recorded nothing, see the second name.
+            let source = SwappingSource([1, 2, 3], path: out.string + "/f", victim: original, movesVictim: !byPath)
+            let victim = byPath ? original : out.string + "/f"
+            var settings = ExtractionSettings()
+            settings.stopsOnFirstFailure = false
+            let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<SwappingSource>) throws(DiskError) in
+                let token = try await planFile(&planner, "f", index: 0, size: 3, metadata: EntryMetadata(mode: 0o666), attachments: !byPath)
+                if byPath {
+                    try withPath("f") { path throws(DiskError) in
+                        try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
+                    }
+                } else {
+                    try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
+                }
+            }
+            #expect(report.failures.map(\.path) == ["f"], "by path: \(byPath)")
+            var info = Darwin.stat()
+            #expect(lstat(victim, &info) == 0 && info.st_mode & 0o7777 == 0o600, "by path: \(byPath)")
+            #expect(extendedAttribute("user.planted", of: victim) == nil, "by path: \(byPath)")
+        }
+        // `.skip`: the file there is the user's.
+        var options = DestinationOptions()
+        options.existingItems = .skip
+        let kept = directory.filePath("kept")
+        let destination = try Destination(kept, options: options)
+        defer { destination.close() }
+        FileManager.default.createFile(atPath: kept.string + "/f", contents: Data([9]))
+        #expect(chmod(kept.string + "/f", 0o600) == 0)
+        try await Extraction.run(into: destination, source: ArraySource([[1, 2, 3]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            let token = try await planFile(&planner, "f", index: 0, size: 3, metadata: EntryMetadata(mode: 0o644), attachments: true)
+            try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
+        }
+        var info = Darwin.stat()
+        #expect(lstat(kept.string + "/f", &info) == 0 && info.st_mode & 0o7777 == 0o600)
+        #expect(extendedAttribute("user.planted", of: kept.string + "/f") == nil)
+    }
+
     /// Devices are refused unless allowed (and then made only by root).
     @Test func refusesDevices() async throws {
         let directory = try TemporaryDirectory()
@@ -182,7 +300,7 @@ import Testing
         let allowed = try Destination(directory.filePath("allowed"), options: options)
         defer { allowed.close() }
         let made = try withPath("null") { try allowed.makeSpecialFile($0, .characterDevice(0x0300_0002)) }
-        #expect(made == (geteuid() == 0))
+        #expect(made == (geteuid() == 0 ? .made : .skipped))
     }
 
     /// Concurrent extractions never change the process's umask (it's read with `getumask()`, never set).
@@ -203,4 +321,37 @@ import Testing
         #expect(getumask() == mask)
         #expect(try readItem(at: directory.path("out3/f7")).mode == 0o666 & ~UInt16(mask))
     }
+}
+
+/// One file's contents, after which it plays another user: the file just written is unlinked and a hard link to
+/// `victim` put at its path (its writer still finishes the file it made, through its descriptor).
+final class SwappingSource: ContentSource, @unchecked Sendable {
+    // Unchecked: immutable after `init`.
+    let bytes: [UInt8]
+    let path: String
+    let victim: String
+    /// The victim's own name unlinked after: it has one name, at `path`.
+    let movesVictim: Bool
+
+    init(_ bytes: [UInt8], path: String, victim: String, movesVictim: Bool = false) {
+        self.bytes = bytes
+        self.path = path
+        self.victim = victim
+        self.movesVictim = movesVictim
+    }
+
+    func write(_ contents: Int, to output: inout FileOutput) async throws(EntryError<Never>) {
+        let bytes = bytes
+        do throws(DiskError) {
+            let span = bytes.span.bytes
+            try await output.write(span)
+        } catch {
+            throw .disk(error)
+        }
+        _ = unlink(path)
+        _ = link(victim, path)
+        if movesVictim { _ = unlink(victim) }
+    }
+
+    func release(_ contents: Int) {}
 }

@@ -141,13 +141,14 @@ private let largeFixtures = [
         defer { temporary.remove() }
         let directory = temporary.url
         var adjusted: [String] = []
-        var options = ZipExtractionOptions()
-        options.onEvent = { event in
+        let observer = ZipExtractionObserver(onEvent: { event in
             if case let .pathAdjusted(_, path) = event { adjusted.append(path.string) }
-        }
-        try await fixture("unsafe-paths.zip").extract(to: FilePath(directory.path), options: options)
+        })
+        let summary = try await fixture("unsafe-paths.zip").extract(to: FilePath(directory.path), observer: observer)
 
         #expect(adjusted == ["abs/root.txt", "escape.txt", "a/b/inner.txt"])
+        // The summary carries Disk's report: what was made.
+        #expect(summary.failures.isEmpty && summary.report.files == 4 && summary.report.fileBytes > 0, "\(summary.report.files)")
         #expect(try contents(directory.appending(path: "abs/root.txt")) == "absolute\n")
         #expect(try contents(directory.appending(path: "escape.txt")) == "escape\n")
         #expect(try contents(directory.appending(path: "a/b/inner.txt")) == "inner\n")
@@ -162,8 +163,8 @@ private let largeFixtures = [
             var options = ZipExtractionOptions()
             options.overwrite = policy
             var skipped = 0
-            options.onEvent = { if case .skipped = $0 { skipped += 1 } }
-            try await fixture("duplicates.zip").extract(to: FilePath(directory.path), options: options)
+            let observer = ZipExtractionObserver(onEvent: { if case .skipped = $0 { skipped += 1 } })
+            try await fixture("duplicates.zip").extract(to: FilePath(directory.path), options: options, observer: observer)
             #expect(try contents(directory.appending(path: "same.txt")) == expected)
             #expect(skipped == (expected == "first\n" ? 2 : 0))
         }
@@ -199,7 +200,7 @@ private let largeFixtures = [
             for archive in archives {
                 try await extractor.add(archive)
             }
-        }
+        }.failures
         #expect(failures.isEmpty, "\(failures)")
         // bzip2.zip and xz.zip both hold sample.txt: the later archive's is kept.
         #expect(try Data(contentsOf: directory.appending(path: "sample.txt")).count == 300_000)
@@ -220,7 +221,7 @@ private let largeFixtures = [
             for (name, archive) in archives {
                 _ = try await extractor.add(archive, into: FilePath(name), options: options)
             }
-        }
+        }.failures
         #expect(failures.isEmpty, "\(failures)")
         // Beyond the CRC-32s: the texts the fixtures share (`largeFixtures`) compared.
         let stored = try Data(contentsOf: directory.appending(path: "large-zipcrypto-stored.zip/large.txt"))
@@ -247,7 +248,7 @@ private let largeFixtures = [
             try await extractor.add(ppmd, into: "ppmd")
             try await extractor.add(crypto, into: "crypto")
             try await extractor.add(bzip2, into: "bzip2")
-        }
+        }.failures
         #expect(failures.count == 2)
         #expect(failures.map(\.error) == [
             .unsupportedMethod(98, ppmd.entries[0].path), .passwordRequired(crypto.entries[0].path),
@@ -284,7 +285,7 @@ private let largeFixtures = [
         let collected = directory.appending(path: "collected")
         let failures = try await ZipExtractor.extract(into: FilePath(collected.path)) { extractor async throws(ZipError) in
             try await extractor.add(ZipArchive(url: damaged))
-        }
+        }.failures
         #expect(failures.count == 1)
         if case .crcMismatch("small.txt", _, _)? = failures.first?.error {} else { Issue.record("\(failures)") }
         #expect(!FileManager.default.fileExists(atPath: collected.appending(path: "small.txt").path))
@@ -387,7 +388,7 @@ private let largeFixtures = [
         let pooledDestination = try Destination(FilePath(pooled.path), options: destinationOptions)
         let failures = try await ZipExtractor.extract(into: pooledDestination) { extractor async throws(ZipError) in
             try await extractor.add(archive, into: "x/y")
-        }
+        }.failures
         pooledDestination.close()
         #expect(failures.isEmpty)
         for (root, prefix) in [(single, ""), (pooled, "x/y/")] {

@@ -1,4 +1,5 @@
 import Bytes
+import BytesCrypto
 import BytesTestSupport
 import Foundation
 import NativeAEA
@@ -191,7 +192,7 @@ import Testing
         #expect(throws: AEAError.self) { _ = try AEAArchive(url: url) }
         let wrong: AEADecryptionKey = switch profile {
         case 1: .symmetric([UInt8](repeating: 1, count: 32))
-        case 3: .recipientPrivateKey(Array(testBytes(32, seed: 9, compressible: false)))
+        case 3: .recipientPrivateKey(SecretBytes(copying: Array(testBytes(32, seed: 9, compressible: false)).span.bytes))
         default: .password(Array("wrong".utf8))
         }
         if profile == 3 {

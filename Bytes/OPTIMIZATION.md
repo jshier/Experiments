@@ -2,39 +2,46 @@
 
 Binary formats (network packets, archives, compressed streams, encrypted records) are a good test of a language's
 performance story. The data is dense, the work per byte is small, and the program spends nearly all its time in a few
-loops. This document explains how those loops were made fast in Swift: what the CPU does with them, what the Swift
-compiler turns them into, which library APIs keep them cheap, and which techniques came out of measuring each change.
-<!-- src: general framing; scope per BRIEF.md -->
+loops. This document explains how those loops were made fast in Swift: which library APIs keep them cheap and what each
+replaces, which techniques came out of measuring each change, how the codecs and projects use them, what concurrency
+costs, and which Swift features would make the code faster and safer still. How the CPU runs the code and how the
+Swift compiler produces it are the subject of the companion document, [FOUNDATIONS.md](FOUNDATIONS.md); this one links
+to it wherever a mechanism needs explaining.
+<!-- src: general framing; Bytes/OPTIMIZATION.md (2026-11-27) intro, split 2026-11-27 -->
 
 **What Bytes is.** Bytes is a Swift package for parsing and writing binary data. At its core are reading and writing
 cursors (`BytesReader`, `BytesWriter`) over borrowed memory, with fields from 1 bit to 16 bytes, named bit fields, and
-macros that generate a format's parsers from a declaration. Around that core are modules for checksums, Base64,
-compression (DEFLATE, zlib, gzip, Brotli, Zstandard, LZMA/xz, bzip2, and Apple's LZFSE family), cryptography (AES-GCM,
-ChaCha20-Poly1305, the SHA family, P-256/P-384, RSA verification, TLS 1.3 records), async pipelines, and Foundation
-conversions.
-<!-- src: AGENTS.md "Repository" table, Bytes row; Bytes/OPTIMIZATION.md (old) intro, module list -->
+macros that generate a format's parsers from a declaration. Around that core are modules for checksums, SIMD scanning,
+buffers, Base64, async pipelines, Foundation conversions, and cryptography (`BytesCrypto`: AES-GCM, ChaCha20-Poly1305,
+the SHA family, key derivation, P-256/P-384, HPKE, RSA verification, X.509, TLS 1.3 records). The codecs live in their
+own package, **BytesCompression**: DEFLATE, zlib, gzip, Brotli, Zstandard (decoding, and encoding at levels 1–4),
+LZMA/LZMA2/xz, bzip2, Unix `.Z`, LZ4 frames, and Apple's LZFSE family, with streaming, chunked, and parallel decoders.
+<!-- src: AGENTS.md "Repository" table, rows Bytes and BytesCompression; PACKAGES.md -->
 
 **The projects built on it.** Each is its own Swift package and each exercises a different kind of workload:
 
 | Project | What it does | What it stresses |
 |---|---|---|
 | MQTT | MQTT 5 packets: zero-copy frames, per-type parse and write | Small records, many fields, enum dispatch |
-| NativeZipArchive | ZIP (stored, DEFLATE, Deflate64, bzip2, LZMA, xz, Zstandard, every one decoded by Bytes' streaming decoders; ZipCrypto and WinZip AES), `nunzip` | File-system limits, parallel extraction, DEFLATE |
-| NativeAEA | Apple Encrypted Archives, Apple Archives, Xcode's `.xip` | Decode pipelines, crypto, APFS behavior |
-| Disk | Writing extracted trees, shared by NativeAEA and NativeZipArchive: contained creation, staging and publishing as Archive Utility does, APFS compression, metadata in one call, progress | The file system's limits, matching an Apple tool item by item |
-| Nunarchiver | A macOS app replacing Archive Utility for `.zip`, `.aea`, `.aar`, `.xip`, built on the three packages above | The app's own traps: background quality of service, coverage counters |
 | SocketStream | MQTT over sockets, optionally compressed and encrypted | Concurrency, executors, buffers |
-| BinaryParsingComparison | Bytes against swift-binary-parsing on the same formats | Honest comparison of two designs |
 | HTTPBytes | HTTP/1.1, HTTP/2, and HTTP/3 framing, HPACK and QPACK, Structured Field Values, content codings | Branch-bound scanning of short lines, tables and hash chains, allocation gates, differential testing |
+| NativeZipArchive | ZIP (every method, decoded by BytesCompression's streaming decoders; ZipCrypto and WinZip AES), `nunzip` | File-system limits, parallel extraction, DEFLATE |
+| NativeAEA | Apple Encrypted Archives, Apple Archives, Xcode's `.xip`, tar and cpio (plain or compressed), single compressed files | Decode pipelines, crypto, APFS behavior |
+| Native7z | 7z extraction: every coder 7-Zip writes, AES, folders in parallel | Many coders and filters, parallel folders |
+| NativeMacEncodings | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble | Small formats, resource forks and Finder info |
+| Disk | Writing extracted trees for all of the above: contained creation, staging and publishing as Archive Utility does, APFS compression, metadata in one call, progress | The file system's limits, matching an Apple tool item by item |
+| NativeArchives | The archive layer over every format: one `Archive` type, credentials, errors; `nunarchive` and `nunzip` | One interface over many formats |
+| Nunarchiver | A macOS app replacing Archive Utility, on NativeArchives | The app's own traps: background quality of service, coverage counters |
+| BinaryParsingComparison | Bytes against swift-binary-parsing on the same formats | Honest comparison of two designs |
 
-<!-- src: AGENTS.md "Repository" table, rows MQTT, SocketStream, NativeZipArchive, NativeAEA, Disk, Nunarchiver, BinaryParsingComparison -->
-<!-- src: AGENTS.md "Repository" table, HTTPBytes row; HTTPBytes/WRITEUP.md "What's in the package" -->
+<!-- src: AGENTS.md "Repository" table, rows MQTT, SocketStream, HTTPBytes, NativeZipArchive, NativeAEA, Native7z, NativeMacEncodings, Disk, NativeArchives, Nunarchiver, BinaryParsingComparison; HTTPBytes/WRITEUP.md "What's in the package" -->
 
-**Headline results.** Every figure is on the machine described below, release builds, medians:
+**Headline results.** Every figure is on the machine its source names, release builds, medians:
 
 - Base64 encoding reaches 20.4 GB/s at 1 MB (21.5 in the earlier `d2-final` run, with the same instruction count), near
-  a C kernel that uses `ld3` and `st4` (ARM's deinterleaving load and interleaving store, [Part I](#part-i-foundations))
-  directly, which reached 23.1 GB/s in that earlier run.
+  a C kernel that uses `ld3` and `st4` (ARM's deinterleaving load and interleaving store, [FOUNDATIONS.md, section
+  2.3](FOUNDATIONS.md#23-structure-loads-and-stores-ld1-ld3-ld4-st3-st4)) directly, which reached 23.1 GB/s in that
+  earlier run.
   <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): row "Encode 1 MB: Bytes (BytesReader → BytesWriter)", 205,695 ns for 4 MiB, 2,799,615 instructions; Bytes/Benchmarks/RESULTS-base64.md "Encoding" table (M3 Ultra column, d2-final: 21.5 GB/s at 1 MB) and "The ceiling: a C kernel with ld3 and st4" (23.1 GB/s; same-design C 21.8) -->
 - CRC-32 uses ARM's carry-less multiply and CRC instructions: 1 MB in 15.3 µs (69 GB/s; 77 GB/s on 32 MB in the probe)
   against zlib's 25.2 µs, and 2.3x zlib at 64 bytes.
@@ -42,9 +49,9 @@ conversions.
 - The Zstandard decoder is faster than libzstd on every Silesia input and level: 1.13–1.50x for one call, with 8–22%
   fewer instructions.
   <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Zstd decode L1/L3/L19 {dickens, mozilla, samba, x-ray, xml}: Bytes" against ": libzstd" (time 1.127 x-ray L1 to 1.503 x-ray L19; instructions 0.782 x-ray L1 to 0.918) -->
-- The Zstandard encoder, levels 1 to 4, makes libzstd's frames byte for byte (it was ported decision for decision, and libzstd's
-  output was the test oracle), in −14% to +5.4% of libzstd's cycles on every one-call row, and with no allocations once its
-  tables exist.
+- The Zstandard encoder, levels 1 to 4, makes libzstd's frames byte for byte (it was ported decision for decision, and
+  libzstd's output was the test oracle), in −14% to +5.4% of libzstd's cycles on every one-call row, and with no
+  allocations once its tables exist.
   <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-23, Zstandard encoding" (frames libzstd 1.5.7's byte for byte; cycles −14% to +5.4% of libzstd's on every one-call row; zero mallocs with a reused encoder); Bytes/Benchmarks/RESULTS-zstd-encoder.md "Targets" -->
 - ChaCha20-Poly1305 seals 1 MB at 2.37 GB/s (Poly1305's work interleaved into ChaCha20's rounds, −40% time), 2.80x
   CryptoKit's `ChaChaPoly` in the `m3-final` run. AES-128-GCM seals 1 MB at 9.0 GB/s (CryptoKit, on the same run, 9.6).
@@ -54,52 +61,54 @@ conversions.
 - Parsing MQTT PUBLISH packets as views of the input, not copies, is 8.6x faster on one core than conventional parsing
   into `[UInt8]` and `String`, and 18.6x on all cores.
   <!-- src: MQTT/Benchmarks/RESULTS.md 2026-11-19 "The views against the conventional code" (M3, d2-final's code: 8.6x one core, 18.6x all cores; supersedes the older 5.5x) -->
-- HTTPBytes (HTTP framing in Swift, on the M1 Max) parses 401 real request heads in 35 µs: 2.6x picohttpparser and llhttp
-  (92 and 89 µs) and level with cursed-http, a C parser built on the same design (38 µs). Its HPACK encoder is 16x NIOHPACK's
-  (89 against 1,422 µs) and 2.7x cursed-http's, its QPACK encoder 7x ls-qpack's (and, since round 2, as small as
-  ls-qpack's output: 53,137 bytes against 53,087 for 383 responses), it parses an HTTP date in 13 ns against Foundation's 457, and every per-message path
-  allocates nothing.
-  <!-- src: HTTPBytes/Benchmarks baseline final-1, "Time (wall clock)" rows "HTTP/1 request heads (401 requests, 232 KB)" (HTTPBytes 35, picohttpparser 92, llhttp 89, cursed-http 38), "HPACK encode (401 requests)" (HTTPBytes 89, cursed-http 244, NIOHPACK 1,422), "QPACK encode (401 requests, 4,096 table)" (107 against ls-qpack 751); ratios 92/35 = 2.6, 1,422/89 = 16, 244/89 = 2.7, 751/107 = 7.0; the zero-malloc gates: every `Allocations:` row of final-1 but Body_chunked_gzip (see Part III section 12) -->
+- HTTPBytes (on the M1 Max) parses 401 real request heads in 35 µs: 2.6x picohttpparser and llhttp (92 and 89 µs) and
+  level with cursed-http, a C parser built on the same design (38 µs). Its HPACK encoder is 16x NIOHPACK's (89 against
+  1,422 µs) and 2.7x cursed-http's, its QPACK encoder 7x ls-qpack's (and as small as ls-qpack's output: 53,137 bytes
+  against 53,087 for 383 responses), it parses an HTTP date in 13 ns against Foundation's 457, and every per-message
+  path allocates nothing.
+  <!-- src: HTTPBytes/Benchmarks baseline final-1, "Time (wall clock)" rows "HTTP/1 request heads (401 requests, 232 KB)" (HTTPBytes 35, picohttpparser 92, llhttp 89, cursed-http 38), "HPACK encode (401 requests)" (HTTPBytes 89, cursed-http 244, NIOHPACK 1,422), "QPACK encode (401 requests, 4,096 table)" (107 against ls-qpack 751); ratios 92/35 = 2.6, 1,422/89 = 16, 244/89 = 2.7, 751/107 = 7.0; the zero-malloc gates: every `Allocations:` row of final-1 but Body_chunked_gzip -->
   <!-- src: HTTPBytes/RESULTS.md "QPACK encoder: draining, Duplicate, names alone" (383 responses, 4,096 table, acknowledged at once: 53,137 B against ls-qpack's 53,087) and "round 2, dates and field values" (13 ns per date; Foundation 457 ns) -->
+- Archive extraction through `nunarchive` (on the M1 Max, idle) beats every system tool and every Homebrew tool on every
+  format measured: a 1 GB multi-block `.xz` in 277 ms against `xz -T0`'s 963, a 1 GB `.bz2` in 1.95 s against
+  `pbzip2`'s 29.4, a pzstd-made `.zst` in 189 ms against `pzstd`'s 242, a 7z corpus in 1.05 s against `7zz`'s 2.22, a
+  many-file `.tar.xz` in 1.05 s against GNU tar's 3.2, and a `.cpgz` in 1.02 s against `ditto`'s 11.6.
+  <!-- src: Writeups/Archives-Plan-2026-11-27.md "Step 6's timings" (single files, 7z, tar, cpio tables); NativeAEA/RESULTS.md "2026-11-27, later: tar, cpio, parallel decoding, the review" -->
 
-**How to read this document.** It is organized by concept rather than by chronology. Each technique follows the
-same shape: the problem, why the CPU or compiler behaves that way, the technique, a small example, the measured effect,
-and when not to use it. Terms are **bold** where they are defined and collected in the [Glossary](#glossary), an
-appendix at the end.
-Every number is followed by an HTML comment naming its source in the repository; the comments are invisible when the
-Markdown is rendered. Assembly listings come from release builds of the library and from small probe programs, so they
-can differ slightly from the current code.
-<!-- src: BRIEF.md "Audience and voice"; Part I "A note on the listings" -->
+**How to read this document.** It is organized by concept rather than by chronology. Each technique follows the same
+shape: the problem, why the CPU or compiler behaves that way, the technique, a small example, the measured effect, and
+when not to use it. Each Bytes API comes with the plain Swift it replaces and the algorithm inside it. Terms are
+**bold** where they are defined and collected in the [Glossary](#glossary); processor and compiler terms are defined in
+[FOUNDATIONS.md](FOUNDATIONS.md#glossary). Every number is followed by an HTML comment naming its source in the
+repository; the comments are invisible when the Markdown is rendered (the online page shows them on request). The
+online page draws the figures marked in the text as interactive diagrams; in the Markdown each has a text version, a
+table or a diagram, in its place.
+<!-- src: Bytes/OPTIMIZATION.md (2026-11-27) "How to read this document" -->
 
-[Part I](#part-i-foundations) builds the vocabulary: CPUs, SIMD, assembly, the Swift compiler, and measurement. [Part II](#part-ii-the-bytes-toolkit-bottom-up) walks through the
-library's APIs from the bottom up. [Part III](#part-iii-techniques-by-problem) is organized by problem and technique, with examples from the codecs, the
-crypto, and the consumer projects. [Part IV](#part-iv-concurrency-and-further-reading) covers Swift concurrency for performance, SocketStream's prototypes, known
-compiler limitations, and further reading.
+[Part I](#part-i-the-bytes-toolkit-bottom-up) walks through the library's APIs from the bottom up.
+[Part II](#part-ii-techniques-by-problem) is organized by problem and technique, with the codecs, the crypto, the
+projects, and the HTTPBytes case study. [Part III](#part-iii-concurrency) covers Swift concurrency for performance and
+what the projects learned from it. [Part IV](#part-iv-swift-features-for-performance-and-safety) lists the Swift features
+this code needs and the ones it already gained from. [Part V](#part-v-further-reading) collects further reading.
 
-**The machine and the measurements.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24
+**The machines and the measurements.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24
 performance and 8 efficiency cores, about 4.05 GHz maximum performance-core clock, 256 GB of LPDDR5-6400), macOS 27.2.1,
-Xcode 27.3, Swift 6.4.2 and, for the later measurements (all of the 2026-11-20 ones), 6.4.4, release builds. A second machine, an Apple M1 Max
-(8 performance and 2 efficiency cores, about 3.23 GHz), is used where a section says so; the work of 2026-11-22 (every
-zip method decoded in Swift, the decoder cleanups, the second cleanup pass) was measured on it, in interleaved rounds on an otherwise idle machine, and its
-rows are labeled "M1 Max" and are not comparable with the M3 Ultra's. The HTTPBytes case study (Part III, [section 12](#12-case-study-httpbytes)) was
-measured entirely on the M1 Max, against references run on it in the same session, as was the Zstandard encoder's
-comparison with libzstd (Part III, [section 8](#zstandard-encoding)).
-<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md header (M1 Max);  HTTPBytes/RESULTS.md header (M1 Max, 8 performance and 2 efficiency cores, macOS 27.2, Swift 6.4 / Xcode 27.3); HTTPBytes/WRITEUP.md header -->
-<!-- src: Bytes/Benchmarks/RESULTS.md "Streaming decoders for NativeZip (2026-11-22, M1 Max; …)", "Cleanups after the unification (2026-11-22, M1 Max; …)", "The second cleanup pass (2026-11-22, late, M1 Max; …)"; NativeZipArchive/Benchmarks/RESULTS.md step17 ("Measured on the M1 Max (not comparable with the M3 Ultra rows above)"); Bytes/Benchmarks/RESULTS.md lines 14-26 (machine table; "Xcode 27.3's Swift 6.4.4"); "2026-11-20, M3 Ultra" (macOS 27.2.1, Xcode 27.3, Swift 6.4.4); Tools/probes/results/M3-Ultra-2026-11-20/machine.tsv; Bytes/OPTIMIZATION.md (old) intro ("Swift 6.4.2 (Xcode 27.3; 6.4.4 for the 2026-11-17 and later measurements)") -->
-Timings are medians from [package-benchmark](https://github.com/ordo-one/package-benchmark). "GB/s" is bytes processed
-per second, and "x% faster" means x% less time unless it says "throughput". Where a number was taken while other jobs
-loaded the machine, the text says so, and the claim rests on instruction counts, which do not depend on load.
-<!-- src: Bytes/OPTIMIZATION.md (old) intro, paragraph "All numbers are from one machine"; AGENTS.md "Parallel agents" -->
+Xcode 27.3, Swift 6.4.2 and, for the later measurements (all of the 2026-11-20 ones), 6.4.4, release builds. A second
+machine, an Apple M1 Max (8 performance and 2 efficiency cores, about 3.23 GHz), is used where a section says so: the work
+from 2026-11-22 on (every zip method decoded in Swift, the decoder cleanups, the archive formats and their extraction)
+was measured on it, in interleaved rounds on an otherwise idle machine, and its rows are labeled "M1 Max" and are not
+comparable with the M3 Ultra's. The HTTPBytes case study (Part II, [section 12](#12-case-study-httpbytes)) and the
+Zstandard encoder's comparison with libzstd (Part II, [section 8](#zstandard-encoding)) were measured entirely on the M1
+Max, against references run in the same session.
+<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md header (M1 Max); HTTPBytes/RESULTS.md header (M1 Max, 8 performance and 2 efficiency cores, macOS 27.2, Swift 6.4 / Xcode 27.3); Bytes/Benchmarks/RESULTS.md lines 14-26 (machine table); "2026-11-20, M3 Ultra" (macOS 27.2.1, Xcode 27.3, Swift 6.4.4); Writeups/Archives-Plan-2026-11-27.md (M1 Max, idle) -->
+Timings are medians from [package-benchmark](https://github.com/ordo-one/package-benchmark) or means from
+[hyperfine](https://github.com/sharkdp/hyperfine) for whole tools. "GB/s" is bytes processed per second, and "x% faster"
+means x% less time unless it says "throughput". Where a number was taken while other jobs loaded the machine, the text
+says so, and the claim rests on instruction counts, which do not depend on load.
+<!-- src: Bytes/OPTIMIZATION.md (2026-11-27) intro "Timings are medians"; AGENTS.md "Parallel agents"; Writeups/Archives-Plan-2026-11-27.md (hyperfine) -->
 
 ## Contents
 
-- [Part I. Foundations](#part-i-foundations)
-  - [1. How a modern CPU runs your code](#1-how-a-modern-cpu-runs-your-code)
-  - [2. SIMD and NEON](#2-simd-and-neon)
-  - [3. Reading ARM64 assembly](#3-reading-arm64-assembly)
-  - [4. How Swift becomes machine code](#4-how-swift-becomes-machine-code)
-  - [5. Measuring](#5-measuring)
-- [Part II. The Bytes toolkit, bottom-up](#part-ii-the-bytes-toolkit-bottom-up)
+- [Part I. The Bytes toolkit, bottom-up](#part-i-the-bytes-toolkit-bottom-up)
   - [1. Borrowed memory: spans and `InlineArray`](#1-borrowed-memory-spans-and-inlinearray)
   - [2. Byte-sized value types: `Bits`, `Byte2`…`Byte16`, byte order, ASCII tags](#2-byte-sized-value-types-bits-byte2byte16-byte-order-ascii-tags)
   - [3. Cursors: `BytesReader`, `BytesWriter`, and their modes](#3-cursors-bytesreader-byteswriter-and-their-modes)
@@ -115,7 +124,7 @@ loaded the machine, the text says so, and the claim rests on instruction counts,
   - [13. `BytesBase64` and `BytesFoundation`](#13-bytesbase64-and-bytesfoundation)
   - [14. Macros: `@BitFields` and `@BinaryRecord`](#14-macros-bitfields-and-binaryrecord)
   - [15. Builds and traits: optimized, `Portable`, and no-C](#15-builds-and-traits-optimized-portable-and-no-c)
-- [Part III. Techniques, by problem](#part-iii-techniques-by-problem)
+- [Part II. Techniques, by problem](#part-ii-techniques-by-problem)
   - [1. Keep hot state in registers](#1-keep-hot-state-in-registers)
   - [2. Remove the checks the compiler cannot prove away](#2-remove-the-checks-the-compiler-cannot-prove-away)
   - [3. Let LLVM vectorize your loops](#3-let-llvm-vectorize-your-loops)
@@ -129,1333 +138,40 @@ loaded the machine, the text says so, and the claim rests on instruction counts,
   - [11. Techniques in the projects built on Bytes](#11-techniques-in-the-projects-built-on-bytes)
   - [12. Case study: HTTPBytes](#12-case-study-httpbytes)
   - [13. Measuring honestly](#13-measuring-honestly)
-- [Part IV. Concurrency and further reading](#part-iv-concurrency-and-further-reading)
+- [Part III. Concurrency](#part-iii-concurrency)
   - [1. Swift concurrency for performance, from first principles](#1-swift-concurrency-for-performance-from-first-principles)
   - [2. SocketStream: what the PR toolchain's I/O interfaces made possible](#2-socketstream-what-the-pr-toolchains-io-interfaces-made-possible)
   - [3. NativeAEA: from threads to structured concurrency](#3-nativeaea-from-threads-to-structured-concurrency)
   - [4. NativeZipArchive's worker pools and BytesAsync's offload](#4-nativeziparchives-worker-pools-and-bytesasyncs-offload)
   - [5. Limitations and compiler bugs met in concurrency and nearby](#5-limitations-and-compiler-bugs-met-in-concurrency-and-nearby)
-  - [6. Further reading](#6-further-reading)
+- [Part IV. Swift features for performance and safety](#part-iv-swift-features-for-performance-and-safety)
+  - [1. Where each feature stands](#1-where-each-feature-stands)
+  - [2. Features adopted that paid](#2-features-adopted-that-paid)
+  - [3. What the code needs that Swift lacks](#3-what-the-code-needs-that-swift-lacks)
+  - [4. The `unsafe` audit](#4-the-unsafe-audit)
+  - [5. Available now and not yet adopted](#5-available-now-and-not-yet-adopted)
+- [Part V. Further reading](#part-v-further-reading)
+  - [1. Swift Evolution: memory and lifetimes](#1-swift-evolution-memory-and-lifetimes)
+  - [2. Swift Evolution: errors, inlining, and packages](#2-swift-evolution-errors-inlining-and-packages)
+  - [3. Swift Evolution: concurrency](#3-swift-evolution-concurrency)
+  - [4. Swift performance and compiler docs](#4-swift-performance-and-compiler-docs)
+  - [5. Arm and CPU documentation](#5-arm-and-cpu-documentation)
+  - [6. SIMD parsing and text](#6-simd-parsing-and-text)
+  - [7. Compilers and the vectorizer](#7-compilers-and-the-vectorizer)
+  - [8. Formats and algorithms](#8-formats-and-algorithms)
+  - [9. Swift forums and this repository's records](#9-swift-forums-and-this-repositorys-records)
 - [Glossary](#glossary)
 
-## Part I. Foundations
-
-Everything in Parts II–IV rests on a small number of ideas about hardware and compilers. This part introduces them with
-real machine code taken from the repository's own build products, so that later sections can say "this loop became
-`ld3`, `tbl`, `st4`" and mean something specific.
-
-**A note on the listings.** The repository's records (the `RESULTS` files) describe machine code in prose but do not
-contain disassembly. The listings here were made for this document in two ways, and each says which: by running
-`objdump -d --no-show-raw-insn --symbolize-operands` (the flags AGENTS.md recommends) over object files that
-`Tools/loops` had already built in the repository, or by compiling a tiny probe function with Xcode's `swiftc -O`
-(Swift 6.4.4) or `clang -O2` and disassembling it. Probes are labeled as such; what they show is the compiler's output
-for that probe, not a number from the benchmarks.
-<!-- src: AGENTS.md "macOS tools: what's useful for this" (objdump flags); listings produced from Bytes/.build/agent-tools/*.o and scratchpad probes -->
-
-### 1. How a modern CPU runs your code
-
-A handful of hardware facts explain nearly every result in this document. This section covers them in the order a
-program meets them: instructions, registers, memory, and branches.
-
-#### 1.1 Instructions, pipelines, and issue width
-
-A CPU executes **instructions**: small steps such as "add these two registers" or "load 8 bytes from this address". It
-does not run them one at a time. A **pipeline** breaks each instruction into stages (fetch, decode, execute, write
-back), so a new instruction can enter the first stage while earlier ones are in later stages. A **superscalar** core
-goes further: it can start several instructions in the same **cycle** (one tick of the core's clock). An M3 performance
-core can start about 8 instructions per cycle, provided they do not wait on each other, and a cycle at about 4 GHz is
-about 0.25 ns.
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 "Instructions are cheap; waiting is expensive" (about 8 per cycle; cycle ~0.25 ns at ~4 GHz) -->
-
-Inside the core, an instruction is split into smaller **micro-ops**, and some limits are counted in micro-ops rather than
-instructions. A table-lookup instruction that reads four table registers costs more micro-ops than one that reads a
-single register. On an M1 Max core, measured with `Tools/cpu-probe` (small test programs), a `tbl` ([section 2.4](#24-table-lookup-tbl-and-tbx)) with one or two table registers runs 4 per cycle, with
-three registers 2 per cycle, with four registers 1.3 per cycle, and a four-register `tbx` about 0.95 per cycle.
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do: instruction and memory measurements (one P core)" table, re-measured 2026-11-21 (tbl 1-2 regs: 4/cycle; 3: 2.0; 4: 1.33; tbx 4: 0.92-0.97) -->
-
-The core also runs instructions **out of order**: while an earlier instruction waits for its inputs, later ones that do
-not depend on it can run, within a window of a few hundred instructions. This is what lets two independent chains of
-work overlap.
-<!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Out-of-order execution" -->
-
-#### 1.2 Latency, throughput, and dependency chains
-
-Two numbers describe an instruction. Its **latency** is how many cycles pass before its result can be used. Its
-**throughput** is how many of that instruction the core can start per cycle. On the M1 Max, a vector `add` (an add on
-several values at once, [section 2](#2-simd-and-neon)) has 2 cycles of latency and a throughput of 4 per cycle: there are four 128-bit vector
-pipes (the units that execute vector instructions). `udot`, `pmull`, and `aese` have 3 cycles of latency and also run 4
-per cycle, and `aesmc` has 2 cycles at 4 per cycle; an `aese` followed by an `aesmc` on its result fuses into one
-operation, 3 cycles for the pair. Sections [2.8](#28-dot-products-udot) and [2.9](#29-carry-less-multiply-crc-aes-and-sha-instructions) describe these instructions.
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" table, re-measured 2026-11-21 with Tools/cpu-probe (clock 3.21 GHz from a scalar add chain; vector add 2.00 cycles, 4.0/cycle; udot, pmull, aese: 3 / 4; aesmc 2 / 4; aese+aesmc pair 3 / 3.9) -->
-
-Measuring throughput takes enough independent chains to cover the latency: at 4 per cycle and 3 cycles of latency, 12
-instructions must be in flight. The first probe used 8 chains, so every 3-cycle instruction read as 8 ÷ 3 = 2.7 per
-cycle, and `fmla` (4 cycles) as 2; with 16 chains, both run 4 per cycle. The same eight-chain probe on an M3 Ultra also read 2.7, and 4 per cycle with 16.
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" (re-measurement note: 8 chains → 2.7; 16 chains → 4); "2026-11-20, M3 Ultra" (8 and 16 chains) -->
-
-A **dependency chain** is a sequence of instructions where each needs the previous one's result. A chain runs at the
-speed of its links' latencies, however wide the core is. A loop's longest chain is its **critical path**. So two loops
-with the same instruction count can differ 2x in time. The first field-parsing benchmark in this project folded every
-field into `checksum = checksum * 31 + value`: 13 dependent multiplies per record, each waiting about 3 cycles for the
-last. That chain took longer than the parsing itself, so four different parsers all measured 19 µs; a plain sum showed
-the real differences, 10 to 17 µs.
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 and §2 ("measure the code, not the benchmark": 13 dependent multiplies, 19 µs, then 10 to 17 µs) -->
-
-The remedy is **independent chains**: give the core several unrelated pieces of work at once. The ChaCha20 cipher written
-with four blocks in flight was four dependent chains of quarter-rounds (the cipher's basic step), with the vector pipes
-half idle; with eight blocks in flight, sealing 1 MB went from 1.00 to 1.34 GB/s.
-<!-- src: Bytes/Benchmarks/RESULTS.md "ChaCha20-Poly1305 against CryptoKit" ("ChaCha20 eight blocks at a time ... 1.00 → 1.34"); Bytes/IMPROVEMENTS.md (same); AGENTS.md "Vector code needs independent chains" and old OPTIMIZATION.md §10 say +36%, which the recorded 1.00 → 1.34 GB/s doesn't match, so the GB/s are given -->
-
-A loop is **compute-bound** when the core's arithmetic units limit it, and **memory-bound** when memory delivery does.
-A loop that runs as fast from cache as from main memory is compute-bound.
-<!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Compute-bound, memory-bound" -->
-
-#### 1.3 Registers and the register file
-
-A **register** is a storage slot inside the core, and the only place instructions operate on directly. ARM64 has 31
-general-purpose 64-bit registers and 32 vector registers of 128 bits. A value in a register costs nothing to access; a
-value in memory must be loaded and stored around each use. A value must be in memory whenever its address is needed:
-passing it `inout` or calling a non-inlined `mutating` method hands out a pointer, so it lives in memory for the whole
-function, even on paths that never make the call. Moving a register's value to the stack is a **spill**. [Section 4](#4-how-swift-becomes-machine-code) and
-Part III (["Keep hot state in registers"](#1-keep-hot-state-in-registers)) return to this constantly.
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 "Registers are free; memory costs" (31 general-purpose, 32 128-bit vector registers; spill) -->
-
-Registers are scarce, so more work in a loop is not always free. ChaCha20's eight-block loop already uses all 32 vector
-registers. Replacing the rotate-by-8 with a one-instruction `tbl` byte shuffle needed a register for the shuffle's
-table, and the double round grew from 264 to 323 instructions in spills. That change was reverted.
-<!-- src: AGENTS.md "Register pressure beats instruction choice" (264 to 323; reverted) -->
-
-#### 1.4 The memory hierarchy, cache lines, and prefetching
-
-Main memory is far away (100 ns or more), so the CPU keeps recently used data in small fast **caches**. Memory moves in
-fixed-size blocks called **cache lines**: 128 bytes on Apple silicon (64 on most x86 chips). The first level (L1) is
-about 3 cycles away; the second (L2) is shared by a cluster of cores. Measured on the M1 Max by pointer-chasing (each
-load's address comes from the previous load), one pointer per 128-byte line, in random order:
-
-| Working set | Load-to-use latency |
-|---|---|
-| 16–128 KB (L1 data) | 0.93 ns (3 cycles) |
-| 256 KB–2 MB (L2) | 5.5 ns (17.6 cycles) |
-| 4 / 8 MB | 6.3 / 9–10 ns |
-| 16 / 32 MB | 40 / 70 ns (system-level cache, and page walks) |
-| 128–512 MB (DRAM) | 122–125 ns |
-
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" memory table (M1 Max, re-measured 2026-11-21 with Tools/cpu-probe latency) -->
-
-The M3 Ultra's performance-core clusters have 16 MB of L2 shared by 6 cores; the M1 Max's have 12 MB.
-<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "The machines" table, "P-cluster L2" row -->
-
-Sequential reads are fast because the hardware **prefetches**: it detects the pattern and loads lines before the
-program asks. On the M3 Ultra one core reads about 78 GB/s from memory (133 GB/s from L1), and all cores together about
-254 GB/s, reached at 16 threads and flat to 32; the 819 GB/s on the spec sheet is shared with the GPU and Neural Engine,
-and the CPU clusters' links cap at about 31% of it. On the same chip the pointer chase reads 1.0 ns (4 cycles) in L1, 4.4–6.0
-ns (18–24 cycles) in L2, 25–64 ns for 16–64 MB, and 127 ns in DRAM.
-<!-- src: Tools/probes/results/M3-Ultra-2026-11-20/mem-threads.tsv (1 thread 78.5 GB/s, 16 threads 252.2, 24 254.8, 32 253.3 of 819 = 31%), mem-bandwidth.tsv (132.5 GB/s at 32 KB), mem-latency.tsv (L1 0.99–1.00 ns, 3.9–4.0 cycles; L2 4.41–6.03 ns, 17.9–24.4 cycles; 16–64 MB 24.6–64.1 ns; 256 MB 127.0 ns) -->
-
-The M1 Max's table above is its own; the M3 Ultra's L1 is a cycle slower (4 cycles) at a faster clock.
-On the M1 Max one core reads 60 GB/s, two already reach 112 GB/s, and all ten reach 125 GB/s, so beyond two, more cores
-add little for a pure read. Stores are the same from one core (62 GB/s) and lower from all of them (about 104 GB/s).
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" bandwidth paragraph (re-measured 2026-11-21, Tools/cpu-probe bandwidth) -->
-
-Prefetching also explains a negative result. A software prefetch added to CRC-32 on the M1 Max did not help, because the
-fold already ran at the memory rate; a prefetch distance of 8 KB hurt.
-<!-- src: Writeups/M1-Max-vs-M3-Ultra.md; Bytes/OPTIMIZATION.md (old) §15 "What did not help" (software prefetch on CRC-32; a distance of 8 KB hurt) -->
-
-#### 1.5 Branches, prediction, and mispredicts
-
-A **branch** is an instruction that may change which instruction runs next (`if`, a loop's end, a bounds check). The
-core cannot wait to find out which way it goes, so it predicts and runs ahead (**branch prediction**). A wrong guess
-(a **mispredict**) throws away the work done on the wrong path, about 15 cycles. Predictable branches, such as a
-bounds check that always passes, are nearly free; unpredictable ones are not.
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 "Branches are guesses" (~15 cycles) -->
-
-The measured example is the LZMA range decoder, the arithmetic decoder that turns LZMA's compressed bits back into
-symbols. LLVM (the optimizer and code generator inside the Swift compiler, [section 4.1](#41-the-pipeline-sil-then-llvm)) turned `one ? 1 : 0` (the next
-decoded bit) into a branch that mispredicted about half the literal bits. Taking the bit from the arithmetic borrow
-instead, `(UInt64(code) &- UInt64(bound)) >> 63`, removed the branch and cut cycles by 20%. The other branch in that
-loop, the normalization test, predicts well: every branchless form of it was 2–10% slower. Whether arithmetic beats a
-branch depends on how well the branch predicts.
-<!-- src: AGENTS.md "LZMA decoding (the decoder agent)" (one ? 1 : 0; borrow bit cut cycles 20%; normalization branchless forms 2–10% slower) -->
-
-#### 1.6 Stores, forwarding, and why memory-resident values are slow
-
-A **store** writes a register to memory; a later **load** of the same address must get that value. A core can often pass
-the stored value straight to the waiting load (**store-to-load forwarding**) without waiting for the cache, but a value
-that is stored and immediately reloaded still adds latency to the chain that carries it. This is the cost behind
-"keep the cursor in registers": a cursor (Bytes' reader or writer, which tracks a position in the data) kept in memory
-does a store and a load around every field.
-<!-- src: general background (definition); the cost claim is the register-vs-memory argument in Bytes/OPTIMIZATION.md (old) §1 and §5. No repository measurement isolates forwarding itself. -->
-
-Stores are also where the two machines differ most. On the M1 Max, copies of short-distance back-references (a
-decompressor copying bytes it wrote 1–7 positions earlier) are 1.6–1.85x slower than on the M3 at identical instruction counts, and plain stores are 1.85x slower (114
-against 62 GB/s). Partial-width loads that cannot forward from recent stores are a guess at the cause, not a measurement.
-<!-- src: Bytes/OPTIMIZATION.md (old) §15 "What did not help" (1.6–1.85x for the back-references); Bytes/Benchmarks/RESULTS.md "Not done" ("Raw SIMD stores run 62 GB/s on the M1 Max"; M1 Max side) and "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "Write: Raw SIMD store (reference), in cache (4 MB)" 36,639 ns (114 GB/s; was 113 on the M3 in that note), 114/62 = 1.85; forwarding "consistent with ... but no probe was run"); Writeups/M1-Max-vs-M3-Ultra.md "Short copies" ("A guess ... not probed") -->
-
-#### 1.7 Performance cores, efficiency cores, and clocks
-
-Apple's chips have two kinds of cores. **Performance cores (P cores)** are fast and wide; **efficiency cores (E cores)**
-are slower. The M3 Ultra has 24 P and 8 E cores; the M1 Max has 8 P and 2 E. Over 773 Bytes benchmarks whose instruction
-counts are identical on both machines, one M1 Max core takes 1.31x as long as one M3 Ultra core; the clock ratio is 1.25
-(4.05 against 3.23 GHz), so the M3 does about 4% more per clock. Work spread over many cores follows the core count
-instead: the parallel codecs are 2.4x apart.
-<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "The short version" items 1-2 (1.31; clock 1.25; 4%; 2.4x for parallel codecs) -->
-
-E cores change how work should be split. On the M1 Max, the two E cores added 3–9% to the parallel DEFLATE encoder,
-whose workers take the next chunk from a queue. They cost the parallel decoder 20–35% while its segments were split
-evenly across lanes (parallel workers; the word also names a SIMD register's slots, [section 2.1](#21-what-simd-is)); since the decoder
-started taking segments from a queue too, they make it 7–12% faster. On the M3 Ultra every core (32 lanes) is now faster than the 24 performance cores alone. Part III (["Static splits and efficiency cores"](#static-splits-and-efficiency-cores)) has the measurements.
-<!-- src: Bytes/Benchmarks/RESULTS.md "Parallel lanes: the efficiency cores help both codecs now" (re-run 2026-11-21); "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (32 lanes up to 23% less time than 24); AGENTS.md "Efficiency cores" lesson and "Speculation must fail locally" -->
-
-### 2. SIMD and NEON
-
-#### 2.1 What SIMD is
-
-**SIMD** (Single Instruction, Multiple Data) means one instruction operating on several values at once. A 128-bit
-vector register holds 16 bytes, or 8 16-bit, 4 32-bit, or 2 64-bit values; each slot is a **lane**. One `add` of
-two vectors of bytes adds 16 pairs. Arm's SIMD instruction set is **NEON**, with registers `v0`–`v31`. Swift's
-`SIMD16<UInt8>` is one such register.
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 "SIMD does 16 things at once" -->
-
-A vector instruction does the same thing in every lane, in lockstep. So anything that could differ per lane has no single
-vector instruction: which way a branch goes, whether to leave the loop, which address to load from, what an opaque
-function call does. This one rule explains every limit of the compiler's auto-vectorizer ([section 2.2](#22-what-vectorized-means-concretely)) in [Part III](#part-iii-techniques-by-problem).
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 "A vector instruction does the same thing in every lane, in lockstep" -->
-
-#### 2.2 What "vectorized" means concretely
-
-The compiler's **auto-vectorization** rewrites a loop to process several elements per iteration with SIMD instructions.
-When it cannot, the loop runs one element at a time (**scalar** code), typically 3–10x slower, and nothing in the
-program tells you. "Vectorized" has a precise, checkable meaning here: the hot loop's machine code uses 128-bit vector
-registers (`q`/`v`), and the **vector instructions** show up when counted at run time.
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 "The compiler vectorizes for you, sometimes" (3–10x); AGENTS.md "Ground rules" ('vectorized' means Tools/loops says vector128 and counters show SIMD work) -->
-
-Here is a loop from a probe: adding one byte buffer into another, `a[i] = a[i] &+ b[i]`, compiled with `swiftc -O`.
-Two forms of the same loop are shown (a third is described below); the compiler wrote all of them and picks one at run
-time.
-
-```asm
-; probe: addInPlace(_ a: UnsafeMutablePointer<UInt8>, _ b: UnsafePointer<UInt8>, _ n: Int)   x0 = a, x1 = b, x2 = n
-<L6>:                                   ; the vector loop: 64 bytes per iteration
-  ldp   q0, q1, [x9, #-0x20]            ; load 32 bytes of a into v0, v1 (ldp = load a pair of registers)
-  ldp   q2, q3, [x9]                    ; load the next 32 bytes of a into v2, v3
-  ldp   q4, q5, [x10, #-0x20]           ; load 32 bytes of b into v4, v5
-  ldp   q6, q7, [x10], #0x40            ; load the next 32 bytes of b; then x10 += 64 (post-increment)
-  add.16b v0, v4, v0                    ; 16 byte-lane adds at once: v0 = v4 + v0
-  add.16b v1, v5, v1                    ; the same for the next 16 bytes
-  add.16b v2, v6, v2
-  add.16b v3, v7, v3
-  stp   q0, q1, [x9, #-0x20]            ; store 32 bytes back to a
-  stp   q2, q3, [x9], #0x40             ; store the next 32 bytes; x9 += 64
-  subs  x11, x11, #0x40                 ; remaining -= 64, and set the condition flags
-  b.ne  <L6>                            ; if remaining != 0, go around again
-...
-<L2>:                                   ; the scalar loop: one byte per iteration
-  ldrb  w11, [x8]                       ; load 1 byte of a into w11
-  ldrb  w12, [x10], #1                  ; load 1 byte of b; x10 += 1
-  add   w11, w12, w11                   ; 1 add
-  strb  w11, [x8], #1                   ; store the byte; x8 += 1
-  subs  x9, x9, #1                      ; count down
-  b.ne  <L2>                            ; loop until the count reaches 0
-```
-
-<!-- src: scratchpad probe, `swiftc -O -c a.swift` (addInPlace), disassembled with xcrun objdump; shape of "vector128 verdict" per AGENTS.md Tools/loops -->
-
-The vector loop does 64 byte-adds with 4 `add`s; the scalar loop does one byte per 6 instructions. The compiler also
-emitted a check before the loop that the two buffers do not overlap (`cmp x0, x8 … b.hs`): a vector loop would give wrong
-answers if `a` and `b` overlapped, so the compiler tests and falls back to the scalar copy when they might. The listing
-omits an 8-byte loop (`add.8b`, the half-width form) that handles leftovers. None of this is in the source: the compiler
-made all of it.
-<!-- src: scratchpad probe addInPlace (alias checks cmp x0, x8 / cmp x1, x8; 8-byte epilogue add.8b) -->
-
-**Lane-by-lane code is the failure mode.** `Tools/loops` labels a loop `+lane-moves` when single lanes are moved into
-a vector one at a time (`mov.b v3[2], w12`, `ins`, `umov`): a shuffle built a lane at a time. [Part III](#part-iii-techniques-by-problem) covers how to
-avoid it.
-<!-- src: AGENTS.md "Tools/loops" description (verdicts vector128, vector64, scalar, +lane-moves, +calls) -->
-
-#### 2.3 Structure loads and stores: `ld1`, `ld3`, `ld4`, `st3`, `st4`
-
-`ld1` loads vectors from consecutive memory. The **structure** loads deinterleave as they load: `ld3` reads 48 bytes and
-puts bytes 0, 3, 6, … in the first register, bytes 1, 4, 7, … in the second, and bytes 2, 5, 8, … in the third. `st4`
-does the reverse for four registers, writing 64 bytes interleaved. These are ideal for formats with fixed-size groups:
-Base64 reads 3-byte groups and writes 4-byte groups. The interleaving happens inside the load and store units, and Swift
-code shaped as "groups in, groups out" gets these instructions from the vectorizer at no extra cost.
-<!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Structure loads and stores (ld3, st4)"; Bytes/Benchmarks/RESULTS-base64.md "The ceiling: a C kernel with ld3 and st4" -->
-
-```asm
-; probe (clang -O2): vld3q_u8 then vst4q_u8
-ld3.16b { v0, v1, v2 }, [x0]            ; load 48 bytes; v0 = bytes 0,3,6.. v1 = bytes 1,4,7.. v2 = bytes 2,5,8..
-mov.16b v3, v0                          ; (the probe's fourth register: a copy of v0)
-st4.16b { v0, v1, v2, v3 }, [x1]        ; store 64 bytes: v0[0] v1[0] v2[0] v3[0] v0[1] v1[1] ...
-```
-
-<!-- src: scratchpad probe c.c `ldst`, `clang -O2 -march=armv8.4-a+crypto+sha3`, disassembled with xcrun objdump -->
-
-The same instructions appear in real code. The portable Base64 encoder in `BytesBase64` is written as plain Swift loops
-over typed spans of 3-byte and 4-byte groups (a span is a view of contiguous memory, in effect a pointer and a
-count; Part II, ["Borrowed memory: spans and `InlineArray`"](#1-borrowed-memory-spans-and-inlinearray)), and LLVM turned it into this. The middle (the arithmetic
-that maps each 6-bit value to a character) is elided with `…`.
-
-```asm
-<L8>:                                   ; loop: 16 groups (48 bytes in, 64 bytes out) per iteration
-  ld3.16b { v19, v20, v21 }, [x12], #48 ; load 48 bytes, deinterleaved: v19 = first byte of each group, v20 = second, v21 = third; x12 += 48
-  movi.16b v22, #0x66                   ; 0x66 = 128 - 26 in every lane...
-  usra.16b v22, v19, #0x2               ; ...plus (v19 >> 2), "unsigned shift right and accumulate": the top bit is now set where the 6-bit value is >= 26
-  ...                                   ; the same test for 52, 62, 63; compares (cmlt) and masks (and/add) pick each lane's offset: no branches, no table
-  and.16b v19, v21, v18                 ; the fourth 6-bit value is (third byte & 0x3f)
-  ...                                   ; its character, computed the same way
-  st4.16b { v22, v23, v24, v25 }, [x13], #64 ; store the four character vectors interleaved: 64 bytes; x13 += 64
-  subs  x14, x14, #0x10                 ; 16 fewer groups to go
-  b.ne  <L8>                            ; loop while groups remain
-```
-
-<!-- src: objdump of Bytes/.build/agent-tools/BytesBase64.o (built 2026-11-19), the loop at offsets db0–ee8 (the portable encode(_:into:alphabet:) kernel); constants 0x66/0x4c/0x42/0x41 = 128 − 26/52/62/63 per RESULTS-base64.md "How it got here" ("Arithmetic masks, (v + 128 - k) >> 7 ... add + cmlt per test") -->
-
-No source line says `ld3` or `st4`, and no table lookup is in the loop. The loop is 79 instructions per 48 bytes in the
-object shown here (the record measured 77 with Swift 6.4.2), and they are mostly the arithmetic character mapping: an
-`add` and a `cmlt` per range test where a single `cmhi` would do.
-<!-- src: count of the listing's loop (0xdb0–0xee8, 79 instructions); Bytes/Benchmarks/RESULTS-base64.md "Toolchains" ("Portable groups (ld3, st4) | 77" with 6.4.2) and "How it got here" (add + cmlt per test where a single cmhi would do) -->
-
-#### 2.4 Table lookup: `tbl` and `tbx`
-
-`tbl` is a table lookup in registers. Each of 16 index lanes picks one byte out of a table of 1 to 4 vector registers
-(up to 64 bytes); an out-of-range index gives 0. `tbx` is the same, but an out-of-range index leaves the destination
-lane unchanged. It is a **gather** (loading each lane from a different, computed place) done inside registers; NEON has
-no gather from memory. Bytes uses it to move the bytes of 3-, 5-, 6-, and 7-byte values into whole lanes, and
-Base64 uses it to map 6-bit values to characters.
-<!-- src: Bytes/OPTIMIZATION.md (old) §9 "tbl: table lookup"; §13 glossary "Gather" -->
-
-```asm
-; probe (clang -O2): vqtbl4q_u8(table, idx), a lookup in a 64-byte table held in v0..v3
-tbl.16b v0, { v0, v1, v2, v3 }, v4      ; v0[i] = table[v4[i]] for each of the 16 lanes (0 if v4[i] >= 64)
-```
-
-<!-- src: scratchpad probe c.c `lookup` -->
-
-The records count a `tbl` or `tbx` on the M3 as one micro-op per table register, so a 4-register lookup is much more
-expensive than a 1-register one (on the M1 Max, measured, a 4-register `tbl` takes 3 vector slots and a 4-register `tbx`
-4; [section 1.1](#11-instructions-pipelines-and-issue-width)). For this reason Base64's decoder went from a 128-byte table (a 64-byte `tbl` plus a 64-byte `tbx`) to an
-80-byte window (64 + 16 bytes), and gained 11% (69 to 61 micro-ops per block).
-<!-- src: AGENTS.md "On M3, NEON ld4/st3 didn't beat uzp and tbl shuffles" (each tbl/tbx costs one per table register; 128-byte table, tbl + tbx on 64 each, to an 80-byte window, 69 to 61 micro-ops, +11%); Bytes/Benchmarks/RESULTS.md "What the cores can do" (4-register tbl three slots, tbx four) -->
-
-#### 2.5 Rearranging lanes: `zip`, `uzp`, `ext`
-
-`zip1`/`zip2` interleave two vectors lane by lane (`a0 b0 a1 b1 …`), taking the low or high halves of the inputs.
-`uzp1`/`uzp2` do the reverse (take the even or odd lanes of two vectors). `ext` extracts a 16-byte window from the
-concatenation of two vectors at a given byte offset, which is a shift across registers.
-<!-- src: Bytes/OPTIMIZATION.md (old) §9 "zip: interleave"; AGENTS.md "Portable byte shuffles" (ext) -->
-
-```asm
-; probes (clang -O2)
-zip1.16b v0, v0, v1                     ; v0 = a0 b0 a1 b1 ... a7 b7   (low halves of a and b interleaved)
-ext.16b  v0, v0, v1, #0x4               ; v0 = bytes 4..15 of a, then bytes 0..3 of b   (a window starting at byte 4)
-uzp1.16b v0, v0, v1                     ; v0 = even bytes of a, then even bytes of b
-```
-
-<!-- src: scratchpad probes c.c `z1`, `ext4`, `uz` -->
-
-These are cheap: on an M1 Max, `zip1`, `uzp1`, `ext`, and one- or two-register `tbl` all run 4 per cycle with 2 cycles of
-latency. Replacing four 4-register `tbl`s with eight `zip`s made Base64 encoding 15% faster in the Swift encoder at
-1 MB (18.9 → 21.7 GB/s) and 12% faster in the C kernels of the same design (19.5 → 21.8 GB/s). An earlier 2.3x cut in
-instruction count had not helped, because the loop is bound by `tbl` throughput rather than by instruction count.
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" table (zip1, uzp1, ext: 2 / 4); Bytes/Benchmarks/RESULTS-base64.md "How it got here" table (tbl-spans 18.9 → zip 21.7 GB/s at 1 MB) and "The ceiling" table (19.5 → 21.8, "gained 12%") -->
-
-#### 2.6 Comparing and reducing: `cmeq`, `cmhs`, `umaxv`
-
-`cmeq` compares lanes for equality and writes `0xFF` (all bits set) in lanes that match and `0` elsewhere, a **mask**.
-`cmhs` is the same for "unsigned higher or same". To ask "did any lane match?", a **reduction** combines all lanes into one value:
-`umaxv` takes the largest lane, so the result is non-zero exactly when some lane matched.
-<!-- src: Bytes/OPTIMIZATION.md (old) §8 and §13 glossary ("Mask", "Reduction"); AGENTS.md "SIMD16<UInt8> on 6.4" (cmeq, cmhs, umaxv) -->
-
-```asm
-; probe (clang -O2): vmaxvq_u8(v)
-umaxv.16b b0, v0                        ; b0 = the largest of the 16 byte lanes of v0
-fmov    w0, s0                          ; move it to a general-purpose register
-```
-
-<!-- src: scratchpad probe c.c `maxv` -->
-
-The Swift standard library's `any(_:)`, applied to the mask a `SIMD16<UInt8>` comparison returns, should be this, and
-sometimes is: AGENTS.md records that on 6.4 `any()`/`all()` are inlined as `umaxv` in some loops and out-of-line calls
-elsewhere. A probe shows the call:
-
-```asm
-; probe: func anyZero(_ v: SIMD16<UInt8>) -> Bool { any(v .== SIMD16(repeating: 0)) }   (Swift 6.4.4)
-  stp   x29, x30, [sp, #-0x10]!         ; open a stack frame: this function makes a call
-  mov   x29, sp                         ; set the frame pointer
-  cmeq.16b v0, v0, #0                   ; one instruction: lanes equal to zero become 0xFF
-  bl    <relocation: specialized SIMD.min()>   ; ...but any() became a CALL to a separate function (sminv, fmov, ret): the smallest lane as a signed byte
-  ubfx  w0, w0, #7, #1                  ; bit 7 of that minimum: set if some lane was 0xFF (-1). That is the Bool
-  ldp   x29, x30, [sp], #0x10           ; close the frame
-  ret                                   ; return the Bool in w0
-```
-
-<!-- src: scratchpad probe a.swift `anyZero`; xcrun objdump -dr shows ARM64_RELOC_BRANCH26 to "specialized SIMD<>.min()", defined in the same object as sminv.16b b0, v0 / fmov w0, s0 / ret; AGENTS.md "SIMD16<UInt8> on 6.4" (any()/all() out-of-line calls elsewhere; fixed in 6.5-dev) -->
-
-This is why Bytes' `ByteLanes` builds its tests from wrapping arithmetic and bitwise operations (Part II, ["Scanning and
-shuffles: `ByteLanes`, `ByteMatches`, `GroupShuffle`, `CBytesNEON`"](#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon)).
-<!-- src: Bytes/OPTIMIZATION.md (old) §8 "Which SIMD16 operations are safe on Swift 6.4" -->
-
-#### 2.7 Narrowing and widening: `shrn`, `xtn`
-
-`xtn` ("extract narrow") keeps the low half of each lane: eight 16-bit lanes become eight bytes. `shrn` shifts right and
-narrows in one instruction. A common use is to compress a comparison mask: shifting 16-bit lanes right by 4 and narrowing
-gives four bits per byte lane, all 16 lanes packed into 64 bits, which is how `ByteMatches.nibbleMask` works (after first
-spreading each lane's match bit through the lane).
-<!-- src: AGENTS.md "Lane-mask tricks need varied test data" (ByteMatches.nibbleMask: one shrn; spread the high bit first); "Generic standard-library SIMD conversions..." (xtn, or shrn after a shift); Bytes/Sources/Bytes/ByteScan.swift nibbleMask (sshr, shrn, fmov, and; lane i in bit 4i + 3) -->
-
-```asm
-; probes (clang -O2)
-xtn.8b  v0, v0                          ; 8 x 16-bit lanes -> 8 bytes (the low byte of each lane)
-shrn.8b v0, v0, #0x4                    ; shift each 16-bit lane right by 4, then keep the low byte
-```
-
-<!-- src: scratchpad probes c.c `xt`, `shr` -->
-
-#### 2.8 Dot products: `udot`
-
-`udot` (the `FEAT_DotProd` feature, present on every Apple silicon Mac from the M1 on) multiplies groups of four bytes
-from two vectors and adds each group's sum into a 32-bit lane: `acc[i] += a[4i]*b[4i] + a[4i+1]*b[4i+1] + …`.
-Adler-32 needs exactly two sums, the sum of the bytes and the position-weighted sum, and they are a dot product against
-all-ones and a dot product against `64, 63, …, 1`. Moving Adler-32 onto `udot` made it 1.9x faster on the M1 Max (29.6 to
-56.9 GB/s at 1 MB, in a probe), within 10% of libdeflate's 62 GB/s, and on the M3 Ultra it cut the instructions for 1 MB from
-555 K to 271 K (−51%). A later change arranged the sums so that no `udot` waits on the previous step's, and the M3 Ultra
-now runs Adler-32 at 101 GB/s at 1 MB.
-<!-- src: Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_udot comment; Bytes/Benchmarks/RESULTS.md "Adler-32 with UDOT: 2x faster" (29 → 55 GB/s in the table; probe re-run 2026-11-21: 29.6 → 56.9 GB/s at 1 MB, libdeflate 62.2); Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" (baselines speed-after → p3-spot, M3 Ultra); "2026-11-20, Adler-32: past `udot`'s latency"; Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2 GB/s) -->
-
-```asm
-; probe (clang -O2): vdotq_u32(acc, a, b)
-udot.4s v0, v1, v2                      ; for each of 4 lanes: v0[i] += v1[4i..4i+3] . v2[4i..4i+3]  (4 byte-products summed)
-```
-
-<!-- src: scratchpad probe c.c `dot` -->
-
-You do not always need to write `udot` yourself. This probe sums an array of bytes into a `UInt32`, and the compiler
-chose `udot` against a vector of ones.
-
-```asm
-; probe: for b in s { total &+= UInt32(b) }     x0 = pointer, x1 = count
-<L3>:                                   ; main loop: 64 bytes per iteration
-  ldp   q5, q6, [x8, #-0x20]            ; load 32 bytes
-  ldp   q7, q16, [x8], #0x40            ; load 32 more; x8 += 64
-  udot.4s v0, v5, v1                    ; v1 holds all-ones bytes: each lane gets the sum of four bytes added to v0
-  udot.4s v2, v6, v1                    ; four independent accumulators (v0, v2, v3, v4): four chains, not one
-  udot.4s v3, v7, v1
-  udot.4s v4, v16, v1
-  subs  x10, x10, #0x40                 ; 64 fewer bytes to go
-  b.ne  <L3>                            ; loop while bytes remain
-  add.4s v0, v2, v0 ...                 ; after the loop: add the accumulators, then
-  addv.4s s0, v0                        ; "add across vector": horizontal sum of the four lanes
-```
-
-<!-- src: scratchpad probe a.swift `sumBytes`, swiftc -O 6.4.4 -->
-
-Note the four accumulators: the compiler broke one dependency chain into four independent ones ([section 1.2](#12-latency-throughput-and-dependency-chains)).
-Adler-32's weighted sum is different, and Swift's SIMD types have no widening dot product, so Bytes' `Adler32` calls a
-`static inline` C wrapper around the instruction and keeps the loop in Swift. Part II (["Adler-32: `udot`"](#adler-32-udot)) describes the
-loop, and Part III (["Reaching instructions Swift cannot name"](#reaching-instructions-swift-cannot-name)) walks through its machine code.
-<!-- src: Bytes/Benchmarks/RESULTS.md "Adler-32 with UDOT: 2x faster" -->
-
-#### 2.9 Carry-less multiply, CRC, AES, and SHA instructions
-
-ARM64 has instructions for whole algorithms, which Swift cannot express and which Bytes reaches through small C targets
-(Part II, ["Builds and traits: optimized, `Portable`, and no-C"](#15-builds-and-traits-optimized-portable-and-no-c)).
-
-**`pmull`: carry-less multiply.** A carry-less multiply multiplies two bit strings with XOR in place of addition. A CRC is
-polynomial division over GF(2) (arithmetic on single bits, where addition is XOR), so it is built from carry-less
-multiplies. `pmull` does a 64x64 multiply to a 128-bit result in one instruction, and `pmull2` does it on the upper
-halves. CRC-32 folds eight 16-byte accumulators forward (multiplies each by constants and XORs in new data), so the
-whole loop runs at the memory rate (58–62 GB/s on the M1 Max).
-<!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Carry-less multiplication"; Bytes/OPTIMIZATION.md (old) §15 ("CRC-32's pmull fold (58–62 GB/s) at the memory rate") -->
-
-Here is Bytes' real CRC-32 folding loop, the start of an iteration, from the release object:
-
-```asm
-<L0>:                                   ; one iteration consumes 128 bytes (8 vectors)
-  cmp   x8, x12                         ; position vs. a limit: the cursor's overflow check (still here)
-  b.gt  <L4>                            ; past the limit: leave the loop
-  add   x8, x8, #0x80                   ; advance the byte offset by 128
-  cmp   x10, x8                         ; bounds check: is there enough input left?
-  b.lo  <L5>                            ; not enough: leave the loop
-  cmp   x9, #0x0                        ; is the base pointer null?
-  csel  x14, xzr, x13, eq               ; if the base pointer is null use 0 (so a null span is safe)
-  str   x8, [x1, #0x18]                 ; store the cursor's new offset back (it lives in memory here)
-  pmull.1q  v18, v7, v16                ; v18 = (low 64 bits of accumulator v7) x (low 64 bits of constant v16): a 128-bit carry-less product
-  pmull2.1q v7, v7, v17                 ; v7  = (high 64 bits of v7) x (high 64 bits of constant v17)
-  ldp   q19, q20, [x14]                 ; load the next 32 bytes of input
-  eor3.16b v7, v18, v7, v19             ; v7 = v18 ^ v7 ^ v19: three-way XOR in ONE instruction: new accumulator
-  pmull.1q  v18, v5, v16                ; the same for the next accumulator, v5 ...
-  pmull2.1q v5, v5, v17
-  eor3.16b  v5, v18, v5, v20            ; ... and its 16 input bytes
-  ...                                   ; six more accumulators; the whole iteration (0x49484 to the `b.hi` at 0x49520) is 40 instructions for 128 bytes
-```
-
-<!-- src: objdump of Bytes/.build/agent-tools/Bytes.o (built 2026-11-19), CRC32._fold(_:_:) at 0x49484–0x494f4; constants are CRC32.fold1024 in Bytes/Sources/Bytes/CRC32.swift -->
-
-Read it as the shape of the algorithm: each accumulator's low and high halves are multiplied by two constants (`pmull`,
-`pmull2`) that advance it 128 bytes, and the products are XOR-ed with new data (`eor3`). Eight independent accumulators
-give the core eight independent chains. The first few instructions are the cursor's bounds and overflow checks; the
-tests are cheap but do take issue slots.
-<!-- src: Bytes/OPTIMIZATION.md (old) §10 "CRC-32: 1.7–2.3x zlib" (eight accumulators, 128 bytes ahead, pmull/pmull2 constants); the annotation of the checks is the listing's own text -->
-
-**`crc32x`, `crc32b`: the CRC32 instructions.** These compute the CRC-32 (the IEEE polynomial) of 8 bytes, or 1 byte, in
-one instruction. Bytes uses these for inputs under 256 bytes and for the end of the buffer after folding; the other variant,
-`crc32c*` (Castagnoli polynomial), is not used in the sources.
-<!-- src: Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc32_u64 (__crc32d), bytes_crc32_u8 (__crc32b); Bytes/Sources/Bytes/CRC32.swift foldThreshold (256) and _hardwareUpdate; grep of Bytes/Sources finds no crc32c -->
-
-```asm
-<L3>:                                   ; CRC32._hardwareUpdate: whole 8-byte groups of the tail
-  ldr   x12, [x10], #0x8                ; load 8 bytes; pointer += 8
-  crc32x w0, w0, x12                    ; w0 = CRC-32 of (w0, those 8 bytes): one instruction
-  subs  x11, x11, #0x1                  ; one fewer group
-  b.ne  <L3>                            ; loop while groups remain
-<L5>:                                   ; the last 0-7 bytes, one at a time
-  ldrb  w11, [x10, x9]                  ; load a byte
-  crc32b w0, w0, w11                    ; fold it in
-  add   x9, x9, #0x1                    ; index += 1
-  cmp   x9, x8                          ; at the end?
-  b.lt  <L5>                            ; no: next byte
-```
-
-<!-- src: objdump of Bytes/.build/agent-tools/Bytes.o, CRC32._hardwareUpdate at 0x49254–0x4928c -->
-
-**`aese`, `aesmc`: one AES round.** `aese` does the AddRoundKey, SubBytes, and ShiftRows steps; `aesmc` does
-MixColumns. A round is the pair. AES-128 is ten `aese` with nine `aesmc` between them (the last round has no
-MixColumns), then an XOR with the last round key. On an M1 Max the core fuses the pair: 3 cycles of latency per round
-and almost 4 rounds per cycle. So the limit is the chain, not the units. Bytes' counter mode keeps eight blocks in
-flight, and each round of the eight waits 3 cycles for the last, so a group of 128 bytes takes about 32 cycles, about 4
-bytes a cycle or 12.8 GB/s at 3.2 GHz. The measured AES-128-CTR (12 GB/s) is at that bound. The units alone would
-allow about 1.5x that with 12 blocks in flight (a candidate, not tried: Part III, ["Crypto"](#9-crypto)).
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" (re-measured 2026-11-21: aese+aesmc pair 3 cycles, 3.9/cycle; AES.swift eight blocks interleaved; 8 blocks × 16 B / ~32 cycles; measured 12 GB/s) -->
-
-```asm
-; probe (clang -O2 -march=armv8.4-a+crypto): vaesmcq_u8(vaeseq_u8(state, roundKey))
-aese.16b  v0, v1                        ; v0 = SubBytes(ShiftRows(v0 ^ round key v1))
-aesmc.16b v0, v0                        ; v0 = MixColumns(v0): together, one AES round for 16 bytes
-```
-
-<!-- src: scratchpad probe c.c `aes_round` -->
-
-Counter mode (CTR, which encrypts a counter and XORs the result into the data) encrypts eight blocks at a time: eight
-independent `aese`/`aesmc` chains, as ChaCha20 needs eight blocks to fill the pipes.
-<!-- src: Bytes/OPTIMIZATION.md (old) §10 "AES-GCM and TLS 1.3 in Swift" ("Counter mode encrypts eight blocks at a time") -->
-
-**`sha256h`, `sha256h2`, `sha256su0`, `sha256su1`: SHA-256.** Two instructions (`sha256h`, `sha256h2`) perform four
-rounds of the compression function, and two (`sha256su0`, `sha256su1`) compute four new words of the message schedule.
-Here is a real excerpt from Bytes' SHA-256 code, loading a 64-byte block and doing its first rounds:
-
-```asm
-  ldur  q26, [x11, #-0x70]              ; load 16 bytes of the message block
-  rev32.16b v30, v26                    ; reverse the bytes in each 32-bit word: SHA-256 words are big-endian
-  ...                                   ; (three more loads and byte reversals: v28, v29, v27)
-  add.4s v31, v30, v2                   ; add the round constants K[0..3] to the message words W[0..3]
-  mov.16b v8, v0                        ; copy state words A-D (the state is A-D in v0, E-H in v1); sha256h2 needs the old A-D
-  sha256h.4s  q8, q1, v31               ; 4 rounds: the new A-D
-  mov.16b v26, v1                       ; copy state words E-H
-  sha256h2.4s q26, q0, v31              ; the same 4 rounds: the new E-H (from the old A-D in q0)
-  sha256su0.4s v30, v28                 ; message schedule, step 1
-  sha256su1.4s v30, v29, v27            ; message schedule, step 2: produces W[16..19], used in rounds 16-19
-```
-
-<!-- src: objdump of Bytes/.build/agent-tools/BytesCrypto.o (built 2026-11-19), specialized static SHA256.compressWithInstructions(_:blocks:), at 0x6fc94–0x6fcd0 -->
-
-SHA-512 and SHA-384 use the matching `sha512h`/`sha512h2` (two rounds) and `sha512su0`/`sha512su1` (two schedule words):
-489 instructions a block, which took SHA-512 of 1 MB from 38 M to 4.01 M instructions (CryptoKit: 4.34 M). On the M1
-Max, `sha256h` and `sha512h` start at half an instruction per cycle, the slowest in the core's table.
-<!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)" (sha512h/sha512h2 two rounds, su0/su1 two schedule words; 489 instructions a block; 38 M → 4.01 M, 0.64 ms against CryptoKit's 0.64 ms); "What the cores can do" table (sha256h, sha512h: 0.5 per cycle) -->
-
-#### 2.10 Reaching these from Swift
-
-Swift has no intrinsics (functions that map to one instruction) for `tbl` with run-time indices, `pmull`, `crc32`,
-`udot`, or the AES and SHA instructions. Bytes reaches them through three small C targets (`CBytesNEON`, `CBytesCRC`,
-`CBytesCrypto`) of `static inline` functions over C vector types that Swift imports as SIMD types (`SIMD16<UInt8>`,
-`SIMD4<UInt32>`); Swift inlines them, so each call becomes the single instruction. `ld3`/`st4` on explicit vectors are
-out of reach both ways (a C wrapper would need pointers): Bytes gets them only from the vectorizer. Part III (["Write
-SIMD by hand, and reach instructions Swift cannot name"](#4-write-simd-by-hand-and-reach-instructions-swift-cannot-name)) covers how, and what goes wrong.
-<!-- src: Bytes/OPTIMIZATION.md (old) §9; Bytes/Sources/CBytesNEON, CBytesCRC, CBytesCrypto (target names; ext_vector_type(16) u8 and ext_vector_type(4) u32 typedefs); Bytes/Benchmarks/RESULTS-base64.md "The ceiling" ("Swift has no way to emit them for explicit vectors: Swift has no intrinsics, and a C wrapper would need pointers"); Bytes/Benchmarks/RESULTS.md line 578 -->
-
-### 3. Reading ARM64 assembly
-
-You do not need to write assembly to use it as a tool. Reading a loop's disassembly answers questions no benchmark can:
-whether it vectorized, whether anything is called that should not be, whether bounds checks remain, whether the cursor
-is in memory.
-
-#### 3.1 Registers and names
-
-- `x0`–`x30` are 64-bit integer registers; `w0` is the low 32 bits of `x0`. `sp` is the stack pointer, `x29` the frame
-  pointer, `x30` the link register (the return address). `xzr`/`wzr` read as zero.
-- `v0`–`v31` are 128-bit vector registers, with other names for their parts: `q0` is all 128 bits, `d0` the low 64, `s0`
-  the low 32, `b0` the low 8.
-- Calling convention: arguments arrive in `x0`–`x7` (and `v0`–`v7` for vectors), results leave in `x0` (or `v0`; Swift
-  can return a value in up to four registers). Swift additionally puts `self` for methods, and the context for
-  closures, in `x20`, and a thrown error in `x21`.
-- A suffix after the mnemonic gives the lane arrangement in `objdump`'s output: `add.16b` adds 16 byte lanes, `add.8h`
-  8 halfwords, `add.4s` 4 32-bit words, `add.2d` 2 doublewords; `.8b`, `.4h`, `.2s` are the 64-bit half-width forms.
-  (This is Apple's syntax; Arm's manuals write `add v0.16b, v1.16b, v2.16b`.) `rev32.16b` reverses the bytes within
-  each 32-bit lane, a byte swap of four words at once.
-<!-- src: Bytes/OPTIMIZATION.md (old) §2 "Enough Arm64 assembly for this document" box (x/w/v/q, suffixes, rev32.16b); the x20 self/context convention is visible in the probe listings of Box.v.getter (x20 used as self); x21 is set on the throw paths of the check/checkAny probes (d.swift); the rest is the AArch64 procedure-call standard and Swift's calling convention (general background) -->
-
-#### 3.2 Loads, stores, and addressing modes
-
-| Form | Meaning |
-|---|---|
-| `ldr x8, [x0]` | load 8 bytes from the address in `x0` |
-| `ldr x8, [x0, #16]` | load from `x0 + 16` (immediate offset) |
-| `ldr x8, [x0, x2]` | load from `x0 + x2` (register offset) |
-| `ldr x8, [x0, x2, lsl #3]` | load from `x0 + x2 * 8` (scaled index: array of 8-byte elements) |
-| `ldr x8, [x0], #8` | load from `x0`, then `x0 += 8` (post-increment) |
-| `stp x29, x30, [sp, #-16]!` | `sp -= 16` first, then store there (pre-increment, the `!`) |
-| `ldur q0, [x0, #-0x70]` | load at an unscaled (here negative) immediate offset |
-| `ldp x6, x7, [x0, #16]` | load a pair: two registers from consecutive addresses at once |
-| `ldrb w0, [x1]`, `ldrh`, `ldr w0` | load 1, 2, 4 bytes (zero-extended) |
-| `str`, `stp`, `strb` | the stores |
-| `ldr q0, [x0]`, `ldp q0, q1, [x0]` | load one or two 16-byte vector registers |
-
-<!-- src: addressing modes seen in the listings in this part (Base64 encode kernel, CRC fold, probes); Bytes/OPTIMIZATION.md (old) §2 ("[x17, #16] is the address x17 + 16"; `ldp w6, w7, [x16, #16]` loads two adjacent 4-byte fields) -->
-
-Pair loads matter in this project: when a record's adjacent 4-byte fields are loaded, the compiler merges them into one
-`ldp w6, w7, [x16, #16]` (two fields from address `x16 + 16`).
-<!-- src: Bytes/OPTIMIZATION.md (old) §6 "Give the record a known size" -->
-
-#### 3.3 Arithmetic, bit manipulation, and byte swaps
-
-- `add`, `sub`, `mul`, `lsl`/`lsr`/`asr` (shifts), `and`/`orr`/`eor` (bitwise) do what they say. `adds`/`subs` also set the
-  condition flags (carry, overflow, zero, negative).
-- `ubfx x0, x1, #7, #1`: **unsigned bit-field extract**, which takes 1 bit starting at bit 7 of `x1`. Shift-and-mask in one
-  instruction.
-- `bfi w0, w1, #12, #20`: **bit-field insert**, which puts the low 20 bits of `w1` into `w0` starting at bit 12. This is how
-  `(x & 0xFFF) | (y << 12)` compiles (probe: one instruction).
-- `rev w0, w8`: reverse the bytes of a 32-bit value (big-endian ↔ little-endian), one instruction.
-- `usra`, `ushr`, `shl`: vector shifts (`usra` shifts right and accumulates).
-<!-- src: scratchpad probes lowBits (bfi w0, w1, #12, #20), readBE32 (rev w0, w8), anyZero (ubfx w0, w0, #7, #1); bit-field semantics are the ISA's -->
-
-Because the CPU is little-endian, reading a big-endian field is "load, then `rev`". Converting byte order therefore
-costs one instruction.
-<!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Byte order (endianness)" ("Converting is a byte swap (rev on Arm), one instruction") -->
-
-#### 3.4 Compare, branch, and select
-
-- `cmp x8, #4` compares (it is `subs` with the result thrown away, setting flags). `tst` is the bitwise version.
-- `b.ne L`, `b.lt`, `b.hs` (unsigned higher-or-same), `b.lo` (unsigned lower), `b.vs` (overflow set), `b.eq`: conditional
-  branches on the flags. `b L` is unconditional. `bl L` is a call (branch with link, writing the return address to `x30`).
-- `cbz x0, L`/`cbnz`: branch if a register is zero or non-zero, with no separate compare. `tbnz x0, #63, L`: branch if bit
-  63 is set (a sign test).
-- `csel x0, x0, x1, ne`: **conditional select**, `x0 = flags say ne ? x0 : x1`, with no branch. `cset w0, eq` sets a
-  register to 1 or 0 from the flags. `ccmp` is a conditional compare that chains tests without a branch.
-- `brk #0x1`: a trap. Swift's checks that fail (an array index out of range, an arithmetic overflow, a `precondition`)
-  land on a `brk`. **A `brk` at the end of a function, reached by a conditional branch above it, is a bounds or
-  overflow check.**
-<!-- src: scratchpad probes (spanAt, overflow, wrap, sel, readBE32); the brk-as-trap reading is evident in the listings of Base64.encodeBlocks (L2: brk) and overflow(_:_:) -->
-
-Two probes show the difference between checking and not checking:
-
-```asm
-; probe: func overflow(_ a: Int, _ b: Int) -> Int { a + b }        ; plain +: traps on overflow
-  adds  x0, x0, x1                      ; add and set flags
-  b.vs  <L0>                            ; branch if the overflow flag is set...
-  ret                                   ; no overflow: return the sum
-<L0>:
-  brk   #0x1                            ; ...to a trap
-
-; probe: func wrap(_ a: Int, _ b: Int) -> Int { a &+ b }           ; &+: wraps, never traps
-  add   x0, x1, x0                      ; one instruction, no check
-  ret                                   ; return the sum
-```
-
-<!-- src: scratchpad probe d.swift `overflow` and `wrap` -->
-
-#### 3.5 Calls and what they cost
-
-`bl` calls a function. In an object file (before linking), `objdump` shows `bl` with a placeholder target. **`objdump -dr`
-prints the relocation, which names the callee** (`ARM64_RELOC_BRANCH26 _swift_retain`); a relocation is the object
-file's note telling the linker what to fill in at that place. In a linked binary, calls to other libraries go through
-stubs (small jump functions), and `otool -tV` resolves them. A call has costs beyond its body: the caller must save any values it keeps in registers the
-callee may overwrite (the caller-saved ones), and the optimizer cannot see through the call.
-<!-- src: AGENTS.md "Tools/calls" description (relocations from objdump -dr in objects; otool -tV in linked binaries, which names stubs; plain objdump mislabels stub calls); AGENTS.md "macOS tools" table -->
-
-For Swift performance work, the callees worth spotting are the runtime's: `swift_retain`/`swift_release` (reference
-counting), `swift_allocObject` (a heap allocation), `swift_beginAccess` (dynamic exclusivity checking), `swift_once` (lazy
-global initialization), `swift_allocError` (boxing an error), and `swift_task_switch` (an executor check: whether an
-async function is already running where it must run; Part IV, ["Executor checks and real hops: `swift_task_switch`"](#12-executor-checks-and-real-hops-swift_task_switch)).
-[Section 4](#4-how-swift-becomes-machine-code) shows probes that call several of them.
-<!-- src: AGENTS.md "Workflow" step 4 and "Lessons" (retain/release, outlined destroy, swift_task_switch); scratchpad probe d.swift relocations -->
-
-#### 3.6 How to find the loop
-
-A loop is a set of blocks with a back edge to a header that dominates it: a backward branch alone isn't one (an error
-path joined from several places, a cold block laid out after the return, and a tail call all branch backward). With
-`--symbolize-operands`, `objdump` turns branch targets into `<L0>`, `<L1>` labels, which makes the shape readable by eye;
-`Tools/loops` builds the control-flow graph, finds the natural loops, and reports each loop's size, depth, instruction
-mix, and verdict. (Before 2026-11-24 it took any backward branch as a loop and over-counted: Bytes' Benchmarks/RESULTS.md,
-"The loops re-check".)
-<!-- src: AGENTS.md "Tools/loops FILE|--target PKG TARGET PATTERN" description ("a branch back to an earlier <Ln> label in objdump --symbolize-operands output") -->
-
-The one-liners:
-
-```sh
-objdump -d --no-show-raw-insn --symbolize-operands --disassemble-symbols=MANGLED FILE.o   # one function, loop labels
-objdump -dr FILE.o                                                                          # with relocations: callee names
-nm --defined-only FILE.o | xcrun swift-demangle --simplified                                # find a mangled symbol
-```
-
-<!-- src: AGENTS.md "macOS tools" table (objdump flags, nm --defined-only, swift-demangle --simplified) -->
-
-#### 3.7 A worked example: a cursor read
-
-Bytes' `BytesReader` checks that enough bytes remain, loads, and byte-swaps. The cursor's check is
-`span.byteCount &- offset >= n`, with wrapping arithmetic because the cursor knows it cannot overflow.
-<!-- src: Bytes/OPTIMIZATION.md (old) §6 "Tell the optimizer the invariant" -->
-A probe with the same shape (check, then an unaligned big-endian 32-bit load, returning `nil` when short):
-
-```swift
-func readBE32(_ p: UnsafeRawBufferPointer, _ offset: Int) -> UInt32? {
-    guard offset >= 0, p.count - offset >= 4 else { return nil }
-    return UInt32(bigEndian: p.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-}
-```
-
-```asm
-; x0 = base pointer, x1 = end pointer, x2 = offset     result: x0 = value, or 0x1_0000_0000 for nil
-  tbnz  x2, #0x3f, <L0>                 ; offset < 0 (bit 63 set)? -> return nil
-  sub   x8, x1, x0                      ; x8 = count = end - base
-  cmp   x0, #0x0                        ; is the base pointer null (an empty buffer)?
-  csel  x8, xzr, x8, eq                 ; if so, count = 0 (no branch)
-  sub   x8, x8, x2                      ; x8 = count - offset
-  cmp   x8, #0x4                        ; at least 4 bytes left?
-  b.lt  <L0>                            ; no: return nil
-  cbz   x0, <L1>                        ; (a null base here would be a trap: unreachable in practice)
-  ldr   w8, [x0, x2]                    ; the load: 4 bytes from base + offset (unaligned is fine on ARM64)
-  rev   w0, w8                          ; byte-swap: big-endian to native
-  ret                                   ; return the value
-<L0>:
-  mov   x0, #0x100000000                ; the Optional's "nil": a 32-bit payload plus a "no value" flag in bit 32
-  ret                                   ; return nil
-```
-
-<!-- src: scratchpad probe a.swift `readBE32`, swiftc -O 6.4.4 -->
-
-Read it as: seven instructions of check (`tbnz`, `sub`, `cmp`, `csel`, `sub`, `cmp`, `b.lt`) and a null test (`cbz`),
-one load, one byte swap. Everything in Parts [II](#part-ii-the-bytes-toolkit-bottom-up) and [III](#part-iii-techniques-by-problem) about cursors is about making sure this is all that is left.
-When many reads share a check (a fixed-size record), the checks fold into one, which is why a record read as its own
-cursor beats field-by-field reading: 200 K against 286 K instructions for 2,000 zip directory entries.
-<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "Fields: Bytes, fixed-size records" 199,807 and "Fields: Bytes" 285,695 instructions; Bytes/Benchmarks/RESULTS.md 2026-11-17 "Results, t0 → final" ("Zip directory with @BinaryRecord vs field by field / ParserSpan | 285 / 461 K | 199 K"); Bytes/OPTIMIZATION.md (old) §6 "Give the record a known size" (301 K first measurement, 285 K latest, 199 K) -->
-
-#### 3.8 A worked example: the Base64 encoding kernel
-
-Here is the Base64 encoder's 48-byte block loop, on ARM64, in full, from the release build of `BytesBase64`. It reads 48
-input bytes (16 three-byte groups) and writes 64 characters. Registers `v0`–`v3` hold the 64-character alphabet,
-`v4`–`v6` hold three constant index vectors, and `v7` holds `0x3f`.
-
-```asm
-; Base64.encodeBlocks(_ input: Span<InlineArray<48, UInt8>>, into: inout MutableSpan<InlineArray<64, UInt8>>, table: ...)
-; x0 = input pointer, x1 = block count, x2 = pointer to the output span (its pointer, then its count)
-  ldr   x8, [x2, #0x8]                  ; x8 = output block count
-  cmp   x8, x1                          ; equals the input's block count?
-  b.ne  <L2>                            ; no: trap (brk). THE bounds check: once, before the loop
-  cbz   x1, <L1>                        ; zero blocks: nothing to do
-  ldr   x9, [x2]                        ; x9 = output pointer
-  ... ; (pointer setup and loading the index constants v4–v6 and the 0x3f mask v7)
-<L0>:                                   ; ---- the loop: 32 instructions per 48 bytes ----
-  ldp   q16, q17, [x8, #-0x20]          ; load input bytes 0..31 (x8 runs 32 bytes ahead of the block start)
-  ldr   q18, [x8], #0x30                ; load input bytes 32..47; then x8 += 48 (next block)
-  tbl.16b v19, { v16, v17, v18 }, v4    ; v19 = the FIRST byte of each of 16 groups (a 48-byte, 3-register lookup)
-  tbl.16b v20, { v16, v17, v18 }, v5    ; v20 = the SECOND byte of each group
-  tbl.16b v16, { v16, v17, v18 }, v6    ; v16 = the THIRD byte of each group
-  ushr.16b v17, v19, #0x2               ; 6-bit value 0 = first >> 2
-  tbl.16b v17, { v0, v1, v2, v3 }, v17  ; map it to its character: a lookup in the 64-byte alphabet
-  shl.16b v18, v19, #0x4                ; value 1 = (first << 4) ...
-  usra.16b v18, v20, #0x4               ; ... + (second >> 4), shift-right-and-accumulate in one instruction
-  and.16b v18, v18, v7                  ; keep 6 bits (& 0x3f)
-  tbl.16b v18, { v0, v1, v2, v3 }, v18  ; character 1
-  shl.16b v19, v20, #0x2                ; value 2 = (second << 2) ...
-  usra.16b v19, v16, #0x6               ; ... + (third >> 6)
-  and.16b v19, v19, v7
-  tbl.16b v19, { v0, v1, v2, v3 }, v19  ; character 2
-  and.16b v16, v16, v7                  ; value 3 = third & 0x3f
-  tbl.16b v16, { v0, v1, v2, v3 }, v16  ; character 3
-  zip1.16b v20, v17, v18                ; interleave char0 and char1: c0[0] c1[0] c0[1] c1[1] ...  (low halves)
-  zip2.16b v17, v17, v18                ; the same for the high halves
-  zip1.16b v21, v19, v16                ; interleave char2 and char3 (low halves)
-  zip2.16b v18, v19, v16                ; (high halves)
-  sub   x10, x9, #0x20                  ; x10 = output start of this block (x9 runs 32 ahead)
-  st2.4h { v20, v21 }, [x10]            ; store 16-bit pairs (c0c1, c2c3) interleaved: groups 0-3 as 16 bytes
-  zip2.8h v16, v20, v21                 ; the same interleave for groups 4-7 ...
-  stur  q16, [x9, #-0x10]               ; ... stored as one 16-byte vector
-  add   x10, x9, #0x40                  ; next block's output pointer (+64)
-  st2.4h { v17, v18 }, [x9], #16        ; groups 8-11; then x9 += 16
-  zip2.8h v16, v17, v18                 ; groups 12-15
-  str   q16, [x9]                       ; stored
-  mov   x9, x10                         ; advance the output
-  subs  x1, x1, #0x1                    ; one fewer block
-  b.ne  <L0>                            ; loop
-<L1>:
-  ret                                   ; done
-<L2>:
-  brk   #0x1                            ; the trap for the count mismatch
-```
-
-<!-- src: objdump of Bytes/.build/agent-tools/BytesBase64.o (built 2026-11-19), symbol Base64.encodeBlocks(_:into:table:) at 0x984–0xa40, re-run by the fact-checker: identical; loop is 32 instructions per 48-byte block per Bytes/Benchmarks/RESULTS-base64.md line 411 ("ARM64 blocks (tbl, zip): 32 instructions per 48 bytes") -->
-
-What to take from it:
-
-- **There is one bounds check, before the loop** (`cmp x8, x1; b.ne … brk`). The loop body has none, because each span
-  element is a whole 48- or 64-byte block and the loop count equals both spans' counts. [Section 4](#4-how-swift-becomes-machine-code) and Part III (["Remove
-  the checks the compiler cannot prove away"](#2-remove-the-checks-the-compiler-cannot-prove-away)) explain how the compiler knows.
-- **The seven `tbl`s are the bound** (three 3-register ones that split bytes, four 4-register ones that map to
-  characters), and the interleave is eight cheap `zip`s, two of which LLVM folded into the two `st2` stores. Counting a
-  `tbl` or `tbx` as one micro-op per table register, the kernel is 7 `tbl` instructions and 25 micro-ops, with 10 other
-  instructions for the fields.
-  <!-- src: Bytes/Benchmarks/RESULTS-base64.md line 186 ("Deinterleave, compute, interleave (kept) | 32 | 7 tbl (25 micro-ops), 10 for the fields, interleave folded into 2 st2") -->
-- **It runs 32 instructions in about 9.5 cycles**, 3.4 instructions per cycle, at 20.4 GB/s at 1 MB (about 9 cycles at the
-  21.5 GB/s of the earlier `d2-final` run). The C kernel using `ld3`/`st4` directly reached 23.1 GB/s in that run, so the
-  Swift version was at 93% of it then and is at 88% of it against this run's rate.
-  <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): row "Encode 1 MB: Bytes (BytesReader → BytesWriter)" 205,695 ns and 2,799,615 instructions for 4 MiB (32.0 per 48-byte block; 48 B / 20.39 GB/s × 4.02 GHz = 9.5 cycles); Bytes/OPTIMIZATION.md (old) §10 "Base64: 0.86 → 21.4 GB/s" (23.1 GB/s; 93%); Bytes/Benchmarks/RESULTS-base64.md "Encoding" table (M3 Ultra, d2-final: 21.5 GB/s at 1 MB) -->
-- **Instruction count is not the limit.** In an earlier version of this kernel, reducing the instruction count 2.3x (by
-  removing bounds checks) did not change the speed, because the checks had run in spare slots beside the `tbl`s, which
-  were the bottleneck.
-  <!-- src: Bytes/OPTIMIZATION.md (old) §6 "Loop over typed spans" ("Instructions fell 2.3x; throughput didn't move") -->
-
-### 4. How Swift becomes machine code
-
-Swift's optimizer is a pipeline of passes, and understanding which pass does what explains why the same-looking code
-sometimes compiles to a single instruction and sometimes to a call into the runtime.
-
-#### 4.1 The pipeline: SIL, then LLVM
-
-The compiler lowers Swift in stages. It first produces **SIL** (Swift Intermediate Language), a representation that still
-knows about Swift's types, reference counting, and generics. SIL passes do Swift-specific work: **inlining** (replacing a
-call with the callee's body), **generic specialization** (making a copy of a generic function for the concrete types it is
-called with), reference-count removal, and moving boxed locals to the stack. The result is lowered to **LLVM IR** (LLVM's
-lower-level, language-neutral intermediate representation), which LLVM optimizes with its general passes (the loop
-vectorizer and the SLP vectorizer of [section 4.10](#410-the-two-vectorizers-and-their-remarks), instruction combining, jump threading, function merging) and then
-turns into ARM64.
-<!-- src: AGENTS.md "Swift's LLVM vs Homebrew's" (Swift's own LLVM is linked into swiftc; SIL printing via -Xllvm -sil-print-*); AGENTS.md "Tools/sil-trace" ("prints the SIL instructions ... after every pass that changed them"); stage descriptions are general background -->
-
-Two tools look at the stages. `Tools/swiftc-target` captures a package target's exact `swiftc` command so you can emit
-SIL (`-emit-sil`), IR (`-emit-ir`), or assembly (`-S`) with the real flags. `Tools/sil-trace` prints the SIL
-instructions matching a pattern (a `release_value`, `alloc_box`, `apply`) after every pass that changed them, finding the
-pass that introduces or fails to remove one; `-Xllvm -sil-disable-pass=NAME` confirms it by turning a pass off.
-<!-- src: AGENTS.md "Tools/swiftc-target", "Tools/sil-trace", "Compiler flags worth knowing" table -->
-
-Swift's LLVM and Homebrew's `llvm` are different: Swift's is Apple's (or swiftlang's) fork linked into `swiftc`, and what it
-did is what ships. Homebrew's is newer upstream and has tools Swift lacks (`llvm-mca`, `opt`). Use the first to ask what
-the compiler did, the second for experiments.
-<!-- src: AGENTS.md "Swift's LLVM vs Homebrew's" -->
-
-#### 4.2 Inlining and its cost model
-
-Inlining ([section 4.1](#41-the-pipeline-sil-then-llvm)) removes the call's overhead, but its larger benefit is that the optimizer then sees one
-function: it can keep values in registers across what was a call boundary, fold
-constants, and merge checks. **Outlining** is the reverse: moving code into a separate function.
-<!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Inlining" -->
-
-Both Swift's SIL inliner and LLVM's inliner use a **cost model**: they inline when the estimated benefit exceeds the
-callee's estimated size. Both can decline. The SIL inliner declined an `@inline(__always)` match search into Brotli's parse
-loop once the loop grew ("Not profitable to inline … cost = 785", visible with `Tools/remarks --passes sil-inliner`), and
-LLVM then found it "too costly".
-<!-- src: AGENTS.md "@inline(__always) is a hint; @inline(always) is a guarantee" -->
-
-Swift has three levels of request:
-
-- `@inlinable` makes the function's body visible to other modules so they *can* inline and specialize it. It does not mean
-  "inline". A new `BytesWriter` initializer, only `@inlinable`, was called out of line from NativeZip's decode function
-  (789 → 891 instructions, the writer returned through memory).
-  <!-- src: AGENTS.md "`@inlinable` doesn't mean inlined" (789 → 891) -->
-- `@inline(__always)` is the older, underscored attribute: a strong hint without a guarantee. Anything a hot function
-  calls once per entry, initializers included, should be `@inline(__always)`.
-  <!-- src: AGENTS.md "`@inlinable` doesn't mean inlined" -->
-- `@inline(always)` (Swift Evolution proposal SE-0496, in Swift 6.3) is a guarantee. Adopting it, with the decoder split
-  into small functions that each hold their cursors as locals, was the largest of the changes that took the DEFLATE
-  decoder from 2x slower than zlib to faster. It also made Brotli's match search inline where `@inline(__always)` had
-  not (quality 5 ran 2–8% more instructions without it).
-  <!-- src: Bytes/OPTIMIZATION.md (old) §5 "2. A function that isn't inlined" (SE-0496, DEFLATE); AGENTS.md "@inline(__always) is a hint; @inline(always) is a guarantee" (quality 5, 2–8%) -->
-
-An inlinable function is not free to *add*: a rare path inlined into a hot function grows it, and can slow the inputs
-that never take it. So inlining is chosen per function, measured both ways; Part III (["Rare paths stay out of line"](#rare-paths-stay-out-of-line))
-has the DEFLATE case.
-<!-- src: AGENTS.md "Rare paths stay out of line even when they're the thing being optimized" -->
-
-#### 4.3 Generics, specialization, and metadata
-
-A generic function compiled once for all types must work without knowing a type's size or how to copy it. It receives
-**type metadata** and **witness tables** (per-type tables of function pointers for protocol requirements) and calls through
-them: slow, and opaque to the optimizer. Specialization ([section 4.1](#41-the-pipeline-sil-then-llvm)) makes a copy for the concrete type, in which the
-metadata calls become direct operations or disappear. It happens when the generic function's body is visible (in the
-same module, or from another module through `@inlinable`) and the call site knows the type. Otherwise the
-unspecialized fallback runs, with calls through metadata.
-<!-- src: general background; Bytes/OPTIMIZATION.md (old) §13 glossary "Value witness table"; AGENTS.md "Byte-only formats use AlignedBytesReader" ("Check new ones with Tools/calls … --callee metadata") -->
-
-This is why Bytes' cursors are generic over a mode: `GenericBytesReader<Mode>` with `BitAddressable` and `ByteAligned`
-modes. After specialization, the byte-aligned mode's bit offset is the constant 0 and every test of it folds. An
-out-of-line helper on the cursor that is not constrained to one mode stays generic and takes type metadata at every call,
-so such helpers belong in the `BitAddressable`-constrained extensions. `Tools/calls … --callee metadata` finds the ones
-that slipped.
-<!-- src: AGENTS.md "Byte-only formats use AlignedBytesReader and AlignedBytesWriter" ("Out-of-line helpers on the cursors belong in the BitAddressable-constrained extensions, so they aren't generic. Check new ones with Tools/calls … --callee metadata"); Bytes/Benchmarks/RESULTS.md line 843, 850 -->
-
-Standard-library generics can also fail to inline: `SIMD8<UInt16>(truncatingIfNeeded:)` in LZBITMAP's decoder was
-inlined until the LZFSE and LZVN encoders in the same module also used SIMD conversions. Then it stayed a call (6 per
-16 groups), and decoding ran 12–15% more instructions with no change to the decoder's file. Bytes widens with a byte
-zip and narrows with `_lowBytes` instead.
-<!-- src: AGENTS.md "Generic standard-library SIMD conversions are inlined only while they have few callers" -->
-
-**Existentials.** A value of type `any P` is an **existential**: a box holding a value of unknown type plus the witness
-table for `P`. Calls through it are dynamic and the box may allocate. Bytes' cursor design avoids them: "no class, no
-buffer, no existential".
-<!-- src: Bytes/OPTIMIZATION.md (old) §3 "A small struct of plain values" (no class, no buffer, no existential) -->
-
-#### 4.4 Reference counting (ARC)
-
-Classes (and closures that capture, and arrays' storage) are reference counted: copying a reference **retains** (adds one
-to its count) and dropping it **releases** (subtracts one, freeing at zero). These are runtime calls (`swift_retain`,
-`swift_release`) doing atomic updates, costly in any loop that makes them. SIL has passes that remove pairs. Seeing `swift_retain` or `swift_release` in a hot loop's `Tools/calls` output means one was not removed.
-<!-- src: AGENTS.md "Workflow" step 4 ("If something is called that shouldn't be (retain/release, outlined destroy, swift_task_switch, unspecialized generics): Tools/calls, then Tools/sil-trace"); mechanism is general background -->
-
-Two probes show runtime calls that even simple class code makes. The first reads a stored property of a `final class`
-instance:
-
-```swift
-public final class Node { public var next: Node?; public let value: Int; init(_ v: Int) { value = v } }
-func second(_ n: Node) -> Int { n.next?.value ?? 0 }
-```
-
-```asm
-; probe: second(_:)    x0 = the Node
-  sub   sp, sp, #0x40                   ; a stack frame, because...
-  stp   x20, x19, [sp, #0x20]           ; (saving registers)
-  stp   x29, x30, [sp, #0x30]           ; (saving the frame pointer and return address)
-  add   x29, sp, #0x30                  ; set the frame pointer
-  mov   x19, x0                         ; keep the object across the call
-  add   x0, x0, #0x10                   ; x0 = address of the `next` field
-  add   x1, sp, #0x8                    ; x1 = scratch space for the access record
-  mov   x2, #0x0                        ; x2 = 0: "read access"
-  mov   x3, #0x0                        ; x3 = 0 (the fourth argument)
-  bl    <relocation: swift_beginAccess> ; ...the DYNAMIC EXCLUSIVITY CHECK: is anyone else modifying `next` right now?
-  ldr   x8, [x19, #0x10]                ; load `next`
-  cbz   x8, <L1>                        ; nil?
-  ldr   x0, [x8, #0x18]                 ; load next.value
-  b     <L2>                            ; to the shared exit (not shown)
-```
-
-<!-- src: scratchpad probe d.swift `second`; relocation names from xcrun objdump -dr d.o (swift_beginAccess) -->
-
-The call is **exclusivity enforcement**: Swift checks at run time that a class property is not read while being modified.
-The probe also shows the cost of a class property in a hot loop: a runtime call where a struct field would be a load.
-The second probe, which pushes an object into an array, calls `swift_unknownObjectRetain` (the array then holds a
-reference) and the array's append machinery.
-<!-- src: scratchpad probe d.swift `keep` (relocations: swift_unknownObjectRetain, specialized Array._appendElementAssumeUniqueAndCapacity) -->
-
-The remedy is in the design. Bytes' cursors are structs of plain values (a `RawSpan`, the untyped span of bytes; a byte
-offset; a bit offset; a bit order: 40 bytes), and parsed values are views of the input, so there is nothing to retain. MQTT's views parse 8.6x
-faster than conventional parsing into `[UInt8]` and `String` on one core, and 18.6x on all cores, where the conventional
-code's allocations contend for the allocator.
-<!-- src: Bytes/OPTIMIZATION.md (old) §3 "A small struct of plain values" (40 bytes); MQTT/Benchmarks/RESULTS.md 2026-11-19 "The views against the conventional code" (8.6x one core, 18.6x all cores on the M3; supersedes the older 5.5x / 11x) and "Interpretation" (the Current section attributes the poor scaling to the allocator) -->
-
-**Value witnesses and resilience.** A struct that contains a resilient field (one whose layout the compiler cannot see,
-such as `Date?` from a framework) is copied through its type's value-witness functions (the per-type functions that
-copy, move, and destroy a value; `swift_cvw_initWithCopyImpl` in profiles) instead of with a `memcpy`. Jobs that are queued, sorted, and handed between tasks are cheaper as final classes.
-<!-- src: AGENTS.md "Payload structs with resilient fields (`Date?`) copy through value witnesses" -->
-Likewise, a `~Escapable` struct (a type whose values cannot outlive what they borrow; Part II, ["`~Escapable`: the
-compiler checks the lifetime"](#escapable-the-compiler-checks-the-lifetime)) with more than 6 leaf fields is destroyed at `-O` even when every field is trivial; from
-another module, the destroy is an indirect call to a no-op through the type's value witness table, costing 2.5–3% of
-MQTT's per-packet time.
-<!-- src: Bytes/OPTIMIZATION.md (old) §12 table row "~Escapable structs with more than 6 leaf fields" -->
-
-An `outlined destroy` or `outlined copy` in a profile is the compiler's out-of-line helper for copying or destroying a
-compound value; like the above, it signals values the optimizer could not keep in registers.
-<!-- src: AGENTS.md "Workflow" step 4 (outlined destroy named among things to chase); Bytes/OPTIMIZATION.md (old) §11 "Big enums are expensive to pass around" ("each test of its case calls an outlined ... get tag function") -->
-
-Big enums show the same effect: MQTT's `MQTTPacket` enum is 153 bytes, too big for registers, so it is returned through a
-pointer, and testing its case calls an out-of-line "get tag" function. Giving each packet type its own
-`init(parsing:)` and `write(to:)`, dispatched once on the frame's type, raised encoding throughput 68% and parsing
-throughput 58%.
-<!-- src: Bytes/OPTIMIZATION.md (old) §11 "Big enums are expensive to pass around"; AGENTS.md "Enums" -->
-
-#### 4.5 Lazy globals: `swift_once`
-
-A `static let` or a global is initialized **lazily**: every use checks a once-token inline and, until the token says
-done, calls `swift_once`, which runs the initializer the first time. If the compiler can evaluate the initializer at
-compile time (a literal), the value is stored statically and no check remains. A probe makes both visible:
-
-```swift
-public struct Table { public static let squares: [Int] = (0..<256).map { $0 * $0 } }   // computed: lazy
-public struct Tag   { public static let magic: UInt32 = 0x504B0102 }                   // literal: static
-```
-
-```asm
-; probe: Table.squares[i & 255]       x0 = i
-  adrp  x8, <the once-token page>       ; x8 = address of the "has it been initialized" token
-  ldr   x8, [x8]                        ; load the token
-  cmn   x8, #0x1                        ; compare with -1 ("done")
-  b.ne  <L1>                            ; not done yet: go call swift_once, which runs the initializer
-<L0>:
-  ... ldr x10, [x8, #0x10]              ; load the array's count
-  cmp   x9, x10                         ; index in range? (the array bounds check)
-  b.hs  <L3>                            ; else trap
-  add   x8, x8, x9, lsl #3              ; address = base + index*8
-  ldr   x0, [x8, #0x20]                 ; load the element (the elements start 0x20 into the array object)
-
-; probe: Tag.magic
-  mov   w0, #0x102                      ; 0x504B0102 as two instructions: the constant is in the code
-  movk  w0, #0x504b, lsl #16            ; (move-keep: put 0x504B into the upper half-word)
-  ret                                   ; no check, no load
-```
-
-<!-- src: scratchpad probe d.swift `square` and `magic` (relocation _swift_once in square) -->
-
-Only computed initializers are lazy: literal `static let` arrays and `InlineArray`s are statically initialized with no
-`swift_once` (check with `nm` for no once token, or `Tools/calls --callee swift_once`).
-<!-- src: AGENTS.md "Literal `static let` arrays and `InlineArray`s are statically initialized" -->
-
-The cost shows in measured places. An initializer that the compile-time evaluator could not fold cost zip-record parsing
-41% more instructions, and a global read inside a measured loop made one benchmark bimodal (78 K and 104 K instructions
-per iteration). Removing a lazy global can also cost: CRC-32's tables, made literals, cost 64-byte checksums +10.7% until
-the inner update was moved out of line. Part III (["Technique 6: no lazy globals on the hot path"](#technique-6-no-lazy-globals-on-the-hot-path) and ["No lazy globals
-inside a measured loop"](#no-lazy-globals-inside-a-measured-loop)) has the details.
-<!-- src: Bytes/OPTIMIZATION.md (old) §11 "Write constants as literals" (41%); AGENTS.md "No lazy globals inside a measured loop" (78 K / 104 K); AGENTS.md "A table that becomes a compile-time constant can make LLVM rematerialize its address in the loop" (+10.7%) -->
-
-#### 4.6 Bounds checks and overflow checks
-
-Swift checks array and span indices and traps on integer overflow. Each check is a compare and a well-predicted branch
-([section 3.4](#34-compare-branch-and-select)), cheap on its own, but two things make them costly in hot code. A failing check is an *early exit*, which
-blocks vectorization ([section 2.1](#21-what-simd-is)). And checks the optimizer cannot merge pile up.
-<!-- src: Bytes/OPTIMIZATION.md (old) §6 intro -->
-
-`&+`, `&-`, `&*` are the **wrapping** operators: they never trap, and compile to the bare instruction (the `overflow` and
-`wrap` probe above: `adds`+`b.vs`+`brk` against one `add`). Bytes' cursor arithmetic uses them where overflow is
-impossible by construction.
-<!-- src: scratchpad probe d.swift; Bytes/OPTIMIZATION.md (old) §6 ("with wrapping arithmetic (&-) because the cursor knows it can't overflow") -->
-
-An index of a plain `Array` shows both a sign test and a count compare:
-
-```asm
-; probe: func spanAt(_ s: [UInt8], _ i: Int) -> UInt8 { s[i] }     x0 = array object, x1 = i
-  tbnz  x1, #0x3f, <L0>                 ; i < 0? trap
-  ldr   x8, [x0, #0x10]                 ; the array's count (stored at offset 0x10 of the object)
-  cmp   x1, x8                          ; compare i with the count
-  b.hs  <L1>                            ; i >= count (unsigned: also catches negatives)? trap
-  add   x8, x0, x1                      ; x8 = object address + i
-  ldrb  w0, [x8, #0x20]                 ; the bytes start at offset 0x20
-  ret                                   ; return the byte
-<L0>: brk #0x1                          ; trap: negative index
-<L1>: brk #0x1                          ; trap: index past the end
-```
-
-<!-- src: scratchpad probe a.swift `spanAt` -->
-
-(The first test is redundant with the unsigned compare; the compiler emitted both for the array subscript.) Part III
-(["Remove the checks the compiler cannot prove away"](#2-remove-the-checks-the-compiler-cannot-prove-away)) shows how Bytes removes them: a loop over typed spans leaves one check per span;
-`assume` states an invariant the cursor maintains; a count check is a single unsigned compare
-(`UInt(bitPattern: n) <= UInt(bitPattern: remaining)`).
-<!-- src: Bytes/OPTIMIZATION.md (old) §6; AGENTS.md "A count check is one unsigned compare" -->
-
-**`assume`, `likely`, `unlikely`.** Bytes has internal wrappers over compiler builtins: `assume(_:)` tells the optimizer a
-condition holds ("Unchecked: if `condition` is false, behavior is undefined"), and `likely`/`unlikely` set a branch's
-weight. `assume(_byteOffset <= span.byteCount)` lets LLVM merge field checks. But hints can hurt: the fourth assumption,
-`_byteOffset >= 0`, is true but was deliberately left out, because it alone stopped LLVM from vectorizing loops of single
-reads (14 against 113 GB/s). Without `likely`/`unlikely`, bit-field parsing took 14% more instructions (689 K → 787 K).
-<!-- src: Bytes/Sources/Bytes/Builtins.swift (assume, likely, unlikely definitions and docs); Bytes/OPTIMIZATION.md (old) §6 ("14 against 113 GB/s") and §11 "Measure hints" (689 K → 787 K) -->
-
-#### 4.7 `unsafe` and strict memory safety
-
-Bytes compiles most targets with Swift's **strict memory safety** (`.strictMemorySafety()` in `Package.swift`): the compiler
-flags every use of an unsafe construct (a raw pointer, an unchecked load) unless it is marked with the `unsafe`
-keyword. The project's rule is that every `unsafe` expression carries a comment saying why it is safe. This confines
-unchecked code to a few functions, each behind the cursor's own check, instead of scattering it.
-<!-- src: Bytes/Package.swift lines 21 (strictSettings uses .strictMemorySafety()); AGENTS.md "Swift style here" ("every unsafe expression with a comment saying why it's safe"); Bytes/OPTIMIZATION.md (old) §6 ("the unchecked accesses stay, confined to a few functions") -->
-
-Measured against the safe alternatives, checked cursor reads cost 24% more instructions for field parsing and 2–8x for
-odd widths, and stopped bulk loops from vectorizing; the standard library's span bounds check needs `offset >= 0`, which the cursor
-deliberately does not assume, so it stays a second check.
-<!-- src: Bytes/OPTIMIZATION.md (old) §6 "When the standard library's safe accessors cost too much" -->
-
-#### 4.8 Typed throws and error boxing
-
-A function that `throws` (untyped) can throw any error, so the error travels as an `any Error` box and creating one
-allocates (`swift_allocError`). **Typed throws** (`throws(BytesError)`) says exactly which error, so it can travel as a
-plain value. A probe shows the difference at the throw site:
-
-```swift
-enum E: Error { case bad }
-func check(_ x: Int) throws(E) -> Int    { if x < 0 { throw .bad }; return x }   // typed
-func checkAny(_ x: Int) throws -> Int    { if x < 0 { throw E.bad }; return x }  // untyped
-```
-
-The untyped version's throw path calls `swift_allocError` (a heap allocation to box the error) and `swift_willThrow`. The
-typed version calls `swift_willThrowTypedImpl` instead (after an OS-version availability check,
-`_stdlib_isOSVersionAtLeastOrVariantVersionAtLeast`) and allocates nothing. The success path of both is the same two
-instructions (`tbnz`, `ret`).
-<!-- src: scratchpad probe d.swift `check` and `checkAny`, relocations from xcrun objdump -dr (check: _stdlib_isOSVersionAtLeastOrVariantVersionAtLeast, _swift_willThrowTypedImpl; checkAny: _swift_allocError, _swift_willThrow); the availability-check overhead matches Bytes/OPTIMIZATION.md (old) §12 table row "Typed-throw sites check OS availability" -->
-
-Two traps. A `do { } catch` around a typed-throws call boxes the error (`swift_allocError`) unless it is written
-`do throws(E) { }`. And an unannotated closure `{ x in … }` passed to a generic `throws(E)` parameter is inferred as
-`throws(any Error)` (Swift 6.4, without the `FullTypedThrows` feature). Such a closure was not inlined into Bytes' array
-builder: the writer went through memory, +3% instructions. Annotated `{ (x) throws(BytesError) in … }`, it was inlined.
-<!-- src: AGENTS.md "Typed throws: do { } catch ... boxes the error"; AGENTS.md "Closures passed to a generic throws(E) parameter" -->
-
-#### 4.9 Function merging, and benchmarks that lie
-
-LLVM merges functions whose code is identical, and in Swift's pipeline also functions that differ only in constants,
-which become a parameter of one `merged …` function. That is useful as a proof (two probes becoming one symbol shows an
-abstraction is free), and it is also a trap. When a benchmark compares two variants chosen by a constant `Bool`, LLVM
-can fold the two copies back into one `merged …` function taking the constant as a parameter, so both variants test it
-in the hot loop.
-Part III (["Function merging can undo a specialization"](#function-merging-can-undo-a-specialization)) has the cases and how to check for them.
-<!-- src: AGENTS.md "Old and new code in one benchmark run" paragraph; Bytes/OPTIMIZATION.md (old) §2 "Check a new API's code from another module" -->
-
-#### 4.10 The two vectorizers and their remarks
-
-LLVM has two relevant vectorizers. The **loop vectorizer** rewrites a loop to handle several iterations per pass: it needs
-a loop whose iterations are independent, without early exits or per-lane addresses. The **SLP vectorizer** (superword-level
-parallelism) merges *straight-line* scalar operations on neighboring data into vector operations: for example, 16 scalar
-loads or stores in a kernel become vector ops with lane moves. Both estimate with a cost model ([section 4.2](#42-inlining-and-its-cost-model)) whether the
-vector form pays, and Swift has no loop pragma (a source annotation that would force the choice) to override it.
-<!-- src: Bytes/OPTIMIZATION.md (old) §7 table ("Two 64-bit lanes: LLVM's cost model ... Swift has no loop pragma"); AGENTS.md "Vectorize independent work, not a dependent chain" (SLP turns a scalar kernel's 16 loads or stores into vector ops with lane moves); AGENTS.md "Tools/remarks" (passes slp-vectorizer, licm) -->
-
-`Tools/remarks` asks Swift's LLVM why. Typical answers: "Cannot vectorize early exit loop" (usually a bounds-check trap),
-and "loop control flow is not understood" (branches in the body). The second is often caused by LLVM's **jump
-threading**, a pass that turns correlated `if`s into direct jumps between their outcomes.
-<!-- src: AGENTS.md "Tools/remarks" description -->
-
-A probe of the early-exit case, `for b in s where b == 0 { return true }`:
-
-```asm
-<L0>:                                   ; one byte per iteration
-  ldrb  w10, [x0], #0x1                 ; load a byte; pointer += 1
-  cmp   w10, #0x0                       ; is it zero?
-  cset  w8, eq                          ; the answer so far: 1 if the byte is zero
-  cmp   w10, #0x0                       ; the same test again, for the exit condition
-  ccmp  x9, #0x0, #0x4, ne              ; keep going only if (byte != 0) AND (count remaining != 0)
-  sub   x9, x9, #0x1                    ; count -= 1
-  b.ne  <L0>                            ; next byte
-```
-
-<!-- src: scratchpad probe a.swift `firstNonzero` -->
-
-The loop leaves when it finds a zero, so it must examine bytes in order: scalar, 7 instructions per byte. The fix, in
-Bytes, is explicit SIMD that tests 16 bytes per step (Part II, ["Scanning and shuffles: `ByteLanes`, `ByteMatches`,
-`GroupShuffle`, `CBytesNEON`"](#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon)), and the zip signature search that uses it is 15x faster (34 µs to 2.3 µs for 64 KB).
-<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "Search 64 KB backwards: RawSpan.load per offset" 33,983 ns and ": lastByteOffset(of:)" 2,293 ns (14.8x); Bytes/OPTIMIZATION.md (old) §8 "Searching 16 positions at once" -->
-
-### 5. Measuring
-
-Every claim about speed in this document rests on a measurement, and the measurement habits matter as much as the
-techniques. The ground rules from the repository: *measure, don't assume* (every optimization claim gets a benchmark
-baseline before and after), and *check the machine code, not just the timing*.
-<!-- src: AGENTS.md "Ground rules" first two bullets -->
-
-#### 5.1 Instructions, cycles, and time
-
-Three quantities, three roles:
-
-- **Time** is what users feel, but it drifts: single-core times move 5–10% between runs minutes apart, up to 10% between
-  days (unchanged controls such as Foundation's encoder move too), and transfers vary ±20%. Memory-bound runs were
-  worse: one switched between two levels about 20% apart (about 2,250 and 2,760 µs), unchanged code and `memset`
-  included.
-  <!-- src: AGENTS.md "Compare times only within one interleaved run"; Bytes/OPTIMIZATION.md (old) §2 "Compare times only within one interleaved run" (2,250 and 2,760 µs) -->
-- **Instructions** are deterministic for single-threaded work: a run with far fewer iterations gives a p50 (the median)
-  within 0.3% of a 1,000-iteration run's. But counts under about 100 K per iteration vary ±10% between processes, and file-system benchmarks
-  include the kernel's instructions and vary 20–40% between samples. Judge by the larger single-threaded counts.
-  <!-- src: AGENTS.md "Benchmarks" bullet "Size iterations by the work" (within 0.3%) and "What one run can't tell" (±10%, 20–40%) -->
-- **Cycles** (from hardware counters) show what the core was doing with its time. Set beside instructions they explain a
-  mismatch: a change that cuts 20% of instructions but no time means the loop is bound by something else (latency,
-  memory, one busy execution unit), which is itself information.
-  <!-- src: Bytes/OPTIMIZATION.md (old) §2 "Count instructions, not just time" and "Ask the CPU"; AGENTS.md "Tools/counters" -->
-
-Use instruction counts to judge a change and times to confirm it. On a second machine, keep both: an M1 Max core took
-1.31x as long as an M3 Ultra core over 773 benchmarks with *identical* instruction counts, which is how it was known that
-the same code ran on both.
-<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "The short version" 1 and "How the comparison was made" -->
-
-Even instruction counts can mislead. An unchanged 3-byte-run benchmark went 104 → 78 → 104 K instructions across three
-steps in code nobody touched. It was first attributed to code layout; the cause was a lazy global read inside the
-measured loop ([section 4.5](#45-lazy-globals-swift_once)). Identical code also differed by a constant of about 1.3 K per iteration between two builds
-of a harness. So a move under about 1% needs a second look before it is called a regression or a win.
-<!-- src: Bytes/OPTIMIZATION.md (old) §2 "Track every change across every package" (104 → 78 → 104 K, "layout"; under about 1% needs a second look); AGENTS.md "No lazy globals inside a measured loop" (Bytes' "Runs: … 3-byte" rows bimodal, 78 K and 104 K, from swift_once); AGENTS.md "Old and new code in one benchmark run" (~1.3 K) -->
-
-#### 5.2 package-benchmark and its process model
-
-Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark): `swift package
---disable-sandbox benchmark [--filter REGEX]`, `… baseline update NAME` to save a baseline, `… baseline compare A B` or
-`Tools/bench-table PKG A B` to compare. Saved baselines live in each package's `.benchmarkBaselines/`, allocation
-thresholds in `Thresholds/`. It reports wall-clock time, instructions, and `malloc` counts at percentiles (p0, p25, p50,
-p75, p90, p99, p100); this document's numbers are p50.
-<!-- src: AGENTS.md "Repository" paragraph and "Benchmarks (ordo-one/package-benchmark)" first bullet; Tools/bench-table usage (--percentile p0 p25 p50 p75 p90 p99 p100, default p50) -->
-
-The framework's **process model** shapes how benchmarks must be written: it starts the benchmark executable once to list the
-benchmarks and again for *each* benchmark, and every start runs the whole `benchmarks` closure. That closure should only
-register. Fixtures (the input data a benchmark works on) are made lazily in a benchmark's `setup:` (which runs only in
-that benchmark's process, unmeasured).
-Part III (["Measuring honestly"](#13-measuring-honestly)) gives what eager fixtures cost and the other rules for the measured loop.
-<!-- src: AGENTS.md "A benchmark costs a few seconds at most" bullet (process model) -->
-
-Two practical rules: every plugin invocation costs about 25 s of build, so batch filters into one invocation, and
-`--filter` must match the whole benchmark name. And it prints "Build complete!" for its own tool, then builds the benchmark
-targets: an edit made after that line broke a queued baseline's build, so queue every "before" baseline before the first
-edit, and do not touch a package (or what it depends on) until the first result table prints.
-<!-- src: AGENTS.md "Benchmarks" bullets "Every plugin invocation costs about 25 s", "--filter must match the whole benchmark name"; "One implementation each" lesson "package-benchmark prints 'Build complete!' for its tool, then builds the benchmark targets" -->
-
-#### 5.3 Allocation gates
-
-A workload that should not allocate gets a benchmark counting only `malloc` calls against a **threshold** file at 0: a
-**gate** that fails if anything allocates. To find a source when one fails: `Tools/calls … --callee
-'swift_allocObject|swift_slowAlloc|malloc'` statically, `Tools/runtime-count --break swift_allocObject` dynamically, and
-`Tools/allocations` for responsible callers. The malloc interposer (the framework's replacement `malloc` that counts
-calls) costs about 10% on large transfers and biases comparisons with libraries that allocate per call (Part III,
-["Malloc counting biases comparisons with libraries"](#malloc-counting-biases-comparisons-with-libraries)), so allocation and timing benchmarks are kept separate. It also traps on thread exit, so benchmarks that start threads cannot
-count mallocs; count them in single-threaded ones.
-<!-- src: AGENTS.md "Allocations: package-benchmark's malloc counter with a Thresholds/ file at 0 is the gate"; "The malloc interposer costs ~10%" bullet; "package-benchmark's malloc interposer traps on thread exit"; Bytes/Benchmarks/RESULTS.md "Benchmark coverage pass (2026-11-19)" ("the timed configurations no longer count mallocs (the interposer biased comparisons with libraries that allocate per call") -->
-
-Instruments' Allocations is not always enough to find a source, and the reason is worth knowing. Its export lists only the
-allocations *still live* at the end of the recording, and the callers of allocations made before it attached read
-"<Call stack limit reached>". Anything allocated and freed again, such as a heap box per item or a temporary array,
-shows up only in the counts by size class, never with a caller. Two methods find those. LLDB breakpoints on
-`swift_slowAlloc`, `malloc`, `malloc_type_malloc`, `calloc`, and `realloc`, each running `bt 14; continue`, on the
-`-debuggable` release binary, then grouped by the first stack frame in the program's own code (an allocation through
-`swift_slowAlloc` stops twice, so a `malloc` stop whose caller is `swift_slowAlloc` is dropped). Or **`Tools/allocations
---history`**, which runs the program under LLDB with **malloc stack logging in full mode** (`MallocStackLoggingNoCompact`:
-every event recorded with its stack, where the default lite mode keeps only live allocations), stops at `exit`, dumps the
-events with `malloc_history -allEvents`, and groups every allocation by the innermost frame of the program's own image.
-Full mode changes what it measures: libobjc then gives each autorelease pool push a fresh 4 KiB page, and Swift
-Concurrency pushes a pool per job on Darwin, so those pages, which a normal run does not allocate, are left out and
-counted separately. Use full mode to find *where* allocations come from, and a benchmark's malloc counter or a
-breakpoint count to say *how many* there are.
-The first use traced a whole NativeAEA extraction (30,363 entries, 189 segments, about 40 s under the debugger): 7,364
-heap allocations in the process, none per file, and the two that grew with the data were both found this way (Part III,
-["Technique 9"](#technique-9-a-var-pointer-borrowed-by-spans-is-heap-boxed)).
-<!-- src: Tools/allocations --help (Instruments' export lists live allocations only; "<Call stack limit reached>"; --history, MallocStackLoggingNoCompact, malloc_history -allEvents, autorelease pool pages left out); NativeAEA/RESULTS.md "2026-11-22, evening: allocations in an extraction, traced" "Method" and "What it found" (the breakpoint list and `bt 14; continue`; 189 segments, 30,363 entries, "about 40 s under the debugger"; "7,364 heap allocations in the whole process … none per file") -->
-
-**`Tools/untracked`** is the other process-level trap this repository met. A session started from a downloaded terminal
-is tracked by the kernel, which then owns `com.apple.provenance` on everything the session creates, so a test that
-restores that attribute never reads back its own value; `Tools/untracked -- COMMAND` runs the command as a `launchctl`
-job outside the tracked process tree.
-<!-- src: AGENTS.md "Tools/untracked"; NativeZipArchive/Benchmarks/RESULTS.md "2026-11-21 (later)" parenthetical (2026-11-22) ("in a session macOS tracks, the kernel puts it on everything made, references included") -->
-
-#### 5.4 Interleaved A/B runs
-
-To verify a timing change: extract the old code (`git archive <commit> Pkg Bytes … | tar -x -C "$SCRATCH/old"`), build
-both, and alternate old and new runs (`baseline update ab-old-1`, `ab-new-1`, `ab-old-2`, …), then compare round by round.
-A regression that showed in both rounds of one comparison vanished in three more alternating runs. For parallel changes,
-compare old and new in one process. One `concurrentPerform` per call, with workers taking the next chunk, was 8–22%
-faster than two rounds of one chunk per lane (parallel worker) and 22–41% faster than four, measured interleaved; across
-benchmark runs those rows swing 10–30%.
-<!-- src: AGENTS.md "Compare times only within one interleaved run" and "Parallel compression: avoid rounds"; Bytes/OPTIMIZATION.md (old) §2 (regression vanished in three more alternating runs) -->
-
-Sharing a function misleads too. When a new path and its reference sat in one function behind a run-time flag, changing
-the new path moved the reference's register allocation, and the unchanged reference went 70 → 102 K instructions. So
-variants compared in one run each get their own `@inline(never)` function over a shared `@inline(__always)` body.
-<!-- src: AGENTS.md "Old and new code in one benchmark run" (70 → 102 K) -->
-
-#### 5.5 The tools in `Tools/`, one example each
-
-All tools share conventions: `--help` prints usage; results on stdout, tab-separated where tabular (pipe to `column -t -s
-$'\t'`); notes on stderr; exit 0 success, 1 a check failed, 2 bad usage or missing dependency. Xcode tools are found with
-`xcrun`, so `TOOLCHAINS=<bundle id>` switches the toolchain for every tool. `Tools/doctor` reports the machine's CPU,
-toolchains, and tools.
-<!-- src: AGENTS.md "Start here" -->
-
-**Static: what the compiler produced.**
-
-- **`Tools/loops`** finds each loop in matching functions, with its size, depth, mix, and a verdict (`vector128`,
-  `vector64`, `scalar`, `+lane-moves`, `+calls`). With `--require`/`--forbid` it is an assertion:
-  `Tools/loops --target Bytes BytesBase64 encodeBlocks --require tbl,zip --forbid mov.b,ins` fails (exit 1) if the
-  Base64 kernel lost its `tbl`/`zip` or grew lane inserts. PATTERN is a regex on demangled names without parameter types:
-  anchor it or overloads match too.
-  <!-- src: AGENTS.md "Tools/loops" description and its two examples; RESULTS-base64.md line 15 -->
-- **`Tools/remarks`** shows Swift's own LLVM optimization remarks: loops vectorized (with width) or not, and why;
-  `--passes` selects others (`sil-inliner`, `sil-generic-specializer`, `inline`, `slp-vectorizer`, `licm`).
-  <!-- src: AGENTS.md "Tools/remarks" -->
-- **`Tools/calls`** lists static call sites per caller and callee (demangled), from relocations in objects: *"is
-  `swift_retain` still called from the hot function?"*; `--callee 'SIMD.init'` finds the vector-literal trap.
-  <!-- src: AGENTS.md "Tools/calls"; AGENTS.md "Constant vectors" lesson (Check new kernels with Tools/calls … --callee 'SIMD.init') -->
-- **`Tools/sil-trace`** and **`Tools/swiftc-target`** ([section 4.1](#41-the-pipeline-sil-then-llvm)).
-- **`Tools/mca`** runs `llvm-mca` (LLVM's static throughput model) on a loop for a throughput bound. Treat it as a lower
-  bound only: LLVM's Apple models derive from Cyclone, an early Apple core (every `tbl` is one micro-op whatever its
-  table count). It predicted 7.7 cycles per 48 bytes for two Base64 kernels measured at 9.1 and 8.4.
-  <!-- src: AGENTS.md "Tools/mca" -->
-- **`Tools/bn`** drives the MCP server built into Binary Ninja (a disassembler) for intermediate-language (IL) views of
-  loops, with NEON shown as intrinsics (`vqtbl3q_s8`, `vzip1q_s8`). It complements the scripts and needs the app
-  running.
-  <!-- src: AGENTS.md "Tools/bn" and "Binary Ninja MCP" assessment -->
-
-**Dynamic: what the program did.**
-
-- **`Tools/counters`** uses Instruments' CPU Counters through `xctrace` (no `sudo`). The default `bottlenecks` mode gives
-  the share of cycles useful, discarded, front-end-delivery-limited, and back-end-processing-limited;
-  `simd_fp_unit_instructions` counts SIMD work, the run-time proof of vectorization: Base64's driver executed 18.5 G SIMD
-  ops, its scalar variant 0.
-  <!-- src: AGENTS.md "Tools/counters"; Bytes/OPTIMIZATION.md (old) §2 point 4 (18.5 billion; zero) -->
-- **`Tools/profile`** is a Time Profiler run symbolicated from a dSYM (the debug-symbol bundle `dsymutil` makes), so
-  leaf frames include *inlined* functions: in
-  Base64, `bytes_interleave4` took 39% inside `encodeBlocks`. **`Tools/sample-top`** uses macOS `sample` for per-thread
-  stacks of a live process.
-  <!-- src: AGENTS.md "Tools/profile", "Tools/sample-top" -->
-- **`Tools/runtime-count`** uses LLDB breakpoints that count and continue (`swift_task_switch`, `swift_allocObject`,
-  `malloc`, `swift_retain`); each hit costs tens of µs and perturbs timing, so run two workload sizes to separate
-  per-iteration from fixed counts. `--who swift_task_switch=x0` tallies which async function switched. In NativeAEA,
-  marking internal async functions `nonisolated(nonsending)` (which keeps an async function on its caller's executor;
-  [Part IV](#part-iv-concurrency-and-further-reading)) took checks from 21,374 to 1,467–1,481 for 1,001 files (the two records differ).
-  <!-- src: AGENTS.md "Tools/runtime-count" and "Threads to structured concurrency" bullet 1 -->
-- **`Tools/tasks`** uses Instruments' Swift Concurrency template: per task, its runs, threads, thread and actor switches
-  (real hops), continuation waits, and the wait from runnable to running. It records moves but not executor checks, so
-  pair it with `Tools/runtime-count`.
-  <!-- src: AGENTS.md "Tools/tasks" -->
-- **`Tools/allocations`** uses Instruments' Allocations (counts by size class, then by responsible caller) when a malloc
-  threshold fails. It sees only allocations still live at the end; `--history` runs the program under LLDB with malloc
-  stack logging in full mode to find the ones freed again ([section 5.3](#53-allocation-gates)).
-  <!-- src: AGENTS.md "Tools/allocations"; Tools/allocations --help -->
-- **`Tools/bench-table`** puts baselines side by side with change, units normalized (counts unscaled, times in µs).
-  <!-- src: AGENTS.md "Tools/bench-table" -->
-- **`Tools/socket-ceiling`** measures the kernel's local-socket throughput with blocking C sockets on plain threads, the
-  ceiling for networking benchmarks (SocketStream's transfers reach most of it).
-  <!-- src: AGENTS.md "Tools/socket-ceiling" -->
-- **`Tools/cpu-probe`** measures what one core can do, in C and inline assembly: the clock, instruction latency and
-  throughput in cycles, load-to-use latency by working set, and read/store bandwidth by thread count. The M1 Max numbers
-  in this document ([section 1](#1-how-a-modern-cpu-runs-your-code)) come from it.
-  <!-- src: AGENTS.md "Tools/cpu-probe" -->
-
-Anything that attaches to a process (Instruments' Allocations, `lldb`, `sample`) needs the target signed with the
-`com.apple.security.get-task-allow` entitlement; the tools that launch programs run a copy, `PROGRAM-debuggable`, signed
-that way. Attaching also needs an authorization the first time, which shows a prompt the user may not see. When a tool
-hangs or fails to attach, the prompt is the first suspect.
-<!-- src: AGENTS.md "Programs you launch get get-task-allow; prompts need the user" -->
-
-#### 5.6 The workflow in one pass
-
-The repository's own recipe, which this document follows throughout:
-
-1. Benchmark the package; save a baseline.
-2. Find the hot loop's machine code with `Tools/loops`.
-3. If it did not vectorize, ask the compiler why (`Tools/remarks`).
-4. If something is called that should not be (retain/release, outlined destroy, `swift_task_switch`, unspecialized
-   generics), find it with `Tools/calls`, and the pass that left it with `Tools/sil-trace`.
-5. Estimate the loop's throughput bound with `Tools/mca`; measure what the CPU did with `Tools/counters`; find time per
-   function with `Tools/profile`.
-6. Count runtime events (hops, allocations) with `Tools/runtime-count`; explain allocations with `Tools/allocations`.
-7. Re-benchmark, save a new baseline, `Tools/bench-table PKG old new`, and record it.
-<!-- src: AGENTS.md "The workflow" -->
-
-#### 5.7 Two habits that paid for themselves
-
-**Check a new API's code from another module.** Clients see only what is inlinable, so the proof that an abstraction is
-free is a throwaway package depending on the library, with `@inline(never)` probe functions beside hand-written
-equivalents, compiled and disassembled. LLVM merges identical functions, so "the two probes became one symbol" is the check.
-Named bit fields passed it; a `BitPattern` literal passed it only after both its initializers got `@inline(__always)`
-(otherwise a run-time parse of the pattern string per call).
-<!-- src: AGENTS.md "Check a new API's codegen from another module" -->
-
-**Track every change across every package.** Bytes' clients each keep a benchmark baseline. A change that helped the
-library's own benchmarks moved a client by 10%, and one move of code between modules cost 1.3–1.7% on small Brotli streams
-where nothing else changed. Neither shows up if only the edited code is benchmarked. Part III (["Measuring honestly"](#13-measuring-honestly)) returns
-to this.
-<!-- src: Bytes/OPTIMIZATION.md (old) §2 "Track every change across every package" -->
-
-## Part II. The Bytes toolkit, bottom-up
-
-[Part I](#part-i-foundations) explains what the CPU and the compiler do with your code. This part walks through the library built around those
-facts, from the lowest layer (borrowed memory) up to the codecs, the crypto entry points, and the macros. Each section
-says what a piece is, shows a small example with real API names, explains why it is fast (what the compiler can prove,
-what code comes out, what it costs), and quotes the measurement that justified it. "Measured" always means the Apple M3
-Ultra unless a sentence says M1 Max. Sections that name a technique in passing leave its full treatment to Part III
-(["Techniques, by problem"](#part-iii-techniques-by-problem)).
+## Part I. The Bytes toolkit, bottom-up
+
+[FOUNDATIONS.md](FOUNDATIONS.md) explains what the CPU and the compiler do with your code. This part walks through the
+library built around those facts, from the lowest layer (borrowed memory) up to the codecs, the crypto entry points, and
+the macros. Each section says what a piece is and which algorithm it implements, shows the plain Swift you would write
+without it and what that costs, then the API's version with real names, explains why it is fast (what the compiler can
+prove, what code comes out), and quotes the measurement that justified it. "Measured" always means the Apple M3 Ultra
+unless a sentence says M1 Max. Sections that name a technique in passing leave its full treatment to Part II
+(["Techniques, by problem"](#part-ii-techniques-by-problem)).
+<!-- src: Bytes/OPTIMIZATION.md (2026-11-27) Part II introduction -->
 
 ### 1. Borrowed memory: spans and `InlineArray`
 
@@ -1493,6 +209,26 @@ let bytes = try [UInt8](byteCapacity: 64) { (writer) throws(BytesError) in
 // bytes.count == 5, whatever the capacity was
 ```
 
+<!-- src: Bytes/Sources/Bytes/BytesWriter.swift `[UInt8].init(byteCapacity:bitOrder:writing:)` doc comment; example compiled and run in probe opt-toolkit-a/p1.swift (headerWriter) -->
+
+**The same array without the builder.** The plain way to get five bytes out of a 64-byte scratch is to create the
+array full of zeros, store into it, and cut it back:
+
+```swift
+func header() -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: 64)     // 64 stores of zero first
+    bytes[0] = 0x50; bytes[1] = 0x4B; bytes[2] = 0x03; bytes[3] = 0x04
+    bytes[4] = 7
+    bytes.removeSubrange(5...)                       // then discard 59 of them
+    return bytes
+}
+```
+
+<!-- src: probe opt-toolkit-a/p1.swift headerPlain (same bytes as headerWriter: checked equal) -->
+It is correct and safe, and every store is bounds-checked. It writes the capacity twice (zeros, then the data) where
+the output span writes only the five bytes. The standard library's `[UInt8](capacity:initializingWith:)` also skips the
+zero fill; the builder measured about 500 instructions cheaper per array than it (section 3, "Writers").
+
 #### `~Escapable`: the compiler checks the lifetime
 
 The span family is **non-escapable** (`~Escapable`): a value of such a type can't be stored in a class or a global,
@@ -1525,6 +261,37 @@ time. <!-- src: Bytes/Sources/Bytes/BytesReader.swift init `@_lifetime(copy span
 
 <!-- src: Bytes/Sources/Bytes/BytesReader.swift readRemainingBytes (`@_lifetime(copy self)`), skip(byteCount:); Bytes/Sources/Bytes/Bytes.docc/WritingParsers.md "Parse" (the `@_lifetime` and `Lifetimes` note) -->
 
+#### What you would write without spans
+
+The conventional parser returns the payload as an `ArraySlice<UInt8>` (or `Data`, or a copy):
+
+```swift
+func payload(of data: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
+    data.dropFirst(4)                        // a 4-byte header
+}
+```
+
+It is correct, and the slice shares the array's storage. The cost is in what the slice has to do to stay valid. It
+holds a reference to the array's buffer, so returning one is a retain (and a release later), and the range arithmetic
+behind `dropFirst` carries overflow and range traps. Compiled in a probe with Xcode 27.3's Swift 6.4.4 (`-O`), the body
+is a call to a specialized `dropFirst` (six `brk` trap sites inside it) followed by `swift_unknownObjectRetain`
+of the buffer. The span version's happy path is six instructions and no call: a subtract and a branch on the length,
+an add, and a select that keeps an empty span's null base null.
+
+<!-- viz: opt-toolkit-a-spans-code -->
+| Version | Instructions that matter (`-O`, arm64) |
+|---|---|
+| `ArraySlice<UInt8>`, `dropFirst(4)` | a call to `dropFirst` (six `brk` trap sites inside), then `bl _swift_unknownObjectRetain` on the array's buffer |
+| `RawSpan`, `BigEndianBytesReader.skip` and `readRemainingBytes` | `subs x1, x1, #4`; `b.lo` to the error path; `add x8, x0, #4`; `cmp x0, #0`; `csel x0, xzr, x8, eq`; `ret` |
+<!-- /viz -->
+
+<!-- src: probe opt-toolkit-a/p1.swift (payloadSlice, payloadSpan), listing p1.s: payloadSlice lines 23-44, payloadSpan lines 103-109; Xcode 27.3, Swift 6.4.4 -->
+
+The other two plain options lose differently. Copying the payload out (`Array(data.dropFirst(4))`) allocates and copies it
+for every packet: 3–4 allocations per packet is what the conventional MQTT parse costs. An `UnsafeRawBufferPointer`
+is as cheap as the span but has no lifetime and no checked length: nothing stops it outliving the array, and every
+read is on the programmer.
+
 Because parsed values are views, a parser allocates nothing. MQTT's PUBLISH packet keeps its topic as a `UTF8Span` (a span of validated UTF-8) and its
 payload as a `RawSpan`. <!-- src: Bytes/OPTIMIZATION.md (old version) §3 "Parsed values are views of the input" --> Against conventional MQTT parsing into `[UInt8]` and `String`, parsing every field and property
 through views takes 1/8.6 of the time on one core and 1/18.6 on all cores, where the conventional code's allocations (3–4
@@ -1549,6 +316,8 @@ capture it). Parallel code gets the same memory through *lending*, covered in [s
 #### `InlineArray`: fixed-size storage in place
 
 `InlineArray<N, T>` stores exactly `N` elements inline, in the value that holds it: no allocation, no reference count.
+An `[UInt8]` of four bytes, the plain way to hold an address or a record, is a heap object with a header and a
+reference count; the same four bytes as `InlineArray<4, UInt8>` are four bytes of the struct that contains them.
 Bytes uses it for blocks (`InlineArray<48, UInt8>` is one Base64 input block), for the raw bytes of custom types
 (`ByteRepresentable`, [section 2](#2-byte-sized-value-types-bits-byte2byte16-byte-order-ascii-tags)), and for small tables. <!-- src: Bytes/Sources/BytesBase64/Base64.swift encodeBlocks signature; Bytes/Sources/Bytes/ByteRepresentable.swift doc comment -->
 
@@ -1575,6 +344,15 @@ func total(_ table: borrowing InlineArray<256, Int16>) -> Int {
 }
 ```
 
+<!-- viz: opt-toolkit-a-inlinearray-code -->
+Both functions, compiled in a probe (`-O`, Swift 6.4.4), give the same answer. The slow one's loop calls `memcpy` with
+512 bytes on every iteration (`bl _memcpy`, then `ldrsh x8, [x22, x21]`); in the fast one the `memcpy` runs once, before
+the loop, and the loop is `ldrsh`, `adds`, `add`, `cmp`, `b.ne`. With this compiler the span version still copies the
+array once at entry, because a `borrowing` parameter is passed by address; the cost falls from 256 copies to one.
+<!-- /viz -->
+
+<!-- src: probe opt-toolkit-a/p1.swift (totalSlow, totalFast), listing p1.s lines 506-596; Xcode 27.3, Swift 6.4.4 -->
+
 (For hot tables, the Zstandard decoder goes further: it keeps them in raw memory the decoder owns, indexed through a
 pointer, with the safety argument in a comment. <!-- src: AGENTS.md Lessons "Hot tables go in raw memory the decoder owns (a workspace)" -->)
 
@@ -1582,7 +360,22 @@ pointer, with the safety argument in a comment. <!-- src: AGENTS.md Lessons "Hot
 
 A bounds check inside a loop is a compare and a branch per access, and an early exit stops the vectorizer. If the input is
 viewed as a `Span` of *blocks*, the loop index comes from `blocks.indices`, so it is provably in range, and one comparison
-of the two spans' counts before the loop covers every store. Base64's encoder is built this way:
+of the two spans' counts before the loop covers every store. Base64's encoder is built this way. Here is the plain loop
+it replaces, with its accesses checked one by one:
+
+```swift
+// Plain Swift: three input bytes to four output bytes, each of the seven accesses bounds-checked.
+for block in 0..<input.count / 3 {
+    let a = Int(input[3 * block]), b = Int(input[3 * block + 1]), c = Int(input[3 * block + 2])
+    output[4 * block]     = alphabet[a >> 2]
+    output[4 * block + 1] = alphabet[(a & 3) << 4 | b >> 4]
+    output[4 * block + 2] = alphabet[(b & 15) << 2 | c >> 6]
+    output[4 * block + 3] = alphabet[c & 63]
+}
+```
+
+<!-- src: probe opt-toolkit-a/p1.swift encodeBlocksPlain (output checked: the first 48 bytes encode to "AAECAwQF…Ly4v") -->
+and Bytes' version, whose index comes from the view:
 
 ```swift
 // Input: Span<InlineArray<48, UInt8>>.  Output: MutableSpan<InlineArray<64, UInt8>>.
@@ -1631,6 +424,21 @@ let version: Nibble = "0100"         // a binary string literal
 They compile to what you would write by hand: setting a nibble half is an `and` and an `orr`, setting a bit one `orr`,
 toggling one `eor`. <!-- src: Bytes/Benchmarks/RESULTS.md "Convenience APIs" -->
 
+**Without the type.** In plain Swift the same byte is a `UInt8` and the width lives in your head, in the masks:
+
+```swift
+var flags: UInt8 = 0b1010_0000
+flags |= 1 << 0                      // set bit 0
+flags ^= 1 << 7                      // toggle bit 7
+let type = flags >> 4                // the high half: nothing says this is 4 bits wide
+flags = flags & 0xF0 | 0b1111        // the low half: a mask at every use, and 0b1_1111 would corrupt bit 4
+```
+
+This compiles to the same instructions. What the type adds is that the width is checked where the value is made
+(`Nibble(exactly: 16)` is `nil`; `Nibble(16)` and the literal `0b1_1111` trap), so a field cannot spill into its
+neighbor, and the mask is derived from the width rather than typed.
+<!-- src: Bytes/Sources/Bytes/Bits.swift init(_:), init?(exactly:), init(integerLiteral:) (a value that doesn't fit is `preconditionFailure`) -->
+
 #### `Byte2`…`Byte16`: N bytes, as they appear in memory
 
 A **byte group** (`Byte2` through `Byte16`, protocol `ByteGroup`) is N consecutive bytes, with *no byte order applied*. It
@@ -1645,6 +453,21 @@ let masked = payload ^ maskingKey                           // Byte4 ^ Byte4: by
 ```
 
 <!-- src: Bytes/Sources/Bytes/ByteGroup.swift doc comments (literal digits are the bytes in memory order; `^ & | ~` are byte-wise) -->
+
+**Without the type.** A 24-bit big-endian length is three byte reads combined by hand, each checked:
+
+```swift
+func length24(_ bytes: [UInt8], at offset: Int) -> UInt32? {
+    guard offset >= 0, bytes.count - offset >= 3 else { return nil }
+    return UInt32(bytes[offset]) << 16 | UInt32(bytes[offset + 1]) << 8 | UInt32(bytes[offset + 2])
+}
+```
+
+<!-- src: probe opt-toolkit-a/p1.swift readLength24Plain (returns 3 for the same bytes as the Byte3 read) -->
+That is correct. Its costs are three loads and two shifts where the group makes one or two loads, plus a result that
+carries no type: a `UInt32` that came from three bytes looks like any other `UInt32`. `Byte3` states the width, so
+`read(Byte3.self, .bigEndian)` cannot be given a 4-byte offset by mistake, and the group travels through code
+(compared, XORed, matched against a literal) as a value of its own width.
 
 Why the representation is fast:
 
@@ -1691,6 +514,21 @@ default: …
 Use it where it is evaluated, or in a computed property: a `static let` initialized with it is lazily initialized for the
 same reason as above. <!-- src: Bytes/Sources/Bytes/ASCII.swift init(ascii:) doc comment -->
 
+**Without the tag type.** The tests you would write are a hand-typed byte list or a string comparison:
+
+```swift
+bytes.count >= 4 && bytes[0] == 0x49 && bytes[1] == 0x48 && bytes[2] == 0x44 && bytes[3] == 0x52   // magic numbers
+bytes.count >= 4 && bytes[0..<4].elementsEqual("IHDR".utf8)                                       // readable
+```
+
+The first is four byte compares and the hex digits are the only record of what they spell. The second is readable, but
+it compiles to a call to the generic `elementsEqual` with a string's UTF-8 view. The tag form reads like the second and
+compiles like a third that does not exist in plain Swift: one 4-byte load and one compare against a constant. In a
+probe (`-O`, Swift 6.4.4) the tag test is `ldr w8, [x0]`, a `mov`/`movk` pair building the constant `0x52444849` (the bytes
+`49 48 44 52` read as one little-endian word), and `cmp`, against four `ldrb`/`cmp` pairs for the byte list.
+
+<!-- src: probe opt-toolkit-a/p2.swift (isHeaderPlain, isHeaderElements, isHeaderTag), listing p2.s lines 132-246; the constant is built as `mov w9, #18505; movk w9, #21060, lsl #16`, which is 0x52444849, the bytes 49 48 44 52 read as a little-endian word -->
+
 #### `ByteRepresentable`: your own fixed-size types
 
 A type such as an IPv4 address is 4 bytes with a name. Conform it to `ByteRepresentable` by exposing its bytes as an
@@ -1711,9 +549,14 @@ value") is closed to user types: in Swift 6.4 only standard-library types may co
 loaded from raw memory directly. The protocol's associated `RawBytes` (an `InlineArray` of bytes) *can* be, and
 `init(rawBytes:)` then compiles away when it only stores its argument. <!-- src: Bytes/Sources/Bytes/ByteRepresentable.swift doc comment; Bytes/Benchmarks/RESULTS.md "Custom byte-backed types" -->
 
+**Without the protocol.** The plain ways to build the address from input are four byte reads into the array, one
+`read(Byte.self)` each (the "naive" row below), or an unsafe load of the struct from raw memory
+(`loadUnaligned(as: IPv4Address.self)`), which is fast but gives up the bounds check and the guarantee that the layout is
+four bytes.
+
 The load itself is chosen with care. Loading an `InlineArray<4, UInt8>` as itself compiles to four `ldrb`s and repacking;
 loading it as a `UInt32` and reinterpreting with `bitCast` is one `ldr`. So sizes 1, 2, 4, 8, and 16 go through the
-same-size integer. <!-- src: Bytes/Benchmarks/RESULTS.md "Custom byte-backed types" --> Measured on one core (GB/s, in cache / from memory):
+same-size integer, and sizes 9 through 15 through two overlapping 64-bit loads combined into a `UInt128`. <!-- src: Bytes/Benchmarks/RESULTS.md "Custom byte-backed types"; Bytes/Sources/Bytes/ByteRepresentable.swift Load.rawBytes (the switch on size) --> Measured on one core (GB/s, in cache / from memory):
 
 | Reading IPv4 addresses | GB/s |
 |---|---|
@@ -1741,6 +584,11 @@ form. This matters most for a format whose order is chosen at run time. Apple's 
 The Bytes port decides once and calls a parser specialized for each order (a section header: 277 instructions with 13
 such calls, against 87 or 93). <!-- src: Bytes/OPTIMIZATION.md (old version) §10 "swift-binary-parsing's examples … The main gap is the byte order, chosen at run time"; BinaryParsingComparison/RESULTS.md -->
 
+**Without the choice made once.** The plain way is a conversion at every field, `UInt32(bigEndian: raw)` or
+`UInt32(littleEndian: raw)` chosen by a run-time value. Written as a branch per field, the branch stays at every field
+unless the optimizer can hoist it; written as one switch outside the parse, it is the second and third forms above with the
+hoisting done by hand, once per format instead of once per field.
+
 ### 3. Cursors: `BytesReader`, `BytesWriter`, and their modes
 
 A **cursor** is a small value that remembers a position in a span and reads or writes fields in order. Cursors are where
@@ -1760,6 +608,16 @@ conforms to `BytesCursorMode`. The names you normally write are typealiases:
 
 <!-- src: Bytes/Sources/Bytes/CursorMode.swift; Bytes/Sources/Bytes/BytesReader.swift typealiases -->
 
+```mermaid
+flowchart LR
+    G["GenericBytesReader, one implementation"] --> BA["BitAddressable: BytesReader"]
+    G --> BY["ByteAligned: AlignedBytesReader"]
+    G --> BE["BigEndianBytes: BigEndianBytesReader"]
+    G --> LE["LittleEndianBytes: LittleEndianBytesReader"]
+    BY -.->|"ByteAlignedCursorMode"| BE
+    BY -.->|"ByteAlignedCursorMode"| LE
+```
+
 Usage looks the same in each:
 
 ```swift
@@ -1771,7 +629,78 @@ let flags = try reader.read(Byte.self)                       // one byte, to be 
 let body = try reader.read(byteCount: Int(length))           // a RawSpan of the same memory
 ```
 
-<!-- src: Bytes/Sources/Bytes/Bytes.docc/Bytes.md overview example; Bytes/Sources/Bytes/ByteOrderedCursors.swift (read(_:), read(_:as:), expect); Bytes/Sources/Bytes/BytesReader.swift read(byteCount:) -->
+<!-- src: Bytes/Sources/Bytes/Bytes.docc/Bytes.md overview example; Bytes/Sources/Bytes/ByteOrderedCursors.swift (read(_:), read(_:as:), expect); Bytes/Sources/Bytes/BytesReader.swift read(byteCount:); the same reads compiled and run in probe opt-toolkit-a/p1.swift (Packet.init(parsing:)) -->
+
+Each call checks that enough bytes remain, reads them, and moves the position. A call that throws changes nothing. Step
+through the reads above on a 13-byte packet:
+
+<!-- viz: opt-toolkit-a-cursor -->
+| Call | Position before | Bytes | Value | Position after |
+|---|---|---|---|---|
+| `expect(0x504B_0304 as UInt32)` | 0 | `50 4B 03 04` | matches | 4 |
+| `read(UInt16.self)` | 4 | `00 02` | `2` | 6 |
+| `read(Int.self, as: Byte3.self)` | 6 | `00 00 03` | `3` | 9 |
+| `read(Byte.self)` | 9 | `80` | `0b1000_0000` | 10 |
+| `read(byteCount: 3)` | 10 | `AA BB CC` | a 3-byte `RawSpan` | 13 |
+| `read(UInt16.self)` | 13 | none left | throws `.insufficientData` | 13 (unchanged) |
+<!-- /viz -->
+
+<!-- src: probe opt-toolkit-a/p1.swift (the packet bytes and the values printed by Packet.init(parsing:): version 2, length 3, flags 128, body of 3 bytes) -->
+
+#### What you would write without a cursor
+
+The plain Swift parse of the same packet keeps an `offset`, checks before each field, and assembles each integer from
+bytes:
+
+```swift
+enum ParseError: Error { case truncated, badMagic }
+
+struct PlainPacket { var version: UInt16; var length: Int; var flags: UInt8; var body: ArraySlice<UInt8> }
+
+func parse(_ bytes: [UInt8]) throws(ParseError) -> PlainPacket {
+    var offset = 0
+    func need(_ count: Int) throws(ParseError) { guard bytes.count - offset >= count else { throw .truncated } }
+    try need(4)
+    let magic = UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16 | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
+    guard magic == 0x504B_0304 else { throw .badMagic }
+    offset += 4
+    try need(2)
+    let version = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
+    offset += 2
+    try need(3)
+    let length = Int(bytes[offset]) << 16 | Int(bytes[offset + 1]) << 8 | Int(bytes[offset + 2])
+    offset += 3
+    try need(1)
+    let flags = bytes[offset]
+    offset += 1
+    try need(length)
+    return PlainPacket(version: version, length: length, flags: flags, body: bytes[offset..<offset + length])
+}
+```
+
+<!-- src: probe opt-toolkit-a/p1.swift parsePlain (run on the same packet: version 2, length 3, flags 128, body [170, 187, 204]) -->
+
+This is correct code, and for a layout whose offsets are constants Swift compiles it well. In a probe (`-O`, Swift
+6.4.4) the two-field case, a `UInt16` then a `UInt32` big-endian, comes out the same by hand and through a cursor: a
+length compare, `ldrh` and `rev`, `ldur` and `rev`, an add. (The hand version's explicit `guard`s were hoisted into
+one compare, and the cursor's two checks merged into compares against constants, as the next sections explain.) So the
+cursor's case is not a faster fixed-layout parse. It is these four things:
+
+- **The offsets stop being constants.** Once a field's position depends on an earlier field (a length, a count, a
+  variable-length integer), each `bytes[offset + k]` keeps its own bounds check and an overflow check on the addition.
+  For the 2,000-entry zip directory the hand-written offsets cost 318 K instructions against 200 K for the cursor in
+  fixed-size-record style ([section 5](#5-structure-sections-length-prefixes-leb128-records-text-dates)).
+- **The state is a value the compiler can keep in registers.** `offset` here is captured by the nested function
+  `need`. In the probe the optimizer inlined `need` and kept `offset` in a register, but the language does not promise
+  it: a nested function or closure that is not inlined boxes or spills what it captures. The cursor is a struct of plain
+  values whose rare paths take values, not its address ("The cursor lives in registers", below).
+- **The slice retains.** `body` is an `ArraySlice`, which holds the array's buffer alive; the cursor's `RawSpan` holds
+  nothing ([section 1](#1-borrowed-memory-spans-and-inlinearray)).
+- **Failure is part of the type.** A read that throws consumes nothing, `BytesError` says whether data is missing
+  (`insufficientData`, retry when more arrives) or wrong (`invalidValue`, `trailingData`), and the position of the
+  failing read is the cursor's `byteOffset`. The hand version has to thread both through `need`.
+
+<!-- src: probe opt-toolkit-a/p2.swift (fieldsPlain, fieldsCursor), listing p2.s lines 1-94; Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" rows "Fields: Bytes, fixed-size records" 199,807 instructions and "Fields: hand-written offsets" 317,695; AGENTS.md "Hidden allocations" (nested functions capturing state are boxed) -->
 
 #### Why byte-aligned cursors are faster
 
@@ -1844,10 +773,10 @@ A `BytesReader` is a struct of plain values: a `RawSpan` (pointer and count), a 
 40 bytes in all. There is no class, no buffer, and no existential. <!-- src: Bytes/OPTIMIZATION.md (old version) §3 "A small struct of plain values: … 40 bytes that fit in registers"; Bytes/Benchmarks/RESULTS.md "Allocation checks" ("the 40-byte cursor and a header") --> That helps only if the optimizer keeps its fields in
 registers, which it does only while no instruction needs the cursor's *address*. Anything that takes the cursor `inout`
 and is not inlined, or a non-inlined `mutating` method, passes a pointer, and from then on the whole struct lives in
-memory for the entire function, even on paths that never make the call. (Part I, ["Stores, forwarding, and why
-memory-resident values are slow"](#16-stores-forwarding-and-why-memory-resident-values-are-slow), gives the machine-level reason.)
+memory for the entire function, even on paths that never make the call. (FOUNDATIONS.md, ["1.6 Stores, forwarding, and why
+memory-resident values are slow"](FOUNDATIONS.md#16-stores-forwarding-and-why-memory-resident-values-are-slow), gives the machine-level reason.)
 
-Three habits keep the cursor in registers. The library follows them, and Part III (["Keep hot state in registers"](#1-keep-hot-state-in-registers)) shows
+Three habits keep the cursor in registers. The library follows them, and Part II (["Keep hot state in registers"](#1-keep-hot-state-in-registers)) shows
 each with its measurements:
 
 1. **Rare paths take values.** The unaligned read is a `static` function (`_unalignedBytes`) rather than a `mutating`
@@ -1884,15 +813,51 @@ unsafe assume(_bitOffset < 8)
 
 <!-- src: Bytes/Sources/Bytes/BytesReader.swift _assumeInvariant -->
 
-With them, LLVM knows `span.byteCount - _byteOffset` cannot wrap, so the checks for fields at `offset` and `offset + 2`
-merge into comparisons against constants. A fourth assumption, `_byteOffset >= 0`, is equally true and deliberately left
+With them, LLVM knows `span.byteCount - _byteOffset` cannot wrap, so the checks for fields at `offset` and `offset + 2` merge into comparisons against constants. Here is the probe's two reads (a `Byte2` then a `Byte4`, big-endian), as
+compiled; the cold throw paths are left out:
+
+```asm
+    cmp   x1, #1          ; fewer than 2 bytes left?        -> the first read throws
+    b.ls  throw1
+    cmp   x1, #5          ; fewer than 6 bytes left?        -> the second read throws
+    b.ls  throw2
+    ldrh  w8, [x0]        ; the Byte2 as one load ...
+    rev   w8, w8          ; ... byte-swapped to big-endian
+    ldur  w9, [x0, #2]    ; the Byte4 at offset 2
+    rev   w9, w9
+    add   w0, w9, w8, lsr #16
+```
+
+<!-- src: probe opt-toolkit-a/p2.swift fieldsCursor, p2.s lines 34-48 (the throw paths, lines 49-87, omitted); Xcode 27.3, Swift 6.4.4 -->
+
+Two compares against constants cover both reads, and each read is one load and one `rev`. A fourth assumption, `_byteOffset >= 0`, is equally true and deliberately left
 out: alone among the four, it stopped LLVM from vectorizing loops of single reads (14 against 113 GB/s for 4-byte
 values), and leaving it out costs 11% more instructions in field-by-field parsing (291 K against 263 K for 2,000 zip
 directory entries) at the same speed. <!-- src: Bytes/Sources/Bytes/BytesReader.swift _assumeInvariant doc comment; Bytes/Benchmarks/RESULTS.md "Making loops of single reads vectorize" --> A hint that is true can still hurt; each was tested alone.
 
 #### Reading in bulk: one check, then a loop
 
-The per-field cost is amortized by reading many values at once:
+The per-field cost is amortized by reading many values at once. Without the API, summing every big-endian `UInt32` of a
+buffer is a loop of unaligned loads:
+
+```swift
+func sum(_ bytes: [UInt8]) -> UInt64 {
+    bytes.withUnsafeBytes { raw in
+        var sum: UInt64 = 0
+        var offset = 0
+        while offset + 4 <= raw.count {
+            // Unsafe: an unaligned load. Safe: `offset + 4 <= raw.count` was just checked.
+            sum &+= unsafe UInt64(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+            offset += 4
+        }
+        return sum
+    }
+}
+```
+
+<!-- src: probe opt-toolkit-a/p1.swift sumPlain (equal to sumForEach on 64 bytes: 30712203120) -->
+It needs an unsafe pointer (the safe `RawSpan.load(fromByteOffset:as:)` takes a checked offset the loop must prove) and
+a check per iteration that the vectorizer has to remove. The cursor does the check once:
 
 ```swift
 var sum: UInt64 = 0
@@ -1969,6 +934,28 @@ reads cost:
 
 Prefer `position`/`rewind` for long bodies.
 
+<!-- viz: opt-toolkit-a-bars -->
+| Reads of a 2,000-entry zip directory | Instructions |
+|---|---|
+| plain reads | 300,588 |
+| inside `atomically`, calling an `@inline(__always)` function | 300,588 |
+| inside `atomically`, body written in the closure | 452,574 |
+| between `position` and `rewind(to:)` | 306,591 |
+
+| Fields of a 2,000-entry zip directory | Instructions |
+|---|---|
+| `Bytes`, fixed-size records | 199,807 |
+| `Bytes`, field by field | 285,695 |
+| hand-written offsets over `RawSpan.load` | 317,695 |
+
+| Finding a 4-byte signature 64 KB back | Instructions |
+|---|---|
+| `lastByteOffset(of:)` | 50,655 |
+| `RawSpan.load` at every offset | 788,479 |
+<!-- /viz -->
+
+<!-- src: Bytes/Benchmarks/RESULTS.md "position/rewind(to:), and cursors at an offset" table (300,588; 300,588; 452,574; 306,591); "2026-11-20, M3 Ultra" (baseline m3-final) rows "Fields: Bytes, fixed-size records" 199,807, "Fields: Bytes" 285,695, "Fields: hand-written offsets" 317,695, "Search 64 KB backwards: lastByteOffset(of:)" 50,655 and ": RawSpan.load per offset" 788,479 -->
+
 #### Writers
 
 `BytesWriter` mirrors the reader over a `MutableRawSpan`, or over an output span's uninitialized capacity through the
@@ -1983,13 +970,29 @@ let wire = try [UInt8](alignedByteCapacity: 64) { (writer) throws(BytesError) in
 
 <!-- src: Bytes/Sources/Bytes/BytesWriter.swift `[UInt8].init(alignedByteCapacity:writing:)`, write(_:_:count:_:) -->
 
+**Without the writer** you append to an array, and each `append` is a capacity check and a possible reallocation:
+
+```swift
+var wire: [UInt8] = []
+wire.reserveCapacity(64)
+wire += [0x50, 0x4B, 0x03, 0x04]                       // a temporary array per literal, unless optimized away
+for index in 0..<3 {
+    let value = UInt16(truncatingIfNeeded: index &* 2)
+    wire.append(UInt8(value >> 8)); wire.append(UInt8(truncatingIfNeeded: value))   // big-endian by hand
+}
+```
+
+It is correct and allocation-light after the `reserveCapacity`. The writer replaces the per-append capacity check with
+one check per write (or per bulk call), takes the byte order as an argument instead of two hand-shifted appends, and
+reports `insufficientCapacity` as a typed error instead of growing, which is what a fixed-size wire buffer wants.
+
 The builders reserve an empty array and append through `append(addingCapacity:)`. This matters because the standard
 library's `[UInt8](capacity:initializingWith:)` and `init(unsafeUninitializedCapacity:)` allocate through an unspecialized
 function, about 500 instructions and 27 ns more per array than `reserveCapacity` then `append(addingCapacity:)`, at any
 size. The builder made 1,000 38-byte arrays in 1,228 K instructions against 1,696 K (−27.6%). <!-- src: Bytes/Sources/Bytes/BytesWriter.swift `[UInt8].init(byteCapacity:…)` doc comment; AGENTS.md Lessons "The standard library's [UInt8](capacity:initializingWith:)"; Bytes/Benchmarks/RESULTS.md "Array builders" table -->
 
 Annotate the error type of the closure, `{ (writer) throws(BytesError) in … }`: unannotated, it is inferred as `throws(any Error)`, and through some entry points
-such a closure was not inlined (+3% instructions). <!-- src: AGENTS.md Lessons "Closures passed to a generic throws(E) parameter" -->
+such a closure was not inlined (+3% instructions). <!-- src: AGENTS.md Lessons "Closures passed to a generic throws(E) parameter" --> (The current `[UInt8](byteCapacity:writing:)` family measures the same either way; the annotation still matters for `forEachRecord` and any closure that has to convert to `throws(BytesError)`.) <!-- src: Bytes/Sources/Bytes/BytesWriter.swift `[UInt8].init(byteCapacity:bitOrder:writing:)` doc comment ("no longer matters here: both forms measured the same"); Bytes/Sources/Bytes/Sections.swift forEachRecord doc comment -->
 
 Three write forms deserve a note.
 
@@ -2004,11 +1007,65 @@ Three write forms deserve a note.
   `write(_:byteCount:allowingOverrun:)` the writer stores all 8 bytes of a word and advances by `byteCount`, overwriting
   the bytes after them with garbage that the next write replaces; there is no branch on how many bytes are meaningful.
   `copy(fromDistance:count:allowingOverrun:)` does the same for a back-reference ("copy `count` bytes from `distance` bytes
-  back"): up to 32 bytes is two 16-byte moves (or four 8-byte moves for distances 8 to 15) whatever the length, straight-line
-  code with no branch for the CPU to mispredict. It needs `copyOverrun` (32) bytes of room past the longest copy and
-  distance at least 8; otherwise it copies exactly. <!-- src: Bytes/Sources/Bytes/BytesWriter.swift write(_:byteCount:allowingOverrun:), copy(fromDistance:count:allowingOverrun:), copyOverrun -->
+  back"): up to 32 bytes is two 16-byte moves whatever the length, straight-line code with no branch for the CPU to
+  mispredict. It needs `copyOverrun` (32) bytes of room past the longest copy; otherwise it copies exactly. <!-- src: Bytes/Sources/Bytes/BytesWriter.swift write(_:byteCount:allowingOverrun:), copy(fromDistance:count:allowingOverrun:), copyOverrun -->
 
-**Why reading and writing are separate types.** A combined cursor would have to hold the memory exclusively
+The back-reference copy is the algorithm worth seeing, because the plain version has a trap in it and the fast version
+has two cases.
+
+#### A back-reference copy, by hand and by `copy(fromDistance:count:allowingOverrun:)`
+
+In LZ77 (DEFLATE, LZ4, Snappy), a match says "copy `count` bytes starting `distance` bytes back in the output". When
+`count` is larger than `distance` the source overlaps the destination: the copy reads bytes it has just written, and
+the result is the last `distance` bytes repeated (`distance` 1 is a run of one byte). The plain Swift that is correct for
+every case copies one byte at a time:
+
+```swift
+func copyBack(_ output: inout [UInt8], distance: Int, count: Int) {
+    precondition(distance >= 1 && distance <= output.count)
+    for _ in 0..<count {
+        output.append(output[output.count - distance])     // reads a byte that may have been written an iteration ago
+    }
+}
+```
+
+<!-- src: probe opt-toolkit-a/p1.swift copyBackPlain (checked equal to the API for distances 1, 2, 3, 7, 8, 15, 16, 20, 40 and counts 0, 1, 5, 16, 33, 50) -->
+Replacing the loop with `memcpy` or a vector copy is wrong for `count > distance` (the source bytes do not exist yet),
+which is why decoders carry a branch on the distance and the length, and why a byte loop is what a careful first
+version looks like. The byte loop has the costs this section keeps meeting: a capacity check per append, a bounds check
+per read, and a load that waits on the store before it when the distance is small (store-to-load forwarding, one byte
+per round trip).
+
+`copy(fromDistance:count:allowingOverrun:)` with `allowingOverrun: true` and `copyOverrun` (32) bytes of room takes one of
+two straight-line paths, whatever `count` is up to 32:
+
+- **`distance` of 16 or more.** Every 16-byte block read from `distance` back is bytes that already exist, so the copy is
+  two 16-byte load and store pairs, and a loop of 16-byte pairs for longer matches. Moves past `count` write only the
+  overrun.
+- **`distance` of 1 to 15** (`copyShortMatch`). The pattern is the last `distance` bytes. The writer loads the 16 bytes
+  before the cursor once, then builds 32 bytes of output with two single-register `tbl` instructions whose indices come
+  from a 480-byte constant table: output byte `i` is loaded byte `(16 − distance) + i % distance`. Two 16-byte stores
+  write them. Longer copies store the first register again at a stride that is a multiple of `distance`
+  (`16 − 16 % distance`), so nothing more is loaded and no store waits on forwarding from the one before.
+
+<!-- viz: opt-toolkit-a-copy -->
+| distance | the 16 bytes before the cursor hold | `tbl` index of output byte 0, 1, 2, … | output |
+|---|---|---|---|
+| 1 | `…p` | 15, 15, 15, 15, … | `pppppppp…` |
+| 3 | `…nop` | 13, 14, 15, 13, 14, 15, … | `nopnopno…` |
+| 8 | `ijklmnop` | 8, 9, 10, … 15, 8, 9, … | `ijklmnopijklmnop…` |
+<!-- /viz -->
+
+<!-- src: Bytes/Sources/Bytes/BytesWriter.swift copyShortMatch doc comment and `_shortMatchIndices` ("pattern byte i is loaded byte (16 − d) + i % d"), copy(fromDistance:count:allowingOverrun:) body -->
+
+The room requirement is part of the contract: with fewer than `count + copyOverrun` bytes left, or (for distances under
+16) fewer than 16 bytes of history before the cursor, the call copies exactly, with the byte-accurate out-of-line path
+(`_copyExactly`), so a decoder's tail still works. The `allowingOverrun` fast path is for the output buffer's body, where
+the bytes past the cursor are scratch.
+
+#### Why reading and writing are separate types
+
+A combined cursor would have to hold the memory exclusively
 (`MutableRawSpan`), so any span it hands out could only borrow the cursor, not the memory: reading a field after taking a
 span would be an "overlapping accesses" error. Reading through a `MutableRawSpan` would not be faster either. <!-- src: Bytes/Benchmarks/RESULTS.md "Should reading and writing share one type? No." -->
 
@@ -2044,7 +1101,40 @@ let hasUserName = flags[ConnectFlags.userName]                 // a Bool
 guard flags.matches("01??_??0?") else { throw BytesError.invalidValue }   // a BitPattern literal
 ```
 
-<!-- src: Bytes/Sources/Bytes/Bytes.docc/UnderstandingTheTypes.md "Named fields"; Bytes/Sources/Bytes/BitFields.swift header comment -->
+<!-- src: Bytes/Sources/Bytes/Bytes.docc/UnderstandingTheTypes.md "Named fields"; Bytes/Sources/Bytes/BitFields.swift header comment; descriptors, the three reads, and the pattern compiled and checked against the hand-written form for all 256 byte values in probe opt-toolkit-a/p3.swift -->
+
+**Without the descriptors** the same checks are masks and shifts with the positions written at every use:
+
+```swift
+enum QualityOfService: UInt8 { case atMostOnce = 0, atLeastOnce = 1, exactlyOnce = 2 }
+
+func connectFlags(_ flags: UInt8) throws(BytesError) -> (userName: Bool, willQoS: QualityOfService) {
+    guard flags & 0b0000_0001 == 0 else { throw .invalidValue }                       // reserved bit 0
+    guard let qos = QualityOfService(rawValue: flags >> 3 & 0b11) else { throw .invalidValue }   // bits 3 and 4
+    return (flags & 0b1000_0000 != 0, qos)                                            // bit 7
+}
+func settingQoS(_ flags: UInt8, _ qos: QualityOfService) -> UInt8 {
+    flags & ~(0b11 << 3) | qos.rawValue << 3                                          // clear bits 3-4, then set them
+}
+let isVersion1 = flags & 0b1100_0010 == 0b0100_0000                                   // "01??_??0?"
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift connectFlagsPlain, setQoSPlain, matchesPlain -->
+This is correct and costs the same at run time. What it costs you is that each position is a literal repeated wherever the
+field is read or written (bits 3 and 4 appear in a shift, a mask, and a clear mask, which must agree), the pattern's
+digits and the `0b1100_0010` mask are two encodings of one specification that you convert by hand, and nothing says which
+bit is "reserved" at the use. With descriptors the positions are written once.
+
+<!-- viz: opt-toolkit-a-bitfield -->
+For the byte `0b1000_1010` (`0x8A`) and `ConnectFlags` above:
+
+| Descriptor | Bits | `value >> offset & mask` | Result |
+|---|---|---|---|
+| `userName` | 7 | `0x8A >> 7 & 1` | `true` |
+| `willQoS` | 3...4 | `0x8A >> 3 & 0b11` | `1`, `QualityOfService.atLeastOnce` |
+| `reserved` | 0 | `0x8A >> 0 & 1` | `0`, clear |
+| pattern `"01??_??0?"` | all 8 | `0x8A & 0b1100_0010 == 0b0100_0000` | no (the top bits are `10`) |
+<!-- /viz -->
 
 - `BitFlag(bit:)` is one bit, read and written as a `Bool`. `BitField<Value>(bits:)` is adjacent bits, read and written as an
   `Int`, a `Bits` value, or a `RawRepresentable` type (an enum) with an integer raw value. Positions count from the least
@@ -2069,6 +1159,14 @@ equivalents. LLVM merges functions whose machine code is identical, so two probe
 is the same. Flags, enum fields, and `Int` fields passed; a `Byte { $0[flag] = true … }` builder compiled to 4
 instructions against 3. <!-- src: Bytes/OPTIMIZATION.md (old version) §2 "Check a new API's code from another module" and §4 "BitFlag, BitField, BitPattern"; AGENTS.md Lessons "Check a new API's codegen from another module" -->
 
+The same test reproduced for this guide, with Bytes built from its sources and the probe as a client: the `BitPattern`
+check `flags.matches("01??_??0?")` compiled to a single branch to the hand-written `flags & 0b1100_0010 == 0b0100_0000`
+function (LLVM had merged the two). The enum-field setter did not fold completely: `setQoS` through the descriptor is the
+hand-written `and` and `orr`, plus a compare and a trap branch for the precondition `raw <= mask`, which the optimizer
+could not discharge for a `QualityOfService` passed as a parameter (the check folds when the value is visible).
+
+<!-- src: probe opt-toolkit-a/p3.swift (matchesPlain, matchesPattern, setQoSPlain, setQoSNamed), listing p3.s lines 259-293 and 11448-11453: `matchesPattern` is `b _$s2p312matchesPlainySbs5UInt8VF`; setQoSNamed adds `and w8, w1, #0xff; cmp w8, #3; b.hi` and a `brk`; Xcode 27.3, Swift 6.4.4 -->
+
 Adopted across MQTT, the LZ4 frame descriptor, QOI, NativeZip's DOS dates and attributes, the zlib and gzip headers, and
 DEFLATE's HLIT/HDIST/HCLEN header fields, the named fields measured neutral, with one gain and one regression. The gain
 was in NativeZip's Huffman table entry: read through named fields, it shortened the decode loop from 246 to 236
@@ -2079,7 +1177,9 @@ Three details came out of that probing:
 - **Descriptors are computed `static var`s, not `static let`s.** A `static let` is a lazily initialized global, checked on
   every access; a computed property inlines to the same shift and mask written by hand. <!-- src: Bytes/Sources/Bytes/BitFields.swift header comment -->
 - **`BitPattern`'s initializers need `@inline(__always)`.** With both forced, a literal folds to its two masks; without,
-  the pattern string was parsed at run time on every call. <!-- src: AGENTS.md Lessons "a BitPattern literal folded to its two masks only with @inline(__always) on both initializers" -->
+  the pattern string was parsed at run time on every call. The initializer is the whole algorithm: one pass over the
+  literal's UTF-8 that shifts each `0`, `1`, or `?` into a `value` and a `mask` (`value = value << 1 | bit; mask = mask << 1 | 1` for a digit,
+  both shifted with a 0 for `?`), and `matches` is `self & mask == value`. <!-- src: AGENTS.md Lessons "a BitPattern literal folded to its two masks only with @inline(__always) on both initializers"; Bytes/Sources/Bytes/BitFields.swift BitPattern.init(_:), Bytes/Sources/Bytes/BitFieldAccess.swift matches(_:) -->
 - **Store a checked value unmasked.** A setter that did `assert(raw <= mask)` and then stored `raw & mask` cost MQTT's
   PUBLISH encoding 0.8% (5,132 K → 5,173 K instructions). The current setter does `precondition(raw <= mask)` and stores
   unmasked: once the precondition has run the mask cannot change the value, and when the enum's raw values are visible to
@@ -2100,7 +1200,7 @@ nibble. <!-- src: Bytes/Benchmarks/RESULTS.md "Write bandwidth" bullets -->
 Reading a value *already in a register* needs no cursor at all: `value[bits: 3..<8]` checks its range, while
 `bits(from:upTo:)` is the unchecked form for run-time bounds that the caller knows are valid (a Huffman code's extra
 bits). The unchecked form is 5 instructions against 8 for the hand-written mask, and the checked subscript, whose
-range checks cannot fold with run-time bounds, 23. <!-- src: Bytes/Sources/Bytes/Bits.swift bits(from:upTo:) doc comment; Bytes/Benchmarks/RESULTS.md "2026-11-10: conveniences …" ("bits(from:upTo:) 5 against 8 (and 23 for the checked subscript)") -->
+range checks cannot fold with run-time bounds, 23. <!-- src: Bytes/Sources/Bytes/Bits.swift bits(from:upTo:) doc comment; Bytes/Benchmarks/RESULTS.md "2026-11-10: conveniences …" ("bits(from:upTo:) 5 against 8 (and 23 for the checked subscript)") --> Its sibling `bits(from:count:)` takes a start and a width instead of an end: a shift and then a mask, which saves the addition `low + count` when the width is what the caller has (DEFLATE's subtable index: 5 fewer instructions in its decode loop). <!-- src: Bytes/Sources/Bytes/Bits.swift bits(from:count:) doc comment -->
 
 ### 5. Structure: sections, length prefixes, LEB128, records, text, dates
 
@@ -2119,12 +1219,33 @@ let version = try reader.read(Byte2.self, .littleEndian)
 // … 15 more fields
 
 // One check for the record, none per field.
-var record = BytesReader(try reader.read(byteCount: 46))
+var record = try reader.readSection(byteCount: 46)
 let signature = try record.read(Byte4.self)
 let version = try record.read(Byte2.self, .littleEndian)    // bytes 4..<6 of 46: known in bounds
 ```
 
-<!-- src: Bytes/OPTIMIZATION.md (old version) §6 "Give the record a known size"; Bytes/Sources/Bytes/Sections.swift readSection doc comment -->
+<!-- src: Bytes/OPTIMIZATION.md (old version) §6 "Give the record a known size"; Bytes/Sources/Bytes/Sections.swift readSection doc comment; the `readSection(byteCount:)` form compiled and run in probe opt-toolkit-a/p3.swift (headerFields) -->
+
+**Without sections** you slice the array (an `ArraySlice` that retains it, or `Array(bytes[a..<b])`, which copies) and index
+from an offset you add up yourself, or you keep reading from the one cursor and rely on every field's own check to
+notice that the record was shorter than declared:
+
+```swift
+guard bytes.count - offset >= 46 else { throw ParseError.truncated }
+let record = bytes[offset..<offset + 46]                  // an ArraySlice: retains the array
+let version = UInt16(record[record.startIndex + 4]) | UInt16(record[record.startIndex + 5]) << 8
+//            ^ a slice is indexed from its own startIndex, not from 0: the classic off-by-one
+offset += 46
+```
+
+A slice's indices are the original array's, not 0-based, which is the usual way such code goes wrong; a section's cursor
+starts at 0. The implementation is one line, a new cursor over the extracted bytes:
+
+```swift
+try Self(read(byteCount: byteCount), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)   // readSection(byteCount:)
+```
+
+<!-- src: Bytes/Sources/Bytes/Sections.swift readSection(byteCount:) body -->
 
 For the 2,000-entry zip central directory, the fixed-size style takes 200 K instructions (8.1 µs) where the same reads field
 by field take 286 K (10.8 µs); a hand-written version over `RawSpan.load` at offsets
@@ -2155,9 +1276,72 @@ instructions. <!-- src: Bytes/Sources/Bytes/BytesReader.swift read(byteCount:) c
 **LEB128** is the variable-length integer of MQTT ("Variable Byte Integer"), Protocol Buffers, WebAssembly, and DWARF:
 7 bits per byte, least significant group first, with the high bit set on every byte but the last. <!-- src: Bytes/Sources/Bytes/Sections.swift LEB128 doc comment -->
 
-`read(LEB128.self, maxByteCount: 4)` has a fast path for the common single byte (value below 128), and sends the multi-byte case to an
+Encoding 300 (`0b1_0010_1100`) takes two groups. The low seven bits, `010_1100` (0x2C), go first with the continuation
+bit set: `0xAC`. What is left, `0b10` (2), is the last group, high bit clear: `0x02`. So 300 is `AC 02`.
+
+<!-- viz: opt-toolkit-a-leb128 -->
+| Value | Seven-bit groups, least significant first | Bytes |
+|---|---|---|
+| 300 | `010_1100`, `000_0010` | `AC 02` |
+| 624485 | `110_0101`, `000_1110`, `010_0110` | `E5 8E 26` |
+| 16384 | `000_0000`, `000_0000`, `000_0001` | `80 80 01` |
+<!-- /viz -->
+
+<!-- src: arithmetic on the definition in Bytes/Sources/Bytes/Sections.swift LEB128 doc comment; 300 → AC 02 confirmed by probe opt-toolkit-a/p3.swift (encodeLEB128(300) prints ["ac", "2"]); 624485 → E5 8E 26 is the standard example in the LEB128 article (https://en.wikipedia.org/wiki/LEB128) -->
+
+**Without the API** both directions are short loops, and writing them correctly means remembering the tenth byte of a
+64-bit value, which may hold only bit 63:
+
+```swift
+func decodeLEB128(_ bytes: [UInt8], at offset: Int, maxByteCount: Int = 10) throws(BytesError) -> (value: UInt64, byteCount: Int) {
+    var value: UInt64 = 0
+    var index = 0
+    while true {
+        guard index < maxByteCount else { throw .invalidValue }
+        guard offset + index < bytes.count else { throw .insufficientData }
+        let byte = bytes[offset + index]
+        guard index < 9 || byte <= 1 else { throw .invalidValue }       // the tenth byte holds only bit 63
+        value |= UInt64(byte & 0x7F) << UInt64(7 * index)
+        index += 1
+        if byte & 0x80 == 0 { return (value, index) }
+    }
+}
+
+func encodeLEB128(_ value: UInt64, into output: inout [UInt8]) {
+    var rest = value
+    while rest >= 0x80 {
+        output.append(UInt8(truncatingIfNeeded: rest) | 0x80)
+        rest >>= 7
+    }
+    output.append(UInt8(rest))
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift decodeLEB128Plain, encodeLEB128Plain (checked against the API on 2,009 values including 0, 127, 128, 300, 16,383, 16,384, 2^32, and UInt64.max: no mismatch) -->
+
+Both loops branch on the data: the decode loop's trip count is the integer's length, and in a stream of mostly small
+values the loop's exit is the thing that mispredicts. The API puts the common case first. `read(LEB128.self, maxByteCount: 4)` has a fast path for the single byte (value below 128), and sends the multi-byte case to an
 out-of-line `static` function (`_readLEB128`) taking values, "like the other slow paths, so callers keep their cursor in
 registers". `requiringMinimal: true` rejects padded encodings (MQTT requires minimal ones) at no cost on the fast path. <!-- src: Bytes/Sources/Bytes/Sections.swift read(_:maxByteCount:requiringMinimal:) and _readLEB128 -->
+
+```swift
+// The fast path, from GenericBytesReader.read(_:maxByteCount:requiringMinimal:)
+guard likely(_byteOffset < span.byteCount) else { throw .insufficientData }
+let first = unsafe Load.native(UInt8.self, from: span, at: _byteOffset)   // unchecked: the guard just checked it
+if likely(first < 0x80) {
+    _byteOffset &+= 1
+    return UInt64(first)
+}
+let (value, byteCount) = try BytesReader._readLEB128(in: span, at: _byteOffset, maxByteCount: maxByteCount, requiringMinimal: requiringMinimal)
+```
+
+<!-- src: Bytes/Sources/Bytes/Sections.swift read(_:maxByteCount:requiringMinimal:) body -->
+
+Two details that the plain loop does by accident or not at all. A padded encoding such as `80 00` for 0 is accepted by the
+default read (as DWARF and WebAssembly allow) and rejected with `requiringMinimal`, because the multi-byte path knows its
+last byte is zero (`byte != 0`: a last group of zero adds nothing). And `LEB128.byteCount(of:)`, which the writer uses to
+check capacity once, is a leading-zero count and a division, no loop: `(64 - (value | 1).leadingZeroBitCount + 6) / 7`. For
+300, `(value | 1)` has 55 leading zeros, `64 − 55 = 9` significant bits, and `(9 + 6) / 7 = 2` bytes. <!-- src: Bytes/Sources/Bytes/Sections.swift LEB128.byteCount(of:), _readLEB128 (the `requiringMinimal` comment), probe opt-toolkit-a/p3.swift (the padded read returns 0; `requiringMinimal` returns nil; byteCount of 0, 127, 128, UInt64.max is 1, 1, 2, 10) -->
 
 #### Records
 
@@ -2182,6 +1366,11 @@ let version = try reader.read(Version.self)
 
 <!-- src: Bytes/Sources/Bytes/BinaryRecords.swift BinaryParsable doc comment; Bytes/Sources/Bytes/Bytes.docc/WritingParsers.md "The same format by hand" -->
 
+Without the protocols, each record type needs a free function (`parseVersion(_ reader: inout BytesReader)`) and a second
+one to write it, and nothing ties the two together: a field added to one and not the other is a bug the compiler cannot
+see. Declaring both in the type makes `reader.read(Version.self)` and `writer.write(version)` generic over the record, and
+the macros of [section 14](#14-macros-bitfields-and-binaryrecord) generate the pair.
+
 `Padding<Byte4>` (skipped on read, zeros on write) and `Reserved<Byte2>` (must be zero or the read throws) are field types
 for records. `ByteOrderedParsable` and `ByteOrderedWritable` are the same protocols generic over a *byte-ordered* mode, for formats
 that name their byte order in their first bytes (ELF, PCAPNG): one declaration, compiled once per order, and a cursor with
@@ -2197,10 +1386,41 @@ Integers of a *run-time* width, as in a binary property list's object references
 `RawSpan.firstByteOffset(where:)` ([section 7](#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon)), return a view of the bytes before it, and consume the terminator too; the
 UTF-8 form validates. Reading an ELF file's 56 section names went from 25 K to 19 K instructions (−24%) with it. <!-- src: Bytes/Sources/Bytes/Sections.swift read(bytesTerminatedBy:); BinaryParsingComparison/RESULTS.md 2026-11-18 table (section names 25 K → 19 K, −24%) -->
 
+Without it, the plain C-string read is `firstIndex(of: 0)` and a `String` built from the bytes before it:
+
+```swift
+func cString(_ bytes: [UInt8], at offset: Int) -> (text: String, next: Int)? {
+    guard let end = bytes[offset...].firstIndex(of: 0) else { return nil }
+    return (String(decoding: bytes[offset..<end], as: UTF8.self), end + 1)
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift cString and cStringBytes (same result for "hello\0world\0": "hello", next 6) -->
+Two differences matter. `firstIndex(of:)` is a scalar loop, one byte per iteration (a probe compiles it to `ldrb`,
+`cbz`, `add`, `cmp`, `b.ne`, five instructions a byte), where the API tests 16 bytes per step. And
+`String(decoding:as:)` *repairs* invalid UTF-8: for the bytes `68 FF 69 00` the plain version returns `"h\u{FFFD}i"`, and
+`read(utf8TerminatedBy: 0)` throws, which is what a parser of untrusted names wants. <!-- src: probe opt-toolkit-a/p3.swift (invalid UTF-8 case: plain returns "h\u{FFFD}i", API returns nil) and p4.s lines 398-423 (firstNULPlain: ldrb/cbz/add/cmp/b.ne loop) -->
+
 #### Numbers written as ASCII digits
 
 A conventional parser reads text inside binary formats (tar headers, dates, HTTP lengths) a digit at a time:
-`value = value * 10 + digit` per byte. `read(Int.self, asciiDigits: 4)` instead uses **SWAR**, short for "SIMD within a register": ordinary
+`value = value * 10 + digit` per byte. In full, with the checks a parser needs:
+
+```swift
+func digits(_ bytes: [UInt8], at offset: Int, count: Int) -> Int? {
+    guard offset >= 0, count >= 1, bytes.count - offset >= count else { return nil }
+    var value = 0
+    for byte in bytes[offset..<offset + count] {
+        let digit = byte &- 0x30
+        guard digit < 10 else { return nil }          // not '0'...'9'
+        value = value * 10 + Int(digit)               // a multiply-add per byte, in a dependency chain
+    }
+    return value
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift digitsPlain (reads "2026" from "2026-11-27" as 2026, same as read(Int.self, asciiDigits: 4)) -->
+`read(Int.self, asciiDigits: 4)` instead uses **SWAR**, short for "SIMD within a register": ordinary
 64-bit integer operations on eight packed byte fields at once. For up to 8 digits it is one 8-byte load, a check, and
 three multiplies. Take the text `2026`:
 
@@ -2216,6 +1436,20 @@ three multiplies. Take the text `2026`:
 
 <!-- src: Bytes/Sources/Bytes/ASCII.swift _readASCIIDigits, _areASCIIDigitValues, _combineASCIIDigits -->
 
+<!-- viz: opt-toolkit-a-digits -->
+| Step | The 8 bytes, byte 0 first (hex) |
+|---|---|
+| load | `32 30 32 36 2D 31 31 2D` (`2026-11-`) |
+| `^ 0x30` per byte | `02 00 02 06 1D 01 01 1D` |
+| `<< 32` (4 digits) | `00 00 00 00 02 00 02 06` |
+| validate | every byte below 10: passes |
+| pairs: `(v * 0x0A01) >> 8 & 0x00FF00FF…` | `00 00 00 00 14 00 1A 00` (0, 0, 20, 26 in the even bytes) |
+| fours: `(p * 0x640001) >> 16 & 0x0000FFFF0000FFFF` | 16-bit lanes `0000 0000 07EA 0000`, that is 0 and 2026 |
+| eights: `(f * 0x2710_0000_0001) >> 32` | `2026` |
+<!-- /viz -->
+
+<!-- src: arithmetic on the constants in Bytes/Sources/Bytes/ASCII.swift (_combineASCIIDigits: `10 &<< 8 &+ 1`, `100 &<< 16 &+ 1`, `10_000 &<< 32 &+ 1`); the figure computes each stage from the input bytes -->
+
 9–16 digits take two loads. Near the end of the data (fewer than 8 bytes left) a slower path runs out of line. Against a
 digit-at-a-time loop, 20,000 log lines of 8 fixed-width numbers each ran 5,063 K instructions (151 µs) against 5,722 K
 (190 µs): −11.5% in instructions and −20% in time. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "ASCII: 20,000 log lines, read(_:asciiDigits:)" 151,039 ns / 5,062,655 instructions and ", a digit at a time" 189,695 ns / 5,722,111 -->
@@ -2225,7 +1459,9 @@ two-load path was taken for fewer than 9 digits and loaded past the end of the d
 
 `read(_:asciiDigitsUpTo:)` stops before the first non-digit (HTTP's `Content-Length: 1024\r\n`). `read(_:asciiOctalDigits:)`
 (1 to 21 digits, one or two 8-byte loads) replaced 74 per-digit branches in NativeAEA's cpio header parse, from 625 to
-266 instructions counted statically. <!-- src: Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" "Adopted in consumers"; Bytes/Sources/Bytes/ASCII.swift --> `write(_:asciiDigits:)` is the writing side.
+266 instructions counted statically. <!-- src: Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" "Adopted in consumers"; Bytes/Sources/Bytes/ASCII.swift --> Octal needs no multiplies by 10: each digit is 3 bits, so
+the combine steps shift by 3, 6, and 12 and OR the halves (they have no bits in common), and validation is one mask,
+`digits & 0xF8F8… == 0`. <!-- src: Bytes/Sources/Bytes/ASCII.swift combineOctal and the octal read --> `write(_:asciiDigits:)` is the writing side.
 In vectors, `ByteLanes.asciiDigits` ([section 7](#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon)) counts digits in 620 KB 2.6x faster than a byte loop that LLVM auto-vectorizes (31 µs
 against 80 µs). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "ASCII: digits in 620 KB, ByteLanes.asciiDigits" 30,639 ns and ", isASCIIDigit per byte" 80,255 ns -->
 
@@ -2235,9 +1471,78 @@ against 80 µs). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (b
 word: each byte's nibbles spread into a byte each and become digits with masks and adds. There is no table and no branch
 per digit; decoding checks eight digits at once the same way, then packs the nibbles back into four bytes. <!-- src: Bytes/Sources/Bytes/Hexadecimal.swift header comment; Bytes/Benchmarks/RESULTS.md "Cleanup and improvements" ("eight digits a word, no table") -->
 
+The plain Swift is a table of 16 digits and two appends per byte, and the reverse with `asciiHexDigitValue`:
+
+```swift
+func hex(_ bytes: [UInt8]) -> String {
+    let digits = Array("0123456789abcdef".utf8)
+    var output: [UInt8] = []
+    output.reserveCapacity(bytes.count * 2)
+    for byte in bytes {
+        output.append(digits[Int(byte >> 4)])           // a table load and an append, twice a byte
+        output.append(digits[Int(byte & 15)])
+    }
+    return String(decoding: output, as: UTF8.self)
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift hexPlain and unhexPlain (same text and bytes as String(hexadecimal:) and [UInt8](hexadecimal:) for 000fa5ff7e8001deadbeef) -->
+It allocates an array for the digit table, another for the output, and then the string (unless it is 15 bytes or fewer), and
+does two dependent loads per byte. The library's encoder turns four bytes
+into eight digits with arithmetic on one 64-bit word (`_Hexadecimal.digits`):
+
+1. Put each of the four bytes in its own 16-bit lane: `lanes = (lanes | lanes << 16) & 0x0000_FFFF_0000_FFFF`, then
+   `lanes = (lanes | lanes << 8) & 0x00FF_00FF_00FF_00FF`.
+2. In each lane make the high nibble the low byte and the low nibble the high byte: `(lanes >> 4) & 0x000F… | (lanes & 0x000F…) << 8`.
+   The eight bytes are now the eight nibbles in digit order.
+3. Find the nibbles that are 10 or more: add `0x76` to every byte (nibbles of 10 and up carry into bit 7), and shift that
+   bit down to bit 0.
+4. Add `0x30` to every byte, plus `0x27` (lowercase) or `0x07` (uppercase) to the ones that were 10 or more, so `10` becomes
+   `0x30 + 10 + 0x27 = 0x61`, `a`.
+
+<!-- src: Bytes/Sources/Bytes/Hexadecimal.swift _Hexadecimal.digits (the constants and the three steps) -->
+The decoder runs the same idea in reverse on eight digits: a byte is in a range (`0`–`9`, say) when a byte-wise sum that reaches bit 7 for
+bytes at or above the range's start sets it, and a second sum for the range's end does not; letters are folded to
+lowercase by OR `0x20` first; a digit's value is its low nibble and a letter's is its low nibble plus 9; the nibbles are packed back into
+four bytes by three mask-and-shift rounds. A byte at `0x80` or above fails the first test, so no sum carries into the next byte. <!-- src: Bytes/Sources/Bytes/Hexadecimal.swift _Hexadecimal.value(_:) -->
+
 `UTCDateTime` is a checked civil date and time in UTC (X.509 times, XAR's `creation-time`, ISO 8601 stamps), with no time
 zones and no Foundation. Its range checks are one unsigned compare each (`UInt(bitPattern: month &- 1) < 12`), and its
 day count is Howard Hinnant's `days_from_civil`. <!-- src: Bytes/Sources/Bytes/UTCDateTime.swift header comment and init -->
+
+Without it, the plain way to get seconds since 1970 from year, month, and the rest is Foundation's calendar:
+
+```swift
+import Foundation
+
+func seconds(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> Int64? {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "UTC")!
+    let components = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
+    guard let date = calendar.date(from: components) else { return nil }
+    return Int64(date.timeIntervalSince1970)
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift secondsPlain (agrees with UTCDateTime.secondsSince1970 on 2,000 random dates from 1900 to 9999) -->
+That is correct for valid fields and it needs Foundation, a calendar object, and a `Date`. It is also lenient: for invalid
+fields it rolls over instead of failing. In the probe `seconds(year: 2026, month: 13, …)` returned a time in January 2027,
+and February 30 became March 2, where `UTCDateTime(year:month:day:hour:minute:second:)` throws `.invalidValue` for both.
+A parser of untrusted X.509 or XAR timestamps wants the failure. <!-- src: probe opt-toolkit-a/p3.swift (month 13 → 1798761600; Feb 30 2026 → 1772409600, both from Calendar; UTCDateTime throws for both) -->
+
+The algorithm inside is days from civil, in a calendar that starts its year in March so that the leap day is the last day of
+a year and needs no special case:
+
+1. Shift the year: for January and February use `year − 1`. Split it into 400-year **eras** (`era = y / 400`) and the year within the era (`yoe = y − era × 400`).
+2. Day of the (March-based) year from the month: `(153 × (month > 2 ? month − 3 : month + 9) + 2) / 5 + day − 1`. The 153 and
+   the division by 5 reproduce the 31, 30, 31, 30, 31 … month lengths from March on.
+3. Day of the era: `yoe × 365 + yoe / 4 − yoe / 100 + dayOfYear`, which counts the leap days.
+4. Days since 1970: `era × 146_097 + dayOfEra − 719_468` (146,097 is the days in 400 Gregorian years; 719,468 is the days
+   from 0000-03-01 to 1970-01-01).
+5. Seconds: `days × 86_400 + hour × 3_600 + minute × 60 + second`.
+
+<!-- src: Bytes/Sources/Bytes/UTCDateTime.swift secondsSince1970(year:month:day:hour:minute:second:) (steps 1-5 are its lines) -->
+`init(secondsSince1970:)` runs the same steps backward (`civil_from_days`). <!-- src: Bytes/Sources/Bytes/UTCDateTime.swift init(secondsSince1970:) -->
 
 ### 6. Entropy coding building blocks: `BitBuffer`, `BitWriter`, `HuffmanTable`
 
@@ -2246,9 +1551,40 @@ codes decoded by the million. **Entropy coding** (Huffman, arithmetic, ANS: asym
 strings; a decoder's inner loop is "peek some bits, look them up, consume the code's length", once per symbol. These three
 types are that inner loop.
 
+```mermaid
+flowchart LR
+    R["refill: at least 56 bits"] --> P["peek the next bits"]
+    P --> L["look up the entry"]
+    L --> C["consume the code's length"]
+    C --> S["symbol out"]
+    S --> R
+```
+
 #### `BitBuffer`: 64 bits in a register
 
-`BitBuffer` holds up to 64 bits of input in one integer and refills 8 bytes at a time:
+**Without it,** a bit reader is a position in bits and a loop. The plain Swift for "read `n` bits, least significant first" is:
+
+```swift
+struct PlainBitReader {
+    let bytes: [UInt8]
+    var position = 0                                         // in bits
+    mutating func read(_ count: Int) -> UInt32 {
+        var value: UInt32 = 0
+        for index in 0..<count {
+            let bit = position < bytes.count * 8 ? UInt32(bytes[position >> 3] >> UInt8(position & 7) & 1) : 0
+            value |= bit << UInt32(index)
+            position += 1
+        }
+        return value
+    }
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift PlainBitReader (agrees with BitBuffer.read(bitCount:) on a 6-value stream of 3, 9, 5, 20, 1, and 31 bits) -->
+It is correct, zero-pads past the end like the API does, and does a load, a shift, a mask, a bounds check, and a position
+update for *every bit*, in a loop whose trip count is the code length. A decoder calls it once per symbol, so the loop
+exit mispredicts as often as code lengths vary. `BitBuffer` replaces it: it holds up to 64 bits of input in one integer,
+refills 8 bytes at a time, and reads a code with one mask:
 
 ```swift
 var buffer = BitBuffer(reader)                   // takes over the cursor's position
@@ -2279,6 +1615,43 @@ Only whole bytes are *accounted*: `(63 − 5) >> 3 = 7` bytes advance, and `5 | 
 same positions, which changes nothing. With `_count == 13` it advances `(63 − 13) >> 3 = 6` bytes and `13 | 56 = 61`. ORing
 `56` (`0b111000`) works because the count is below 64: it sets bits 3–5 and keeps the low three, giving `56 + count % 8`,
 which is the old count plus the whole bytes added. <!-- src: Bytes/Sources/Bytes/BitBuffer.swift `_count` doc comment ("Bits beyond them may hold the next bytes' bits, which the next refill ORs in again at the same positions") -->
+
+<!-- viz: opt-toolkit-a-bitbuffer -->
+With `_count == 5` and the next 8 bytes `A5 3C F0 0F 81 7E C3 5A`, a refill ORs the load, shifted left by 5, above the 5
+bits held. Bits 0 to 60 are valid afterwards (`_count` is 61); bits 61 to 63 are the low 3 bits of the eighth byte, not
+yet accounted for. `_nextByte` advances by 7.
+<!-- /viz -->
+
+Here is the refill's fast path as compiled in a probe, with the buffer passed `inout` so its fields are in memory (in a
+decode loop they are registers and the loads and stores disappear):
+
+```asm
+    ldr   x1, [x0, #40]       ; _count
+    ldr   x4, [x0, #8]        ; span.byteCount
+    ldr   x2, [x0, #24]       ; _nextByte
+    sub   x8, x4, x2          ; bytes left
+    cmp   x8, #8
+    b.lt  slow                ; fewer than 8 bytes left: the out-of-line _refillSlowly
+    ldr   x8, [x0]            ; span base
+    ldr   x8, [x8, x2]        ; the next 8 bytes, one unaligned load, unchecked
+    ldrb  w9, [x0, #16]       ; bitOrder
+    rev   x10, x8             ; most-significant-first: byte-swapped, shifted right ...
+    lsr   x10, x10, x1
+    lsl   x8, x8, x1          ; least-significant-first: shifted left by the bits held
+    cmp   w9, #0
+    csel  x8, x10, x8, eq     ; ... the order picks one (a constant once inlined)
+    ldr   x9, [x0, #32]       ; _bits
+    orr   x8, x9, x8          ; OR in
+    mov   w9, #63
+    sub   x9, x9, x1
+    add   x9, x2, x9, asr #3  ; _nextByte += (63 - _count) >> 3
+    stp   x9, x8, [x0, #24]
+    orr   x8, x1, #0x38       ; _count |= 56
+    str   x8, [x0, #40]
+    ret
+```
+
+<!-- src: probe opt-toolkit-a/p5.swift refillOnly, listing p5.s lines 9-32 (comments added); Xcode 27.3, Swift 6.4.4 -->
 
 Design decisions, each measured:
 
@@ -2316,7 +1689,7 @@ left &-= Int(entry.raw)                // subtract the whole entry; only the low
 <!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `FastBits.refill` and `FastBits.consume` (doc comment: "`left`'s low 6 bits count the valid bits in `buffer`, and its higher bits are garbage, because consuming an entry subtracts the whole raw entry rather than masking its count first") -->
 
 It is a struct with mutating methods, not nested functions over captured variables, which can stay in memory behind access
-checks (Part III, ["Keep hot state in registers"](#1-keep-hot-state-in-registers)).
+checks (Part II, ["Keep hot state in registers"](#1-keep-hot-state-in-registers)).
 
 **Backward bitstreams.** Zstandard's and LZFSE's entropy-coded streams are written to be read *backward*: from the last
 byte, whose highest set bit marks the end, toward the first, most significant bit first (RFC 8878 §4.1). Their readers
@@ -2339,6 +1712,30 @@ file: 9,471 to 9,535 instructions, +0.7%).
 <!-- src: Bytes/Benchmarks/RESULTS.md "The second cleanup pass (2026-11-22, late, M1 Max; baselines lend-old → lend-new, …)" bullet "One copy each" and the paragraph "Lending and dedups (lend-old → lend-new)": "LZFSE decode: the 1.6 KB JSON +0.7%, 9,471 → 9,535" -->
 
 #### `BitWriter`: the encoder's counterpart
+
+The plain bit writer accumulates into a current byte and appends it when full:
+
+```swift
+struct PlainBitWriter {
+    var bytes: [UInt8] = []
+    var current: UInt8 = 0
+    var used = 0
+    mutating func add(_ value: UInt64, bitCount: Int) {
+        for index in 0..<bitCount {                                   // a bit at a time
+            current |= UInt8(truncatingIfNeeded: value >> UInt64(index) & 1) << UInt8(used)
+            used += 1
+            if used == 8 { bytes.append(current); current = 0; used = 0 }   // a branch every 8 bits, and an append
+        }
+    }
+    mutating func finish() -> [UInt8] {
+        if used > 0 { bytes.append(current) }
+        return bytes
+    }
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift PlainBitWriter (its output equals BitWriter's for six (value, bitCount) pairs of 3, 9, 5, 20, 1, and 31 bits: fd 0f bc 79 f5 ff ff ff 1f) -->
+Correct, and a loop of `bitCount` iterations with a data-dependent branch each eighth. The API:
 
 ```swift
 var bits = BitWriter(output)                       // a MutableRawSpan with 8 bytes of slack
@@ -2368,6 +1765,9 @@ _count &= 7
 If 21 bits are pending, all 8 bytes are stored, `whole` is 2, the offset advances 2, the register shifts right 16, and 5 bits
 remain. The 6 stored bytes from the new offset on are provisional (the 5 pending bits, then zeros), and the next flush
 overwrites them. That is why a flush needs `BitWriter.slack` (8) bytes of room past the last whole byte, which the encoder reserves per block. <!-- src: Bytes/Sources/Bytes/BitWriter.swift doc comment ("needs slack bytes of room"), unsafeFlush -->
+In the probe, `unsafeFlush()` compiles to ten instructions: three loads of the fields, three stores (the 8-byte store of the
+register and two updated fields), and four arithmetic (an add, two `and`s, a `lsr`). In a real loop the fields are registers,
+so only the data store and the arithmetic remain. <!-- src: probe opt-toolkit-a/p5.swift flushOnly, listing p5.s lines 221-233 -->
 
 `flush()` checks that room; `unsafeFlush()` does not, for encoders that prove it once per block (a block's worst case plus
 `slack`, checked before writing it). The check is two instructions and a branch against about five for the flush; across
@@ -2398,12 +1798,71 @@ let symbol = try table.decode(&buffer)       // one lookup (two for a long code)
 
 <!-- src: Bytes/Sources/Bytes/HuffmanTable.swift doc comment -->
 
+**The plain decoder is a tree.** Given the code lengths, the codes are assigned canonically (RFC 1951, section 3.2.2):
+count the codes of each length, compute the first code of each length as `(previous first + previous count) << 1`, and hand out
+codes in symbol order within a length. A decoder then walks a binary tree, one stream bit per step:
+
+```swift
+struct TreeNode { var children: (Int, Int) = (-1, -1); var symbol = -1 }
+
+func canonicalCodes(lengths: [UInt8]) -> [(code: UInt32, length: Int)] {
+    var count = [Int](repeating: 0, count: 16)
+    for length in lengths where length > 0 { count[Int(length)] += 1 }
+    var next = [UInt32](repeating: 0, count: 17)
+    var code: UInt32 = 0
+    for length in 1...15 {
+        code = (code + UInt32(count[length - 1])) << 1
+        next[length] = code                                  // the first code of this length
+    }
+    return lengths.map { length in
+        guard length > 0 else { return (0, 0) }
+        defer { next[Int(length)] += 1 }
+        return (next[Int(length)], Int(length))              // codes of a length are consecutive, in symbol order
+    }
+}
+
+func decodeByTree(_ nodes: [TreeNode], _ reader: inout PlainBitReader) -> Int {
+    var node = 0
+    while nodes[node].symbol < 0 {
+        node = reader.read(1) == 0 ? nodes[node].children.0 : nodes[node].children.1   // one bit, one dependent load
+    }
+    return nodes[node].symbol
+}
+```
+
+<!-- src: probe opt-toolkit-a/p3.swift canonicalCodes, buildTree, decodeByTree (for lengths [2, 1, 3, 3] the codes are 10, 0, 110, 111, and tree and table decode "B A C D B A A D" identically); the assignment is RFC 1951 section 3.2.2 (https://www.rfc-editor.org/rfc/rfc1951#section-3.2.2) -->
+(The listing omits `buildTree`, which inserts each code into the nodes.) It is correct, and each code costs one iteration per
+bit: a data-dependent branch (the code ended, or not) and a load that depends on the previous load, so a 9-bit code is nine
+serial loads with the loop exit hard to predict. The table replaces the walk with one load indexed by the next bits.
+
+The mapping is easier to see than to describe. For the lengths `[2, 1, 3, 3]` (symbols A, B, C, D) the canonical codes are
+`A = 10`, `B = 0`, `C = 110`, `D = 111`. With least-significant-bit-first order, as DEFLATE packs codes, the first stream bit is
+bit 0 of the index, so the entry for an index depends on its low bits first:
+
+<!-- viz: opt-toolkit-a-huffman -->
+| Index (3 bits, first stream bit lowest) | Stream bits in order | Entry |
+|---|---|---|
+| 0, 2, 4, 6 | `0 …` | B, length 1 |
+| 1, 5 | `1 0 …` | A, length 2 |
+| 3 | `1 1 0` | C, length 3 |
+| 7 | `1 1 1` | D, length 3 |
+<!-- /viz -->
+
 The table allocates once and is rebuilt in place for each block. For the fastest decoders, `HuffmanTable.build` is generic
 over the *entry type*: two closures (`symbol:` and `subtable:`) make the entry, so a decoder packs everything the next step
 needs (DEFLATE's length bases and extra-bit counts) into the one 32-bit load. <!-- src: Bytes/Sources/Bytes/HuffmanTable.swift doc comment ("pack more into each entry"); Bytes/Sources/BytesCompression/Deflate.swift HuffmanEntry doc comment -->
 
 The builder follows libdeflate's: symbols are visited in canonical order, filling only the first `2^length` entries and doubling
 them with a copy at each longer length, so each root entry is written once. <!-- src: Bytes/Sources/Bytes/HuffmanTable.swift build doc comment -->
+For the example above with `rootBits` 3: B (length 1) is written at entry 0. Moving on to length 2 doubles the filled entries
+(entry 2 copies entry 0), and A is written at entry 1. Moving on to length 3 doubles again (entries 4 to 7 copy 0 to 3), and C
+and D overwrite entries 3 and 7. The table is `[B, A, B, C, B, A, B, D]`. (Codes are stored bit-reversed in this order, so
+a code's entries are every `2^length`th.) <!-- src: Bytes/Sources/Bytes/HuffmanTable.swift _buildReversed (the doubling and `next(after:length:)`) and its doc comment ("codes bit-reversed, so a code's root entries are every 2^length-th"); the table traced by hand and confirmed by decoding all eight 3-bit patterns in probe opt-toolkit-a/p6.swift -->
+The decode itself, as compiled in a probe, is a mask of the low `rootBits` bits, one 32-bit load, a test of the entry's kind
+(a symbol or a link to a subtable), then a shift of the buffer by the entry's length and the symbol from its upper bits
+(`and w9, w12, #0x1f` for the length, `lsr w0, w12, #8` for the symbol); the throw path for an invalid entry and the
+subtable branch are out of the way. <!-- src: probe opt-toolkit-a/p5.swift decodeOne, listing p5.s lines 55-180 (the symbol path is lines 156-167) -->
+
 A second `build` takes the already-sorted used symbols and per-length counts, so Brotli's decoder does work in proportion
 to the symbols *used* (a 704-symbol alphabet, of which a small stream uses a few dozen). <!-- src: Bytes/Sources/Bytes/HuffmanTable.swift (build from sorted symbols doc comment) -->
 
@@ -2428,27 +1887,69 @@ let hasWildcard = topic.containsByte { $0.matching(UInt8(ascii: "+")) | $0.match
 
 <!-- src: Bytes/Sources/Bytes/ByteScan.swift ByteLanes doc comment -->
 
-Writing `vector .== byte` does not work as well as it looks. In Swift 6.4, comparing two vectors (`a .== b`) is one instruction (`cmeq`), but the
-overloads that take a *scalar* (`v .== 0`) compile one lane at a time, and `SIMDMask.any()` is inlined in some loops and an
-out-of-line call in others. (All are fixed in Swift 6.5-dev.) `ByteLanes` sidesteps the issue by building every test from
-wrapping arithmetic and bitwise operations, which always compile to a few NEON instructions:
+**Without it** the question "does this topic contain `+` or `#`" is a loop with an early exit:
 
 ```swift
-func matching(_ byte: UInt8) -> ByteMatches {
-    let difference = vector ^ SIMD16(repeating: byte)         // 0 in the lanes that equal `byte`
-    return ByteMatches(highBits: (difference &- 1) & ~difference)
+func containsWildcard(_ bytes: [UInt8]) -> Bool {
+    for byte in bytes where byte == UInt8(ascii: "+") || byte == UInt8(ascii: "#") { return true }
+    return false
 }
 ```
 
-<!-- src: Bytes/Sources/Bytes/ByteScan.swift matching(_:); AGENTS.md Lessons "SIMD16<UInt8> on 6.4: comparisons of two vectors are one instruction, but the overloads taking a scalar compile lane by lane" -->
+<!-- src: probe opt-toolkit-a/p4.swift containsWildcardPlain (agrees with containsByte on 720 random inputs of 0 to 1,000 bytes) -->
+It is correct, and LLVM does what it can: `+` is `0x2B` and `#` is `0x23`, one bit apart, so the two compares merge into one
+(`orr w10, w10, #0x8`, `cmp w10, #43`). But it stays a loop over single bytes: in the probe it is load, `orr`, `cmp`, branch, `subs`,
+branch, six instructions per byte, with the exit taken as soon as a wildcard is seen, which is the data-dependent
+exit that stops vectorization. The `ByteLanes` version tests 16 bytes per step and combines the tests with `|`.
+
+```asm
+; containsWildcardPlain, the loop (arm64, -O): one byte per iteration
+loop:
+    ldrb  w10, [x9], #1          ; the byte
+    orr   w10, w10, #0x8         ; '#' (0x23) and '+' (0x2B) differ in bit 3: fold them
+    cmp   w10, #43
+    b.eq  found
+    subs  x8, x8, #1
+    b.ne  loop
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift containsWildcardPlain, listing p4.s lines 241-264; Xcode 27.3, Swift 6.4.4 -->
+
+Writing `vector .== byte` does not work as well as it looks. In Swift 6.4, comparing two vectors (`a .== b`) is one instruction (`cmeq`), but the
+overloads that take a *scalar* (`v .== 0`) compile one lane at a time, and `SIMDMask.any()` is inlined in some loops and an
+out-of-line call in others. (All are fixed in Swift 6.5-dev.) `ByteLanes` sidesteps the issue by comparing two vectors, with the byte
+splatted into a vector first:
+
+```swift
+func matching(_ byte: UInt8) -> ByteMatches {
+    ByteMatches(vector .== SIMD16(repeating: byte))        // one cmeq against the splat; the lanes are all ones or all zeros
+}
+```
+
+<!-- src: Bytes/Sources/Bytes/ByteScan.swift matching(_:); AGENTS.md Lessons "SIMD16<UInt8> on 6.4: comparisons of two vectors are one instruction, but the overloads taking a scalar compile lane by lane"; Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, `cmeq` matching, exact-match search, typed chunks" ("`ByteLanes.matching(_:)` was SWAR, three dependent instructions") -->
+
+In the probe, `matching(0x2B)` is two instructions, `movi.16b v1, #43` (the splat) and `cmeq.16b v0, v0, v1`. LLVM
+also merges tests that differ in one bit: `matching(0x2B) | matching(0x23)` is one `and` and one `cmeq`. <!-- src: probe opt-toolkit-a/p4.swift matchingByte, listing p4.s lines 37-45; Bytes/Benchmarks/RESULTS.md "2026-11-25" (the merge) -->
+
+**What `ByteMatches` holds.** The type keeps the *high bit* of each lane as the answer, and every operation reads only that
+bit, so tests built different ways combine freely: a comparison leaves all ones or all zeros, and `ByteLanes.nonASCII` and
+`init(highBits:)` leave the low bits arbitrary. This convention comes from the earlier form of `matching(_:)`, which
+used wrapping arithmetic instead of a compare. It is worth knowing because it is the way to test a lane for zero without
+a compare:
+
+```swift
+let difference = vector ^ SIMD16(repeating: byte)            // 0 in the lanes that equal `byte`
+let zeroLanes = (difference &- 1) & ~difference              // the high bit is set exactly when the lane is 0
+```
 
 The high bit of `(d − 1) & ~d` is set exactly when `d == 0`. A lane `d = 0` gives `0xFF & 0xFF`, high bit set. A lane
 `d = 1` gives `0x00 & 0xFE`, clear. A lane `d = 0x81` gives `0x80 & 0x7E = 0`, clear (the subtraction does not borrow, but
 `~d` cleared the high bit). A lane `d = 0x80` gives `0x7F & 0x7F`, clear. Lanes do not borrow from each other, because vector
-subtraction wraps within each lane. <!-- src: Bytes/Sources/Bytes/ByteScan.swift matching(_:) comment ("x &- 1 & ~x has its high bit set exactly when x is 0 … Lanes don't borrow from each other") -->
+subtraction wraps within each lane. That was `matching(_:)` until 2026-11-25, three dependent vector instructions, and it left the
+low bits of its lanes set, so every mask had to spread the high bit first; with the compare it does not. <!-- src: Bytes/Sources/Bytes/ByteScan.swift matching(_:) comment (the earlier SWAR form: "x &- 1 & ~x has its high bit set exactly when x is 0 … Lanes don't borrow from each other"); Bytes/Benchmarks/RESULTS.md "2026-11-25" (SWAR, three dependent instructions); LESSONS.md "Comparing with a splat is one `cmeq`" -->
 
-`matching(in: 0x30...0x39)` is one subtraction and one unsigned vector comparison (`cmhs`); `pointwiseMin`, the obvious way, is
-an out-of-line call on `SIMD16<UInt8>`. <!-- src: Bytes/Sources/Bytes/ASCII.swift matching(in:) comment; AGENTS.md Lessons "pointwiseMin/pointwiseMax on SIMD16<UInt8> are calls" -->
+`matching(in: 0x30...0x39)` is one subtraction and one unsigned vector comparison, with no per-lane work: lane `v − 0x30` is at most 9 exactly for the digits, and bytes below `0x30` wrap high.
+It is the form to use for ranges because `pointwiseMin`, the obvious way, is an out-of-line call on `SIMD16<UInt8>`. In the probe, `asciiDigits` is `add.16b`, `cmhi.16b` and two constants. <!-- src: Bytes/Sources/Bytes/ASCII.swift matching(in:) comment; AGENTS.md Lessons "pointwiseMin/pointwiseMax on SIMD16<UInt8> are calls"; probe opt-toolkit-a/p4.swift matchingDigits, listing p4.s lines 46-56 -->
 
 Three questions about a `ByteMatches`, in increasing cost:
 
@@ -2470,7 +1971,7 @@ nibbleMask:
     ret                               ; return the mask in x0
 ```
 
-<!-- src: disassembly of ByteMatches.nibbleMask.getter in Bytes/.build/agent-tools/Bytes.o (objdump -d --no-show-raw-insn --symbolize-operands); Bytes/Sources/Bytes/ByteScan.swift nibbleMask doc comment -->
+<!-- src: disassembly of ByteMatches.nibbleMask.getter in Bytes/.build/agent-tools/Bytes.o (objdump -d --no-show-raw-insn --symbolize-operands); Bytes/Sources/Bytes/ByteScan.swift nibbleMask doc comment; the same four instructions reproduced in probe opt-toolkit-a/p4.swift nibbleOf, listing p4.s lines 3-13 (Xcode 27.3, Swift 6.4.4) -->
 
 That is four instructions. The first match is then `trailingZeroBitCount / 4`. Compare `bitmask`, which packs one bit per lane:
 
@@ -2495,17 +1996,35 @@ bitmask:
     ret                               ; return the mask in w0
 ```
 
-<!-- src: disassembly of ByteMatches.bitmask.getter in Bytes/.build/agent-tools/Bytes.o; Bytes/Sources/Bytes/ByteScan.swift bitmask doc comment -->
+<!-- src: disassembly of ByteMatches.bitmask.getter in Bytes/.build/agent-tools/Bytes.o; Bytes/Sources/Bytes/ByteScan.swift bitmask doc comment; reproduced instruction for instruction in probe opt-toolkit-a/p4.swift bitmaskOf, listing p4.s lines 14-36 -->
 
 That is sixteen instructions and two multiplies, against four. When lanes are found by counting zero bits, as `firstIndex`
 does, the nibble form is the one to use. It is not always the faster *loop*, though: a Brotli tag filter walking 4-bit
 slots ran 2.7% more instructions (2,529 M against 2,463 M for quality 5 on `dickens`, a Silesia corpus file) than with the one-bit gather, and was reverted
 with byte-identical output. A cheaper mask is not a cheaper loop. <!-- src: Bytes/OPTIMIZATION.md (old version) §10 Compression item 4 and "What tracking caught"; AGENTS.md Lessons "A cheaper mask isn't a cheaper loop" -->
 
+The two masks differ by what they do with the 16 results: `bitmask` gives one bit per lane, so the bit position is the lane; `nibbleMask`
+gives four bits per lane, so the position is four times the lane and the match is the top bit of its nibble. Step
+through finding every `:` in 16 bytes of text:
+
+<!-- viz: opt-toolkit-a-scan -->
+| Step | Value (text `Accept: a/b, c:d`, needle `:`) |
+|---|---|
+| bytes | `A c c e p t : ␠ a / b , ␠ c : d` (lanes 0 to 15) |
+| `matching(UInt8(ascii: ":"))` | lanes 6 and 14 are `0xFF`, the rest `0x00` |
+| `nibbleMask` | `0x0800_0000_0800_0000` (bits 27 and 59: lane × 4 + 3) |
+| `firstIndex` | `trailingZeroBitCount / 4` = 27 / 4 = 6 |
+| clear the lowest set bit, `mask &= mask - 1` | `0x0800_0000_0000_0000`; its `trailingZeroBitCount / 4` = 59 / 4 = 14 |
+| `bitmask` | `0b0100_0000_0100_0000` (bits 6 and 14) |
+<!-- /viz -->
+
+<!-- src: probe opt-toolkit-a/p6.swift (the text "Accept: a/b, c:d": nibbleMask 800000008000000 hex, bitmask 100000001000000 binary, firstIndex 6; for "/" the first index is 9 and for "," 11) -->
+
 **A bug in the first version.** The first `nibbleMask` shifted each byte right before narrowing, so the odd lanes reported
 bit 3 of the original byte instead of bit 7: a byte like `0x70` (`p`) counted as a match. The tests used one filler byte,
 which never has bit 3 set alone. The fix spreads the high bit first (the `cmlt` above), and the test fills around each
-match with varied bytes. <!-- src: AGENTS.md Lessons "Lane-mask tricks need varied test data"; Bytes/Sources/Bytes/ByteScan.swift nibbleMask comment -->
+match with varied bytes. <!-- src: AGENTS.md Lessons "Lane-mask tricks need varied test data"; Bytes/Sources/Bytes/ByteScan.swift nibbleMask comment --> Since `matching(_:)` now leaves clean lanes, a test of this
+bug has to build its lanes with `ByteMatches(highBits:)` to put garbage in the low bits. <!-- src: LESSONS.md "Comparing with a splat is one `cmeq`" ("build its input with `init(highBits:)`") -->
 
 #### Scanning a span
 
@@ -2515,6 +2034,27 @@ not to match, so the first match found is still the first in the span), so there
 shorter than 16 bytes fill one block with overlapping loads (the first and last 8 bytes, or 4, or bytes 0, `count / 2`,
 and `count − 1`), repeating some bytes and leaving none out, so they too take one test. <!-- src: Bytes/Sources/Bytes/ByteScan.swift containsByte, firstByteOffset doc comments -->
 
+The main loop of `containsByte(where:)` is five lines (the loads are unchecked inside the loop's own bound, with the reason in a comment):
+
+```swift
+var found = ByteMatches.none
+var offset = 0
+let last = count &- 16
+while offset < last {
+    // Unsafe: an unchecked load. Safe: `0 <= offset < count - 16`, so the 16 bytes from `offset` are inside the span.
+    found = found | test(ByteLanes(unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self)))
+    offset &+= 16
+}
+found = found | test(ByteLanes(load(fromByteOffset: last, as: SIMD16<UInt8>.self)))   // the overlapping last block
+return found.any
+```
+
+<!-- src: Bytes/Sources/Bytes/ByteScan.swift containsByte(where:) (the count >= 16 path) -->
+The tests are ORed and checked once at the end: no branch inside the loop but its own. Counted per 16 bytes, the loops cost 7
+instructions for `containsByte` (a two-byte test), 9 for `firstByteOffset(where:)` (which exits at the first block with a
+match), and 7 for `bytesEqual`; each was 19, 16, and 12 before the loads went unchecked and `matching` became a compare (M1 Max, instruction counts). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, `cmeq` matching, exact-match search, typed chunks" ("`containsByte` (two bytes) 19 → 7 instructions per 16 bytes, `firstByteOffset(where:)` 16 → 9, `bytesEqual` 12 → 7") -->
+Against the plain loop's six instructions per byte that is about 0.4 to 0.6 instructions per byte.
+
 `bytesEqual` XORs each pair of blocks, ORs the differences, and checks once at the end. `UTF8Span(validating:excluding:)`
 uses the same scan: ASCII bytes are each a complete, valid UTF-8 character, so text that is all below 0x80 and has no excluded byte
 needs no other check, and only non-ASCII text goes to the standard library's out-of-line validation. <!-- src: Bytes/Sources/Bytes/ByteScan.swift UTF8Span(validating:excluding:) -->
@@ -2522,32 +2062,63 @@ MQTT uses it for topic names: a 32-byte topic takes two inlined steps of 9 vecto
 
 A pattern search, `firstByteOffset(of:)` and `lastByteOffset(of:)` on the reader (and `RawSpan.firstByteOffset(of:from:)`),
 tests *16 candidate offsets* per step. It compares the pattern's first byte against 16 loaded bytes and its last byte
-against the 16 bytes `byteCount − 1` further on, and looks at the full pattern only at offsets where both match (the
-"first and last byte" filter of Wojciech Muła's SIMD substring search):
+against the 16 bytes `byteCount − 1` further on, and ANDs the two masks: the "first and last byte" filter of Wojciech Muła's
+SIMD substring search. Where a block has any candidate, it then compares *every* byte of the pattern against all 16
+offsets at once (one load and one comparison per pattern byte) and takes the first set lane of the result:
 
 ```swift
-// Sketch, simplified from lastByteOffset(of:) for a 4-byte pattern (the real loads are unchecked).
-let head = SIMD16<UInt8>(repeating: pattern[0])         // the first byte, in every lane
-let tail = SIMD16<UInt8>(repeating: pattern[3])         // and the last
-while offset >= 0 {
-    let starts = span.load(fromByteOffset: offset, as: SIMD16<UInt8>.self)       // offset ..< offset+16
-    let ends = span.load(fromByteOffset: offset + 3, as: SIMD16<UInt8>.self)     // 3 bytes later
-    let candidates = (starts .== head) .& (ends .== tail)                         // cmeq, cmeq, and
-    if any(candidates) { /* compare the full signature at each candidate */ }     // umaxv
-    offset -= 16
+// Sketch of firstByteOffset(of:) for a 4-byte pattern, compiled and checked in a probe (the real loads are unchecked).
+func firstOffset(of pattern: Byte4, in span: RawSpan) -> Int? {
+    let count = span.byteCount
+    let head = SIMD16<UInt8>(repeating: pattern[0])               // the first byte, in every lane
+    let tail = SIMD16<UInt8>(repeating: pattern[3])               // and the last
+    var offset = 0
+    while offset + 19 <= count {                                  // 16 starts, each needing 4 bytes
+        let starts = span.load(fromByteOffset: offset, as: SIMD16<UInt8>.self)        // offset ..< offset+16
+        let ends = span.load(fromByteOffset: offset + 3, as: SIMD16<UInt8>.self)      // 3 bytes later
+        let candidates = ByteMatches((starts .== head) .& (ends .== tail))             // cmeq, cmeq, and
+        if candidates.any {
+            // Compare every pattern byte at all 16 offsets: the first set lane is the first match.
+            var all = SIMDMask<SIMD16<Int8>>(repeating: true)
+            for index in 0..<4 {
+                all .&= span.load(fromByteOffset: offset + index, as: SIMD16<UInt8>.self) .== SIMD16(repeating: pattern[index])
+            }
+            if let lane = ByteMatches(all).firstIndex { return offset + lane }
+        }
+        offset += 16
+    }
+    // … the last few offsets one at a time
+    return nil
 }
 ```
 
-<!-- src: Bytes/OPTIMIZATION.md (old version) §8 "Searching 16 positions at once" (simplified from BytesReader.lastByteOffset(of:)); Bytes/Sources/Bytes/BytesReader.swift firstByteOffset(of:) -->
+<!-- src: probe opt-toolkit-a/p7.swift firstOffset (with its scalar tail; checked against a plain scan on 2,600 inputs of 0 to 1,000 bytes over a 5-byte alphabet, so candidates are common: no mismatch); simplified from Bytes/Sources/Bytes/BytesReader.swift firstByteOffset(of:), Load.candidates, Load.matches -->
+
+**Without it** the search is a loop over every offset that compares the pattern, here the last occurrence of a zip file's
+end-of-directory signature:
+
+```swift
+func lastSignature(_ bytes: [UInt8]) -> Int? {
+    guard bytes.count >= 4 else { return nil }
+    var offset = bytes.count - 4
+    while offset >= 0 {
+        if bytes[offset] == 0x50, bytes[offset + 1] == 0x4B, bytes[offset + 2] == 0x05, bytes[offset + 3] == 0x06 { return offset }
+        offset -= 1
+    }
+    return nil
+}
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift lastSignaturePlain (agrees with lastByteOffset(of:) on 720 random inputs, half with a planted signature) -->
 
 Finding a 4-byte signature 64 KB back (a zip file's end-of-directory record, the worst case) takes 2.3 µs and 51 K
 instructions, against 34 µs and 788 K for a `RawSpan.load` at every offset, 15x faster. The loop is about 9 instructions per 16
-offsets. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "Search 64 KB backwards: lastByteOffset(of:)" 2,293 ns / 50,655 instructions and ": RawSpan.load per offset" 33,983 ns / 788,479; "Assembly findings" ("16 candidate offsets per ~9 instructions") -->
+offsets. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "Search 64 KB backwards: lastByteOffset(of:)" 2,293 ns / 50,655 instructions and ": RawSpan.load per offset" 33,983 ns / 788,479; "Assembly findings" ("16 candidate offsets per ~9 instructions") --> (The candidate-free rows did not change when blocks with candidates started comparing every pattern byte at once. That change cut the dense rows, where every offset is a candidate, by 78%: 7,148 K to 1,576 K instructions.) <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, `cmeq` matching, exact-match search, typed chunks" table rows "4-byte marker, every offset a candidate, first" and "Search 64 KB backwards (no candidates), last" 51 K → 51 K -->
 
 #### `ByteBlock`: 64 bytes tested into one mask
 
 A scan that finds the next delimiter, then the next, pays a branch at each exit, and short items make those exits
-unpredictable (Part III, [section 12](#12-case-study-httpbytes) measures it: 50% more cycles for 18% fewer instructions).
+unpredictable ([Part II, section 12](#12-case-study-httpbytes) measures it: 50% more cycles for 18% fewer instructions).
 The alternative is a **structural index**: test a whole block of bytes at once, keep one bit per byte in an integer, and
 find delimiters by counting zero bits, as `firstIndex` does for 16 lanes. `ByteBlock` is that for 64 bytes (a cache
 line, and four `ByteLanes`).<!-- src: Bytes/Sources/Bytes/ByteBlock.swift doc comment; HTTPBytes/RESULTS.md "The design, from three prototypes" (A 0.93 cycles/B at 2.62 instructions/B, B 0.62 at 3.18) -->
@@ -2561,6 +2132,58 @@ var ends = lineEnds
 while ends != 0 { let end = ends.trailingZeroBitCount; … ends &= ends &- 1 }   // each delimiter, no per-byte branch
 ```
 <!-- src: Bytes/Sources/Bytes/ByteBlock.swift doc comment (the first three lines); the loop is the standard trailingZeroBitCount walk, shown for the idea -->
+
+```mermaid
+flowchart LR
+    B["64 bytes: four 16-byte loads"] --> T["test each: four ByteMatches"]
+    T --> G["gather: one 64-bit mask"]
+    G --> W["walk: trailingZeroBitCount, then clear the lowest set bit"]
+    W --> D["each delimiter's offset, no per-byte branch"]
+```
+
+**Without it,** the plain index is one loop over the bytes with a branch per delimiter:
+
+```swift
+func delimiters(_ bytes: [UInt8]) -> (lineEnds: [Int], colons: [Int]) {
+    var lineEnds: [Int] = []
+    var colons: [Int] = []
+    for (offset, byte) in bytes.enumerated() {
+        if byte == 0x0A { lineEnds.append(offset) } else if byte == 0x3A { colons.append(offset) }
+    }
+    return (lineEnds, colons)
+}
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift delimitersPlain (equal to the ByteBlock version below on 720 random inputs of 0 to 1,000 bytes) -->
+and with blocks, including the partial last block, whose bytes past the end are padded with a byte that matches neither test and
+masked off:
+
+```swift
+func delimiters(_ bytes: [UInt8]) -> (lineEnds: [Int], colons: [Int]) {
+    var lineEnds: [Int] = [], colons: [Int] = []
+    let span = bytes.span.bytes
+    var offset = 0
+    while offset < span.byteCount {
+        let block = span.byteBlock(at: offset, padding: 0)
+        var ends = block.mask { $0.matching(0x0A) }
+        var colonMask = block.mask { $0.matching(UInt8(ascii: ":")) }
+        let valid = min(64, span.byteCount - offset)
+        if valid < 64 {
+            ends &= (1 << UInt64(valid)) - 1
+            colonMask &= (1 << UInt64(valid)) - 1
+        }
+        while ends != 0 { lineEnds.append(offset + ends.trailingZeroBitCount); ends &= ends &- 1 }
+        while colonMask != 0 { colons.append(offset + colonMask.trailingZeroBitCount); colonMask &= colonMask &- 1 }
+        offset += 64
+    }
+    return (lineEnds, colons)
+}
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift delimiters (byteBlock(at:padding:) with padding 0, which matches neither LF nor ':' here; the mask clears any match in the padding anyway) -->
+The `append` calls make this a demonstration, not the fast form: a real structural-index parser walks the masks in place (HTTPBytes
+does, [Part II, section 12](#12-case-study-httpbytes)). The point is the shape: two `mask` calls per 64 bytes, and one iteration of the
+inner loops per *delimiter*, whatever the bytes between them.
 
 `mask(_:)` runs the test on each of the four vectors and gathers the four `ByteMatches` into a `UInt64`, byte `i` in bit
 `i`. `ByteBlock.gather(_:_:_:_:)` is the gather alone, for a caller that tests the four vectors itself. On NEON the gather
@@ -2578,13 +2201,35 @@ return vgetq_lane_u64(vreinterpretq_u64_u8(sum), 0);
 
 That is 4 `and`, 4 `addp`, and one `fmov` to a general register: eight vector instructions and a move for 64 lanes,
 against the sixteen scalar instructions and two multiplies of one `bitmask` above, four times over.<!-- src: disassembly of the farStop loop (Tools/loops HTTPBytes/.build/agent-tools/HTTP1.o 'farStop' --body: 4 and.16b, 4 addp.16b, 1 fmov); the bitmask listing above in this section -->
+The whole `mask { $0.matching(0x0A) }`, as compiled in a probe: four `cmeq` against one splatted constant, a load of the
+weights, four `and`, four `addp`, and the `fmov`:
+
+```asm
+    movi.16b  v4, #10               ; the byte 0x0A in every lane
+    cmeq.16b  v0, v0, v4            ; the four 16-byte tests
+    cmeq.16b  v1, v1, v4
+    cmeq.16b  v2, v2, v4
+    cmeq.16b  v3, v3, v4
+    ldr       q4, [x8, lCPI4_0@PAGEOFF]   ; the weights 1, 2, 4 … 128, 1, 2, 4 … 128
+    and.16b   v0, v0, v4            ; each lane ANDed with its weight (four of these)
+    and.16b   v1, v1, v4
+    and.16b   v2, v2, v4
+    and.16b   v3, v3, v4
+    addp.16b  v0, v0, v1            ; three rounds of pairwise adds sum the weights
+    addp.16b  v1, v2, v3
+    addp.16b  v0, v0, v1
+    addp.16b  v0, v0, v0
+    fmov      x0, d0                ; the 64-bit mask
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift lineEnds, listing p4.s lines 80-100 (the weights' adrp elided); Xcode 27.3, Swift 6.4.4 -->
 It wants lanes that are all ones or all zeros, as a comparison leaves them. `ByteMatches` keeps only each lane's high bit,
 so `gather` spreads it with one `sshr`, which LLVM drops when the lanes come from a comparison. Doing the spread in Swift,
 where LLVM can see through it, took the gather from 12 vector instructions to 8 and a move.<!-- src: Bytes/Sources/Bytes/ByteBlock.swift `fullLanes` doc comment; HTTPBytes/RESULTS.md "ByteBlock stays in byte order (Bytes): bytes_movemask64 now takes full lanes … 8 vector instructions and a move, instead of 12" -->
 Without NEON (the `Portable` and no-C builds, [section 15](#15-builds-and-traits-optimized-portable-and-no-c)), the
 gather is four `bitmask`s shifted into place, which is slower but gives the same mask.<!-- src: Bytes/Sources/Bytes/ByteBlock.swift `gather` (the #else branch: UInt64(first.bitmask) | UInt64(second.bitmask) << 16 | …) -->
 
-Two loaders get a block from a span:
+Two loaders get a block from a span, and a third builds one from a typed chunk:
 
 - `RawSpan.byteBlock(at:)` checks once that the 64 bytes lie inside the span (`offset >= 0 && offset <= byteCount - 64`),
   then loads them as four unchecked 16-byte vectors.
@@ -2593,6 +2238,7 @@ Two loaders get a block from a span:
   cost more than the copy. Choose a padding byte that every test treats as a stop, so a walk over the masks ends at the
   data's end. A span of 64 bytes or more can skip the copy: test the block that ends at the span's end and shift its mask
   into place, setting the bits past the end.<!-- src: Bytes/Sources/Bytes/ByteBlock.swift byteBlock(at:) and byteBlock(at:padding:) doc comments and bodies; HTTPBytes/RESULTS.md "A partial last block is copied inline in 16-, 8-, or 4-byte words (memcpy and a byte loop before)" -->
+- `ByteBlock(_ bytes: InlineArray<64, UInt8>)` wraps 64 bytes already held by value, such as an element of `RawSpan.chunks(of: InlineArray<64, UInt8>.self)` (a typed view of whole chunks, with one bound for the whole loop). <!-- src: Bytes/Sources/Bytes/ByteBlock.swift init(_ bytes: InlineArray<64, UInt8>) and chunks(of:) doc comments -->
 
 ```swift
 // For a span of 64 bytes or more, the block at `block` that runs past the end: the last 64 bytes, shifted into place.
@@ -2607,13 +2253,41 @@ Use it when a format has short items with several delimiters each, and the walk 
 it for one long scan (`firstByteOffset(where:)` stops at the first match without building 64 lanes), and do not classify
 blocks ahead of need: masks built for five blocks at a time, or kept in a ring of eight, made 38-byte heads 55 → 86 and
 55 → 92 cycles, because short inputs end inside the first block. How a library gets from this API to a competitive parser,
-and what else it took, is [section 12 of Part III](#12-case-study-httpbytes).<!-- src: HTTPBytes/RESULTS.md "Tried and not kept (cycles per head)" table rows 1 and 2 (tiny 55 → 86, 55 → 92) -->
+and what else it took, is [section 12 of Part II](#12-case-study-httpbytes).<!-- src: HTTPBytes/RESULTS.md "Tried and not kept (cycles per head)" table rows 1 and 2 (tiny 55 → 86, 55 → 92) -->
 
 #### `commonPrefixLength`: match extension
 
 An LZ77 compressor, after a hash finds a candidate, asks how many bytes agree. `commonPrefixLength(at:and:from:maxLength:)`
 compares 8 bytes at a time: XOR two words, and if nonzero the first difference is `trailingZeroBitCount / 8`; then byte by
 byte for the last few. <!-- src: Bytes/Sources/Bytes/BytesReader.swift unsafeCommonPrefixLength -->
+
+The plain Swift is the byte loop, which stops at the first difference:
+
+```swift
+func commonPrefix(_ bytes: [UInt8], _ first: Int, _ second: Int, from start: Int, maxLength: Int) -> Int {
+    var length = start
+    while length < maxLength, bytes[first + length] == bytes[second + length] { length += 1 }
+    return length
+}
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift commonPrefixPlain (agrees with commonPrefixLength(at:and:from:maxLength:) on 720 random inputs with planted matches) -->
+It is correct, with two bounds checks per byte and a trip count equal to the match length. The API does the same work eight
+bytes at a time: load a word from each position (little-endian, so byte 0 is the least significant), XOR them, and the
+position of the lowest set bit of the XOR says which byte differs first. For `61 62 63 64` against `61 62 63 65`, the XOR
+is `00 00 00 01` in byte order, a word whose lowest set bit is bit 24: `24 / 8 = 3` bytes agree.
+
+```swift
+while length &+ 8 <= maxLength {
+    let difference = unsafe Load.little(UInt64.self, from: self, at: first &+ length)
+        ^ Load.little(UInt64.self, from: self, at: second &+ length)
+    if difference != 0 { return length &+ difference.trailingZeroBitCount &>> 3 }   // the first differing byte
+    length &+= 8
+}
+// … then byte by byte for the last few
+```
+
+<!-- src: Bytes/Sources/Bytes/BytesReader.swift unsafeCommonPrefixLength body -->
 
 It checks its bounds once per call (a sign test of the bounds ORed together, about 8 instructions), which is as much as a
 short match's comparison costs, so a match finder calling it per candidate ran 3–18% more instructions (DEFLATE level 6
@@ -2624,19 +2298,45 @@ end") is a comment at their one call site. <!-- src: Bytes/Benchmarks/RESULTS.md
 #### Table lookups: `tbl`, and why there is a C target
 
 Some instructions do in one step what takes a dozen otherwise, and Swift cannot emit them. NEON's table lookup (`tbl`,
-Part I, ["Table lookup: `tbl` and `tbx`"](#24-table-lookup-tbl-and-tbx)) uses each byte of an index vector to pick a byte from a table of 1–4 vectors
+FOUNDATIONS.md, ["2.4 Table lookup: `tbl` and `tbx`"](FOUNDATIONS.md#24-table-lookup-tbl-and-tbx)) uses each byte of an index vector to pick a byte from a table of 1–4 vectors
 (16–64 bytes), all in registers: 16 lookups in one instruction. It is the gather that NEON cannot do from memory. Swift has no intrinsics, `Builtin`
 exposes no CPU-specific ones, and `SIMD16`'s dynamic subscript compiles a lane at a time (a byte shuffle written in Swift
 ran 0.3 GB/s against 16.7 GB/s for overlapping stores). <!-- src: Bytes/Benchmarks/RESULTS.md "Write bandwidth" bullets; Bytes/OPTIMIZATION.md (old version) §9 -->
 
+**Without it** the lookup is the loop a table lookup means in Swift, one dynamic subscript per lane:
+
+```swift
+func lookup(_ index: SIMD16<UInt8>, in table: SIMD16<UInt8>) -> SIMD16<UInt8> {
+    var result = SIMD16<UInt8>()
+    for lane in 0..<16 {
+        let i = Int(index[lane])
+        result[lane] = i < 16 ? table[i] : 0          // `tbl` gives 0 for an index past the table
+    }
+    return result
+}
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift lookup16Plain (equal to ByteLanes.lookup(in:) on 1,000 random vectors) -->
+It is correct, and a probe compiles it to a 16-iteration loop of stack stores and loads: each dynamic subscript writes the
+vector to memory and reads one byte back (`str q0, [sp, #48]`, `ldrb w9, [x9]`, and the same for the table and for the result), about 19 instructions per lane.
+`ByteLanes.lookup(in:)` over a 16-byte table is, in the same probe, one instruction:
+
+```asm
+    tbl.16b  v0, { v1 }, v0         ; 16 lookups: v0[i] = v1[v0[i]], or 0 if v0[i] >= 16
+    ret
+```
+
+<!-- src: probe opt-toolkit-a/p4.swift lookup16 and lookup16Plain, listing p4.s lines 103-153; Xcode 27.3, Swift 6.4.4 -->
+
 The fix is a small C target, `CBytesNEON`, of `static inline` functions over a C vector type that Swift imports as
-`SIMD16<UInt8>`. Swift inlines them, so each call becomes the single instruction; Part III (["Reaching instructions Swift
+`SIMD16<UInt8>`. Swift inlines them, so each call becomes the single instruction; Part II (["Reaching instructions Swift
 cannot name"](#reaching-instructions-swift-cannot-name)) shows one. <!-- src: Bytes/Sources/CBytesNEON/include/CBytesNEON.h (NEON branch of bytes_table4) -->
 
 On the Swift side that is `ByteLanes.lookup(in:)` in seven forms: a 16-, 48-, 64-, and 128-byte table, and
 `keepingOutOfRange:` variants for 16, 48, and 64, which compile to `tbx` (the form that keeps the destination lane when
 the index is out of range). Passing the result of one lookup as `fallback` extends the table: a 64-byte lookup, then a
-16-byte one with the indices minus 64, is an 80-byte table.
+16-byte one with the indices minus 64, is an 80-byte table. `ByteLanes.isLookupVectorized` says whether the lookups are single instructions in this build (a constant, so a branch on it folds away),
+for code that has a better way without them. <!-- src: Bytes/Sources/Bytes/ByteLookup.swift lookup(in:) doc comments and isLookupVectorized -->
 
 `ByteLanes.deinterleave(_:_:_:)` splits 48 bytes into every third byte, as `ld3` does when loading (three `tbl`s);
 `interleave(_:_:_:)` is the inverse, as `st3` does when storing. The four-vector forms, `deinterleave(_:_:_:_:)` (as
@@ -2649,7 +2349,7 @@ not instructions, bound a table-driven kernel ([section 13](#13-bytesbase64-and-
 LLVM is good at combining neighboring operations, and sometimes that undoes your work. Written with Swift lane
 initializers, the two rounds of `zip`s that interleave four vectors were fused into four-source shuffles that ARM64 builds
 a lane at a time, and the loads feeding `bytes_deinterleave4` were narrowed to the lanes its first round used. The C
-helpers prevent both with an empty inline-assembly statement, which emits nothing but is opaque to the optimizer; Part III
+helpers prevent both with an empty inline-assembly statement, which emits nothing but is opaque to the optimizer; Part II
 (["The catch: LLVM merges shuffles into ones it cannot build"](#the-catch-llvm-merges-shuffles-into-ones-it-cannot-build)) shows the code and the counts. <!-- src: Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_interleave4 and bytes_deinterleave4 doc comment --> Both fixes are
 specific to one architecture; the portable alternative is the next topic.
 
@@ -2658,7 +2358,11 @@ specific to one architecture; the portable alternative is the next topic.
 A table lookup with *run-time* indices needs `tbl`. With *constant* indices, Swift can express it: build a vector from lanes
 of another picked at constant positions, and LLVM recognizes the initializer as one shuffle. Bytes' (internal) `GroupShuffle`
 unpacks and packs 3-, 5-, 6-, and 7-byte groups this way, computing the constant picks with
-`GroupShuffle.unpacked(_:byteCount:bigEndian:_:)`; Part III (["Constant shuffles do not need C"](#constant-shuffles-do-not-need-c)) shows the code. <!-- src: Bytes/OPTIMIZATION.md (old version) §9 "Constant shuffles don't need C"; Bytes/Sources/Bytes/GroupShuffle.swift (the shuffle is computed from `unpacked(_:byteCount:bigEndian:_:)` with constant arguments) -->
+`GroupShuffle.unpacked(_:byteCount:bigEndian:_:)`; Part II (["Constant shuffles do not need C"](#constant-shuffles-do-not-need-c)) shows the code. <!-- src: Bytes/OPTIMIZATION.md (old version) §9 "Constant shuffles don't need C"; Bytes/Sources/Bytes/GroupShuffle.swift (the shuffle is computed from `unpacked(_:byteCount:bigEndian:_:)` with constant arguments) -->
+
+The plain alternative for those groups is a loop that assembles each value from its bytes (`UInt32(b[i]) | UInt32(b[i + 1]) << 8 | UInt32(b[i + 2]) << 16`
+for 3-byte groups), which the vectorizer can sometimes turn into `ld3` and otherwise leaves scalar; `GroupShuffle` states the
+shuffle directly. <!-- src: Bytes/Sources/Bytes/BytesReader.swift Load.streamingGroup doc comment ("Three-byte groups load each byte separately, which the vectorizer turns into NEON `ld3`") -->
 
 The loop is one load, one *single-register* `tbl`, and one store; on x86-64 macOS the same Swift compiles to `pshufb`. A
 one-register `tbl` is a quarter of a 64-byte one's micro-ops, so for iterators (`for`-`in`) it beat the NEON lookups by
@@ -2666,7 +2370,7 @@ one-register `tbl` is a quarter of a 64-byte one's micro-ops, so for iterators (
 `forEach` with a body and for bulk reads and writes, the optimized build keeps the NEON lookups. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-12: the optimized build adopts the portable iterator path" table -->
 
 LLVM's merging sets two traps here too, and the portable fix is a small stack buffer (`withUnsafeTemporaryAllocation`, no
-allocation) that the plain loops vectorize over; [Part III](#part-iii-techniques-by-problem) has the details. Staging (computing values into that buffer
+allocation) that the plain loops vectorize over; [Part II](#part-ii-techniques-by-problem) has the details. Staging (computing values into that buffer
 first) pays only for a full buffer (128 values of 3 bytes, 64 of 5–7): runs of 1–62 `Byte3`s took 37% more instructions
 staged. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-12: fast portable builds" bullets; Bytes/Sources/Bytes/GroupShuffle.swift `stages(_:count:)` --> [Section 15](#15-builds-and-traits-optimized-portable-and-no-c) returns to the portable builds.
 
@@ -2692,36 +2396,186 @@ func verify<C: RunningChecksum>(_ chunks: [[UInt8]], as _: C.Type, expecting exp
 
 <!-- src: Bytes/Sources/Bytes/RunningChecksum.swift doc comment and requirements; Bytes/Sources/Bytes/CRC32.swift -->
 
+The protocol's requirements are these six; `init()` and `checksum(_:)` are provided from `initialValue`:
+
+```swift
+public protocol RunningChecksum: Hashable, Sendable {
+    associatedtype Value: FixedWidthInteger & Sendable
+    static var initialValue: Value { get }                  // 0 for CRC-32, 1 for Adler-32
+    var value: Value { get }
+    init(continuing value: Value)
+    mutating func update(_ bytes: RawSpan)
+    static func checksum(_ bytes: RawSpan, continuing value: Value) -> Value
+    static func combine(_ first: Value, _ second: Value, secondLength length: Int) -> Value
+}
+```
+
+<!-- src: Bytes/Sources/Bytes/RunningChecksum.swift (the requirements, doc comments dropped) -->
+
 `CRC32.combine` multiplies the first piece's CRC by `x^(8·length)` modulo the polynomial, from a table of `x^(2^k)`: about
 `log2(length)` multiplications. `Adler32.combine` is zlib's `adler32_combine`. <!-- src: Bytes/Sources/Bytes/CRC32.swift combine doc comment; Adler32.swift combine --> Unlike most of the
 library's public API, `CRC32` and `Adler32` are not `@inlinable`. Each call does enough work that the call itself costs
 nothing measurable, and keeping their code out of clients keeps the C module and the tables out of the clients' builds. <!-- src: Bytes/Sources/Bytes/CRC32.swift comment "Not @inlinable, unlike most public API here"; Adler32.swift comment above the struct -->
 
+#### Checksums without the API: a table, a byte at a time
+
+Without Bytes, you write the checksum from its definition. CRC-32 is eight shift-and-XOR steps per byte; the usual
+speed-up precomputes those eight steps for each of the 256 possible bytes. Adler-32 is two running sums:
+
+```swift
+/// CRC-32 (zip, gzip, PNG), the definition: eight steps a byte.
+func crc32Bitwise(_ bytes: [UInt8]) -> UInt32 {
+    var crc: UInt32 = 0xFFFF_FFFF
+    for byte in bytes {
+        crc ^= UInt32(byte)
+        for _ in 0..<8 {
+            crc = crc & 1 != 0 ? crc >> 1 ^ 0xEDB8_8320 : crc >> 1
+        }
+    }
+    return ~crc
+}
+
+/// The same with those eight steps looked up: one table access a byte.
+let crcTable: [UInt32] = (0..<256).map { index in
+    var crc = UInt32(index)
+    for _ in 0..<8 {
+        crc = crc & 1 != 0 ? crc >> 1 ^ 0xEDB8_8320 : crc >> 1
+    }
+    return crc
+}
+
+func crc32Table(_ bytes: [UInt8], continuing crc: UInt32 = 0) -> UInt32 {
+    var register = ~crc
+    for byte in bytes {
+        register = crcTable[Int((register ^ UInt32(byte)) & 0xFF)] ^ register >> 8
+    }
+    return ~register
+}
+
+/// Adler-32 (zlib), the definition: two sums modulo 65,521.
+func adler32Plain(_ bytes: [UInt8]) -> UInt32 {
+    var a: UInt32 = 1
+    var b: UInt32 = 0
+    for byte in bytes {
+        a = (a + UInt32(byte)) % 65_521
+        b = (b + a) % 65_521
+    }
+    return b << 16 | a
+}
+```
+
+These are correct (the probe checked them against `CRC32.checksum` and `Adler32.checksum` on 1,000,003 random bytes and
+against the standard check values, `0xCBF43926` for `"123456789"` and `0x11E60398` for `"Wikipedia"`) and memory safe.
+They are slow for reasons the machine code shows. The probe compiled them alone with Xcode 27.3's Swift 6.4.4 at `-O`
+(`~/Scratch/docs-split.noindex/probes/opt-toolkit-b/plain/`):
+
+| Plain loop | Instructions per byte | What the loop does |
+|---|---|---|
+| `crc32Bitwise` | 36 | `ldrb`, `eor`, then four instructions (`lsr`, `eor`, `tst`, `csel`) for each of the eight steps, `subs`, `b.ne` |
+| `crc32Table` | 9 | `ldrb`, `eor`, `and`, a bounds check on the array (`cmp`, `b.ls`), `ldr`, `eor`, `subs`, `b.ne` |
+| `adler32Plain` | 11 | the `%` becomes a multiply-and-shift (`umull`, `lsr`, `msub`), twice per byte |
+
+<!-- src: probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/plain/plain.swift, plain.s (loop bodies counted from the disassembly; Xcode 27.3 Swift 6.4.4, -O) -->
+
+Three things are wrong with them, and none is a mistake in the code:
+
+- **One byte per step.** Each step's register depends on the previous step's: the table loop's chain is XOR, mask, load,
+  XOR for every byte, so no amount of issue width helps. The `Array` bounds check stays because the compiler cannot see
+  that an index masked to 8 bits is below the table's count, and `crcTable` is a lazy global, so each call checks
+  `swift_once` first ([FOUNDATIONS.md, section 4.5](FOUNDATIONS.md#45-lazy-globals-swift_once)).
+- **Per-byte work that can wait.** Adler-32 needs a reduction modulo 65,521 only when a sum could overflow. zlib's
+  version adds up to 5,552 bytes before reducing (its `NMAX`). Doing the same in Swift (the probe's `adler32Deferred`)
+  takes the inner loop to 5 instructions a byte, which is still a byte at a time.
+- **The instruction set has more.** A carry-less multiply folds 16 bytes into a CRC register in one instruction, and a
+  dot-product instruction computes Adler-32's weighted sum for 16 bytes. The compiler does not turn a table loop into
+  either.
+
+The folded kernels below run at 0.28 instructions a byte for CRC-32 (54 instructions per 192 bytes) and 0.2 for Adler-32
+(13 per 64 bytes): 32 times fewer than the table loop and 54 times fewer than the `%` loop (9 ÷ 0.28; 11 ÷ 0.2). That is
+where the speed comes from. The rest of this section is how those kernels are built.
+
 #### CRC-32: three implementations
 
-A **CRC** is the remainder of dividing the data, viewed as a polynomial over bits, by a fixed polynomial. Software computes
-it a byte at a time with a 256-entry table, or 8 bytes at a time with 8 tables ("slicing-by-8"). A CPU with a carry-less
-multiply (XOR in place of addition; `pmull` on Arm, Part I, ["Carry-less multiply, CRC, AES, and SHA instructions"](#29-carry-less-multiply-crc-aes-and-sha-instructions)) can do
+A **CRC** is the remainder of dividing the data, viewed as a polynomial over bits, by a fixed polynomial. Each bit is a
+coefficient, and addition is XOR, so there are no carries. The CRC-32 of zip, gzip, and PNG divides by
+`x³² + x²⁶ + … + 1` (`0x04C11DB7`, or `0xEDB88320` with the bits reversed, which is the constant in the loops above). Two
+facts about this arithmetic drive every fast implementation:
+
+1. **Linearity.** The CRC of two equal-length messages XORed together is the XOR of their CRCs (apart from the initial and
+   final complement). A message can be cut into pieces whose CRCs are computed independently and XORed.
+2. **A shift is a multiplication.** A piece that sits `n` bits before the end of the message contributes its remainder
+   multiplied by `x^n`, modulo the polynomial. The factor depends only on `n`, so it is a constant you can compute once.
+
+The implementations differ in how they use these. The bitwise loop is the definition. The table loop precomputes eight
+steps. **Slicing-by-8** keeps eight tables, the second the CRC of a byte followed by one zero byte, the third followed by
+two, and so on, so the contributions of 8 bytes are looked up independently and XORed. A CPU with a carry-less multiply
+(XOR in place of addition; `pmull` on Arm, [FOUNDATIONS.md, section 2.9](FOUNDATIONS.md#29-carry-less-multiply-crc-aes-and-sha-instructions)) can do
 better by *folding*. <!-- src: Bytes/OPTIMIZATION.md (old version) §10 "CRC-32: 1.7–2.3x zlib" -->
 
-**Hardware (Apple silicon).** Eight 16-byte accumulators each hold the CRC state so far for one 16-byte lane of the
-stream. Each step takes 128 bytes. Every accumulator is carry-less-multiplied by a constant that carries it 128 bytes
-ahead (`pmull` on its low half and `pmull2` on its high half), then XORed with the 16 bytes of data that are now at that
-position (`eor3`, a three-way XOR). The eight chains are independent, so the multiplies' latencies overlap. At the end the
-lanes fold into one, and the CPU's `crc32x` instruction reduces its last 16 bytes to a 32-bit CRC. <!-- src: Bytes/Sources/Bytes/CRC32.swift _fold doc comment; Bytes/Benchmarks/RESULTS.md "CRC32 (measured in NativeZip's benchmarks…)" "Large inputs" -->
+**Hardware (Apple silicon): folding.** Twelve 16-byte accumulators each hold the CRC state so far for one 16-byte lane of
+the stream. Each step takes 192 bytes, 16 for each accumulator. A **fold** advances an accumulator over the 192 bytes
+that lie between its last block and the next one it takes, and adds that block:
 
-Each 128-byte step is 16 `pmull`, 8 `eor3`, 4 `ldp`, and about 10 bookkeeping instructions; Part I (["Carry-less multiply,
-CRC, AES, and SHA instructions"](#29-carry-less-multiply-crc-aes-and-sha-instructions)) walks through the loop's machine code. <!-- src: Bytes/Benchmarks/RESULTS.md "CRC32 …" ("16 pmull, 8 eor3, 4 ldp, ~10 bookkeeping instructions per 128 bytes") -->
+```
+fold(x, data) = x.low × K₁  ⊕  x.high × K₂  ⊕  data        (carry-less products, 64 × 64 → 128 bits)
+```
 
-The constants are `x^(n ± 32) mod P`, bit-reflected, and a test derives them. Inputs shorter than 256 bytes use `crc32x`
-8 bytes at a time instead (a dependency chain, one instruction per 3 cycles) rather than pay to combine eight lanes. <!-- src: Bytes/Sources/Bytes/CRC32.swift foldThreshold comment; Bytes/Benchmarks/RESULTS.md "CRC32" "Below 256 bytes" -->
-The fold reaches **72 GB/s** over 32 MB (465 µs), is 1.65x zlib's `crc32_z` at 1 MB (15.3 µs against 25.2), and 2.3x at 64
-bytes (108 µs against 249 for 16 K inputs). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "CRC-32 checksum(_:), 256 KB" 465,407 ns for 32 MiB (72.1 GB/s); CompressionBenchmarks rows "CRC-32 1 MB: Bytes" 15,295 ns and ": zlib" 25,215 ns, "CRC-32 64 B (×16 K): Bytes" 108,479 ns and ": zlib" 248,959 ns -->
+`x.low` and `x.high` are the accumulator's two 64-bit halves. `K₁` and `K₂` are the constants `x^(n+32)` and `x^(n−32)`
+modulo the polynomial, bit-reflected, for a distance of `n` bits (the two halves sit 64 bits apart, and the CRC register is
+32 bits wide, which is where the ±32 comes from). Each product is one instruction (`pmull` for the low half, `pmull2` for the
+high half), and the three-way XOR is one more (`eor3`). The twelve folds are independent chains, so the multiplies'
+latencies overlap. When the data runs out, the lanes fold into one with a distance of 16 bytes, and the CPU's `crc32x`
+instruction reduces its last 16 bytes to the 32-bit CRC. <!-- src: Bytes/Sources/Bytes/CRC32.swift _fold doc comment; Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_fold doc comment; Bytes/Tests/BytesTests/CRC32Tests.swift foldingConstants (the constants are x^(n ± 32) mod P, bit-reflected and shifted left one) -->
+
+<!-- viz: opt-toolkit-b-crc-fold -->
+Folding 38 blocks of 16 bytes (608 bytes), step by step:
+
+| Step | What happens | Accumulators hold |
+|---|---|---|
+| load | `x0 … x11` take blocks 0–11; the CRC register is XORed into the first 4 bytes of `x0` | one block each |
+| step 1 | `xi = fold(xi) ⊕ block(12 + i)` for every `i` (24 `pmull`, 12 `eor3`) | blocks `i`, `12 + i` |
+| step 2 | the same with blocks 24–35 | blocks `i`, `12 + i`, `24 + i` |
+| combine | `x = fold(x0) ⊕ x1`, then `fold(x) ⊕ x2`, … (a 16-byte distance each) | one accumulator |
+| tail | each remaining whole block: `x = fold(x) ⊕ block` (blocks 36 and 37) | one accumulator |
+| reduce | two `crc32x` instructions turn the 16 bytes into the CRC; the last 0 to 15 input bytes go through `crc32x` and `crc32b` | the register |
+<!-- /viz -->
+
+The real loop is short, because the cursor, the constants, and the twelve accumulators are values:
+
+```swift
+// Always inlined: as a call, each load spilled the accumulators (3.5x slower).
+@inline(always) func next(_ block: inout BytesReader) -> SIMD16<UInt8> { try! block.load(SIMD16<UInt8>.self) }
+…
+let fold1536 = Self.fold1536
+while reader.remainingByteCount >= 192 {
+    block = BytesReader(try! reader.read(byteCount: 192))     // one bounds check; the twelve loads inside need none
+    x0 = bytes_crc_fold(x0, next(&block), fold1536)           // pmull, pmull2, eor3
+    x1 = bytes_crc_fold(x1, next(&block), fold1536)
+    …                                                          // x2 … x11
+}
+```
+
+<!-- src: Bytes/Sources/Bytes/CRC32.swift _fold (the loop, abridged) -->
+
+`bytes_crc_fold` is a `static inline` C function in `CBytesCRC.h` because Swift has no carry-less multiply; everything
+around it is Swift. Compiled with Xcode 27.3's Swift 6.4.4, one iteration of that loop is **54 instructions per 192 bytes**:
+12 `pmull`, 12 `pmull2`, 12 `eor3`, 6 `ldp` (two 16-byte loads each), and 12 of bookkeeping (the pointer and count updates,
+the two reader checks that guard the 192-byte slice, and a `csel`). <!-- src: probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/crc32-fold.s (CRC32._fold, release build of the Bytes sources, Xcode 27.3 Swift 6.4.4, main loop 0x4a1e8–0x4a2bc) --> The fold needs three vector operations per 16 bytes at
+least, 36 per step; on four vector pipes that is 9 cycles per 192 bytes, about 86 GB/s at the M3 Ultra's 4.02 GHz. An
+earlier version took 128 bytes per step with eight accumulators (24 operations, 6 cycles, the same bound) and ran at 90% of
+it, 61 GB/s on an M1 Max in cache, where libdeflate's twelve ran at 98%. Twelve accumulators in Bytes, as libdeflate has,
+took the same row to about 98% of the bound: 1 MB went from 18.17 to 16.04 µs on an M1 Max (−11%), level with libdeflate's 16.0–16.3. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: … CRC-32 with 12 lanes (M1 Max)" (18.17 → 16.04 and 16.33 µs, −11%; baselines crc-old-1, crc-new-{1,2}); "CRC-32's `pmull` fold, looked at and not changed" (the 24-operation, 6-cycle bound, 86 GB/s at 4.02 GHz; 90%; 2026-11-27 note: 12 accumulators, 90% to about 98%); Bytes/Sources/Bytes/CRC32.swift _fold comment (8 accumulators: 90% of the bound, 61 GB/s; libdeflate's 12: 98%) -->
+
+The constants are `x^(n ± 32) mod P`, bit-reflected, and a test derives them (`foldingConstants`). Inputs shorter than 256
+bytes use `crc32x` 8 bytes at a time instead (a dependency chain, one instruction per 3 cycles) rather than pay to combine
+twelve lanes. <!-- src: Bytes/Sources/Bytes/CRC32.swift foldThreshold comment; Bytes/Benchmarks/RESULTS.md "CRC32" "Below 256 bytes" -->
+The numbers below were measured on the M3 Ultra with the earlier eight-accumulator fold: **72 GB/s** over 32 MB (465 µs),
+1.65x zlib's `crc32_z` at 1 MB (15.3 µs against 25.2), and 2.3x at 64 bytes (108 µs against 249 for 16 K inputs). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "CRC-32 checksum(_:), 256 KB" 465,407 ns for 32 MiB (72.1 GB/s); CompressionBenchmarks rows "CRC-32 1 MB: Bytes" 15,295 ns and ": zlib" 25,215 ns, "CRC-32 64 B (×16 K): Bytes" 108,479 ns and ": zlib" 248,959 ns (measured before the 12-accumulator change of 2026-11-27) -->
 
 The first version was **3.5x slower than zlib**. The nested helper that loaded each 16 bytes was not inlined, and as a call
-per load it spilled the eight accumulators to the stack every time. `@inline(always)` on it fixed that. <!-- src: Bytes/Benchmarks/RESULTS.md same section ("First version 3.5x slower than zlib") --> Eight live
-128-bit values plus constants take a large share of the 32-register file; this is the register-pressure lesson of Part I
-(["Registers and the register file"](#13-registers-and-the-register-file)) in one function.
+per load it spilled the accumulators to the stack every time. `@inline(always)` on it fixed that. <!-- src: Bytes/Benchmarks/RESULTS.md same section ("First version 3.5x slower than zlib") --> Twelve live
+128-bit values plus constants take a large share of the 32-register file; this is the register-pressure lesson of
+[FOUNDATIONS.md, section 1.3](FOUNDATIONS.md#13-registers-and-the-register-file) in one function.
 
 **Tables (other CPUs, and the `Portable` builds).** Slicing-by-8 is a latency chain: each word's eight lookups wait for the
 previous word's. Fewer instructions did not help: rewriting the byte shifts and masks with Bytes' APIs halved the
@@ -2731,6 +2585,23 @@ tables that skip over the other four braids' words as if they were zeros, and th
 which works because a CRC is linear. The loop became load-bound (126 instructions per 40 bytes, 45 of them loads) instead
 of latency-bound, and 3.6x faster at 256 KB (14 ms to 3.8 ms for 32 MB, 8.7 GB/s). That is still 8.3x slower than
 folding. <!-- src: Bytes/Benchmarks/RESULTS.md "Group operations …" table and "2026-11-12: fast portable builds" (braided CRC; the 14 ms is that dated before); "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "CRC-32 tables, 256 KB" 3,846,143 ns for 32 MiB (8.72 GB/s) against "CRC-32 checksum(_:), 256 KB" 465,407 ns (8.27x); Bytes/Sources/Bytes/CRC32.swift _tableUpdate doc comment -->
+
+The core of the braided loop is five independent lookups per 40 bytes; each `braid(…)` is eight table reads XORed in a
+tree, and `crc0 … crc4` do not depend on one another:
+
+```swift
+for block in 0..<(blocks &- 1) {
+    let first = block &* 5
+    crc0 = UInt64(unsafe braid(crc0 ^ word(first)))          // five chains, 8 bytes each
+    crc1 = UInt64(unsafe braid(crc1 ^ word(first &+ 1)))
+    crc2 = UInt64(unsafe braid(crc2 ^ word(first &+ 2)))
+    crc3 = UInt64(unsafe braid(crc3 ^ word(first &+ 3)))
+    crc4 = UInt64(unsafe braid(crc4 ^ word(first &+ 4)))
+}
+// The last block: each braid's register joins the combined one where its next word starts.
+```
+
+<!-- src: Bytes/Sources/Bytes/CRC32.swift _tableUpdate (the braided loop, abridged) -->
 
 The table code taught two more lessons. First, the byte-indexed lookups had a bounds check each. As 256-entry spans, the
 checks vanished in one loop and stayed in the other; stating the counts with a `precondition` fixed that loop but made the
@@ -2745,12 +2616,29 @@ that, the literal tables saved 3.3% at 64 bytes (150 M to 145 M instructions). <
 #### Adler-32: `udot`
 
 Adler-32 is two sums modulo 65,521: `a`, the sum of the bytes plus one, and `b`, the sum of the successive values of `a`; `b`
-weights each byte by how many bytes follow it. <!-- src: Bytes/Sources/Bytes/Adler32.swift doc comment --> `udot` (FEAT_DotProd) adds, into each 32-bit lane, the dot
-product of four bytes by four bytes, which computes both sums directly. The byte sum is a dot product against ones; the
-position-weighted sum is a dot product against a descending run of weights (`128, 127, …, 1` over a 128-byte step).
-Swift's SIMD types have no widening dot product, so, like `pmull`, the instruction is reached through a `static inline` C
-wrapper (`bytes_crc_udot`), and the loop is Swift. The first version took 64-byte blocks with four accumulators per sum and
-86 blocks per reduction; the current one takes 128-byte steps, described below. <!-- src: Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_udot; Bytes/Sources/Bytes/Adler32.swift _updateDotProduct; Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" -->
+weights each byte by how many bytes follow it. <!-- src: Bytes/Sources/Bytes/Adler32.swift doc comment --> For `n` bytes `d₁ … dₙ`, `a = 1 + Σ dᵢ` and `b = n + Σ (n − i + 1)·dᵢ`, both
+modulo 65,521: the first byte counts `n` times, the last once. A loop that adds one byte at a time computes both with a chain
+through `a`. Both sums are *dot products*: `a` of the bytes with a vector of ones, and `b` of the bytes with a run of
+descending weights.
+
+`udot` (FEAT_DotProd) adds, into each 32-bit lane, the dot product of four bytes by four bytes, which computes both sums
+directly. The byte sum is a dot product against ones; the position-weighted sum is a dot product against a descending run
+of weights (`128, 127, …, 1` over a 128-byte step). Swift's SIMD types have no widening dot product, so, like `pmull`, the
+instruction is reached through a `static inline` C wrapper (`bytes_crc_udot`), and the loop is Swift. The first version took
+64-byte blocks with four accumulators per sum and 86 blocks per reduction; the current one takes 128-byte steps, described
+below. <!-- src: Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_udot; Bytes/Sources/Bytes/Adler32.swift _updateDotProduct; Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" -->
+
+<!-- viz: opt-toolkit-b-adler-udot -->
+One `udot` over 16 bytes, lane by lane (`udot v.4s, data.16b, weights.16b`): lane *i* of the result is the sum of
+`data[4i + j] × weights[4i + j]` for `j = 0…3`.
+
+| Lane | Bytes | Against ones (the byte sum) | Against `128 … 113` (the weighted sum) |
+|---|---|---|---|
+| 0 | `d0 … d3` | `d0 + d1 + d2 + d3` | `128·d0 + 127·d1 + 126·d2 + 125·d3` |
+| 1 | `d4 … d7` | `d4 + … + d7` | `124·d4 + … + 121·d7` |
+| 2 | `d8 … d11` | `d8 + … + d11` | `120·d8 + … + 117·d11` |
+| 3 | `d12 … d15` | `d12 + … + d15` | `116·d12 + … + 113·d15` |
+<!-- /viz -->
 
 On an M1 Max (one core), Adler-32 went from 29.6 to 56.9 GB/s at 1 MB, with instructions −51% and 64-byte inputs −12% in
 time, within 10% of libdeflate's 62 GB/s (probe re-run 2026-11-21). That first loop was 16 instructions per 64 bytes (8 `udot.4s`, 4 `add.4s`, 2 `ldp`,
@@ -2771,6 +2659,30 @@ reduction runs every 512 steps (64 KiB, against 86 blocks before): `prefix`'s la
 `m` steps, below 2^32 for m ≤ 513, and a limit of 514 failed the all-`0xFF` tests from 131,071 bytes. A last odd 64-byte
 block is added alone. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" (16 accumulators 24 operations, 78.2 vs 76.0 GB/s; 19 vector operations, 26 instructions per 128 B; 512 steps per reduction, 514 failed); Tools/loops --body on Adler32.checksum (26-instruction loop) -->
 
+The step, from `Adler32._updateDotProduct` (the eight loads and the eight weighted `udot`s are written out in the source):
+
+```swift
+for _ in 0..<steps {
+    let data0 = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self)
+    …                                                          // data1 … data7: offsets 16 … 112
+    prefix &+= sum                                             // the byte sum of the steps before this one
+    var step = bytes_crc_udot(zero, data0, ones)               // this step's byte sum, from zero: a chain of 8 udots
+    step = bytes_crc_udot(step, data1, ones)
+    …                                                          // data2 … data7
+    sum &+= step
+    weighted0 = bytes_crc_udot(weighted0, data0, weights0)     // eight independent chains, weights 128 … 1
+    …                                                          // weighted1 … weighted7
+    offset &+= 128
+}
+// per chunk:  b += n·a + (prefix.sum << 7) + weighted.sum;  a += sum   (modulo 65,521)
+```
+
+<!-- src: Bytes/Sources/Bytes/Adler32.swift _updateDotProduct (the loop and its epilogue, abridged) -->
+
+The rest of the kernel is the part that wraps `udot`: the public `Adler32.checksum(_:continuing:)` calls it for the whole
+64-byte blocks, then a 32-byte column-sum loop in plain Swift SIMD for what is left, then bytes one at a time. The
+`Portable` builds keep the 32-byte loop alone, because the `udot` kernel needs the C module. <!-- src: Bytes/Sources/Bytes/Adler32.swift checksum(_:continuing:) and the `#if HardwareCRC` around `_updateDotProduct`; Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" ("The `Portable` and `portable-no-c` builds still build (the kernel is `HardwareCRC` only)") -->
+
 Measured in one process, old and new kernels interleaved (GB/s): 64 B 10.1 → 13.4, 1 KB 70.4 → 82.9, 16 KB 76.5 → 105.7, 1 MB
 76.0 → 100.9. In the suite (baseline `m3-final`), Adler-32 of 1 MB takes 215 K instructions and 11.0 µs, and 16 K inputs of
 64 bytes 1,264 K instructions and 78 µs (libdeflate: 305 K and 15.0 µs for 1 MB; zlib 527 K and 49.9 µs); a single thread
@@ -2780,17 +2692,84 @@ The earlier change, `udot` itself, cut the instructions for 1 MB from 555 K to 2
 2,345 K to 1,755 K (−25%) on the M3 Ultra (baselines `speed-after` → `p3-spot`); the step above took those to 215 K (−21%)
 and 1,264 K (−28%). `udot` was the instruction the M3-tuned code had left unused. <!-- src: Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" ("Adler-32 (its −25 to −51% against speed-after is the M1 Max work …)"); "2026-11-20, Adler-32" benchmarks paragraph (272 K → 215 K, −21.0%; 1,755 K → 1,264 K, −28.0%) -->
 
+<!-- viz: opt-toolkit-b-checksum-bars -->
+The numbers of this section, as bars (each chart has its own scale; the M3 Ultra, baseline `m3-final`, one core):
+
+| Chart | Row | Value |
+|---|---|---|
+| CRC-32, 1 MB, µs | Bytes / zlib | 15.3 / 25.2 |
+| CRC-32, 64 B × 16 K inputs, µs | Bytes / zlib | 108.5 / 249.0 |
+| CRC-32, 32 MB, µs | folded (`pmull`) / braided tables | 465 / 3,846 |
+| Adler-32, 1 MB, µs | Bytes / libdeflate / zlib | 11.0 / 15.0 / 49.9 |
+| Adler-32, 1 MB, K instructions | Bytes / libdeflate / zlib | 215 / 306 / 527 |
+| Adler-32 kernel, GB/s, before → after | 64 B, 1 KB, 16 KB, 1 MB | 10.1 → 13.4, 70.4 → 82.9, 76.5 → 105.7, 76.0 → 100.9 |
+<!-- /viz -->
+
 #### CRC-64 and XXH64 (in `BytesCompression`)
 
-`CRC64` (the `.xz` CRC) folds with `pmull` as `CRC32` does: 24–41 GB/s against a table's 2.2. `XXHash64` is Zstandard's
-content checksum and a general fast hash. Four 64-bit lanes take 32 bytes per round, and the one-shot form avoids the
-streaming state (64-byte inputs −35.5% instructions). <!-- src: AGENTS.md Lessons "CRC-64 by pmull folding: 24–41 GB/s against a table's 2.2"; Bytes/Sources/BytesCompression/XXHash64.swift doc comment; Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" (XXH64 64 B −35.5%) -->
+`CRC64` (the `.xz` CRC) and `XXHash64` live in `BytesCompression`, which owns the formats that need them, and are `package`
+types: nothing outside the package set uses them. `CRC64` folds with `pmull` as `CRC32` does, four accumulators and 64
+bytes per step for inputs of 128 bytes or more (the fold is shared with bzip2's CRC; CRC-32's is its own in Bytes): 24–41 GB/s against a table's
+2.2. <!-- src: AGENTS.md Lessons "CRC-64 by pmull folding: 24–41 GB/s against a table's 2.2"; BytesCompression/Sources/BytesCompression/CRC64.swift doc comment; CRCFold.swift; BytesCompression/RESULTS.md --> `XXHash64` is Zstandard's content checksum and a general fast hash. Four 64-bit lanes take 32 bytes per
+round, and the one-shot form avoids the streaming state (64-byte inputs −35.5% instructions). <!-- src: BytesCompression/Sources/BytesCompression/XXHash64.swift doc comment; Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" (XXH64 64 B −35.5%) -->
 
+Without the library, the plain Swift for XXH64's main loop is a round per lane and unaligned loads:
+
+```swift
+let (prime1, prime2): (UInt64, UInt64) = (0x9E37_79B1_85EB_CA87, 0xC2B2_AE3D_27D4_EB4F)
+
+func round(_ accumulator: UInt64, _ input: UInt64) -> UInt64 {
+    let sum = accumulator &+ input &* prime2
+    return (sum << 31 | sum >> 33) &* prime1                  // rotate left by 31
+}
+
+func stripes(_ bytes: UnsafeRawBufferPointer, lanes: inout (UInt64, UInt64, UInt64, UInt64)) {
+    var offset = 0
+    while offset + 32 <= bytes.count {                        // one stripe: four little-endian words
+        lanes.0 = round(lanes.0, UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self)))
+        lanes.1 = round(lanes.1, UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 8, as: UInt64.self)))
+        lanes.2 = round(lanes.2, UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 16, as: UInt64.self)))
+        lanes.3 = round(lanes.3, UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 24, as: UInt64.self)))
+        offset += 32
+    }
+}
+```
+
+<!-- src: BytesCompression/Sources/BytesCompression/XXHash64.swift prime1, prime2, round(_:_:), rounds(_:_:) (the plain form is the same arithmetic with unaligned loads) -->
+
+That is the algorithm. The library's version reads each stripe as one element of a typed span
+(`bytes.chunks(of: InlineArray<32, UInt8>.self)`, `bitCast` to `SIMD4<UInt64>`), so the length is checked once per call and
+the loop has no per-load checks; the four lanes are independent chains, as in the fold. The tail (under 32 bytes) and the
+final avalanche (shifts and multiplies by the primes) are the same in both.
 ### 9. Buffers and moving bytes
 
 The standard library (Swift 6.4) has no safe copy from a `RawSpan` into a `MutableRawSpan` or an `OutputRawSpan`, and no
 safe access to an output span's free capacity, so each codec and socket buffer would otherwise need its own
 `withUnsafeMutableBytes` and `copyMemory`. `Buffers.swift` does it once, checked. <!-- src: Bytes/Sources/Bytes/Buffers.swift header comment -->
+
+#### Copying without the API
+
+The plain way to copy a span's bytes into the end of an array, or to move bytes inside a buffer, is a closure with a raw
+pointer in it:
+
+```swift
+func plainAppend(_ source: RawSpan, to destination: inout [UInt8]) {
+    source.withUnsafeBytes { buffer in
+        destination.append(contentsOf: buffer)
+    }
+}
+
+// Into a fixed buffer, by offset: every caller writes its own precondition, or none.
+func plainCopy(_ source: UnsafeRawBufferPointer, into destination: UnsafeMutableRawBufferPointer, at offset: Int) {
+    destination.baseAddress!.advanced(by: offset).copyMemory(from: source.baseAddress!, byteCount: source.count)
+}
+```
+
+The first is fine. The second is the shape that was repeated across the codecs, TLS records, `Pipeline`, and SocketStream:
+a raw pointer, an offset, and a count, with the invariant (the copy fits, the ranges are inside the buffer) held in the
+caller's head. Moving every one onto the helpers below changed no instruction count beyond the reporting resolution
+(next paragraphs), and took out the places where that invariant could be wrong. The helpers state it once, as a
+`precondition`, and the `unsafe` is written in one file.
 
 | API | What it does |
 |---|---|
@@ -2799,10 +2778,18 @@ safe access to an output span's free capacity, so each codec and socket buffer w
 | `OutputRawSpan.append(copying:)` | append a span's bytes to an output span |
 | `OutputRawSpan.withFreeCapacity(byteCount:_:)` | a `MutableRawSpan` over the free capacity; the closure reports how many bytes it wrote at its start |
 | `withOutputRawSpan(overwritingFrom:_:)` on `[UInt8]`, `MutableSpan<UInt8>`, `MutableRawSpan` | an empty output span over existing bytes; what it appends overwrites them |
+| `[UInt8].append(writingUpTo:_:)` | appends what the closure writes to an output span over new capacity, which grows geometrically; nothing zeroed or copied |
 | `[UInt8](copying:)`, `append(copying:)` | a copy of a span into an array |
 | `[UInt8](alignedByteCapacity:writing:)`, `String(utf8Capacity:writing:)` | build an array or string with a writer ([section 3](#3-cursors-bytesreader-byteswriter-and-their-modes)) |
 
-<!-- src: Bytes/Sources/Bytes/Buffers.swift; Bytes/Sources/Bytes/BytesReader.swift [UInt8].init(copying:); Bytes/Sources/Bytes/BytesWriter.swift builders -->
+<!-- src: Bytes/Sources/Bytes/Buffers.swift; Bytes/Sources/Bytes/BytesReader.swift [UInt8].init(copying:); Bytes/Sources/Bytes/BytesWriter.swift builders; Bytes/Benchmarks/RESULTS.md "2026-11-25: Growing `ByteBuffer`, checked `RawStorage`, text helpers" (`[UInt8].append(writingUpTo:_:)`) -->
+
+The algorithm inside the copies is short. `copyBytes(from:toByteOffset:)` checks that the source fits, then copies up to 64
+bytes with inline loads and stores (the cheapest for the small copies codecs make) and longer ones with `memmove`.
+`copyBytes(within:toByteOffset:)` checks both ranges and always uses `memmove`, which allows them to overlap. And
+`withFreeCapacity` hands the closure a span over the output's free bytes (uninitialized: write before reading), then
+counts as initialized exactly the prefix the closure reports, after checking that the closure left the span it was given
+in place. <!-- src: Bytes/Sources/Bytes/Buffers.swift copyBytes, withFreeCapacity doc comments and bodies -->
 
 ```swift
 // Sketch: a decoder writing at its own offsets into an output span's free capacity
@@ -2814,9 +2801,9 @@ let consumed = try output.withFreeCapacity { span, written throws(BytesError) in
 }
 ```
 
-<!-- src: Bytes/Sources/Bytes/Buffers.swift withFreeCapacity doc comment; Bytes/Sources/BytesCompression/DeflateDecoder.swift decompressAll -->
+<!-- src: Bytes/Sources/Bytes/Buffers.swift withFreeCapacity doc comment; BytesCompression/Sources/BytesCompression/DeflateDecoder.swift decompressAll -->
 
-Moving every codec, the TLS records, `Pipeline`, and SocketStream onto these changed no instruction count beyond the
+Moving every codec, the TLS records, `Pipeline`, and SocketStream onto these APIs changed no instruction count beyond the
 reporting resolution. The counts of `withUnsafe*Bytes`, `copyMemory`, `OutputRawSpan(buffer:)`, and
 `MutableRawSpan(mutating:)` fell from 66 to 26 in `BytesCompression`, 10 to 2 in `BytesCrypto`, and 5 to 0 in `Pipeline`. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-16, buffer and copy API: no change in instructions" (every row unchanged; counts table) --> What remains is
 mostly the parallel codecs handing pointers to worker threads.
@@ -2826,8 +2813,9 @@ Typed throws give one more reason to use these. `withOutputRawSpan` keeps the cl
 thrown `BytesError` printed as `()`, swiftlang/swift#90291). <!-- src: Bytes/Sources/Bytes/Buffers.swift [UInt8].withOutputRawSpan doc comment; AGENTS.md Lessons "Never pass a throws(E) closure to an untyped generic rethrows API" -->
 
 Moving code onto these APIs met two ergonomic traps. `[1, 2, 3].span.bytes` is 24 bytes, because the literal is an
-`[Int]` (type it `[UInt8]`). And `Array(wire.prefix(send(into: &wire)))` reads `wire` *before* the argument mutates it, so
-the mutation copies and `prefix` saw the old, empty array (take the result into a local first). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-16, buffer and copy API" Ergonomics; AGENTS.md Lessons "a.f(g(&a)) reads a before g mutates it" -->
+`[Int]` (type it `[UInt8]`; the probe for this section hit it: `array.append(copying: [1, 2, 3].span.bytes)` appended 24
+bytes). And `Array(wire.prefix(send(into: &wire)))` reads `wire` *before* the argument mutates it, so
+the mutation copies and `prefix` saw the old, empty array (take the result into a local first). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-16, buffer and copy API" Ergonomics; AGENTS.md Lessons "a.f(g(&a)) reads a before g mutates it"; probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/pkg/Sources/Probe/Buffers.swift (the first run failed its precondition on the `[Int]` literal) -->
 
 #### `ByteBuffer`: fill at the end, drain from the front
 
@@ -2844,22 +2832,80 @@ while try await received.receive({ output throws(IOError) in try await connectio
 
 <!-- src: Bytes/Sources/Bytes/Buffers.swift ByteBuffer doc comment -->
 
+**Without it**, a receive buffer is an array, a pair of offsets, and a move after each parse. This is correct code
+(the probe ran it):
+
+```swift
+struct PlainReceiveBuffer {
+    var storage = [UInt8](repeating: 0, count: 256 << 10)
+    var start = 0                                              // the unread bytes are start ..< end
+    var end = 0
+
+    mutating func receive(_ read: (UnsafeMutableRawBufferPointer) -> Int) -> Int {
+        let count = storage.withUnsafeMutableBytes { read(UnsafeMutableRawBufferPointer(rebasing: $0[end...])) }
+        end += count
+        return count
+    }
+
+    mutating func consume(_ count: Int) {
+        start += count
+        storage.withUnsafeMutableBytes { buffer in             // move the partial unit to the front, every time
+            buffer.baseAddress!.copyMemory(from: buffer.baseAddress! + start, byteCount: end - start)
+        }
+        end -= start
+        start = 0
+    }
+}
+```
+
+It has three problems. It moves the unread bytes after *every* piece, whether or not anyone needs the room. It cannot
+`await` inside `receive` safely: the pointer comes from `withUnsafeMutableBytes`, which ends with its closure, and an
+`Array`'s span cannot stay borrowed across a suspension point, so the read has to finish before the closure returns.
+And nothing stops a caller from passing `consume` more than is unread, or from reading `storage` past `end`. The
+`ByteBuffer` version moves bytes only when it must, lets the read suspend with its output span in place, and checks.
+
+**The algorithm.** The unread bytes are `start ..< end` in one allocation. A fill appends at `end`. A consume advances
+`start`, and when it reaches `end` both reset to 0, so a buffer that empties never moves anything. Before a fill, if fewer
+than `compactionThreshold` bytes are free after `end`, the unread bytes are moved to the front (**compacted**) and the
+free room becomes everything after them.
+
+<!-- viz: opt-toolkit-b-bytebuffer -->
+A 16-byte buffer (compaction threshold 8, so a fill compacts when fewer than 8 bytes are free at the end), receiving
+pieces and parsing units of 5 bytes:
+
+| Step | `start` | `end` | Unread | What happened |
+|---|---|---|---|---|
+| empty | 0 | 0 | 0 | |
+| fill 12 | 0 | 12 | 12 | 16 free at the end: no move |
+| consume 10 | 10 | 12 | 2 | two whole units parsed; 2 bytes of a third stay unread |
+| fill 9 | 0 | 11 | 11 | 4 free < 8: compact (2 bytes to the front), then 9 arrive |
+| consume 10 | 10 | 11 | 1 | |
+| fill 4 | 0 | 5 | 5 | 5 free < 8: compact (1 byte), then 4 arrive |
+| consume 5 | 0 | 0 | 0 | `start` reached `end`: both reset, nothing to move |
+<!-- /viz -->
+
 The design points:
 
-- **One allocation, never moved or grown** (64-byte aligned). A `fill` can then *suspend* (wait in a socket read) with its
-  output span in place. No `Array`'s span can stay borrowed across a suspension point (an `await` where the task may give
-  up its thread), but a pointer into a fixed allocation can. That is why `ByteBuffer.receive` exists ([section 11](#11-async-bytesasync)). <!-- src: Bytes/Sources/Bytes/Buffers.swift ByteBuffer doc comment and init -->
+- **One allocation, which moves only when asked** (64-byte aligned). `reserveCapacity(_:)` grows it, keeping the unread
+  bytes; nothing else moves or grows it. A `fill` holds the buffer `inout` for the whole call, so nothing can grow it
+  meanwhile, and a fill can then *suspend* (wait in a socket read) with its output span in place. No `Array`'s span can
+  stay borrowed across a suspension point (an `await` where the task may give up its thread), but a pointer into an
+  allocation that does not move can. That is why `ByteBuffer.receive` exists ([section 11](#11-async-bytesasync)). <!-- src: Bytes/Sources/Bytes/Buffers.swift ByteBuffer doc comment, init, reserveCapacity; Bytes/Sources/BytesAsync/Buffers.swift receive. The old text said the buffer was "never moved or grown": reserveCapacity was added 2026-11-25 (Bytes/Benchmarks/RESULTS.md "2026-11-25: Growing ByteBuffer") -->
 - **`compact()` moves the unread bytes to the front, but only when needed.** `fill` compacts first when fewer bytes than
-  `compactionThreshold` (half the capacity by default) are free at the end, and `consume` resets both ends to 0 when the buffer
-  empties (nothing to move). The code it replaced moved a partial packet after every piece; SocketStream's receive
+  `compactionThreshold` (half the capacity by default; `ByteBuffer(capacity:compactingBelow:)` sets it) are free at the end,
+  and `consume` resets both ends to 0 when the buffer empties (nothing to move). `append(copying:)` compacts only if the
+  bytes do not fit at the end. The code it replaced moved a partial packet after every piece; SocketStream's receive
   buffer, as a `ByteBuffer`, moves it only when less than half is free, and unprotecting with Brotli and TLS fell from
-  27 M to 26 M instructions (−3.7%). <!-- src: Bytes/Sources/Bytes/Buffers.swift consume, fill; Bytes/Benchmarks/RESULTS.md "2026-11-16, buffer and copy API" (Unprotect, Brotli + TLS: 27 M → 26 M, −3.7%) -->
+  27 M to 26 M instructions (−3.7%). <!-- src: Bytes/Sources/Bytes/Buffers.swift consume, fill, append(copying:); Bytes/Benchmarks/RESULTS.md "2026-11-16, buffer and copy API" (Unprotect, Brotli + TLS: 27 M → 26 M, −3.7%) -->
 - **A unit must fit.** A record that is larger than the buffer can't be assembled in it (a 4 KB receive buffer with 16 KB TLS
   records traps), which is why pipeline stages declare unit sizes ([section 10](#10-pipelines-bytetransform-pipeline-and-why-composition-costs-nothing)). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-16, buffer and copy API" ("A 4 KB receive buffer with TLS records (16 KB) traps") -->
 - **It is `~Copyable` and `Sendable`.** It owns its memory, and only one owner can use it at a time (that is what
-  non-copyable means), and it can be handed to another thread (Part IV, ["`Sendable` and `sending`"](#14-sendable-and-sending)). A class's
+  non-copyable means), and it can be handed to another thread ([Part III, "`Sendable` and `sending`"](#14-sendable-and-sending)). A class's
   `ByteBuffer` property cannot lend `unread` for long (the access ends at once); pass the buffer `inout` to a static
   function instead. <!-- src: Bytes/Sources/Bytes/Buffers.swift; Bytes/Benchmarks/RESULTS.md same section Ergonomics -->
+
+The state it exposes is small: `unread` (a `RawSpan`), `unreadByteCount`, `isEmpty`, `isFull`, `freeCapacity` (bytes at
+the end), and `availableCapacity` (bytes free in all, once compacted). <!-- src: Bytes/Sources/Bytes/Buffers.swift ByteBuffer properties -->
 
 #### `LentBytes`: spans for other threads
 
@@ -2867,24 +2913,46 @@ A span cannot be captured by a task or a `concurrentPerform` closure. Parallel w
 the same memory as a `Sendable` pointer instead. Only scoped functions make one, and they state the one rule that makes it
 safe: *the work that uses the pointer must finish before the function returns.*
 
+**Without it**, you wrap an `UnsafeRawBufferPointer` in a struct and mark it `@unchecked Sendable`, once per use. That
+compiles, and nothing ties the pointer's life to anything: a task that outlives the call reads freed memory. Two such
+wrappers existed (below). `LentBytes` is the same struct, made in one place, by functions whose closures end when the work
+does. Here is a checksum of one buffer on eight lanes, combined with `CRC32.combine`
+([section 8](#8-checksums-crc32-adler32-crc64-xxhash64-runningchecksum)); the probe ran it against the one-call checksum:
+
 ```swift
-let total = input.withLentBytes { bytes in                 // bytes: LentBytes (@unchecked Sendable)
-    let sums = Mutex([Int](repeating: 0, count: 8))
-    DispatchQueue.concurrentPerform(iterations: 8) { lane in
-        let piece = unsafe bytes.span.extracting(…)         // this lane's part
-        sums.withLock { $0[lane] = checksum(piece) }
+func parallelCRC(_ input: RawSpan) -> UInt32 {
+    input.withLentBytes { bytes in                                         // bytes: LentBytes (@unchecked Sendable)
+        let pieces = Mutex([UInt32](repeating: 0, count: 8))
+        let size = (bytes.buffer.count + 7) / 8
+        DispatchQueue.concurrentPerform(iterations: 8) { lane in
+            let start = min(lane * size, bytes.buffer.count)
+            let end = min(start + size, bytes.buffer.count)
+            let piece = unsafe bytes.span.extracting(start..<end)           // this lane's part
+            let sum = CRC32.checksum(piece)
+            pieces.withLock { $0[lane] = sum }
+        }
+        return pieces.withLock { sums in                                    // concurrentPerform has returned: every lane is done
+            var total: UInt32 = 0
+            for lane in 0..<8 {
+                let start = min(lane * size, bytes.buffer.count)
+                let end = min(start + size, bytes.buffer.count)
+                total = CRC32.combine(total, sums[lane], secondLength: end - start)
+            }
+            return total
+        }
     }
-    return sums.withLock { $0.reduce(0, +) }                // concurrentPerform has returned: every lane is done
 }
 ```
 
-<!-- src: Bytes/Sources/Bytes/Lending.swift header comment (adapted) -->
+<!-- src: Bytes/Sources/Bytes/Lending.swift header comment (adapted: the lanes' bodies and the join written out; compiled by the probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/pkg/Sources/Probe/main.swift parallelCRC) -->
 
 `RawSpan.withLentBytes(_:)` lends read-only input. `OutputRawSpan.withLentFreeCapacity(_:)` lends output capacity,
 uninitialized, and counts as initialized only the prefix the body reports writing. The third form,
 `MutableRawSpan.withLentBytes(_:)`, lends *initialized* memory to read and write in place, as a `LentMutableSpan`: the
 rule is one thread per byte at a time. The `LentBytes`, `LentMutableBytes`, and `LentMutableSpan` types are marked
-`@unsafe`. The `BytesAsync` module has `async` forms, in which `await` guarantees that the work finishes. <!-- src: Bytes/Sources/Bytes/Lending.swift; Bytes/Sources/BytesAsync/Lending.swift -->
+`@unsafe`. The `BytesAsync` module has `async` forms, `RawSpan.withLentBytesAsync(_:)` and
+`OutputRawSpan.withLentFreeCapacityAsync(_:)`, in which `await` guarantees that the work finishes; they have their own
+names because with one name, Swift 6.4 finds a call whose closure names its error type ambiguous. <!-- src: Bytes/Sources/Bytes/Lending.swift; Bytes/Sources/BytesAsync/Lending.swift (header comment on the names); Bytes/Benchmarks/RESULTS.md "2026-11-25: Growing ByteBuffer, checked RawStorage, text helpers, CancellableError" (withLentBytesAsync/withLentFreeCapacityAsync) -->
 
 The third form replaced two hand-written copies of the same job. TLS sealing's `ParallelRecords` (lanes sealing records from the input into their places in the output) and scrypt's `ScryptMemory` (lanes each working in a table of its own in the caller's scratch memory) each wrapped a pointer in
 an `@unchecked Sendable` struct; both are gone, and the rows they touched (TLS sealing of 4 MB with both ciphers on 1, 4,
@@ -2896,9 +2964,16 @@ and 8 lanes; scrypt at N = 2¹⁴) kept their instruction counts at the table's 
 
 A span cannot outlive a call, so a buffer that does (a decoder's read buffer, a pool's storage, a writer's scratch), and
 that several tasks share by reference, each using its own range, needs an owner. **`RawStorage`** is that owner: one
-allocation, page-aligned by default (or 16-byte-aligned for small tables and paths, from malloc's small blocks with no
-padding), shared by reference, freed once, in `deinit`. `base` is a pointer and nothing synchronizes its users, which is
-by design: the object is immutable, and who writes which bytes is its owner's rule.
+allocation, page-aligned by default (16 KiB pages on Apple silicon, or 16-byte-aligned for small tables and paths, from
+malloc's small blocks with no padding), shared by reference, freed once, in `deinit`. `base` is a pointer and nothing
+synchronizes its users, which is by design: the object is immutable, and who writes which bytes is its owner's rule.
+
+**Without it**, this is a final class with an `UnsafeMutableRawPointer` that `allocate`s in `init` and `deallocate`s in
+`deinit`: short, correct, and written twice in this repository, word for word, before it moved into Bytes (Disk and
+NativeAEA each had their copy). It has no way to give pages back, and every access to it is a raw pointer with no range
+check. `RawStorage` adds the range-checked accessors (`pointer(_:)` checks its offset with one unsigned compare, `bytes(_:)`
+is a span that borrows the storage, `withMutableBytes(_:_:)` and `withOutputRawSpan(overwriting:_:)` are `@unsafe` because
+the storage is shared) and the page handling below.
 
 ```swift
 let scratch = RawStorage(byteCount: 16 << 20)
@@ -2910,15 +2985,26 @@ scratch.giveBack(count)                                // release the pages past
 <!-- src: Bytes/Sources/Bytes/RawStorage.swift doc comment (the example) -->
 
 A buffer sized for the largest item stays resident at that size: a decoder's 16 MiB read buffer, used mostly for small
-blocks, keeps every page it has ever touched. `giveBack(_:)` calls `madvise(MADV_FREE_REUSABLE)` on the pages past a
-2 MiB **resident floor** (the footprint drops at once; the kernel takes the pages only when it needs memory), and
-`reuse(_:)` calls `MADV_FREE_REUSE` before the next use. Up to the floor neither calls anything: the test is inlined, and
-only the `madvise` itself is out of line. On Xcode's archives the floor of 2 MiB took extraction's peak footprint from 1,398
+blocks, keeps every page it has ever touched. **The algorithm** is two calls around the use. `giveBack(_:)` calls
+`madvise(MADV_FREE_REUSABLE)` on the pages past a 2 MiB **resident floor** (the footprint drops at once; the kernel takes
+the pages only when it needs memory), and `reuse(_:)` calls `MADV_FREE_REUSE` before the next use, because the contents of
+a given-back page are undefined. Up to the floor neither calls anything: the test is inlined, and only the `madvise` itself
+is out of line.
+
+| Use of `count` bytes | `reuse(count)` | `giveBack(count)` |
+|---|---|---|
+| `count ≤ 2 MiB` (the floor) | nothing, no call | nothing, no call |
+| `count > 2 MiB` | `madvise(MADV_FREE_REUSE)` on the pages from the floor to `count`, rounded up to a page | `madvise(MADV_FREE_REUSABLE)` on the same pages |
+
+<!-- src: Bytes/Sources/Bytes/RawStorage.swift reuse, giveBack, advise, residentFloor -->
+
+On Xcode's archives the floor of 2 MiB took extraction's peak footprint from 1,398
 to 1,228 MB for the `.xip` and 1,597 to 1,363 MB for the `.aea`, with system time unchanged; floors of 0 and 1 MiB saved
 15–35 MB more and cost 0.1 s of system time, and 4 and 8 MiB saved less.
 <!-- src: Bytes/Sources/Bytes/RawStorage.swift `residentFloor` doc comment ("Measured on Xcode's archives: 2 MiB took extraction's peak footprint from 1,398 to 1,228 MB (xip) and 1,597 to 1,363 MB (.aea) with system time unchanged; 0 and 1 MiB saved 15–35 MB more and cost 0.1 s of system time; 4 and 8 MiB saved less"); Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage" table row `RawStorage` -->
-Disk and NativeAEA had each written this class (160 lines, the same word for word) before it moved into Bytes; moving it
-changed no client's mallocs or file-system calls ([section 11](#11-async-bytesasync) has the check).
+Disk and NativeAEA had each written this class (with a continuation helper and a waiter queue, 160 lines, the same word
+for word) before it moved into Bytes; moving it changed no client's mallocs or file-system calls
+([section 11](#11-async-bytesasync) has the check).
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage, from Disk, NativeAEA, and NativeZip" first paragraph ("Disk and NativeAEA each had the same Continuation/suspend, WaiterQueue, and RawStorage (160 lines, word for word)") -->
 
 
@@ -2940,7 +3026,28 @@ public protocol ByteTransform: ~Copyable {
 
 `TransformFlush` is `.none` (transform as you see fit), `.flush` (end the output on a boundary the next stage can use in
 full, such as a message's end), or `.finish` (no more input). `TransformProgress` reports `consumed`, `produced`, and a `TransformStatus`
-(`.needsInput`, `.needsOutput`, `.finished`). The codecs and the TLS record sealer and opener are `ByteTransform`s. <!-- src: Bytes/Sources/Bytes/Pipeline.swift; Bytes/Sources/BytesCompression/Transforms.swift -->
+(`.needsInput`, `.needsOutput`, `.finished`). The codecs and the TLS record sealer and opener are `ByteTransform`s. <!-- src: Bytes/Sources/Bytes/Pipeline.swift; BytesCompression/Sources/BytesCompression/Transforms.swift -->
+
+#### Two passes, written by hand
+
+**Without the API**, composing a compressor and an encryptor means running the whole message through one and then the
+other, with an array in between. With the stages' own `ByteTransform` entry points that is two calls (the probe checked
+that its output is byte for byte the pipeline's below):
+
+```swift
+var deflate = DeflateEncoder(format: .raw)
+var compressed: [UInt8] = []                                    // the whole intermediate message
+_ = try deflate.transform(message.span.bytes, appending: &compressed, flush: .flush)
+var sealer = TLSRecordSealer(keys: keys)
+var sealed: [UInt8] = []
+_ = try sealer.transform(compressed.span.bytes, appending: &sealed, flush: .flush)
+```
+
+This is correct and, as the table below shows, as fast as the pipeline. What it cannot do is stream. The intermediate
+array grows to the whole compressed message before encryption starts, so a large message waits in memory, and the work
+of the two stages never overlaps in cache: the compressed bytes are written out to the array and read back in whole. The
+alternative, a hand-written loop that feeds the encryptor as the compressor produces, has to handle each stage's partial
+units (a TLS record is sealed whole), full output, and end-of-stream rules, which is what `Pipeline.transform` is.
 
 #### Composing
 
@@ -2962,6 +3069,38 @@ precondition(all.status == .finished)
 transforming allocates nothing. A stage that works *in place* (`InPlaceByteTransform`: a stream cipher) is composed with
 `then(_:)` into a `FusedPipeline` with no buffer at all, rewriting the previous stage's output where it was written. <!-- src: Bytes/Sources/Bytes/Pipeline.swift Pipeline, FusedPipeline -->
 
+**The algorithm** is one loop in `Pipeline.transform`. The first stage fills the buffer through `ByteBuffer.fill`; the
+second stage reads the buffer's unread bytes and writes the caller's output; whatever the second consumed is `consume`d.
+The loop repeats until the input is used and the buffer drained (`.needsInput`), the output is full (`.needsOutput`), or
+the second stage finishes. The second stage sees the caller's `flush` only once the first has finished with this call's
+input, so a flush reaches the end of the stages in order. The buffer compacts when less than a quarter of it is free, so a
+partial unit the second stage keeps (a half-read TLS record) stays together at the front. <!-- src: Bytes/Sources/Bytes/Pipeline.swift Pipeline.init and transform (the loop, `runFirst`, `compactingBelow: capacity >> 2`) -->
+
+<!-- viz: opt-toolkit-b-pipeline -->
+One `Pipeline.transform` call, with an 8-byte buffer between a first stage that works 6 bytes at a time and a second that
+consumes whole units of 4 bytes (to show the partial-unit case; the buffer compacts when fewer than 2 bytes, a quarter of
+it, are free at the end):
+
+| Step | Input used | Buffer (unread) | Output | What happened |
+|---|---|---|---|---|
+| 1 | 0 of 12 | 0 | 0 | the buffer has room, so the first stage runs |
+| 2 | 6 of 12 | 6 | 0 | `first.transform` filled 6 bytes of the buffer |
+| 3 | 6 of 12 | 2 | 4 | `second.transform` took one whole unit; 2 bytes of the next stay unread |
+| 4 | 8 of 12 | 4 | 4 | the first stage ran again: 2 bytes free at the end (not below 2, so no compaction), it took 2 |
+| 5 | 8 of 12 | 0 | 8 | the second stage took one unit; the buffer emptied and both ends reset to 0 |
+| 6 | 12 of 12 | 4 | 8 | the first stage took the last 4 bytes |
+| 7 | 12 of 12 | 0 | 12 | the second stage took them: input used, buffer drained, the call returns `.needsInput` |
+<!-- /viz -->
+
+```mermaid
+flowchart LR
+    I["input span"] --> F["first.transform"]
+    F -->|"buffer.fill"| B["ByteBuffer<br/>(allocated once)"]
+    B -->|"buffer.unread"| S["second.transform"]
+    S --> O["caller's output span"]
+    S -.->|"consume(consumed)"| B
+```
+
 #### Why it costs nothing
 
 `Pipeline.transform` is `@inlinable` and generic all the way down, so a pipeline of concrete stages specializes to *one
@@ -2970,6 +3109,7 @@ function*: the stages' code with the buffer handling between them, and nothing d
 from running the stages separately, which is the intended result (the one exception in the newest run is the 119 KB send,
 where the pipeline read 13% slower with 1.4% more instructions; the morning's run had it 1.5% apart):
 
+<!-- viz: opt-toolkit-b-pipeline-bars -->
 | Work (µs) | Pipeline | The same stages, two passes |
 |---|---|---|
 | deflate 1 + TLS send, JSON 1.6 KB | 9.30 | 9.22 |
@@ -2977,6 +3117,7 @@ where the pipeline read 13% slower with 1.4% more instructions; the morning's ru
 | deflate 1 + TLS send, Main.js | 10,100 | 9,994 |
 | TLS + inflate receive, JSON 1.6 KB | 3.46 | 3.42 |
 | TLS + inflate receive, Main.js | 3,123 | 3,109 |
+<!-- /viz -->
 
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Pipeline deflate 1 + TLS send JSON (1.6 KB) / (119.0 KB) / Main.js (3.8 MB): Bytes" 9,295 / 190,719 / 10,100,735 ns against "Two passes deflate 1, then TLS send …" 9,215 / 168,959 / 9,994,239; "Pipeline TLS + inflate receive JSON (1.6 KB) / Main.js (3.8 MB)" 3,459 / 3,123,199 against "Two passes TLS, then inflate receive …" 3,417 / 3,108,863; 119 KB instructions 3,454,975 against 3,407,871; the morning's m3-1120 row: 177,791 against 175,231 -->
 
@@ -3000,15 +3141,22 @@ At `.finish`, every stage either returns `.finished` once all its output is deli
 because its input ended early. With one rule, a loop that drives a stage needs no knowledge of its kind. It stops at `.finished`,
 and `.needsInput` only ever means "more input, please". `transform(_:appending:flush:growth:)` is that loop, written once. <!-- src: Bytes/Sources/Bytes/Pipeline.swift ByteTransform doc comment "The end of a stream" -->
 
+Some formats are a series of streams: gzip's members, Zstandard's frames, xz's and bzip2's streams. A stage decoding one
+cannot tell the input's end from a pause at a stream's end, so before `.finish` it reports that end as `.needsInput`, and
+`.finished` keeps meaning that the whole input has ended. <!-- src: Bytes/Sources/Bytes/Pipeline.swift ByteTransform doc comment ("Some formats are a series of streams"); BytesCompression/Sources/BytesCompression/Transforms.swift header comment -->
+
 The rule has a consequence for composition: **a pipeline ends when its last stage ends.** That is right when the last stage is the
 one that knows where the data stops, and wrong when a stage before it knows. HTTP's chunked coding followed by gzip ended a message body where the gzip stream ended,
 which let bytes inside the chunked body after the stream be read as the next message (request smuggling). A framing stage must
 not be followed by one that can end first: put both in one stage that ends where the framing does and requires the coded
-stream to end exactly there (HTTPBytes' `HTTPBodyDecoder`; [section 12 of Part III](#round-2-bodies-as-pipeline-stages-and-why-a-body-is-one-stage)).<!-- src: AGENTS.md "A pipeline ends when its last stage ends: a framing stage must not be followed by one that can end first"; HTTPBytes/RESULTS.md "round 2, bodies as pipeline stages" -->
+stream to end exactly there (HTTPBytes' `HTTPBodyDecoder`; [Part II, section 12](#round-2-bodies-as-pipeline-stages-and-why-a-body-is-one-stage)).<!-- src: AGENTS.md "A pipeline ends when its last stage ends: a framing stage must not be followed by one that can end first"; HTTPBytes/RESULTS.md "round 2, bodies as pipeline stages" -->
+
 
 ### 11. Async: `BytesAsync`
 
-`BytesAsync` is the asynchronous side: the same stages with calls that may suspend, and the parallel codecs' async forms.
+`BytesAsync` is the asynchronous side: the same stages with calls that may suspend, and the waiting and counting primitives
+that Disk, NativeAEA, and NativeZip share. The parallel codecs' `async` entry points are in `BytesCompressionAsync`, which
+builds on it.
 
 #### `AsyncByteTransform`
 
@@ -3016,7 +3164,7 @@ stream to end exactly there (HTTPBytes' `HTTPBodyDecoder`; [section 12 of Part I
 its caller's executor (whatever runs the caller's code: an actor, or the shared pool of threads) and does not hop to
 another. It must, because the call borrows the caller's `inout OutputRawSpan`, which cannot cross to another isolation
 domain (another actor, or code outside any actor). <!-- src: Bytes/Sources/BytesAsync/AsyncByteTransform.swift doc comment -->
-Part IV (["Isolation, actors, and where a function runs"](#13-isolation-actors-and-where-a-function-runs)) explains these terms. Any `ByteTransform` becomes an
+[Part III, section 1.3](#13-isolation-actors-and-where-a-function-runs) explains these terms. Any `ByteTransform` becomes an
 `AsyncByteTransform` in one of three ways:
 
 | Adapter | Where the stage's calls run | When |
@@ -3026,6 +3174,37 @@ Part IV (["Isolation, actors, and where a function runs"](#13-isolation-actors-a
 | `offloaded(to: queue)` | on a Dispatch queue | work that must stay off the cooperative pool's threads (one per core, shared by every task), or on a queue of its own |
 
 <!-- src: Bytes/Sources/BytesAsync/AsyncByteTransform.swift adapters -->
+
+```mermaid
+flowchart LR
+    S["a ByteTransform stage"] --> A["synchronously()"]
+    S --> C["concurrently()"]
+    S --> Q["offloaded(to: queue)"]
+    A -->|"caller's executor, no hop"| R["AsyncByteTransform"]
+    C -->|"@concurrent: global executor, in the task"| R
+    Q -->|"queue.async plus a continuation"| R
+```
+
+**Without the adapters**, an async wrapper around a synchronous stage owns its data, because a span cannot be captured by
+a closure that runs later on another queue:
+
+```swift
+func compress(_ input: [UInt8], on queue: DispatchQueue) async -> [UInt8] {
+    await withCheckedContinuation { continuation in
+        queue.async {
+            var encoder = DeflateEncoder(format: .raw)       // made per call, or shared and locked
+            var output: [UInt8] = []
+            _ = try! encoder.transform(input.span.bytes, appending: &output, flush: .finish)
+            continuation.resume(returning: output)
+        }
+    }
+}
+```
+
+This is correct, and it copies at both ends (the caller's bytes must already be an array; the result is a new one),
+allocates a checker for the continuation on every call, and cannot be one call in a stream of calls over a caller's own
+spans. The adapters keep the span borrowed by *lending* it for the call ([section 9](#9-buffers-and-moving-bytes)): the
+stage runs on the other executor over the caller's memory, and the call returns only when the work has.
 
 `concurrently()` is `@concurrent` work in the caller's task. It inherits the task's priority and task-local values; a
 caller that is already off any actor (a nonisolated task) runs the stage *without a thread switch*, and a caller on an
@@ -3043,8 +3222,7 @@ func perform<T: Sendable>(_ work: @Sendable () -> T) async -> T {
 The closure is non-escaping, so it allocates nothing. The Dispatch form (`perform(on:)`) waits with `withUnsafeContinuation`
 (a continuation suspends the task until something calls `resume` on it), because a checked continuation allocates its
 checker per call; the block resumes it exactly once, after the work returns. <!-- src: Bytes/Sources/BytesAsync/Offloading.swift perform(on:_:) comment --> For DEFLATE level 1 in
-64 KiB calls, `concurrently()` took the same time as running in place, and a Dispatch queue hop cost +7%. <!-- src: AGENTS.md Lessons "Offload synchronous work with a @concurrent function taking a non-escaping @Sendable closure" --> Part IV (["Tasks,
-executors, and the cooperative pool"](#11-tasks-executors-and-the-cooperative-pool)) covers executors and the hop itself. For the API, the consequence is that a heavy
+64 KiB calls, `concurrently()` took the same time as running in place, and a Dispatch queue hop cost +7%. <!-- src: AGENTS.md Lessons "Offload synchronous work with a @concurrent function taking a non-escaping @Sendable closure" --> [Part III, section 1.1](#11-tasks-executors-and-the-cooperative-pool) covers executors and the hop itself. For the API, the consequence is that a heavy
 stage uses `concurrently()` unless it must not occupy a cooperative thread.
 
 The stage and the buffers reach the other executor through lending ([section 9](#9-buffers-and-moving-bytes)). `transformLending` takes a pointer to the
@@ -3052,29 +3230,45 @@ stage (the stage is `inout` for the whole call, so it stays put), lends the inpu
 the work, and returns the progress. Neither form can stop a synchronous stage midway; the caller's loop sees cancellation
 between calls. <!-- src: Bytes/Sources/BytesAsync/AsyncByteTransform.swift transformLending; Bytes/Sources/BytesAsync/Offloading.swift header comment -->
 
+The async drive loop, `transform(_:appending:flush:growth:)`, lends the array's own new capacity to the stage across the
+`await` (`[UInt8].append(receivingUpTo:_:)`) instead of appending zeros and trimming; the array grows geometrically, and the
+loop honors the stage's `minimumOutputCapacity`. For a copy stage on 4 MB in one call that took the instructions from 1.130 M
+to 0.801 M (−29%). <!-- src: Bytes/Sources/BytesAsync/Buffers.swift append(receivingUpTo:_:); Bytes/Sources/BytesAsync/AsyncByteTransform.swift transform(_:appending:flush:growth:); Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight; GCM measured and left; the async append without zeros (M1 Max)" (copy stage, 4 MB in one call: 1.130 M → 0.801 M, −29%) -->
+
 #### Receiving into a buffer
 
 `ByteBuffer.receive` is `fill` for a source that suspends (a socket read), and it runs on the caller's executor. It has a
 separate name rather than being an `async` overload of `fill`, because with a closure that names its error type, Swift 6.4
 finds such a call ambiguous from async code, even when the closure does not suspend. <!-- src: Bytes/Sources/BytesAsync/Buffers.swift doc comment --> `receive` is the reason
-`ByteBuffer`'s storage never moves ([section 9](#9-buffers-and-moving-bytes)).
+`ByteBuffer`'s storage never moves while a fill is in progress ([section 9](#9-buffers-and-moving-bytes)).
 
 #### The parallel codecs, asynchronously
 
-Each parallel encoder has three entry points (`ParallelDeflateDecoder` has the first two, as `decompressAll`):
+Each parallel encoder has up to three entry points (`ParallelDeflateDecoder` has the first two, as `decompressAll`):
 
-- synchronous, `compressAll(_:into:)`: the workers run on Dispatch's `concurrentPerform`, the calling thread among them;
-- `compressAll(_:into:on: queue)`: the whole call moves to a queue, and the calling task suspends, leaving its thread free;
-- `compressAllConcurrently(_:into:)`: the workers are child tasks of a task group on the cooperative pool.
+| Entry point | Where it is | How the workers run |
+|---|---|---|
+| `compressAll(_:into:)` | `BytesCompression`, public | Dispatch's `concurrentPerform`, the calling thread among the workers |
+| `compressAll(_:into:on: queue)` | `BytesCompressionAsync`, public | the whole call moves to a queue and the calling task suspends, leaving its thread free |
+| `compressAllConcurrently(_:into:)` | `BytesCompressionAsync`, `package` | child tasks of a task group on the cooperative pool |
+
+The public parallel codecs are `ParallelDeflateEncoder` and `ParallelDeflateDecoder`; `ParallelBrotliEncoder` is `package`
+(clients reach Brotli through `Compressor`). <!-- src: BytesCompression/Sources/BytesCompression/ParallelDeflate.swift, ParallelInflate.swift, ParallelBrotli.swift (access levels); BytesCompression/Sources/BytesCompressionAsync/ParallelCodecs.swift -->
 
 The task group was up to 10% faster than `concurrentPerform` in the harness and 0–7% faster in the benchmarks, but it
-occupies the cooperative pool's threads for the whole call. <!-- src: Bytes/Sources/BytesCompression/ParallelDeflate.swift doc comment; Bytes/Sources/BytesAsync/ParallelCodecs.swift; Bytes/Benchmarks/RESULTS.md "Parallel compression: a chunk scheduler instead of rounds" -->
+occupies the cooperative pool's threads for the whole call. <!-- src: BytesCompression/Sources/BytesCompression/ParallelDeflate.swift doc comment; BytesCompression/Sources/BytesCompressionAsync/ParallelCodecs.swift; Bytes/Benchmarks/RESULTS.md "Parallel compression: a chunk scheduler instead of rounds" -->
 
 **Cancellation.** A task cancellation handler stops the call's workers: they take no more chunks or segments (those under way
-finish, because a chunk cannot stop midway), and the call throws `BytesError.cancelled`, keeping its typed throws. The output
+finish, because a chunk cannot stop midway), and the call throws `CancellableError<BytesError>.cancelled`, keeping its typed
+throws (the codecs' own failures are `.failed(BytesError)`). The output
 is incomplete (an encoder writes no trailer, the decoder writes nothing), and the codec can be used again; a call that had
 already delivered everything returns normally. The stop flag is an `Atomic<Bool>`, read with relaxed ordering when a
-worker claims its next chunk, so the synchronous forms' instruction counts did not change. <!-- src: Bytes/Sources/BytesAsync/ParallelCodecs.swift header comment; Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" Merge-time changes -->
+worker claims its next chunk, so the synchronous forms' instruction counts did not change. <!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelCodecs.swift header comment; Bytes/Sources/Bytes/BytesReader.swift CancellableError; Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" Merge-time changes; "2026-11-25: Growing ByteBuffer, checked RawStorage, text helpers, CancellableError" (BytesError.cancelled replaced by CancellableError) -->
+
+`BytesCompressionAsync` also holds the engines the archive packages decode with: `ParallelBlockDecoder` (independent blocks:
+AEA segments, `pbz` blocks), `ParallelStreamSource` and `StreamBlockSource` (one compressed stream's independent units, or the
+stream on one task), and `BlockBufferPool`. [Part II, section 11](#nativeaea-a-decode-pipeline-against-a-file-system) shows
+them at work. <!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelBlockDecoder.swift, ParallelStreamSource.swift, StreamBlockSource.swift header comments; PACKAGES.md BytesCompression row -->
 
 #### Waiting primitives: one implementation each
 
@@ -3084,16 +3278,60 @@ primitives are now in `BytesAsync` once, and all three packages use them:
 
 | Primitive | What it does |
 |---|---|
-| `Continuation<T>`, `withContinuation(_:)` | a suspended task, resumed exactly once: a `CheckedContinuation` in debug builds, an `UnsafeContinuation` (no allocation per wait) in release |
+| `wait(in:_:)`, on the standard library's noncopyable `Continuation<Value, Never>` | suspends the calling task, deciding under a `Mutex` whether it must wait at all: the closure either keeps the continuation (stores it where exactly one `resume` will find it) or returns the value to resume with now |
 | `WaiterQueue<Element>` | a first-in, first-out ring for waiters, storage reserved up front, growing (doubling) only past its capacity; unsynchronized, for state inside its owner's lock |
-| `AsyncLimiter` | at most *n* tasks in a section; each permit returned goes to the task that has waited longest |
-| `AsyncIndexPool` | a fixed set of indexes (slots of a table, buffers of a pool) handed out one at a time; the last released is the first handed out, since its memory is the warmest |
-| `AsyncLatch` | a countdown a task waits on |
-| `AsyncQueue<Element>` | a bounded queue between tasks; an element pushed while a consumer waits goes straight to it |
-| `AsyncHandoff<Element>` | a rendezvous of one producer and one consumer |
-<!-- src: Bytes/Sources/BytesAsync/Waiting.swift (Continuation, withContinuation, WaiterQueue doc comments); AsyncLimits.swift (AsyncLimiter, AsyncIndexPool, AsyncLatch doc comments); AsyncQueue.swift (AsyncQueue, AsyncHandoff doc comments); Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage" table -->
+| `AsyncLimiter` | at most *n* tasks in a section (`acquire()`/`release()`, or `withPermit(_:)`); each permit returned goes to the task that has waited longest |
+| `AsyncIndexPool` | a fixed set of indexes (slots of a table, buffers of a pool) handed out one at a time, closable, with late activation (`init(count:active:waiters:)`, `activateAll()`, `close()`); the last released is the first handed out, since its memory is the warmest |
+| `AsyncLatch` | a countdown a task waits on (`arrive()`, `wait()`) |
+| `AsyncQueue<Element>` | a bounded queue between tasks (`push`, `pop`, `close`); an element pushed while a consumer waits goes straight to it |
+| `AsyncHandoff<Element>` | a rendezvous of one producer and one consumer (`send`, `receive`, `close`, `fail`) |
+<!-- src: Bytes/Sources/BytesAsync/Waiting.swift (wait(in:_:), WaiterQueue doc comments); AsyncLimits.swift (AsyncLimiter, AsyncIndexPool, AsyncLatch doc comments); AsyncQueue.swift (AsyncQueue, AsyncHandoff doc comments); Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage" table; PACKAGES.md Bytes row (the primitives on the standard library's noncopyable `Continuation`) -->
 
-Every one follows the pattern in `Waiting.swift`'s header, which is [Part IV](#16-continuations-checked-and-unsafe)'s
+Until 2026-11-25 BytesAsync had its own `Continuation<T>` and `withContinuation(_:)`: a `CheckedContinuation` in debug
+builds and an `UnsafeContinuation` in release, so a lost continuation hung its task in release. The standard library's
+`Continuation` is noncopyable and `resume` consumes it, so a second resume does not compile and one dropped without a
+resume traps, in every build, and nothing is allocated per wait. <!-- src: Bytes/Sources/BytesAsync/Waiting.swift header comment ("Until 2026-11-25 BytesAsync had its own `Continuation` …") -->
+
+**Without them**, a limiter is a mutex, a count, and an array of checked continuations (the probe compiled it):
+
+```swift
+final class PlainLimiter: Sendable {
+    private struct State {
+        var available: Int
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+    private let state: Mutex<State>
+
+    init(_ permits: Int) { state = Mutex(State(available: permits)) }
+
+    func acquire() async {
+        await withCheckedContinuation { continuation in
+            let resume = state.withLock { state -> Bool in
+                if state.available > 0 { state.available -= 1; return true }
+                state.waiters.append(continuation)
+                return false
+            }
+            if resume { continuation.resume() }
+        }
+    }
+
+    func release() {
+        let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            if state.waiters.isEmpty { state.available += 1; return nil }
+            return state.waiters.removeFirst()                  // O(n): shifts every other waiter
+        }
+        waiter?.resume()
+    }
+}
+```
+
+It is correct, because the check and the store happen under one lock and the resume happens outside it. It is slower and
+sloppier than the primitives: every `acquire` suspends and allocates a continuation checker even when a permit is free (the
+fast path under the lock, with no suspension, is rule 1 below), the waiters array reallocates as it grows and
+`removeFirst()` shifts the rest, and every client that needs a limiter, a pool of indexes, or a queue writes the lock
+pattern again, with its own chance of a lost wake-up.
+
+Every primitive here follows the pattern in `Waiting.swift`'s header, which is [Part III](#16-continuations-checked-and-unsafe)'s
 rule for waits made concrete:
 
 1. A synchronous fast path under the lock: take what is there and return without suspending.
@@ -3101,6 +3339,23 @@ rule for waits made concrete:
    that would wake it looks for a waiter under the same lock.
 3. Resume outside the lock, after removing the waiter from its queue under it, exactly once; closing a primitive resumes
    every waiter it holds.
+
+```mermaid
+sequenceDiagram
+    participant A as task A, acquire
+    participant L as lock and state
+    participant B as task B, release
+    A->>L: lock: is a permit free?
+    alt a permit is free
+        L-->>A: take it, return without suspending
+    else none is free
+        A->>L: lock again: check once more, store the continuation
+        Note over A: suspended
+        B->>L: lock: pop the longest waiter
+        L-->>B: the continuation, as a value
+        B->>A: resume, outside the lock, exactly once
+    end
+```
 
 ```swift
 let fileSystem = AsyncLimiter(6)          // at most 6 tasks in the kernel's file creation at once
@@ -3126,10 +3381,10 @@ bytes, producers woken at a low-water mark) and NativeAEA's segment buffer pool 
 Two traps came with the move. SocketStream's PR toolchain warned that the queue's and the handoff's decision enums "cannot be
 returned" from `Mutex.withLock` (region isolation), which Xcode's compiler had accepted; the enums are `Sendable` now,
 so build new BytesAsync API with the PR toolchain too. And the sync/async overload trap of [Part
-IV](#5-limitations-and-compiler-bugs-met-in-concurrency-and-nearby) holds across modules: Disk cannot call BytesAsync's
-`RawSpan.withLentBytes` with a closure that names its error type, because Bytes' synchronous method of the same name is then
-ambiguous, so its writers keep a two-line helper.
-<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage" bullets "A PR-toolchain-only warning" and "Not moved" (Disk's `withUnsafeBytesAsync`); AGENTS.md "Build new Bytes API with SocketStream's PR toolchain as well" -->
+III](#5-limitations-and-compiler-bugs-met-in-concurrency-and-nearby) holds across modules: a closure that names its error type
+makes a synchronous method and an `async` one of the same name ambiguous, which is why BytesAsync's lending and receiving
+forms have names of their own (`withLentBytesAsync`, `receive`, `append(receivingUpTo:_:)`).
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage" bullets "A PR-toolchain-only warning" and "Not moved"; Bytes/Benchmarks/RESULTS.md "2026-11-25: Growing ByteBuffer, checked RawStorage, text helpers, CancellableError" (the async lending names; Disk's `withUnsafeBytesAsync` workaround is gone); AGENTS.md "Build new Bytes API with SocketStream's PR toolchain as well" -->
 
 #### Counting, time, and priority
 
@@ -3146,42 +3401,53 @@ while let index = next.claim(below: items.count) { process(items[index]) }
 ```
 <!-- src: Bytes/Sources/BytesAsync/Counting.swift RelaxedCounter doc comment -->
 
-**`RelaxedCounters`** is *N* of them in one allocation (a `ManagedBuffer` of `Atomic<Int>`, wrapped in an `@unchecked
-Sendable` struct, because `ManagedBuffer` is explicitly not `Sendable` and a subclass declaring it warns). Disk's writer
+**`RelaxedCounters`** is *N* of them in two allocations (a final class holding a `UniqueArray<Atomic<Int>>`, wrapped in a
+`Sendable` struct, because an `Atomic` is not copyable and a `ManagedBuffer` is explicitly not `Sendable`). Disk's writer
 timings (11 kinds) and syscall counters, and NativeAEA's buffer reference counts, had been arrays of `RelaxedCounter`
-objects: one allocation for each plus one for the array. As one `RelaxedCounters`, Disk's extractions make 11 fewer mallocs
-each (a single writer 83 to 72, 20,000 files 145 to 134), and NativeAEA's, 30 to 36 fewer (M1 Max, two interleaved rounds).
-<!-- src: Bytes/Sources/BytesAsync/Counting.swift RelaxedCounters doc comment and `Storage`; Disk/RESULTS.md "2026-11-22, late: access by usage, typed timing keys, one allocation for counters" table row "Mallocs, every extraction row" (single writer 83 → 72, 20,000 files 145 → 134); NativeAEA/RESULTS.md "2026-11-22, late: …" table row "Extract: synthetic" (mallocs 377–486 → 341–454, −30 to −36: the pool's counters and Disk's 11); AGENTS.md "ManagedBuffer is explicitly not Sendable" -->
+objects: one allocation for each plus one for the array. As one `RelaxedCounters` (when it was a single `ManagedBuffer`),
+Disk's extractions made 11 fewer mallocs each (a single writer 83 to 72, 20,000 files 145 to 134), and NativeAEA's, 30 to
+36 fewer (M1 Max, two interleaved rounds). The `UniqueArray` form that replaced the `ManagedBuffer` costs one more
+allocation per `RelaxedCounters` (made once per extraction or pool) and makes `add(_:at:)` 10 instructions instead of 24
+and `value(at:)` 7 instead of 21: the `ManagedBuffer` form called `swift_beginAccess` on every access.
+<!-- src: Bytes/Sources/BytesAsync/Counting.swift RelaxedCounters doc comment and `Storage`; Disk/RESULTS.md "2026-11-22, late: access by usage, typed timing keys, one allocation for counters" table row "Mallocs, every extraction row" (single writer 83 → 72, 20,000 files 145 → 134); NativeAEA/RESULTS.md "2026-11-22, late: …" table row "Extract: synthetic" (mallocs 377–486 → 341–454, −30 to −36: the pool's counters and Disk's 11); Bytes/Benchmarks/RESULTS.md "2026-11-23, M1 Max, safe APIs where they're free" table row `RelaxedCounters` (`UniqueArray<Atomic<Int>>` in a final class; add(_:at:) 24 → 10, value(at:) 21 → 7; one more allocation) -->
 
 `MonotonicClock` reads `CLOCK_UPTIME_RAW` in nanoseconds (it does not jump with the wall clock or advance while the machine
 sleeps), for timings. And **`withPriority(_:operation:)`** runs work in a child task at a priority of its own, because a
 program's main task is not where its work should run: an async `main` runs at priority 21, not user-initiated, and a GUI
 app with no frontmost window can have its work scheduled at background quality of service, on the efficiency cores. It is
 one task group with one child, so it keeps the caller's cancellation and task-locals and passes the error type through.
-The effect in the app is in Part III, ["Nunarchiver"](#nunarchiver-the-app-and-its-two-traps).
+The effect in the app is in [Part II, section 11](#nunarchiver-the-app-and-its-two-traps).
 <!-- src: Bytes/Sources/BytesAsync/Counting.swift MonotonicClock; Bytes/Sources/BytesAsync/Offloading.swift `withPriority` doc comment ("a command-line tool's main task (which runs at the default priority, not user-initiated) or a GUI app that may be in the background (where its work would run at background QoS, on the efficiency cores)"); NativeAEA/ARCHITECTURE.md §1 and NativeAEA/RESULTS.md "What mattered" ("the async main task is at 21") -->
 
 ### 12. Codec and crypto entry points
 
 This section is about the *shape* of the codec and crypto APIs: what you call, what you must provide, and what they promise
-not to allocate. How the codecs get their speed is the subject of Part III (["Algorithms and data structures, codec by
-codec"](#8-algorithms-and-data-structures-codec-by-codec)).
+not to allocate. How the codecs get their speed is the subject of [Part II](#8-algorithms-and-data-structures-codec-by-codec).
+
+The codecs live in the `BytesCompression` package (they moved out of Bytes on 2026-11-23; the module name did not change),
+which depends on Bytes. It has three libraries: `BytesCompression` (the codecs and the layers above them),
+`BytesCompressionAsync` (the parallel codecs' `async` entry points and the engines the archive packages decode with), and
+`BytesReferenceCodecs` (zlib's and Compression's buffer APIs, for tests and benchmarks). `BytesCrypto` stays in Bytes. <!-- src: PACKAGES.md Repository table, `BytesCompression` row; BytesCompression/Package.swift products -->
 
 #### The formats
 
-| Format | Types | Direction |
-|---|---|---|
-| DEFLATE, zlib, gzip, Deflate64 | `DeflateEncoder(format:level:)`, `DeflateDecoder(format:)` (`DeflateFormat`: `.raw`, `.zlib`, `.gzip`), `DeflateDecoder(variant:)` (`DeflateVariant`: `.deflate`, `.deflate64`, raw only) | both (Deflate64 decode only) |
-| Brotli | `BrotliEncoder(quality:windowBits:)`, `BrotliDecoder` | both |
-| Zstandard | `ZstdDecoder`, `ZstdFrameHeader`, `XXHash64`; `ZstdEncoder(level:windowLog:checksum:)` (levels 1–4, `ZstdEncoder.Parameters`) | both (encoding at libzstd's levels 1–4) |
-| LZ4 | `LZ4Decoder` (`decompressRaw`, `decompressFramed`) | decode |
-| LZMA, LZMA2, `.xz` | whole output: `LZMA2Decoder` (`decompressAll`: `.xz` files, and raw LZMA and LZMA2 within the package); streaming: `LZMADecoder` (raw LZMA1), `XZDecoder`; `CRC64` | decode |
-| bzip2 | `BZip2Decoder` (`decompressAll`, and streaming `decompress(_:into:)`) | decode |
-| Apple's LZFSE, LZVN, LZBITMAP, LZRAVEN | `LZFSEDecoder`/`LZFSEEncoder`, `LZVNDecoder`/`LZVNEncoder`, `LZBitmapDecoder`/`LZBitmapEncoder`, `LZRAVENDecoder` | LZFSE, LZVN, LZBITMAP both; LZRAVEN decode |
-| parallel | `ParallelDeflateEncoder`, `ParallelDeflateDecoder`, `ParallelBrotliEncoder` | the parallel forms of the above |
-| any of the above that decodes | `Decompressor`, `DecompressionFormat` | decode |
+Which types are public follows who uses them: a codec only another target of the package or its tests use is `package`,
+and clients reach it through `Decompressor` or `Compressor`.
 
-<!-- src: Bytes/Sources/BytesCompression/*.swift public types (grep of `^public struct`); Deflate.swift `DeflateVariant`; DeflateDecoder.swift `init(variant:)`; LZMAStreaming.swift `LZMADecoder`; XZDecoder.swift `XZDecoder`; BZip2Streaming.swift `decompress(_:into:)`; Decompressor.swift `DecompressionFormat`; AGENTS.md Repository table (BytesCompression row) -->
+| Format | Public types | `package` types, reached through `Decompressor`/`Compressor` | Direction |
+|---|---|---|---|
+| DEFLATE, zlib, gzip, Deflate64 | `DeflateEncoder(format:level:)`, `DeflateEncoder(gzipHeader:level:)`, `DeflateDecoder(format:)` (`DeflateFormat`: `.raw`, `.zlib`, `.gzip`), `GzipHeader` | `DeflateVariant` (Deflate64 is `DecompressionFormat.deflate64`) | both (Deflate64 decode only) |
+| Brotli | `BrotliEncoder(quality:windowBits:)`, `BrotliDecoder` | `ParallelBrotliEncoder` | both |
+| Zstandard | `ZstdDecoder`, `ZstdEncoder(level:windowLog:checksum:)` (levels 1–4, `ZstdEncoder.Parameters`) | `ZstdFrameHeader`, `XXHash64` | both (encoding at libzstd's levels 1–4) |
+| LZ4 | `DecompressionFormat.lz4(framed:)` (Compression's blocks and `bv41` frames) and `.lz4Frame` (the `lz4` tool's frame format, with XXH32) | `LZ4Decoder`, `LZ4FrameDecoder` | decode |
+| LZMA, LZMA2, `.xz` | `LZMAProperties`, `DecompressionFormat.lzma`, `.xz` | `LZMA2Decoder` (whole output), `LZMADecoder` (raw LZMA1, streaming), `XZDecoder`, `CRC64` | decode |
+| bzip2 | `DecompressionFormat.bzip2` | `BZip2Decoder` (`decompressAll`, streaming `decompress(_:into:)`) | decode |
+| LZW (`.Z`) | `DecompressionFormat.lzw` | `LZWDecoder` | decode |
+| Apple's LZFSE, LZVN, LZBITMAP, LZRAVEN | `DecompressionFormat.lzfse`, `.lzvn`, `.lzbitmap`, `.lzraven`; `CompressionFormat.lzfse`, `.lzvn`, `.lzbitmap`; `AppleArchiveCompression` | `LZFSEDecoder`/`LZFSEEncoder`, `LZVNDecoder`/`LZVNEncoder`, `LZBitmapDecoder`/`LZBitmapEncoder`, `LZRAVENDecoder` | LZFSE, LZVN, LZBITMAP both; LZRAVEN decode |
+| parallel | `ParallelDeflateEncoder`, `ParallelDeflateDecoder` | `ParallelBrotliEncoder` | the parallel forms of DEFLATE (Brotli's is `package`) |
+| any of the above | `Decompressor`, `DecompressionFormat`, `Compressor`, `CompressionFormat`, `ChunkedDecompressor`, `PBZ` | | decode, and encode where an encoder exists |
+
+<!-- src: BytesCompression/Sources/BytesCompression/*.swift (grep of `^public`, `^package`: access levels as of 2026-11-27); Decompressor.swift `DecompressionFormat` cases; Compressor.swift `CompressionFormat` cases; ContainerFormats.swift `AppleArchiveCompression`; PACKAGES.md BytesCompression row (LZW, LZ4 frame 2026-11-27); AGENTS.md Repository table (BytesCompression row) -->
 
 #### One shot, streaming, and parallel
 
@@ -3191,20 +3457,20 @@ Every codec has the same shapes, borrowed from zlib:
   `decompressAll` decodes *straight into the caller's output*, with no window and no copy (the output is the history),
   which makes it the fastest way to decode. The encoder's `compressAll` searches the caller's input directly.
   `maximumCompressedSize(forByteCount:)` gives a size no stream of that input exceeds (for DEFLATE,
-  `byteCount + byteCount / 800 + 64`). <!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift doc comment; DeflateEncoder.swift maximumCompressedSize; ZstdDecoder.swift doc comment ("the output is the history, so there's no window and no copy") -->
+  `byteCount + byteCount / 800 + 64`). <!-- src: BytesCompression/Sources/BytesCompression/DeflateDecoder.swift doc comment; DeflateEncoder.swift maximumCompressedSize; ZstdDecoder.swift doc comment ("the output is the history, so there's no window and no copy") -->
 - **Streaming.** `compress(_:into:flush:)` and `decompress(_:into:)` take input in pieces and return a `TransformProgress`
   (`consumed`, `produced`, a status); input can be split anywhere, and the streaming forms keep a window of their own
-  (32 KB of history for DEFLATE, a window that wraps for Zstandard). The DEFLATE and Brotli encoders and decoders are also
-  `ByteTransform`s (and `ResettableByteTransform`s), so they drop into a `Pipeline`, and so is `ZstdEncoder`. <!-- src: Bytes/Sources/BytesCompression/DeflateEncoder.swift, DeflateDecoder.swift, Transforms.swift (`extension ZstdEncoder: ByteTransform` and `: ResettableByteTransform`); ZstdDecoder.swift -->
+  (32 KB of history for DEFLATE, a window that wraps for Zstandard). The DEFLATE, Brotli, and Zstandard encoders and
+  every decoder are also `ByteTransform`s (and `ResettableByteTransform`s), so they drop into a `Pipeline`. <!-- src: BytesCompression/Sources/BytesCompression/DeflateEncoder.swift, DeflateDecoder.swift, Transforms.swift (`extension ZstdEncoder: ByteTransform` and `: ResettableByteTransform`); ZstdDecoder.swift -->
   The LZMA, xz, and bzip2 decoders stream too (below), and so does DEFLATE *into the caller's own buffers*:
   `decompress(_:into:historyCount:)` decodes after `historyCount` bytes of history that the caller keeps at the front of
-  its buffer (at least `historySize`: 32 KB, or 64 KB for Deflate64), so the decoder keeps no window of its own and
+  its buffer (at least 32 KB, or 64 KB for Deflate64), so the decoder keeps no window of its own and
   copies nothing out of one. A caller with two 1 MB buffers moves the last window's worth of output to the front of the
   next one between calls; in 1 MB chunks it ran within 0.5% of the instructions of one call for the whole stream, and
-  the benchmark rows for the history form read the same as `decompressAll`. <!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `decompress(_:into:historyCount:)` doc comment ("In 1 MB chunks … within 0.5% of the instructions of one call for the whole stream"); Bytes/Benchmarks/RESULTS.md "Streaming decoders for NativeZip (2026-11-22, M1 Max; …)" table row "Inflate … history 1 MB (new, dickens, x-ray, Main.css)": "same as `decompressAll`", 0 -->
+  the benchmark rows for the history form read the same as `decompressAll`. <!-- src: BytesCompression/Sources/BytesCompression/DeflateDecoder.swift `decompress(_:into:historyCount:)` doc comment ("In 1 MB chunks … within 0.5% of the instructions of one call for the whole stream"); Bytes/Benchmarks/RESULTS.md "Streaming decoders for NativeZip (2026-11-22, M1 Max; …)" table row "Inflate … history 1 MB (new, dickens, x-ray, Main.css)": "same as `decompressAll`", 0 -->
 - **Decoders that streamed by their window, not their loop.** LZMA, xz, and bzip2 decoded only into a whole output buffer
   (the output was their history). Making them streaming kept their decode loops and changed what is around them; see
-  [section 8](#8-algorithms-and-data-structures-codec-by-codec).
+  [Part II, section 8](#8-algorithms-and-data-structures-codec-by-codec).
 - **Parallel.** `ParallelDeflateEncoder(format:level:chunkSize:lanes:independentChunks:)` compresses `chunkSize`-byte chunks
   (256 KB by default, at most 512 KB; a one-shot call over a large input cuts up to four chunks per lane, none under 64 KB)
   on `lanes` lanes at once. `lanes` is usually every core (the streaming form, one chunk per lane a round, wants the
@@ -3218,9 +3484,9 @@ Every codec has the same shapes, borrowed from zlib:
 
   Streams from `ParallelDeflateEncoder` with `independentChunks`, from pigz `-i`, and zlib streams with full flushes decode
   in parallel. Streams whose matches cross every split decode their first segment in parallel and the rest sequentially.
-  `lastSegmentCount` says which happened. <!-- src: Bytes/Sources/BytesCompression/ParallelDeflate.swift init and doc comment (chunksPerLane, lanes: every core); ParallelInflate.swift doc comment (rules 1–4), lastSegmentCount; Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" -->
+  `lastSegmentCount` says which happened. <!-- src: BytesCompression/Sources/BytesCompression/ParallelDeflate.swift init and doc comment (chunksPerLane, lanes: every core); ParallelInflate.swift doc comment (rules 1–4), lastSegmentCount; Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" -->
 
-A complete one-shot encode, using a `ByteBuffer` as the output:
+A complete one-shot encode, using a `ByteBuffer` as the output (the probe compiled and round-tripped it):
 
 ```swift
 var encoder = DeflateEncoder(format: .gzip, level: 6)          // allocates tables and buffers (about 1.5 MB) once
@@ -3232,7 +3498,7 @@ try buffer.fill { (output: inout OutputRawSpan) throws(BytesError) in
 encoder.reset()                                                // the next stream reuses the allocations
 ```
 
-<!-- src: Bytes/Sources/BytesCompression/DeflateEncoder.swift doc comment and init; Bytes/Sources/Bytes/Buffers.swift ByteBuffer.fill -->
+<!-- src: BytesCompression/Sources/BytesCompression/DeflateEncoder.swift doc comment and init; Bytes/Sources/Bytes/Buffers.swift ByteBuffer.fill; probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/pkg/Sources/Probe/Codecs.swift codecExamples -->
 
 `ZstdEncoder` has the same shapes, with the parameters libzstd has. `init(level:windowLog:checksum:)` takes libzstd's level (1
 through `ZstdEncoder.Parameters.maximumLevel`, 4) and optionally a smaller window; `init(parameters:checksum:)` sets the strategy
@@ -3250,14 +3516,14 @@ encoder.reset()                                               // the next frame;
 var progress = try encoder.compress(chunk, into: &output)     // or in pieces
 progress = try encoder.compress(lastChunk, into: &output, flush: .finish)
 ```
-<!-- src: Bytes/Sources/BytesCompression/ZstdEncoder.swift doc comment (the example), `Parameters` (strategy, windowLog 10–27, hashLog, chainLog, minimumMatchLength, targetLength; `maximumLevel` 4; `httpWindowLog` 19), `init(level:windowLog:checksum:)`, `init(parameters:checksum:)`, `maximumCompressedSize(forByteCount:)`, `reset(contentSize:)`, `compressAll`, `compress(_:into:flush:)`; Bytes/Benchmarks/RESULTS-zstd-encoder.md "What it is" (single-segment frames; "RFC 9659 caps `zstd` content coding's window at 8 MB") -->
-How it was made, and what it measured against libzstd, is in [Part III section 8](#zstandard-encoding).
+<!-- src: BytesCompression/Sources/BytesCompression/ZstdEncoder.swift doc comment (the example), `Parameters` (strategy, windowLog 10–27, hashLog, chainLog, minimumMatchLength, targetLength; `maximumLevel` 4; `httpWindowLog` 19), `init(level:windowLog:checksum:)`, `init(parameters:checksum:)`, `maximumCompressedSize(forByteCount:)`, `reset(contentSize:)`, `compressAll`, `compress(_:into:flush:)`; BytesCompression/Benchmarks/RESULTS-zstd-encoder.md "What it is" (single-segment frames; "RFC 9659 caps `zstd` content coding's window at 8 MB") -->
+How it was made, and what it measured against libzstd, is in [Part II, section 8](#zstandard-encoding).
 
 #### Reusable state, workspaces, and what allocates
 
 The state of every encoder and decoder is `~Copyable`. It is allocated once at initialization (tables, window, staging
 buffers), and `reset()` prepares it for the next stream, keeping the allocations. After that, encoding and decoding
-allocate nothing, in any of the three builds ([section 15](#15-builds-and-traits-optimized-portable-and-no-c)). <!-- src: Bytes/OPTIMIZATION.md (old version) §10 "Compression: DEFLATE and Brotli, both directions"; Bytes/Sources/BytesCompression/DeflateEncoder.swift ("Encoding allocates nothing after initialization") -->
+allocate nothing, in any of the three builds ([section 15](#15-builds-and-traits-optimized-portable-and-no-c)). <!-- src: Bytes/OPTIMIZATION.md (old version) §10 "Compression: DEFLATE and Brotli, both directions"; BytesCompression/Sources/BytesCompression/DeflateEncoder.swift ("Encoding allocates nothing after initialization") -->
 The exceptions are documented:
 
 - `ZstdDecoder` allocates its tables and a 160 KB literal buffer at creation. Streaming adds the window (window size +
@@ -3266,12 +3532,12 @@ The exceptions are documented:
 - `ZstdEncoder` allocates its tables at creation (`memoryUsage`: 1,455,552 bytes at level 3), and a window for `compress(_:into:flush:)`
   as streams need it, up to the window plus a block (2,110,912 bytes in all with the HTTP window, 3,683,776 with level 3's own).
   After that, with the encoder reused, encoding allocates nothing: gates `Allocations:Zstd_encode_L1`, `_L3`, `_L1_streaming`, and `_L3_streaming` are 0.
-  <!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Memory (bytes)" table (level 3: tables 1,455,552; streaming 2,110,912 with w19, 3,683,776 with w21) and "What it is" "Allocations" bullet -->
+  <!-- src: BytesCompression/Benchmarks/RESULTS-zstd-encoder.md "Memory (bytes)" table (level 3: tables 1,455,552; streaming 2,110,912 with w19, 3,683,776 with w21) and "What it is" "Allocations" bullet -->
 - The parallel codecs allocate the thread pool's bookkeeping per call, never in the compression itself:
   `concurrentPerform` measured 11 mallocs on 8 lanes and 27 on 24, plus one more since the scheduler holds its worker as
   a closure; a task group, 34 and 98. <!-- src: Bytes/Benchmarks/RESULTS.md "Zstandard decoding … Allocations"; "Parallel compression: a chunk scheduler instead of rounds" Allocation bullet; "2026-11-17, the proposals pass" ("Sync parallel DEFLATE allocates once more per call (11 → 12)") -->
 
-A repeated parallel decode allocates nothing once the segment buffers have grown to the size of the stream's output. <!-- src: Bytes/Sources/BytesCompression/ParallelInflate.swift doc comment -->
+A repeated parallel decode allocates nothing once the segment buffers have grown to the size of the stream's output. <!-- src: BytesCompression/Sources/BytesCompression/ParallelInflate.swift doc comment -->
 
 Where an algorithm needs scratch memory that the caller may want to supply, the API takes it as a parameter, a **workspace**.
 `Scrypt.deriveKey(password:salt:cost:blockSize:parallelism:lanes:scratch:into:)` takes `scratch` of at least
@@ -3285,10 +3551,46 @@ threshold is zero but one: a `for`-`in` over a `let` reader, held at 1. <!-- src
 #### One decoder over every format: `Decompressor`
 
 A client that chooses its format at run time (an archive reader meeting one method after another, an encrypted archive's
-segments in several codecs) should not write a `switch` over twelve formats and keep a decoder of each alive.
+segments in several codecs) should not write a `switch` over fourteen formats and keep a decoder of each alive.
 **`Decompressor`** is that switch, written once. A `DecompressionFormat` names the stream (`.deflate(.raw)`, `.deflate64`,
 `.brotli`, `.zstd`, `.bzip2`, `.lzma(properties, uncompressedSize:, maximumSize:)`, `.xz(sizeHint:)`, `.lzfse`, `.lzvn`,
-`.lz4(framed:)`, `.lzbitmap`, `.lzraven`), carrying what the container records about it; `reset(for:)` starts a stream.
+`.lz4(framed:)`, `.lz4Frame`, `.lzbitmap`, `.lzraven`, `.lzw`), carrying what the container records about it; `reset(for:)`
+starts a stream.
+
+**Without it**, the code is that switch, with every decoder kept alive and made on first use so that the next entry does not
+allocate. Here it is for three formats (the probe compiled it):
+
+```swift
+struct PlainDecompressor: ~Copyable {
+    enum Format { case deflate, brotli, zstd }
+    private(set) var format = Format.deflate
+    private var deflate: DeflateDecoder?                      // each made on first use, then kept
+    private var brotli: BrotliDecoder?
+    private var zstd: ZstdDecoder?
+
+    mutating func reset(for format: Format) {
+        self.format = format
+        switch format {
+        case .deflate: if deflate == nil { deflate = DeflateDecoder() } else { deflate!.reset() }
+        case .brotli: if brotli == nil { brotli = BrotliDecoder() } else { brotli!.reset() }
+        case .zstd: if zstd == nil { zstd = ZstdDecoder() } else { zstd!.reset() }
+        }
+    }
+
+    mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
+        switch format {
+        case .deflate: try deflate!.decompressAll(input, into: &output)
+        case .brotli: try brotli!.decompressAll(input, into: &output)
+        case .zstd: try zstd!.decompressAll(input, into: &output)
+        }
+    }
+}
+```
+
+It is correct, and it grows with every format: streaming, history decoding, the end-of-stream rules, `isFinished`, the
+memory a client wants back when it goes idle (`releaseMemory()`), and a sizing rule for decoding into an array each need a
+`switch` of their own. Fourteen formats, several of them sharing a window (raw LZMA and xz decode with one), are what
+`Decompressor` holds so that each client does not.
 
 ```swift
 var decompressor = Decompressor()                                      // no state yet
@@ -3297,21 +3599,45 @@ let progress = try decompressor.decompress(payload, into: &output)     // a Byte
 
 try decompressor.reset(for: .lzfse)                                    // whole buffers only: no streaming form
 let consumed = try decompressor.decompressAll(segment, into: &output, decodedSize: rawSize)
+
+let bytes = try decompressor.decompressAll(compressed, maximumSize: 64 << 20)   // or into a new array, bounded by the caller
 ```
-<!-- src: Bytes/Sources/BytesCompression/Decompressor.swift `DecompressionFormat` and `Decompressor` doc comments (examples adapted) -->
+<!-- src: BytesCompression/Sources/BytesCompression/Decompressor.swift `DecompressionFormat` and `Decompressor` doc comments (examples adapted; `decompressAll(_:maximumSize:decodedSize:)` compiled by the probe) -->
 
 Three properties make it cost nothing beyond a `switch`. Each format's state is made on that format's first stream and
 kept, so a client decoding many entries allocates nothing after each format's first (the `Allocations:Decompressor_every_format`
 gate reads 0). Each call goes to the format's own decoder, `DeflateDecoder`, `BZip2Decoder`, `XZDecoder`, and so on, so
 their loops are the ones the codec sections measure. And the state a format does not need is not built: LZMA and xz state
 made on the first *streaming* call means a whole-buffer decode no longer builds two probability models. `isStreamable` says
-which formats decode in pieces (DEFLATE, Deflate64, Brotli, Zstandard, bzip2, LZMA, xz) and which only whole (Apple's LZ
-formats and LZ4); `historySize` is non-nil for the two DEFLATE variants, whose callers keep the history.
-The streaming xz row through `Decompressor` ran 618 M instructions, the same as the `XZDecoder` row it wraps.
-<!-- src: Bytes/Sources/BytesCompression/Decompressor.swift (`isStreamable`, `historySize`, "Each call goes to the format's own decoder … after one `switch`: their loops are unchanged"); Bytes/Benchmarks/RESULTS.md "Cleanups after the unification (2026-11-22, M1 Max; …)" bullet "Decompressor/DecompressionFormat" ("`Decompressor xz -6 dickens: 1 MiB out` (618 M, the same as `LZMA stream xz -6 dickens: 1 MiB out`) and `Allocations:Decompressor_every_format` (0)") -->
+which formats decode in pieces (all but raw LZ4 blocks, LZVN, LZBITMAP, and LZRAVEN, which decode only whole buffers). The
+decoders that keep no window of their own, DEFLATE and Deflate64, the LZ4 frame format, and Apple's LZFSE and LZ4 frames,
+decode into the caller's buffers after history it keeps (`decompress(_:into:historyCount:)`). `Decompressor` is itself a
+`ResettableByteTransform`, so it is a stage in a `Pipeline`. `releaseMemory()` frees every format's state for a decompressor
+that will sit idle. The streaming xz row through `Decompressor` ran 618 M instructions, the same as the `XZDecoder` row it wraps.
+<!-- src: BytesCompression/Sources/BytesCompression/Decompressor.swift (`isStreamable`, `historySize`, `releaseMemory()`, `ResettableByteTransform`, "Each call goes to the format's own decoder … after one `switch`: their loops are unchanged"); Bytes/Benchmarks/RESULTS.md "Cleanups after the unification (2026-11-22, M1 Max; …)" bullet "Decompressor/DecompressionFormat" ("`Decompressor xz -6 dickens: 1 MiB out` (618 M, the same as `LZMA stream xz -6 dickens: 1 MiB out`) and `Allocations:Decompressor_every_format` (0)") -->
 
-NativeZipArchive's `ZipDecoder` drives one `Decompressor` for every zip method, and NativeAEA's segments decode through one
-(Part III, ["NativeZipArchive"](#nativeziparchive-the-kernel-is-the-limit) and ["NativeAEA"](#nativeaea-a-decode-pipeline-against-a-file-system)).
+`Compressor` and `CompressionFormat` are the same switch for encoders: DEFLATE (`.deflate(format, level:)`), Brotli,
+Zstandard (`.zstd(level:windowLog:)`, `.zstdForHTTP(level:)`), and Apple's LZFSE, LZVN, and LZBITMAP, each encoder made on
+first use and kept; `compress(_:into:flush:)` streams, `compressAll(_:into:)` and `compressAll(_:) -> [UInt8]` take whole
+buffers, and `maximumCompressedSize(forByteCount:)` bounds the output. Disk's APFS chunks, HTTP's content coding, and
+SocketStream's streams use it. <!-- src: BytesCompression/Sources/BytesCompression/Compressor.swift `CompressionFormat`, `Compressor` doc comments; PACKAGES.md BytesCompression row -->
+
+```mermaid
+flowchart TD
+    D["DeflateDecoder, BrotliDecoder, ZstdDecoder, BZip2Decoder, XZDecoder, LZ4, LZFSE, and the rest"] --> X["Decompressor: one switch over DecompressionFormat"]
+    X --> C["ChunkedDecompressor: chunks of at most 1 MiB into two alternating buffers"]
+    X --> P["BytesCompressionAsync: ParallelBlockDecoder, ParallelStreamSource, StreamBlockSource"]
+    E["DeflateEncoder, BrotliEncoder, ZstdEncoder, LZFSE, LZVN, and LZBITMAP encoders"] --> Y["Compressor: one switch over CompressionFormat"]
+```
+
+`ChunkedDecompressor` is the pump between a container's entries and `Decompressor`: it decodes one stream a chunk (at most
+1 MiB) at a time into two buffers it owns, so a consumer can read one chunk while the next decodes into the other. Input is
+borrowed (the whole stream, in memory the caller keeps valid) or staged (the caller appends pieces as the decoder drains
+them, which is how a container decrypts as it decodes). `GzipHeader` (`parse(_:)`; written by `DeflateEncoder(gzipHeader:level:)`),
+`PBZ` (the `pbz` and pbzx framing), and `AppleArchiveCompression` map containers' identifiers onto these formats. <!-- src: BytesCompression/Sources/BytesCompression/ChunkedDecompressor.swift doc comment; GzipHeader.swift; PBZ.swift; ContainerFormats.swift; PACKAGES.md BytesCompression row -->
+NativeZipArchive's `ZipDecoder` drives one `Decompressor` for every zip method through a `ChunkedDecompressor`, and NativeAEA's
+segments decode through one ([Part II, section 11](#nativeziparchive-the-kernel-is-the-limit) and
+[NativeAEA](#nativeaea-a-decode-pipeline-against-a-file-system)).
 
 #### Crypto
 
@@ -3325,7 +3651,21 @@ let tag = aead.seal(&message, nonce: nonce, authenticating: header)           //
 try aead.open(&message, nonce: nonce, authenticating: header, tag: tag.span.bytes)   // throws .mismatch if forged
 ```
 
-<!-- src: Bytes/Sources/BytesCrypto/ChaCha20Poly1305.swift doc comment; AESGCM.swift doc comment -->
+<!-- src: Bytes/Sources/BytesCrypto/ChaCha20Poly1305.swift doc comment; AESGCM.swift doc comment; probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/pkg/Sources/Probe/Crypto.swift cryptoExamples (sealed, opened, and compared in place) -->
+
+**Without it**, the plain Swift is CryptoKit's AEAD, which is right for most programs and hand-tuned for large messages:
+
+```swift
+let key = SymmetricKey(data: keyBytes)
+let nonce = try AES.GCM.Nonce(data: nonceBytes)
+let box = try AES.GCM.seal(Data(message), using: key, nonce: nonce, authenticating: Data(header))
+let wire = box.ciphertext + box.tag                       // a new Data for the ciphertext, a Data for the tag, a third for both
+```
+
+Every call allocates its `SealedBox` and the `Data` values around it, copies the message in and out, and pays a fixed
+setup. Below about 16 KB those costs are most of the call. The Bytes version works on the caller's buffer, so there is
+nothing to allocate or copy. For scale, sealing 1 KB messages 1,024 at a time, AES-128-GCM takes 237 µs against
+CryptoKit's 956. For one 1 MB message, CryptoKit's hand-written assembly is faster (109 µs against 116). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "AES-128-GCM seal 1 KB (x1024): Bytes" 236,799 ns and ": CryptoKit" 956,415, "AES-128-GCM seal 1 MB (x1): Bytes" 116,095 and ": CryptoKit" 108,991; earlier: Bytes/Benchmarks/RESULTS.md "crypto in Swift, TLS 1.3, parallel sealing" table (d2-final); Bytes/OPTIMIZATION.md (old version) "AES-GCM and TLS 1.3 in Swift" (per-call setup and allocation; hand-written assembly) -->
 
 `seal` returns the tag as `InlineArray<16, UInt8>`. `open` authenticates before releasing plaintext: on a forged message it
 throws with the buffer holding the ciphertext it was given. For messages of 128 bytes or more (AES-GCM) and 512 bytes or
@@ -3345,14 +3685,13 @@ The rest of the surface:
   `TLSRecordSealer(keys:)` and `TLSRecordOpener(keys:)` (both `ByteTransform`s). A sealer made from a traffic secret
   updates its keys before the suite's record limit and sends the KeyUpdate message itself. With `sealingLanes` above 1,
   it seals full records in parallel, each straight into its place in the output. <!-- src: Bytes/Sources/BytesCrypto/TLS.swift, TLSRecord.swift; Bytes/Benchmarks/RESULTS.md "crypto in Swift, TLS 1.3, parallel sealing" -->
-- **Public-key, no signing:** `P256` and `P384` (ECDSA verification and ECDH, keys and signatures in raw, X9.63, DER, and
-  PEM forms; signing is not implemented), `RSA` PKCS #1 v1.5 verification, `HPKE`, `X509Certificate` (a non-escapable
-  view over the DER, with `isSigned(by:)`), `PEM`, and `Scrypt`. <!-- src: Bytes/Sources/BytesCrypto/NISTCurves.swift doc comment; X509Certificate.swift; AGENTS.md Repository table (BytesCrypto row) -->
+- **Public-key:** `P256` and `P384` (ECDSA signing with RFC 6979's nonces, hedged by default, verification, and ECDH;
+  keys and signatures in raw, X9.63, DER, and PEM forms), `RSA` PKCS #1 v1.5 and PSS verification, `HPKE`,
+  `X509Certificate` (a non-escapable view over the DER, with `isSigned(by:)`), `PEM`, and `Scrypt`. Every BytesCrypto API,
+  against the code it replaces, is in [CRYPTO-OPTIMIZATION.md §2](CRYPTO-OPTIMIZATION.md#2-the-apis-one-primitive-at-a-time). <!-- src: Bytes/Sources/BytesCrypto/NISTCurves.swift, ECDSASigning.swift, RSAPSS.swift; X509Certificate.swift; PACKAGES.md (BytesCrypto) -->
 
 Zero-malloc gates cover the AEADs, TLS, the hashes with HMAC and HKDF, PBKDF2, ECDSA/ECDH P-384, HPKE, and the TLS
-pipelines. <!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)" ("Zero-malloc gates for …: all still 0") --> For scale, sealing 1 KB messages 1,024 at a time,
-AES-128-GCM takes 237 µs against CryptoKit's 956, because CryptoKit's per-call setup and allocation dominate below 16 KB.
-For one 1 MB message, CryptoKit's hand-written assembly is faster (109 µs against 116). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "AES-128-GCM seal 1 KB (x1024): Bytes" 236,799 ns and ": CryptoKit" 956,415, "AES-128-GCM seal 1 MB (x1): Bytes" 116,095 and ": CryptoKit" 108,991; earlier: Bytes/Benchmarks/RESULTS.md "crypto in Swift, TLS 1.3, parallel sealing" table (d2-final); Bytes/OPTIMIZATION.md (old version) "AES-GCM and TLS 1.3 in Swift" (per-call setup and allocation; hand-written assembly) -->
+pipelines. <!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)" ("Zero-malloc gates for …: all still 0") -->
 
 ### 13. `BytesBase64` and `BytesFoundation`
 
@@ -3379,6 +3718,59 @@ character's unused bits must be zero (RFC 4648 section 3.5), so each text has ex
 is a `LocatedBytesError` (what went wrong and where), the reader has not moved, and the writer is back where it started. `decode(ignoringWhitespaceIn:into:…)` skips
 whitespace for PEM. <!-- src: Bytes/Sources/BytesBase64/Decoding.swift doc comment; Bytes/Sources/Bytes/BytesReader.swift LocatedBytesError -->
 
+#### Base64 without the API: a table and a loop over 3-byte groups
+
+**The algorithm.** Three input bytes `aaaaaabb bbbbcccc ccdddddd` are 24 bits, which regroup as four 6-bit values, `aaaaaa`,
+`bbbbbb`, `cccccc`, `dddddd`, each mapped to one of 64 characters. Plain Swift does exactly that, a group at a time:
+
+```swift
+func plainBase64(_ bytes: [UInt8]) -> String {
+    let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+    var output: [UInt8] = []
+    output.reserveCapacity((bytes.count + 2) / 3 * 4)
+    var index = 0
+    while index + 3 <= bytes.count {
+        let (a, b, c) = (bytes[index], bytes[index + 1], bytes[index + 2])
+        output.append(alphabet[Int(a >> 2)])
+        output.append(alphabet[Int((a & 0b11) << 4 | b >> 4)])
+        output.append(alphabet[Int((b & 0b1111) << 2 | c >> 6)])
+        output.append(alphabet[Int(c & 0b11_1111)])
+        index += 3
+    }
+    switch bytes.count - index {                          // the last 1 or 2 bytes: 2 or 3 characters, then "="
+    case 1:
+        let a = bytes[index]
+        output.append(alphabet[Int(a >> 2)])
+        output.append(alphabet[Int((a & 0b11) << 4)])
+        output.append(contentsOf: [UInt8(ascii: "="), UInt8(ascii: "=")])
+    case 2:
+        let (a, b) = (bytes[index], bytes[index + 1])
+        output.append(alphabet[Int(a >> 2)])
+        output.append(alphabet[Int((a & 0b11) << 4 | b >> 4)])
+        output.append(alphabet[Int((b & 0b1111) << 2)])
+        output.append(UInt8(ascii: "="))
+    default:
+        break
+    }
+    return String(decoding: output, as: UTF8.self)
+}
+```
+
+This is correct (the probe checked it against `Base64.encodedString` for every length from 0 to 199 and against RFC 4648's
+example), and it is the "Scalar table" row of the benchmarks below. Decoding is the same loop the other way: a 256-entry
+table from character to value (0xFF for a character not in the alphabet), four lookups, a branch per lookup for the
+invalid and padding cases, three bytes out.
+
+It is slow for the reasons the machine code shows (the probe, Xcode 27.3's Swift 6.4.4 at `-O`): the loop above, with
+`append`, is **70 instructions for each 3-byte group** and calls `isUniquelyReferenced` for each group, because each
+`append` checks the array's storage. Writing into an output array sized first (`output[written] = …`) takes it to **55
+instructions per group**, 11 of them array bounds checks, 22 with the compares: 18 instructions a byte. The vectorized
+kernel below takes **32 instructions per 48-byte block**, 0.67 a byte, with no scalar loads or branches. <!-- src: probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/plain/plainbase64.s (encodeGroups loop 0x188–0x29c, 70 instructions with one call; encodeGroupsSized loop 0x414–0x4ec, 55 instructions, 11 bounds checks; Xcode 27.3 Swift 6.4.4, -O); Bytes/Benchmarks/RESULTS-base64.md "Current" (32 per 48-byte block) -->
+LLVM cannot vectorize the table version: each lookup is a gather, which stops the vectorizer. That is why the library's
+portable kernel computes each character with arithmetic instead of a table (below).
+
+#### The vectorized encoder
+
 Base64 is the library's worked example of every technique in this part, so this section shows the encoder kernel as the
 compiler built it. The Swift for one 48-byte block is:
 
@@ -3398,35 +3790,70 @@ Three input bytes `aaaaaabb bbbbcccc ccdddddd` become four 6-bit values, `aaaaaa
 mapped to a character. `deinterleave` puts every third byte in its own vector (so lane *i* of `first` is byte 3*i* of the
 block), which makes each of the four values a shift or two of a whole vector, and the table lookup maps 16 values at once.
 
-Part I (["A worked example: the Base64 encoding kernel"](#38-a-worked-example-the-base64-encoding-kernel)) walks through the compiled loop: 32 instructions per block, one
+<!-- viz: opt-toolkit-b-base64-lanes -->
+The kernel on the first 12 bytes of `"Many hands make light work."` (a real block is 48 bytes and three vectors; the lanes
+work the same):
+
+| Stage | Instruction family | Result |
+|---|---|---|
+| input | load | `M a n y ␠ h a n d s ␠ m` (4 groups of 3 bytes) |
+| `deinterleave` | `ld3`'s job | `first` = `M y a s`, `second` = `a ␠ n ␠`, `third` = `n h d m` |
+| sextets | shifts and masks on whole vectors | four vectors of 4 values, one per output position |
+| `lookup(in: table)` | `tbl` | the four vectors of characters |
+| `interleave` | `zip`s, folded by LLVM into `st2` stores | `T W F u e S B o Y W 5 k c y B t` |
+<!-- /viz -->
+
+[FOUNDATIONS.md, section 3.8](FOUNDATIONS.md#38-a-worked-example-the-base64-encoding-kernel) walks through the compiled loop: 32 instructions per block, one
 bounds check before the loop and none inside it ([section 1](#1-borrowed-memory-spans-and-inlinearray)'s typed-span loop), no scalar loads or branches, and the
 second round of interleaving folded by LLVM into `st2` stores. It runs at about 9.5 cycles per block (3.4 instructions per
 cycle). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): Base64Benchmarks row "Encode 1 MB: Bytes (BytesReader → BytesWriter)", 20.39 GB/s at 4.02 GHz and 32.0 instructions per block; Bytes/Benchmarks/RESULTS-base64.md "Current" bullets ("Per block … 32 per 48-byte block, at about 9 cycles per block"); disassembly of Base64.encodeBlocks in Bytes/.build/agent-tools/BytesBase64.o -->
 
 Encoding throughput on one core, in GB/s of input (the latest M3 Ultra run, baseline `m3-final`):
 
+<!-- viz: opt-toolkit-b-base64-bars -->
 | Input | `BytesBase64` | Foundation `base64EncodedData()` | scalar table loop |
 |---|---|---|---|
 | 64 B | 5.49 | 0.64 | 0.87 |
 | 1 KB | 17.2 | 2.45 | 0.79 |
 | 1 MB | **20.4** | 3.23 | 0.88 |
+<!-- /viz -->
 
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): Base64Benchmarks rows "Encode {64 B, 1 KB, 1 MB}: Bytes (BytesReader → BytesWriter) / Foundation base64EncodedData / Scalar table", 4 MiB per iteration (count × max(1, 4 MiB / count), Fixture); earlier d2-final: 5.04 / 19.1 / 21.5 (instructions identical) -->
 
 The encoder allocates nothing at any size. It is near C of the same design (21.8 GB/s) and a C kernel that uses `ld3` and
 `st4` directly (23.1 GB/s), both measured in the earlier `d2-final` run: 93% of the latter then, 88% of it against this run's
-20.4. Swift cannot emit those instructions for explicit vectors. The limit is the core's table-lookup rate; Part III
-(["Case study: the Base64 encoder's kernel"](#case-study-the-base64-encoders-kernel)) traces each step and its effect. <!-- src: Bytes/Benchmarks/RESULTS-base64.md "The ceiling: a C kernel with ld3 and st4" (23.1; kernel table 21.8) -->
+20.4. Swift cannot emit those instructions for explicit vectors. The limit is the core's table-lookup rate; [Part II](#case-study-the-base64-encoders-kernel)
+traces each step and its effect. <!-- src: Bytes/Benchmarks/RESULTS-base64.md "The ceiling: a C kernel with ld3 and st4" (23.1; kernel table 21.8) -->
 
 The first working version was a plain loop that computes each character with arithmetic masks (no table, so no gather) and
 lets LLVM vectorize it to `ld3`…`st4`. It already ran at 9.0 GB/s, and that kernel is what other CPUs get
 (`ByteLanes.isLookupVectorized` is false there). <!-- src: Bytes/Benchmarks/RESULTS-base64.md "How it got here" row 1; Bytes/Sources/BytesBase64/Base64.swift doc comment -->
 
+The arithmetic is the "different algorithm elsewhere" of [section 15](#15-builds-and-traits-optimized-portable-and-no-c): a
+character is its value plus an offset for each range, and each range test is a mask made with a subtraction and a shift,
+so no `if` can turn into a branch and stop the vectorizer:
+
+```swift
+static func character(_ value: UInt8, _ deltas: (UInt8, UInt8)) -> UInt8 {
+    let from26 = mask(value, atLeast: 26)
+    let from52 = mask(value, atLeast: 52)
+    let from62 = mask(value, atLeast: 62)
+    let from63 = mask(value, atLeast: 63)
+    return value &+ 65 &+ (from26 & 6) &+ (from52 & 181) &+ (from62 & deltas.0) &+ (from63 & deltas.1)
+}
+
+static func mask(_ value: UInt8, atLeast bound: UInt8) -> UInt8 {
+    0 &- ((value &+ (128 &- bound)) &>> 7)                // 0xFF if value >= bound, else 0
+}
+```
+
+<!-- src: Bytes/Sources/BytesBase64/Base64.swift character(_:_:) and mask(_:atLeast:) (the doc comments' explanation, attributes dropped) -->
+
 **Decoding** runs at 12.8 GB/s of decoded bytes at 64 MB (17 GB/s of text), 12.2 at 16 KB, and 11.5 at 1 MB in the latest
 run (`m3-final`; 12.9 at 1 MB in the `d2-final` run, same instructions), at the C ceiling (12.9 GB/s, measured then). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): Base64Benchmarks rows "Decode {64 MB, 16 KB, 1 MB}: Bytes (BytesReader → BytesWriter)" 5,242,879 / 345,087 / 365,055 ns for 64 MiB / 4 MiB / 4 MiB of decoded bytes; C ceiling from Bytes/Benchmarks/RESULTS-base64.md --> Its kernel does five things per 64 characters:
 
 - splits them into four vectors with eight `uzp`s (what `ld4` does);
-- maps each character to its 6-bit value through two `tbx` lookups in an 80-character window of the ASCII table (the
+- maps each character to its 6-bit value through two lookups in an 80-character window of the ASCII table (the
   alphabet runs from `+`, 43, to `z`, 122; one 64-byte lookup and one 16-byte lookup);
 - ORs invalid characters (0xFF) into an accumulator that is tested once, after the loop;
 - shifts and ORs the values into three vectors of bytes;
@@ -3435,6 +3862,14 @@ run (`m3-final`; 12.9 at 1 MB in the `d2-final` run, same instructions), at the 
 The loop is bound by vector-pipe micro-ops rather than instructions: 61 micro-ops per block is about 15.25 cycles on 4
 pipes, and it measured 15.2. Moving from a 128-byte table (`tbl` + `tbx` on 64 bytes each, 69 micro-ops) to the 80-byte
 window gained 11%. <!-- src: Bytes/Benchmarks/RESULTS-base64.md "Decoding" "The kernel" and tables -->
+
+The window changed on 2026-11-27. It is now stored *complemented* (0 for characters not in the alphabet), so the 64-byte
+lookup is a plain 4-register `tbl`, whose lanes past its table are 0, and the 16-byte lookup a one-register `tbx` that keeps
+the first result for lanes outside it; one `mvn` then restores the values and turns 0 into 0xFF. That replaces a `movi`
+of 0xFF and a 4-register `tbx` (on the M1 Max, 4 vector slots for 5 per 16 characters). Measured on the M1 Max, decoding
+1 KB took −11.6%, 16 KB −5.6%, 1 MB −8.5% and 64 MB −8.0% (about 10.7 GB/s of text at 1 MB), and 40–95-byte inputs were
+level. The standard alphabets' windows are written complemented as constants, because complementing them in the
+initializer did not fold and cost 8.6% at 40 bytes. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: … Base64's complemented window (M1 Max)" table (baselines b64-old-1 → b64-new-2); Bytes/Benchmarks/RESULTS-base64.md "2026-11-27: a complemented decoding window (M1 Max)"; Bytes/Sources/BytesBase64/Decoding.swift values(of:_:) and DecodingWindow comments -->
 
 The decoder met two compiler traps, both from `SIMD16` and LLVM. `SIMD16` array literals inside inlinable code compiled to
 calls to `SIMD.init` (about 1,200 instructions) until they were written as `Byte16` integer literals converted with
@@ -3446,9 +3881,10 @@ faster than in `d2-final`, where the ratio was 44–52x). <!-- src: Bytes/Benchm
 
 #### `BytesFoundation`
 
-`BytesFoundation` is 29 lines: `Data(copying: RawSpan)` and `Data.append(_ bytes: RawSpan)`. `Data` already has a `bytes`
-view but no way to append a span or start from one. The module is separate so that `Bytes` itself does not depend on
-Foundation. <!-- src: Bytes/Sources/BytesFoundation/Data.swift -->
+`BytesFoundation` is about 30 lines: `Data(copying: RawSpan)` and `Data.append(copying:)`. `Data` already has a `bytes`
+view but no way to append a span or start from one. Without it you write `bytes.withUnsafeBytes { Data($0) }`, which is
+correct and puts an unsafe closure in each caller; the module does it once. It is separate so that `Bytes` itself does not
+depend on Foundation. <!-- src: Bytes/Sources/BytesFoundation/Data.swift -->
 
 ### 14. Macros: `@BitFields` and `@BinaryRecord`
 
@@ -3486,8 +3922,49 @@ compiler plugin (`BytesMacrosPlugin`). What it generates is ordinary Swift, so i
 - `@BinaryRecord` generates a memberwise initializer (a field's expected value is its default), `byteCount` (the fields'
   sizes summed, a constant), and the same three conformances.
 
-With no byte order (`@BinaryRecord`, and `@BitFields` over `UInt16`/`UInt32`/`UInt64`), the conformances are the
-`ByteOrdered…` ones, read by `BigEndianBytesReader` or `LittleEndianBytesReader` ([section 5](#5-structure-sections-length-prefixes-leb128-records-text-dates)). <!-- src: Bytes/Sources/BytesMacros/Macros.swift doc comments -->
+With no byte order (`@BinaryRecord()`, and `@BitFields` over `UInt16`/`UInt32`/`UInt64` without one), the conformances are the
+`ByteOrdered…` ones, read by `BigEndianBytesReader` or `LittleEndianBytesReader` ([section 5](#5-structure-sections-length-prefixes-leb128-records-text-dates)); `@BitFields(UInt16.self, .littleEndian)` stores the
+value in a stated order. <!-- src: Bytes/Sources/BytesMacros/Macros.swift doc comments -->
+
+#### A record without the macro
+
+**Without it**, the parser is a function of offsets and shifts, and a second function writes the same fields in the same
+order. This is a 13-byte record with a flags byte, in the shape of the macro tests' `Header`, as plain Swift on a span (the
+probe ran it, with the failure cases; the loads are unchecked and rest on the one guard):
+
+```swift
+struct PlainHeader {
+    var signature: UInt32
+    var version: UInt16
+    var userName: Bool
+    var qos: UInt8
+    var method: UInt16
+    var size: UInt32
+
+    enum ParseError: Error { case truncated, badSignature, reservedBit, badQoS }
+
+    init(parsing bytes: RawSpan, at offset: Int) throws(ParseError) {
+        guard bytes.byteCount - offset >= 13 else { throw .truncated }                  // one check for the record
+        signature = UInt32(littleEndian: bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt32.self))
+        guard signature == 0x0403_4B50 else { throw .badSignature }
+        version = UInt16(littleEndian: bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset + 4, as: UInt16.self))
+        let flags = bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset + 6, as: UInt8.self)
+        guard flags & 0b1 == 0 else { throw .reservedBit }                              // reserved bit 0
+        userName = flags & 0b1000_0000 != 0
+        qos = flags >> 3 & 0b11
+        guard qos != 3 else { throw .badQoS }                                           // an enum with no case 3
+        method = UInt16(littleEndian: bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset + 7, as: UInt16.self))
+        size = UInt32(littleEndian: bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset + 9, as: UInt32.self))
+    }
+}
+```
+
+It is as fast as it can be (one bounds check, then loads with constant offsets), and that is the problem. The offsets
+`4`, `6`, `7`, `9` and the size `13` are sums you keep in your head; add a field and every later offset and the guard
+change. The `unsafeLoadUnaligned` calls are unchecked, and their safety rests on that one guard being right. A failed
+parse has not rewound any cursor, because there is none. The flags byte is decoded with hand-written shifts and masks, one
+bit position at a time. And the writer, which needs the same offsets in the same order, is a second function to keep
+in step. A declaration states each fact once, and the macro writes both functions from it.
 
 #### What it generates
 
@@ -3516,6 +3993,21 @@ the diagnostics point at the offending property rather than the whole struct.)
 
 This is the known-size technique of [section 5](#5-structure-sections-length-prefixes-leb128-records-text-dates) applied by code generation: the record's bytes are taken with one bounds
 check, and every field is read from a cursor whose length the optimizer can see.
+
+<!-- viz: opt-toolkit-b-macro -->
+Each declaration and what it expands to (from `Bytes/Tests/BytesMacrosTests/ExpansionTests.swift`, abridged). The figure
+pairs each field with the generated lines that read, write, and size it:
+
+| Declaration | Generated |
+|---|---|
+| `@BitFields(Byte.self, reserved: 0...0)` | `init(rawValue:)` begins with `rawValue.requireZero(BitField<Int>(bits: 0 ... 0))` |
+| `@Flag(bit: 7) var userName: Bool` | `self.userName = rawValue[BitFlag(bit: 7)]` and `raw[BitFlag(bit: 7)] = userName` |
+| `@Field(bits: 3...4) var willQoS: QualityOfService` | `try rawValue.value(of: BitField<QualityOfService>(bits: 3 ... 4))` and the matching store |
+| `@BinaryRecord(.littleEndian)` | `byteCount` is the fields' sizes summed; `init(parsing:)` takes `Self.byteCount` bytes with one check |
+| `@Field(Byte4.self, expecting: 0x0403_4B50) var signature: UInt32` | a read, then `guard signature == 0x0403_4B50 else { throw .mismatch }` |
+| `@Field(Byte2.self) var version: Int` | `record.read(Int.self, as: Byte2.self, .littleEndian)` and `writer.write(version, as: Byte2.self, .littleEndian)` |
+| `var flags: ConnectFlags` | `try ConnectFlags(parsing: &record)` and `flags.write(to: &writer)` |
+<!-- /viz -->
 
 #### Generated code must be forced inline
 
@@ -3549,21 +4041,23 @@ The library is built for CPUs it was not tuned on, and each build is measured. `
 | Trait | What it enables |
 |---|---|
 | `NEONShuffle` | the `CBytesNEON` C module: `tbl`/`tbx`/`uzp`/`zip` wrappers ([section 7](#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon)) |
-| `HardwareCRC` | the `CBytesCRC` C module: `pmull`, `eor3`, `crc32x`, `udot` for `CRC32`, `Adler32`, and `CRC64` |
+| `HardwareCRC` | the `CBytesCRC` C module: `pmull`, `eor3`, `crc32x`, `udot` for `CRC32` and `Adler32` (and, in `BytesCompression`'s `CBytesCompression`, `CRC64` and bzip2's CRC) |
 | `HardwareCrypto` | the `CBytesCrypto` C module: AES, SHA-1, SHA-256, SHA-512, GHASH (AES-GCM's authentication hash) instructions |
 | `Portable` | enables the three above *and* compiles their headers' portable fallbacks (`BYTES_PORTABLE`), to measure the fallbacks on Apple silicon |
 | default | `NEONShuffle`, `HardwareCRC`, `HardwareCrypto` |
 
-<!-- src: Bytes/Package.swift traits -->
+<!-- src: Bytes/Package.swift traits; BytesCompression/Package.swift traits (mirrors Bytes' and passes them on) -->
 
 That makes three builds: **optimized** (the default, what Apple silicon gets), **portable** (`--traits Portable`: the C
 modules' fallbacks, what other CPUs get), and **portable-no-c** (`--disable-default-traits`: Swift only).
 `Bytes/bench optimized|portable|portable-no-c` runs the benchmarks against each in its own build directory, so switching
-does not rebuild. <!-- src: Bytes/Package.swift comment; Bytes/bench -->
+does not rebuild; the portable builds run the rows in `Benchmarks/portable-subset.txt` (what the builds change) unless given
+a filter. `BytesCompression` declares the same traits, passes them on to Bytes, and has its own `bench`. <!-- src: Bytes/Package.swift comment; Bytes/bench (usage and the portable-subset filters); BytesCompression/Package.swift traits comment -->
 
-The package also vends three products that are not library API, for tests and benchmarks across the repository:
-`BytesTestSupport` (no Swift Testing dependency, so benchmarks can use it), `BytesTesting` (adds the `.bulk` test trait), and
-`BytesReferenceCodecs` (zlib's and Compression's buffer APIs as reference codecs). <!-- src: Bytes/Package.swift supportTargets comment and products; AGENTS.md Tests "Shared helpers are Bytes' support products" -->
+The package also vends two products that are not library API, for tests and benchmarks across the repository:
+`BytesTestSupport` (no Swift Testing dependency, so benchmarks can use it) and `BytesTesting` (adds the `.bulk` test
+trait). `BytesReferenceCodecs` (zlib's and Compression's buffer APIs as reference codecs) moved with the codecs and is a
+product of `BytesCompression`. <!-- src: Bytes/Package.swift supportTargets comment and products ("`BytesReferenceCodecs` … moved with BytesCompression to its package"); BytesCompression/Package.swift products; AGENTS.md Tests "Shared helpers are Bytes' support products" -->
 
 Code chooses with compile-time conditions that fold:
 
@@ -3626,6 +4120,7 @@ there too.
 
 Times in µs (the mean of two alternating rounds), the portable builds before the change and after:
 
+<!-- viz: opt-toolkit-b-builds-bars -->
 | Workload | Optimized | Portable, before → after | No C, before → after |
 |---|---|---|---|
 | bulk read `Byte3`, 4 MB | 87 | 8,485 → 88 | 222 → 88 |
@@ -3633,6 +4128,7 @@ Times in µs (the mean of two alternating rounds), the portable builds before th
 | `forEach` summing `Byte5`, 4 MB | 193 | 9,535 → 200 | 202 → 194 |
 | generating write `Byte3`, 4 MB | 97 | 6,699 → 189 | 204 → 189 |
 | CRC-32, 256 KB | 466 (`pmull`) | 14,000 → 3,849 | 14,000 → 3,888 |
+<!-- /viz -->
 
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-12: fast portable builds" table (rows: Bulk read Byte3, Byte5, forEach summing Byte5, Generating write Byte3, CRC-32 256 KB) -->
 
@@ -3646,38 +4142,51 @@ the portable builds on both chips), so the conclusion is not an M3 artifact. Tha
 write rows, with no CRC-32 or SHA, so it says little about the C modules. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-19, M1 Max against M3 Ultra" "The three builds on M1 Max" -->
 
 The crypto fallbacks make a different trade, because the instruction is also a *security* feature. Without the AES instructions,
-substituting bytes through a table would leak the index through the cache, so the portable path computes the S-box (AES's
-byte-substitution table) by arithmetic in GF(2⁸). Without `pmull`, GHASH multiplies bit by bit in constant time. The
-fallbacks are slower, and correct on any CPU. <!-- src: Bytes/OPTIMIZATION.md (old version) §10 "AES-GCM and TLS 1.3 in Swift" ("Without the instructions … AES substitutes bytes by arithmetic in GF(2⁸) rather than a table, which would leak its index through the cache, and GHASH multiplies bit by bit in constant time"); Bytes/Benchmarks/RESULTS.md "crypto in Swift" ("a constant-time portable path that computes the S-box in GF(2⁸)") -->
+substituting bytes through a table would leak the index through the cache, so the portable path runs AES bitsliced
+(BearSSL's `aes_ct64`: four blocks in eight 64-bit planes, the S-box as a Boolean circuit). Without `pmull`, GHASH
+multiplies by integer products with holes between the bits (BearSSL's `ghash_ctmul64`), in constant time. The fallbacks
+are slower, and correct on any CPU: [CRYPTO-OPTIMIZATION.md §3.12](CRYPTO-OPTIMIZATION.md#312-the-portable-builds-bitsliced-aes-ghash-by-integer-products-renamed-rounds).
+(Until 2026-11-28 the portable S-box was computed by arithmetic in GF(2⁸), and GHASH bit by bit.) <!-- src: Bytes/Sources/BytesCrypto/AESBitsliced.swift; AESGCM.swift header and FieldElement.multiplyByIntegerProducts; CryptoComparison/RESULTS.md "2026-11-28: phase 9, the portable builds" -->
 
-## Part III. Techniques, by problem
+## Part II. Techniques, by problem
 
-[Part II](#part-ii-the-bytes-toolkit-bottom-up) describes what each Bytes API does. This part is organized the other way round: by the problem a fast
-program has to solve, and the technique that solves it. Each technique is shown where it was measured, in the codecs
-(`BytesCompression`), the crypto (`BytesCrypto`), and the projects built on Bytes. Every section follows the same
-shape: what goes wrong, why the CPU or the compiler behaves that way, the fix, the measured effect, and when not to
-use it. Numbers are from an Apple M3 Ultra unless a section says otherwise.<!-- src: brief; Bytes/Benchmarks/RESULTS.md header "M3 Ultra" -->
+[Part I](#part-i-the-bytes-toolkit-bottom-up) describes what each Bytes API does. This part is organized the other way
+round: by the problem a fast program has to solve, and the technique that solves it. Each technique is shown where it
+was measured, in the codecs (`BytesCompression`), the crypto (`BytesCrypto`), and the projects built on Bytes. Every
+section follows the same shape: what goes wrong, why the CPU or the compiler behaves that way, the fix, the measured
+effect, and when not to use it. Numbers are from an Apple M3 Ultra unless a section says otherwise.
+<!-- src: Bytes/OPTIMIZATION.md (2026-11-27) Part III introduction; Bytes/Benchmarks/RESULTS.md header "M3 Ultra" -->
 
 Two habits run through every section, so they are stated once here. First, a claim is checked in the machine code, not
-only in a timing: the tools in `Tools/` (`loops`, `calls`, `remarks`; see Part I, ["Measuring"](#5-measuring)) say whether a loop is
-vectorized, whether a call survived inlining, and why the vectorizer declined.<!-- src: AGENTS.md "Ground rules" "Check the machine code" --> Second, a change that removes instructions
-is not automatically faster: several sections below show cases where instruction count fell and time did not move
-(the work removed was not on the critical path), and cases where instruction count rose and time fell (the added work
-took a dependency off the critical path). Instruction counts are exact and stable between runs; times drift by 5–10%
-between runs minutes apart.<!-- src: AGENTS.md "Compare times only within one interleaved run" -->
+only in a timing: the tools in `Tools/` (`loops`, `calls`, `remarks`; see [FOUNDATIONS.md, "Measuring"](FOUNDATIONS.md#5-measuring))
+say whether a loop is vectorized, whether a call survived inlining, and why the vectorizer declined.
+<!-- src: AGENTS.md "Ground rules" "Check the machine code" -->
+Second, a change that removes instructions is not automatically faster: several sections below show cases where
+instruction count fell and time did not move (the work removed was not on the critical path), and cases where
+instruction count rose and time fell (the added work took a dependency off the critical path). Instruction counts are
+exact and stable between runs; times drift by 5–10% between runs minutes apart.
+<!-- src: AGENTS.md "Compare times only within one interleaved run" -->
 
 ### 1. Keep hot state in registers
 
 #### The problem
 
-A CPU computes only on values in registers (Part I, ["Registers and the register file"](#13-registers-and-the-register-file)). A value that lives in memory
+A CPU computes only on values in registers ([FOUNDATIONS.md, "Registers and the register file"](FOUNDATIONS.md#13-registers-and-the-register-file)). A value that lives in memory
 must be loaded before use and stored after a change, and a load of a value just stored still waits for store-to-load
-forwarding, a delay that can sit on the critical path of a loop. A compiler keeps a variable in a register only while it
+forwarding, a delay that can sit on the critical path of a loop ([FOUNDATIONS.md, "Stores, forwarding, and why memory-resident values are slow"](FOUNDATIONS.md#16-stores-forwarding-and-why-memory-resident-values-are-slow)). A compiler keeps a variable in a register only while it
 can see every use of it. Once the variable's *address* is passed to code the compiler cannot see through (a function
 that is not inlined, a closure it cannot inline), the optimizer in practice keeps the variable in memory wherever that
 address might be used, even on paths that never call the function.<!-- src: OPTIMIZATION-old.md "5. Keep the cursor in registers" first paragraph and item 1 -->
 
-Bytes' central type is the cursor (Part II, ["Cursors: `BytesReader`, `BytesWriter`, and their modes"](#3-cursors-bytesreader-byteswriter-and-their-modes)): a struct holding a view of the bytes, a byte offset, and (for
+```mermaid
+flowchart LR
+    A["variable's address is passed to code the compiler cannot see through"] --> B["the variable needs a home in memory (a stack slot)"]
+    B --> C["every use, on every path, loads from or stores to that slot"]
+    D["no address is taken: every use is visible"] --> E["scalar replacement splits the struct into fields"]
+    E --> F["each field lives in a register for the whole loop"]
+```
+
+Bytes' central type is the cursor (Part I, ["Cursors: `BytesReader`, `BytesWriter`, and their modes"](#3-cursors-bytesreader-byteswriter-and-their-modes)): a struct holding a view of the bytes, a byte offset, and (for
 the bit-addressed `BytesReader`) a bit offset and bit order. A 40-byte cursor does not fit in a handful of registers for
 free, but the optimizer breaks a struct into its fields (scalar replacement) and keeps each field in a register, as long
 as nothing takes the struct's address. Everything in Bytes that is fast depends on that happening.<!-- src: OPTIMIZATION-old.md "5. Keep the cursor in registers" ("whole 40-byte cursor") -->
@@ -3696,7 +4205,61 @@ mutating func readUnaligned(_ count: Int) -> UInt128 { … }
 static func _unalignedBytes(_ count: Int, in span: RawSpan, atByte byteOffset: Int, bit: Int,
                             bitOrder: BitOrder) -> UInt128 { … }
 ```
-<!-- src: Bytes/Sources/Bytes/BytesReader.swift _unalignedBytes (line 683) -->
+<!-- src: Bytes/Sources/Bytes/BytesReader.swift _unalignedBytes (line 735; its doc comment: "Out of line and static, taking plain values: if it borrowed `self`, every caller would spill the whole cursor to the stack to pass its address, even on the aligned fast path") -->
+
+**The same loop, both ways, in machine code.** A probe shows the mechanism with a four-field cursor (base, count, byte
+offset, bit offset) in a loop that sums bytes, with the rare unaligned read out of line. In the first loop the rare read
+is a `mutating` method; in the second it is a static function taking values. The listings are the loops from `swiftc -O
+-S` (Xcode 27.3's Swift 6.4.4); the comments are added, and the blocks are listed from the loop header (the compiler laid
+the fast-path block first). Nothing in the second loop touches the stack. In the first, the
+cursor is stored to the stack before the loop, the fast path stores the offset back on every iteration, and the slow path
+passes the stack address and reloads the offset afterwards:<!-- src: probe ~/Scratch/docs-split.noindex/probes/opt-tech-a/cursor.swift, `xcrun swiftc -O -emit-assembly -parse-as-library` (Swift 6.4.4): sumBorrowing loop (cursor.s lines 183–215) and sumValues loop (lines 247–272) -->
+
+<!-- viz: opt-tech-a-cursor-memory -->
+The slow path borrows the cursor (`sumBorrowing`):
+
+```asm
+; Before the loop:
+stp   x0, x1, [sp]        ; base, count into memory
+stp   xzr, x2, [sp, #16]  ; offset, bit into memory
+; The loop:
+L4: cbz   x19, L2         ; bit == 0: fast path
+    mov   x20, sp         ; slow path: pass the cursor's address
+    bl    readUnaligned
+    ldr   x8, [sp, #16]   ; reload the offset it changed
+    b     L3
+L2: ldrb  w0, [x22, x8]   ; fast path: the byte
+    add   x8, x8, #1
+    str   x8, [sp, #16]   ; store the offset back, every iteration
+L3: add   w23, w0, w23    ; total += value
+    add   x9, x8, #4
+    cmp   x21, x9
+    b.lt  exit
+```
+
+The slow path takes values (`sumValues`):
+
+```asm
+; Before the loop: no stores. base stays in x21, the offset (x1) starts at 0.
+; The loop:
+L4: cbnz  x19, L2         ; bit != 0: slow path
+    ldrb  w0, [x21, x1]   ; fast path: the byte
+    add   x23, x1, #1     ; offset += 1, in a register
+    b     L3
+L2: mov   x0, x21         ; base in
+    mov   x2, x19         ; bit in (the offset is already in x1)
+    bl    unaligned       ; value out in w0
+L3: add   w22, w0, w22    ; total += value
+    mov   x1, x23
+    add   x23, x23, #4    ; offset += 4
+    cmp   x20, x23
+    b.lt  exit
+```
+<!-- /viz -->
+
+The probe's loop is small, so the cost shows as a store per iteration and a reload after each call. In Bytes the cursor has
+more fields and the loops are larger, so the same mistake spills the whole struct; the 35% and 63% below combine this fix
+with the next one, inlining.
 
 **A function that is not inlined.** When `read(byteCount:)` was not inlined, the cursor was spilled around every call.
 Inlining it and the slow-path fix above, together with the invariant in [section 2](#2-remove-the-checks-the-compiler-cannot-prove-away), took field parsing from 439 K to
@@ -3759,13 +4322,38 @@ instructions and seeing stack accesses (`ldr`/`str` with an `sp` base) where reg
   span's base address, so it loaded the base from memory before every store. Rebinding the output to a local
   (`var buffer = output._mutatingExtracting(0..<output.byteCount)`) before the loop puts the base in a register. The same
   loop keeps its bit buffer as a struct with mutating methods (`FastBits`), and calls its rare cases as static functions,
-  for the reasons above.<!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `decodeSymbols` ("The output as a local: through the `inout` parameter, its base address was loaded from memory before every store (the stores might change it, as far as LLVM can tell)") and `FastBits` doc comment ("A struct with mutating methods rather than nested functions over captured variables, which can stay in memory behind access checks") -->
+  for the reasons above.<!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `decodeSymbols` ("The output as a local: through the `inout` parameter, its base address was loaded from memory before every store (the stores might change it, as far as LLVM can tell)", line 989) and `FastBits` doc comment ("A struct with mutating methods rather than nested functions over captured variables, which can stay in memory behind access checks") -->
+
+Five more cases came from the November 24–25 passes (M1 Max; the sources are the dated sections of `LESSONS.md` and the
+RESULTS files they name):
+
+- **A noncopyable table passed `inout` through a large function has its base reloaded per use**, as an `inout` span does.
+  LZFSE's search paid 1.2%. Bind `var lines = table.mutableSpan` once at the top of the function, state its count, and
+  pass the span; the LZ encoders take a local `mutableSpan` the same way.<!-- src: LESSONS.md "Masked tables, word loads, and narrowing (2026-11-24, E2)" bullet 3 ("LZFSE's search, +1.2%"); Bytes/Benchmarks/RESULTS.md "2026-11-24, E2: `MaskedTable`" last paragraph ("the same table, `inout` through a large function, had its base reloaded at every searched position, so the LZ encoders take a local `mutableSpan` too") -->
+- **A separate allocation is one more pointer live in a hot loop.** LZBITMAP's hash table moved out of its workspace,
+  where it had been the base, ran 1.8% more instructions on large inputs, with or without the change it was moved for.
+  Keep hot regions in one allocation off one base.<!-- src: LESSONS.md "Small inputs and making coders (2026-11-24, fix plan C)" bullet 3 -->
+- **Loop strength reduction can turn `x + (k − c)` into one loop invariant per `k`.** Biasing LZBITMAP's eight inserts
+  by −8 made eight invariants, and they spilled. A value stepped as its own 16-bit induction variable kept immediates.<!-- src: LESSONS.md "Small inputs and making coders (2026-11-24, fix plan C)" bullet 4 -->
+- **LLVM rematerializes 64-bit constants inside loops** (a `mov` and three `movk` per use) rather than keep them in
+  registers. The Zstandard encoder's hash multipliers, stored as values set in `init` instead of literals, sat in registers
+  for the loop: the fast search went from 59 to 51 instructions a position. Look for `movk` runs in `Tools/loops`
+  output.<!-- src: BytesCompression/Benchmarks/RESULTS-zstd-encoder.md "How it got there (each step measured in the harness, frames unchanged)" step 1; LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle (2026-11-25)" bullet 2 -->
+- **A call in the loop costs the registers around it, even when the call is rare.** The same encoder copied its last
+  literals with `memmove`; the call forced the loop's live values onto the stack at every position. A 16-byte-chunk inline
+  copy kept them in registers; the last literals, copied once a block, keep `memcpy`. And Swift emits no type-based alias
+  information, so after a store into a `UInt32` table LLVM reloads every input byte it had loaded before it: carry
+  loaded values in locals (`value0`, the next position's candidates) instead of re-reading `base + position`.<!-- src: BytesCompression/Benchmarks/RESULTS-zstd-encoder.md steps 3 and 4 of the same table; LESSONS.md "Matching libzstd 1.6.0's encoder…" bullets 3 and 4 -->
+
+The rule has a converse: only hot state belongs in locals. In the same encoder, dfast's sequence store stayed in its
+`inout` parameter, because it is touched once per match and, as a local, its six fields took registers the search loop
+needed: the loop went from 61 to 49 instructions.<!-- src: BytesCompression/Benchmarks/RESULTS-zstd-encoder.md "How it got there (harness; cycles per byte, load 10–13)" step 6 -->
 
 #### Cursor design: a constant bit offset
 
 The bit-addressed `BytesReader` has to carry a bit offset (0–7) and test it on byte-granular reads. For formats made
 only of whole bytes, `AlignedBytesReader` and `AlignedBytesWriter` are the same type in a mode where the bit offset is
-the *constant* 0, so the tests fold away and there is one less field to keep in a register (Part II, ["Why byte-aligned
+the *constant* 0, so the tests fold away and there is one less field to keep in a register (Part I, ["Why byte-aligned
 cursors are faster"](#why-byte-aligned-cursors-are-faster), has the measurements: MQTT encode −6%, DEFLATE decode −1.7% to −4%).<!-- src: AGENTS.md "Byte-only formats use AlignedBytesReader and AlignedBytesWriter" -->
 Out-of-line helpers on the cursors belong in the constrained extensions where the type is not generic, so that they do
 not take type metadata at each call (`Tools/calls … --callee metadata` finds such calls).<!-- src: AGENTS.md same lesson -->
@@ -3773,7 +4361,7 @@ not take type metadata at each call (`Tools/calls … --callee metadata` finds s
 #### When not to
 
 A cursor that does less is not always a faster loop: QOI's run-filling decoder ran 54% more instructions with the aligned
-reader and keeps the bit-addressed `BytesReader` (Part II, ["Why byte-aligned cursors are faster"](#why-byte-aligned-cursors-are-faster)). Measure when switching
+reader and keeps the bit-addressed `BytesReader` (Part I, ["Why byte-aligned cursors are faster"](#why-byte-aligned-cursors-are-faster)). Measure when switching
 a hot loop.<!-- src: AGENTS.md "One exception measured: QOI's run-filling decoder" -->
 Also, helpers that take and return values are for paths that run rarely or once per block; a helper called per element must be
 inlined, or its call cost dominates ([section 5](#5-inlining-and-specialization)).
@@ -3782,7 +4370,8 @@ inlined, or its call cost dominates ([section 5](#5-inlining-and-specialization)
 
 #### The cost of a check
 
-Every read of untrusted data must check that enough bytes remain, and ordinary integer arithmetic traps on overflow.
+Every read of untrusted data must check that enough bytes remain, and ordinary integer arithmetic traps on overflow
+([FOUNDATIONS.md, "Bounds checks and overflow checks"](FOUNDATIONS.md#46-bounds-checks-and-overflow-checks)).
 Each check is a compare and a branch that is almost always predicted correctly, so one check is cheap. Three things
 make checks expensive in aggregate. They are instructions that compete for issue slots. A failing check is an early
 exit, which prevents vectorization ([section 3](#3-let-llvm-vectorize-your-loops)). And the optimizer can merge two checks into one only if it knows a
@@ -3796,20 +4385,21 @@ is not negative, which holds only if `offset <= byteCount`. Bytes states this wi
 `Builtin.assume` that means "treat this as true; do not check it":<!-- src: OPTIMIZATION-old.md "6." "Tell the optimizer the invariant" -->
 
 ```swift
-@inline(__always) func _assumeInvariant() {
+@inlinable @inline(__always)
+internal func _assumeInvariant() {
     unsafe assume(_byteOffset <= span.byteCount)
     unsafe assume(_bitOffset >= 0)
     unsafe assume(_bitOffset < 8)
 }
 ```
-<!-- src: OPTIMIZATION-old.md "6." ; Bytes/Sources/Bytes/BytesReader.swift _assumeInvariant (line 418) -->
+<!-- src: OPTIMIZATION-old.md "6." ; Bytes/Sources/Bytes/BytesReader.swift _assumeInvariant (line 469; the source's example omitted `@inlinable` and `internal`, which the declaration has) -->
 
 With it, each field's check becomes a compare of its end offset against a constant computed once before the loop: 3
 instructions per field instead of 4, the remaining `add` doubling as the load address.<!-- src: OPTIMIZATION-old.md "6." -->
 
 A fourth assumption, `_byteOffset >= 0`, is equally true and deliberately left out. It alone of the four stopped
 LLVM from vectorizing loops of single reads (14 against 113 GB/s for 4-byte values). Leaving it out costs 11% more
-instructions in field-by-field parsing, at the same speed. A hint can hurt as well as help; each was tested alone.<!-- src: OPTIMIZATION-old.md "6." ; old section 12 table "Builtin.assume(offset >= 0)" -->
+instructions in field-by-field parsing, at the same speed. A hint can hurt as well as help; each was tested alone.<!-- src: OPTIMIZATION-old.md "6." ; old section 12 table "Builtin.assume(offset >= 0)"; Bytes/Sources/Bytes/BytesReader.swift _assumeInvariant doc comment ("14 against 113 GB/s for `Byte4`", "11% more instructions") -->
 The same measurement discipline applied to branch-weight hints: without Bytes' `likely`/`unlikely` wrappers (LLVM
 branch weights, reached through `Builtin`), bit-field parsing took 14% more instructions (689 K to 787 K) at the same
 time, so they stayed.<!-- src: OPTIMIZATION-old.md "11. Smaller lessons" "Measure hints" -->
@@ -3832,9 +4422,25 @@ let version = try record.read(Byte2.self, .littleEndian)   // bytes 4..<6 of 46:
 ```
 <!-- src: OPTIMIZATION-old.md "6." (301 K → 199 K, 11 µs → 7.8 µs; 285 K in the latest tracked run) -->
 
+<!-- viz: opt-tech-a-check-folds -->
+The 46 bytes of a zip central-directory header and its 17 fields. Read field by field, each field carries its own
+check (a compare and a branch); read as a record, one check before the first field covers all of them.
+
+| Fields | Bytes each | Checks, field by field | Checks, as a record |
+|---|---|---|---|
+| signature | 4 | 1 | 1 for the whole record |
+| version made by, version needed, flags, method, time, date | 2 each (12 in all) | 6 | 0 |
+| CRC-32, compressed size, uncompressed size | 4 each (12 in all) | 3 | 0 |
+| name, extra, comment lengths; disk number; internal attributes | 2 each (10 in all) | 5 | 0 |
+| external attributes, local header offset | 4 each (8 in all) | 2 | 0 |
+| Total | 46 | 17 | 1 |
+
+Instructions for 2,000 headers: 301 K field by field (285 K in the latest tracked run), 199 K as a record.
+<!-- /viz -->
+
 The compiler even loads adjacent 4-byte fields with one instruction (`ldp w6, w7, [x16, #16]`: two fields from address
 x16 + 16).<!-- src: OPTIMIZATION-old.md "6." -->
-`@BinaryRecord` generates this form (Part II, ["Macros: `@BitFields` and `@BinaryRecord`"](#14-macros-bitfields-and-binaryrecord)). Against the same workload the field-by-field Bytes parser costs
+`@BinaryRecord` generates this form (Part I, ["Macros: `@BitFields` and `@BinaryRecord`"](#14-macros-bitfields-and-binaryrecord)). Against the same workload the field-by-field Bytes parser costs
 285 K instructions, `ParserSpan` fixed records 325 K, and `ParserSpan` field by field 461 K.<!-- src: OPTIMIZATION-old.md "Macros: formats as declarations" table -->
 
 #### Loop over typed spans
@@ -3859,10 +4465,49 @@ for block in blocks.indices {
     output[block] = encodeBlock(blocks[block], table: table)   // 48 bytes in, 64 characters out
 }
 ```
-<!-- src: OPTIMIZATION-old.md "6." "Loop over typed spans" -->
+<!-- src: OPTIMIZATION-old.md "6." "Loop over typed spans"; Bytes/Sources/BytesBase64/Base64.swift encodeBlocks (line 222) -->
 
 Instructions fell 2.3x and throughput did not move: the checks had run in spare issue slots beside the table lookups,
 which were the bottleneck. Removing work that is not the bottleneck does not make a loop faster.<!-- src: OPTIMIZATION-old.md "6." ; Bytes/Benchmarks/RESULTS-base64.md "The ceiling" bullet "The bottleneck is table lookups" -->
+
+The typed view now has a public spelling (Part I, ["Typed spans of blocks: one bounds check for the whole loop"](#typed-spans-of-blocks-one-bounds-check-for-the-whole-loop)): `RawSpan.chunks(of: InlineArray<n, UInt8>.self)` returns the span's whole
+`n`-byte chunks as a `Span<InlineArray<n, UInt8>>`, leaving out the last `byteCount % n` bytes. SHA-1, SHA-256, and
+SHA-512 loop over `chunks(of: InlineArray<64, UInt8>.self)`, and the XXH64 and CRC-64 word loops over 8-byte chunks. Read
+an element by `bitCast` to the vector or integer of its size (`ByteBlock(blocks[index])`): reading through the
+element's own `span` put a stack copy and a stack protector in the loop. A four-vector loop compiled to 9 instructions
+this way against 31 with checked offset loads. The view costs about 6 instructions to set up (the `extracting` clamp, a
+nil-base select, the stride check), so it is for loops over whole blocks, not for scans whose spans are often a few dozen
+bytes.<!-- src: Bytes/Sources/Bytes/ByteBlock.swift `chunks(of:)` (line 192) and its doc comment ("A 64-byte loop of four vector loads compiled to 9 instructions this way, against 31 with checked offset loads; setting the view up costs about 6"); Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, `cmeq` matching, exact-match search, typed chunks" bullet on `chunks(of:)`; LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" bullet 2 -->
+
+#### Checked offset loads do not fold into an enclosing check
+
+The 2026-11-25 pass found that a comment in Bytes was wrong. `byteBlock(at:)` had one precondition covering all 64
+bytes, and comments said the four `load(fromByteOffset: o + 16 * k)` checks inside it folded into that precondition. In a
+loop each kept its compare and branch. Count the loop before believing a "folds" comment. The fix is one of two shapes,
+chosen by the length of the data: unchecked loads under the loop's own bound (with a comment for each `unsafe`), or the typed
+view above. With unchecked loads the offset steps with `&+=`: `offset += 16` had been there to tell the optimizer the
+offset stays non-negative for the checked loads, and with unchecked ones it only leaves an overflow check (9
+instructions against 7).<!-- src: LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" bullets 1–3; Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, …" first two bullets -->
+
+| Loop (M1 Max) | Instructions before | after |
+|---|---|---|
+| `containsByte` (two bytes), per 16 bytes | 19 | 7 |
+| `firstByteOffset(where:)`, per 16 bytes | 16 | 9 |
+| `bytesEqual`, per 16 bytes | 12 | 7 |
+| HTTPBytes' 64-byte `farStop`, per block | 48 | 29 |
+| Wildcards in 1,000 × 64 B | 1,267 K | 647 K (−49%) |
+| First NUL in 64 KB | 854 K | 592 K (−31%) |
+
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, …" first two bullets and its table rows "wildcards in 1,000 × 64 B", "first NUL in 64 KB"; HTTPBytes/RESULTS.md "2026-11-25: Bytes' block loads and `cmeq` matching" ("`farStop` loop: 48 → 29 instructions a block") -->
+
+SHA had the same shape: 8 compares and 9 branches a block until it took the typed view, which took SHA-1 from 132 to 107
+instructions a block, SHA-256 from 126 to 100, and SHA-512 from 489 to 462, with no time change (the hash instructions'
+latency bounds these loops, and the checks ran beside them). The converse also happened: removing checks made one loop
+worse. GHASH's 128-byte batches through a typed view lost 9 compares, but LLVM moved Karatsuba's middle XOR into general
+registers (171 to 173 instructions, 14 to 22 lane moves), so GHASH keeps its checked loads, with a comment saying why. Count
+after every such change, and keep what is better.<!-- src: LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" bullets 1 and 6; BytesCompression/RESULTS.md "2026-11-25, later: SHA's blocks as a typed view" -->
+An unaligned `storeBytes(of:toByteOffset:as:)` is always safe, but its bounds checks did not fold either: 8
+instructions per 16 bytes against 3.<!-- src: LESSONS.md "The survey's bugs (2026-11-23)" last-but-one bullet ("Unaligned `storeBytes(of:toByteOffset:as:)` is always safe but its bounds checks didn't fold (8 instructions per 16 bytes against 3)") -->
 
 #### Masked indices, one unsigned compare, unmasked stores
 
@@ -3878,6 +4523,31 @@ which were the bottleneck. Removing work that is not the bottleneck does not mak
   MQTT's PUBLISH encoding 0.8% (5,132 K to 5,173 K). `precondition(raw <= mask)` and an unmasked store folds both away
   when the enum's raw values are visible: once the precondition has run, the mask cannot change the value, and the
   optimizer knows it.<!-- src: OPTIMIZATION-old.md "11." "Store a checked value unmasked"; "What tracking caught" table row 1 -->
+
+**`MaskedTable` makes the mask the check.** For hash tables, rings, and bucket arrays whose indices are hashes or counters,
+`MaskedTable<Element>` has a power-of-two count and reads `table[index]` as entry `index & (count − 1)`, so an access is an
+`and` and the load or store, with nothing to trap and no `and` at all where the optimizer sees the index is already in range
+(a hash's top bits). It owns whole 64-byte lines at a 64-byte boundary, and its one audited `unsafe` is inside:
+
+```swift
+var heads = MaskedTable<Int16>(count: 1 << 15, repeating: .min)
+let bucket = Int(truncatingIfNeeded: (word &* 0x1E35_A7BD) &>> 17)   // 15 bits
+let previous = heads[bucket]
+heads[bucket] = Int16(truncatingIfNeeded: position)
+```
+<!-- src: Bytes/Sources/Bytes/MaskedTable.swift doc comment (the example) -->
+
+It measured −2 to −9% instructions in DEFLATE's chained parsers (levels 2–9, the span counts and their checks gone) and
+−0.7 to −3.8% in LZFSE's and LZVN's match lines, and it lost where the mask is a run-time value: Zstandard's hash log made
+every access carry a run-time mask (+1.2 to +5.4% even with base and mask in registers), and HTTPBytes' encoder index paid
+one load per array's mask (+0.2 to +0.8%); both stay on pointers. State a fixed table's count once
+(`precondition(table.count == 1 << 16)`) and the stored mask becomes a constant. The mask folds only while the optimizer
+still sees the index's range: InstCombine merged `((h & 0x7FFF) << 1) & 0xFFFF` into `(h << 1) & 0xFFFE`, which no longer
+folds into a loop-carried hash's phi (+5% at DEFLATE level 1), so that bucket arithmetic stays on a span with the count
+stated.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-24, E2: `MaskedTable`" paragraphs 2–3; LESSONS.md "Masked tables, word loads, and narrowing (2026-11-24, E2)" bullet 1 -->
+One trap in its `fill(_:groupedAs:)`: `SIMD3<Int32>` is 16 bytes and `SIMD3(repeating: 5)` is `[5, 5, 5, 0]` in memory, so a
+fill that stores whole groups zeroed every fourth entry. A stride that divides 64 is not enough; the group's stride must
+equal its lanes' strides (a constant, folded).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-24, E2: `MaskedTable`" last paragraph; LESSONS.md "Masked tables…" bullet 2 -->
 
 #### A limit per round instead of a check per symbol
 
@@ -3902,7 +4572,35 @@ rounds: while true {
     }
 }
 ```
-<!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `decodeSymbols` lines 774–799 (comment and code; "Deflate64: `* 3 / 64`, shifts rather than a division by 20, whose constant took a register"; "checked accesses … cost 2–3 instructions each, 12–20 a match") -->
+<!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `decodeSymbols` lines 976–1001 (comment and code; "Deflate64: `* 3 / 64`, shifts rather than a division by 20, whose constant took a register"; "checked accesses … cost 2–3 instructions each, 12–20 a match") -->
+
+```mermaid
+flowchart TD
+    A["round start: inputLeft = input bits left, less one iteration's reach"] --> B["limit = min(room limit, out + inputLeft / 16)"]
+    B --> C{"out at or below the limit?"}
+    C -- no --> E["leave the fast loop: the careful loop finishes"]
+    C -- yes --> D["fast loop: each iteration checks only the output position against the limit; every load and store inside is unchecked"]
+    D --> F{"out past the limit?"}
+    F -- no --> D
+    F -- yes --> A
+```
+
+<!-- viz: opt-tech-a-round-limit -->
+One round of the loop, with illustrative numbers (the bound itself is the real one: at most 16 input bits per output
+byte). The round computes a limit on the output position from the input left. While `out` is at or below the limit, every
+iteration can read and write unchecked, because even the worst case, 16 bits for each byte written, cannot pass the end
+of the input.
+
+| Quantity | Illustrative value |
+|---|---|
+| Input left at the round's start, less the margin | 4,000 bits |
+| Output limit | `out + 4,000 >> 4` = `out + 250` |
+| Worst case for 250 output bytes | 250 × 16 = 4,000 bits |
+| Input left at the limit | 0 bits or more, so the next round starts with the same arithmetic |
+
+Instructions inflating dickens (M1 Max): 141 M before the per-round limit, 129 M after it, 78 M after the rewrite on locals;
+libdeflate 94 M.
+<!-- /viz -->
 
 A round takes a few instructions and a call to the function has a few dozen to a few hundred, so the check moved out of
 the loop costs nothing measurable. The price is a proof, and it lives in comments next to each unchecked access: the
@@ -3937,6 +4635,7 @@ cannot overflow, the trapping add is pure overhead. BinaryParsingComparison's an
 the bounds check, advances with `_lowerBound += MemoryLayout<T>.stride`, a trapping add, so each field costs `adds` +
 `b.vs` and more. Bytes uses `&+=` there:<!-- src: BinaryParsingComparison/RESULTS.md "Why" item 1 -->
 
+<!-- viz: opt-tech-a-check-asm -->
 ```asm
 ; Bytes (CentralDirectory.parseWithBytes): two 2-byte fields' checks. x11 = the record's start, x1 = the byte count.
 add   x15, x11, #0x8    ; the field's offset: start + 8 (a wrapping add, `&+`); later also the load's address
@@ -3960,6 +4659,7 @@ sub   x8, x22, x13      ; the same check for this field: bytes remaining,
 cmp   x8, #0x1          ;   at most 1 left?
 b.le  <L33>             ;   then this field's own throw path
 ```
+<!-- /viz -->
 <!-- src: objdump of BinaryParsingComparison/.build/release/Workloads.o (Tools/loops … 'CentralDirectory.parseWithBytes\(_:\)' and parseWithParserSpan, --body), excerpts; BinaryParsingComparison/RESULTS.md "Why" items 1 and 2 -->
 
 (Both excerpts are from the release build's object file; the loads come later in the loop.) Use wrapping operators
@@ -3973,7 +4673,7 @@ folds into the cursor's own, the checked form stayed: using the checked `extract
 made records 31% faster. Elsewhere it does not fold, because the standard library's check needs `offset >= 0`, which
 the cursor deliberately does not assume. Checked cursor reads cost 24% more instructions for field parsing, 2–8x for odd
 widths, and stopped bulk loops from vectorizing, so the unchecked accesses stay, confined to a few functions, each
-behind the cursor's own check, with a comment on why it is safe.<!-- src: OPTIMIZATION-old.md "6." "When the standard library's safe accessors cost too much" -->
+behind the cursor's own check, with a comment on why it is safe.<!-- src: OPTIMIZATION-old.md "6." "When the standard library's safe accessors cost too much"; Bytes/Sources/Bytes/BytesReader.swift `Load` doc comment (line 1489 on) -->
 
 Two more data points on the price of safety, both measured:
 
@@ -3998,6 +4698,26 @@ free can depend on register pressure in code nearby: check the loop, not the fun
 The same pattern, for the same reason, is the Zstandard decoder's tables in a workspace it owns, indexed through a
 pointer ([section 6](#6-allocation-free-code)).<!-- src: AGENTS.md "InlineArray passed borrowing can be copied at every subscript" -->
 
+#### Checks that stay: sizes that come from the input
+
+Some checks are not for the optimizer to remove. A size or offset read from untrusted data is a claim, and the
+parser that reads it is the only place that can bound it. Four rules came out of the 2026-11-23 to 2026-11-27 reviews:
+
+- **Bound every size where it is parsed, and still saturate its sums.** Below 2^62 a value converts to `Int` and adds to
+  one other, but four of them overflow a total: NativeZip's expected bytes, an Apple Archive header's blob total, and
+  Disk's progress totals all trapped on values each bounded alone. Bound the running total as each value arrives
+  (`count < (1 << 62) - total`), or saturate with `addingReportingOverflow`.
+- **Believe a header's size only as far as the input can expand.** A Zstandard frame's content size made an array of
+  2^62 bytes (an abort in `malloc`) before a block was read; no stream decodes to more than its blocks' largest ratio
+  (Zstandard: 128 KiB per 4-byte RLE block, 32,768x). Reserve from claims with a cap (AppleDouble: 64 KiB). A 7z folder's
+  claimed size grew a table to 26 GB the same way.
+- **A limit is not an allocation size.** `decompressAll(_:maximumSize:)` reserved `maximumSize` when the size was unknown;
+  `maximumSize: .max` trapped. Start from a stated size or an estimate, floor it, and grow by retrying.
+- **Confirm each bound by breaking it once.** Disable the fix and the new test traps or aborts (signal 5 or 6), which a
+  `swift test --filter` of that one test shows without taking down the others.
+
+<!-- src: LESSONS.md "Input conversions (2026-11-23, stage 3)" bullets 1–3; "Errors that say what failed, `Compressor`'s gaps, … (2026-11-25)" bullet "A limit isn't an allocation size"; "7z extraction (2026-11-27)" bullet "Believe declared sizes only as far as the packed bytes can expand" (26 GB); AGENTS.md "Hostile sizes" -->
+
 #### The inverse: a wide load that ends past the data
 
 Removing a check by loading a wider value needs the opposite discipline. `read(_:asciiDigits:)`'s two-load path lacked a
@@ -4007,10 +4727,10 @@ field does.<!-- src: AGENTS.md "Test reads that end exactly at the data's end" -
 
 ### 3. Let LLVM vectorize your loops
 
-Auto-vectorization (Part I, ["SIMD and NEON"](#2-simd-and-neon)) turns a loop that processes one element per iteration into one
+Auto-vectorization ([FOUNDATIONS.md, "SIMD and NEON"](FOUNDATIONS.md#2-simd-and-neon)) turns a loop that processes one element per iteration into one
 that processes several (for bytes on ARM64, 16) per iteration, with a vector register and one instruction per operation.
 It is the largest source of speed in Bytes: most of its bulk loops are ordinary Swift written so that LLVM's loop vectorizer
-accepts them.<!-- src: OPTIMIZATION-old.md "7. Let LLVM vectorize your loops" first line; Part I section on SIMD for the definition -->
+accepts them.<!-- src: OPTIMIZATION-old.md "7. Let LLVM vectorize your loops" first line; FOUNDATIONS.md section 2 for the definition -->
 
 #### Independent loads, not a moving pointer
 
@@ -4026,7 +4746,7 @@ a shift, and `Byte5` to `Byte7` as two overlapping 4-byte loads. That never read
 it. Runs of 3-byte values are the exception: loading each byte separately lets LLVM use `ld3`, which loads 48 bytes and
 deinterleaves them into three registers (bytes 0, 3, 6, … in the first, 1, 4, 7, … in the second): 13 to 19 GB/s
 in a loop (+46%). There is no `ld5`: 5-byte groups loaded bytewise ran at 9.2 GB/s, against 22.5 with overlapping
-loads.<!-- src: OPTIMIZATION-old.md "7." "Odd widths with overlapping loads" -->
+loads.<!-- src: OPTIMIZATION-old.md "7." "Odd widths with overlapping loads"; Bytes/Sources/Bytes/BytesReader.swift `Load.streamingGroup` doc comment (46%, 13 → 19 GB/s) -->
 
 #### Use as many lanes as the register has
 
@@ -4060,16 +4780,28 @@ Each of these was found in the assembly, then confirmed with a benchmark:<!-- sr
 | A variable kept in memory | Each iteration's store must reach the next iteration's load | [Section 1](#1-keep-hot-state-in-registers) |
 <!-- src: OPTIMIZATION-old.md "7." table -->
 
-Two more entries from other loops:
+Four more entries from other loops:
 
 - **Loops of `Int16` stores** and `MutableSpan.update(repeating:)` compile to one scalar store per element. A loop
   resetting `Int16` tables was 59% of a small input's time in the Brotli encoder; explicit `SIMD8<Int16>` stores fixed
   it. Likewise `initializeMemory(as:repeating:count:)` stored one `UInt16` at a time over a 262,144-entry table in the
   LZBITMAP encoder: reset large tables with explicit 64-byte vector stores.<!-- src: OPTIMIZATION-old.md "Compression: DEFLATE and Brotli, both directions" item 3; Bytes/Benchmarks/RESULTS-lzbitmap.md "Lessons" `initializeMemory` -->
-- **SLP vectorization of a scalar kernel's edges.** The SLP vectorizer (Part I, ["The two vectorizers and their
-  remarks"](#410-the-two-vectorizers-and-their-remarks)) turned scrypt's 16 consecutive `UInt32` loads and stores into vector operations with a lane move per word
+  A byte-splat fill is already a `memset` (`-1` in `Int` and `0xFF` in `UInt8` compile to `memset` calls), so only
+  patterns that are not one repeated byte (LZMA's `UInt16` 0x0400) loop an element at a time. Fill those in 16-byte
+  groups on storage the owner sizes and aligns by its group: BytesCompression's `StrideTable<Group: SIMD>` allocates
+  whole groups at a 64-byte boundary, so a group fill cannot be misaligned and needs no run-time check. Step a pointer in
+  fill loops, not an offset: the stores post-index (`str q0, [x9], #16`, 3 instructions a 16-byte group), and a 64-byte
+  group's `stp` pair, which has no register-offset form, loses its address `add` (6 to 4 instructions).<!-- src: LESSONS.md "Input conversions (2026-11-23, stage 3)" bullet "Byte-splat fills are `memset` already"; "Small inputs and making coders (2026-11-24, fix plan C)" bullet 1 ("Type a table by its store stride"); BytesCompression/Sources/BytesCompression/StrideTable.swift -->
+- **SLP vectorization of a scalar kernel's edges.** The SLP vectorizer ([FOUNDATIONS.md, "The two vectorizers and their
+  remarks"](FOUNDATIONS.md#410-the-two-vectorizers-and-their-remarks)) turned scrypt's 16 consecutive `UInt32` loads and stores into vector operations with a lane move per word
   on the critical path. Loading and storing `UInt64` pairs (split with a shift) kept the words scalar: −6%.
   Check scalar kernels with `Tools/loops --forbid mov.s,fmov,ins,umov`.<!-- src: Bytes/Benchmarks/RESULTS-scrypt-x509.md "Salsa20/8: scalar beats vector here" last paragraph and Lessons -->
+- **The SLP vectorizer, again, on XXH32.** Four scalar accumulator chains beat one vector (a `SIMD4` of lanes is one
+  dependent chain: 2.34 to 1.48 ms per 10 MB; with the word's multiply kept off the lane's chain, 1.26 ms). LLVM's SLP
+  vectorizer kept re-vectorizing the lanes (from word loads, a `SIMD4`, and adjacent stores); reading 64-bit halves and
+  storing the lanes apart kept them scalar, rechecked with `Tools/loops`.<!-- src: LESSONS.md "Streaming block formats, `.Z`, and XXH32 (2026-11-27)" bullet "XXH32: four scalar chains beat one vector" -->
+- **A rolled loop over an `InlineArray` of SIMD constants stays rolled**, through memory: about 150 instructions per 16
+  bytes. Spelled out with locals it was 16 `cmeq`s, with the constants rematerialized by `movi`.<!-- src: LESSONS.md "Decoding multi-unit streams in parallel (2026-11-27)" bullet "Rolled loops over an `InlineArray` of SIMD constants stay rolled" -->
 
 #### Branches become arithmetic masks
 
@@ -4099,10 +4831,88 @@ func character(_ v: UInt8, _ deltas: (UInt8, UInt8)) -> UInt8 {
 ```
 <!-- src: OPTIMIZATION-old.md "7." -->
 
+<!-- viz: opt-tech-a-mask-chars -->
+Computing a Base64 character for a 6-bit value from masks, for the standard alphabet (`deltas` = 241 and 3, so that
+62 gives `+` and 63 gives `/`). Each mask is `0xFF` where the value is at least the bound and `0x00` elsewhere; the
+character is the value plus 65 plus the masked offsets.
+
+| Value | mask ≥ 26 | mask ≥ 52 | mask ≥ 62 | mask ≥ 63 | Sum (wraps at 256) | Character |
+|---|---|---|---|---|---|---|
+| 0 | 00 | 00 | 00 | 00 | 0 + 65 = 65 | `A` |
+| 25 | 00 | 00 | 00 | 00 | 25 + 65 = 90 | `Z` |
+| 26 | FF | 00 | 00 | 00 | 26 + 65 + 6 = 97 | `a` |
+| 51 | FF | 00 | 00 | 00 | 51 + 65 + 6 = 122 | `z` |
+| 52 | FF | FF | 00 | 00 | 52 + 65 + 6 + 181 = 304 → 48 | `0` |
+| 61 | FF | FF | 00 | 00 | 61 + 65 + 6 + 181 = 313 → 57 | `9` |
+| 62 | FF | FF | FF | 00 | 62 + 65 + 6 + 181 + 241 = 555 → 43 | `+` |
+| 63 | FF | FF | FF | FF | 63 + 65 + 6 + 181 + 241 + 3 = 559 → 47 | `/` |
+<!-- /viz -->
+
 The branching version vectorized in a one-file test but not in the package build: the optimizer's decisions depend on
 context, so check the build you ship.<!-- src: OPTIMIZATION-old.md "7." last paragraph -->
 In the encoder's history, a scalar table loop at 0.86 GB/s (16 instructions per byte) became 9.0 GB/s when the
 character was computed with masks and LLVM vectorized it to `ld3` and `st4`.<!-- src: OPTIMIZATION-old.md "Base64: 0.86 → 21.4 GB/s" table -->
+
+**A probe, today's compiler, one file.** Both forms, as loops over `UnsafePointer<UInt8>` in one file (the probe's mask form
+takes the two deltas as arguments), compiled by Xcode 27.3's Swift 6.4.4 at `-O`. The branching form did not stay branches
+here. LLVM turned the `if`s into a chain of `cmp` and `csel`, with no jump but the loop's, and the vectorizer declined
+it: "the cost-model indicates that vectorization is not beneficial" (`Tools/remarks`). The mask form vectorized with width
+16. The instruction counts are exact:<!-- src: probe ~/Scratch/docs-split.noindex/probes/opt-tech-a/characters.swift; `xcrun swiftc -O -emit-assembly -parse-as-library` (Swift 6.4.4), characters.s lines 14–29 (mapBranching loop) and 88–108 (mapMasks vector loop); `Tools/remarks characters.swift --all -- -parse-as-library`: mapBranching "VectorizationNotBeneficial", mapMasks "Vectorized … vectorization width: 16, interleaved count: 1" -->
+
+<!-- viz: opt-tech-a-mask-asm -->
+The branching form, one byte per iteration (15 instructions per byte):
+
+```asm
+LBB0_3:
+    ldrb  w10, [x0], #1          ; load a byte, advance
+    cmp   w10, #62
+    csel  w11, w9, w8, eq        ; '+' if 62, else '/'
+    sub   w12, w10, #4           ; the 0–9 offset
+    cmp   w10, #61
+    csel  w11, w11, w12, hi      ; select by v > 61
+    add   w12, w10, #71          ; the a–z offset
+    cmp   w10, #51
+    csel  w11, w11, w12, hi
+    add   w12, w10, #65          ; the A–Z offset
+    cmp   w10, #25
+    csel  w10, w11, w12, hi
+    strb  w10, [x1], #1          ; store one character
+    subs  x2, x2, #1
+    b.ne  LBB0_3
+```
+
+The mask form, sixteen bytes per iteration (20 instructions per 16 bytes). `cmlt #0` is the mask: all ones in a lane
+whose high bit is set after the add:
+
+```asm
+LBB2_7:
+    ldr     q16, [x9], #16        ; 16 values
+    add.16b v17, v16, v2          ; v + 65
+    add.16b v18, v16, v3          ; v + 102 (128 − 26)
+    cmlt.16b v18, v18, #0         ; mask: v >= 26
+    and.16b v18, v18, v4          ; & 6
+    add.16b v18, v18, v17
+    add.16b v19, v16, v5          ; v + 76 (128 − 52)
+    cmlt.16b v19, v19, #0         ; mask: v >= 52
+    and.16b v19, v19, v6          ; & 181
+    add.16b v16, v16, v7          ; v + 66 (128 − 62)
+    cmlt.16b v16, v16, #0         ; mask: v >= 62
+    and.16b v16, v16, v0          ; & delta0
+    add.16b v16, v19, v16
+    add.16b v16, v18, v16
+    cmlt.16b v17, v17, #0         ; mask: v + 65 wraps past 127 exactly when v >= 63
+    and.16b v17, v17, v1          ; & delta1
+    add.16b v16, v16, v17
+    str     q16, [x10], #16       ; 16 characters
+    subs    x11, x11, #16
+    b.ne    LBB2_7
+```
+<!-- /viz -->
+
+The compiler folded `0 &- ((v &+ (128 &- bound)) &>> 7)` into one `cmlt` (compare against zero, signed) on each biased sum,
+and even found that `v &+ 65` is already biased for the last mask. The lesson of the source stands, with a caveat the probe
+adds: the branching form's fate depends on the surrounding code (jump threading in the package build, if-conversion and a
+cost-model refusal here), and the mask form was vectorized in both.
 
 #### Keep the compiler's choices out of the way
 
@@ -4165,6 +4975,63 @@ while offset >= 0 {
 ```
 <!-- src: OPTIMIZATION-old.md "8." -->
 
+<!-- viz: opt-tech-a-first-last -->
+A 16-offset step of the first-and-last-byte filter, searching for the 4-byte signature `PK 05 06` in 19 bytes of
+data. Lane `i` of `starts` is the byte at `offset + i`; lane `i` of `ends` is the byte at `offset + i + 3`; a lane
+of `candidates` is set where both match. Only set lanes need the full comparison.
+
+| Lane (offset + i) | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `starts` (bytes at offset + i) | 'a' | 'b' | 'P' | 'K' | 'c' | 'P' | 'K' | 05 | 06 | 'x' | 'y' | 'P' | 'z' | 'w' | 'v' | 'u' |
+| `starts .== 'P'` | 0 | 0 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
+| `ends` (bytes at offset + i + 3) | 'K' | 'c' | 'P' | 'K' | 05 | 06 | 'x' | 'y' | 'P' | 'z' | 'w' | 'v' | 'u' | 't' | 's' | 'r' |
+| `ends .== 06` | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `candidates` | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+The step finds one candidate (lane 5, offset + 5), which a full compare accepts; the other two `P` lanes fail the end test.
+<!-- /viz -->
+
+This is the first version of the filter, with its first measurements. The current code keeps the filter and changes what
+happens in a block that has candidates. It loads without checks under the loop's own bound, wraps the candidate test in
+`unlikely`, and, where the first version tested each candidate lane in turn (about 100 instructions a candidate block),
+compares every pattern byte at all 16 offsets at once (`Load.matches`: one shifted load and `cmeq` per pattern byte, ANDed)
+and takes the last (or first) set lane from a nibble mask:<!-- src: Bytes/Sources/Bytes/BytesReader.swift `lastByteOffset(of:)` (line 1463), `Load.candidates` (line 1522) and `Load.matches` (line 1540); Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, `cmeq` matching, exact-match search, typed chunks" third bullet -->
+
+```swift
+// BytesReader.lastByteOffset(of:), the main loop (simplified).
+let head = SIMD16<UInt8>(repeating: pattern[0])
+let tail = SIMD16<UInt8>(repeating: pattern[T.byteCount &- 1])
+while end &- 16 >= first {
+    let offset = end &- 16
+    let candidates = unsafe Load.candidates(in: span, at: offset, byteCount: T.byteCount, head: head, tail: tail)
+    if unlikely(any(candidates)) {
+        // Every byte of the pattern against all 16 offsets: the last set lane is the last match.
+        let lanes = ByteMatches(unsafe Load.matches(of: pattern, in: span, at: offset)).nibbleMask
+        if lanes != 0 { return offset &+ (63 &- lanes.leadingZeroBitCount) &>> 2 }
+    }
+    end = offset
+}
+```
+
+The design that looked better on paper lost. Walking the candidates as a mask (9 instructions a candidate) ran 2 to 3x
+slower than the old lane tests when every offset was a candidate, because it is a serial chain, where the lane tests were
+fully unrolled. Benchmark rows without candidates cannot show this: add dense rows before changing the code, so there is a
+"before".<!-- src: LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" bullet 5 -->
+
+| Row (x16, M1 Max) | Instructions before | after | Time before (µs) | after |
+|---|---|---|---|---|
+| 4-byte marker, every offset a candidate, first | 7,148 K | 1,576 K (−78%) | 348 | 63 |
+| 4-byte marker, every offset a candidate, last | 7,016 K | 1,445 K (−79%) | 352 | 63 |
+| 4-byte marker, a quarter candidates, first | 3,967 K | 1,556 K (−61%) | 1,595 | 82 |
+| 4-byte marker, a quarter candidates, last | 3,834 K | 1,425 K (−63%) | 1,438 | 81 |
+| 4-byte marker in 64 KB (no candidates), first | 921 K | 921 K | 37 | 36 |
+| Search 64 KB backwards (no candidates), last | 51 K | 51 K | 2.63 | 2.59 |
+
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, …" table (rows 4–9; "The quarter-candidates rows were branch-bound before (one mispredicted lane test after another): 18–19x faster for 2.5x fewer instructions") -->
+
+The quarter-candidates rows were branch-bound before, one mispredicted lane test after another: 18 to 19x faster for 2.5x
+fewer instructions. Candidate-free blocks are untouched.
+
 #### Pitfalls of `SIMD16` in Swift 6.4
 
 The standard library's SIMD operations are not uniformly one instruction. Measured on Swift 6.4 (the first two are
@@ -4178,25 +5045,26 @@ fixed in 6.5-dev):<!-- src: AGENTS.md "SIMD16<UInt8> on 6.4" -->
   `cmhs`/`cmhi`) and `replacing(with:where:)`.<!-- src: AGENTS.md "pointwiseMin/pointwiseMax on SIMD16<UInt8> are calls" -->
   But `replacing(with:where:)` with a comparison's mask itself compiled a lane at a time in the LZBITMAP decoder (about
   200 instructions a vector, though one `bsl` elsewhere). Build masks arithmetically (`0 &- (x &>> 7)`), or take a
-  comparison's mask as lanes with `unsafeBitCast(mask, to: SIMD8<UInt16>.self)` (one `cmhi`).<!-- src: Bytes/Benchmarks/RESULTS-lzbitmap.md "Lessons" `replacing(with:where:)` bullet -->
+  comparison's mask as lanes with `unsafeBitCast(mask, to: SIMD8<UInt16>.self)` (one `cmhi`), or with `ByteMatches(_:)`,
+  which reinterprets a comparison's `SIMDMask` as its lanes with no instruction.<!-- src: Bytes/Benchmarks/RESULTS-lzbitmap.md "Lessons" `replacing(with:where:)` bullet; Bytes/Sources/Bytes/ByteScan.swift `ByteMatches.init(_: SIMDMask<SIMD16<Int8>>)` (line 71) -->
 - Reductions are unreliable: `SIMD16<UInt8>.max()` was an out-of-line call, and `SIMD8<UInt16>.max()` was one `umaxv` in
   one version of a loop and 17 lane moves in the next. Vector reductions through `Builtin` are one instruction each
   (`Builtin.int_vector_reduce_umin_Vec4xInt32` and similar, on `._storage._value`; BytesCompression enables
   `BuiltinModule`).<!-- src: Bytes/Benchmarks/RESULTS-lzbitmap.md "Lessons" "SIMD reductions are unreliable" and "Vector reductions through Builtin" -->
 - Per-lane shift amounts on `SIMD8<UInt16>` (`v &>> SIMD8(10, 6, 10, 6, ...)`) compiled to 64-bit halves with lane
   reversals; lane picks from two vectors became byte inserts unless they were one contiguous run (which becomes `ext`).<!-- src: OPTIMIZATION-old.md section 12 table "Per-lane shift amounts" -->
+- A SIMD type's stride is not always its lane count times the element size: `SIMD3<Int32>` is 16 bytes, and
+  `SIMD3(repeating: 5)` is `[5, 5, 5, 0]` in memory, so a fill that stores whole groups zeroes every fourth entry.<!-- src: LESSONS.md "Masked tables, word loads, and narrowing (2026-11-24, E2)" bullet 2 -->
 - Generic standard-library SIMD conversions are inlined only while they have few callers (below).
 
-Bytes' `ByteLanes` sidesteps most of this by building its tests from wrapping arithmetic and bitwise operations, which
-always compile to a few NEON instructions:<!-- src: OPTIMIZATION-old.md "8." -->
+Bytes' `ByteLanes` builds its tests from comparisons of two vectors, which compile to one NEON instruction each:<!-- src: Bytes/Sources/Bytes/ByteScan.swift `ByteLanes` doc comment ("Each test is one to three vector instructions on all 16 lanes (NEON, or SSE on x86), with no branches") -->
 
 ```swift
 struct ByteLanes { var vector: SIMD16<UInt8> … }
 
-// The high bit is set in each lane equal to `byte`: (x &- 1) & ~x has its high bit set exactly when x is 0.
+// The lanes equal to `byte`: a comparison of two vectors, one `cmeq`. Its lanes are all ones or all zeros.
 func matching(_ byte: UInt8) -> ByteMatches {
-    let difference = vector ^ SIMD16(repeating: byte)
-    return ByteMatches(highBits: (difference &- 1) & ~difference)
+    ByteMatches(vector .== SIMD16(repeating: byte))
 }
 
 // Did any lane match? OR the two 64-bit halves together: no reduction across 16 lanes needed.
@@ -4205,23 +5073,32 @@ var any: Bool {
     return words[0] | words[1] != 0
 }
 ```
-<!-- src: OPTIMIZATION-old.md "8." -->
+<!-- src: Bytes/Sources/Bytes/ByteScan.swift `ByteLanes.matching(_:)` (line 32) and `ByteMatches.any` (line 100); OPTIMIZATION-old.md "8." for `any` -->
 
-(In the trick, `x - 1` borrows into the high bit only when `x` was 0; `& ~x` removes lanes that already had the high bit
-set.)
+`matching` is current as of 2026-11-25. Until then it was written from wrapping arithmetic, because on Swift 6.4 a
+comparison against a scalar compiles lane by lane: `(difference &- 1) & ~difference` with `difference = vector ^ splat`,
+which has its high bit set exactly when a lane is 0 (`x - 1` borrows into the high bit only when `x` was 0, and `& ~x`
+removes lanes that already had it set). That was three dependent vector instructions, and its lanes' low bits were left
+set, so masks had to spread the high bit first. The `cmeq` form is one instruction with lanes all ones, which makes the
+high-bit spread before `shrn` (and the NEON gather) cost nothing, because LLVM sees the lanes are already full. LLVM also
+merges tests that differ in one bit: `matching(0x2B) | matching(0x23)` (`+` and `#`) is one `and` and one `cmeq`. The
+change took a two-byte `containsByte` from 19 to 7 instructions per 16 bytes.<!-- src: Bytes/Sources/Bytes/ByteScan.swift `matching(_:)` comment (line 33: "It was SWAR, `(d - 1) & ~d` … three dependent vector instructions … LLVM also merges tests that differ in one bit") and `ByteMatches` doc comment; LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" bullet 4; Bytes/Benchmarks/RESULTS.md "2026-11-25: Block loads, …" first bullet (19 → 7) -->
 
-**A client of the trick: MQTT's topic check.** ASCII is already valid UTF-8, so one pass, 16 bytes per step, checks that
+**A client: MQTT's topic check.** ASCII is already valid UTF-8, so one pass, 16 bytes per step, checks that
 every byte is ASCII (each lane's high bit) and that none is a byte MQTT forbids (`0`, `+`, `#`). The last step re-reads
 the final 16 bytes, overlapping the previous step, so there is no byte-at-a-time tail. A 32-byte topic takes two inlined
-steps of 9 vector instructions; only non-ASCII topics go on to the standard library's UTF-8 validation. Per PUBLISH
+steps of 9 vector instructions (counted with the earlier, arithmetic form of the tests); only non-ASCII topics go on to the standard library's UTF-8 validation. Per PUBLISH
 (three strings, all ASCII) this was about 13 ns less to parse, +26% packets per second for full parsing.<!-- src: OPTIMIZATION-old.md "8." last paragraph; MQTT/Benchmarks/RESULTS.md "What vectorizes" and "16-byte scans" -->
 
-**Narrowing and masks from bytes.** `ByteMatches.nibbleMask` narrows a 16-lane comparison result to 4 bits per lane with
-one `shrn`, which finds the first matching lane in far fewer instructions than a one-bit gather. A bug there (it shifted
-before narrowing, so odd lanes reported bit 3) went unnoticed because the tests used one filler byte; lane tricks need
-varied test data around each match. And a cheaper mask is not a cheaper loop: Brotli's 16-slot tag filter walking 4-bit
+**Narrowing and masks from bytes.** `ByteMatches.nibbleMask` narrows a 16-lane comparison result to 4 bits per lane: an
+`sshr` that spreads each lane's high bit through the lane, then one `shrn`, an `fmov`, and an `and`: four instructions, which
+find the first matching lane in far fewer than the dozen of `bitmask`'s one-bit gather. A bug there (it shifted before
+narrowing, so an odd lane whose bit 3 happened to be set reported a match, and the arithmetic `matching` left such bits
+in its lanes) went unnoticed because the tests used one filler byte; lane tricks need varied test data around each match.
+A test that once caught low-bit garbage through `matching(0)` stops testing anything once matching is clean: build its input
+with `init(highBits:)`. And a cheaper mask is not a cheaper loop: Brotli's 16-slot tag filter walking 4-bit
 slots ran 2.7% more instructions than the one-bit gather (2,529 M against 2,463 M at quality 5 on `dickens`), so it was
-reverted.<!-- src: OPTIMIZATION-old.md "Compression: DEFLATE and Brotli" item 4 and "11." "Lane tricks need varied test data"; AGENTS.md "A cheaper mask isn't a cheaper loop" -->
+reverted.<!-- src: Bytes/Sources/Bytes/ByteScan.swift `nibbleMask` (line 143) and its comments; OPTIMIZATION-old.md "Compression: DEFLATE and Brotli" item 4 and "11." "Lane tricks need varied test data"; AGENTS.md "A cheaper mask isn't a cheaper loop"; LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" bullet 4 (last sentence) -->
 
 **Prefix sums across 16 lanes.** A format with sequential cursors, where some elements consume a byte and some do not
 (LZBITMAP's bitmap and period areas), can be resolved 16 groups at a time: a prefix sum or a fill-forward across 16 lanes
@@ -4230,10 +5107,61 @@ leaving a per-group loop of loads, one `tbl`, and a store.<!-- src: Bytes/Benchm
 Pairwise-add trees count matches for many comparisons at once: 16 candidates' 16-byte `cmeq` masks reduce to each
 candidate's two 8-byte counts in 14 `addp.16b`, against 3 `uaddlp` per candidate.<!-- src: Bytes/Benchmarks/RESULTS-lzbitmap.md "Lessons" "Pairwise-add trees" -->
 
+**A short back-reference is a pattern, not a copy.** An LZ77 decoder copying a match whose distance is under 16 bytes is
+writing a repeating pattern, and reading back what it just stored makes every load wait on a store. `copyShortMatch(distance:count:in:at:)`
+loads the 16 bytes before the destination once, builds the pattern with two one-register `tbl`s (pattern byte `i` is loaded
+byte `(16 − d) + i % d`, from phase 0 and from phase `16 % d`, with indices from a 480-byte literal table), stores both
+registers, then stores the first register again at a stride of `16 − 16 % d` from `32 − 32 % d`. No load waits on a store;
+distances 1 to 15 all ran at the same speed, 2 to 5x the old paths. The note that first blamed store forwarding was
+wrong: the instruction counts (3x a distance-8 copy) pointed at the old path itself.<!-- src: Bytes/Sources/Bytes/BytesWriter.swift `copyShortMatch` (line 959) and its doc comment; Bytes/Benchmarks/RESULTS.md "2026-11-27, later: short back-references from registers, …" "Short back-references" paragraph and table; LESSONS.md "Patterns from registers, complemented tables, and one more fold lane (2026-11-27, later)" bullet 1 -->
+
+<!-- viz: opt-tech-a-short-match -->
+`copyShortMatch` for distance `d`: the 16 bytes before the destination are loaded once; a `tbl` with index
+`(16 − d) + i % d` builds the next 16 bytes of the pattern in registers, with no load from bytes just stored. For
+distance 3 and the loaded bytes `a b c … p`, lane `i` of the result is loaded byte `13 + i % 3`: `n o p n o p n o p n o p n o p n`.
+
+| Distance | Pattern (the last d loaded bytes) | First 16 output bytes |
+|---|---|---|
+| 1 | `p` | `p p p p p p p p p p p p p p p p` |
+| 2 | `o p` | `o p o p o p o p o p o p o p o p` |
+| 3 | `n o p` | `n o p n o p n o p n o p n o p n` |
+| 5 | `l m n o p` | `l m n o p l m n o p l m n o p l` |
+| 15 | `b c … p` | `b c d e f g h i j k l m n o p b` |
+
+The second register (the pattern from phase `16 % d`) and the strided stores for counts over 32 bytes are described in
+`copyShortMatch`'s doc comment.
+<!-- /viz -->
+
+Rows (M1 Max, alternating old and new on an idle machine; minimums from each baseline's histogram):
+
+| Row | Before | After |
+|---|---|---|
+| Back-references, distance 1, 3–32 B / 3–258 B | 42.2 / 2.92 µs | 12.5 / 3.00 µs |
+| Back-references, distances 2–7, 3–32 B / 3–258 B | 27.4–34.0 / 4.6–5.5 µs | 12.5–12.8 / 2.9–3.1 µs |
+| Back-references, distance 8, 3–32 B / 3–258 B | 15.9 / 12.25 µs | 12.5 / 2.92 µs |
+| Inflate x-ray / samba | 18.19 / 15.22 ms | 17.73 / 15.08 ms (−2.6% / −1.0%) |
+
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …" table (rows 1–4; "libdeflate's rows, the control, moved ±0.7% between the same runs") -->
+
+The decoders gain only where short distances are common (binary data); text barely uses them. Two cautions from the same
+change. Check which API the hot loop actually calls before changing one: DEFLATE's fast loop had its own copy and never
+reached the overrunning API the plan targeted. And an inlined fallback grows every loop that inlines the API: the exact
+fallback moved out of line, taking values (Brotli +1.4% instructions, then +1.0%).<!-- src: LESSONS.md "Patterns from registers, complemented tables, and one more fold lane (2026-11-27, later)" bullet 2; Bytes/Benchmarks/RESULTS.md same section ("the overrunning copy's exact fallback moved out of line (inlined, it grew Brotli's loop)") -->
+
+**Out-of-range `tbl` lanes are 0, so store a table complemented when its "invalid" value is 0xFF.** Base64's decoder keeps
+its 64-entry window of values complemented (0 for characters not in the alphabet): a 4-register `tbl` (3 vector slots on this
+core) and one `mvn` restore the values, where a 4-register `tbx` (4 slots) needed a vector of 0xFF made for each (5 slots
+against 4 per 16 characters). The standard alphabets' windows are written complemented as constants: complementing
+literals in an initializer did not fold and cost every call (about 3 instructions a call, +8.6% at 40 bytes). 1 MB decodes
+went from 401 to 367 µs (−8.5%) and 64 MB from 6.46 to 5.94 ms (−8.0%), about 10.7 GB/s of text; short inputs were equal
+in instructions.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …" "Base64's decoder" paragraph and table; LESSONS.md "Patterns from registers, …" bullet 3 -->
+Read per-iteration work before quoting a throughput: a Base64 row's iteration decodes several megabytes, and dividing by one
+call's size read 2.35 GB/s for a kernel running about 10 GB/s.<!-- src: LESSONS.md "Patterns from registers, …" bullet 4; Bytes/Benchmarks/RESULTS.md same section, parenthesis after the table -->
+
 #### Reaching instructions Swift cannot name
 
 Some NEON instructions do in one step what otherwise takes a dozen, and Swift cannot emit them: it has no
-intrinsics (Part I, ["Reaching these from Swift"](#210-reaching-these-from-swift)), `Builtin` does not expose CPU-specific ones, and
+intrinsics ([FOUNDATIONS.md, "Reaching these from Swift"](FOUNDATIONS.md#210-reaching-these-from-swift)), `Builtin` does not expose CPU-specific ones, and
 `SIMD16`'s dynamic subscript compiles a lane at a time. The fix is a small C target of `static inline` functions over C
 vector types that Swift imports as `SIMD16<UInt8>`. Swift inlines these, so each call becomes the single instruction:<!-- src: OPTIMIZATION-old.md "9. Reach instructions Swift can't express" -->
 
@@ -4261,7 +5189,7 @@ The families worth this treatment:
 - **`pmull`, `eor3`, `crc32x`** for CRCs (sections [7](#7-branches-and-data-dependent-work) and [8](#8-algorithms-and-data-structures-codec-by-codec)), **`udot`** for Adler-32, and the crypto
   instructions `aese`/`aesmc`, `sha256h`, `sha512h` through `CBytesCrypto` ([section 9](#9-crypto)).<!-- src: OPTIMIZATION-old.md "9."; Bytes/Benchmarks/RESULTS.md "Adler-32 with UDOT"; Bytes/Sources/BytesCrypto/AES.swift bytes_aese -->
 
-**`udot` made Adler-32 twice as fast.** Adler-32's two sums are dot products (Part II, ["Adler-32: `udot`"](#adler-32-udot)), so the
+**`udot` made Adler-32 twice as fast.** Adler-32's two sums are dot products (Part I, ["Adler-32: `udot`"](#adler-32-udot)), so the
 instruction is a `static inline` wrapper (`bytes_crc_udot`) and the loop is Swift. The first loop was 16 instructions per
 64 bytes and bound by `udot`'s latency (the earlier version, below); the current one is 13 instructions per 64 bytes, in
 128-byte steps:<!-- src: Bytes/Benchmarks/RESULTS.md "Adler-32 with UDOT: 2x faster" (and its 2026-11-20 correction); "2026-11-20, Adler-32: past `udot`'s latency" (13 instructions per 64 B, from 16); Bytes/Sources/Bytes/Adler32.swift _updateDotProduct -->
@@ -4306,6 +5234,19 @@ take one `udot` a step. The byte sum is the part that changed: a step's eight `u
 no later step waits on it, and only the two adds (`prefix`, `sum`) carry from step to step. The 19 vector operations are
 4.75 cycles on four pipes, and the weighted chains' 3-cycle latency fits inside that. In L1 the loop runs 2.43 cycles per
 64 bytes against the 2.375 its 19 operations allow: the `movi` takes a pipe.
+
+<!-- viz: opt-tech-a-udot-chain -->
+Cutting the dependency, not adding chains. The earlier loop carried each accumulator from one iteration to the next:
+`udot`'s 3-cycle latency set a floor of 3 cycles an iteration, whatever the core could issue. The current loop starts the
+step's byte sum from zero, so its chain of eight `udot`s (24 cycles) overlaps the following steps; only the two carried
+adds sit between one step and the next. The step spacing of 5 cycles in the second view is the 4.75-cycle issue bound,
+rounded to whole cycles for the picture.
+
+| Loop | Chain that crosses iterations | Floor per iteration |
+|---|---|---|
+| Earlier (16 instructions per 64 bytes) | Each accumulator's `udot`, 3 cycles, once per 64 bytes | 3 cycles per 64 bytes |
+| Current (26 per 128 bytes) | Two `add.4s` per 128 bytes; the byte-sum `udot` chain restarts from zero each step | 19 vector operations on four pipes: 4.75 cycles per 128 bytes (2.375 per 64) |
+<!-- /viz -->
 
 **The earlier loop** (the first `udot` version) was 16 instructions per 64 bytes: 8 `udot.4s`, 4 `add.4s`, 2 `ldp`, `subs`,
 and `b.ne`. Its eight accumulators were independent chains, so the `udot`s did not wait on each other within an
@@ -4384,14 +5325,14 @@ the decoder's file. Bisecting the module's files in a copy of the package found 
 
 In hot code, widen with a byte zip (lane picks of two vectors: `zip1`/`zip2`) and narrow with Bytes' `_lowBytes`
 (`Builtin.trunc`: one `xtn`, or `shrn` after a shift). Picking even bytes to narrow was merged by LLVM into lane moves.
-Recheck hot loops with `Tools/calls --callee 'specialized SIMD'` after adding code to their module.<!-- src: AGENTS.md "Generic standard-library SIMD conversions are inlined only while they have few callers"; Bytes/Benchmarks/RESULTS-lzbitmap.md "a 12–15% regression from code added elsewhere in the module"; Bytes/Sources/Bytes/Builtins.swift _lowBytes -->
+Recheck hot loops with `Tools/calls --callee 'specialized SIMD'` after adding code to their module.<!-- src: AGENTS.md "Generic standard-library SIMD conversions are inlined only while they have few callers"; Bytes/Benchmarks/RESULTS-lzbitmap.md "a 12–15% regression from code added elsewhere in the module"; Bytes/Sources/Bytes/Builtins.swift _lowBytes (line 44) -->
 
 #### An emulated instruction is no fallback
 
-Emulating `tbl` a lane at a time made the portable build 37–113x slower than the NEON one (Part II, ["Why emulating `tbl`
+Emulating `tbl` a lane at a time made the portable build 37–113x slower than the NEON one (Part I, ["Why emulating `tbl`
 is no fallback"](#why-emulating-tbl-is-no-fallback)). An algorithm designed around one CPU's instruction belongs behind a check that the instruction is there
 (`ByteLanes.isLookupVectorized`), with a different algorithm elsewhere. LZBITMAP's decoder does this: with `tbl` it
-resolves 16 groups at a time, and without it, it decodes a group at a time (31 instructions a group).<!-- src: OPTIMIZATION-old.md "9." "An emulated instruction is no fallback"; AGENTS.md "Emulating a lookup"; Bytes/Sources/BytesCompression/LZBitmapDecoder.swift line 302; Bytes/Benchmarks/RESULTS-lzbitmap.md "The decoder" -->
+resolves 16 groups at a time, and without it, it decodes a group at a time (31 instructions a group).<!-- src: OPTIMIZATION-old.md "9." "An emulated instruction is no fallback"; AGENTS.md "Emulating a lookup"; Bytes/Sources/BytesCompression/LZBitmapDecoder.swift lines 319 and 781; Bytes/Benchmarks/RESULTS-lzbitmap.md "The decoder" -->
 
 #### A kernel designed for one ISA is not a kernel for another
 
@@ -4409,8 +5350,8 @@ and then extract the 6-bit values with shifts and masks per 32-bit lane, so no i
 
 #### Case study: the Base64 encoder's kernel
 
-The kernel per 48-byte block (its Swift source is in Part II, ["Base64"](#base64); its machine code in Part I, ["A worked example:
-the Base64 encoding kernel"](#38-a-worked-example-the-base64-encoding-kernel)) is the section's techniques together: a deinterleave in registers (3 `tbl`s doing what `ld3`
+The kernel per 48-byte block (its Swift source is in Part I, ["Base64"](#base64); its machine code in [FOUNDATIONS.md, "A worked example:
+the Base64 encoding kernel"](FOUNDATIONS.md#38-a-worked-example-the-base64-encoding-kernel)) is the section's techniques together: a deinterleave in registers (3 `tbl`s doing what `ld3`
 does), shifts and masks to cut out the 6-bit values, `tbl` to map them to characters, `zip`s to interleave.<!-- src: OPTIMIZATION-old.md "10." "Base64" kernel -->
 
 The steps and their effect (1 MB, one run): scalar table loop 0.86 GB/s; characters by masks, LLVM-vectorized, 9.0; 48-byte
@@ -4425,11 +5366,12 @@ The limit is how many `tbl` micro-ops the core can start per cycle, not instruct
 not change the speed, but replacing the 4 four-register lookups that interleaved with 8 cheaper `zip`s gained 15% in the
 Swift encoder at 1 MB (18.9 to 21.7 GB/s), and 12% in the C kernels of the same design (19.5 to 21.8 GB/s).<!-- src: Bytes/Benchmarks/RESULTS-base64.md "How it got here" table (tbl-spans 18.9 → zip 21.7) and "The ceiling" table (19.5 → 21.8; its "gained 12%"); the "+12%" bullet under "How it got here" does not match its own table -->
 
-The decoder (described in Part II, ["Base64"](#base64)) is the same lesson with `tbx`, a lookup that keeps the lane's old value when
+The decoder (described in Part I, ["Base64"](#base64)) is the same lesson with `tbx`, a lookup that keeps the lane's old value when
 the index is out of range: an 80-entry window of the ASCII table looked up as one 64-byte `tbx` plus one 16-byte `tbx`,
 instead of two 64-byte lookups, took 61 micro-ops per block instead of 69, +11%, to 12.8 GB/s, 99% of a C kernel using
 `ld4`/`st3` (12.9). Two compiler traps account for the middle of its history: the `SIMD16` array literals that became
-calls, and the narrowed loads (91 instructions per block against 45), both above.<!-- src: OPTIMIZATION-old.md "10." "Base64 decoding: 12.8 GB/s, at the C ceiling"; Bytes/Sources/BytesBase64/Decoding.swift values(of:_:) (two keepingOutOfRange lookups = bytes_table4x/vqtbx4q and a 16-byte tbx); AGENTS.md "On M3, NEON ld4/st3 didn't beat uzp and tbl shuffles" -->
+calls, and the narrowed loads (91 instructions per block against 45), both above. The complemented window described above
+then took it from `tbx` to `tbl` and one `mvn`.<!-- src: OPTIMIZATION-old.md "10." "Base64 decoding: 12.8 GB/s, at the C ceiling"; Bytes/Sources/BytesBase64/Decoding.swift values(of:_:) (two keepingOutOfRange lookups = bytes_table4x/vqtbx4q and a 16-byte tbx); AGENTS.md "On M3, NEON ld4/st3 didn't beat uzp and tbl shuffles"; Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …" Base64 paragraph -->
 
 #### When not to
 
@@ -4437,21 +5379,38 @@ Do not hand-write SIMD where the vectorizer already succeeded; check with `Tools
 after the shuffle goes scalar. And register pressure can undo a clever instruction: ChaCha20's rotate by 8 as a `tbl`
 byte shuffle (one instruction instead of shift and insert) took the eight-block double round from 264 to 323 instructions,
 because the shuffle's table needed a register in a loop that already uses all 32. It was reverted.<!-- src: AGENTS.md "Register pressure beats instruction choice" -->
+The compiler's scalar code can also be the better code: for GHASH's Karatsuba step, LLVM computes `x₀ ⊕ x₁` (only lane 0 of
+`x ⊕ swap(x)` is used) in general registers, four moves and an `eor`. Forcing it into vectors (`ext`) made GCM open 18%
+slower, because in a loop bound by vector throughput the integer pipes are free capacity; schoolbook's fourth `pmull` lost
+the same way.<!-- src: LESSONS.md "Twelve AES chains, a GCM loop that's busy not waiting, and arrays lent across an await (2026-11-27)" bullet 4; Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight; GCM measured and left; …" (158 → 188 µs at 16 KB) -->
 
 ### 5. Inlining and specialization
 
 #### What the compiler does, and where it declines
 
-Swift is compiled twice over (Part I, ["The pipeline: SIL, then LLVM"](#41-the-pipeline-sil-then-llvm)). The SIL optimizer decides what to inline and
+Swift is compiled twice over ([FOUNDATIONS.md, "The pipeline: SIL, then LLVM"](FOUNDATIONS.md#41-the-pipeline-sil-then-llvm)). The SIL optimizer decides what to inline and
 specialize; then LLVM runs its own inliner and loop passes. A generic function is fast only once it is specialized
-(Part I, ["Generics, specialization, and metadata"](#43-generics-specialization-and-metadata)); an unspecialized one calls through type metadata and witness tables
+([FOUNDATIONS.md, "Generics, specialization, and metadata"](FOUNDATIONS.md#43-generics-specialization-and-metadata)); an unspecialized one calls through type metadata and witness tables
 and passes values through memory. `@inlinable` makes a function's body visible to other modules so they *can*
-inline and specialize it; it does not make them do so. Two attributes force inlining, with different strength:<!-- src: Part I section 4 definitions; AGENTS.md "@inlinable doesn't mean inlined" -->
+inline and specialize it; it does not make them do so. Two attributes force inlining, with different strength:<!-- src: FOUNDATIONS.md section 4 definitions; AGENTS.md "@inlinable doesn't mean inlined" -->
 
 - `@inline(__always)`: a hint. The SIL inliner declined it for Brotli's match search ("Not profitable to inline ... cost
   = 785" in `Tools/remarks --passes sil-inliner`) once the loop grew, and LLVM then found it too costly: quality 5 ran
   2–8% more instructions.<!-- src: AGENTS.md "@inline(__always) is a hint; @inline(always) is a guarantee" -->
 - `@inline(always)` (Swift 6.3, SE-0496): a guarantee. It inlined the same function.<!-- src: AGENTS.md same; OPTIMIZATION-old.md "5." -->
+
+```mermaid
+flowchart TD
+    A["a call in a hot loop"] --> B{"is it a trivial getter or a once-per-entry helper?"}
+    B -- yes --> C["@inline(__always); then check with Tools/calls"]
+    C --> D{"still a call in the disassembly?"}
+    D -- no --> H["done"]
+    D -- "yes, in a large loop" --> E["@inline(always): the guarantee"]
+    E --> F{"loop grew past the inliner's caller limit?"}
+    F -- yes --> G["move the rare or once-per-call part out of line, taking values"]
+    F -- no --> H
+    B -- "no: runs rarely" --> I["@inline(never) static function taking values"]
+```
 
 #### Where forcing paid
 
@@ -4470,27 +5429,32 @@ inline and specialize it; it does not make them do so. Two attributes force inli
 - **DEFLATE's match copy, in the rewritten fast loop** (2026-11-22). `copyMatch` throws and takes the output span `inout`,
   and as `@inline(__always)` it stayed a call inside the large loop; `@inline(always)` inlined it. The loop's small helpers
   (`store`, `refill`, `consume`) are `@inline(__always)`; the guaranteed form went only to the one that was a call. After
-  growing a loop, check it with `Tools/calls … --callee` and the helper's name.<!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `copyMatch` (`@inline(always)`, line 965) beside `store`, `FastBits` methods (`@inline(__always)`); AGENTS.md "Codegen traps met there: an `@inline(__always)` throwing helper taking an `inout MutableRawSpan` stayed a call in a large loop (`@inline(always)` inlined it …)" (AGENTS.md gives a −10% → −35% figure; no RESULTS file records it, so it is not repeated here) -->
+  growing a loop, check it with `Tools/calls … --callee` and the helper's name.<!-- src: Bytes/Sources/BytesCompression/DeflateDecoder.swift `copyMatch` (`@inline(always)`, line 1169) beside `store`, `FastBits` methods (`@inline(__always)`); AGENTS.md "Codegen traps met there: an `@inline(__always)` throwing helper taking an `inout MutableRawSpan` stayed a call in a large loop (`@inline(always)` inlined it …)" (AGENTS.md gives a −10% → −35% figure; no RESULTS file records it, so it is not repeated here) -->
 - **A new `BytesWriter` initializer**, only `@inlinable`, was called out of line from NativeZip's decode function (789 to
   891 instructions, the writer returned through memory). Anything a hot function calls once per entry, initializers
   included, should be `@inline(__always)`; check with `Tools/calls … --callee init` after adding API.<!-- src: AGENTS.md "`@inlinable` doesn't mean inlined" -->
 - **Generated code.** `@BinaryRecord`'s `init(parsing:)` stayed a call and returned its 17-field record through memory:
   297 K instructions against 199 K for the same hand-written parser. Forced inline, equal.<!-- src: AGENTS.md "Generated code needs @inline(__always)" -->
 - **Closures with an inferred error type.** An unannotated closure passed to a generic `throws(E)` parameter was not
-  inlined into Bytes' array builder (+3% instructions; Part I, ["Typed throws and error boxing"](#48-typed-throws-and-error-boxing)); annotated with its error
+  inlined into Bytes' array builder (+3% instructions; [FOUNDATIONS.md, "Typed throws and error boxing"](FOUNDATIONS.md#48-typed-throws-and-error-boxing)); annotated with its error
   type, it was. An overload taking only `throws(BytesError)` does not fix it: the unannotated closure still infers
   `any Error`.<!-- src: AGENTS.md "Closures passed to a generic throws(E) parameter" -->
 
 #### Rare paths stay out of line
 
-The opposite problem is inlining a path that rarely runs, which enlarges the hot loop. Bytes' faster short-distance back-reference,
-inlined, grew DEFLATE's decode loop 15% and cost 12–14% on text, where it never runs. As a static function taking values
+The opposite problem is inlining a path that rarely runs, which enlarges the hot loop. Bytes' faster short-distance
+back-reference, inlined, grew DEFLATE's decode loop 15% and cost 12–14% on text, where it never runs. As a static function taking values
 (the slow-path pattern from [section 1](#1-keep-hot-state-in-registers)) it kept its gain (−38% on pixel runs) at no cost elsewhere.<!-- src: AGENTS.md "Rare paths stay out of line" -->
 The decoders have a fast loop, used while 32 (DEFLATE) or 128 (Brotli) bytes of input remain, and a careful, resumable one
 for the rest. With both in one function the inliner gave up on the fast one; split, DEFLATE's went from 1,390 to 667
 instructions, and Brotli's decoder got 10–30% faster with its own fast path.<!-- src: OPTIMIZATION-old.md "Compression: DEFLATE and Brotli" item 2 -->
 The Zstandard decoder's careful path is out of line for the same reason.<!-- src: OPTIMIZATION-old.md "Zstandard: faster than libzstd" -->
 Check a hot loop's size with `Tools/loops` before and after any addition.<!-- src: AGENTS.md "Rare paths stay out of line" last sentence -->
+
+The November 27 work met the same thing again, from the other side. Check which API the hot loop actually calls before
+changing one: DEFLATE's fast loop had its own copy and never reached the overrunning short-match API a plan targeted. And
+an inlined fallback grows every loop that inlines the API, so it goes out of line taking values: Brotli's loop went from
++1.4% instructions to +1.0%.<!-- src: LESSONS.md "Patterns from registers, complemented tables, and one more fold lane (2026-11-27, later)" bullet 2 -->
 
 #### Forcing has a ceiling: the inliner's caller limit
 
@@ -4527,11 +5491,18 @@ wrappers over an `@inline(__always)` body taking a constant `Bool` gave each cas
 }
 @inline(__always) private mutating func parse(…, single: Bool) -> (end: Int, commandCount: Int) { /* the loop */ }
 ```
-<!-- src: AGENTS.md same; Bytes/Sources/BytesCompression/BrotliEncoder.swift parseSingle/parseBuckets/parse (lines 742–768) -->
+<!-- src: AGENTS.md same; Bytes/Sources/BytesCompression/BrotliEncoder.swift parseSingle/parseBuckets/parse (lines 761–787) -->
+
+The AES-CTR kernel is the same shape with nine copies: `counterModeBatches12` is one `@inline(never)` function that
+switches on the key size (10, 12, or 14 rounds) and the counter layout (three) and calls an `@inline(__always)` body,
+`batches12`, with constants. In each copy the last two round keys are real registers (selecting them at run time cost two
+register copies, and 12 states plus 15 keys leave few registers), the counter stays in registers across batches, and none
+of the nine loops touches the stack. The 12-block kernel took AES-128-CTR on 1 MB from 85 to 70 µs and AES-256 from 120 to
+90 µs (M1 Max). Check the fusion in the disassembly: every `aesmc vN` right after its `aese vN` (1,188 pairs).<!-- src: Bytes/Sources/BytesCrypto/AES.swift `counterModeBatches12` (line 328) and `batches12` (line 350); Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight; …" (the 8-block against 12-block table: AES-128 85 / 84 → 70 / 69 µs, AES-256 120 / 120 → 90 / 90 µs, p25; "No stack traffic in any of the nine loops; every `aesmc` right after its `aese` (1,188 pairs, checked in the disassembly)"); LESSONS.md "Twelve AES chains, …" bullet 2 -->
 
 #### Function merging can undo a specialization
 
-LLVM's function merging (Part I, ["Function merging, and benchmarks that lie"](#49-function-merging-and-benchmarks-that-lie)) folds identical functions into one. For a
+LLVM's function merging ([FOUNDATIONS.md, "Function merging, and benchmarks that lie"](FOUNDATIONS.md#49-function-merging-and-benchmarks-that-lie)) folds identical functions into one. For a
 benchmark that compares an old and a new variant chosen by a constant `Bool`, merging can fold the two copies back into
 one `merged …` function taking the constant as a run-time parameter, so both variants test it in the hot loop. A closure
 that captures the flag is specialized once, taking it at run time, with the same effect. Look for `merged` symbols
@@ -4558,6 +5529,16 @@ Inlining decisions are not local. Code added elsewhere can change them:
   encoder): recount after touching a hot loop's helpers.<!-- src: Bytes/Benchmarks/RESULTS-lz4-lzfse.md Lessons last bullet -->
 - The standard library's own `ByteOrder.==` is an out-of-line call (the derived `==` of any other module's
   `@frozen` enum is too): `switch` over the order instead, 71 to 53 instructions in a byte-ordered writer.<!-- src: AGENTS.md "The standard library's ByteOrder.== is a call" -->
+- A refactor that changes no behavior needs every specialization compared, not only the hot loop. `Tools/loops` saw
+  nothing, but a per-function instruction count over the whole object (objdump, then a diff) found XXH64 +3 instructions
+  (a helper taking an `InlineArray` stripe by value loaded it into vector registers and moved lanes out) and one of the
+  Zstandard encoder's 16 match finders +1 (the same load through a shared helper, even `@inline(always)`, moved its
+  register allocation). Diff all functions' sizes before and after; keep a client on its own helper when it moves.<!-- src: LESSONS.md "Masked tables, word loads, and narrowing (2026-11-24, E2)" bullet 4 -->
+
+Profiles can mislead the other way. `Tools/profile` (inlined frames from the dSYM) and LLDB breakpoints by name report
+"protocol witness for `Equatable.==` in `Int`", `IndexingIterator.next`, and `Strideable.advanced` in loops with no such
+call: integer compares and loop steps inlined from the standard library carry the witness's debug scope. `Tools/calls`
+(static call sites) settles it, and so does `sample`.<!-- src: LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle (2026-11-25)" bullet "Profilers name inlined code after its origin"; "Decoding multi-unit streams in parallel (2026-11-27)" bullet 6 -->
 
 #### A public generic that is not inlinable runs unspecialized
 
@@ -4568,6 +5549,11 @@ parse the `Accept-Encoding` list once per offered coding. Made `@inlinable` and 
 benchmark's 2,599 values went from 24 M instructions and 16,000 mallocs to 3.51 M and none (that row also includes the vector
 scans of [section 12](#round-2-field-values-as-views-and-a-vector-scan-pass); the machine was under load, so these are instruction
 counts). Look for it with `Tools/calls` on the caller, which says whether the callee is a `specialized` copy, and with a zero-malloc gate.<!-- src: HTTPBytes/RESULTS.md "round 2, dates and field values" ("Accept-Encoding negotiation was generic over `some Sequence` without `@inlinable`: unspecialized, it boxed its iterator (6 mallocs a value), and parsed the list once per offered coding; now inlinable and one pass") and the table row "Accept-Encoding (2,599), br/gzip/identity | 24 M, 16,000 mallocs | 3.51 M, 0"; AGENTS.md "A public generic function over `some Sequence` that isn't `@inlinable` runs unspecialized and boxes its iterator … `Tools/calls` on the caller shows `specialized` when it isn't" -->
+
+The same mechanism, working in your favor: a shared engine with a per-client hook costs nothing when it is generic over the
+hook and inlinable. NativeAEA's two parallel decoders became BytesCompressionAsync's `ParallelBlockDecoder<Stage>`
+(`@inlinable`, its state `@usableFromInline`). `Tools/calls` on the client shows only `specialized ParallelBlockDecoder.*`,
+no `swift_getGenericMetadata`, and the stage called as `specialized BlockStage.decode`; instructions were equal.<!-- src: LESSONS.md "One codec layer (2026-11-23, latest)" bullet 1 -->
 
 #### When not to
 
@@ -4585,7 +5571,34 @@ call, which shows on short messages (1 KB × 1,024: 919 µs against Bytes' 212 �
 that allocates 3–4 times per packet scales badly on many cores (the conventional parser is 8.6x slower than the views on one
 core and 18.6x on all).<!-- src: Bytes/Benchmarks/RESULTS.md "crypto in Swift" table (d2-final); MQTT/Benchmarks/RESULTS.md "The views against the conventional code" (M3, d2-final code) -->
 The gate is package-benchmark's malloc counter with a `Thresholds/` file at 0 for each benchmark that claims to allocate
-nothing; Part I (["Allocation gates"](#53-allocation-gates)) lists the tools that find a failing gate's source.<!-- src: AGENTS.md "Allocations:" lesson -->
+nothing; [FOUNDATIONS.md, "Allocation gates"](FOUNDATIONS.md#53-allocation-gates) lists the tools that find a failing gate's source.<!-- src: AGENTS.md "Allocations:" lesson -->
+
+```mermaid
+flowchart TD
+    A["zero-malloc gate fails"] --> B["static: Tools/calls … --callee swift_allocObject on the hot function"]
+    B --> C{"a call site listed?"}
+    C -- yes --> F["fix the pattern: box, array builder, closure, typed-throws catch, lazy member"]
+    C -- no --> D["dynamic: Tools/runtime-count --break swift_allocObject, grouped by first frame in your code"]
+    D --> E{"freed again before it shows?"}
+    E -- yes --> G["Tools/allocations --history (Instruments loses callers of freed allocations)"]
+    E -- no --> F
+    G --> F
+    F --> H["rerun the gate; record the count in RESULTS.md"]
+```
+
+<!-- viz: opt-tech-a-allocs -->
+Allocation and instruction counts, before and after, from the fixes in this section. Each pair has its own scale.
+
+| Case | Measure | Before | After |
+|---|---|---|---|
+| NativeAEA extraction (synthetic archive, M1 Max): a box per segment, two arrays per piece | mallocs | 822 | 476 |
+| HTTPBytes `Accept-Encoding` negotiation, 2,599 values: unspecialized generic | mallocs | 16,000 | 0 |
+| NativeZip, 2,000 small files: a local `func` passed as a closure | mallocs | 4,001 | 1 |
+| NativeAEA verify without `-l`: strings per entry | mallocs | 176,000 | 3,000 |
+| NativeAEA walker: a `[UInt8]` path per directory | mallocs | 34,781 | 4,712 |
+| HTTPBytes QPACK, static-table decoding of 401 requests: a box per literal field | instructions | 5,190 K | 2,505 K |
+| `BrotliEncoder` quality 1, a new coder per 64-byte stream: zeroed 4 MB window | instructions | 816,128 | 75,072 |
+<!-- /viz -->
 
 #### Technique 1: workspaces, allocated once
 
@@ -4606,6 +5619,9 @@ time. Hot tables go in raw memory the decoder owns, indexed through a pointer, w
 18–35% fewer instructions on small inputs, and 10–24% faster than libzstd there. The same trap cost a DEFLATE block writer
 a 1.4 KB copy per literal (level 1 on the Silesia file x-ray: 153 ms, against 55 ms once fixed): take `.span` once and index that.<!-- src: AGENTS.md "InlineArray passed borrowing can be copied at every subscript"; OPTIMIZATION-old.md "Compression: DEFLATE and Brotli" item 1; Bytes/Benchmarks/RESULTS.md "Bugs found, and compiler issues" item (4); Bytes/Benchmarks/RESULTS.md "Zstandard decoding ... How it got there" -->
 
+Arrays stored in a decoder struct have the same kind of hidden cost: they check their uniqueness on every write. The PPMd
+decoder's 256-byte mask reset made 256 such calls per escape; raw tables with a `nonmutating set` removed them.<!-- src: LESSONS.md "7z extraction (2026-11-27)" bullet "Arrays stored in a decoder struct check their uniqueness on every write" -->
+
 #### Technique 2: build arrays the cheap way
 
 `[UInt8](capacity:initializingWith:)` and `init(unsafeUninitializedCapacity:initializingWith:)` allocate through a function
@@ -4617,6 +5633,11 @@ the latter, or `Array(UnsafeRawBufferPointer)`.<!-- src: AGENTS.md "The standard
 `min(a, b, c, …)` with three or more arguments is the variadic overload, which builds an array (a stack object and a
 release in a hot function, or an allocation in Brotli's literal loop): nest two-argument `min`s.<!-- src: OPTIMIZATION-old.md section 12 table "min(a, b, c, …)"; RESULTS-lzbitmap.md Lessons -->
 
+The standard library's byte-searching conveniences can allocate while they search. In NativeAEA's tar walker,
+`firstRange(of:)` on a `[UInt8]` allocated about 200 times for each pax header, and `removeLast()` on an `ArraySlice` of a
+shared array copies the array. Byte loops over narrowed ranges took the per-entry mallocs from 23 to none (the total
+stayed at 308 for 1,000 files and 316 for 4,000) and instructions down by a third.<!-- src: LESSONS.md "tar and cpio (2026-11-27)" bullet "`firstRange(of:)` on `[UInt8]` allocated as it searched"; NativeAEA/Sources/NativeAEA/TarWalker.swift -->
+
 #### Technique 3: closures that capture do not box if they are literals
 
 A local `func` passed as a closure boxed its captured `crc` and `written` variables on the heap: 2 mallocs per entry in
@@ -4627,7 +5648,8 @@ The bzip2 decoder's nested function was the same trap ([section 1](#1-keep-hot-s
 
 #### Technique 4: typed throws without boxing
 
-A `do { } catch` around a typed-throws call boxes the error (`swift_allocError`) unless it is written `do throws(E)`:<!-- src: AGENTS.md "Typed throws: do { } catch around a typed-throws call boxes the error" -->
+A `do { } catch` around a typed-throws call boxes the error (`swift_allocError`) unless it is written `do throws(E)`
+([FOUNDATIONS.md, "Typed throws and error boxing"](FOUNDATIONS.md#48-typed-throws-and-error-boxing)):<!-- src: AGENTS.md "Typed throws: do { } catch around a typed-throws call boxes the error" -->
 
 ```swift
 // Illustrative: `decode(into:)` stands for any call that throws(BytesError).
@@ -4637,13 +5659,18 @@ do throws(BytesError) {          // the error stays an unboxed enum
     …
 }
 ```
-<!-- src: AGENTS.md same (example schematic) -->
+<!-- src: AGENTS.md same (example schematic); the same form is in BytesCompression/Sources/BytesCompressionAsync/ParallelBlockDecoder.swift `BlockReadingStage.decode` (line 344, `do throws(BlockDecodingError)`) -->
 
 With this form, LZ4/LZFSE/LZVN's block decode stopped allocating its error; NativeAEA's header parsing went from
 66 K to 63 K instructions per 170 headers with no `swift_allocError`.<!-- src: Bytes/Benchmarks/RESULTS-lz4-lzfse.md "Code generation"; NativeAEA/RESULTS.md "Opening" bullet -->
 (A typed-throws trap that is not about allocation: never pass a `throws(E)` closure to an untyped generic `rethrows` API
-such as `Array.withUnsafeMutableBytes`; Swift 6.4.2 throws the wrong error silently. See Part IV, ["Limitations and
+such as `Array.withUnsafeMutableBytes`; Swift 6.4.2 throws the wrong error silently. See Part III, ["Limitations and
 compiler bugs met in concurrency and nearby"](#5-limitations-and-compiler-bugs-met-in-concurrency-and-nearby).)<!-- src: AGENTS.md "Never pass a throws(E) closure to an untyped generic rethrows API" -->
+Two more traps in typed-throws functions, from the November 27 work: `??` with a throwing right-hand side rethrows untyped,
+so write it out with `if let`; and Swift 6.4.4 crashed in LLVM's verifier ("Instruction does not dominate all uses", a
+`swift_bridgeObjectRelease` of a phi) on `try String(hexadecimal: f().span.bytes)` inside a typed-throws function, where `f`
+throws and returns an array. Binding the array to a `let` first compiles. Annotate the error type of closures you pass to
+generic `throws(E)` parameters, as [section 5](#5-inlining-and-specialization) shows.<!-- src: LESSONS.md "tar and cpio (2026-11-27)" bullet "`??` with a throwing right side rethrows untyped"; "One archive layer, two tools, and the app (2026-11-27)" bullet "Swift 6.4.4 crashed in LLVM's verifier" (not reduced or reported) -->
 
 #### Technique 5: make rarely used members on first use
 
@@ -4653,14 +5680,20 @@ entry, it was back to within 5% of before. In NativeAEA, a writer's three `decmp
 1.9 MB zeroed) and a decoder's inflate window (160 KiB) are made on first use: about −35 MB. Mutation works through `x!.mutate()`, but reading
 `x!.property` consumes the optional; borrow it with `switch x { case let .some(y): … }` (SE-0432). A benchmark that makes
 its decoder inside the measured closure then counts that setup as per-iteration mallocs.<!-- src: OPTIMIZATION-old.md "11." "Make rarely used ~Copyable members on first use"; NativeAEA/RESULTS.md "Encoders and decoders made on first use"; AGENTS.md "~Copyable members made on first use" -->
-`Decompressor` ([Part II](#one-decoder-over-every-format-decompressor)) applies the rule to every format: each decoder is made
+`Decompressor` ([Part I](#one-decoder-over-every-format-decompressor)) applies the rule to every format: each decoder is made
 on its format's first stream, and raw LZMA's and xz's state on the first *streaming* call, so a whole-buffer decode builds
 no streaming window.<!-- src: Bytes/Sources/BytesCompression/Decompressor.swift (each format's state "made on its first stream, then kept"); Bytes/Benchmarks/RESULTS.md "Cleanups after the unification (2026-11-22, M1 Max; …)" bullet "Decompressor/DecompressionFormat" ("LZMA and xz state made on the first streaming call (a whole-buffer decode no longer builds two probability models)") -->
+
+Two limits of the rule, both found later. A buffer is not worth making lazily when it is cheap to allocate and costs
+nothing until touched: a window made on first use (an empty placeholder, then the real one) took HTTPBytes' per-body
+decoders from 4 to 5 mallocs for 1 to 2 K instructions saved, so it is allocated eagerly. And a per-unit fallback is easy
+to turn into a per-unit allocation: each frame too large for a slot in the parallel multi-frame decoder made its own
+`ChunkedDecompressor` (2.5 MB of buffers). Keep one, made at the first, and count how many were made in a test.<!-- src: LESSONS.md "Making decoders, one-shot spellings, limits (2026-11-24, fix plan E1)" last bullet ("A lazily made buffer is one more malloc"); "Decoding multi-unit streams in parallel (2026-11-27)" bullet "A per-unit fallback is easy to make a per-unit allocation" -->
 
 #### Technique 6: no lazy globals on the hot path
 
 A `static let` the compiler cannot evaluate at compile time is a lazily initialized global: every use checks a `swift_once`
-flag and loads the value. Literal arrays and `InlineArray`s are statically initialized (no `swift_once`); only computed
+flag and loads the value ([FOUNDATIONS.md, "Lazy globals: `swift_once`"](FOUNDATIONS.md#45-lazy-globals-swift_once)). Literal arrays and `InlineArray`s are statically initialized (no `swift_once`); only computed
 initializers (`(0..<n).map`, closures) are lazy. The compile-time evaluator cannot fold a byte swap, so Bytes' first
 integer-literal initializer for byte groups cost parsing zip records 41% more instructions (281 K against 199 K) with a
 `static let signature: Byte4 = 0x50_4B_01_02`; the current initializer reverses bytes with shifts, which fold:<!-- src: OPTIMIZATION-old.md "11." "Write constants as literals"; AGENTS.md "Literal static let arrays and InlineArrays are statically initialized" -->
@@ -4672,6 +5705,40 @@ static let signature = Byte4(0x504B_0102, .bigEndian)    // byte swap: swift_onc
 ```
 <!-- src: OPTIMIZATION-old.md "11." -->
 
+A probe shows both kinds of global side by side: a computed `[UInt32]` and a literal `InlineArray<4, UInt32>`, each read at
+a masked index in an `@inline(never)` function (Xcode 27.3's Swift 6.4.4, `-O`). The computed table pays the once check,
+the array's count load, and a bounds check. The literal table is four instructions, with no check of any kind, because its
+index is masked and its address is a constant:<!-- src: probe ~/Scratch/docs-split.noindex/probes/opt-tech-a/globals.swift, `xcrun swiftc -O -emit-assembly -parse-as-library` (Swift 6.4.4): globals.s lines 172–230 -->
+
+<!-- viz: opt-tech-a-lazy-global -->
+A computed `static let` (`(0..<16).map { … }`), read as `Tables.computed[i & 15]`:
+
+```asm
+adrp  x8, Tables.computed.once@PAGE
+ldr   x8, [x8, Tables.computed.once@PAGEOFF]   ; the once token
+cmn   x8, #1                                    ; -1 means initialized
+b.ne  slow                                      ; not yet: call swift_once, then come back
+adrp  x8, Tables.computed@PAGE
+ldr   x8, [x8, Tables.computed@PAGEOFF]         ; load the array's storage pointer
+and   x9, x0, #0xf                              ; i & 15
+ldr   x10, [x8, #16]                            ; load the array's count
+cmp   x9, x10                                   ; bounds check
+b.hs  trap
+add   x8, x8, x9, lsl #2
+ldr   w0, [x8, #32]                             ; the element
+```
+
+A literal `static let` of `InlineArray<4, UInt32>`, read as `Tables.literal[i & 3]`:
+
+```asm
+and   x8, x0, #0x3                              ; i & 3
+adrp  x9, Tables.literal@PAGE
+add   x9, x9, Tables.literal@PAGEOFF            ; the table's address: a constant
+ldr   w0, [x9, x8, lsl #2]                      ; the element
+ret
+```
+<!-- /viz -->
+
 Two cautions. A table that becomes a compile-time constant can make LLVM rematerialize its address in the loop: CRC-32's
 literal tables cost 64-byte checksums +10.7% until the inner update was `@inline(never)` (the address opaque again; then
 −3.3% against the lazy tables), and CRC-64's literal table lost outright (+1.0%) against
@@ -4679,11 +5746,25 @@ the lazy table, whose `swift_once` check is one load per call. Measure after rem
 `dispatch_once_f` (about 36 instructions) on every check for tens of milliseconds after first use, which made Bytes'
 3-byte rows bimodal (78 K and 104 K instructions): capture fixtures as locals ([section 13](#13-measuring-honestly)).<!-- src: AGENTS.md "A table that becomes a compile-time constant can make LLVM rematerialize"; Bytes/Benchmarks/RESULTS.md "Cleanup and improvements" "CRC-64's table as a literal" and table row "CRC-32 tables, 64 B"; AGENTS.md "No lazy globals inside a measured loop" -->
 
+Two practices from the November 24 pass keep tables off the lazy path. A constant table is a literal, or is built once in a
+lazy `static let` and copied into the coder's own storage, which costs one `swift_once` check per coder instead of one per
+use. Brotli's fast loop reading the literal command table (a global array) instead of the decoder's copy ran 1.1 to 1.7%
+more instructions on every decode row: copy constants into the coder's storage. And a table of bytes that must be constant
+data can be a `StaticString` literal read through its bytes: `copyShortMatch`'s 480-byte index table is one, "so the
+table is constant data (a `static let` would be a lazy global)", in the words of its doc comment.<!-- src: LESSONS.md "Making decoders, one-shot spellings, limits (2026-11-24, fix plan E1)" bullets 1 and 2; Bytes/Sources/Bytes/BytesWriter.swift `_shortMatchIndices` (line 988, doc comment) -->
+
 #### Technique 7: waits that do not allocate
 
 A `CheckedContinuation` allocates per wait; `UnsafeContinuation` in release builds (checked in debug) does not. For waits
-that happen once per file (NativeAEA's writers wait about once per file) this matters. The waits are `Mutex` state plus a
-continuation, taken synchronously under the lock when nothing has to wait (see [section 11](#11-techniques-in-the-projects-built-on-bytes) and Part IV, ["NativeAEA: from threads to structured concurrency"](#3-nativeaea-from-threads-to-structured-concurrency)).<!-- src: AGENTS.md "Waits are Mutex state plus a continuation"; NativeAEA/RESULTS.md "UnsafeContinuation in release builds" -->
+that happen once per file (NativeAEA's writers wait about once per file) this matters. The waits are `Mutex` state plus a continuation, taken synchronously under the lock
+when nothing has to wait (see [section 11](#11-techniques-in-the-projects-built-on-bytes) and Part III, ["NativeAEA: from threads to structured concurrency"](#3-nativeaea-from-threads-to-structured-concurrency)).<!-- src: AGENTS.md "Waits are Mutex state plus a continuation"; NativeAEA/RESULTS.md "UnsafeContinuation in release builds" -->
+
+This is now the standard library's job. Since 2026-11-25 BytesAsync uses macOS 27's noncopyable
+`Continuation<Success, Failure>` instead of its own checked-in-debug, unchecked-in-release type. It allocates nothing per
+wait in any build, `resume` consumes it so a second resume does not compile, and one dropped unresumed traps ("Continuation
+was deinitialized without being resumed"), where a lost continuation used to hang its task in release builds. The helper is
+`wait(in:_:)`, which decides under the lock whether to keep the continuation or answer at once. Instructions and mallocs of
+the clients (Disk, NativeAEA) were flat.<!-- src: Bytes/Sources/BytesAsync/Waiting.swift header comment ("Nothing is allocated per wait", "Until 2026-11-25 BytesAsync had its own `Continuation`: a `CheckedContinuation` in debug builds, an unchecked one in release"); LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)" bullet 1; NativeAEA/RESULTS.md "2026-11-25: buffer leases and the standard library's `Continuation`" table (mallocs 368 → 365, 434 → 435, 442 → 443; instructions equal) -->
 
 #### Technique 8: stack buffers, and allocations per entry
 
@@ -4702,21 +5783,27 @@ borrowed by the `RawSpan`s the checks and the codec take. The compiler gave the 
 The fix is to make each one a constant set exactly once on every path, which needs no box:
 
 ```swift
-// NativeAEA/SegmentStream.swift, the fixed form: constants, each set once on every path.
-let read: UnsafeRawBufferPointer
-if let mapping {
-    unsafe read = mapping.buffer(segment.fileOffset..<segment.fileOffset + segment.compressedSize)
+// BytesCompressionAsync's BlockReadingStage.decode (the shared decode engine, where NativeAEA's SegmentStream.decode
+// went), the fixed form: constants, each set once on every path.
+let stored: UnsafeRawBufferPointer
+if let mapped = unsafe storedBytes(of: job) {
+    unsafe stored = mapped
 } else {
     …
-    unsafe read = UnsafeRawBufferPointer(destination)
+    unsafe stored = UnsafeRawBufferPointer(target)
 }
-let stored: UnsafeRawBufferPointer
-if archive.isEncrypted { …; unsafe stored = UnsafeRawBufferPointer(target) } else { unsafe stored = read }
+let destination = unsafe job.isStored ? output : scratch
+let input: UnsafeRawBufferPointer
+if try unsafe prepare(job, stored: stored, into: destination) {
+    unsafe input = UnsafeRawBufferPointer(destination)
+} else {
+    unsafe input = stored
+}
 ```
-<!-- src: NativeAEA/Sources/NativeAEA/SegmentStream.swift lines 304–341 (the code and its comment: "a `var` here, assigned in branches and borrowed by the spans below, was boxed on the heap (one allocation per segment)"); NativeAEA/RESULTS.md "2026-11-22, evening: allocations in an extraction, traced" "What it found" bullet 1 ("A heap box per segment (185 of 189) in `SegmentStream.decode`: a 32-byte `swift_allocObject`") -->
+<!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelBlockDecoder.swift `BlockReadingStage.decode` lines 318–339 (the code and its comment: "`stored` and `input` are constants, each set once on every path: a `var` assigned in branches and borrowed later can be boxed on the heap (AGENTS.md)"); the earlier form lived in NativeAEA/Sources/NativeAEA/SegmentStream.swift (the source's old listing, lines 304–341, no longer exists there after the unification of the codec layers); NativeAEA/RESULTS.md "2026-11-22, evening: allocations in an extraction, traced" "What it found" bullet 1 ("A heap box per segment (185 of 189) in `SegmentStream.decode`: a 32-byte `swift_allocObject`") -->
 
-Instruments did not find it: its callers for allocations that are freed again are missing (Part I, ["Allocation
-gates"](#53-allocation-gates)). The LLDB breakpoints did, grouped by the first frame in the program's own code. The same
+Instruments did not find it: its callers for allocations that are freed again are missing ([FOUNDATIONS.md, "Allocation
+gates"](FOUNDATIONS.md#53-allocation-gates)). The LLDB breakpoints did, grouped by the first frame in the program's own code. The same
 trace found a second per-piece cost in Disk (two arrays for each large file piece whose first compressed chunk starts in the
 piece before; the bridge now holds its first part inline), and removing both took the extraction's malloc count from 822
 and 815 (two rounds) to 476 (−42%) with instructions unchanged at 401 G and peak memory the same (1,454 to 1,458 MB; M1
@@ -4726,8 +5813,48 @@ The whole process made 7,364 heap allocations; every one over 1 MB is a buffer m
 The same box was met again in HTTPBytes' QPACK decoder, in the literal field's decode: a name pointer assigned in
 branches and borrowed by a span, one allocation per literal field. The zero-malloc gate failed, and as constants set once on
 each path, static-table decoding of 401 requests went from 5.2 M to 2.5 M instructions (5,190 K to 2,505 K, −52%).
-Section 12 ([the QPACK part](#qpack-share-the-core-let-the-caller-hold-the-blocked-streams)) has the code.<!-- src: HTTPBytes/RESULTS.md QPACK "What moved the numbers" table (static: first version 5,190 K; "The literal step's name as lets set once per path" 2,505 K) and AGENTS.md "HTTPBytes as a whole" ("A var pointer assigned in branches and borrowed by a span is heap-boxed again (QPACK's literal decode: one allocation per field, 5.2 M → 2.5 M instructions as lets)"); HTTPBytes/Sources/HTTP3/QPACKDecoder.swift literal(...) -->
+Section 12 ([the QPACK part](#qpack-share-the-core-let-the-caller-hold-the-blocked-streams)) has the code. `QPACKDecoder.literal` carries the same comment
+today: "Constants set once on every path: a `var` assigned in branches and borrowed by a span was heap-boxed".<!-- src: HTTPBytes/RESULTS.md QPACK "What moved the numbers" table (static: first version 5,190 K; "The literal step's name as lets set once per path" 2,505 K) and AGENTS.md "HTTPBytes as a whole" ("A var pointer assigned in branches and borrowed by a span is heap-boxed again (QPACK's literal decode: one allocation per field, 5.2 M → 2.5 M instructions as lets)"); HTTPBytes/Sources/HTTP3/QPACKDecoder.swift literal(...) (line 640, comment at line 643) -->
 <!-- src: NativeAEA/RESULTS.md "2026-11-22, evening: allocations in an extraction, traced" "What it found" bullet 2 and the table (row "Extract: archived": "822, 815 → 476 (−42%)", "401 G, unchanged", "1,454 → 1,458 MB"; "7,364 heap allocations in the whole process"; "Every allocation over 1 MB is a buffer, made once"); Disk/RESULTS.md "2026-11-22, evening: bridges without allocations"; AGENTS.md "A local `var` pointer assigned in branches and borrowed by spans was heap-boxed" (the `Tools/calls` check) -->
+
+#### Technique 10: making a coder costs what it touches
+
+A coder made for one small stream paid for every page it allocated. `UniqueArray(repeating: 0, count:)` for windows,
+staging, and command lists that are written before they are read had zeroed megabytes the stream never reached (Brotli's
+4 MB window with a one-shot encoder, which never uses it) and filled 128 K `Int16`s one at a time. The fix is to allocate
+uninitialized (`UninitializedBuffer`, `StrideTable`), zero only what is read before it is written, and fill what must be
+zeroed a SIMD group at a time:<!-- src: LESSONS.md "Small inputs and making coders (2026-11-24, fix plan C)" bullet 2; BytesCompression/RESULTS.md "Making coders (C4)" intro -->
+
+| New coder per 64-byte stream (instructions) | Before | After | Change |
+|---|---:|---:|---:|
+| `BrotliEncoder` quality 1 | 816,128 | 75,072 | −90.8% |
+| `BrotliEncoder` quality 5 | 873,472 | 167,168 | −80.9% |
+| `DeflateEncoder` level 1 | 197,248 | 81,472 | −58.7% |
+| `LZMA2Decoder` (.xz whole) | 74,880 | 12,848 | −82.8% |
+| `XZDecoder` (streamed) | 76,608 | 11,088 | −85.5% |
+
+<!-- src: BytesCompression/RESULTS.md "Making coders (C4)" table "`New coder per 64 B stream` (instructions)" (rows BrotliEncoder quality 1 and 5, DeflateEncoder level 1, LZMA2Decoder (.xz whole), XZDecoder (streamed)) -->
+
+Profile construction before guessing: a probe package that makes a coder in a loop, under `Tools/profile`. Zeroing was
+bzip2's cost (7.8 MB), but Brotli's was computing a 704-entry table (79% of the time), DEFLATE's was building its fixed
+tables (over 90%), and LZRAVEN's was filling its model a `UInt16` at a time. A constant table is a literal, or built once
+in a lazy `static let` and copied in. Uninitialized memory needs a proof per region: bzip2's segment copy loaded the next
+page's link after a segment's last piece, a page that may not be full and so never linked, harmless while zeroed and a read
+of unwritten memory after. Test with `MallocPreScribble=1 MallocScribble=1` (fresh memory reads 0xAA; `MallocPreScribble`
+alone left fresh aligned allocations zero in a probe) and compare the output. And a clear the tests do not notice can still
+be the one that matters: DEFLATE's 3-byte heads are read only for inputs under 512 bytes, so leaving them uncleared passed
+every test until one encoded a short stream after a long one. Test resets with short streams after long ones.<!-- src: LESSONS.md "Making decoders, one-shot spellings, limits (2026-11-24, fix plan E1)" bullets 1, 3, 4; "Small inputs and making coders (2026-11-24, fix plan C)" bullets 2 and 6 -->
+
+#### Technique 11: memory given back is memory unmapped
+
+Freeing a large `malloc` block does not lower the process's footprint: a touched 96 MiB block, freed, stayed in
+`ri_phys_footprint` (four of them: 385 MB) after 1.5 s and after `malloc_zone_pressure_relief`, which released 0, because
+malloc keeps freed large blocks for reuse. `munmap` of an `mmap`ed block lowers it at once. So "drop the decoder" and "free
+the window" released nothing until BytesCompression mapped its allocations of 9 MiB or more (just above HTTP's windows,
+which are made per message and want malloc's reuse). `madvise` give-backs are no substitute: `MADV_FREE_REUSABLE` then
+`MADV_FREE_REUSE` cost about 220 µs per 8 MB (about 430 ns a 16 KiB page), and a block freed while reusable came back from
+malloc with its pages still reusable, so `RawStorage` does `REUSE` before every reuse. Measure footprint in an exit test
+(`#expect(processExitsWith: .success) { … }`), where parallel tests cannot move the number.<!-- src: LESSONS.md "Giving memory back, and positions past 2^32 (2026-11-25)" bullets 1, 3, 4 -->
 
 #### When not to
 
@@ -4741,13 +5868,43 @@ And the counting itself has a cost: allocation benchmarks are kept separate from
 #### What goes wrong
 
 A CPU runs ahead of the instruction it is certain about: it predicts each branch and starts the predicted side. A
-mispredict throws away that work, about a pipeline's worth of cycles (Part I, ["Branches, prediction, and mispredicts"](#15-branches-prediction-and-mispredicts)). A
+mispredict throws away that work, about a pipeline's worth of cycles ([FOUNDATIONS.md, "Branches, prediction, and mispredicts"](FOUNDATIONS.md#15-branches-prediction-and-mispredicts)). A
 branch on random-looking data is predicted right half the time. Separately, a dependency chain (each step needs the
-previous step's result; Part I, ["Latency, throughput, and dependency chains"](#12-latency-throughput-and-dependency-chains)) runs at the latency of one step per link,
+previous step's result; [FOUNDATIONS.md, "Latency, throughput, and dependency chains"](FOUNDATIONS.md#12-latency-throughput-and-dependency-chains)) runs at the latency of one step per link,
 however wide the CPU is. The two together decide the speed of entropy decoders (each decoded symbol decides how the next
 is read) and cipher rounds. `Tools/counters`' `bottlenecks` mode shows it: the share of cycles *discarded*
-(mispredictions), lost in the front end, or stalled in the back end.<!-- src: AGENTS.md "Tools/counters"; Part I section 1 for definitions -->
+(mispredictions), lost in the front end, or stalled in the back end.<!-- src: AGENTS.md "Tools/counters"; FOUNDATIONS.md section 1 for definitions -->
 For these loops, judge by cycles, not instructions.<!-- src: Bytes/Benchmarks/RESULTS-bzip2.md "What worked" first bullet ("judge this pass by cycles"); RESULTS-lz4-lzfse.md Lessons -->
+
+```mermaid
+flowchart TD
+    A["a loop is slow"] --> B["Tools/counters --mode bottlenecks"]
+    B --> C{"discarded share high?"}
+    C -- yes --> D["unpredictable branch: make the choice a mask or a select; or add unlikely to the other condition"]
+    C -- no --> E{"back end stalled?"}
+    E -- yes --> F["a load or a chain: find the stalled instruction with Tools/profile; shorten the chain"]
+    E -- no --> G{"retiring useful work, SIMD instructions near the pipes' limit?"}
+    G -- yes --> H["throughput bound: count every micro-op; fewer instructions, not shorter chains"]
+    G -- no --> I["front end: a call in the loop, or a loop too large"]
+```
+
+<!-- viz: opt-tech-a-instr-vs-time -->
+Instructions against time for changes in this section. Each change is two bars: the change in instructions (exact
+counts) and the change in time (or cycles, where marked). A bar to the left is a decrease. The sections' lesson is the
+gap: a loop bound by a chain or a branch does not follow its instruction count.
+
+| Change | Instructions | Time |
+|---|---|---|
+| LZMA matched-literal and tree steps, x-ray (M1 Max) | +9.8% | −4.0% |
+| NativeZip xz: Compression's stream to Bytes' decoder, 32 MB text (M1 Max) | +7.6% | −29% |
+| ChaCha20-Poly1305 stitched, 1 MB | −1.5% (8.77 M to 8.64 M) | −40% |
+| HTTP request heads: per-line scans to block masks, per byte (cycles) | +21% (2.62 to 3.18) | −33% (0.93 to 0.62) |
+| Base64 encoder: checked loads to typed spans, 4 MB | −56% (5.0 M to 2.2 M) | about 0% |
+| DEFLATE inflate, dickens: rewrite on locals (M1 Max) | −39.5% (129 M to 78 M) | 0% (11.0 ms) |
+| SHA's typed view, 1 MB (M1 Max) | −19% to −21% | about 0% |
+| GCM: shorter GHASH recurrence, seal 1 MB (M1 Max) | −7% | about 0% |
+<!-- /viz -->
+<!-- src: Bytes/Benchmarks/RESULTS.md "The second cleanup pass (2026-11-22, late, M1 Max; …)" `pass2` table (LZMA x-ray 1.46 → 1.61 G, +9.8%; 150 → 144 ms, −4.0%); NativeZipArchive/Benchmarks/RESULTS.md step17 (xz 1,257 M → 1,352 M, +7.6%; 207 → 148 ms, −29%); Bytes/Benchmarks/RESULTS.md "ChaCha20-Poly1305, stitched" (8.77 M → 8.64 M; 691–764 → 419–421 µs, −40%); HTTPBytes/RESULTS.md "The design, from three prototypes" table (2.62 → 3.18 instr/B, 0.93 → 0.62 cycles/B; computed ratios +21.4%, −33.3%); OPTIMIZATION-old.md "6." and Bytes/Benchmarks/RESULTS-base64.md (5.0 M → 2.2 M, computed −56%; throughput unchanged); Bytes/Benchmarks/RESULTS.md "Cleanups after the unification" (129 → 78 M, −39.5%; dickens 11.0 → 11.0 ms); LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" bullet 7 (SHA's 19–21% fewer instructions, flat 1 MB time; drawn at −20%; BytesCompression/RESULTS.md "2026-11-25, later: SHA's blocks as a typed view" rows SHA-1 1 MB 2,167 K → 1,756 K, 453 → 453 µs and SHA-256 1 MB 2,067 K → 1,641 K, 468 → 473 µs) and "Twelve AES chains, …" bullet 3 (7% of instructions, no time) -->
 
 #### The LZMA range coder: a bit from the borrow
 
@@ -4763,11 +5920,12 @@ into a branch, so every literal bit was a coin-flip branch.<!-- src: Bytes/Bench
 let difference = UInt64(code) &- UInt64(bound)
 symbol = symbol &<< 1 | (Int(truncatingIfNeeded: difference &>> 63) ^ 1)   // append the bit: 1 when code >= bound
 ```
-<!-- src: AGENTS.md "LZMA decoding (the decoder agent)"; Bytes/Sources/BytesCompression/LZMACore.swift step (line 190) and matchedStep (line 269) -->
+<!-- src: AGENTS.md "LZMA decoding (the decoder agent)"; Bytes/Sources/BytesCompression/LZMACore.swift step (line 190), the `difference` at line 193 and the bit at line 417 -->
 
 The steps and their effect, in cycles per output byte on three Apple segments (seg0 / seg60 / seg255), against Compression
 at 44.9 / 11.3 / 30.9:<!-- src: Bytes/Benchmarks/RESULTS.md LZMA table -->
 
+<!-- viz: opt-tech-a-lzma-steps -->
 | Step | seg0 / seg60 / seg255 cycles per byte |
 |---|---|
 | First version (the reference's structure) | 60.8 / 13.3 / 36.7 |
@@ -4779,6 +5937,7 @@ at 44.9 / 11.3 / 30.9:<!-- src: Bytes/Benchmarks/RESULTS.md LZMA table -->
 | Normalization deferred into the next bit | 37.6 / 10.3 / 28.0 |
 | Children loaded ahead in every tree | 36.7 / 9.4 / 25.8 |
 | Literal and matched-literal trees written out | 36.1 / 9.3 / 25.3 |
+<!-- /viz -->
 <!-- src: Bytes/Benchmarks/RESULTS.md LZMA "How it got there" table -->
 
 Instructions *rose* (93.5 to 99.7 per byte on seg0, with a peak of 119.5 along the way) while cycles fell, because the
@@ -4787,6 +5946,22 @@ compare, select) went from about 11 cycles to about 6. The load is off the chain
 `UInt16`s, one 32-bit load) are loaded while the parent bit decodes; the normalization compare is one `cmp` against a
 register; and the normalization shift is chosen alongside it. Normalization stays a branch: it predicts well, and every
 branchless form measured 2–10% slower.<!-- src: Bytes/Benchmarks/RESULTS.md LZMA "How it got there" last paragraph; AGENTS.md "The normalization branch predicts well" -->
+
+<!-- viz: opt-tech-a-range-chain -->
+One tree bit, as a chain. Before, the next bit's probability load waits behind the current bit's multiply, compare, and
+select (about 11 cycles from one bit to the next). After, both candidate children are loaded while the parent bit
+decodes, so the next bit's load is already done when the select picks its result (about 6 cycles). The totals are the
+measured ones; the split into stages in the picture is schematic.
+
+| Stage | Before | After |
+|---|---|---|
+| Pick the probability | on the chain (a load after the select) | off the chain (both children loaded ahead) |
+| Multiply: `bound = (range >> 11) * p` | on the chain | on the chain |
+| Compare: `code` against `bound` | on the chain | on the chain |
+| Select: next range, code, node | on the chain | on the chain, feeding the next bit directly |
+| Chain per bit | about 11 cycles | about 6 cycles |
+<!-- /viz -->
+
 The final decoder is faster than both references on every input: 1.11–1.29x Compression and 1.22–1.68x liblzma 5.8.4
 (about 200 MB/s on Xcode's segments, which were the use case).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "LZMA decode -6 {dickens, mozilla, samba, x-ray, xml}" and "LZMA decode Apple seg{0, 60, 255}", Bytes against Compression (1.112 seg60 to 1.290 x-ray) and liblzma (1.218 seg60 to 1.683 xml); the 200 MB/s is from Bytes/Benchmarks/RESULTS.md LZMA "Results" and is not in the new run -->
 
@@ -4879,6 +6054,22 @@ segments are copied out in cycle order. Instructions went *up* (lane bookkeeping
 cycles a byte for one walk, 37 for two (walking from both ends), and 22 for 16 segment lanes. The decoder reaches 164–526
 MB/s on the Silesia files against libbzip2's 50–94, 3.2–5.6x faster (2.1–5.6x with the small JSON inputs), with 0 mallocs.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "BZip2 decode -9 {dickens, mozilla, samba, x-ray, xml, JSON}: Bytes / libbz2" (MB/s = Silesia file bytes over wallClock; ratios 3.245 x-ray to 5.586 xml; 2.122 for JSON 1.6 KB); the cycles a byte are from Bytes/Benchmarks/RESULTS-bzip2.md "What worked" first bullet, design "The walk", and "Final" table -->
 
+<!-- viz: opt-tech-a-bwt-chains -->
+Following a table is a chain of dependent loads (each address is the previous load's result), so one walk pays the
+table's latency for every byte, about 30 cycles. Several independent walks overlap those waits. The probe, on a
+900,000-entry table:
+
+| Independent chains | ns per step |
+|---|---|
+| 1 | 7.6 |
+| 8 | 2.0 |
+| 16 | 1.1 |
+| 24 | 0.8 |
+| 32 | 0.8 |
+
+On dickens, cycles per output byte: 46 with one walk, 37 with two, 22 with 16 segment lanes.
+<!-- /viz -->
+
 Three more bzip2 changes shortened chains. Loading the refill's 8-byte word one symbol ahead took dickens −15%: the refill
 address depends on the bits consumed, so a load per symbol sat in the chain from one code's length to the next code's
 lookup, about 15 cycles a symbol. Counting bytes inside the symbol loop, instead of in a separate pass over the runs, took
@@ -4911,6 +6102,19 @@ ChaCha20.seal(&message, key: key, counter: 1, nonce: nonce, mac: &mac)
 ```
 <!-- src: OPTIMIZATION-old.md "ChaCha20-Poly1305" -->
 
+<!-- viz: opt-tech-a-chacha-stitch -->
+Two passes against one, for the execution units. In two passes the vector pipes are busy during ChaCha20 and the
+integer multiplier is idle; then the multiplier runs Poly1305's chain alone while the vector pipes are idle. Stitched,
+each batch's Poly1305 blocks run on the multiplier while the next batch's ChaCha20 rounds run on the vector pipes. The
+picture is schematic (not to scale); the measured totals are 691–764 µs for two passes and 419–421 µs stitched, on 1 MB,
+with 8.77 M and 8.64 M instructions.
+
+| | Vector pipes | Integer multiplier |
+|---|---|---|
+| ChaCha20 pass, then Poly1305 pass | busy, then idle | idle, then busy |
+| Stitched | busy throughout | busy throughout (Poly1305 blocks of the previous batch) |
+<!-- /viz -->
+
 Stitching saves time and leaves instructions almost unchanged: 1 MB is 8.77 M instructions before and 8.64 M after, and the
 time falls 40% (691–764 to 419–421 µs, 1.52 to 2.50 GB/s) because the multiplier works during cycles it otherwise waits
 through. Instruction counts alone would have called it a failure. The loop is the old 264-instruction double round plus 127
@@ -4921,6 +6125,24 @@ runs in ChaCha20's shadow for free.<!-- src: OPTIMIZATION-old.md "Why Poly1305 i
 Against CryptoKit's `ChaChaPoly` (which allocates per call, which dominates short messages), Bytes seals 1 MB in 420 µs
 against 1,240 (2.95x).<!-- src: Bytes/Benchmarks/RESULTS.md "crypto in Swift" table -->
 
+**More chains, and counting every micro-op (2026-11-27, M1 Max).** The same lesson applied to AES counter mode. A fused
+`aese`/`aesmc` round has 3 cycles of latency and the core issues 4 a cycle, so eight chains left the units waiting
+(AES-128 at about 33 cycles per 128 bytes, its chains' bound). Twelve chains took AES-128-CTR on 1 MB from 85 to 70 µs
+(−18%) and AES-256 from 120 to 90 µs (−25%), not the 1.5x that counting the rounds alone predicts: once the chains do not
+bind, the counter, the last round, and the final XOR (about 12.5 vector micro-ops a block besides the rounds) do. Count every
+vector micro-op, not only the bound you are attacking. `aese` and `aesmc` fuse into one slot: 152 of them ran in 33 cycles.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight; …" table and paragraph ("The gain is the review's estimate, not the notes' 1.5x: about 12.5 vector µops a block besides the AES rounds bind once the chains don't"); Bytes/Sources/BytesCrypto/AES.swift `counterModeBatches12` comment; LESSONS.md "Twelve AES chains, …" bullet 1 -->
+
+The loop beside it was not waiting on a chain at all. AES-GCM's stitched loops run about 65 cycles for a 128-byte group
+against 32 for the AES chains, which looks like a chain and is not: they retire useful work in 67% of slots at 2.30 SIMD
+instructions a cycle (CTR's 12-block loop: 2.64). Shortening the GHASH recurrence (adding `y·H⁸` last and keeping the
+reduction in vector registers) cut 6 to 8% of instructions and moved no time (seal 1 MB 168–172 µs either way). Measure
+`Tools/counters --mode bottlenecks` and `simd_fp_unit_instructions` before restructuring for latency.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR …" paragraph "AES-GCM's stitched loops: not changed"; LESSONS.md "Twelve AES chains, …" bullet 3 -->
+
+The same mistake of assuming a pipe-bound estimate settles the question ran the other way for CRC-32's fold. "More
+accumulators cannot help" was wrong: eight ran at 90% of the vector bound and twelve at about 98% (1 MB: 18.17 to 16.04 and
+16.33 µs, −11%, level with libdeflate's 16.0–16.3, which also uses twelve). A pipe-bound estimate is not a reason to skip the
+measurement.<!-- src: LESSONS.md "Patterns from registers, complemented tables, and one more fold lane (2026-11-27, later)" bullet 5; Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …" "CRC-32's fold" paragraph -->
+
 #### And the opposite: a chain that should not be vectorized
 
 scrypt with p = 1 is one dependent chain end to end: every Salsa20/8 starts from the previous one's output, and within it
@@ -4928,6 +6150,8 @@ the 32 quarter-round steps form one chain. A `SIMD4<UInt32>` implementation of S
 `vector128` code (176 instructions per block, no lane moves) and ran 3x slower than 16 scalar words in general registers
 (16.5 ms against 49.2 ms for N = 2¹⁴, r = 8). Each vector step is four dependent instructions of 2–3 cycles; the scalar
 step is `add` plus `eor ..., ror #k`, two. Threads supply the independent work when p > 1 (4.1x on four lanes).<!-- src: Bytes/Benchmarks/RESULTS-scrypt-x509.md "Salsa20/8: scalar beats vector here" and "Against OpenSSL" -->
+XXH32 is the same shape in a checksum: four scalar chains beat one `SIMD4` (2.34 to 1.48 ms per 10 MB), because a `SIMD4`
+of lanes is one dependent chain.<!-- src: LESSONS.md "Streaming block formats, `.Z`, and XXH32 (2026-11-27)" bullet 5 -->
 
 #### Short scans mispredict: fewer instructions, more cycles
 
@@ -4936,7 +6160,7 @@ instructions than one that classifies 64-byte blocks into masks and walks them w
 HTTP request heads (580 bytes each; lines of 15 to 40 bytes) the per-line scans ran 2.62 instructions a byte at 0.93
 cycles; the block masks 3.18 at 0.62. A short scan's exit lands somewhere different on every line, so the exit branch
 mispredicts, and a mispredict costs more cycles than the instructions it saves; the mask walk replaces those exits with a
-`ctz` of a value computed without branching (the structural index, [section 7 of Part II](#byteblock-64-bytes-tested-into-one-mask)).<!-- src: HTTPBytes/RESULTS.md "The design, from three prototypes" table (A 2.62 instr/B, 0.93 cycles/B; B 3.18, 0.62) and "A runs fewer instructions and more cycles: its many short scans (header lines are 15–40 bytes) mispredict" -->
+`ctz` of a value computed without branching (the structural index, [section 7 of Part I](#byteblock-64-bytes-tested-into-one-mask)).<!-- src: HTTPBytes/RESULTS.md "The design, from three prototypes" table (A 2.62 instr/B, 0.93 cycles/B; B 3.18, 0.62) and "A runs fewer instructions and more cycles: its many short scans (header lines are 15–40 bytes) mispredict" -->
 
 The same shape recurred twice more in that parser. Packing a block's mask with `ld4` and shift-right-inserts (5 instructions,
 cursed-http's choice) took 5% fewer instructions than four plain loads and pairwise adds, and 5 to 16% more cycles: the
@@ -4969,13 +6193,30 @@ Validity is unpredictable where many table entries are outside the window: small
 tables to a known content size) and the HTTP window on large files. The rule is the section's first one again: a branch on data the CPU cannot predict costs more than the loads it skips, and the compiler cannot know
 which of your conditions is the unpredictable one. Say so with `unlikely` on the other, then read the assembly.
 
+The 2026-11-25 pass took this one step further for `dfast`, the double-hash level, where about 40% of cycles on dickens at
+level 3 were discarded and 70% of the mispredictions were the match tests themselves. The next position's long and short
+candidates are fetched a position ahead, and an invalid candidate is coded as the complement of the position's bytes
+(`csinv`, no flag), so each test is one compare with nothing to branch on before it; LLVM split a separate `valid` flag
+back into `cset`/`tbnz` branches. Only the candidate that misses is worth fetching early: fetching the long one ahead pays
+for itself (its table misses on large inputs), and fetching the short one ahead too cost 1.5 to 2% instructions for nothing.
+Dickens at level 3 went from +3% to −1% against libzstd.<!-- src: BytesCompression/Benchmarks/RESULTS-zstd-encoder.md "How it got there (each step measured in the harness, frames unchanged)" steps 5 and 6; LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle (2026-11-25)" bullets 5 and 13 -->
+
+#### Measure branchy code on varied input
+
+A branch predictor can memorize a small input. Compressing one 4–64 KB body over and over lets the M1's predictor learn
+its match outcomes across calls, and how well depends on the loop's branch layout, not on its work: repeated bodies
+showed the Zstandard encoder 7–16% behind libzstd at level 3 with instructions at parity (all of it discarded work). A different body each call (consecutive slices of the same file, the same
+sequence for both sides) cost both encoders about 30% more cycles and put the gap at −2.3% to +0.7%. Measure codecs on
+varied inputs (the harness's `enc bodies` rows), and suspect memorization when a small repeated input's mispredictions do not
+match a larger one's.<!-- src: BytesCompression/Benchmarks/RESULTS-zstd-encoder.md "Repeated bodies mislead" paragraph (dickens 16 KB level 3 +10% repeated, +0.1% varied; "about 30% more cycles"); LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle (2026-11-25)" bullet "Compressing one input over and over lets the branch predictor learn it" -->
+
 #### CRC braids and folds
 
 Fewer instructions could not shorten the table CRC's chain (slicing-by-8: each lookup feeds the next), but more chains
 could. zlib's braided CRC runs five independent CRCs and combines them at the end, which made the loop bound by loads
 instead of latency, 3.6x faster at 256 KB. It is what CPUs without `pmull` use: 8.3x slower than folding, down from 30x.
-The hardware version's eight independent 16-byte accumulators overlap the multiplies' latencies the same way. Part II
-(["CRC-32: three implementations"](#crc-32-three-implementations)) describes all three.<!-- src: OPTIMIZATION-old.md "CRC-32: 1.7–2.3x zlib" second and third bullets -->
+The hardware version's independent 16-byte accumulators overlap the multiplies' latencies the same way (eight at first, twelve since 2026-11-27, as above). Part I
+(["CRC-32: three implementations"](#crc-32-three-implementations)) describes all three.<!-- src: OPTIMIZATION-old.md "CRC-32: 1.7–2.3x zlib" second and third bullets; Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …" "CRC-32's fold" paragraph -->
 
 #### When not to
 
@@ -4987,12 +6228,33 @@ the cycles went) and `Tools/profile --keep` with the samples mapped to addresses
 
 The earlier sections are general; this one covers what each codec needed that was specific to its format. Times are p50 on
 the M3 Ultra from the cited baselines; "libdeflate", "zlib", "libzstd", and so on are the reference libraries run in the
-same benchmark process.
+same benchmark process. Each codec below starts with its decode pipeline as a diagram: the stages the bytes pass through,
+and the ones where the optimization work went. Two figures apply to several codecs: how a back-reference is copied
+(under DEFLATE), and how one Huffman or FSE decode step works (under Zstandard).
 
 #### DEFLATE (RFC 1951) and gzip/zlib
 
+```mermaid
+flowchart LR
+    A["input bytes"] --> B["BitBuffer refill: one 8-byte load"]
+    B --> C{"block type"}
+    C -->|stored| D["copy bytes"]
+    C -->|"fixed or dynamic"| E["build HuffmanTable"]
+    E --> F["decode symbol"]
+    F -->|literal| G["write byte"]
+    F -->|"length and distance"| H["decode distance"]
+    H --> I["copy match from the output"]
+    G --> B
+    I --> B
+    D --> B
+    G --> J["AlignedBytesWriter"]
+    I --> J
+```
+
 **Decoder.** Built on `BitBuffer`, `HuffmanTable`, and `AlignedBytesWriter`, with zero allocations; inflating Main.js
-(3.8 MB) takes 1,935 µs against libdeflate's 1,735 and zlib's 2,183 (Apple's Compression: 3,551). In order of payoff:<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Inflate Main.js (3.8 MB): Bytes / libdeflate / zlib / Apple Compression" 1,935,359 / 1,734,655 / 2,183,167 / 3,551,231 ns; OPTIMIZATION-old.md "DEFLATE: from 2x slower than zlib to faster" -->
+(3.8 MB) takes 1,935 µs against libdeflate's 1,735 and zlib's 2,183 (Apple's Compression: 3,551):<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Inflate Main.js (3.8 MB): Bytes / libdeflate / zlib / Apple Compression" 1,935,359 / 1,734,655 / 2,183,167 / 3,551,231 ns; OPTIMIZATION-old.md "DEFLATE: from 2x slower than zlib to faster" -->
+
+In order of payoff:
 
 1. Inlining and small functions with local state (sections [1](#1-keep-hot-state-in-registers) and [5](#5-inlining-and-specialization)).
 2. **A register-only refill.** The slow refill, used near the end of the input, took the buffer's fields `inout`, which
@@ -5015,14 +6277,47 @@ same benchmark process.
 5. **Copies that may overrun.** Back-references copy 16 bytes at a time and may write up to 32 bytes past their end; this
    loop runs only while 32 spare bytes remain in the output. Back-references at distances under 8 overlap their own
    output; they become a run of the last `distance` bytes (one load, then 16-byte stores, as libdeflate does), in a
-   separate static function ([section 5](#5-inlining-and-specialization)).<!-- src: OPTIMIZATION-old.md DEFLATE item 5; Bytes/Benchmarks/RESULTS.md "Follow-ups: short-distance back-references"; AGENTS.md "Rare paths stay out of line" -->
+   separate static function ([section 5](#5-inlining-and-specialization)). Since 2026-11-27 distances 1 to 15 take one
+   path built from registers, described after this list.<!-- src: OPTIMIZATION-old.md DEFLATE item 5; Bytes/Benchmarks/RESULTS.md "Follow-ups: short-distance back-references"; AGENTS.md "Rare paths stay out of line"; Bytes/Benchmarks/RESULTS.md "2026-11-27, later: short back-references from registers" -->
 6. **Named fields in the table entries.** The decode loop went from 246 to 236 instructions, and NativeZip's inflate plus
    CRC ran 2.5–2.8% fewer instructions.<!-- src: OPTIMIZATION-old.md DEFLATE item 6 -->
 7. **A fast loop on locals, bounded once per round** (2026-11-22, M1 Max). libdeflate's decode loop, rewritten in Swift:
    the input and output positions and the bit buffer in locals, unchecked refills, stores, and its own match copy, table
    entries whose flags decide with one `tbnz`, and every bound proven once per round in the comments instead of checked
-   per symbol ([Part III, section 2](#a-limit-per-round-instead-of-a-check-per-symbol) has the technique). It cut instructions
+   per symbol ([Part II, section 2](#a-limit-per-round-instead-of-a-check-per-symbol) has the technique). It cut instructions
    by 36–40% on the Silesia files (dickens 129 M to 78 M), below libdeflate's, but time by only 5–9%.<!-- src: Bytes/Benchmarks/RESULTS.md "Cleanups after the unification (2026-11-22, M1 Max; …)" table row "Inflate dickens / samba / x-ray / xml" (−35.8 to −39.5%; time "dickens 11.0 → 11.0 ms; others −5 to −9%") -->
+
+**A short back-reference is a pattern, not a copy** (2026-11-27, M1 Max). A match at distance *d* under 16 asks for the
+last *d* bytes of the output repeated, and the old paths copied it from bytes the previous store had just written: a
+variable-width load after a store the load cannot forward from, or a chain of 8-byte loads. `copyShortMatch(distance:count:in:at:)`
+makes the pattern in registers instead. It loads the 16 bytes before the destination once, builds two 16-byte vectors with
+`tbl` (pattern byte *i* is loaded byte (16 − *d*) + *i* % *d*, from phase 0 and from byte 16, indices from a 480-byte
+table), and stores both: up to 32 bytes with no branch on the length. A longer copy stores the first register again at a
+stride of 16 − 16 % *d*, from 32 − 32 % *d*, which is a multiple of *d*, so nothing more is loaded and no store waits on the one before it.
+
+<!-- viz: opt-tech-b-lz77-copy -->
+For distance 3 and a 20-byte match over the history `a` to `p`: the byte loop writes `n o p n o p …` one byte at a time,
+each from a byte written three steps earlier. The register form loads `a` to `p` once, picks bytes 13, 14, 15, 13, 14, 15, …
+(index (16 − 3) + *i* % 3) into the first vector and bytes 14, 15, 13, … (index (16 − 3) + (16 + *i*) % 3) into the
+second, and stores them side by side.
+<!-- /viz -->
+
+| Row | Before | After |
+|---|---|---|
+| Back-references, distance 1, 3–32 B / 3–258 B | 42.2 / 2.92 µs | 12.5 / 3.00 µs |
+| Back-references, distances 2–7, 3–32 B / 3–258 B | 27.4–34.0 / 4.6–5.5 µs | 12.5–12.8 / 2.9–3.1 µs |
+| Back-references, distance 8, 3–32 B / 3–258 B | 15.9 / 12.25 µs | 12.5 / 2.92 µs |
+| Inflate x-ray / samba (8.1 / 20.6 MB) | 18.19 / 15.22 ms | 17.73 / 15.08 ms (−2.6% / −1.0%; instructions −3.3% / −1.0%) |
+| Inflate dickens, Main.js | | flat |
+| Brotli decode quality 5, four corpora | | −0.9 to +0.6% (instructions +0.3 to +1.0%) |
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: short back-references from registers, Base64's complemented window, CRC-32 with 12 lanes (M1 Max)" "Short back-references" table (minimums from each baseline's histogram, old and new run alternately on an idle machine); LESSONS.md "Patterns from registers, complemented tables, and one more fold lane (2026-11-27, later)" first bullet; Bytes/Sources/Bytes/BytesWriter.swift `copyShortMatch(distance:count:in:at:)` and `_shortMatchIndices` doc comments -->
+
+libdeflate's rows, the control, moved ±0.7% between the same runs. The decoders gain only where short distances are common
+(binary data); text barely uses them. The earlier note blamed store forwarding for the old paths' cost; the instruction
+counts (3x a distance-8 copy for distances 2 to 7) said it was the path itself. It also mattered which API the loop
+called: DEFLATE's fast loop has its own copy and never reached the overrunning API the plan targeted, so the fast loop calls
+`copyShortMatch` directly, and the overrunning copy's exact fallback moved out of line, taking values (inlined, it had grown Brotli's loop by 1.4% in
+instructions, and 1.0% out of line).<!-- src: Bytes/Benchmarks/RESULTS.md same section ("libdeflate's rows, the control, moved ±0.7%"; "The decoders gain only where short distances are common"; "the overrunning copy's exact fallback moved out of line (inlined, it grew Brotli's loop)"); LESSONS.md same section bullets 1 and 2 ("The note blamed store forwarding; the instruction counts (3x a distance-8 copy) said the path"; "Brotli +1.4% instructions → +1.0%"; "DEFLATE's fast loop had its own copy and never reached the overrunning API the plan targeted") -->
 
 **Deflate64 and decoding into the caller's buffers.** `DeflateDecoder(variant: .deflate64)` decodes PKWARE's Deflate64
 (zip method 9): a 64 KB window, length symbol 285 as base 3 with 16 extra bits (matches of 3 to 65,538 bytes, where
@@ -5039,7 +6334,7 @@ no 258-byte match, so it decodes the same either way and proves the method's plu
 
 `decompress(_:into:historyCount:)` decodes after `historyCount` bytes of history in the *caller's* buffer: the decoder keeps
 no window of its own, and the caller moves the last window's worth of output to the front of the next buffer between calls
-(Part II, ["One shot, streaming, and parallel"](#one-shot-streaming-and-parallel)). NativeZip decodes an entry into two 1 MB
+(Part I, ["One shot, streaming, and parallel"](#one-shot-streaming-and-parallel)). NativeZip decodes an entry into two 1 MB
 buffers this way (a large entry writes one while the other is decoded into), with no copy out of a window.
 <!-- src: NativeZipArchive/Benchmarks/RESULTS.md step17 first bullet ("`DeflateDecoder(variant:)` and its new `decompress(_:into:historyCount:)`, which decodes straight into ZipDecoder's two buffers after the history copied to their front") -->
 
@@ -5076,10 +6371,46 @@ compiles.<!-- src: OPTIMIZATION-old.md "Compression" item 6; AGENTS.md "Reused s
 
 #### Brotli (RFC 7932)
 
-Brotli adds a static dictionary, context modeling, and several encoder quality levels. Results (one run): quality 1 on
-x-ray, 22,000 µs against Google's 28,000; quality 5 on Main.js, 35,000 against 32,000; quality 9 on dickens, 330,000
-against 545,000; decoding quality-11 streams of Main.js, 3,912 against Google's 3,836 and Apple's 3,875. Output is within
-3–6% of Google's size at quality 5 (7% at 9, without context modeling).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Brotli encode q1 x-ray (8.1 MB): Bytes / Google" 22,315,007 / 28,114,943 ns, "Brotli encode q5 Main.js (3.8 MB)" 34,537,471 / 32,145,407, "Brotli encode q9 dickens (9.7 MB)" 330,301,439 / 544,735,231, "Brotli decode q11 Main.js (3.8 MB): Bytes / Google / Apple Compression" 3,911,679 / 3,835,903 / 3,874,815; the output sizes are from OPTIMIZATION-old.md Compression table and prose -->
+```mermaid
+flowchart LR
+    A["meta-block header"] --> B["Huffman codes and context map"]
+    B --> C["insert-and-copy command"]
+    C --> D["literals, context-selected code"]
+    C --> E["distance: last distances, ring, or new"]
+    E --> F{"inside the window?"}
+    F -->|yes| G["copy match from the output"]
+    F -->|no| H["static dictionary word"]
+    D --> I["output"]
+    G --> I
+    H --> I
+    I --> C
+```
+
+Brotli adds a static dictionary, context modeling, and several encoder quality levels. Results (one run, µs):
+
+| Row | Bytes | Google | Apple Compression |
+|---|---|---|---|
+| Encode quality 1, x-ray | 22,000 | 28,000 | |
+| Encode quality 5, Main.js | 35,000 | 32,000 | |
+| Encode quality 9, dickens | 330,000 | 545,000 | |
+| Decode quality 11, Main.js | 3,912 | 3,836 | 3,875 |
+
+Output is within 3–6% of Google's size at quality 5 (7% at 9, without context modeling).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Brotli encode q1 x-ray (8.1 MB): Bytes / Google" 22,315,007 / 28,114,943 ns, "Brotli encode q5 Main.js (3.8 MB)" 34,537,471 / 32,145,407, "Brotli encode q9 dickens (9.7 MB)" 330,301,439 / 544,735,231, "Brotli decode q11 Main.js (3.8 MB): Bytes / Google / Apple Compression" 3,911,679 / 3,835,903 / 3,874,815; the output sizes are from OPTIMIZATION-old.md Compression table and prose -->
+
+The same rows, with DEFLATE's decode and encode beside them, as bars:
+
+<!-- viz: opt-tech-b-deflate-bars -->
+| Row (M3 Ultra, p50, µs) | Bytes | Reference | Other |
+|---|---|---|---|
+| Inflate Main.js | 1,935 | libdeflate 1,735 | zlib 2,183, Apple 3,551 |
+| Deflate level 1, Main.js | 8,954 | libdeflate 8,241 | zlib 16,638 |
+| Deflate level 9, Main.js | 56,197 | libdeflate 58,917 | zlib 80,871 |
+| Brotli encode quality 1, x-ray | 22,315 | Google 28,115 | |
+| Brotli encode quality 9, dickens | 330,301 | Google 544,735 | |
+| Brotli decode quality 11, Main.js | 3,912 | Google 3,836 | Apple 3,875 |
+<!-- /viz -->
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Inflate Main.js (3.8 MB)", "Deflate 1 / 9 Main.js (3.8 MB): Bytes / libdeflate / zlib" 8,953,855 / 8,241,151 / 16,637,951 and 56,197,119 / 58,916,863 / 80,871,423 ns (the figure's DEFLATE bars), and the Brotli rows above -->
+
 
 - **Decoder state in locals.** Brotli's bit buffer was passed `inout` to a function that was not inlined, so it lived in
   memory for the whole decode loop (and its bit order was tested at run time). Copied into locals, passed by value, and
@@ -5110,14 +6441,40 @@ against 545,000; decoding quality-11 streams of Main.js, 3,912 against Google's 
 streams and single- or double-symbol tables; predefined, RLE, FSE, and repeat sequence tables; skippable and concatenated
 frames; and XXH64 content checksums, verified. In one call (`decompressAll`) the output is the history, so there is no
 window and no copy.<!-- src: OPTIMIZATION-old.md "Zstandard: faster than libzstd" first paragraph -->
+
+```mermaid
+flowchart LR
+    A["frame header: window, content size"] --> B["block header: raw, RLE, or compressed"]
+    B -->|compressed| C["literals section: Huffman, 1 or 4 streams"]
+    B -->|compressed| D["sequences section: FSE tables"]
+    C --> E["literal bytes"]
+    D --> F["decode a sequence: 3 FSE states"]
+    F --> G["copy literals, then the match"]
+    E --> G
+    G --> H["output (it is the history)"]
+    H --> I["XXH64 content checksum"]
+```
+
+<!-- viz: opt-tech-b-entropy-step -->
+The two table decoders in the pipeline, with a worked step each. **Huffman:** the code `a` = 0, `b` = 10, `c` = 110, `d` = 1110,
+`e` = 1111 is decoded through a 16-entry table indexed by the next 4 bits; `a` fills 8 slots, `b` 4, `c` 2, `d` and `e` one
+each, so peeking `1001` lands in a `b` slot and consumes 2 bits. **FSE:** a table of 32 states with symbol counts A 14,
+B 9, C 5, D 4 is spread with step 23; each state holds a symbol, a bit count, and a base. From state *s* the decoder emits
+the symbol, reads that many bits, and moves to base + bits. Zstandard's literal lengths, offsets, and match lengths each
+keep one such state; LZFSE does the same for its literals and its three value streams.
+<!-- /viz -->
+<!-- src: RFC 8878 section 4.1.1 (the FSE decoding table: spread step (size >> 1) + (size >> 3) + 3, a bit count of log − highbit(state), a baseline of (state << bits) − size); the Huffman table is the DEFLATE item 3 idea of a short code filling many slots; the example codes and counts are this document's, computed by the figure -->
+
 Against libzstd 1.5.7 with a reused context, on one thread (baseline `m3-final`, an idle machine; instructions per byte are exact):<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final) -->
 
+<!-- viz: opt-tech-b-zstd-bars -->
 | Silesia file, level | Bytes MB/s | libzstd MB/s | Speed-up | Bytes / libzstd instr per byte |
 |---|---|---|---|---|
 | dickens, 3 | 1,606 | 1,164 | 1.38x | 13.45 / 14.90 |
 | mozilla, 1 | 1,706 | 1,372 | 1.24x | 8.47 / 9.40 |
 | x-ray, 1 | 1,496 | 1,327 | 1.13x | 7.84 / 10.02 |
 | xml, 19 | 3,872 | 3,150 | 1.23x | 4.09 / 4.50 |
+<!-- /viz -->
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Zstd decode L3 dickens (9.7 MB)", "L1 mozilla (48.8 MB)", "L1 x-ray (8.1 MB)", "L19 xml (5.1 MB)", Bytes against libzstd; MB/s = Silesia file bytes (10,192,446; 51,220,480; 8,474,240; 5,345,280) over wallClock; instructions over the same bytes (rows selected, as in OPTIMIZATION-old.md Zstd table) -->
 
 Every Silesia file at levels 1, 3, and 19 is faster, 1.13–1.50x in one call, with 8–22% fewer instructions per byte; all 20
@@ -5142,6 +6499,19 @@ frame byte for byte: on all 12 Silesia files and 5 web files at levels 1 to 4 an
 bodies, at block boundaries, and with and without checksums. The numbers in this subsection are from the M1 Max, measured
 while other agents were building (load average 8 to 13): cycles and instructions are the numbers to trust, wall times are
 not.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md header ("2026-11-23, M1 Max … load average 8–13: cycles and instructions are the numbers to trust, wall times are under load") and "What it is" (levels 1–4, fast and dfast, block pre-splitter, entropy decisions, ported decision for decision; "libzstd's frame, byte for byte: every Silesia file, the web assets, 1–64 KB bodies, block boundaries, and the decoder tests' samples, at every level, with and without checksums"); Bytes/Benchmarks/RESULTS.md "2026-11-23, Zstandard encoding" (the whole corpus); Bytes/Sources/BytesCompression/ZstdMatchFinder.swift (dfast's `longMatch` and `shortCandidate` lookups) -->
+
+```mermaid
+flowchart LR
+    A["input block"] --> B["pre-splitter: where to cut blocks"]
+    B --> C["match finder: fast (levels 1-2) or dfast (3-4)"]
+    C --> D["sequences and literals"]
+    D --> E["histograms: four interleaved count tables"]
+    E --> F["table selection: predefined, RLE, FSE, or repeat"]
+    F --> G["Huffman writer for literals, FSE writer for sequences"]
+    G --> H{"smaller than the input?"}
+    H -->|yes| I["compressed block"]
+    H -->|no| J["raw or RLE block"]
+```
 
 ```swift
 var encoder = ZstdEncoder(level: 3, windowLog: ZstdEncoder.Parameters.httpWindowLog, checksum: false)
@@ -5190,7 +6560,8 @@ libzstd re-checks and resets its context's parameters on every `ZSTD_compress2`.
 are 4 to 10% below libzstd's (dickens −4.3%, mozilla −9.9%, x-ray −9.2%). The row where the encoder is clearly behind is incompressible
 input: 1 MB of random bytes at level 3 takes 1,961,000 instructions against libzstd's 1,622,000 (+21%) and 140 µs against 122 (+15%,
 under load), because every block is stored raw and copied into a staging buffer and then out, where libzstd copies once into the
-destination. Writing blocks straight into the caller's buffer is not done.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Targets" (−14% to +5.4%; instructions +7.5 to +11%), "HTTP bodies" paragraph ("Below about 2 KB the per-frame work dominates, and ours is 8–14% cheaper (libzstd re-checks and resets its context's parameters on every ZSTD_compress2)"), "Streamed" table (dickens −4.3%, mozilla −9.9%, x-ray −9.2%; "−4 to −10%" in Bytes/Benchmarks/RESULTS.md), "In the suite" row "L3 random (1.0 MB): raw blocks" and the paragraph after ("+21% instructions, +15% time"), "Not done" (writing blocks straight into the caller's buffer) -->
+destination. At the time of these measurements writing blocks straight into the caller's buffer was not done; it is now
+([libzstd 1.6.0](#zstandard-encoding), below).<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Targets" (−14% to +5.4%; instructions +7.5 to +11%), "HTTP bodies" paragraph ("Below about 2 KB the per-frame work dominates, and ours is 8–14% cheaper (libzstd re-checks and resets its context's parameters on every ZSTD_compress2)"), "Streamed" table (dickens −4.3%, mozilla −9.9%, x-ray −9.2%; "−4 to −10%" in Bytes/Benchmarks/RESULTS.md), "In the suite" row "L3 random (1.0 MB): raw blocks" and the paragraph after ("+21% instructions, +15% time"), "Not done" (writing blocks straight into the caller's buffer) -->
 
 **How it got there** (harness; cycles per byte against libzstd's, load 10 to 13):
 
@@ -5225,7 +6596,7 @@ func prefetch(_ position: Int) {
 <!-- src: Bytes/Sources/BytesCompression/ZstdMatchFinder.swift `prefetch(_:)` (lines 54–61; the trailing comment is this document's) and the call sites (`ip1 &+ 64`, `ip1 &+ 128`, `ip &+ 256`); Bytes/Benchmarks/RESULTS-zstd-encoder.md step 3 (libzstd's prefetches, aarch64 build; "`Builtin.int_prefetch_RawPointer` emits `prfm`"); AGENTS.md "`Builtin.int_prefetch_RawPointer(p._rawValue, rw, locality, cache)` emits `prfm` … libzstd's prefetches took 2.5–8% off level 1's cycles (dickens, mozilla); level 3 didn't move" -->
 It took 2.5 to 8% off level 1's cycles on dickens and mozilla, and level 3 did not move.
 
-Step 4 is the Huffman writer's layout, the lesson of [Part II section 6](#6-entropy-coding-building-blocks-bitbuffer-bitwriter-huffmantable)
+Step 4 is the Huffman writer's layout, the lesson of [Part I, section 6](#6-entropy-coding-building-blocks-bitbuffer-bitwriter-huffmantable)
 carried further. A code table entry is stored top-aligned: its code value in the high bits and its length in the low 8 (`value << (64 - length) | length`). The
 writer's container shifts right, so adding a code is one shift and one OR, and the shift amount is the entry itself (a shift uses its
 amount's low 6 bits, which are the length):
@@ -5250,10 +6621,64 @@ rematerialized per position. The other constant stays rematerialized: LLVM's cos
 (3 instructions a position that run in parallel with the loads), and a variant that treated rematerialization as register pressure
 found nothing more.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md step 6 ("dfast's sequence store left in its `inout` parameter (it's touched per match; as a local its 6 fields took registers)") and "Treating rematerialized constants as register pressure" under "Tried and not kept" ("the other stays (LLVM's cost model rematerializes rather than keep it), 3 instructions a position that run in parallel with the loads") -->
 
-**The gap that is left.** Instructions stay 7.5 to 11% above libzstd's on large inputs, at the same cycles (±3%). The dfast search loop
-is 49 instructions against libzstd's 45: a rematerialized 5-byte-hash prime (3) and two shift amounts reloaded from the stack
-per position (libzstd reloads one). The match-length tails are three compare-and-select steps where clang uses branches. The
-entropy stages are at parity or below.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "The gap that's left" -->
+**The gap that was left** (2026-11-23; against libzstd 1.6.0 it is smaller, below). Instructions stayed 7.5 to 11% above libzstd's on large inputs, at the same cycles (±3%). The dfast search loop
+was 49 instructions against libzstd's 45: a rematerialized 5-byte-hash prime (3) and two shift amounts reloaded from the stack
+per position (libzstd reloads one). The match-length tails were three compare-and-select steps where clang uses branches. The
+entropy stages were at parity or below.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "The gap that's left" (as first written, 2026-11-23) -->
+
+**Against libzstd 1.6.0** (2026-11-25, M1 Max, idle; open items 10, 11, 13a). Homebrew moved libzstd from 1.5.7 to 1.6.0, and
+the frames are the same: every `Zstd encode` row's setup compares frames byte for byte, and all passed. libzstd 1.6.0's own
+gain is not in its source for this path (`zstd_fast.c` and `zstd_double_fast.c` changed four lines each, asserts); the
+bottle is built by a newer clang, and its 2 to 18% fewer instructions are the compiler's. The port was 2 to 9% behind it in
+time on dickens, mozilla, and x-ray, and ten more changes (each measured in the harness, frames unchanged) put it level or ahead:<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "libzstd 1.6.0 (2026-11-25, baseline `zstd160`…)" first paragraph and "Against libzstd 1.6.0" ("Before … 2–9% behind in time on dickens, mozilla, and x-ray, +7.5–11% instructions"); LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle (2026-11-25)" first bullet ("libzstd 1.6.0's gain isn't in its source for this path … Homebrew's bottle is built by a newer clang … its 2–18% fewer instructions are the compiler's") -->
+
+| 1.6.0 step | Change | Effect |
+|---|---|---|
+| 1 | The hash multipliers stored values set in `init`, not literals: LLVM rematerialized each 64-bit constant (`mov` and three `movk`) per use in the loop | fast search loop 59 → 51 instructions a position |
+| 2 | Index-space positions (`base = source − indexBase`, libzstd's `base`) | an add per candidate removed |
+| 3 | The near-end literal copy inline (16-byte chunks, then 8/4/2/1), not `memmove`: the call forced the loop's live values onto the stack | the fast and dfast loops keep their state in registers |
+| 4 | Loaded bytes carried in locals: Swift emits no type-based alias information, so every table store made LLVM reload them | one 8-byte load a position |
+| 5 | dfast's long candidate fetched a position ahead; an invalid candidate coded as the complement of the position's bytes (`csinv`), so the test is one compare with no validity branch | dickens level 3 from +3% to −1% |
+| 6 | The short candidate read at the position, as libzstd does (fetched ahead too, it cost 1.5–2% instructions for no gain) | levels 3–4 instructions +4.6% → +1.7% |
+| 7 | Blocks written straight into the caller's output when it has room for everything the block encoder reserves; a block without sequences reads its literals in place | random 1 MB −32%; 1 KB bodies −7 to −11% |
+| 8 | Raw blocks decoded with the copy and XXH64 fused (`XXHash64.copyAndUpdate`) | random decode 0% → −23% |
+| 9 | The histogram's 4 KB scratch cleared while it is summed, not `memset` first | small-block store misses down |
+| 10 | `ZstdHuffman.decodeWeights`' nested function a static one taking its state | no closure context |
+<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Against libzstd 1.6.0 (2026-11-25 …)" "How it got there" table (steps 1 to 10, condensed); LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle" bullets on rematerialized constants, no TBAA, the call in the loop, mispredictions, index-space positions -->
+
+| Rows (ours against libzstd 1.6.0) | Cycles | Instructions |
+|---|---|---|
+| Large files, levels 1–2 (8 files) | −0.5% to −3.1% | +3.0 to +5.0% (x-ray level 1 −1.3%) |
+| Large files, levels 3–4, window 19 | −0.0% to −1.4% (Main.css 385 KB +0.5 to +0.9%) | +1.2 to +2.6% |
+| Streamed in 64 KB pieces | −6.5% to −13.8% | −3.9 to −21.5% |
+| Varied bodies, 4–64 KB (a different body each call) | −2.0% to +0.7%, median about −0.6% | +0.9 to +2.7% |
+| 1 KB bodies | −6.5% to −10.8% | −4.9 to −10.5% |
+| Random 1 MB (raw blocks) | −33.3% | −23.1% |
+| Decode, every row | −1.8% to −23.1% | −20.7 to +7.4% |
+<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Against libzstd 1.6.0 (2026-11-25, open items 10, 11, 13a; M1 Max, idle)" table (5 interleaved rounds) -->
+
+The search loops are at parity now (dfast 44 instructions a position against libzstd's 43); what remains above libzstd's
+count is outside them, in the per-match code and the entropy stage, and cycles are at or below libzstd's anyway.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "The gap that's left" ("Updated 2026-11-25, against 1.6.0": "dfast 44 instructions a position against libzstd's 43") -->
+Three lessons are worth more than the steps:
+
+- **Measure codecs on varied inputs.** The older body rows compress one 4–64 KB body over and over, and the M1's branch predictor
+  memorizes that input's match outcomes across calls, how well depending on the loop's branch layout and not its work.
+  Repeated bodies showed the port 7 to 16% behind libzstd at level 3 with instructions at parity, all of it discarded work;
+  a different body each call (slices of one file, the same sequence for both sides) cost both encoders about 30% more cycles
+  and put the port at −2.3 to +0.7%. Suspect memorization when a small repeated input's mispredictions do not match a larger
+  one's.
+- **Pipeline what misses, not what hits.** Fetching dfast's long candidate a position ahead pays for itself, because its table
+  misses on large inputs; fetching the short one ahead too cost 1.5 to 2% in instructions for nothing, and libzstd's shape
+  (only indices ahead) was 5 to 17% slower in this build at equal instructions.
+- **Comments in a reference's source can be wrong about constants.** libzstd's `RANK_POSITION_DISTINCT_COUNT_CUTOFF` is
+  `158 + ZSTD_highbit32(158)`, which is 165, though its comment says 166. The port followed the comment, so the bucket of
+  symbols counted exactly 164 times was not quicksorted as libzstd's is, and two tied symbols swapped code lengths: frames 1
+  to 2 bytes off libzstd's on 2 of 6.15 million sweep frames. Evaluate macros (compile them and print) instead of reading them.<!-- src: LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle (2026-11-25)" bullets "Compressing one input over and over lets the branch predictor learn it" ("7–16% behind … −2.3 to +0.7%"; "30% more cycles"), "Pipeline what misses, not what hits", and "Comments in reference sources can be wrong about constants"; Bytes/Benchmarks/RESULTS-zstd-encoder.md "Repeated bodies mislead" and "Fixed on the way" -->
+
+One bug the review found was in how a failure left the state: a frame encoded after a `compressAll` that threw for lack of room
+was corrupt, because the next frame's index was not advanced on the throw, so it matched against the failed frame's table
+entries (offsets pointing ahead of the position). A `defer` now advances it, and a test encodes after cuts at 0, half, and one
+byte short.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Fixed on the way" first bullet; LESSONS.md same section bullet "`defer` for state that must advance however a function exits" -->
 
 **The window and the memory.** RFC 9659 caps the `zstd` content coding's window at 8 MB, and an encoder's memory is its window. Single-segment
 frames (the frame's window is its content) are made only when the content size is known and fits the configured window, so no frame
@@ -5283,7 +6708,8 @@ parameters:
 <!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Memory (bytes)" table (rows 1 w19, 3 w19, 3 w21) and the paragraphs before and after ("Window log 20 is the alternative … +0.0–0.6%, samba +1.6%; 2.6 MB streaming"; "The one-shot difference is the staging buffer (a block, 128.5 KB): libzstd writes blocks straight into the caller's buffer") -->
 
 The one-shot difference from libzstd is the staging buffer (a block, 128.5 KB), which libzstd avoids by writing blocks straight into the
-caller's buffer; of level 3's 1.46 MB, 768 KB are the two hash tables and 352 KB a block's sequences and their codes. The tables are not
+caller's buffer (since 2026-11-25 `compressAll` does too when the output has room for everything a block's encoder reserves; the
+staging buffer stays for streaming and for less room)<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Not done" ("Writing blocks straight into the caller's buffer in `compressAll`: done 2026-11-25 (step 7 above). The staging buffer stays, for outputs with less room than a block's reservations and for streaming") -->; of level 3's 1.46 MB, 768 KB are the two hash tables and 352 KB a block's sequences and their codes. The tables are not
 cleared between frames: their indices keep growing from frame to frame, an entry below the frame's start is ignored (which is why
 validity is the branch above), and they are moved down near 3.5 GB as libzstd does (`ZSTD_reduceIndex`), tested by starting a frame just
 below the limit. With a reused encoder, one call or streamed, level 1 and level 3 allocate nothing (four zero-malloc gates).<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Memory" paragraph after the table ("The one-shot difference is the staging buffer (a block, 128.5 KB) … Of level 3's 1.46 MB, 768 KB are the two hash tables and 352 KB a block's sequences and their codes") and "What it is" bullets on reuse ("the tables aren't cleared, their indices keep growing … moved down near 3.5 GB as libzstd's (ZSTD_reduceIndex; tested by starting a frame just below the limit)") and on allocations (gates Allocations:Zstd_encode_L1, _L3, _L1_streaming, _L3_streaming) -->
@@ -5293,6 +6719,20 @@ for greedy and lazy with windows over 16 KB, so matching its frames means portin
 multithreading, `targetCBlockSize`, and negative levels.<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md "Not done" -->
 
 #### LZMA, LZMA2, and `.xz`
+
+```mermaid
+flowchart LR
+    A["stream header"] --> B["block header, CRC-32"]
+    B --> C["LZMA2 chunk header: sizes, resets"]
+    C --> D["range decoder: probability by lp, pb, state"]
+    D --> E{"decoded bit"}
+    E -->|literal| F["literal, or matched literal"]
+    E -->|match| G["length, then distance"]
+    F --> H["window: the dictionary and the output"]
+    G --> H
+    H --> I["block check: none, CRC-32, CRC-64"]
+    I --> J["index checked against the blocks"]
+```
 
 The range-coder techniques are in [section 7](#7-branches-and-data-dependent-work). The container work: block headers with CRC-32s, the index checked against the
 blocks, and checks (none, CRC-32, CRC-64) verified. CRC-64/XZ by slicing-by-8 tables ran 2.2 GB/s (already twice
@@ -5344,6 +6784,16 @@ stayed as they were, and each streaming path wraps them with the minimum that re
 
 #### LZ4
 
+```mermaid
+flowchart LR
+    A["token: literal length, match length"] --> B{"shortcut: at most 14 literals, 18-byte match, far from both ends?"}
+    B -->|yes| C["one 16-byte literal move"]
+    C --> D["offset check, two 16-byte match moves"]
+    B -->|no| E["255-continued lengths, careful copies"]
+    D --> A
+    E --> A
+```
+
 LZ4 decoding is mostly copies. The structure follows lz4's own "shortcut": a sequence of at most 14 literals and an
 18-byte match, far enough from both ends, is handled as a token, one 16-byte literal move, an offset check, and two
 16-byte match moves, in a 30-instruction loop with no calls. Everything else takes the general path (255-continued
@@ -5357,6 +6807,18 @@ without the end-of-input check at the loop's top (+2.4–3.3%, because LLVM laid
 
 #### LZFSE and LZVN
 
+```mermaid
+flowchart LR
+    A["block header: counts, states, frequencies"] --> B["build 8-byte FSE value tables"]
+    B --> C["decode the literals with FSE"]
+    C --> D["decode literal-length, match-length, distance triples with FSE"]
+    D --> E["copy literals, then the match"]
+    E --> F["output"]
+    A -->|"LZVN block"| G["opcode classified by bit tests"]
+    G --> H["4-byte literal move, then the match overwrites"]
+    H --> F
+```
+
 LZFSE (LZ77 blocks whose literals and literal-length, match-length, distance triples are coded with FSE, a table-based
 ANS; a stream may also hold LZVN blocks) follows the open reference's structure. The header is checked (counts, states,
 frequency sums), value tables are 8-byte entries (`bits | extra bits | next state base | value base`), and decoding costs
@@ -5368,9 +6830,19 @@ the match then overwrites.<!-- src: Bytes/Benchmarks/RESULTS-lz4-lzfse.md "Desig
 
 #### LZBITMAP
 
+```mermaid
+flowchart LR
+    A["chunk"] --> B["vector pass: bitmaps and periods for 16 groups"]
+    B --> C["group loop: load a shuffle, one tbl.16b, an 8-byte store"]
+    C --> D["nibble expansion: st2.16b"]
+    D --> E["repetitions copied up to the first mark"]
+    E --> F["output"]
+```
+
 LZBITMAP (Compression's `COMPRESSION_LZBITMAP`, 0x702, which `aa extract` uses for APFS-compressed files) groups literals
 and copies by a bitmap. The decoder's history, in instructions per output byte (dickens / mozilla):<!-- src: Bytes/Benchmarks/RESULTS-lzbitmap.md "Benchmarks" "How it got there" table -->
 
+<!-- viz: opt-tech-b-lzbitmap-bars -->
 | Version | dickens | mozilla |
 |---|---|---|
 | v1: a group at a time, a loop over each nibble's repetitions | 8.14 | 7.27 |
@@ -5378,6 +6850,7 @@ and copies by a bitmap. The decoder's history, in instructions per output byte (
 | v3: a vector pass: bitmaps and periods for 16 groups at a time; a 15-instruction group loop | 4.12 | 4.11 |
 | v4: the period check in real 16-bit comparisons; all-copy blocks | 3.24 | 3.93 |
 | v5: nibble expansion copies up to the first repetition mark | 3.14 | 3.16 |
+<!-- /viz -->
 <!-- src: Bytes/Benchmarks/RESULTS-lzbitmap.md same table (columns selected) -->
 
 The unchecked group loop is 15 instructions (a load of the shuffle, one `tbl.16b`, an 8-byte store); the vector pass is
@@ -5386,6 +6859,16 @@ level with Apple's own decoder (Apple ahead on some inputs and Bytes on others),
 the open `libzbitmap` reference takes 31–35.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "LZBITMAP decode {dickens, mozilla, samba, x-ray, xml} (… MB): Bytes" (5.03 mozilla to 6.59 dickens GB/s; 3.11 to 3.39 instructions per byte; Bytes/Compression speed 0.95 to 1.08); Bytes/Benchmarks/RESULTS-lzbitmap.md "The decoder" and Benchmarks final table (the libzbitmap reference) -->
 
 #### bzip2
+
+```mermaid
+flowchart LR
+    A["block header"] --> B["1. tables: 10-bit primary Huffman lookup"]
+    B --> C["2. symbols: 50-symbol groups, move-to-front in a register"]
+    C --> D["3. links"]
+    D --> E["4. the walk: undo the Burrows-Wheeler transform"]
+    E --> F["5. run expansion, 16 bytes at a time"]
+    F --> G["block CRC"]
+```
 
 Decoding happens in five passes over one workspace:
 
@@ -5400,11 +6883,25 @@ Decoding happens in five passes over one workspace:
 Results on Silesia files as `bzip2 -9` writes them: 3.2–5.6x libbz2, at about half the instructions per byte (dickens
 62.9 against 105.9).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "BZip2 decode -9 {dickens, mozilla, samba, x-ray, xml}: Bytes / libbz2" (3.245 to 5.586; instructions 0.523 to 0.594, dickens 0.594 = 62.9 / 105.9); Bytes/Benchmarks/RESULTS-bzip2.md "Design, as it ended" and "Final" table -->
 
+The block-format decoders side by side, from the numbers above (M3 Ultra, baseline `m3-final`, Silesia files):
+
+| Decoder | Against | Speed | Instructions |
+|---|---|---|---|
+| LZ4 (raw and framed) | Apple Compression | 0.74–1.05x | −11% to +5%, x-ray +25% |
+| LZFSE | Apple Compression; the open reference | 0.90–1.03x; 1.2–1.4x | 12.48 per byte on dickens, 4.04 on xml |
+| LZVN | the open reference | 1.1–1.35x | within ±5% |
+| LZBITMAP | Apple Compression; `libzbitmap` | 0.95–1.08x (5.0–6.6 GB/s) | 3.1–3.4 per byte; the reference 31–35 |
+| bzip2 (`-9`) | libbz2 | 3.2–5.6x | about half (dickens 62.9 against 105.9 per byte) |
+<!-- src: the rows of this section's LZ4, LZFSE and LZVN, LZBITMAP, and bzip2 subsections (Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" baseline m3-final: CompressionBenchmarks rows "LZ4 {raw, framed} decode", "LZFSE decode", "LZBITMAP decode", "BZip2 decode -9"; Bytes/Benchmarks/RESULTS-lz4-lzfse.md and RESULTS-lzbitmap.md for the reference ratios) -->
+
 #### Hashes and checksums as codec parts
 
 XXH64's one-shot form (no streaming state) took 16,384 64-byte inputs from 3.79 to 2.44 M instructions (−35.5%).<!-- src: Bytes/Benchmarks/RESULTS.md "Cleanup and improvements" XXH64 row -->
 CRC-32 runs at 72 GB/s with `pmull` folding and 8.7 GB/s braided in software; Adler-32 at 101 GB/s with `udot` (1 MB), 58 GB/s
-in the first version on the M1 Max ([section 4](#4-write-simd-by-hand-and-reach-instructions-swift-cannot-name)).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "CRC-32 checksum(_:), 256 KB" 465,407 ns and "CRC-32 tables, 256 KB" 3,846,143 ns, each 32 MiB (72.1 and 8.72 GB/s); Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2 GB/s); OPTIMIZATION-old.md CRC-32; Bytes/Benchmarks/RESULTS.md Adler-32 with UDOT (58 GB/s, M1 Max) -->
+in the first version on the M1 Max ([section 4](#4-write-simd-by-hand-and-reach-instructions-swift-cannot-name)). CRC-32's fold
+later went from 8 accumulators to 12, folding 192 bytes a step as libdeflate's does: 1 MB from 18.17 to 16.04 and 16.33 µs
+(−11%, level with libdeflate's 16.0–16.3 µs; M1 Max, 2026-11-27), where the earlier estimate had been that more accumulators
+could not help, because eight already ran at 90% of the vector bound. A pipe-bound estimate is not a reason to skip the measurement.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …CRC-32 with 12 lanes (M1 Max)" ("CRC-32's fold has 12 accumulators, folding 192 bytes a step … 1 MB 18.17 → 16.04 and 16.33 µs (−11%, level with libdeflate's 16.0–16.3)"); LESSONS.md "Patterns from registers…" bullet ""More accumulators can't help" was wrong for CRC-32's fold: eight ran at 90% of the vector bound and twelve at about 98% (−11%, libdeflate's count)" --><!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "CRC-32 checksum(_:), 256 KB" 465,407 ns and "CRC-32 tables, 256 KB" 3,846,143 ns, each 32 MiB (72.1 and 8.72 GB/s); Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2 GB/s); OPTIMIZATION-old.md CRC-32; Bytes/Benchmarks/RESULTS.md Adler-32 with UDOT (58 GB/s, M1 Max) -->
 
 #### Matching Apple's bytes exactly
 
@@ -5441,17 +6938,32 @@ optimization:<!-- src: AGENTS.md "Apple's formats" lessons; NativeAEA/Sources/Na
 
 Swift cannot name the CPU's AES, SHA, and carry-less-multiply instructions, so `CBytesCrypto` wraps each as a `static
 inline` function (`bytes_aese`, `bytes_aesmc`, `bytes_sha256h`, `bytes_pmull_low`, `bytes_xor3`, …: section 4's pattern),
-and everything else is Swift. Without the instructions (the `Portable` trait, other CPUs), AES substitutes bytes by
-arithmetic in GF(2⁸) rather than a table (a table would leak its index through the cache), and GHASH multiplies bit by bit
-in constant time.<!-- src: OPTIMIZATION-old.md "AES-GCM and TLS 1.3 in Swift" first paragraph; Bytes/Sources/BytesCrypto/AES.swift bytes_aese -->
+and everything else is Swift, but for P-256's field product, which the optimized build runs in C for clang's carry
+builtins. Without the instructions (the `Portable` trait, other CPUs), AES runs bitsliced rather than through a table (a
+table would leak its index through the cache), and GHASH multiplies by integer products, both in constant time.<!-- src: Bytes/Sources/BytesCrypto/AES.swift header, AESBitsliced.swift, AESGCM.swift header; CBytesCrypto.h "P-256's field" -->
+
+This section is the summary as of 2026-11-20, kept for its lessons. The whole module, the mathematics, the hardware, and
+every technique with today's numbers against CryptoKit, Security, CommonCrypto, BoringSSL, and swift-crypto are in two
+documents of their own: [CRYPTO-FOUNDATIONS.md](CRYPTO-FOUNDATIONS.md) and [CRYPTO-OPTIMIZATION.md](CRYPTO-OPTIMIZATION.md).
 
 #### AES-GCM
+
+```mermaid
+flowchart LR
+    A["counter blocks: 8 or 12 in flight"] --> B["aese + aesmc rounds, one chain per block"]
+    B --> C["XOR the keystream into the data"]
+    C --> D["ciphertext"]
+    D --> E["GHASH: pmull products against the key's powers"]
+    E --> F["reduce once per batch"]
+    F --> G["tag"]
+    E -.->|"stitched: runs among the next batch's AES rounds"| B
+```
 
 - **Counter mode in eight-block batches**: eight independent `aese`/`aesmc` chains, as ChaCha20 needed eight blocks to
   fill the pipes. AES-CTR went from 453 to 80 to 54 µs per MB on the M3 Ultra with unrolled eight-block batches. On an M1
   Max core, AES-128-CTR (12 GB/s) is at the bound for eight chains of fused `aese`+`aesmc` rounds at 3 cycles each (about 4
-  bytes a cycle); the units take almost 4 rounds a cycle, so 12 blocks in flight could reach about 1.5x (not tried; 11
-  round keys and 12 states fit in the 32 registers).<!-- src: OPTIMIZATION-old.md same; Bytes/Benchmarks/RESULTS.md "crypto in Swift" (453 → 80, the dated steps); "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks row "AES-128-CTR 1 MB: Bytes" 53,727 ns (was 62 µs in the earlier run); RESULTS.md M1 section "What the cores can do" (re-measured 2026-11-21) -->
+  bytes a cycle); the units take almost 4 rounds a cycle, so 12 blocks in flight could reach about 1.5x (11 round keys and 12
+  states fit in the 32 registers). It was tried on 2026-11-27, and gave less than 1.5x (the paragraphs after the sealing table).<!-- src: OPTIMIZATION-old.md same; Bytes/Benchmarks/RESULTS.md "crypto in Swift" (453 → 80, the dated steps); "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks row "AES-128-CTR 1 MB: Bytes" 53,727 ns (was 62 µs in the earlier run); RESULTS.md M1 section "What the cores can do" (re-measured 2026-11-21) -->
 - **GHASH** multiplies by the hash key with three `pmull`s (Karatsuba), sums eight blocks' products against the key's
   first eight powers before reducing once, and reduces with two more `pmull`s by the field's constant (0xC2 shifted)
   instead of shifts and XORs.<!-- src: OPTIMIZATION-old.md same -->
@@ -5465,10 +6977,54 @@ in constant time.<!-- src: OPTIMIZATION-old.md "AES-GCM and TLS 1.3 in Swift" fi
   says. Result: AES-128-GCM open of 1 KB × 1,024 went from 4.64 to 4.10 M instructions (−11.7%), 16 KB × 64 from 3.46 to
   3.03 M (−12.5%; CryptoKit 3.67 M), and TLS open of 4 MB from 14 to 12 M (−14%).<!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup" "AES-GCM open in one pass"; AGENTS.md "A stitched decrypt-and-authenticate must restore the buffer on a bad tag" -->
 
-Sealing 1 MB as messages of various sizes (`m3-final`, p50), Bytes' AES-128-GCM against CryptoKit: 1 MB × 1, 116 µs
-against 109 (9.0 GB/s; CryptoKit's hand-written assembly keeps 6% for one large message); 16 KB × 64, 126 against 151;
-1 KB × 1,024, 237 against 956; 64 B × 16,384, 3,838 against 12,500 (CryptoKit's per-call setup and allocation dominate
-below 16 KB).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "AES-128-GCM seal 1 MB (x1) / 16 KB (x64) / 1 KB (x1024) / 64 B (x16384): Bytes / CryptoKit" 116,095 / 108,991, 126,463 / 150,655, 236,799 / 956,415, 3,837,951 / 12,517,375 ns; earlier: OPTIMIZATION-old.md "AES-GCM and TLS 1.3 in Swift" table (d2-final) -->
+Sealing 1 MB as messages of various sizes (`m3-final`, p50), Bytes' AES-128-GCM against CryptoKit (CryptoKit's hand-written
+assembly keeps 6% for one large message, and its per-call setup and allocation dominate below 16 KB):
+
+<!-- viz: opt-tech-b-crypto-bars -->
+| Message size × count | Bytes (µs) | CryptoKit (µs) |
+|---|---|---|
+| 1 MB × 1 | 116 (9.0 GB/s) | 109 |
+| 16 KB × 64 | 126 | 151 |
+| 1 KB × 1,024 | 237 | 956 |
+| 64 B × 16,384 | 3,838 | 12,500 |
+
+And the public-key and key-derivation rows of the sections below (M3 Ultra, p50, µs):
+
+| Row | Bytes | Other |
+|---|---|---|
+| ECDSA verify P-256 | 49 | CryptoKit 81 |
+| ECDH P-256 | 50 | CryptoKit 82 |
+| HPKE open P-256, AES-256-GCM, 32 B | 53 | CryptoKit 97 |
+| RSA verify 2048, SHA-256 | 12 | Security 18 |
+| PBKDF2-HMAC-SHA1, 1,000 iterations | 117 | CommonCrypto 346 |
+<!-- /viz -->
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "AES-128-GCM seal 1 MB (x1) / 16 KB (x64) / 1 KB (x1024) / 64 B (x16384): Bytes / CryptoKit" 116,095 / 108,991, 126,463 / 150,655, 236,799 / 956,415, 3,837,951 / 12,517,375 ns; earlier: OPTIMIZATION-old.md "AES-GCM and TLS 1.3 in Swift" table (d2-final); the second table: rows "ECDSA verify P-256" 48,671 / 81,279, "ECDH P-256" 50,399 / 81,727, "HPKE open P-256 AES-256-GCM 32 B" 53,183 / 96,895, "RSA verify 2048 SHA-256" 12,335 / 17,759, "PBKDF2-HMAC-SHA1 x1000, 34 bytes" 116,927 / 346,111 ns (sections below) -->
+
+**Twelve blocks in flight** (2026-11-27, M1 Max). The eight-block kernel was at the bound of eight 3-cycle round chains, so
+`counterModeBatches12` runs twelve: one straight-line loop per key size and counter layout, with the body inlined with
+constants (the last keys are real registers and the counter stays in registers), and the eight-block kernel kept for 128 to
+191-byte remainders and the little-endian counter's carry. Nothing goes to the stack in any of the nine loops, and every `aesmc`
+sits right after its `aese` (1,188 pairs, checked in the disassembly):
+
+| Row (1 MB, p25) | 8 blocks | 12 blocks | CommonCrypto |
+|---|---|---|---|
+| AES-128-CTR | 85 / 84 µs | 70 / 69 µs (−18%, 15.1 GB/s) | 78 µs |
+| AES-256-CTR | 120 / 120 µs | 90 / 90 µs (−25%, 11.6 GB/s) | 107 µs |
+| Instructions | 1.782 M / 2.331 M | 1.698 M / 2.222 M (−4.7%) | |
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight; GCM measured and left; the async append without zeros (M1 Max)" first table (baselines ctr12-old-{1,2} → ctr12-new-{1,2}, old and new alternately on an idle machine) -->
+
+The gain is below the 1.5x that counting rounds alone predicted, because the rounds are not the only vector work: about 12.5
+µops a block besides them (the counter, the last round, the final XOR) bind once the chains do not. The lesson: **count every
+vector micro-op, not just the bound you are attacking.** The same measurement left AES-GCM's stitched loops unchanged: they
+run about 65 cycles a group of 128 bytes against 32 for the AES chains, so more chains cannot help, and the counters show a
+throughput limit (67% of slots retiring useful work, 2.30 SIMD instructions a cycle, against CTR's 12-block loop at 2.64). A
+shorter GHASH recurrence cut 6 to 8% of instructions and no time. Forcing Karatsuba's middle term into vectors made GCM open 18%
+slower (158 to 188 µs at 16 KB): LLVM computes `x₀ ⊕ x₁` in general registers, and in a loop bound by vector throughput the
+integer pipes are free capacity. Both were reverted.<!-- src: Bytes/Benchmarks/RESULTS.md same section ("The gain is the review's estimate, not the notes' 1.5x: about 12.5 vector µops a block besides the AES rounds bind once the chains don't"; "AES-GCM's stitched loops: not changed … about 65 cycles a group of 128 bytes against 32 for the AES chains … 67% of slots retiring useful work, 2.30 SIMD instructions a cycle (CTR's 12-block loop: 2.64) … instructions fell 6–8% and time didn't move … slowed open by 18% (158 → 188 µs at 16 KB)"); LESSONS.md "Twelve AES chains, a GCM loop that's busy not waiting, and arrays lent across an await (2026-11-27)" bullets 1, 3, 4 -->
+
+The AES kernels are also specialized per key size and layout: an `@inline(__always)` body called with constants from one
+`@inline(never)` switch, so the last keys become real registers (a select between the last and final key cost two register
+copies) and 12 states plus 15 keys fit with no spill.<!-- src: LESSONS.md same section bullet 2 ("Specialize a kernel per key size and layout …") -->
 
 #### SHA-2, HMAC, PBKDF2, HKDF
 
@@ -5489,16 +7045,27 @@ below 16 KB).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (basel
 
 #### Elliptic curves: P-256 and P-384
 
-ECDSA verification and ECDH are in Swift, with no C and no assembly. Against CryptoKit (corecrypto): ECDSA verify P-256 49
-µs against 81 (819 K instructions against 1,733 K, 0 mallocs against 3), P-384 177 against 226, ECDH P-256 50 against 82,
-HPKE open 53 against 97.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "ECDSA verify P-256: Bytes / CryptoKit" 48,671 ns / 819,199 instructions against 81,279 / 1,732,607, "ECDSA verify P-384" 176,511 against 226,431, "ECDH P-256" 50,399 against 81,727, "HPKE open P-256 AES-256-GCM 32 B" 53,183 against 96,895; mallocs from Bytes/Benchmarks/RESULTS-ecc.md "Results" -->
+When these numbers were measured (2026-11-20), ECDSA verification and ECDH were Swift, with no C and no assembly; since
+2026-11-28 the optimized build's P-256 field product is C, and signing and key generation use a precomputed comb
+([CRYPTO-OPTIMIZATION.md §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows)).
+Against CryptoKit (corecrypto), then:
+
+| Row (M3 Ultra, p50) | Bytes | CryptoKit |
+|---|---|---|
+| ECDSA verify P-256 | 49 µs, 819 K instructions, 0 mallocs | 81 µs, 1,733 K instructions, 3 mallocs |
+| ECDSA verify P-384 | 177 µs | 226 µs |
+| ECDH P-256 | 50 µs | 82 µs |
+| HPKE open | 53 µs | 97 µs |
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "ECDSA verify P-256: Bytes / CryptoKit" 48,671 ns / 819,199 instructions against 81,279 / 1,732,607, "ECDSA verify P-384" 176,511 against 226,431, "ECDH P-256" 50,399 against 81,727, "HPKE open P-256 AES-256-GCM 32 B" 53,183 against 96,895; mallocs from Bytes/Benchmarks/RESULTS-ecc.md "Results" -->
+
 The optimization log, in P-256 verify instructions:
 
-- Complete projective formulas: 1,422 K.
-- Jacobian coordinates with a width-7 NAF (non-adjacent form: a signed-digit representation with fewer additions) of u1
-  over a static table of G's odd multiples, and a width-4 NAF of u2: 890 K (−37%).
-- Inverting s by binary extended Euclid (variable time, because s is public): 825 K (−8%).
-- Final: 819 K.
+| Step | Instructions |
+|---|---|
+| Complete projective formulas | 1,422 K |
+| Jacobian coordinates with a width-7 NAF (non-adjacent form: a signed-digit representation with fewer additions) of u1 over a static table of G's odd multiples, and a width-4 NAF of u2 | 890 K (−37%) |
+| Inverting s by binary extended Euclid (variable time, because s is public) | 825 K (−8%) |
+| Final | 819 K |
 
 What the work taught:<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log" (the steps above); "2026-11-20, M3 Ultra" (baseline m3-final): row "ECDSA verify P-256: Bytes" 819,199 instructions (the log's last line read 812 K) -->
 
@@ -5517,9 +7084,11 @@ What the work taught:<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log
   formulas (register pressure); P-256's special reduction (the shift-and-one-product trick of OpenSSL's assembly) cost 7%
   more. Measure the whole operation.<!-- src: Bytes/Benchmarks/RESULTS-ecc.md same -->
 - **Public inputs take variable-time algorithms; constant-time code only where a secret is involved.** Verification is all
-  public. ECDH and key derivation are constant-time in the private key: every window does four doublings and one
-  addition, and the table entry is read by visiting all 15 entries under masks. `objdump` confirmed that every
-  conditional branch tests a loop counter, a public index, or the stack guard.<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Constant time" -->
+  public. ECDH and key derivation are constant-time in the private key: in the ladder of 2026-11-20 every window did four
+  doublings and one addition, and the table entry was read by visiting all 15 entries under masks. `objdump` confirmed
+  that every conditional branch tests a loop counter, a public index, or the stack guard. (Since 2026-11-28 the ladder
+  uses signed 5-bit windows, five doublings and one addition over 16 entries, and the generator a comb:
+  [CRYPTO-OPTIMIZATION.md §4](CRYPTO-OPTIMIZATION.md#4-constant-time-in-practice).)<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Constant time"; Bytes/Sources/BytesCrypto/ECCurve.swift header -->
 
 #### RSA verification, X.509, scrypt
 
@@ -5535,6 +7104,14 @@ What the work taught:<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log
   ([section 7](#7-branches-and-data-dependent-work)). The time per Salsa20/8 grows from 29 ns (N ≤ 2¹⁴) to 35–36 ns at 2¹⁶ and above, because ROMix's second
   loop reads V[j] at a data-dependent j. One DRAM and TLB miss per BlockMix is exposed and cannot be prefetched, since j
   is known only when the previous BlockMix ends.<!-- src: Bytes/Benchmarks/RESULTS-scrypt-x509.md "Against OpenSSL" -->
+
+| Row | Bytes | Reference |
+|---|---|---|
+| RSA verify, 2048-bit | 12 µs, 295 K instructions, 0 mallocs | Security 18 µs, 340 K, 14 mallocs |
+| RSA verify, 4096-bit | 41 µs | Security 61 µs |
+| X.509 parse, 583-byte certificate | 0.37 µs, 8.1 K instructions, 0 mallocs | Security 1.56 µs, 36 K, 11 mallocs |
+| scrypt, N = 2¹⁴, r = 8 | 17.0 ms | OpenSSL 25.6 ms |
+<!-- src: the three bullets above (same rows) -->
 
 #### TLS 1.3
 
@@ -5553,6 +7130,18 @@ buffer. The first design ran in rounds: one chunk per lane, a barrier, the round
 experiment showed each round's last thread starting 124–722 µs after the first. The cost was waking 24 threads, whose
 cores had dropped their clocks, every round, plus the serial copy between rounds.<!-- src: Bytes/Benchmarks/RESULTS.md "Parallel compression: a chunk scheduler instead of rounds" -->
 
+```mermaid
+flowchart LR
+    A["input cut into chunks"] --> B["worker: atomic fetch-add takes the next chunk index"]
+    B --> C["compress into the worker's staging buffer"]
+    C --> D["swap the staging buffer with the chunk's slot"]
+    D --> E{"is this the next chunk in order?"}
+    E -->|yes| F["copy to the output under a Mutex, combine the checksum"]
+    E -->|no| G["leave it in the slot"]
+    F --> B
+    G --> B
+```
+
 `ChunkScheduler` does one `concurrentPerform` (or one discarding task group) per call. Workers take the next chunk index
 with an atomic fetch-add, compress it, and hand the output to a slot by swapping their staging buffer with the slot's (no
 copy). Whoever finishes the next chunk in order copies it to the output (under a `Mutex`: delivered count, running
@@ -5567,6 +7156,12 @@ Rounds against the scheduler, interleaved in one process (gzip, 24 lanes, same o
 | dickens 9.7 MB (48, 2 rounds) | 2,859 | 2,229 (−22%) | 6,458 | 5,929 (−8%) |
 | xml 5.1 MB (24, 1 round) | 972 | 941 | 2,255 | 2,288 |
 <!-- src: Bytes/Benchmarks/RESULTS.md same table (µs) -->
+
+<!-- viz: opt-tech-b-chunk-queue -->
+A schematic of why (the chunk costs are made up, in arbitrary units: 3, 5, 2, 4, 3, 6, 2, 4). In rounds, three lanes take
+chunks 0 to 2, wait for the slowest (5 units), one thread copies the round's output (1 unit), and the next round starts: 18 units
+for eight chunks. From a queue, a lane that finishes takes the next index and nothing waits for a round: 11 units.
+<!-- /viz -->
 
 The gain is the rounds saved: none with one round, 8–22% with two, 22–41% with four. Speed-up over one core at 24 lanes:
 DEFLATE 14–19x (level 6 samba, 135 to 7.2 ms), Brotli quality 1 15x, quality 5 15–17x (1.10% bigger than one stream).<!-- src: Bytes/Benchmarks/RESULTS.md same -->
@@ -5583,8 +7178,9 @@ Details that cost real bugs or time:
 - **Task groups beat `concurrentPerform` by up to 10%** in a harness (0–7% in benchmarks, with more spread).<!-- src: same -->
 - **Across benchmark runs these rows swing 10–30%**, so A/B parallel changes in one process.<!-- src: AGENTS.md same -->
 - **Cancellation** is a stop flag (`Atomic<Bool>`, read relaxed when a worker claims its next chunk) set from a task
-  cancellation handler: chunks under way finish, then the call throws `BytesError.cancelled`. Synchronous calls never
-  throw it, and their instruction counts did not move.<!-- src: Bytes/Benchmarks/RESULTS.md "Cleanup and improvements" "Cancellation for the async parallel codecs" -->
+  cancellation handler: chunks under way finish, then the async call throws `CancellableError.cancelled` (it threw `BytesError.cancelled` until
+  2026-11-25; a codec's own failure arrives as `.failed`). Synchronous calls never throw it, and their instruction counts did
+  not move.<!-- src: Bytes/Benchmarks/RESULTS.md "Cleanup and improvements" "Cancellation for the async parallel codecs"; Bytes/Benchmarks/RESULTS.md "2026-11-25: Growing `ByteBuffer`, checked `RawStorage`, text helpers, `CancellableError`" ("`BytesError.cancelled` is gone: `CancellableError<Failure>` (`.cancelled`, `.failed(Failure)`) is what the parallel codecs' async forms throw"); Bytes/Sources/Bytes/BytesReader.swift `CancellableError` -->
 
 #### Parallel inflate: speculate, then prove
 
@@ -5613,6 +7209,22 @@ its own.
   decoding. (Before, the calling thread copied all 51 MB of mozilla at the end: about 1 ms of a 3.8 ms decode.)
 - gzip's CRC-32 and zlib's Adler-32 are computed per segment and combined.
 
+<!-- viz: opt-tech-b-inflate-speculation -->
+```mermaid
+flowchart LR
+    A["cut into windows"] --> B["each lane finds its split point"]
+    B --> C["decode the segment from nothing"]
+    C --> D{"ended between blocks?"}
+    D -->|no| E["decode on past the split"]
+    E --> F["join in order"]
+    D -->|yes| F
+    F --> G{"previous segment ended exactly at the start, and nothing threw?"}
+    G -->|yes| H["accept, copy to the output"]
+    G -->|no| I["decode again in place, with the real history"]
+    I --> H
+```
+<!-- /viz -->
+
 Streams from the parallel encoder (with independent chunks), pigz `-i`, and zlib streams with full flushes decode in
 parallel; for streams whose matches cross every split, the first segment still decodes in parallel and the rest
 sequentially.<!-- src: Bytes/Sources/BytesCompression/ParallelInflate.swift doc comment; Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (decodes on past a false split; decoded again in place; header rules; workers copy; each worker finds its split points) -->
@@ -5622,11 +7234,25 @@ mozilla compressed at level 1 (stored blocks of binary data, then Huffman-coded 
 22,493 output bytes into a chunk, in the middle of a block. At 11, 22, 25, and 28–32 lanes the decode took about 56 ms
 instead of 4, 14 times slower, because at those lane counts it was the first marker after a split target. The sweep now (`Tools/probe
 bytes segments`, mozilla level 1, 1–32 lanes) finds every lane count parallel: 8.0 ms at 8 lanes, 6.1 at 11, 4.2 at 16, 3.4 at
-22, 2.9 at 24, 2.9 at 25, 2.7 at 28, and 2.7 at 32, with about 4 segments per lane. One core takes 52.7 ms, so 32 lanes are
+22, 2.9 at 24, 2.9 at 25, 2.8 at 28, and 2.7 at 32, with about 4 segments per lane. One core takes 52.7 ms, so 32 lanes are
 about 19x one core. In the suite (`m3-final`) parallel inflate is 6.6–7.0x the sequential decoder on 8 lanes, 10–17x on 24, and
 9–18x on 32 (dickens 11.2 ms sequential, 1.59 ms on 8 lanes, 0.66 on 24, 0.63 on 32). Four segments per lane cost 1.4–1.6%
 more instructions than one (more fixed costs, but the lanes finish together). Earlier, with one segment per lane, 8 lanes
 were 5.6x faster than sequential decoding on both an M3 Ultra and an M1 Max.<!-- src: Tools/probes/results/M3-Ultra-2026-11-20/segments.tsv (mozilla level 1 lanes 1, 8, 11, 16, 22, 24, 25, 28, 32: 52.8, 8.0, 6.1, 4.2, 3.4, 2.9, 2.9, 2.8, 2.7 ms; 4 segments per lane at 1–24, 98–124 at 25–32) and lanes.tsv (mozilla level 1 decode 1 lane 52.7 ms, 32 lanes 2.6); Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE" (the cliff: 22,493 bytes into chunk 10, 55–60 ms at 11, 22, 25, 28–32 lanes) and "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Parallel inflate {dickens, samba, Main.js}: Bytes, {sequential, 8, 24, 32 lanes}, sync" (dickens 11,165,695 / 1,590,271 / 660,479 / 629,759 ns); the 1.4–1.6% and 5.6x are from RESULTS.md "Cleanup and improvements (2026-11-19)" and Writeups/M1-Max-vs-M3-Ultra.md "Parallel scaling" -->
+
+<!-- viz: opt-tech-b-parallel-bars -->
+| Lanes | 1 | 8 | 11 | 16 | 22 | 24 | 25 | 28 | 32 |
+|---|---|---|---|---|---|---|---|---|---|
+| Parallel inflate, mozilla level 1 (ms) | 52.8 | 8.0 | 6.1 | 4.2 | 3.4 | 2.9 | 2.9 | 2.8 | 2.7 |
+| Parallel DEFLATE level 6, dickens (ms) | 119.9 | 17.0 | | | | 6.3 | | | 5.9 |
+| Parallel DEFLATE level 1, mozilla (ms) | 175.4 | 25.2 | | | | 9.2 | | | 8.5 |
+
+| TLS sealing, 4 MB per call | 1 lane | 4 lanes | 8 lanes |
+|---|---|---|---|
+| AES-128-GCM | 6.4 GB/s | 20.8 GB/s | 35.9 GB/s |
+| ChaCha20-Poly1305 | 2.3 GB/s | 7.8 GB/s | 14.6 GB/s |
+<!-- /viz -->
+<!-- src: Tools/probes/results/M3-Ultra-2026-11-20/segments.tsv (mozilla level 1) and lanes.tsv (dickens level 6 encode 119.9, 17.0, 6.3, 5.9; mozilla level 1 encode 175.4, 25.2, 9.2, 8.5 ms); the TLS rows are the table of the TLS section below (Bytes/Benchmarks/RESULTS.md baseline m3-final) -->
 
 #### Static splits and efficiency cores
 
@@ -5694,11 +7320,96 @@ receiver opens records one at a time, which makes it the limit. Opening in paral
 (and so its place in the output) is known only after it is decrypted, since the content type and padding are at its end.<!-- src: OPTIMIZATION-old.md same; AGENTS.md "Records are independent once their sequence numbers are fixed" -->
 In general, parallelism helps only the stage that is the bottleneck, and the next stage becomes the limit.
 
+#### Multi-unit streams: decode whole units into slots, hand them out in order
+
+Parallel inflate has to guess where a stream can be split. Many compressed files say: an `.xz` file written with several
+threads is a sequence of blocks with an index, `pzstd` writes a sequence of Zstandard frames, and `pbzip2` and `bzip2` itself
+write blocks that each decode alone. `ParallelStreamSource` (BytesCompressionAsync) decodes such a stream's units on several
+tasks at once and hands blocks out exactly as the one-task `StreamBlockSource` does: in order, in full pool buffers but the
+last, with the same stop, cancellation, and failure contract (a failure arrives when the emitter reaches the unit, with nothing
+of the unit handed out). `ParallelStreamSource.make` chooses between them, and anything irregular decodes in order, so errors
+stay the in-order decoder's.<!-- src: BytesCompression/RESULTS.md "2026-11-27: multi-unit streams decoded in parallel (`ParallelStreamSource`…)" first paragraph; BytesCompression/Sources/BytesCompressionAsync/ParallelStreamSource.swift header comment and doc comment -->
+
+<!-- viz: opt-tech-b-stream-source -->
+```mermaid
+flowchart LR
+    A["producer: finds the units, queues them in order"] --> B["jobs queue"]
+    B --> C["decoder: takes a free slot, then the next unit"]
+    C --> D["decode the whole unit into the slot"]
+    D --> E["publish in a ring: unit i at i % slots"]
+    E --> F["emitter: takes units in order, checks them"]
+    F --> G["copy into pool buffers, queue full ones"]
+    G --> H["consumer: a writer, a walker"]
+```
+<!-- /viz -->
+<!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelStreamSource.swift header comment ("The tasks (one discarding task group in `run()`)": a producer, decoders, the emitter) -->
+
+How each format's units are found, without decoding them:
+
+| Format | Units | Found by | A unit is accepted when |
+|---|---|---|---|
+| xz | blocks | the streams' indexes, read from the file's end (as `xz --list` does) | its header, LZMA2 data, padding, and CRC-32 or CRC-64 check, and its sizes against its index record |
+| Zstandard | frames | walking frame and block headers | it decodes whole; a frame too large for a slot, and anything that does not walk as a frame, is decoded in order by the streaming decoder |
+| bzip2 | blocks | a vectorized scan for the 48-bit block magic at every bit offset (a block starts at any bit, with no index) | the previous block ended exactly where it starts (or after its stream's header); each block's CRC is checked as it is expanded |
+<!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelStreamSource.swift doc comment "The units, and how each is found"; BytesCompression/RESULTS.md 2026-11-27 first paragraph; BytesCompression/Sources/BytesCompression/BZip2Blocks.swift `BZip2BlockScan` (16 bytes at a time tested for the 8 shifts' pairs) -->
+
+The design follows from what the decoders need:
+
+- **Decode a unit whole into a slot, and hand it out in order from one emitter.** LZMA and Zstandard need their window, so a unit
+  cannot be decoded straight into the consumer's pool buffers, and decoding ahead needs about decoders × unit size of memory
+  however it is arranged (`xz -T0` holds as much). A decoder takes a free slot, then the next unit, in that order, as
+  NativeAEA's segment decoders take a buffer, then a segment ([section 11](#nativeaea-a-decode-pipeline-against-a-file-system)):
+  the unit the emitter waits for always has a slot. The units in flight are consecutive, so a ring indexed by unit % slots
+  needs no more checks.
+- **Find independent units without decoding, and fall back for anything irregular.**
+- **bzip2's false matches are cheap to make on purpose**: the symbol map after a block's header can spell the magic. A match is
+  decoded where it is and accepted only where the previous block ended; the bytes of such false matches that decoders may
+  decode are budgeted to a quarter of the file, and the rest is decoded in order. The budget counts what a retry read, not
+  what the first try planned.
+- **Check a block before handing out any of it.** Expanding a bzip2 block into the slot in the decoder, CRC included, also
+  halved the emitter's work (+2.9% instructions against serial on 1 GB, from +9.8%).
+- **A fallback can hide a bug from tests.** With the scan's chunk overlap removed, the in-order fallback decoded the missed
+  blocks and every test passed; a counter of fallback decodes, asserted at 0, caught it. The same shape: each frame too large for
+  a slot made its own `ChunkedDecompressor` (2.5 MB of buffers), where one made at the first is enough, so a test counts how many
+  were made.
+- **Two decoders of one format must refuse the same streams.** The one-shot Zstandard decoder (the frames decoded in slots)
+  had the whole frame as history and never checked offsets against the frame's window, which streaming does; frames decoded
+  in slots took what decoding in order refused. One-shot now moves its history's start to the window before each block (per
+  block, nothing per sequence, the instruction counts unchanged).<!-- src: LESSONS.md "Decoding multi-unit streams in parallel (2026-11-27)" bullets 1 to 5, 9, 10, 11; BytesCompression/RESULTS.md "Review fixes (baselines `step6-zstd-window-old` → `step6-zstd-window-new`)" -->
+
+What it cost and what it bought (M1 Max, p50; load 25 to 474 during the first measurements, so the times are provisional and
+the instruction counts firm):
+
+| Benchmark | Instructions in order → parallel | Wall in order → parallel |
+|---|---|---|
+| Stream source xz, 8 / 32 MiB | 637 → 636 M / 2,596 → 2,594 M | 72 → 23 ms / 304 → 68 ms |
+| Stream source Zstandard, 8 / 32 MiB | 35 → 34 M / 142 → 139 M | 3.3 → 1.1 ms / 14 → 5.2 ms |
+| Stream source bzip2, 8 / 32 MiB | 434 → 459 M / 1,766 → 1,864 M | 68 → 26 ms / 282 → 87 ms |
+<!-- src: BytesCompression/RESULTS.md "2026-11-27: multi-unit streams decoded in parallel" first table (Benchmark (p50) | Instructions in order → parallel | Wall in order → parallel) -->
+
+The instructions are the same (parallelism moves work, it does not remove it), except bzip2's, which pays for the scan and for
+the false matches. End to end on 1 GB files, through `nunarchive -d` on an idle machine (hyperfine means; Disk writing the
+output):
+
+| Input | `nunarchive` | The tool |
+|---|---|---|
+| `big.bin.xz` (85 blocks) | 277 ms | `xz -dc -T0` 963 ms |
+| `big.bin.bz2` (one `bzip2 -9` stream) | 1.95 s | `pbzip2 -dc` 29.4 s (`bzip2 -dc` 30.8 s) |
+| a `pbzip2`-made `.bz2` | 2.67 s | `pbzip2 -dc` 3.70 s |
+| a `pzstd`-made `.zst` (127 frames) | 189 ms | `pzstd -dc` 242 ms (`zstd -dc` 798 ms) |
+<!-- src: BytesCompression/RESULTS.md "Idle, through `nunarchive -d` (the plan's step-6 table)" paragraph ("`big.bin.xz` 277 ms against `xz -dc -T0` 963, `big.bin.bz2` 1.95 s against `pbzip2` 29.4, the pbzip2-made file 2.67 s against 3.70, the pzstd-made file 189 ms against `pzstd -dc` 242"); Writeups/Archives-Plan-2026-11-27.md "Step 6's timings" single-files table (`bzip2 -dc` 30.8 s, `zstd -dc` 798 ms); BytesCompression/RESULTS.md "End to end on…" (85 blocks; 127 frames) -->
+
+A file `bzip2` wrote is one stream with no index, and `bzip2` and `pbzip2` each decode it on one core (about 30 s). A scan for
+the 48-bit magic finds the blocks without an index, so the same file takes 1.95 s here, with its blocks decoding at once. The pzstd-made `.zst` row was no faster than `pzstd -dc` at first (275 ± 40 ms against 242), and the writes moved it, with the decoder
+unchanged: see [Disk, one file's writes in order](#disk-the-file-systems-limits-in-one-place), in section 11.<!-- src: BytesCompression/RESULTS.md "Idle, through `nunarchive -d`" last sentence ("it tied before Disk wrote one file's pieces in order: Disk/RESULTS.md"); Disk/RESULTS.md "2026-11-27, later: a large file's plain pieces in order" table (275 ± 40 ms before); BytesCompression/RESULTS.md "End to end" table (`big.bin.bz2` one stream: `bzip2`/`pbzip2` one core, about 30 s) -->
+
 #### Other parallelism
 
 scrypt's `p` ROMix calls run on `concurrentPerform` lanes with a table per lane (p = 4, N = 2¹⁴: 58 ms on one lane, 17 ms
 on four, 3.4x, with the same 775 M instructions).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "scrypt N=2^14 r=8 p=4: Bytes, 1 lanes / 4 lanes" 58,359,807 / 17,055,743 ns, 774,574,128 / 774,606,459 instructions; Bytes/Benchmarks/RESULTS-scrypt-x509.md "scrypt" and "Against OpenSSL" -->
 Many-core memory-bound reads and many-archive extraction are in sections [11](#11-techniques-in-the-projects-built-on-bytes) and [13](#13-measuring-honestly).
+One thing that does not parallelize is writes to one file: APFS serializes them, and writers racing for one file cost 40%, so
+Disk writes a large file's pieces in order ([section 11](#disk-the-file-systems-limits-in-one-place)).
 
 #### When not to
 
@@ -5711,9 +7422,31 @@ sequentially only when the first segment fails or no split point exists. And fil
 
 The libraries above are used by four projects whose job is not a codec but a *workload*: packets, archives, extraction.
 Each found its own limits. Two more sections cover what the archive projects share: Disk, the file-system layer under both,
-and Nunarchiver, the app on top. (SocketStream, the fifth, is about concurrency and sockets: Part IV (["SocketStream: what the PR
+and Nunarchiver, the app on top. (SocketStream, the fifth, is about concurrency and sockets: Part III (["SocketStream: what the PR
 toolchain's I/O interfaces made possible"](#2-socketstream-what-the-pr-toolchains-io-interfaces-made-possible)). HTTPBytes,
 the sixth, is a whole protocol family written from scratch on Bytes, and has [a section of its own](#12-case-study-httpbytes).)
+Since this section was first written the archive projects have grown: tar and cpio, single compressed files, 7z, and the
+classic Mac encodings (MacBinary, BinHex, uuencode, AppleSingle) now extract through the same layers, and their subsections
+follow NativeAEA's. The archive layer they share looks like this:
+
+```mermaid
+flowchart TD
+    A["Archive: format detection by magic, then extension"] --> B["walkers and decoders"]
+    B --> C["ZIP: ZipDecoder"]
+    B --> D["AEA, AAR, XIP: ArchiveWalker, CpioWalker"]
+    B --> E["tar, cpio: TarWalker, CpioWalker, StreamArchive"]
+    B --> F["7z: Native7z folders"]
+    B --> G["single files, Mac encodings: CompressedFile, NativeMacEncodings"]
+    E --> H["compressed in any streaming format"]
+    G --> H
+    H --> I["ParallelStreamSource or StreamBlockSource"]
+    C --> J["Disk: planner, writers, limiter, deferred passes"]
+    D --> J
+    F --> J
+    I --> J
+    J --> K["files on APFS"]
+```
+<!-- src: Writeups/Archives-Plan-2026-11-27.md "Step 6, the rest: done" (every format in Swift on Bytes' and BytesCompression's tools; "The layer: `ArchiveFormat` and `Archive` open all of them"; "Every single file and compressed tar or cpio goes through it" (ParallelStreamSource)) and "The shape"; NativeAEA/RESULTS.md "2026-11-27, later: tar, cpio, parallel decoding, the review" ("`StreamArchive` walks tar and cpio (`TarWalker`, `CpioWalker`), plain or compressed") -->
 
 #### MQTT: views, per-type dispatch, and not decoding twice
 
@@ -5722,12 +7455,14 @@ the sixth, is a whole protocol family written from scratch on Bytes, and has [a 
 10,000 PUBLISH packets, every MQTT 5.0 receiver rule checked; the all-core column is 32 threads, each parsing its own
 copies from memory):<!-- src: MQTT/Benchmarks/RESULTS.md "2026-11-19: the same suite on an M1 Max" ("One core" and "All cores" tables, M3 Ultra columns) -->
 
+<!-- viz: opt-tech-b-mqtt-bars -->
 | Workload | 1 core | 32 threads | Mallocs per 10,000 packets |
 |---|---|---|---|
 | Parse PUBLISH, views, every field and property | 25.5 M packets/s (392 µs) | 567 M packets/s | 0 |
 | Parse PUBLISH, conventional (`[UInt8]` indexes, owned values) | 3.0 M packets/s (3,389 µs) | 30 M packets/s | 40,000 |
 | Encode PUBLISH, `BytesWriter` | 45.5 M packets/s (220 µs) | 692 M packets/s | 0 |
 | Encode PUBLISH, conventional (`[UInt8]` appends) | 3.5 M packets/s (2,826 µs) | 34 M packets/s | 30,000 |
+<!-- /viz -->
 <!-- src: MQTT/Benchmarks/RESULTS.md "2026-11-19: the same suite on an M1 Max", M3 Ultra columns (rows selected) -->
 
 On one core, the views parse 8.6x as fast and the writer encodes 12.8x as fast as the conventional code. On all cores the
@@ -5735,7 +7470,7 @@ gaps grow to 18.6x and 20.5x, which the records attribute to the conventional co
 in the allocator (the contention itself was not measured).<!-- src: MQTT/Benchmarks/RESULTS.md "The views against the conventional code" and its Observations; "Current" "Against the conventional code" -->
 The techniques, in the order they mattered:
 
-**Zero-copy views.** Parsing copies nothing: payloads and strings are spans of the input (`~Escapable` view types; Part II,
+**Zero-copy views.** Parsing copies nothing: payloads and strings are spans of the input (`~Escapable` view types; Part I,
 ["`~Escapable`: the compiler checks the lifetime"](#escapable-the-compiler-checks-the-lifetime)). Copying the topic, payload, and strings out of the views (2 allocations
 per packet) takes one core from 25.5 M to 7.2 M packets per second.<!-- src: MQTT/Benchmarks/RESULTS.md "What vectorizes" Copies; "2026-11-19" "One core" table (M3 Ultra) -->
 Views have a price in Swift 6.4: `~Escapable` structs with more than 6 leaf fields are destroyed at `-O` even when every
@@ -5880,7 +7615,7 @@ on ARM64 and a table lookup elsewhere (ZipCrypto's key schedule is a byte-at-a-t
 16.9% on a deflated one.
 <!-- src: NativeZipArchive/Benchmarks/RESULTS.md step17 bullet "Encrypted entries of every method now stream through the 256 KB staging buffer (Deflate64 and LZMA used to be decrypted whole first): every decoder takes input split anywhere"; step18 paragraph "Against a run of the old cipher during the work (instructions, one round), `CRC32.updateRegister` cut ZipCrypto stored 40.6% and deflated 16.9%" and "ZipCrypto's cipher updates through `CRC32.updateRegister`"; Bytes/Sources/Bytes/CRC32.swift `updateRegister` (`Builtin.int_aarch64_crc32b` under `HardwareCRC`); NativeZipArchive/Benchmarks/RESULTS.md step16 "Streamed decryption" (the MAC rule) -->
 
-**One decoder per method makes the memory a number.** The streaming LZMA window is the cost of the method (Part III,
+**One decoder per method makes the memory a number.** The streaming LZMA window is the cost of the method (Part II,
 ["LZMA, LZMA2, and `.xz`"](#lzma-lzma2-and-xz)): the 32 MB xz entry's peak resident memory went from 26 to 58 MB with the
 first streaming decoder, and to 30–33 MB with the capped window (an extraction of many large xz entries holds about one
 window per writer decoding one).
@@ -5976,7 +7711,7 @@ its own copy.<!-- src: AGENTS.md "Shared mutable state the walker reads to decid
 extracts 5.2x faster than `aa extract` (8x less system time). Every one of the 167,542 items `aa extract` writes from the `.aea` matches
 byte for byte, compressed bytes included, which depends on the encoder techniques in [section 8](#8-algorithms-and-data-structures-codec-by-codec). Moving the stages from threads
 to structured concurrency kept wall time within a few percent (10.30 to 10.01 s for the xip, 9.39 to 9.64 s for the aea;
-Part IV, ["NativeAEA: from threads to structured concurrency"](#3-nativeaea-from-threads-to-structured-concurrency)).<!-- src: NativeAEA/RESULTS.md xip section and APFS compression section "Timing" tables; "structured Swift concurrency" table -->
+Part III, ["NativeAEA: from threads to structured concurrency"](#3-nativeaea-from-threads-to-structured-concurrency)).<!-- src: NativeAEA/RESULTS.md xip section and APFS compression section "Timing" tables; "structured Swift concurrency" table -->
 
 **Every format in Swift, every read through Disk** (2026-11-22, M1 Max). The first versions could decode segments with
 Compression as well as with Bytes. The system decoders are gone (`import Compression`, the backend option, and the
@@ -5995,6 +7730,143 @@ took 5.59–5.82 s reading and 5.67–5.88 s mapped (means 5.71 and 5.74). The f
 488–489 MB mapped, because each decoder's read buffer stays resident up to `RawStorage`'s 2 MiB floor, where mapped pages
 are clean and file-backed and outside the footprint.
 <!-- src: NativeAEA/RESULTS.md "2026-11-22, late: Disk's settings inside the options, `ArchiveKind`, input by reads (…)" paragraph "`--input read` against `mapped`" (five alternating rounds, `/usr/bin/time -l`; "read 5.59–5.82 s, mapped 5.67–5.88 s (means 5.71 and 5.74); peak memory footprint read 541–544 MB, mapped 488–489 MB (−53 MB). The default stays `read`: no time to gain, and a mapping turns a file truncated while it's read into SIGBUS for the whole process") -->
+
+#### Single compressed files, tar, and cpio on the same pipeline
+
+Once the segment pipeline existed, a `.gz`, `.bz2`, `.xz`, `.zst`, or `.lzma` file was a one-segment archive and a tar or
+cpio a stream of headers and bodies; none needed a new design. `CompressedFile` decodes a single file through a
+`StreamBlockSource` (or, for a multi-unit stream, the `ParallelStreamSource` of [section 10](#multi-unit-streams-decode-whole-units-into-slots-hand-them-out-in-order))
+into 1 MiB pool buffers, and Disk's writers write the output as one file in pieces. The size of such a file is known only when
+the stream ends, and APFS compression's chunk table is sized by the file's size, so `Planner.beginStreamedFile` writes the file
+plain, queues each piece when the next arrives, marks the last (`piece(…, isLast: true)`), and sets the size then.<!-- src: NativeAEA/RESULTS.md "2026-11-27: single compressed files (`CompressedFile`; baseline `single-files`, M1 Max)" first paragraph ("written by Disk's writers as one file in pieces (`Planner.beginStreamedFile`: the size is known only when the stream ends, so each piece is queued when the next arrives)"); LESSONS.md "One archive layer, two tools, and the app (2026-11-27)" last bullet ("Disk's large files needed their size first (APFS compression's chunk table is sized by it) … `Planner.beginStreamedFile` writes such a file plain, its pieces in order, the last one marked (`piece(…, isLast: true)`), its size set then"); NativeAEA/Sources/NativeAEA/CompressedFile.swift -->
+
+`StreamArchive` walks tar (`TarWalker`: ustar, pax with `SCHILY` and `LIBARCHIVE` extended attributes and creation times, GNU
+long names) and cpio (`CpioWalker`: odc, newc, crc), plain or compressed in any streaming format, with the same discipline as
+the Apple Archive walker: headers parsed in place in the buffers, offsets recorded instead of copies, entries planned into
+Disk. Extraction matched `bsdtar`, `bsdcpio`, and `ditto` tree for tree (`diff -r` on a corpus of many files), and costs no
+malloc per entry: 308 and 316 mallocs per extraction of 1,000 and 4,000 files for tar, 302 and 308 for cpio.<!-- src: Writeups/Archives-Plan-2026-11-27.md "Step 6, the rest: done" bullet "tar and cpio" ("ustar, pax (SCHILY and LIBARCHIVE xattrs, creation times), GNU long names; odc, newc, crc … Matched `bsdtar`, `bsdcpio`, and `ditto` with `diff -r` on corpus A. No mallocs per entry (tar 308/316, cpio 302/308 per extraction from 1,000 to 4,000 files)"); NativeAEA/Sources/NativeAEA/TarWalker.swift, StreamArchive.swift -->
+
+| Corpus, through `nunarchive -d` (M1 Max, idle) | `nunarchive` | `gtar` | `bsdtar` | `ditto -x`, `cpio -i` |
+|---|---|---|---|---|
+| A, many files, `.tar` | 0.99 s | 3.2 s | 5.0 s | |
+| A, `.tar.xz` | 1.05 s | 3.2 s | 6.6 s | |
+| A, `.tar.bz2` | 1.22 s | 6.0 s | 9.0 s | |
+| C, one 1 GB file in a tar, `.tar` | 174 ms | 706 ms | 249 ms | |
+| C, `.tar.gz` | 764 ms | 1,262 ms | 1,085 ms | |
+| A, `.cpgz` | 1.02 s | | | `ditto -x` 11.6 s |
+| A, `.cpio` | 1.01 s | | | `cpio -i` 1.85 s |
+<!-- src: Writeups/Archives-Plan-2026-11-27.md "Step 6's timings" tar and cpio tables (rows: A `.tar` / `.xz` / `.bz2`: nunarchive 0.99 / 1.05 / 1.22 s, `gtar` 3.2 / 3.2 / 6.0, `bsdtar` 5.0 / 6.6 / 9.0; C `.tar` / `.gz`: 174 / 764 ms, `gtar` 706 / 1,262, `bsdtar` 249 / 1,085; cpio A `.cpio` 1.01 s against `cpio -i` 1.85, `.cpgz` 1.02 against `ditto -x` 11.6); NativeAEA/RESULTS.md "2026-11-27, later: tar, cpio, parallel decoding, the review" table -->
+
+The closest rows are the ones with a serial floor: `.tar.zst` against `bsdtar` (1.2x), and `.tar.gz` and `.cpgz` (1.3 to 1.4x), where a
+gzip stream has no independent units and decodes on one core.<!-- src: Writeups/Archives-Plan-2026-11-27.md "Step 6's timings" bullet "The closest rows: B and C `.tar.zst` against `bsdtar` (1.2x), C `.tar.gz` and `.cpgz` (1.3–1.4x, deflate on one core: a gzip stream has no independent units)" -->
+What the formats taught:
+
+- **The archivers' own quirks decide the tests.** macOS `tar`'s ustar and gnutar carry no extended attributes (pax does, as
+  AppleDouble `._` entries before each item); `ditto -c` writes its `._` entries *after* their items; `ditto` and macOS
+  `tar`'s pax read a FIFO's contents and block forever on one, where `bsdcpio` and ustar do not. An AppleDouble entry after its
+  item needs Disk to attach by path (`Planner.addAttachments(…toPath:)`), since the item was planned before its `._` entry
+  was read, and tar names a hard link's target by path (`Planner.hardLink(_:toPath:)`, the path stored in the arena, with no
+  table of every path in the walker).
+- **`com.apple.provenance` is on every entry macOS `tar` writes**, as a pax record and a `._` entry: compare it as bytes
+  before anything is made, or it costs 20 mallocs an entry.
+- **Standard-library conveniences allocated.** `firstRange(of:)` on `[UInt8]` allocated as it searched (200 an entry in a
+  pax header), and `removeLast()` on an `ArraySlice` of a shared array copies it. Byte loops and narrowed ranges took tar's
+  per-entry mallocs from 23 to none, and instructions down a third.
+- **A review that builds tars byte by byte found what every tool-made archive passed**: 19-digit pax numbers and
+  `position + size` overflowing (a trap on a hostile tar), a pax size reserved as claimed (a petabyte when listing), the archive's own
+  `com.apple.quarantine` replacing the extraction's, attributes by path to a finished read-only file failing `EACCES` (the
+  extraction lends owner-write and `UF_IMMUTABLE` for the calls), a chain of hard links by path racing its target (the planner
+  resolves a chain to its first file), and detection of a tar whose first member is named `BZh9…` or `PK…`. Digits are capped
+  at 18, sizes at 2⁶⁰, gathers at 256 MiB, and reservations at 1 MiB until the bytes arrive.<!-- src: LESSONS.md "tar and cpio (2026-11-27)" bullets 1 to 5 and "The step-6 review found what every tool-made archive passed" sub-bullets (Numbers; quarantine; attributes by path; hard links by path; detection) -->
+
+#### Native7z: folders and blocks in parallel
+
+`Native7z` extracts 7z archives in Swift: the container (signature header and next header with their CRCs, plain or encoded
+through any coder chain, 7zAES included), every coder 7-Zip writes but its experimental ones (Copy, LZMA, LZMA2, Deflate,
+Deflate64, BZip2 on BytesCompression's decoders; PPMd variant H; BCJ, BCJ2, ARM, ARM64, PPC, SPARC, IA64, RISC-V, Delta, Swap;
+7zAES with SHA-256 key derivation and AES-256-CBC on ARM's `aesd`), and extraction through Disk. Small single-file folders are
+decoded by the writers; a solid folder and a large file's folder are decoded by folder workers into chunks that the writers write
+as they arrive.<!-- src: Native7z/RESULTS.md "What's there" table (Container, Coders, Extraction rows) -->
+
+The parallelism comes from the archive's structure, not the codec: **7zz's multithreaded LZMA2 encoder resets the dictionary
+every 4 dictionaries** (128 MiB at the default 32 MiB), so each such block decodes on its own, and one solid folder decodes in
+parallel (7-Zip's own `t` does the same). Raw LZMA2 goes through the xz decoder behind a stream and block header the extractor
+makes, never fed an index, stopping at the coder's output size. Measured against `7zz x` on corpora compressed by `7zz a` at its
+defaults (LZMA2 level 5, 32 MiB dictionary, solid) and non-solid (`-ms=off`), through `nunarchive -d` on an idle M1 Max:
+
+| Archive | `nunarchive` | `7zz x` |
+|---|---|---|
+| A, many files, solid (one folder, three blocks) | 1.05 s | 2.22 s |
+| A, non-solid (19,443 folders) | 1.22 s | 3.96 s |
+| B, six files, 335 MB, solid | 94 ms | 153 ms |
+| B, non-solid | 75 ms | 277 ms |
+| C, one 1 GB file (one folder, eight blocks) | 256 ms | 368 ms |
+| C, non-solid | 263 ms | 366 ms |
+<!-- src: Native7z/RESULTS.md "Through `nunarchive -d`, idle (2026-11-27, after the step-6 review's fixes; `hyperfine`, 3 runs)" paragraph ("A 1.05 s against `7zz x` 2.22 (non-solid 1.22 against 3.96), B 94 ms ± 14% against 153 (non-solid 75 against 277), C 256 against 368 (non-solid 263 against 366)") and "The archives" paragraph; "The corpora against `7zz x`" for the folder and block counts -->
+
+Instructions are within ±8% of 7-Zip's (more for A without solid mode: 19,443 folders, each through the xz framing's two CRCs and a
+window sized for it), so the gain is the overlap: file creation (1.8 to 2.2 s of system time for either tool on A) runs on
+Disk's writers in parallel while one folder worker per LZMA2 block decodes, where `7zz` creates files one at a time.<!-- src: Native7z/RESULTS.md "The corpora against `7zz x`" paragraphs after the table ("Instructions are within ±8% of 7-Zip's: more for A without solid mode … Where the time goes: A's file creation (1.8–2.2 s of system time for either tool) runs on Disk's writers in parallel while one folder worker per LZMA2 block decodes, where `7zz` creates files one at a time") -->
+What it taught:
+
+- **Believe declared sizes only as far as the packed bytes can expand.** A table sized from a claimed size grew to 26 GB on a
+  hand-made 2⁶² byte folder; every coder size is bounded at parse time, and a link's claimed size made its capture buffer before
+  decoding (176 bytes of archive took 2 GB) until links of 4 × `PATH_MAX` or more were refused at planning.
+- **Arrays stored in a decoder struct check their uniqueness on every write.** PPMd's 256-byte mask reset made 256 calls per
+  escape; raw tables written through pointers removed them, and `Tools/calls` finds no call in the decode functions but each
+  other and `memmove`.
+- **Decoders that run ahead and FIFO writers deadlock unless buffers are reserved in segment order**, the rule NativeAEA learned
+  (above): the earliest unwritten segment must always hold its buffers. Breaking the order failed no test, because the race
+  needs a worker preempted between claiming a segment and reserving for it.
+- **A password check that is only plausible is not proof.** A Copy folder under 7zAES accepts any key's first bytes, so
+  `checkPassword()` decodes the smallest first file (up to 4 MiB, with a CRC) of an encrypted folder, and an encrypted header that
+  matched its CRC proves the password too. After either, failures in encrypted folders are damage, not a wrong password.<!-- src: LESSONS.md "7z extraction (2026-11-27)" bullets "Believe declared sizes only as far as the packed bytes can expand", "Arrays stored in a decoder struct check their uniqueness on every write", "Decoders that run ahead and FIFO writers deadlock unless buffers are reserved in segment order", "A password check that's only plausible isn't proof", and the review-fixes bullet (a link's claimed size: 176 bytes of archive took 2 GB); Native7z/RESULTS.md "Hot loops" first bullet -->
+
+#### NativeMacEncodings: six-bit alphabets and a copy
+
+Archive Utility does not decode the classic Mac formats itself: it runs `/usr/bin/macbinary`, `/usr/bin/binhex`,
+`/usr/bin/applesingle` (one Apple tool under three names), and `uudecode -p`. Apple's tools were therefore the reference,
+measured directly, and `NativeMacEncodings` decodes MacBinary I to III, BinHex 4.0, uuencode and `uuencode -m`'s Base64, and
+AppleSingle and AppleDouble, with forks and Finder info written through Disk. The measurements also found bugs not to copy:
+`binhex` fails on any non-ASCII name, `macbinary` sets the modification time to the creation time, and `applesingle` refuses the
+specification's 4-byte Mac file info entry.<!-- src: NativeMacEncodings/RESULTS.md "What Archive Utility does (measured)" (first paragraph and the table's rows on non-ASCII names, MacBinary dates, AppleSingle's Mac file info); LESSONS.md "The classic Mac encodings (2026-11-27)" first two bullets -->
+
+The kernels are small. uuencode's six-bit values are arithmetic, `(c − 32) & 63`: 45 instructions per 64 characters, as vector
+code. BinHex's alphabet has gaps, so a 96-byte window of *complemented* values (a `tbl` of 64 bytes and two `tbx` of 16) keeps its
+kernel vectorized at 59 instructions per 64 characters; its remaining cost is the CRC-16 (slicing by 8, 3.75 of 8.9
+instructions a byte) and the run-length expansion. MacBinary and AppleSingle are copies, with the data fork written from the
+mapping. Against the system's tools on a 99.8 MB text file (the tools' instructions from `/usr/bin/time -l`, best of three):
+
+| Input | `NativeMacEncodings` | System tool | Another |
+|---|---|---|---|
+| uuencode, 137 MB | 483 M instructions, 46 ms | `uudecode` 32.2 G, 2.40 s | |
+| `uuencode -m` (Base64), 135 MB | 533 M, 41 ms | `uudecode` 16.3 G, 1.66 s | `base64 -d` 14.5 G, 1.48 s |
+| BinHex, 135 MB | 1.07 G, 111 ms | Apple's `binhex` 4.10 G, 0.38 s | `unar` 43.8 G, 3.41 s |
+| MacBinary III | 88 M, 17 ms | Apple's `macbinary` 137 M, 0.03 s | `unar` 169 M, 0.04 s |
+<!-- src: NativeMacEncodings/RESULTS.md "Kernels (`Tools/loops`)" table (45 and 59 instructions per 64 characters), "Where BinHex's instructions go" (8.9 a byte: kernel 1.2, CRC-16 3.75), and "Against the system's tools" table, rows "text, 99.8 MB, `.uu` (137 MB)", "text, `begin-base64` (135 MB)", "text, `.hqx` (135 MB)", "text, `.bin` (MacBinary III)" (instructions, wall (provisional)); LESSONS.md "The classic Mac encodings" bullet "6-bit alphabets with gaps" -->
+
+uuencode and Base64 run 27 to 67 times fewer instructions than `uudecode` and `base64 -d` (4.8 and 5.4 an output byte against 322 and 145)
+and finish 36 to 87 times sooner; BinHex runs 3.8 times fewer than Apple's tool and 41 times fewer than `unar`'s. Wall times were taken
+while other agents were building, so the counts are the measurement.<!-- src: NativeMacEncodings/RESULTS.md "Against the system's tools" paragraph after the table ("uuencode and Base64 run 27–67x fewer instructions than `uudecode` and `base64 -d` (322 and 145 a byte against 4.8 and 5.4) and finish 36–87x sooner; BinHex 3.8x fewer than Apple's `binhex` and 41x fewer than unar's") and header ("Other agents were building throughout: wall times here are provisional") -->
+
+Every format against its tools, in one place (M1 Max, idle except the Mac encodings; lower is better):
+
+<!-- viz: opt-tech-b-archive-bars -->
+| Input | `nunarchive` | Fastest other |
+|---|---|---|
+| 1 GB `.xz`, multi-block | 277 ms | `xz -dc -T0` 963 ms |
+| 1 GB `.bz2` (`bzip2 -9`) | 1.95 s | `pbzip2 -dc` 29.4 s |
+| 1 GB `.zst` made by `pzstd` | 189 ms | `pzstd -dc` 242 ms |
+| 1 GB `.gz` | 762 ms | `libdeflate-gunzip` 871 ms |
+| 7z, corpus A, solid / non-solid | 1.05 s / 1.22 s | `7zz x` 2.22 s / 3.96 s |
+| 7z, corpus C (one 1 GB file) | 256 ms | `7zz x` 368 ms |
+| Corpus A `.tar` / `.tar.bz2` | 0.99 s / 1.22 s | `gtar` 3.2 s / 6.0 s |
+| Corpus C `.tar` | 174 ms | `bsdtar` 249 ms |
+| Corpus A `.cpgz` | 1.02 s | `ditto -x` 11.6 s |
+| 99.8 MB text, uuencode | 46 ms | `uudecode` 2.40 s |
+| 99.8 MB text, BinHex | 111 ms | Apple's `binhex` 380 ms |
+<!-- /viz -->
+<!-- src: Writeups/Archives-Plan-2026-11-27.md "Step 6's timings" (single files, 7z, tar, cpio tables) and NativeMacEncodings/RESULTS.md "Against the system's tools" (wall times provisional) -->
 
 #### Disk: the file system's limits, in one place
 
@@ -6028,8 +7900,20 @@ and 3% on Xcode's 30,000 (NativeAEA). What does cost is the quarantine attribute
 from 1,491 ms at width 1 to 499 ms at width 6, then rises to 618 ms at 12, while CPU time keeps growing from 1.55 s to
 5.47 s: past the peak the extra threads only add contention inside APFS. Disk's defaults are writers equal to the
 performance cores and a file-system width of the performance cores divided by 4, clamped to 2 through 6. CPU work
-(compressing) runs outside the limiter, which is why more writers than the width help at all (Part III, ["NativeAEA"](#nativeaea-a-decode-pipeline-against-a-file-system)).
-<!-- src: Disk/RESULTS.md "Writers and the file-system width" tables (20,000 files, 24 writers: wall 1,491 / 848 / 526 / 499 / 522 / 618 / 612 ms at widths 1 / 2 / 4 / 6 / 8 / 12 / 16, CPU 1.55 to 5.47 s) and "**Chosen:** writers = performance cores (24 here), width = performance cores / 4, from 2 to 6" -->
+(compressing) runs outside the limiter, which is why more writers than the width help at all (Part II, ["NativeAEA"](#nativeaea-a-decode-pipeline-against-a-file-system)).<!-- src: Disk/RESULTS.md "Writers and the file-system width" tables (20,000 files, 24 writers: wall 1,491 / 848 / 526 / 499 / 522 / 618 / 612 ms at widths 1 / 2 / 4 / 6 / 8 / 12 / 16, CPU 1.55 to 5.47 s) and "**Chosen:** writers = performance cores (24 here), width = performance cores / 4, from 2 to 6" -->
+
+<!-- viz: opt-tech-b-fs-width -->
+The same knee in four measurements, from the NativeZip, NativeAEA, and Disk records above:
+
+| Threads or width | 1 | 2 | 4 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|
+| Disk, 20,000 files, 24 writers: wall (ms) | 1,491 | 848 | 526 | 499 | 522 | 618 | 612 |
+| NativeAEA, 60,000 files, one directory: files a second | 14,282 | | 45,998 | | 36,690 | | 32,571 |
+| NativeAEA, one directory per thread: files a second | 20,381 | | 49,818 | | 36,466 | | 15,407 |
+
+NativeZip's width experiment (workers 1, 2, 4, 8, 32: wall 215, 152, 113, 106, 311 ms; CPU 215, 263, 327, 490, 1,637 ms) is in
+the figure too.
+<!-- /viz -->
 
 **Lazy at the right grain.** A one-file extraction made 963 mallocs and took 510 µs, because each of 24 writers allocated
 its scratch (output, table, chunk, and staging buffers, encoders) at its first job. Making each buffer when it is first
@@ -6051,6 +7935,30 @@ switches from 4,103 to 96 (and 7,000 fewer syscalls). A small queue then costs t
 leaves the file out of the cache, which the next reader pays for. A large *compressed* file written whole is compressed
 by one writer (1 GB of LZBITMAP: 2.6 s, about 400 MB/s); in pieces, writers compress them in parallel.
 <!-- src: Disk/RESULTS.md "macOS APIs for large files (probes: one 1 GB file from memory, p0 / p50 of 3)" table and the paragraphs after it ("All bound by the same rate (about 6.9 GB/s at p50, into the page cache)"; "`F_NOCACHE` saves 38% of the CPU at no gain in time but leaves the file out of the cache"; "1 GB of LZBITMAP 2.6 s (16,384 chunks at about 400 MB/s)") -->
+
+**One file's writes go one at a time, in order** (2026-11-27, M1 Max). A plain large file's pieces were written in any order by
+whichever writers took them. APFS serializes one file's writes, so writers queued at its lock and extended the file out of order,
+which cost 40% and most of the variance. A probe of 1 GiB written as 1 MiB `pwrite`s to one file showed the shape, and
+the fix is that plain pieces now take turns, in piece order, as compressed pieces already did:
+
+| Threads writing one file | Any order | Truncated to its size first | `F_PREALLOCATE` | Turns (piece order) |
+|---|---|---|---|---|
+| 1 | 236 ms | 234 | 234 | 235 |
+| 4 | 323 | 270 | 377 ± 95 | 246 |
+| 8 | 331 | 264 | 321 | 253 |
+<!-- src: Disk/RESULTS.md "2026-11-27, later: a large file's plain pieces in order (M1 Max, idle)" probe table (1 GiB in 1 MiB `pwrite`s to one file, hyperfine mean of 6) -->
+
+| Through `nunarchive -d` (8 writers) | Before | After | Reference |
+|---|---|---|---|
+| `big.bin.pzstd.zst` (716 MB, 1.06 GB out) | 275 ± 40 ms | **197 ± 7.5 ms** | `pzstd -dc > file` 242 ± 5 ms |
+| A 1 GB file in a plain tar | 266 ± 69 ms | **162 ± 5 ms** | one writer: 160 ± 4 ms |
+<!-- src: Disk/RESULTS.md same section, second table ("Through `nunarchive -d` (default 8 writers; before → after)") -->
+
+The turns beat the other ways of helping APFS (truncating first, preallocating) at 4 and 8 threads, and the variance fell with
+them (± 7.5 ms against ± 40). The lesson is about which side to time: `nunarchive` decoded this file 27% faster than `pzstd` (`-t`, no output: 131 ms against 167) and
+still lost to `pzstd -dc > file` (275 ± 40 ms against 242) until the writes were fixed, so when a decoder wins and the
+extraction does not, time the writer counts (`--writer-threads 1`) before the decoder. Different files still write in
+parallel; only one file's pieces take turns.<!-- src: LESSONS.md "Decoding multi-unit streams in parallel (2026-11-27)" bullet "One file's writes go one at a time, in order" ("nunarchive lost to `pzstd -dc > file` (275 ± 40 ms against 242) though it decoded 27% faster (`-t`: 131 against 167) … When a decoder wins and the extraction doesn't, time the writer counts (`--writer-threads 1`) before the decoder"); Disk/RESULTS.md same section ("APFS serializes one file's writes; writers queued at its lock, extending it out of order, cost 40% (and the variance). Different files still write in parallel") -->
 
 **Progress that costs nothing.** `ExtractionProgress` is polled by a client's timer. Each worker counts in a slot of its own,
 one relaxed add per entry (and per piece of a large file), the slot padded to 128 bytes so no two share a cache line, and
@@ -6125,13 +8033,15 @@ it with the compiler as the arbiter.
 
 #### Nunarchiver: the app and its two traps
 
-Nunarchiver replaces Archive Utility for `.zip`, `.aea`, `.aar`, and `.xip`, expanding next to the archive through Disk's
-staging and showing a progress window that polls `ExtractionProgress`. Most of its record is interface; two traps are
+Nunarchiver replaces Archive Utility for `.zip`, `.aea`, `.aar`, and `.xip`, and since 2026-11-27 for tar, cpio, single
+compressed files, 7z, and the classic Mac encodings too, all opened through `NativeArchives` (the one archive layer the app
+and the `nunarchive` and `nunzip` tools share), expanding next to the archive through Disk's
+staging and showing a progress window that polls `ExtractionProgress`.<!-- src: Writeups/Archives-Plan-2026-11-27.md "Step 6, the rest: done" bullet "The layer" ("`ArchiveFormat` and `Archive` open all of them; `nunarchive` lists, tests, extracts; the app has document types for each") and "Step 5 (the app on `NativeArchives`), done"; AGENTS.md Repository table (NativeArchives row) --> Most of its record is interface; two traps are
 performance ones, and both made the same code in the app minutes slow where the command-line tool took seconds.
 
 - **A GUI app with no frontmost window runs its work at background quality of service.** Every thread sat at priority 4, on
   the efficiency cores only: Xcode's `.xip` took minutes where `nunarchiver` took 10 s. The fix is two lines: start the work
-  in a child task at `.userInitiated` (`withPriority(.userInitiated)`, in [Part II](#counting-time-and-priority)), and hold
+  in a child task at `.userInitiated` (`withPriority(.userInitiated)`, in [Part I](#counting-time-and-priority)), and hold
   `ProcessInfo.beginActivity([.userInitiated, .idleSystemSleepDisabled], …)` while any expansion runs, which opts out of
   App Nap and idle sleep. `ps -M -p PID` shows the thread priorities.
 - **Xcode's autogenerated scheme can instrument Release builds for code coverage, packages included.** The result is a
@@ -6238,16 +8148,18 @@ A parser's speed is decided by how it finds delimiters, and that decision is exp
 it. So three throwaway parsers ran on the 401 real request heads first, measured with the processor's own instruction
 and cycle counters (`proc_pid_rusage`):<!-- src: HTTPBytes/RESULTS.md "The design, from three prototypes (PLAN.md, phase 0.5)" -->
 
+<!-- viz: opt-tech-b-http-proto -->
 | Strategy | ns per head | instructions per byte | cycles per byte |
 |---|---|---|---|
 | A. Scan each line for its delimiters (16-byte `firstByteOffset` tests) | 168 | **2.62** | 0.93 |
 | B. **Structural index**: classify 64-byte blocks into bitmasks once, walk them with `ctz` | **112** | 3.18 | **0.62** |
 | picohttpparser (scalar on ARM: its fast path is SSE4.2) | 225 | 7.81 | 1.23 |
 | llhttp (a generated state machine) | 220 | 6.55 | 1.20 |
+<!-- /viz -->
 <!-- src: HTTPBytes/RESULTS.md "The design, from three prototypes" table (rows A, B, picohttpparser, llhttp); same numbers in HTTPBytes/PLAN.md "Phase 0.5" Result -->
 
 A ran 18% fewer instructions than B (2.62 against 3.18) and 50% more cycles (0.93 against 0.62). The reason is
-[branch misprediction](#15-branches-prediction-and-mispredicts). Header lines are 15 to 40 bytes, and a scan of that
+[branch misprediction](FOUNDATIONS.md#15-branches-prediction-and-mispredicts). Header lines are 15 to 40 bytes, and a scan of that
 length exits at a different place on each line, so the scan's exit branch mispredicts. B turns "where
 does this line end" into a bit scan of a mask that was built without any data-dependent branch, so the work that
 varies, finding the next set bit, is a `ctz`, not a loop. A judge that counted instructions would have picked the
@@ -6268,6 +8180,31 @@ arithmetic on one register. For an HTTP head two masks suffice:
 - **stops**: control characters (a tab included) and DEL. A field value ends at the first stop, which must be CR then LF.
 - **non-token bytes**: the first one in a field name must be the colon, so the name needs no other check.
 
+The head's parse, as a pipeline of four stages:
+
+```mermaid
+flowchart LR
+    A["input bytes"] --> B["64-byte block, four 16-byte loads"]
+    B --> C["ByteBlock masks: stops and non-token bytes"]
+    C --> D["walk: shift the mask, count trailing zeros"]
+    D --> E["events: request line, each field, head end"]
+    E --> F["a caller acts on each event, or HTTPFieldStore keeps them"]
+    D -->|"a line crosses the block"| B
+```
+
+<!-- viz: opt-tech-b-http-block -->
+One 64-byte block of a request, walked in four steps (`GET /index.html HTTP/1.1`, `Host: example.com`, `Accept: */*`, and an
+empty line, then the first bytes of the next request):
+
+| Step | Scan | Result |
+|---|---|---|
+| Request line | first set stop bit from bit 0 | bit 24 (CR); LF at 25 |
+| `Host` field | first non-token bit from 26; first stop from 32 | bit 30 (the colon); bit 43 (CR) |
+| `Accept` field | first non-token bit from 45; first stop from 53 | bit 51 (the colon); bit 56 (CR) |
+| End | a stop at the line's first byte, 58 | CR LF ends the head: 60 bytes |
+<!-- /viz -->
+<!-- src: computed from the example head by the figure (the same classification as HTTPBytes' `isStop` and token tests: HTTPBytes/Sources/HTTP1/HeadScanner.swift, HTTPBytes/Sources/HTTPBytes/Method.swift `controlOrDelete`); the layout follows the published HTTPBytes page's block diagram -->
+
 A field line is then two bit scans. Here is the walk's core, simplified from `HeadScanner.nextStop(_:from:)`; the mask is
 shifted so that bit 0 is the line's first byte, and the first set bit is the line's end:
 
@@ -6280,7 +8217,7 @@ if bits != 0 { return start &+ bits.trailingZeroBitCount }     // the line's end
 <!-- src: HTTPBytes/Sources/HTTP1/HeadScanner.swift nextStop(_:from:) (simplified: the block bookkeeping and the clamp to the byte count are left out) -->
 
 Swift's SIMD cannot express the 64-byte movemask this needs: NEON has no `pmovmskb`, and the equivalent is a reduction
-tree. So Bytes gained [`ByteBlock`](#byteblock-64-bytes-tested-into-one-mask) (Part II, section 7), with the reduction
+tree. So Bytes gained [`ByteBlock`](#byteblock-64-bytes-tested-into-one-mask) (Part I, section 7), with the reduction
 in the `CBytesNEON` C module and a portable fallback. Here is the loop that finds the end of a line crossing block
 boundaries (`farStop`), from the release object, with a comment on each group of lines:
 
@@ -6306,10 +8243,13 @@ farStop loop:                         ; one 64-byte block per iteration; 29 inst
     cmp    x9, x2
     b.ge   <L0>
 ```
-<!-- src: Tools/loops HTTPBytes/.build/agent-tools/HTTP1.o 'farStop' --body (release object, 2026-11-23; 29 instructions, depth 0, vector128: 4 addp.16b, 4 and.16b, 4 cmeq.16b, 4 cmhi.16b, 4 orr.16b, 2 add, 2 ldp, 1 b.ge, 1 cbnz, 1 cmp, 1 fmov, 1 tbnz; listing abbreviated by repeating-groups); the test's 12 vector operations per 64 bytes: HTTPBytes/Sources/HTTPBytes/Method.swift controlOrDelete doc ("On 64-byte blocks, 12 vector operations instead of 20") -->
+<!-- src: Tools/loops HTTPBytes/.build/agent-tools/HTTP1.o 'farStop' --body (release object; 29 instructions after Bytes' 2026-11-25 unchecked block loads, 48 before: HTTPBytes/RESULTS.md "2026-11-25: Bytes' block loads and `cmeq` matching"; depth 0, vector128: 4 addp.16b, 4 and.16b, 4 cmeq.16b, 4 cmhi.16b, 4 orr.16b, 2 add, 2 ldp, 1 b.ge, 1 cbnz, 1 cmp, 1 fmov, 1 tbnz; listing abbreviated by repeating-groups); the test's 12 vector operations per 64 bytes: HTTPBytes/Sources/HTTPBytes/Method.swift controlOrDelete doc ("On 64-byte blocks, 12 vector operations instead of 20") -->
 
 Sixty-four bytes of classification take 12 vector instructions, the reduction 8 more and a move: 21 instructions, a third of
-an instruction per byte, with no branch until the answer is known.<!-- src: the farStop listing above: 4 cmhi + 4 cmeq + 4 orr = 12, 4 and + 4 addp = 8, 1 fmov; 21 divided by 64 bytes = 0.33 -->
+an instruction per byte, with no branch until the answer is known. The loop is 29 instructions because Bytes' `byteBlock(at:)`
+loads its four vectors unchecked under its one precondition (the `tbnz` at the top): with four checked offset loads the same loop
+had been 48 instructions a block, since each checked load kept its own compare and branch in the loop instead of folding into
+an enclosing check. That change alone took 3 to 18% of the instructions off every head row, 586 K to 501 K (−15%) on the 401 request heads, with nothing changed in HTTPBytes.<!-- src: HTTPBytes/RESULTS.md "2026-11-25: Bytes' block loads and `cmeq` matching" ("`farStop` loop: 48 → 29 instructions a block"; table rows request heads 586 K → 501 K (−15%), response heads −12%, 1,000 × 20 fields of 128 B −18%); LESSONS.md "Block loads, `cmeq`, and dense candidates (2026-11-25)" first bullet ("Checked offset loads don't fold into an enclosing check … HTTPBytes' `farStop` 48 instructions a block, 29 unchecked") --><!-- src: the farStop listing above: 4 cmhi + 4 cmeq + 4 orr = 12, 4 and + 4 addp = 8, 1 fmov; 21 divided by 64 bytes = 0.33 -->
 
 #### From the prototype to a library: inlining, memory, unchecked loads
 
@@ -6343,6 +8283,7 @@ cycles a head; HTTPBytes was at 491. Seven steps, measured in cycles per head wi
 that matter (`req`: 401 requests; `resp`: 383 responses; `tiny`: 38-byte requests; `f1` and `f128`: 20 fields of 1 or
 128 bytes):<!-- src: HTTPBytes/RESULTS.md "2026-11-23: HTTP/1 heads against cursed-http (baseline http1-opt)" step table: Start row (req 491), cursed-http row (req 275); cursed-http's README claim: same section, first paragraph -->
 
+<!-- viz: opt-tech-b-http-steps -->
 | Step | req | resp | tiny | f1 | f128 |
 |---|---|---|---|---|---|
 | Start | 491 (2,407 instr.) | 807 | 107 | 774 | 1,714 |
@@ -6355,6 +8296,7 @@ that matter (`req`: 401 requests; `resp`: 383 responses; `tiny`: 38-byte request
 | 7. Masks from four plain loads, not `ld4` | **258** | **426** | **52** | **365** | **788** |
 | cursed-http | 275 | 366 | 47 | 353 | 1,028 |
 | picohttpparser | 711 | 1,055 | 62 | 651 | 2,590 |
+<!-- /viz -->
 <!-- src: HTTPBytes/RESULTS.md "2026-11-23: HTTP/1 heads against cursed-http" step table, rows Start, 1 to 7, cursed-http, picohttpparser (columns req, resp, tiny, f1, f128; the instruction count in the Start row is the table's (2,407)); step descriptions condensed from the same rows -->
 
 What each step was, in terms the earlier sections taught:
@@ -6604,6 +8546,7 @@ an option and off by default. Measure a validator against real traffic before ma
 
 Per iteration, p50, from the `final-1` baseline. References are the same machine in the same run.
 
+<!-- viz: opt-tech-b-http-bars -->
 | Workload | HTTPBytes | Fastest other | Others |
 |---|---|---|---|
 | HTTP/1: 401 real request heads (232 KB) | **35 µs** | cursed-http 38 µs | picohttpparser 92, llhttp 89 |
@@ -6618,6 +8561,7 @@ Per iteration, p50, from the `final-1` baseline. References are the same machine
 | QPACK encode, 401 requests, 4 KB table | **107 µs** | cursed-http 238 | ls-qpack 751 |
 | Structured Fields, 1,000 dictionaries | **196 µs** | | swift-http-structured-headers 22,000 µs |
 | 1 MB gzip body, chunked in 4 KB, decoded | **530 µs** | | system zlib, whole body, 627 µs |
+<!-- /viz -->
 <!-- src: HTTPBytes/Benchmarks baseline final-1 (final-1.tsv), "Time (wall clock)" rows: "HTTP/1 request heads (401 requests, 232 KB)" (HTTPBytes 35, cursed-http 38, picohttpparser 92, llhttp 89), "(top-1k, 3,533 requests, 4.1 MB)" (761, 806, 1,773, 1,744), "HTTP/1 response heads (383 responses, 365 KB)" (53, 45, 127, 131), "(1,000 × 20 fields of 128 B)" (254, 322, 485 llhttp, 806 picohttpparser), "HTTP/1 requests into owned fields (401 requests)" (111 µs, 0 mallocs; HTTPFields 604 µs, 3,669 mallocs), "Fields: 3,000 lookups by name" (8.127, 634), "HPACK decode (401 requests)" (132, 162, 228, 552), "HPACK encode (401 requests)" (89, 239 ls-hpack, 244 cursed-http, 1,422), "QPACK decode (401 requests, 4,096 table)" (120, 171, 235), "QPACK encode (401 requests, 4,096 table)" (107, 238, 751), "Structured Fields: 1,000 dictionaries (7 members)" (196, 22,000), "Body 1 MB text, gzip, chunked in 4 KB" (530) and "gzip, whole: zlib (system)" (627) -->
 
 Where HTTPBytes is behind: HTTP/1 responses (13 to 16% more cycles than cursed-http, from the mispredictions above) and
@@ -6682,7 +8626,7 @@ decoder also a `ResettableByteTransform`, keeping its codecs between bodies. The
 var body = dechunker.then(gzipDecoder)
 ```
 
-A pipeline finishes when its last stage does (Part II's [one end-of-stream rule](#one-end-of-stream-rule)). For a body that is
+A pipeline finishes when its last stage does (Part I's [one end-of-stream rule](#one-end-of-stream-rule)). For a body that is
 the wrong stage to decide. The gzip stream ends before the chunked body does: a body whose last chunk never arrived read as
 finished, and bytes inside the chunked body after the gzip stream (an attacker's second request, say) were left in the
 connection to be read as the next message. That is request smuggling, found by the review of this first version.<!-- src: HTTPBytes/RESULTS.md "round 2, bodies as pipeline stages" ("composing the stages with Bytes' then(_:) finishes the pipeline when its last stage finishes, so dechunker.then(gzipDecoder) ended a body at the gzip stream's end. A body missing its last chunk read as finished, and bytes inside the chunked body after the stream (an attacker's request) were left to be read as the next message: request smuggling"); AGENTS.md "A pipeline ends when its last stage ends: a framing stage must not be followed by one that can end first" -->
@@ -6804,7 +8748,7 @@ check that has never failed has not been shown to check.<!-- src: AGENTS.md "A s
 
 `HTTPDate` (RFC 9110 §5.6.7) parses the three formats a recipient must accept and writes the one senders should use,
 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`: always 29 bytes, so every field has its place). A fixed-width format with fixed
-characters is a **SWAR** problem: ordinary 64-bit integer operations on eight packed bytes, as in Part II's
+characters is a **SWAR** problem: ordinary 64-bit integer operations on eight packed bytes, as in Part I's
 [numbers written as ASCII digits](#numbers-written-as-ascii-digits). The date is read as four overlapping 8-byte words, at offsets 0, 8, 16, and 21:
 the fixed bytes (the commas, spaces, colons, and ` GMT`) are checked by masks and XORs against their expected bytes, and the 14
 digits by one test:<!-- src: HTTPBytes/Sources/HTTPBytes/HTTPDate.swift doc comment ("IMF-fixdate, 29 bytes, is read as four 8-byte words: the fixed bytes checked with masks, the 14 digits with one SWAR test, the month by a perfect hash of its three letters, and the date turned into days without branches (Howard Hinnant's days_from_civil); the day name is checked against the one the date has") and `imfFixdate` (loads at 0, 8, 16, 21) -->
@@ -6839,7 +8783,7 @@ with 1,000 mallocs; 1,000 `Date` fields from the cache take 13 K instructions an
 are stated: the parser is case-sensitive (Foundation's and Python's are not), a mismatched weekday is refused, and second 60 is
 accepted as the next minute's first.<!-- src: HTTPBytes/RESULTS.md "round 2, dates and field values" table rows "Date, Last-Modified (3,375): parse" (771 K, 44 µs; 228 instructions, 13 ns per value), "… Foundation Date.HTTPFormatStyle" (27 M, 1,544 µs, 3,807 mallocs; 8,000, 457 ns), "1,000 dates written" (319 K, 20 µs; Foundation 4.4 M, 272 µs, 1,000 mallocs), "1,000 Date fields from HTTPDateCache" (13 K, 1.5 µs); the paragraph on tests and "Deliberate differences: case-sensitive …, a mismatched weekday refused, second 60 accepted as the next minute's first (Go refuses it)" -->
 
-Bytes' own `UTCDateTime` ([Part II](#hexadecimal-and-dates)) uses the same day count.
+Bytes' own `UTCDateTime` ([Part I](#hexadecimal-and-dates)) uses the same day count.
 
 #### Round 2: field values as views, and a vector-scan pass
 
@@ -7024,15 +8968,28 @@ nearly did, and the rules that came out of each.
 
 #### Count instructions, then ask the CPU
 
-Instruction counts are stable between runs, and times drift (Part I, ["Instructions, cycles, and time"](#51-instructions-cycles-and-time)). So judge a change
-by instruction counts, allocation counts, and codegen, and compare *times* only within one interleaved run (Part I,
-["Interleaved A/B runs"](#54-interleaved-ab-runs)).<!-- src: AGENTS.md "Compare times only within one interleaved run" -->
+Instruction counts are stable between runs, and times drift ([FOUNDATIONS.md, section 5.1](FOUNDATIONS.md#51-instructions-cycles-and-time)). So judge a change
+by instruction counts, allocation counts, and codegen, and compare *times* only within one interleaved run
+([FOUNDATIONS.md, section 5.4](FOUNDATIONS.md#54-interleaved-ab-runs)).<!-- src: AGENTS.md "Compare times only within one interleaved run" -->
 But instructions can mislead in both directions. Stitching cut time 40% while instructions barely moved ([section 7](#7-branches-and-data-dependent-work)); the
 LZMA decoder's instructions rose while cycles fell; the Base64 encoder's instructions fell 2.3x with no change in speed
 ([section 2](#2-remove-the-checks-the-compiler-cannot-prove-away)). Where instruction counts and time disagree, `Tools/counters` says why (useful, discarded, front-end, and
 back-end cycles).<!-- src: Bytes/Benchmarks/RESULTS.md "ChaCha20-Poly1305, stitched"; RESULTS.md LZMA; OPTIMIZATION-old.md "6." -->
-Counts have their own noise too, under about 100 K instructions per iteration and in file-system benchmarks (Part I,
-["Instructions, cycles, and time"](#51-instructions-cycles-and-time), gives the ranges).<!-- src: AGENTS.md "What one run can't tell" -->
+The cases in this document where the variant with fewer instructions was slower or no faster:
+
+<!-- viz: opt-tech-b-prototype-lesson -->
+| Case | Instructions | Cycles or time | Section |
+|---|---|---|---|
+| HTTP/1 prototype: scan each line (A) against structural index (B) | A has 18% fewer (2.62 against 3.18 per byte) | A takes 50% more cycles (0.93 against 0.62 per byte) | [12](#prototype-the-scanning-strategy-before-the-api) |
+| HTTP/1 masks: `ld4` packing against four plain loads | 5% fewer with `ld4` | 5 to 16% more cycles | [12](#seven-steps-past-cursed-http) |
+| Stitched ChaCha20-Poly1305 | barely moved | time fell 40% | [7](#7-branches-and-data-dependent-work) |
+| LZMA decoder | rose | cycles fell | [7](#7-branches-and-data-dependent-work) |
+| Base64 encoder | fell 2.3x | no change in speed | [2](#2-remove-the-checks-the-compiler-cannot-prove-away) |
+<!-- /viz -->
+<!-- src: this section's paragraph above and section 12's tables (HTTPBytes/RESULTS.md "The design, from three prototypes" and "What was kept and why" bullet "ByteBlock stays in byte order"); Bytes/Benchmarks/RESULTS.md "ChaCha20-Poly1305, stitched"; RESULTS.md LZMA; OPTIMIZATION-old.md "6." -->
+
+Counts have their own noise too, under about 100 K instructions per iteration and in file-system benchmarks
+([FOUNDATIONS.md, section 5.1](FOUNDATIONS.md#51-instructions-cycles-and-time) gives the ranges).<!-- src: AGENTS.md "What one run can't tell" -->
 
 #### One process per benchmark, so fixtures are lazy
 
@@ -7171,7 +9128,7 @@ does from what the chip does.<!-- src: Writeups/M1-Max-vs-M3-Ultra.md intro; OPT
 machines, an M1 Max core takes 1.31x as long as an M3 Ultra core (geometric mean of the time ratio). The clock ratio is
 1.25 (4.05 against 3.23 GHz), so the M3 gets about 4% more done per clock. Other packages: Base64 (then its own package)
 1.27, MQTT 1.34, NativeZip 1.33, BinaryParsingComparison 1.30, SocketStream 1.32. The three builds (NEON, portable C, Swift
-only) stay within 1.4% of each other on both chips, so the portable builds' near-zero cost (Part II, ["Builds and traits:
+only) stay within 1.4% of each other on both chips, so the portable builds' near-zero cost (Part I, ["Builds and traits:
 optimized, `Portable`, and no-C"](#15-builds-and-traits-optimized-portable-and-no-c)) is not an M3 artifact.
 
 Bytes' standings against the references hold. Zstandard's lead over libzstd shrinks from 1.29x to 1.09x on large inputs,
@@ -7232,24 +9189,46 @@ and a four-register `tbx` four, with 8 cycles of latency ([section 4](#4-write-s
 
 **What changed in the code for the M1 Max.** One instruction nobody had used (`udot`; [section 4](#4-write-simd-by-hand-and-reach-instructions-swift-cannot-name): Adler-32 from 29.6 to
 56.9 GB/s) and the efficiency cores ([section 10](#10-parallelism)). **What did not help:** software prefetch on CRC-32 (the fold already runs
-at the memory rate; a distance of 8 KB lost 10–49%), interleaving two halves, and buffer alignment. Candidates not tried:
-AES counter mode with 12 blocks in flight instead of 8 (it is at the bound of eight 3-cycle round chains, and the units
-allow about 1.5x more), store-heavy and short-copy code, and Base64's decoder lookups (tuned around the M3's micro-op
-counts for `tbl` and `tbx`).<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "M1 Max-specific optimizations explored"; OPTIMIZATION-old.md "15." "What did not help" -->
+at the memory rate; a distance of 8 KB lost 10–49%), interleaving two halves, and buffer alignment. Candidates not tried
+when this was written: AES counter mode with 12 blocks in flight instead of 8 (it was at the bound of eight 3-cycle round
+chains, and the units allowed about 1.5x more), store-heavy and short-copy code, and Base64's decoder lookups (tuned around
+the M3's micro-op counts for `tbl` and `tbx`).<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "M1 Max-specific optimizations explored"; OPTIMIZATION-old.md "15." "What did not help" -->
+All three were tried afterwards, on 2026-11-27: twelve AES blocks gave −18% and −25% rather than 1.5x ([section 9](#aes-gcm)),
+short back-references from registers ([section 8](#deflate-rfc-1951-and-gzipzlib)) gave 2 to 5 times the old paths' speed at
+distances 1 to 15, and Base64's decoder window is kept complemented so the first lookup is a 4-register `tbl` and one `mvn`
+(−5.6% to −11.6% from 1 KB to 64 MB). The same pass turned CRC-32's fold into 12 accumulators (−11%).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: short back-references from registers, Base64's complemented window, CRC-32 with 12 lanes (M1 Max)" (Base64 1 KB / 16 KB 493 / 404 µs → 436 / 381 µs, −11.6% / −5.6%; 1 MB 401 → 367 µs, −8.5%; CRC-32 −11%) and "2026-11-27: AES-CTR with 12 blocks in flight" (−18%, −25%); LESSONS.md "Patterns from registers…" first bullet ("distances 1–15 all ran at the same speed, 2–5x the old paths") -->
 
 **The method, in three rules.** Keep Instructions beside times when comparing machines: they show whether the same code
 ran (771 of 773 matched). Where benchmarks name the chip's lane count, pair them by hand. And when a standalone probe (a C
 copy of the kernel, or a plain Swift loop over the API) disagrees with a benchmark row, believe neither until you know why.<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "How the comparison was made"; AGENTS.md "A second machine" lessons -->
 
-## Part IV. Concurrency and further reading
 
-Parts I to III made one thread fast. This part is about the thread count, and about the cost of the machinery that
-moves work between threads. Swift's concurrency model is built from a few pieces (tasks, executors, suspension points,
-isolation), and each has a runtime cost that is invisible in source code and visible in a profile. The part starts
-from first principles, then follows three real programs that use the machinery: SocketStream (the one that pushes
-hardest, on a toolchain that is not yet released), NativeAEA (which replaced its own threads with structured
-concurrency), and NativeZipArchive plus BytesAsync (worker pools and offloading). It ends with the limitations these
-projects met and a reading list.
+#### The traps at a glance
+
+The section's traps, by what you would see first:
+
+| Symptom | Cause | Rule |
+|---|---|---|
+| A speedup that is too large (3.4x picohttpparser) | The benchmark summed its results, and every parse threw `headTooLarge` at once | Check every item in `setup:`, never a sum or a count |
+| A row is bimodal and its p50 floats with load | A lazy global read inside the loop checks `swift_once` every iteration (about 36 instructions through `dispatch_once_f`) | Capture fixtures as locals or parameters |
+| A benchmark suite takes hours | The `benchmarks` closure builds fixtures, and runs at every process start | The closure registers only; fixtures are lazy in `setup:` |
+| A comparison with a library favors you | The malloc interposer adds a cost to every allocation, which hurts libraries that allocate per call | Timed configurations do not count mallocs; allocation gates are separate, single-threaded benchmarks |
+| File-system rows 3 to 5 times slower, 7 to 8 M more instructions | A volume 98% full, with indexers using cores | Check free space; run an interleaved control with the change reverted |
+| Identical code differs between two builds | A constant of about 1.3 K instructions per iteration between harness builds | Compare instruction counts within one build, with a reference row as the control |
+| Unchanged code 5 to 15% slower | Other builds and benchmarks on the machine | Judge by counts and codegen; re-time on an idle machine |
+| A saved baseline vanished | `ab-old-*` and `ab-new-*` are shared names, and `baseline update` overwrites them silently | Name baselines after the work; check `git status` for modified `results.json` |
+<!-- src: the subsections of this section (each row is one of its paragraphs: "A benchmark that sums results measures failures", "No lazy globals inside a measured loop", "One process per benchmark, so fixtures are lazy", "Malloc counting biases comparisons with libraries", "The machine's state is part of the measurement", "Old and new in one run, and the references as controls", "Several agents at once") -->
+
+## Part III. Concurrency
+
+[FOUNDATIONS.md](FOUNDATIONS.md) and Parts I and II made one thread fast. This part is about the thread count, and about
+the cost of the machinery that moves work between threads. Swift's concurrency model is built from a few pieces (tasks,
+executors, suspension points, isolation), and each has a runtime cost that is invisible in source code and visible in a
+profile. The part starts from first principles, then follows three real programs that use the machinery: SocketStream (the
+one that pushes hardest, on a toolchain that is not yet released), NativeAEA (which replaced its own threads with
+structured concurrency), and NativeZipArchive plus BytesAsync (worker pools and offloading). It ends with the limitations
+these projects met. [Part IV](#part-iv-swift-features-for-performance-and-safety) then asks which Swift features would
+make this code faster and safer, and [Part V](#part-v-further-reading) is the reading list.
 
 ### 1. Swift concurrency for performance, from first principles
 
@@ -7335,6 +9314,30 @@ nonisolated(nonsending) func parse(_ buffer: inout ByteBuffer) async throws -> I
   caller's actor". It is the right choice for heavy synchronous work that should stay off an actor. Its parameters and
   result cross an isolation boundary, so they must be `Sendable` (or `sending`).
 
+The three spellings differ in where the task's code runs and in how many times the runtime has to move it. The figure
+follows one call from a caller on an actor, `await work()`, through each spelling. The diagram is the same story in
+text: the first spelling makes two moves, the second none, the third two (and its work runs on the pool, never on the
+caller's actor).
+
+<!-- viz: opt-concurrency-hops -->
+```mermaid
+sequenceDiagram
+    participant A as Caller's actor
+    participant P as Cooperative pool
+    Note over A: await work(), plain nonisolated async (SE-0338)
+    A->>P: swift_task_switch on entry: wrong executor, enqueue job
+    Note over P: work() runs on a pool thread
+    P->>A: swift_task_switch after the call: enqueue job on the actor
+    Note over A: caller continues
+    Note over A: await work(), nonisolated(nonsending)
+    Note over A: work() runs inline on the actor, no switch
+    Note over A: await work(), @concurrent
+    A->>P: enqueue job on the pool
+    Note over P: work() runs on a pool thread, never on the actor
+    P->>A: resume the caller on the actor
+```
+<!-- /viz -->
+
 Two Package.swift settings in this repository show the direction. Bytes enables the upcoming feature
 `NonisolatedNonsendingByDefault`, which makes a plain `nonisolated async` function mean `nonisolated(nonsending)`;
 SocketStream's notes say swift-platform-executors builds with it too, which is why its own async APIs run on their
@@ -7347,7 +9350,7 @@ function.
 NativeAEA's rule is the same idea in two layers: the public entry points are `@concurrent` (they start their own task
 tree off the caller's actor), and every internal async function is `nonisolated(nonsending)`, so work inside the tree
 makes no hops.
-<!-- src: NativeAEA/ARCHITECTURE.md §9 "The public functions are @concurrent; everything inside is nonisolated(nonsending)"; AGENTS.md Lessons "Threads to structured concurrency" -->
+<!-- src: NativeAEA/ARCHITECTURE.md §9 "The public functions are @concurrent; everything inside is nonisolated(nonsending)"; LESSONS.md "Threads to structured concurrency" -->
 
 #### 1.4 `Sendable` and `sending`
 
@@ -7361,7 +9364,7 @@ over `@Sendable` where it fits.
 <!-- src: AGENTS.md "Ground rules": "`sending` over `@Sendable` where it fits"; SE-0430 "The `Task` creation APIs" adopt sending; MacOSX.sdk _Concurrency.swiftinterface `addTask(name:executorPreference:priority:operation: sending @escaping @isolated(any) …)` -->
 One trap met in these projects is that a `sending` closure cannot append to a local array that the caller reads
 afterwards, while a plain (non-escaping, non-`sending`) closure parameter can.
-<!-- src: AGENTS.md Lessons "`sending` closures can't append to a caller's local that's read afterwards; a plain closure parameter can" -->
+<!-- src: LESSONS.md "`sending` closures can't append to a caller's local that's read afterwards; a plain closure parameter can" -->
 
 NativeAEA's concurrency primitives, which only hold `Mutex` and `Atomic` state, are checked `Sendable`; classes whose
 fields only one task touches are `@unchecked Sendable`, with the reason stated beside the field.
@@ -7379,26 +9382,47 @@ its own: each operation is one task tree.
 
 A task has a **priority**, which a child task inherits from its parent. An `async` `main` task runs at priority 21 (`.medium`, the default), which is not `.userInitiated` (25); a command that wants its work at a specific
 priority starts a child task with that priority and does the work there.
-<!-- src: AGENTS.md Lessons "An async main task runs at priority 21, not user-initiated: start the work in a child task with a priority"; NativeAEA/ARCHITECTURE.md §1 "Its async main task runs at the default priority"; TaskPriority raw values (medium 21, userInitiated 25) -->
+<!-- src: LESSONS.md "An async main task runs at priority 21, not user-initiated: start the work in a child task with a priority"; NativeAEA/ARCHITECTURE.md §1 "Its async main task runs at the default priority"; TaskPriority raw values (medium 21, userInitiated 25) -->
 
 **Cancellation** is cooperative: cancelling a task sets a flag, and code must look at it (`Task.isCancelled`,
 `try Task.checkCancellation()`) or register a handler. `withTaskCancellationHandler` runs a closure, synchronously, in
 whoever cancels. NativeAEA uses one handler per operation, around its whole task group, which fails the extraction
 context and closes the pools and queues so every waiter wakes. That one handler beats a handler per `await`.
-<!-- src: NativeAEA/ARCHITECTURE.md §11 "Cancellation has one handler per operation"; AGENTS.md Lessons "One withTaskCancellationHandler per operation ... beats a handler per await" -->
+<!-- src: NativeAEA/ARCHITECTURE.md §11 "Cancellation has one handler per operation"; LESSONS.md "One withTaskCancellationHandler per operation ... beats a handler per await" -->
 
 #### 1.6 Continuations: checked and unsafe
 
 An `async` function can wait for something that is not itself `async` (a callback, a lock release, another thread's
-signal) with a **continuation**: `withCheckedContinuation` or `withUnsafeContinuation` suspends the task and hands you a
-value to call `resume` on exactly once. The **checked** form verifies that, at the price of an allocation per wait;
-the **unsafe** form does not check and does not allocate. In code that waits about once per file, that allocation is
-worth avoiding. BytesAsync's primitives (which began as NativeAEA's) use `UnsafeContinuation` in release builds (inside a
-`@safe` wrapper, `Continuation`) and `CheckedContinuation` in debug builds, where the check is worth the allocation.
-<!-- src: NativeAEA/ARCHITECTURE.md §9 "The primitives": "Release builds use UnsafeContinuation ... debug builds use CheckedContinuation ... (it allocates a canary per wait, so release builds don't use it: writers wait for the file system about once per file)"; AGENTS.md Lessons "A CheckedContinuation allocates per wait" -->
-BytesAsync's Dispatch hop does the same, with a comment stating why it is safe: "resumed exactly once, by the block,
-after `work` returns".
-<!-- src: Bytes/Sources/BytesAsync/Offloading.swift `perform(on:_:)` comment -->
+signal) with a **continuation**: a call that suspends the task and hands you a value to call `resume` on, which must
+happen exactly once. Swift has three kinds, and the repository has used all three:
+
+- **`CheckedContinuation`** (`withCheckedContinuation`) verifies the rule at run time, at the price of an allocation per
+  wait (a canary object that reports a lost or doubled resume).
+- **`UnsafeContinuation`** (`withUnsafeContinuation`) does not verify and does not allocate. A lost resume hangs the
+  task, and a doubled one is undefined behavior.
+- **`Continuation`** (SE-0528, Implemented in Swift 6.4, in the macOS 27 SDK's `_Concurrency`) is noncopyable:
+  `resume` consumes it, so a second resume does not compile, and one dropped without a resume traps ("Continuation was
+  deinitialized without being resumed"). It allocates nothing and is the same type in debug and release builds.
+<!-- src: LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)" first bullet; Writeups/Async-Leases-Plan-2026-11-25.md "What the probes and the SDK show"; SE-0528 header read 2026-11-27 ("Status: Implemented (Swift 6.4)"); NativeAEA/ARCHITECTURE.md §9 and LESSONS.md "A CheckedContinuation allocates per wait" for the checked form's per-wait cost -->
+
+NativeAEA's waits began on `UnsafeContinuation` in release builds and `CheckedContinuation` in debug builds, because a
+writer waits for the file system about once per file and the checked form's allocation was worth avoiding there. Since
+2026-11-25 every wait in BytesAsync and its clients is on the SDK's `Continuation`, through one helper, `wait(in:_:)`
+in `Waiting.swift`: it decides under the lock whether the task must wait at all, keeps the continuation or answers at
+once, and traps with a message if a path does neither or both. A lost wake-up that used to hang a release build is now
+a crash with a message, and the compiler rejects a double resume. `AsyncLimiter.release`'s locked closure went from 54
+to 25 instructions (it also dropped a copy-on-write uniqueness check on the waiters' array); no `swift_allocObject`
+appears in the wait paths.
+<!-- src: Bytes/Sources/BytesAsync/Waiting.swift header comment and `wait(in:_:)`; Writeups/Async-Leases-Plan-2026-11-25.md "What the probes and the SDK show" (54 → 25 for `AsyncLimiter.release`'s locked closure; Bytes-Survey-2026-11-24.md says 54 → 35 for the whole function) and its Outcome section -->
+Two waits stay off it. BytesAsync's Dispatch hop, `perform(on:_:)`, resumes from an escaping `DispatchQueue.async`
+closure, which cannot consume a captured noncopyable value, so it keeps `UnsafeContinuation` with a comment stating why
+it is safe: "resumed exactly once, by the block, after `work` returns". And Disk's `Removal.wait()` (a tree being
+removed on a background queue, waited on by any number of tasks, once per discard) still uses `CheckedContinuation`.
+<!-- src: Bytes/Sources/BytesAsync/Offloading.swift `perform(on:_:)` comment; Writeups/Async-Leases-Plan-2026-11-25.md Review item 9; Disk/Sources/Disk/Staging.swift `Removal.wait()` (a working-tree file, untracked when checked 2026-11-27) -->
+A closure cannot consume a parameter it captures, so a continuation cannot go straight into a `Mutex.withLock` closure:
+`wait(in:_:)` moves it into a local `Optional` first and the closure `take()`s it. Section 5 lists the two compiler bugs
+met on the way.
+<!-- src: LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)" second and "Compiler bugs" bullets -->
 
 A wait built this way follows a fixed recipe:
 
@@ -7406,7 +9430,7 @@ A wait built this way follows a fixed recipe:
 2. If not, suspend, and inside the continuation's body check again under the lock, then store the continuation there,
    so a wake-up cannot slip between the check and the store (no lost wake-ups).
 3. The waker takes a waiter out under the lock and resumes it **after releasing** the lock.
-<!-- src: AGENTS.md Lessons "Waits are Mutex state plus a continuation, taken synchronously under the lock when nothing has to wait; check again under the lock inside the continuation's body, remove a waiter under the lock, resume it outside"; NativeAEA/ARCHITECTURE.md §9 "The primitives" -->
+<!-- src: LESSONS.md "Waits are Mutex state plus a continuation, taken synchronously under the lock when nothing has to wait; check again under the lock inside the continuation's body, remove a waiter under the lock, resume it outside"; NativeAEA/ARCHITECTURE.md §9 "The primitives" -->
 
 #### 1.7 Task executors and executor preference
 
@@ -7442,18 +9466,21 @@ byte for byte, its payload is the size sent. Optionally the stream is compressed
 encrypted (TLS 1.3 records, ChaCha20-Poly1305) through Bytes pipelines, and undone at the other end.
 <!-- src: SocketStream/README.md first paragraph -->
 It is both a benchmark of Bytes and MQTT in a real transfer, and the vehicle for trying out unreleased concurrency
-interfaces. Its sources are 993 lines in six files: 899 in the library's five, 94 in the command-line tool.
-<!-- src: wc -l SocketStream/Sources/SocketStream/*.swift (23+270+186+73+347 = 899) plus Sources/socket-stream/TransferCommand.swift (94) = 993 -->
+interfaces. Its sources are 1,008 lines in six files: 914 in the library's five, 94 in the command-line tool.
+<!-- src: wc -l SocketStream/Sources/SocketStream/*.swift on 2026-11-27 (73+286+23+347+185 = 914) plus Sources/socket-stream/TransferCommand.swift (94) = 1,008; the earlier text said 993 (899 + 94) -->
+
 
 #### 2.2 Which interfaces, from which toolchain
 
 Three different things are unreleased or experimental, and it helps to keep them apart.
 
 1. **A compiler pull request.** swift-platform-executors' I/O is behind its `ExperimentalIO` trait and needs a toolchain
-   with swiftlang/swift#91981, "the split continuation". That PR is not merged, so no release or `main` snapshot has
-   it, and swiftly cannot install it. SocketStream is built and measured with the PR's macOS toolchain build 2511
-   (Swift 6.5-dev, October 25). The package names it in its `.swift-toolchain` file as `pr-91981`.
-   <!-- src: SocketStream/README.md "Requirements"; SocketStream/.swift-toolchain contents "pr-91981" -->
+   with swiftlang/swift#91981, "the split continuation" (now SE-0564, Accepted). The PR was merged into `main` on
+   2026-11-18 (commit 6c557eb), after SocketStream was measured, and no release has it. SocketStream is built and
+   measured with the PR's macOS toolchain build 2511 (Swift 6.5-dev, October 25); a `main` snapshot from after the merge
+   should work too, but has not been tried here. The package names the PR build in its `.swift-toolchain` file as
+   `pr-91981`.
+   <!-- src: SocketStream/README.md "Requirements" ("merged on 2026-11-18 (6c557eb): no release has it yet, and `main` snapshots from after that date should (untested here)"); SocketStream/.swift-toolchain contents "pr-91981"; gh pr view 91981 --repo swiftlang/swift on 2026-11-27 (MERGED, mergedAt 2026-11-18T17:05:39Z, merge commit 6c557eb9a60a); SE-0564 header (Status: Accepted; Implementation: swiftlang/swift#91981). The earlier text said the PR was not merged. -->
 2. **A package.** [swift-platform-executors](https://github.com/swiftlang/swift-platform-executors) provides
    `TCPListener`, `TCPConnection`, and `PThreadTaskExecutor` (a task executor that owns its threads; SocketStream picks
    its I/O backend built on kqueue, the macOS kernel's event-notification interface). SocketStream pins it to one revision, `bd74d56cde5767a8bf43f803379b00790a7e9798`, with
@@ -7531,12 +9558,14 @@ it takes two measurements, because each answers a different question.
 
 **Counting calls (LLDB breakpoints on `swift_task_switch`).** Over one transfer of 64 B packets:
 
+<!-- viz: opt-concurrency-switches-socket -->
 | Per transfer | 20,000 packets | 80,000 packets | Per socket read or write |
 |---|---|---|---|
 | Socket reads + writes | 22 | 88 | |
 | `swift_task_switch`, plain `nonisolated` async functions | 85 | 201 | 2.5 |
 | `swift_task_switch`, `nonisolated(nonsending)` | 55 | 113 | 0.9 |
 | Jobs run by the executors (`swift_job_run`) | 14–16 | 14–24 | 0 |
+<!-- /viz -->
 <!-- src: SocketStream/RESULTS.md "Concurrency: no hops, and no executor checks on the I/O path" table -->
 
 A plain `nonisolated` async function calls `swift_task_switch` "on entry and after each call it makes, to make sure it's
@@ -7612,7 +9641,7 @@ public extension ByteBuffer {
 // SocketStream's use:
 return try await receive { output throws(IOError) in try await connection.read(into: &output) }
 ```
-<!-- src: Bytes/Sources/BytesAsync/Buffers.swift lines 22-24; SocketStream/Sources/SocketStream/ReceiveBuffer.swift `read(from:)` -->
+<!-- src: Bytes/Sources/BytesAsync/Buffers.swift lines 84-86 (`receive`; the earlier text cited lines 22-24); SocketStream/Sources/SocketStream/ReceiveBuffer.swift `read(from:)` -->
 
 It is not an `async` overload of the synchronous `fill`, because "with a closure that names its error type, Swift 6.4
 finds such a call ambiguous, from async code even when the closure doesn't suspend". Moving the transfer onto
@@ -7634,7 +9663,7 @@ retain and release per read).
 <!-- src: SocketStream/RESULTS.md "Allocations: none per packet" bullets "Receiving" and "Sending"; Transfer.swift `encode` doc comment -->
 
 The packet code itself skips the 153-byte `MQTTPacket` enum on both ends (`MQTTFrame` and per-type `init(parsing:)`/
-`write(to:)`; see Part III, ["MQTT: views, per-type dispatch, and not decoding twice"](#mqtt-views-per-type-dispatch-and-not-decoding-twice)). In memory that took checking
+`write(to:)`; see Part II, ["MQTT: views, per-type dispatch, and not decoding twice"](#mqtt-views-per-type-dispatch-and-not-decoding-twice)). In memory that took checking
 from 21.2 to 36.4 M packets/s (+72%) and encoding from 26.2 to 43.4 M packets/s (+65%), and 64 B on one connection
 from 16.1 to 22.4 M packets/s (+39%).
 <!-- src: SocketStream/RESULTS.md "Skipping the MQTTPacket enum (nonsending-scan16 → frames)" -->
@@ -7777,9 +9806,10 @@ a synchronous fast path under the lock, no lost wake-ups, one waiter per event r
 reserved up front (so the steady state allocates nothing), and closing resumes everyone.
 <!-- src: NativeAEA/ARCHITECTURE.md §9 "The primitives" -->
 `Synchronization`'s `Mutex` (SE-0433) and `Atomic` (SE-0410) hold the state. These primitives began as NativeAEA's own
-(and Disk's, nearly word for word); since 2026-11-21 they are `BytesAsync`'s `Continuation`, `WaiterQueue`, `AsyncLimiter`,
-`AsyncIndexPool`, `AsyncLatch`, `AsyncQueue`, and `AsyncHandoff`, one implementation shared by NativeAEA, Disk, and
-NativeZip (Part II, ["Waiting primitives: one implementation each"](#waiting-primitives-one-implementation-each)). NativeAEA's
+(and Disk's, nearly word for word); since 2026-11-21 they are `BytesAsync`'s `WaiterQueue`, `AsyncLimiter`,
+`AsyncIndexPool`, `AsyncLatch`, `AsyncQueue`, and `AsyncHandoff` (plus, until 2026-11-25, its own `Continuation`, now the
+standard library's), one implementation shared by NativeAEA, Disk, and
+NativeZip (Part I, ["Waiting primitives: one implementation each"](#waiting-primitives-one-implementation-each)). NativeAEA's
 `JobQueue` became `AsyncQueue` with its unused wait-time counter dropped; the per-buffer reference counts, once an array of
 `AtomicCounter` objects (a class around `Atomic`, so that arrays could hold one), are one `RelaxedCounters`, which saved the
 pool 30–36 mallocs an extraction.
@@ -7794,10 +9824,12 @@ index. Waking everyone happens only on close or failure.
 `extract`, `forEachEntry`, `decrypt`, and `verify` are `@concurrent async throws(AEAError)`; everything inside is
 `nonisolated(nonsending)`. The count that justified the second rule, on a 1,001-file archive with LLDB:
 
+<!-- viz: opt-concurrency-switches-aea -->
 | Operation | `swift_task_switch` before | after |
 |---|---|---|
 | Extraction | 21,374 | 1,467–1,481 |
 | Listing | 6,222 | 312 |
+<!-- /viz -->
 <!-- src: NativeAEA/RESULTS.md "What mattered" (21,374 → 1,481); NativeAEA/ARCHITECTURE.md §9 "Executors and priorities" (listing 312, 6,222 before; extracting 1,467 (21,374)). Both files describe the same measurement (1,001-file archive, LLDB, extraction, after the change) and neither says which run it was; both are uncommitted, so git can't tell which is later. Shown as the range of the two records. -->
 
 The two records of the extraction count differ (1,467 in ARCHITECTURE.md, 1,481 in RESULTS.md) but describe the same
@@ -7837,11 +9869,11 @@ variants). So decoders inherit the caller's priority and do not yield, and no cu
 state the decoders are suspended on a full buffer pool, so they are not competing.
 <!-- src: NativeAEA/ARCHITECTURE.md §9 "Executors and priorities"; NativeAEA/RESULTS.md "32 CPU-bound decoder tasks didn't starve the walker" -->
 The general lesson, from AGENTS.md: "Measure before adding an executor."
-<!-- src: AGENTS.md Lessons "CPU-bound tasks filling the cooperative pool didn't starve the others ... Measure before adding an executor" -->
+<!-- src: LESSONS.md "CPU-bound tasks filling the cooperative pool didn't starve the others ... Measure before adding an executor" -->
 
 The entry points are the one place priority is set: an async `main` task is at priority 21, so `run()` starts one child at
 `.userInitiated`, the quality of service the old threads had. That is now `BytesAsync`'s `withPriority(_:operation:)`, which
-the app uses too (Part III, ["Nunarchiver"](#nunarchiver-the-app-and-its-two-traps)).
+the app uses too (Part II, ["Nunarchiver"](#nunarchiver-the-app-and-its-two-traps)).
 <!-- src: NativeAEA/ARCHITECTURE.md §1; NativeAEA/RESULTS.md "What mattered" ("the async main task is at 21, the old threads were user-initiated") -->
 
 #### 3.4 One cancellation handler, and cancellation that releases everything
@@ -7859,13 +9891,13 @@ Failure follows the same path: the first error wins, is stored under the stream'
 #### 3.5 Two smaller lessons from the same rewrite
 
 - **A pool of slots sized for the wrong latency.** Pools that jobs hold until they finish wait on the queue's latency,
-  not on the work: four large-file slots made the walker wait 6.0 s of 9.0 s (Part III, ["NativeAEA: a decode pipeline
+  not on the work: four large-file slots made the walker wait 6.0 s of 9.0 s (Part II, ["NativeAEA: a decode pipeline
   against a file system"](#nativeaea-a-decode-pipeline-against-a-file-system), has the case and the fix).
-  <!-- src: AGENTS.md Lessons "A pool of slots that jobs hold until they finish waits on the queue's latency" -->
+  <!-- src: LESSONS.md "A pool of slots that jobs hold until they finish waits on the queue's latency" -->
 - **Resident memory from a buffer sized for the largest item.** Giving read buffers' pages back after each use
-  (`madvise`, described in the same Part III section) saved 170–230 MB across 32 read buffers of 16 MiB, with no
+  (`madvise`, described in the same Part II section) saved 170–230 MB across 32 read buffers of 16 MiB, with no
   system time.
-  <!-- src: AGENTS.md Lessons "A buffer sized for the largest item stays resident at that size" -->
+  <!-- src: LESSONS.md "A buffer sized for the largest item stays resident at that size" -->
 
 ### 4. NativeZipArchive's worker pools and BytesAsync's offload
 
@@ -7883,7 +9915,7 @@ The function is `nonisolated(nonsending)`, so the inline path runs on the caller
 <!-- src: Concurrency.swift doc comment and signature -->
 
 **The right width is set by the kernel, not the cores.** Workers creating files contend in the kernel, file-system-wide,
-so file creation is capped at 8 workers, with one worker per entry of 1 MB or more beyond that (Part III,
+so file creation is capped at 8 workers, with one worker per entry of 1 MB or more beyond that (Part II,
 ["NativeZipArchive: the kernel is the limit"](#nativeziparchive-the-kernel-is-the-limit), has the width experiments). `ZipExtractor` expresses the same rule without
 knowing the counts in advance: "Eight workers take anything; the rest (up to `--jobs`, default all cores) take only
 large files".
@@ -7892,7 +9924,7 @@ large files".
 **Queue discipline.** `ZipExtractor.extract(maxConcurrency:stopOnFirstError:_:)` starts the workers first and then runs
 the planning closure (open archives, select entries, prompt, create directories, resolve collisions). Each planned file
 is queued at once: large ones (1 MB or more) largest first, small ones in order. Overlapping the planning with the writes
-takes it off the wall clock (Part III, ["NativeZipArchive: the kernel is the limit"](#nativeziparchive-the-kernel-is-the-limit), has the numbers). A file replacing
+takes it off the wall clock (Part II, ["NativeZipArchive: the kernel is the limit"](#nativeziparchive-the-kernel-is-the-limit), has the numbers). A file replacing
 one that is already being written waits until the pool is done; symbolic links follow every file, then directory
 metadata, deepest level first, each level in parallel.
 <!-- src: NativeZipArchive/Benchmarks/RESULTS.md step15 "Parallelism" bullets -->
@@ -7903,7 +9935,7 @@ child task while chunk N+1 inflates, for deflated entries of 4 MB or more. The d
 the new one, so the two buffers alternate with nothing allocated per chunk. (NativeZip's own `ChunkHandoff`, 137 lines
 on raw `UnsafeContinuation`s, became that type, and the 8-archive row's instructions did not move: 4.17 G before and after.)
 <!-- src: NativeZipArchive/Benchmarks/RESULTS.md "step3" bullet on inflatePipelined (the function is now `decodePipelined`: NativeZipArchive/Sources/NativeZip/ZipDecoder.swift); ZipDecoder.swift lines 507–510 (`typealias ChunkHandoff = AsyncHandoff<ZipDecoder.Chunk>` and its doc comment); NativeZipArchive/Benchmarks/RESULTS.md "2026-11-21: a quarantine option; the mapping and the handoff shared" table row "`ChunkHandoff` (137 lines on raw `UnsafeContinuation`s)" (Extract 8 archives of 64 MB 4.17 → 4.17 G) -->
-Parallel writes to one file gain nothing, because the kernel serializes them (Part III, ["NativeZipArchive: the kernel
+Parallel writes to one file gain nothing, because the kernel serializes them (Part II, ["NativeZipArchive: the kernel
 is the limit"](#nativeziparchive-the-kernel-is-the-limit)).
 <!-- src: NativeZipArchive/Benchmarks/RESULTS.md step15 "One large stored file (1 GB)" bullet -->
 
@@ -7924,35 +9956,40 @@ The helper behind the first is a one-line `@concurrent` function, `perform(_:)`,
 <!-- src: Bytes/Sources/BytesAsync/Offloading.swift lines 20-23 -->
 DEFLATE level 1 in 64 KiB calls took the same time with `concurrently()` as in place, and a Dispatch queue hop cost
 +7%.
-<!-- src: AGENTS.md Lessons "Offload synchronous work with a @concurrent function taking a non-escaping @Sendable closure ... DEFLATE level 1 in 64 KiB calls: same time as in place, a Dispatch queue hop +7%" -->
+<!-- src: LESSONS.md "Offload synchronous work with a @concurrent function taking a non-escaping @Sendable closure ... DEFLATE level 1 in 64 KiB calls: same time as in place, a Dispatch queue hop +7%" -->
 The Dispatch form is for callers that must keep long work off the cooperative pool's threads, or on a queue with its
 own quality of service.
 <!-- src: Offloading.swift header comment -->
 
-Two limits are stated in the source and in AGENTS.md. First, a generic `@concurrent` function called on a type parameter
+Two limits are stated in the source and in LESSONS.md. First, a generic `@concurrent` function called on a type parameter
 warns that its conformance "may be isolated" under `InferIsolatedConformances`, even with `SendableMetatype`; the closure
 form does not. Second, APIs that borrow caller storage (`inout`, spans) are not `@concurrent`, since the borrowed
 storage "can't cross isolation domains" (as `@concurrent` functions, their callers would have to send it); they stay
 `nonisolated(nonsending)` and move only their workers off the caller.
-<!-- src: AGENTS.md Lessons "Bytes cleanup" offload bullet and "async APIs that take inout storage are nonisolated(nonsending) (otherwise @concurrent, and callers must send self)"; Bytes/Sources/BytesAsync/ParallelCodecs.swift header ("which can't cross isolation domains"); Bytes/Package.swift line 18 InferIsolatedConformances -->
+<!-- src: LESSONS.md "Bytes cleanup" offload bullet and "async APIs that take inout storage are nonisolated(nonsending) (otherwise @concurrent, and callers must send self)"; BytesCompression/Sources/BytesCompressionAsync/ParallelCodecs.swift header ("which can't cross isolation domains"; the file moved from BytesAsync with the codec split); Bytes/Package.swift line 18 InferIsolatedConformances -->
 
-The parallel codecs use the same pattern. Their async entry points are `nonisolated(nonsending)` rather than
-`@concurrent`, "because they borrow the caller's `inout` output span", and run their workers as child tasks of a
-discarding task group (`runConcurrently`) or on a Dispatch queue (`run(on:)`).
-<!-- src: Bytes/Sources/BytesAsync/ParallelCodecs.swift header comment and lines 20-48 -->
-Cancellation is cooperative inside them: a task cancellation handler sets `ChunkScheduler`'s stop flag, chunks under way
-finish, and the call throws `BytesError.cancelled` (Part III, ["Chunks pulled from a queue, not rounds"](#chunks-pulled-from-a-queue-not-rounds)).
-<!-- src: Bytes/Benchmarks/RESULTS.md "Cancellation for the async parallel codecs" -->
+The parallel codecs (in `BytesCompressionAsync`, over `BytesCompression`'s `ChunkBatch` and `SegmentBatch`) use the same
+pattern. Their async entry points are `nonisolated(nonsending)` rather than `@concurrent`, because they borrow the
+caller's `inout` output span, and run their workers as child tasks of a discarding task group (`runConcurrently`) or on a
+Dispatch queue (`run(on:)`).
+<!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelCodecs.swift header comment and `ChunkBatch.runConcurrently()`/`run(on:)` (the file was Bytes/Sources/BytesAsync/ParallelCodecs.swift in the earlier text) -->
+Cancellation is cooperative inside them: a task cancellation handler stops the call's workers (`ChunkBatch.stop()`, a
+`StopFlag`), chunks under way finish, and the call throws `CancellableError.cancelled` (the codecs' own failures arrive
+as `.failed`; Bytes' `CancellableError<Failure>` replaced `BytesError.cancelled`). Part II,
+["Chunks pulled from a queue, not rounds"](#chunks-pulled-from-a-queue-not-rounds), has the scheduler.
+<!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelCodecs.swift header "Cancellation:" paragraph; Bytes/Sources/Bytes/BytesReader.swift `CancellableError` (line 63); Bytes/Benchmarks/RESULTS.md "Cancellation for the async parallel codecs" and the later note that `BytesError.cancelled` is gone (line 128) -->
 
 As for how the parallel forms compare, a task group was up to 10% faster than `concurrentPerform` in the harness
 (dickens L1 2.01 against 2.19 ms) and 0–7% faster in the benchmarks, with more spread, but allocates more per call (34 and 98 mallocs at 8 and 24
-lanes, against 11 and 27; Part III, ["Allocation-free code"](#6-allocation-free-code)).
+lanes, against 11 and 27; Part II, ["Allocation-free code"](#6-allocation-free-code)).
 <!-- src: Bytes/Benchmarks/RESULTS.md "A task group was up to 10% faster than concurrentPerform" and "Allocation: the sequential paths allocate nothing" -->
 
-Lending memory across an await is the last piece. `RawSpan.withLentBytes` and `OutputRawSpan.withLentFreeCapacity` hand
-a `Sendable` lent value to child tasks that must finish before the call returns, which awaiting them ensures, so spans can
-feed task groups without copying.
-<!-- src: Bytes/Sources/BytesAsync/Lending.swift header comment and doc comments -->
+Lending memory across an await is the last piece. `RawSpan.withLentBytesAsync` and
+`OutputRawSpan.withLentFreeCapacityAsync` (BytesAsync's forms of Bytes' `withLentBytes` and `withLentFreeCapacity`) hand a
+`Sendable` lent value to child tasks that must finish before the call returns, which awaiting them ensures, so spans can
+feed task groups without copying. Part IV, [section 3.2](#32-read-only-spans-shared-with-child-tasks), shows why a span
+cannot go to a child task directly.
+<!-- src: Bytes/Sources/BytesAsync/Lending.swift header comment and doc comments (the async forms are named apart from the synchronous ones: with one name Swift 6.4 finds a call ambiguous) -->
 
 ### 5. Limitations and compiler bugs met in concurrency and nearby
 
@@ -7970,9 +10007,11 @@ by number only; the reproducers are kept outside the repository.
 | **Leased buffers are unimplemented on `PThreadTaskExecutor`** | The closure-based `read { }`/`write { }` that would encode into a platform buffer cannot run | Encode into your own batch and write it |
 | **A plain `nonisolated` async function checks the executor on entry and after each call** | 2.5 `swift_task_switch` per socket operation | `nonisolated(nonsending)` |
 | **A `throws(E)` closure passed to an untyped generic `rethrows` API** (`Array.withUnsafeMutableBytes`) throws the wrong error, silently; with a `Void` or tuple result the compiler crashes. Report 25, swiftlang/swift#90291 | A `BytesError` printed `()` | `array.withOutputRawSpan { }` or `array.mutableSpan.withUnsafeMutableBytes` |
-| **A sync method and an `async` overload of one name taking a `throws(E)` closure are ambiguous** from async code, across modules too (Disk against BytesAsync's `withLentBytes`) | Does not compile | Different names (`fill`, `receive`), or a two-line helper in the client |
-| **`ManagedBuffer` is explicitly not `Sendable`** | A subclass declaring `@unchecked Sendable` warns ("inherits an unavailable Sendable conformance") | Keep the subclass internal and wrap it in an `@unchecked Sendable` struct (`RelaxedCounters`) |
-| **An enum returned from `Mutex.withLock` that is not `Sendable`** | Region-isolation warning ("result … cannot be returned") from the PR toolchain, none from Xcode's compiler | Make the type `Sendable`; build new BytesAsync API with both compilers |
+| **A sync method and an `async` overload of one name taking a `throws(E)` closure are ambiguous** from async code, across modules too (Disk against BytesAsync's `withLentBytes`) | Does not compile | Different names: `fill` and `receive`, `withLentBytes` and `withLentBytesAsync`, `append(writingUpTo:)` and `append(receivingUpTo:)` |
+| **`ManagedBuffer` is explicitly not `Sendable`** | A subclass declaring `@unchecked Sendable` warns ("inherits an unavailable Sendable conformance") | Was: keep the subclass internal and wrap it in an `@unchecked Sendable` struct. Now `RelaxedCounters` is a `Sendable` final class holding a `UniqueArray<Atomic<Int>>`, with no `@unchecked` (one more allocation and load per access) |
+| **An enum returned from `Mutex.withLock` that is not `Sendable`** | Region-isolation warning ("result … cannot be returned") from the PR toolchain, none from Xcode's compiler | Make the type `Sendable` (`WaiterQueue` is conditionally `Sendable`, and so are `AsyncQueue`'s carriers); build new BytesAsync API with both compilers |
+| **A consuming call through an optional chain on a noncopyable `let`** (`holder?.token.use()`) | "Consumed more than once", or "copy of noncopyable typed value. This is a compiler bug" when the payload is generic. Report 29, cross-linked to swiftlang/swift#93788 | Unwrap first: `if let holder = consume holder { … }` |
+| **A double optional of a generic `Continuation`** (`Continuation<Element, Never>??`) in generic code | IRGen overflows its stack at `-Onone` (`-O` compiles). Report 30 | A small `~Copyable` enum returned from `withLock` and switched on (`AsyncHandoff.send`/`receive`, `AsyncQueue.pop`) |
 | **Swift Testing's `#expect` cannot read a `~Copyable` value's property**, nor take a `~Escapable` value | Does not compile | Bind the property (or the span's result) to a `let` first |
 | **`do { } catch` around a typed-throws call boxes the error** (`swift_allocError`) | An allocation per thrown error | `do throws(E) { }` |
 | **A span of a global `let` from another file** is rejected ("lifetime-dependent value escapes its scope") when files compile separately, as in debug builds; accepted with whole-module optimization | Debug builds fail, release builds pass | Bind the global to a local first |
@@ -7980,19 +10019,774 @@ by number only; the reproducers are kept outside the repository.
 | **`package-benchmark`'s malloc interposer traps on thread exit** (`count_free` calling `calloc` in `_pthread_tsd_cleanup`) | Benchmarks that start threads cannot count mallocs | Count mallocs in single-threaded benchmarks |
 | **The malloc interposer costs about 10% on large transfers** | Transfer bandwidth skewed | Keep allocation and timing benchmarks separate |
 | **Shared mutable state the walker reads to decide reference handoffs** (a writer cleared a large file's fork type) | A buffer reference leaked, and `DispatchSemaphore` trapped at deinit | Keep the decider's own copy |
-<!-- src: SocketStream/RESULTS.md "Notes on swift-platform-executors" and "Receiver fix" (close on error paths; the trap text is quoted there); Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage" bullets "Not moved" (Disk's `withUnsafeBytesAsync`) and "A PR-toolchain-only warning"; Bytes/Sources/BytesAsync/Counting.swift (`RelaxedCounters` comment on `ManagedBuffer`); AGENTS.md "`ManagedBuffer` is explicitly not `Sendable`", "Spans and Swift Testing" and "`#expect` can't read a `~Copyable` value's property" (lessons, no RESULTS file); AGENTS.md Lessons (rethrows bug #90291 report 25; "do throws(E)"; sync/async overload ambiguity "hence fill and receive"; span-of-global; two-closure spans; malloc interposer thread-exit trap; "Shared mutable state the walker reads to decide reference handoffs is a leak"); SocketStream/RESULTS.md "The transfers themselves aren't measured with the malloc interposer ... cost large-packet transfers about 10%" -->
+<!-- src: SocketStream/RESULTS.md "Notes on swift-platform-executors" and "Receiver fix" (close on error paths; the trap text is quoted there); Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and RawStorage" bullets "Not moved" (Disk's `withUnsafeBytesAsync`) and "A PR-toolchain-only warning"; Bytes/Sources/BytesAsync/Counting.swift (`RelaxedCounters` is now `UniqueArray<Atomic<Int>>` in a `Sendable` final class; Bytes-Survey-2026-11-24.md "Status of the 2026-11-23 survey's items" lists it done); LESSONS.md bullets "`ManagedBuffer` is explicitly not `Sendable`", "Spans and Swift Testing" and "`#expect` can't read a `~Copyable` value's property" (no RESULTS file); LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)" ("Compiler bugs", "Other compilers' region checks need `Sendable`"), ~/Scratch/swift-bugs/29 and 30 (state as their files record: ready, new swiftlang/swift issue; #93788 is open, checked 2026-11-27); LESSONS.md (rethrows bug #90291 report 25; "do throws(E)"; sync/async overload ambiguity "hence fill and receive"; span-of-global; two-closure spans; malloc interposer thread-exit trap; "Shared mutable state the walker reads to decide reference handoffs is a leak"); SocketStream/RESULTS.md "The transfers themselves aren't measured with the malloc interposer ... cost large-packet transfers about 10%" -->
 
 Two process-level traps are not compiler bugs but still cost time. The first `URLSession` request to a new domain, and
 any `open` on a file in `~/Downloads`, `Desktop`, or `Documents`, wait on a macOS privacy prompt that the user may not
 see, and the program hangs at 0% CPU. Tell the user to look for the prompt rather than retrying.
-<!-- src: AGENTS.md Lessons "The first URLSession request to a new domain waits on a security prompt" and "A program blocked in open ... waits on a privacy prompt" -->
+<!-- src: LESSONS.md "The first URLSession request to a new domain waits on a security prompt" and "A program blocked in open ... waits on a privacy prompt" -->
 
-### 6. Further reading
+## Part IV. Swift features for performance and safety
 
-All of these are stable, widely linked pages. Swift Evolution links use the proposal file names in
-`swiftlang/swift-evolution`, and each number and title was checked against the proposal's own header.
+FOUNDATIONS.md and Parts I to III show what this code does with the Swift that exists. This part asks the reverse question: which
+features would make the code faster or safer, which of them Swift already has, and which it does not. Each feature
+below has the same four parts. **Need** says what the code has to do. **Today** shows what Bytes does instead, with the
+real code. **Cost** says what the workaround costs, in unsafe sites, instructions, allocations, or lines. **Proposal**
+names the Evolution proposal, pull request, or forum thread that tracks it, and its state.
 
-#### 6.1 Swift Evolution: memory and lifetimes
+Where the numbers come from. The library survey of 2026-11-23 and the Bytes survey of 2026-11-24 were read-only
+studies of every package by several agents, each writing probe packages that were compiled and counted
+(`Writeups/Library-Survey-2026-11-23.md`, `Writeups/Bytes-Survey-2026-11-24.md`). Their counts are instruction counts
+and site counts, not cycles: fewer instructions can be slower, so a performance claim here is a reason to measure, and
+none of the proposals below was timed. Statuses of Evolution proposals and compiler pull requests were checked again
+on 2026-11-27, from each proposal's own header and from `gh` for the pull requests. The state of forum pitches is as
+the survey recorded it on 2026-11-23, with the link. The compiler is Xcode 27.3's Swift 6.4.4, and where this part says
+a thing "does not compile" or "fails", it was run on that compiler (the probe sources are in
+`~/Scratch/docs-split.noindex/probes/opt-concurrency/`). SocketStream's PR toolchain is Swift 6.5-dev, build 2511.
+
+### 1. Where each feature stands
+
+The table is the whole part in one place. The first group is what is already in use (section 2 says what each made
+possible), the second is what ships but the code has not adopted, the third is accepted or merged but absent from
+Xcode 27.3, the fourth is still a proposal or an experiment, and the last group is what the surveys found no proposal
+for (section 3 has the detail for each).
+
+<!-- viz: opt-concurrency-features -->
+| Feature | Status (proposals checked 2026-11-27) | What Bytes does today or with it | Section |
+|---|---|---|---|
+| Span, RawSpan, MutableSpan, OutputSpan ([SE-0447](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0447-span-access-shared-contiguous-storage.md), [0467](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0467-MutableSpan.md), [0485](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0485-outputspan.md)) | Shipped (Swift 6.2), in use | Every parser hands out views; no copies | [2.1](#21-spans-and-escapable-types) |
+| Nonescapable types ([SE-0446](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0446-non-escapable.md)) | Shipped (Swift 6.2), in use; the lifetime annotations are still the experimental `Lifetimes` feature | Cursors and views checked at compile time | [2.1](#21-spans-and-escapable-types) |
+| Noncopyable types ([SE-0390](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0390-noncopyable-structs-and-enums.md), [0427](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0427-noncopyable-generics.md)) | Shipped (Swift 5.9, 6.0), in use | Cursors, `ByteBuffer`, buffer leases | [2.2](#22-noncopyable-types-and-leases) |
+| Typed throws ([SE-0413](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0413-typed-throws.md)) | Shipped (Swift 6.0), in use | Errors that stay values | [2.3](#23-typed-throws) |
+| `@inline(always)` ([SE-0496](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0496-inline-always.md)) | Shipped (Swift 6.3), in use | A guarantee in the largest hot loops | [2.4](#24-inlinealways) |
+| `InlineArray` ([SE-0453](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0453-vector.md), [0452](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0452-integer-generic-parameters.md)) | Shipped (Swift 6.2), in use | Block views that vectorize | [2.5](#25-inlinearray) |
+| Strict memory safety ([SE-0458](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0458-strict-memory-safety.md)) | Shipped (Swift 6.2), in use | Every `unsafe` marked and explained; the audit in section 4 | [2.6](#26-strict-memory-safety) |
+| `sending`, `nonisolated(nonsending)`, `@concurrent` ([SE-0430](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0430-transferring-parameters-and-results.md), [0461](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0461-async-function-isolation.md)) | Shipped (Swift 6.0, 6.2), in use | Loops that stay on their thread | [2.7](#27-sending-nonisolatednonsending-and-concurrent) |
+| `Mutex`, `Atomic`, `Continuation` ([SE-0433](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0433-mutex.md), [0410](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0410-atomics.md), [0528](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0528-noncopyable-continuation.md)) | Shipped (Swift 6.0, 6.0, 6.4), in use | Waits that allocate nothing and cannot resume twice | [2.8](#28-mutex-atomic-and-continuation) |
+| Package traits ([SE-0450](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0450-swiftpm-package-traits.md)) | Shipped (Swift 6.1), in use | The optimized, portable, and no-C builds | [2.9](#29-package-traits-and-macros) |
+| Borrow accessors ([SE-0507](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0507-borrow-accessors.md)) | Shipped (Swift 6.4), not adopted | Would end the `InlineArray` copy trap | [5](#5-available-now-and-not-yet-adopted) |
+| `Iterable` ([SE-0516](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0516-borrowing-sequence.md)), `Ref` and `MutableRef` ([SE-0519](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0519-ref-mutableref-types.md)) | Shipped (Swift 6.4), not adopted | Walkers with `Escapable` elements; cursors without boxes | [5](#5-available-now-and-not-yet-adopted) |
+| Safe `RawSpan` loads ([SE-0525](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0525-rawspan-safe-loading-api.md)), `withTemporaryAllocation` over `OutputSpan` ([SE-0524](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0524-span-temporary-allocation.md)) | Shipped (Swift 6.4), not adopted at scale | Cold header code; 7 scratch-buffer sites | [5](#5-available-now-and-not-yet-adopted) |
+| `@specialized(where:)` ([SE-0460](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md)), `@export(implementation)` ([SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md)), cancellation shields ([SE-0504](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0504-task-cancellation-shields.md)) | Shipped (Swift 6.3, 6.3, 6.4), not adopted | Probed, no sweep advised | [5](#5-available-now-and-not-yet-adopted) |
+| Bulk update for `MutableSpan` ([SE-0558](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0558-mutablespan-bulk-updates.md)) | Accepted; implementation (swiftlang/swift#92466) merged into `main` 2026-11-22; `updateAll(copying:)` does not exist in Swift 6.4.4 | The `copyBytes` family | [3.7](#37-bulk-updates-and-searching-spans) |
+| Split continuations ([SE-0564](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0564-split-continuations.md)) | Accepted; implementation (swiftlang/swift#91981) merged into `main` 2026-11-18; in no release | SocketStream's PR toolchain | [3.9](#39-cancellation-safe-waits) |
+| Mutation in a noncopyable `deinit` ([SE-0544](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0544-mutate-or-consume-in-deinit.md)), `Disconnected` ([SE-0538](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0538-disconnected.md)) | Accepted; SE-0544 is not in Swift 6.4.4 (`self` is immutable in a `deinit`), and the survey found SE-0538 on `main` only | A heap holder to wipe secrets | [3.13](#313-smaller-gaps) |
+| `Span(ofOne:)` ([SE-0551](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0551-span-of-one.md)), `InlineArray: Hashable` ([SE-0543](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0543-inline-array-hashable.md)) | Implemented for Swift 6.5, which has not branched | PR toolchain only | [3.13](#313-smaller-gaps) |
+| `Cell`, `ConstCell`, `Volatile` ([SE-0556](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0556-cell.md)) | The proposal's header still reads "Active review (October 9 to November 10, 2026)"; implementation (swiftlang/swift#92786) merged 2026-10-09; in the PR toolchain behind a `macOS 9999` availability | `nonisolated(unsafe) let base` | [3.8](#38-memory-that-others-write) |
+| Task cancellation scopes ([SE-0568](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0568-task-cancellation-scopes.md)) | Active review (November 19 to December 2, 2026) | One cancellation handler per operation | [3.9](#39-cancellation-safe-waits) |
+| Lifetime annotations spelled `@lifetime` ([swift-evolution PR 3145](https://github.com/swiftlang/swift-evolution/pull/3145)) | Open pull request, last updated 2026-04-20; does not parse in Swift 6.4.4 | `@_lifetime` and `_overrideLifetime` | [3.4](#34-spans-in-classes-and-the-lifetime-annotations) |
+| `InputSpan` ([forum 90942](https://forums.swift.org/t/90942), implementation swiftlang/swift#94535) | Pitch of 2026-11-20; the pull request is open | `withFreeCapacity` and `ByteBuffer` | [3.5](#35-views-of-free-capacity-and-input) |
+| Span-based `FileDescriptor` I/O ([forum 84323](https://forums.swift.org/t/pitch-span-adoption-in-filedescriptor-i-o/84323)) | Pitch (survey, 2026-11-23); swift-system 1.9 has pointer-only `read` and `write` | Disk's wrappers | [3.10](#310-file-descriptors-prefetch-and-neon) |
+| Async access to span pointers ([forum 91016](https://forums.swift.org/t/91016)) | Pitch of 2026-11-23 | `LentBytes` | [3.2](#32-read-only-spans-shared-with-child-tasks) |
+| Splitting a `MutableSpan` into disjoint live parts | No proposal; SE-0467 lists it as a future direction | `LentMutableBytes`, `UnsafeLanes` | [3.1](#31-splitting-a-mutable-span-for-parallel-workers) |
+| Read-only spans shared with child tasks | No proposal found | `LentBytes`, `withLentBytesAsync` | [3.2](#32-read-only-spans-shared-with-child-tasks) |
+| A bounds proof the compiler can use, or range-carrying indices | No proposal found | Unchecked loads behind one check | [3.3](#33-a-bounds-proof-the-compiler-can-use) |
+| Immortal spans from static data | Discussed, not formalized ([forum 88323](https://forums.swift.org/t/what-is-an-immortal-static-string/88323)) | `StaticString.bytes` with `_overrideLifetime` | [3.6](#36-immortal-spans-from-static-data) |
+| A safe prefetch | No proposal ([forum 66569](https://forums.swift.org/t/66569), 2023) | `Builtin.int_prefetch_RawPointer` | [3.10](#310-file-descriptors-prefetch-and-neon) |
+| NEON `tbl` and other intrinsics from Swift | No proposal found | `CBytesNEON`, `CBytesCrypto`, `CBytesCRC` (463 lines of C headers) | [3.10](#310-file-descriptors-prefetch-and-neon) |
+| Span searching and comparison | Absent from Swift 6.4.4 and the PR toolchain | `commonPrefixLength`, `firstByteOffset`, own sorts | [3.7](#37-bulk-updates-and-searching-spans) |
+| `Iterable` over `~Escapable` elements | Discussion ([forum 90530](https://forums.swift.org/t/90530)); `Iterable.Element` must be `Escapable` | Closure-based `forEach` over records | [3.13](#313-smaller-gaps) |
+| Typed-throws inference for unannotated closures | `FullTypedThrows` is experimental and rejected by Xcode's compiler | Annotate every hot closure | [3.12](#312-typed-throws-for-closures) |
+<!-- /viz -->
+<!-- src: each proposal's header read from raw.githubusercontent.com/swiftlang/swift-evolution/main/proposals/ on 2026-11-27 (statuses and Swift versions as quoted in the Status cells; 0467 Implemented (Swift 6.2); 0556 header "Active review (October 9–November 10, 2026)"; 0568 "Active Review (November 19...December 2, 2026)"); `gh pr view` on swiftlang/swift 91981 (merged 2026-11-18T17:05:39Z), 92466 (merged 2026-11-22T13:23:08Z), 92786 (merged 2026-10-09T18:06:49Z); `gh pr view 3145 --repo swiftlang/swift-evolution` (OPEN, updated 2026-04-20); `gh api repos/swiftlang/swift/issues/94535` (open pull request); Writeups/Library-Survey-2026-11-23.md "Swift features this code needs", "Available now", "Watch list" for pitches, forum links, the PR toolchain's `macOS 9999` Cell, SE-0543/0551 in the PR toolchain, and which features are adopted or not; probes/opt-concurrency/bulk.swift (`updateAll(copying:)` "has no member" on 6.4.4), split.swift, typedthrows.swift; Bytes/Sources/CBytesNEON/include/CBytesNEON.h, CBytesCRC/include/CBytesCRC.h, CBytesCrypto/include/CBytesCrypto.h (201 + 67 + 195 = 463 lines, wc -l); grep for `borrow {` in Bytes and BytesCompression sources finds none -->
+
+### 2. Features adopted that paid
+
+This section goes through the first group of the table: what each feature made possible, and what it cost.
+
+#### 2.1 Spans and `~Escapable` types
+
+A **span** is a borrowed, bounds-carrying view of contiguous memory, and a **nonescapable** (`~Escapable`) type is one
+the compiler will not let outlive what it borrows from. Together they make "a parsed value is a view of the input" a
+property the compiler checks, with no reference count and no run-time check ([Part I, section 1](#1-borrowed-memory-spans-and-inlinearray)). MQTT's
+packets keep topics and payloads as views: parsing every field and property through views takes 1/8.6 of the time of
+conventional parsing into `[UInt8]` and `String` on one core, and 1/18.6 on all cores, where the conventional code's 3–4
+allocations per packet contend in the allocator. Loops from one typed span to another auto-vectorize, with their bounds
+checks folded away (`ld3` and `st4` for Base64).
+<!-- src: MQTT/Benchmarks/RESULTS.md "The views against the conventional code" (8.6x one core, 18.6x all cores) and "Against the conventional code" (3–4 allocations per packet); LESSONS.md "Vectorization on ARM64" first bullet; SE-0447/0446 status read 2026-11-27 -->
+The price is that lifetime annotations are still experimental: every manifest turns on `Lifetimes`, the attribute is
+spelled `@_lifetime`, and 23 lines in 12 source files override a lifetime by hand (`_overrideLifetime`, section 3.4).
+<!-- src: Bytes/Package.swift line 11 `.enableExperimentalFeature("Lifetimes")`, SocketStream/Package.swift line 43, MQTT/Package.swift line 9; grep -rn _overrideLifetime over the packages' Sources on 2026-11-27: 23 lines, 12 files (the survey of 2026-11-23 counted 18 lines in 9 files) -->
+
+#### 2.2 Noncopyable types and leases
+
+`~Copyable` makes "one owner" a rule the compiler enforces. Bytes' cursors and `ByteBuffer` use it so that a cursor
+cannot be copied and read from twice. The larger payoff is in resources. `BlockBufferPool.Buffer` is a noncopyable lease
+on a pooled buffer: dropping it returns the buffer, so the hand-written `release` calls and the `-1` sentinels that
+NativeAEA used at 14 sites became moves, and a double release does not compile. The SDK's `Continuation` is noncopyable
+too (section 2.8).
+<!-- src: Writeups/Bytes-Survey-2026-11-24.md "API: ergonomics" item 5 ("NativeAEA retains and releases by hand at 14 sites with -1 sentinels"); LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)"; Writeups/Async-Leases-Plan-2026-11-25.md Item 26 -->
+The costs are real and recorded. Noncopyable values do not go in tuples or arrays, a closure cannot consume a captured
+one, a lease's `deinit` runs at the end of its scope rather than after its last use, `x!.property` on a noncopyable
+optional consumes it, and two compiler bugs (reports 29 and 30, [section 5 of Part III](#5-limitations-and-compiler-bugs-met-in-concurrency-and-nearby))
+met noncopyable optionals. A `for` loop over a noncopyable `let` heap-allocates it (report 22, section 3.14).
+<!-- src: LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)" bullets "Noncopyable shapes that work", "Noncopyable lifetimes are lexical", "Compiler bugs"; LESSONS.md "Growing buffers, checked storage, and cancellation as its own error (2026-11-25)" first bullet; ~/Scratch/swift-bugs/22 -->
+
+#### 2.3 Typed throws
+
+With `throws(BytesError)` the error travels as a value. A throw of an untyped error calls `swift_allocError` to box it,
+and the typed form does not (the probe is in [FOUNDATIONS.md, section 4.8](FOUNDATIONS.md#48-typed-throws-and-error-boxing)).
+LZ4, LZFSE, and LZVN block decode stopped allocating its error, and NativeAEA's header parsing went from 66 K to 63 K
+instructions per 170 headers once `do { } catch` became `do throws(E) { }` ([Part II, technique 4](#technique-4-typed-throws-without-boxing)).
+<!-- src: Bytes/Benchmarks/RESULTS-lz4-lzfse.md "Code generation"; NativeAEA/RESULTS.md "Opening" bullet (as cited in the old Part III technique 4); SE-0413 status read 2026-11-27 -->
+The cost is a check on each throw path: every typed `throw` compiles to an operating-system version query plus
+`_swift_willThrowTypedImpl` (7 sites in `HTTP2FrameParser.next`, 4 in `HTTPParameters.next`), cold code that a higher
+deployment target might remove. Section 3.12 covers the inference gap for closures, and Part III's table has the
+`rethrows` bug (report 25).
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Protocols" callouts (typed throws: OS-version query plus `_swift_willThrowTypedImpl`; 7 and 4 sites; PR L4); OPTIMIZATION.md (old) §4.8 probe -->
+
+#### 2.4 `@inline(always)`
+
+`@inline(__always)` is a hint, and `@inline(always)` ([SE-0496](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0496-inline-always.md),
+Swift 6.3) is a guarantee. The SIL inliner declined Brotli's match search into its parse loop once the loop grew
+("Not profitable to inline … cost = 785"), LLVM then called it too costly, and quality 5 ran 2–8% more instructions;
+`@inline(always)` inlined it. The macros' generated initializers still carry `@inline(__always)`, which kept the 17-field
+zip record at 199 K instructions where a plain call cost 297 K; whether `@inline(always)` changes them is an open item
+to measure.
+<!-- src: LESSONS.md "Compression and crypto" bullet "`@inline(__always)` is a hint; `@inline(always)` is a guarantee" (2–8%); LESSONS.md "API design and code generation (2026-11-17)" ("Generated code needs `@inline(__always)`", 297 K against 199 K); Bytes/Sources/BytesMacrosPlugin/BinaryRecordMacro.swift lines 80 and 152; Writeups/Open-Items-2026-11-25.md item 30; SE-0496 status read 2026-11-27 (Implemented, Swift 6.3) -->
+
+#### 2.5 `InlineArray`
+
+`InlineArray<N, T>` ([SE-0453](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0453-vector.md)) stores `N`
+elements in the value that holds it, and a `Span` of `InlineArray` elements is a typed view of blocks. Four 16-byte
+vector loads from a block took 33 instructions through checked offsets (`o + 16k`), and 9 unchecked; the same loads
+through `Span<InlineArray<64, UInt8>>(viewing:)` took 8 (about 20 more once, for setup). Typed block views are how
+SHA and the checksums read their input, and how Base64's encoder keeps one bounds check for a whole loop.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Patterns and what each probe showed", "Block loops (UO P2)" row; Writeups/Open-Items-2026-11-25.md items 3–5, 16–17 (`RawSpan.chunks(of:)`, `ByteBlock(_: InlineArray<64, UInt8>)`, used by SHA and the checksums); OPTIMIZATION.md (old) Part II section 1 "Typed spans of blocks" -->
+The trap is that an `InlineArray` stored property or `borrowing` parameter can be copied at every subscript (the zstd
+FSE builder: 22% of the decode, and a 16 KB `memcpy` in a probe through a class property), which borrow accessors
+([SE-0507](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0507-borrow-accessors.md)) can end and
+which nothing in the repository uses yet (section 5).
+<!-- src: LESSONS.md "The 2026-11-18 pass" bullet "`InlineArray` passed `borrowing` can be copied at every subscript"; Library-Survey-2026-11-23.md "Patterns" row "`InlineArray` as a class property (UC P3)" and "Available now" row "`borrow` accessors" -->
+
+#### 2.6 Strict memory safety
+
+`.strictMemorySafety()` ([SE-0458](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0458-strict-memory-safety.md))
+makes the compiler flag every unsafe construct unless marked `unsafe`, and the repository's rule is that each mark has a
+comment saying why it is safe. That turned "where is this code unchecked?" into a search with an answer: about 3,939
+lines, which section 4 sorts into the ones that can go now, the ones that cost, the ones waiting for a feature, and the
+ones that stay. It also shows the progress of the cleanups: SocketStream's sources went from 9 `unsafe` sites to 1 when
+the transfer moved onto `ByteBuffer`.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Unsafe code" opening (about 3,939 `unsafe` lines, EC); SocketStream/RESULTS.md "2026-11-16: receive buffers are Bytes' ByteBuffer" (9 to 1); SE-0458 status read 2026-11-27 -->
+
+#### 2.7 `sending`, `nonisolated(nonsending)`, and `@concurrent`
+
+[Section 1.3 of Part III](#13-isolation-actors-and-where-a-function-runs) has the mechanism. What it made possible:
+NativeAEA's 1,001-file extraction dropped from 21,374 `swift_task_switch` calls to 1,481 with every internal function
+`nonisolated(nonsending)`; SocketStream's socket operations went from 2.5 to 0.9 per operation; and async APIs can take
+`inout` spans at all, because the body runs in the caller's isolation and the borrowed storage never crosses a boundary.
+<!-- src: NativeAEA/RESULTS.md "What mattered" (21,374 → 1,481); SocketStream/RESULTS.md "Concurrency: no hops" table (2.5 → 0.9); Bytes/Sources/BytesAsync/AsyncByteTransform.swift doc; SE-0430 and SE-0461 status read 2026-11-27 -->
+
+#### 2.8 `Mutex`, `Atomic`, and `Continuation`
+
+`Synchronization`'s `Mutex` and `Atomic` ([SE-0433](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0433-mutex.md),
+[SE-0410](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0410-atomics.md)) hold the state of every
+waiting primitive. The SDK's noncopyable `Continuation`
+([SE-0528](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0528-noncopyable-continuation.md)) made
+"resume exactly once" a compile-time rule with a run-time backstop in every build, where BytesAsync's own wrapper checked
+in debug builds only: a lost path is now a crash with a message instead of a hang, and nothing is allocated per wait
+([Part III, section 1.6](#16-continuations-checked-and-unsafe)). With `UniqueArray<Atomic<Int>>`, `RelaxedCounters` is a
+`Sendable` final class with no `@unchecked`, and `WaiterQueue`'s ring on `UniqueArray<Element?>` runs no copy-on-write
+check under the lock.
+<!-- src: LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)" first bullet; Bytes/Sources/BytesAsync/Waiting.swift header; Library-Survey-2026-11-23.md "Available now" row on `UniqueArray<Atomic<Int>>` (verified on 6.4.4) and Bytes-Survey-2026-11-24.md "Status" (RelaxedCounters done) -->
+
+#### 2.9 Package traits and macros
+
+Package traits ([SE-0450](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0450-swiftpm-package-traits.md))
+select Bytes' optimized, portable, and no-C builds ([Part I, section 15](#15-builds-and-traits-optimized-portable-and-no-c)).
+That mattered because a fallback written for other CPUs has to be measured on its own build: Bytes' 64-byte `tbl`
+shuffles emulated a lane at a time in C ran 37–113x slower than the NEON build, and gating the algorithm on the
+instruction being present (`ByteLanes.isLookupVectorized`) was the answer. Swift's macros let `@BinaryRecord` and
+`@BitFields` generate readers and writers that cost what hand code costs: 199 K instructions for 2,000 zip directory
+entries, equal to the hand-written fixed-record parser.
+<!-- src: LESSONS.md "Vectorization on ARM64" bullet "Emulating a lookup that's one instruction on one CPU is no portable fallback" (37–113x, 15–54x); OPTIMIZATION.md (old) section 15 "Builds and traits: optimized, `Portable`, and no-C"; BinaryParsingComparison/RESULTS.md "2026-11-17: every example, MQTT both ways, macro records" (199 K); SE-0450 status read 2026-11-27 -->
+
+### 3. What the code needs that Swift lacks
+
+#### 3.1 Splitting a mutable span for parallel workers
+
+**Need.** Give each of N workers a writable part of one output buffer, with the parts disjoint and all alive at once. A
+parallel encoder writes each compressed chunk into its own region, TLS sealing writes each record into its own place,
+and a pipelined archive decoder hands a buffer to a writing task.
+
+**Today.** Swift cannot say "these two parts of one `MutableSpan` are disjoint". Taking two parts of a span with
+`extracting` fails on Swift 6.4.4, because `extracting` is `mutating` (and now spelled `_mutatingExtracting`), so the
+first part is alive while the second is taken:
+
+```swift
+func twoParts(_ whole: inout MutableSpan<UInt8>) {
+    var low = whole.extracting(first: 8)
+    var high = whole.extracting(droppingFirst: 8)   // error: overlapping accesses to 'whole'
+    low[0] = 1
+    high[0] = 2
+}
+```
+
+Bytes lends the memory as a `Sendable` pointer for the length of one call, and each worker indexes only its own lane or
+its own part. The lent types are unsafe, and their one rule is in their documentation:
+
+```swift
+/// Output memory lent to other threads: an output span's free capacity as a `Sendable` pointer, from
+/// `OutputRawSpan.withLentFreeCapacity(_:)`.
+@unsafe @frozen
+public struct LentMutableBytes: @unchecked Sendable {
+    public let buffer: UnsafeMutableRawBufferPointer
+    …
+}
+
+/// The lanes' storage, for the threads or tasks of a round. Unsafe: a pointer shared between threads, each
+/// using only its own lane.
+@unsafe
+struct UnsafeLanes<Lane: ~Copyable>: @unchecked Sendable {
+    let buffer: UnsafeMutableBufferPointer<Lane>
+}
+```
+<!-- src: probes/opt-concurrency/split.swift `twoParts` (xcrun swiftc -O -emit-sil on Swift 6.4.4: "error: overlapping accesses to 'whole', but modification requires exclusive access", and a deprecation warning "'extracting(first:)' is deprecated: renamed to '_mutatingExtracting(first:)'"); Bytes/Sources/Bytes/Lending.swift lines 45–62; BytesCompression/Sources/BytesCompression/ParallelDeflate.swift lines 543–548 -->
+
+**Cost.** The survey counted the sites that exist because of this gap: BytesCompression's typed carves of one
+allocation (121 lines, about 71 in hot code; two mutable typed regions at once are rejected), `UnsafeLanes` (65 lines),
+scrypt's lanes (about 25), TLS sealing of disjoint records (5), BytesAsync's `UnsafeStage` and `UnsafeDecoder` (34),
+NativeAEA's block and segment regions (about 32), and NativeZip's decoder slots (`DecoderSlot`, one pointer per writer).
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" row 1 (counts as listed); NativeZipArchive/Sources/NativeZip/ZipContentSource.swift `DecoderSlot` (@unsafe struct, @unchecked Sendable) -->
+A `Mutex<Lane>` per lane works today at the price of an uncontended lock per chunk (not codegen-probed).
+
+**Proposal.** None. SE-0467 lists splitting as a "top priority" future direction, blocked on tuples of noncopyable or
+nonescapable values, and `MutableSpan.split(at:)` does not exist. Two pitches are near it and neither adds splitting:
+"Aliased Span and Ref types" ([forum 88529](https://forums.swift.org/t/pitch-aliased-span-and-ref-types/88529)) and
+"`exclusive` parameter ownership modifier" ([forum 83503](https://forums.swift.org/t/exclusive-parameter-ownership-modifier/83503)).
+`LentBytes`, `LentMutableBytes`, and `LentMutableSpan` stay the pattern until Swift has an answer.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" row 1 (proposal column) -->
+
+#### 3.2 Read-only spans shared with child tasks
+
+**Need.** Several child tasks of one task group read the same input span, which is borrowed for a scope that awaits
+them all.
+
+**Today.** A span is nonescapable, and a task group's child closure escapes its creator, so the compiler refuses the
+capture on Swift 6.4.4:
+
+```swift
+func children(_ bytes: RawSpan) async {
+    await withTaskGroup(of: Int.self) { group in
+        group.addTask { bytes.byteCount }   // error: lifetime-dependent variable 'bytes' escapes its scope
+        for await _ in group {}
+    }
+}
+```
+
+`concurrentPerform` accepts a captured `RawSpan` (it compiles), and `withTaskGroup` and `async let` do not. Bytes lends the
+memory as a `Sendable` `LentBytes` for the length of one call, and the async form awaits the work before it returns:
+
+```swift
+public extension RawSpan {
+    @inlinable
+    nonisolated(nonsending) func withLentBytesAsync<R, E: Error>(
+        _ body: nonisolated(nonsending) (LentBytes) async throws(E) -> R
+    ) async throws(E) -> R {
+        // Unsafe: the pointer outlives `withUnsafeBytes`' closure. Safe: the span is borrowed for this whole
+        // call, so its memory stays put while `body` (and the work it awaits) uses it.
+        let buffer = withUnsafeBytes { unsafe $0 }
+        return try await unsafe body(LentBytes(buffer: buffer))
+    }
+}
+```
+<!-- src: probes/opt-concurrency/split.swift `children` (error text from xcrun swiftc -O -emit-sil, Swift 6.4.4); Bytes/Sources/BytesAsync/Lending.swift lines 19–29 (the doc comment dropped); Writeups/Library-Survey-2026-11-23.md "Concurrency and lifetime checks (UO P8)" row (concurrentPerform accepts a captured RawSpan; withTaskGroup and async let reject it) -->
+
+**Cost.** The parallel codecs' shared input, NativeZip's decode and write tasks, and part of the 46 `unsafe` lines the
+survey classed in BytesAsync as needing a feature. Every use is an `@unchecked Sendable` pointer whose validity is a
+documented rule, not a checked one.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" row 2 and the "Counts by package" table (BytesAsync 57 lines, 46 "feature") -->
+
+**Proposal.** None dedicated. The pitch thread for nonescapable types and lifetime dependencies
+([forum 69865](https://forums.swift.org/t/pitch-non-escapable-types-and-lifetime-dependency/69865)) mentions the
+structured-concurrency gap, and a pitch for async access to span pointers
+([forum 91016](https://forums.swift.org/t/91016), 2026-11-23) is related but does not hand a span to another task.
+
+#### 3.3 A bounds proof the compiler can use
+
+**Need.** Read a field at a variable offset after one check of the whole read, with the compiler agreeing that no
+second check is needed. The survey calls this the single feature that would unlock the most: 256 hot data-dependent
+subscripts in BytesCompression, the cursors (about 245 sites), RSA limb products (64), and HTTPBytes' pointer decoders
+(about 230).
+
+**Today.** The standard library's checked `RawSpan.load` tests `offset >= 0` and that the bytes fit. A caller's own
+guard removes the second test only when the optimizer can connect the two, and a cursor's position is an `Int` whose
+sign its code does not state (stating it stopped loops of single reads from vectorizing: 14 against 113 GB/s). A probe on
+Swift 6.4.4 shows both cases (instruction counts from `-O -S`, loading two `UInt64`s):
+
+| Guard before two safe `load`s | Instructions | Checks left |
+|---|---:|---|
+| `offset <= count &- 16` (sign unknown, as in a cursor) | 14 | one `subs`/`b.lo`, one `cmp`/`b.lt`, one `brk` |
+| `offset >= 0, offset <= count &- 16` | 10 | none: the same code as the unchecked loads (LLVM merged the two functions) |
+
+<!-- src: probes/opt-concurrency/bounds.swift (functions `unsigned`, `signed`, `unchecked`), xcrun swiftc -O -S -parse-as-library with `-enable-experimental-feature Lifetimes -strict-memory-safety`, Xcode 27.3's Swift 6.4.4: `unsigned` 14 instructions with a `subs; b.lo; cmp; b.lt` check and one `brk`, `signed` 10 instructions (`tbnz`, `sub`, `cmp`, `b.ge`, `mov`, `ret`, `add`, `ldp`, `add`, `ret`), `unchecked` assembled as a branch to `signed`; "14 against 113 GB/s": the `assume` paragraph of FOUNDATIONS.md section 4 (from Bytes/OPTIMIZATION.md (old) §6: a `_byteOffset >= 0` assumption stopped LLVM vectorizing loops of single reads) -->
+
+So the guard works when the sign is known, and the cursor cannot say so for free. It reads through one confined unchecked
+load instead:
+
+```swift
+/// Unchecked loads from a span. Callers check bounds first.
+@usableFromInline @unsafe
+enum Load {
+    @unsafe @inlinable @inline(__always)
+    static func native<I: FixedWidthInteger & ConvertibleFromBytes>(_: I.Type, from span: RawSpan, at offset: Int) -> I {
+        unsafe span.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: I.self)
+    }
+    …
+}
+```
+<!-- src: Bytes/Sources/Bytes/BytesReader.swift lines 1487–1509 (`enum Load`, `native`; its doc comment, which records baseline `pre-safety` against `safe1`: field-by-field parsing 24% more instructions, two-load widths 2–8x, bulk loops stopped vectorizing) -->
+
+**Cost.** The survey's probes, by shape (instruction counts; no cycles):
+
+| Pattern | Unchecked | Safe forms |
+|---|---|---|
+| Cursor field reads, 8 fields | 62 | 86 with the same guard; 76 with a stdlib predicate (+23%, and the loop no longer vectorizes); 73 with a `UInt` offset (+18%); 64 for a slicing cursor (+3%, scalar, no vectorization) |
+| Cursor writer | 44 | 52 (+18%) |
+| LZ4's raw-pointer decode loop (the shape of LZVN, LZFSE, LZBITMAP, LZRAVEN, Zstd execute) | 29 per iteration, no checks | 60–63 with 7–8 `brk`, about +100%: the match source `op - offset` is data-dependent and an `inout MutableRawSpan` reloads its count and base |
+| RSA limb products | 52 | 84 with spans extracted once (+62%) |
+| Data-dependent table index (`tt[cur]`) | | the check stays, +2 per hop |
+
+What does fold: guards on `count` with constant or `count &- k` offsets are byte-identical to unchecked code (25
+instructions), tables allocated at their maximum size with a `log <= MAX` precondition, and constant-size tables with
+one `precondition(table.count == K)`. About 850 `unsafe` lines in the audit need a feature, and this one is the largest
+share of them.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Patterns and what each probe showed" rows (UO P1, UC P1–P3, UO P3, UC P2, UO P4) and "Swift features this code needs" row 3 -->
+
+**Proposal.** None found. [SE-0447](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0447-span-access-shared-contiguous-storage.md)
+added `subscript(unchecked:)` as `@unsafe` and left the question open. What would solve it is a proof the compiler can
+see (a range-carrying or non-negative index type, or a hint that does not stop vectorization), and `Bits<N>` covers only
+up to 8 bits.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" row 3 (proposal column) -->
+
+#### 3.4 Spans in classes and the lifetime annotations
+
+**Need.** Hold a span in a class, keep one across an `await` beyond a closure's scope, or return a view of immortal or
+hand-managed memory, with the lifetime stated rather than overridden.
+
+**Today.** A class cannot hold a `RawSpan`, an async function can take one and await while holding it, and a closure-scoped
+async `withSpan` compiles. A view over memory the type itself frees is built with `_overrideLifetime`, with a comment
+saying why:
+
+```swift
+@inlinable @inline(__always) @_lifetime(borrow self)
+public func bytes(_ range: Range<Int>) -> RawSpan {
+    checkRange(range)
+    // Unsafe (the next two): a span over the allocation, its lifetime set by hand to a borrow of the object. Safe:
+    // within it (checked above), in memory the object frees only in `deinit`, which the borrow outlasts.
+    let span = unsafe RawSpan(_unsafeStart: base + range.lowerBound, byteCount: range.count)
+    return unsafe _overrideLifetime(span, borrowing: self)
+}
+```
+<!-- src: Bytes/Sources/Bytes/RawStorage.swift lines 71–85 (`RawStorage.bytes(_:)`); Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" row 4 and "Concurrency and lifetime checks (UO P8)" row (class cannot hold a RawSpan; async function can take a span; `var table = w.t.mutableSpan` on a class is an error) -->
+
+**Cost.** 23 lines in 12 files use `_overrideLifetime` (18 in 9 files when the survey counted). The survey ties 59 lines of
+NativeZip's `ZipDecoder`, 34 of `ZipContentSource`, Disk's `RawStorage` plumbing (about 150), NativeAEA's pool regions,
+and 17 of HTTPBytes' decoded-field views to the missing "span held by a class" feature. Every manifest also enables the
+experimental `Lifetimes` feature, so each use of `@_lifetime` is a source-breaking risk.
+<!-- src: grep -rn _overrideLifetime on 2026-11-27 (23 lines, 12 files); Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" row 4 (NativeZip `ZipDecoder` 59, `ZipContentSource` 34, Disk about 150, 17 `_overrideLifetime` lines in HPACK/QPACK) and "Watch list" first bullet -->
+
+**Proposal.** "Compile-time lifetime dependency annotations"
+([swift-evolution PR 3145](https://github.com/swiftlang/swift-evolution/pull/3145)) would spell `@lifetime` without the
+underscore. It is an open pull request, last updated 2026-04-20, and `@lifetime` does not parse in Swift 6.4.4.
+<!-- src: `gh pr view 3145 --repo swiftlang/swift-evolution` on 2026-11-27 (title "Compile-time lifetime dependency annotations", OPEN, updated 2026-04-20); Library-Survey "Available now"/"Not available (6.4.4)" notes -->
+
+#### 3.5 Views of free capacity and input
+
+**Need.** A writable view of the uninitialized tail of an output (an `OutputRawSpan`) that can report how many bytes
+were written, so a decoder that writes at its own offsets can fill it.
+
+**Today.** The standard library's `OutputRawSpan` exposes only its initialized part and an `@unsafe withUnsafeMutableBytes`.
+Bytes' `withFreeCapacity` builds the view from that and checks what the closure reports:
+
+```swift
+let consumed = try output.withFreeCapacity { span, written throws(BytesError) in
+    let result = try stream.run(input, into: &span, at: 0)
+    written = result.end
+    return result.consumed
+}
+```
+
+Inside, it takes a `MutableRawSpan` over the free capacity with `unsafe`, passes it to the closure, checks `written` and that the
+span was not replaced, and then adds `written` to the initialized count.
+<!-- src: Bytes/Sources/Bytes/Buffers.swift lines 128–176 (`OutputRawSpan.withFreeCapacity`, with its doc-comment example) -->
+
+**Cost.** About 40 builder wrappers in Bytes (about 30 in `BytesWriter`, 4 in `BytesReader`, `Buffers`, `Pipeline`,
+and `ByteRepresentable`), `ByteBuffer` (26), and HTTPBytes' `withFreeBytes` and `ContentCoding` (10) share this one
+`unsafe` core in the survey's count.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" row 5 -->
+
+**Proposal.** No proposal for the free-capacity view. The `InputSpan` pitch ([forum 90942](https://forums.swift.org/t/90942),
+2026-11-20 as the survey records it, implementation [swiftlang/swift#94535](https://github.com/swiftlang/swift/pull/94535),
+an open pull request) is related: it would give `ByteBuffer`'s drain-from-the-front and `Pipeline`'s input a standard
+form. swift-collections' `SpanPreview` has it behind `UnstableContainersPreview`.
+<!-- src: Library-Survey-2026-11-23.md "Swift features this code needs" row 5 and "Watch list" (InputSpan); `gh api repos/swiftlang/swift/issues/94535` on 2026-11-27 (open pull request "[stdlib] InputSpan"). The survey dates the pitch 2026-11-20. -->
+
+#### 3.6 Immortal spans from static data
+
+**Need.** A `RawSpan` or `UTF8Span` over a string literal's bytes or a static table, valid forever, so comparisons and
+lookups need no `String` and no copy.
+
+**Today.** One helper, with the lifetime overridden to immortal:
+
+```swift
+public extension StaticString {
+    @inlinable @inline(__always)
+    var bytes: RawSpan {
+        @_lifetime(immortal)
+        get {
+            // Unsafe (the next two): a span over a raw pointer, its lifetime overridden to immortal. Safe: a literal's
+            // bytes are constant data in the binary, `utf8CodeUnitCount` of them at an address that never changes and
+            // is never freed (`utf8Start` checks the literal is stored as UTF-8).
+            let buffer = unsafe UnsafeRawBufferPointer(start: utf8Start, count: utf8CodeUnitCount)
+            return unsafe _overrideLifetime(RawSpan(_unsafeBytes: buffer), borrowing: ())
+        }
+    }
+}
+```
+<!-- src: Bytes/Sources/Bytes/BytesReader.swift lines 1847–1865 (`StaticString.bytes`) -->
+
+**Cost.** The Bytes survey found 24 sites in 5 packages wanting it (HTTPBytes' package-only `immortalSpan` had 15), now
+one helper in Bytes with one `_overrideLifetime`. A `static let InlineArray` cannot back an immortal span, so tables stay
+literals or raw memory.
+<!-- src: Writeups/Bytes-Survey-2026-11-24.md "API: ergonomics" item 4 (24 sites in 5 packages; `immortalSpan` 15); Writeups/Open-Items-2026-11-25.md items 18–21, 23 ("`StaticString.bytes`"; HTTPBytes' `immortalSpan` gone); Library-Survey-2026-11-23.md "Swift features this code needs" row 6 (AGENTS.md's finding about `static let InlineArray`) -->
+
+**Proposal.** Mentioned in the SE-0456 thread ([forum 76138](https://forums.swift.org/t/pitch-add-span-providing-properties-to-standard-library-types/76138)),
+and "What is an immortal static String?" ([forum 88323](https://forums.swift.org/t/what-is-an-immortal-static-string/88323))
+asks the question, but nothing is formalized.
+
+#### 3.7 Bulk updates and searching spans
+
+**Need.** Copy one span into another, fill a span, search a span for a byte, compare two spans, and sort a mutable span,
+all as checked standard operations.
+
+**Today.** Bytes' `copyBytes(from:toByteOffset:)` and `copyBytes(within:toByteOffset:)` on `MutableRawSpan` and
+`MutableSpan<UInt8>` check once and store unchecked:
+
+```swift
+@inlinable @inline(__always)
+@_lifetime(self: copy self)
+mutating func copyBytes(from source: RawSpan, toByteOffset offset: Int) {
+    precondition(offset >= 0 && source.byteCount <= byteCount &- offset, "Copying past the end of a span")
+    // Unsafe: unchecked stores. Safe: the precondition covers `offset ..< offset + source.byteCount`.
+    unsafe BytesWriter._copyBytes(source, to: &self, at: offset)
+}
+```
+
+Search and comparison are Bytes' own: `commonPrefixLength`, `firstByteOffset`, and the Huffman builders' sorts, justified
+until the standard library has them. On Swift 6.4.4 `Span.firstIndex(of:)`, `elementsEqual`, `mismatch`, and
+`MutableSpan.sort()` do not exist.
+<!-- src: Bytes/Sources/Bytes/Buffers.swift lines 20–47 (`copyBytes`); Library-Survey-2026-11-23.md "Library and language callouts" for BytesCrypto and BytesCompression ("Span family: … Absent on both toolchains") -->
+
+**Cost.** The `copyBytes` family and its call sites, and the search helpers. Replacing them is a measurement: compare
+instruction counts first.
+
+**Proposal.** [SE-0558](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0558-mutablespan-bulk-updates.md)
+(`updateAll(copying:)`, `updateAll(repeating:)`, `updateSubrange`, `updateElements`) is Accepted, and its implementation
+(swiftlang/swift#92466) was merged into `main` on 2026-11-22. It is in neither Xcode 27.3 nor the PR toolchain: on
+Swift 6.4.4, `destination.updateAll(copying: source)` fails with "has no member 'updateAll'". A related pitch asks for
+`Array(copying: Span)` and `Data(copying: RawSpan)` ([forum 87952](https://forums.swift.org/t/87952)), which
+`BytesFoundation` polyfills.
+<!-- src: SE-0558 header and API list read 2026-11-27 (Status: Accepted; Implementation: swiftlang/swift#92466); `gh pr view 92466 --repo swiftlang/swift` (MERGED 2026-11-22T13:23:08Z into main); probes/opt-concurrency/bulk.swift (error: value of type 'MutableSpan<UInt8>' has no member 'updateAll', Swift 6.4.4); Library-Survey-2026-11-23.md rows "Bulk update for MutableSpan" and "Span searching and comparison" -->
+
+#### 3.8 Memory that others write
+
+**Need.** Read memory that another process, or another thread through a different path, may change, without claiming it
+is immutable.
+
+**Today.** `MappedFile` is a `Sendable` class over a read-only mapping, with an unchecked stored pointer:
+
+```swift
+@safe
+public final class MappedFile: Sendable {
+    // Unsafe (the attribute): a raw pointer in a `Sendable` class. Safe: immutable, read-only memory that lives
+    // exactly as long as `self`.
+    @usableFromInline nonisolated(unsafe) let base: UnsafeRawPointer?
+    …
+}
+```
+
+If another process truncates the file while it is mapped, a read past its new end faults (`SIGBUS`), as with any mapping.
+Disk maps a private copy on FAT and exFAT, where this reproduced.
+<!-- src: Disk/Sources/Disk/Files.swift lines 15–27; Library-Survey-2026-11-23.md "Summary" status line (SIGBUS reproduced on FAT and exFAT, not on APFS or HFS+; `MappedFile` maps a private copy there) -->
+
+**Cost.** `RawStorage`, `LentBytes`, `JobQueue`, `ExtractionContext`, `LargeFile`, `MemorySource`, `SharedArena`, and
+`MappedFile` are shared mutable memory by design, listed in the audit's "must stay unsafe" group.
+
+**Proposal.** [SE-0556](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0556-cell.md) (`Cell`,
+`ConstCell`, `Volatile`): the proposal file's header still reads "Active review (October 9 to November 10, 2026)", the
+implementation (swiftlang/swift#92786) was merged on 2026-10-09, and the survey found the types in the PR toolchain
+behind a `macOS 9999` availability.
+<!-- src: SE-0556 header read 2026-11-27 ("Status: Active review (October 9–November 10, 2026)", Implementation swiftlang/swift#92786); `gh pr view 92786 --repo swiftlang/swift` (MERGED 2026-10-09T18:06:49Z); Library-Survey-2026-11-23.md rows "Interior mutability for memory others write" and "What must stay unsafe, and why" -->
+
+#### 3.9 Cancellation-safe waits
+
+**Need.** Wait for another task with cancellation and priority escalation handled correctly, where a handler installed
+around the wait cannot race the wait itself, and resume an I/O task directly on the thread running the event loop.
+
+**Today.** The hand-built pattern: `Mutex` state, `wait(in:_:)` on the SDK's `Continuation`, and one
+`withTaskCancellationHandler` per operation that closes every pool and queue so each waiter wakes
+([Part III, sections 1.6 and 3.4](#16-continuations-checked-and-unsafe)). Part of it is adopted: SE-0528 made "exactly
+once" a compile-time rule, with no allocation. What is still hand-built is cancellation and priority around the wait, and
+an allocation-free *checked* continuation does not exist, so `perform(on:)` stays on `UnsafeContinuation` (an
+escaping Dispatch closure cannot consume a noncopyable value) and Disk's `Removal.wait()` on `CheckedContinuation`.
+
+**Cost.** One careful implementation (`Waiting.swift`, and NativeZip's `ZipContentSource`), SocketStream's dependence on a
+PR toolchain, and the process-level workaround for the runtime
+([Part III, section 5](#5-limitations-and-compiler-bugs-met-in-concurrency-and-nearby)).
+<!-- src: Bytes/Sources/BytesAsync/Waiting.swift; Bytes/Sources/BytesAsync/Offloading.swift `perform(on:_:)`; Disk/Sources/Disk/Staging.swift `Removal.wait()`; Library-Survey-2026-11-23.md row "Cancellation- and priority-safe waits" (and its note that no allocation-free checked continuation was found) -->
+
+**Proposal.** SE-0528 is Implemented (Swift 6.4). [SE-0564](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0564-split-continuations.md)
+(Accepted) gives `withContinuation` an `async` body that receives both halves of a continuation, so cancellation and
+priority-escalation handlers are active only while the task is suspended on it, and adds `resumeSynchronously` so an
+executor can run the resumed task inline. Its implementation (swiftlang/swift#91981) was merged on 2026-11-18 and is in no
+release; a `main` snapshot from after that date should retire SocketStream's PR toolchain once
+swift-platform-executors' revision `bd74d56` builds on it (untested here). Cancellation scopes,
+[SE-0568](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0568-task-cancellation-scopes.md), are in
+review until 2026-12-02.
+<!-- src: SE-0564 text read 2026-11-27 (Summary of changes; Status: Accepted; Implementation #91981); SE-0568 header (Active Review November 19–December 2, 2026); Library-Survey-2026-11-23.md "Watch list" (SE-0564 bullet: re-check that `swift-platform-executors` `bd74d56` builds there; its PThread executors still `fatalError` on leased buffers) -->
+
+#### 3.10 File descriptors, prefetch, and NEON
+
+Three smaller needs share one shape: a platform facility Swift reaches only through pointers or C.
+
+- **Span-based `FileDescriptor` I/O.** Disk's `read`, `pread`, `pwrite`, and `write` wrappers and `nunzip`'s `writeAll`
+  take pointers; `openat`, xattrs, ACLs, `fsetattrlist`, `mmap`, `madvise`, and `readdir` stay inherent. The pitch is
+  "Span adoption in FileDescriptor I/O" ([forum 84323](https://forums.swift.org/t/pitch-span-adoption-in-filedescriptor-i-o/84323));
+  swift-system 1.9 still has pointer-only `read` and `write`.
+  <!-- src: Library-Survey-2026-11-23.md "Swift features this code needs" row "Span-based FileDescriptor I/O" -->
+- **A safe prefetch.** One site, `ZstdMatchFinder.prefetch`, uses the compiler's builtin on an address that is computed and
+  never accessed (a prefetch does not fault):
+
+  ```swift
+  func prefetch(_ position: Int) {
+      // Unsafe: an address computed, not accessed (a prefetch never faults, even past the buffer).
+      let address = unsafe base + position
+      Builtin.int_prefetch_RawPointer(address._rawValue, Int32(0)._value, Int32(3)._value, Int32(1)._value)
+  }
+  ```
+
+  No proposal exists (forum [66569](https://forums.swift.org/t/66569), 2023); Bytes could wrap it once.
+  <!-- src: BytesCompression/Sources/BytesCompression/ZstdMatchFinder.swift lines 91–98; Library-Survey-2026-11-23.md row "A safe prefetch" -->
+- **NEON from Swift.** Swift's SIMD swizzle compiles to a scalar loop and its `Builtin` module was not used for CPU-specific
+  intrinsics, so a table lookup (`tbl`) lives in a small C target whose `static inline` functions inline into Swift as one
+  instruction. `CBytesNEON` (201 lines), `CBytesCRC` (67), and `CBytesCrypto` (195) hold all of it, and every client repeats the
+  `-Xcc -DBYTES_PORTABLE` plumbing. The survey compiled `aese`, `aesmc`, `sha256h`, `sha512h`, `tbl1`/`tbl4`, `eor3`, `pmull64`,
+  and `udot` through `SIMD16<UInt8>._storage._value` with `Builtin.int_aarch64_*` and got exactly those instructions, so a
+  replacement is possible today, kernel by kernel, if the experimental `BuiltinModule` is acceptable. It would be a build
+  simplification, not a speed change. No Swift Evolution proposal for intrinsics or a portable table lookup was found.
+  <!-- src: Bytes/Sources/CBytesNEON/include/CBytesNEON.h lines 1–8 (header comment) and wc -l (201, 67, 195); Library-Survey-2026-11-23.md "Codecs" callouts first bullet (`Builtin.int_aarch64_*` can replace the C shim modules [M, verified]) -->
+
+#### 3.11 SIMD gaps in the standard library
+
+On Swift 6.4, comparisons of a `SIMD16<UInt8>` with a scalar (`v .== 0`) compile lane by lane, `pointwiseMin` and
+`pointwiseMax` are calls, array-literal vectors become per-lane inserts, and the dynamic subscript is per lane. Bytes
+works around each: splat the scalar, use `ByteLanes`, write constants as `Byte16` literals. The scalar-comparison fix
+is in 6.5-dev (a 33-instruction loop with a call became 5 in the survey's probe), which lets the `ByteLanes` splats go
+when Swift 6.5 branches.
+<!-- src: LESSONS.md "Vectorization on ARM64" bullets on `SIMD16<UInt8>` (comparisons, `any()`/`all()`, "All fixed in 6.5-dev"), "The 2026-11-18 pass" (`pointwiseMin`/`pointwiseMax` are calls), "API design…" (constant vectors); Library-Survey-2026-11-23.md "Watch list" (Swift 6.5 branch cut: "the SIMD scalar-comparison fix (33 instructions plus a call to 5, p90)") -->
+
+#### 3.12 Typed throws for closures
+
+**Need.** A closure passed to a generic `throws(E)` parameter should throw `E` without writing the type again.
+
+**Today.** Unannotated, `{ x in … }` is inferred as `throws(any Error)` in Swift 6.4 without `FullTypedThrows`, and fails to
+convert. The probe on 6.4.4:
+
+```swift
+func run<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R { try body() }
+
+func annotated() throws(BytesError) -> Int {
+    try run { () throws(BytesError) -> Int in throw .outOfRoom }
+}
+
+func unannotated() throws(BytesError) -> Int {
+    try run { throw BytesError.outOfRoom }   // error: thrown expression type 'any Error' cannot be converted to error type 'BytesError'
+}
+```
+
+**Cost.** Hot code must annotate every closure (`{ (x) throws(BytesError) in … }`). An unannotated one was not inlined into
+Bytes' array builder, the writer went through memory, and the code ran +3% instructions.
+<!-- src: probes/opt-concurrency/typedthrows.swift (Swift 6.4.4: "thrown expression type 'any Error' cannot be converted to error type 'BytesError'"); LESSONS.md "Vectorization on ARM64" last-but-one bullet "Closures passed to a generic `throws(E)` parameter" (+3%) -->
+
+**Proposal.** `FullTypedThrows` is experimental, nothing is scheduled, Xcode's compiler rejects the flag, and it did not fix
+the case in the PR toolchain.
+<!-- src: Library-Survey-2026-11-23.md row "Typed-throws inference for unannotated closures" and "Watch list" last bullets -->
+
+#### 3.13 Smaller gaps
+
+| Gap | Where it bites | Status and workaround |
+|---|---|---|
+| Associated types sized by a protocol's value (`HashFunction.digestByteCount` as the count of `Digest`) | `MontgomeryModulus.modulus` held as `InlineArray<6, UInt64>` with "first four used" | Error "cannot pass type 'T.n' as a value for generic value 'count'" on both toolchains; per-conformer concrete `InlineArray` associated types work |
+| `for x in` over `~Escapable` elements | MQTT properties and subscriptions, HTTP fields | `Iterable.Element` must be `Escapable` ([SE-0516](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0516-borrowing-sequence.md), Swift 6.4); discussion [forum 90530](https://forums.swift.org/t/90530); closure-based walkers instead |
+| Mutating `self` in a `~Copyable` struct's `deinit` | Wiping a secret without a heap holder | [SE-0544](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0544-mutate-or-consume-in-deinit.md) Accepted; Swift 6.4.4 says "'self' is immutable" |
+| `Array(copying: Span)`, `Data(copying: RawSpan)` | `BytesFoundation` | Pitch [forum 87952](https://forums.swift.org/t/87952); `BytesFoundation` is the polyfill |
+| `InlineArray` `==` and `Hashable` | Constant-time tag comparison stays `constantTimeEquals` | [SE-0543](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0543-inline-array-hashable.md) Implemented for Swift 6.5; does not typecheck on 6.4.4 |
+| `Span(ofOne:)`, `Hasher` over a `RawSpan` | Small helpers | [SE-0551](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0551-span-of-one.md) Implemented for Swift 6.5; [SE-0557](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0557-hasher-rawspan-primitive.md) Accepted |
+| `Equatable` and `Hashable` spans; `~Escapable` slices; constraint propagation of `~Copyable` and `~Escapable` | Comparisons by hand | Pitches [forum 90475](https://forums.swift.org/t/90475), [89800](https://forums.swift.org/t/89800), [90324](https://forums.swift.org/t/90324) |
+| `FilePath` in the standard library | Disk, NativeAEA, NativeZip, and Nunarchiver use `System.FilePath` in 27 files | [SE-0529](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0529-filepath-in-stdlib.md) Accepted with modifications |
+<!-- src: Library-Survey-2026-11-23.md "Swift features this code needs" rows "Associated types sized by a protocol's value", "for x in over ~Escapable elements", "Mutating self in a ~Copyable struct's deinit", "Span searching and comparison" (pitch 87952), "Library and language callouts" (`InlineArray` ==/Hashable), "Watch list" (SE-0551, 0557, 0543, 0529, forum links); statuses of SE-0516, 0544, 0543, 0551, 0557, 0529 read from the proposals' headers 2026-11-27 -->
+
+#### 3.14 Optimizer gaps and compiler bugs awaiting upstream
+
+These are bugs, not features, and they cost speed or safety in the same code. Each has a local report in
+`~/Scratch/swift-bugs/` (a summary, the cause where traced, a reproducer's shape, the workaround). The report column
+says what the report's own file records; the issue column says what GitHub showed on 2026-11-27.
+
+| Report | What | Report file's state | Upstream issue (state on 2026-11-27) | Workaround |
+|---|---|---|---|---|
+| 22 | `for`-`in` over a `~Copyable` `let` heap-allocates it (the iterator's dependence blocks `AllocBoxToStack`): one 56-byte allocation per loop | Ready; new issue, cross-link #93942 | #93942, same gap for `consuming` parameters: open | A `var`, or a `borrowing` parameter |
+| 24 | A trivial `~Escapable` struct with more than 6 leaf fields is destroyed at `-O`, through its value witness table from other modules: 2.5–3% of MQTT's per-packet time | Ready; new issue, cross-link #91781 | #91781 is a merged pull request (2026-09-01) | At most 6 leaf fields; MQTT pays it |
+| 25 | A typed-throws closure through an untyped generic `rethrows` API throws the wrong error, or crashes the compiler | Ready; comment on #90291 | #90291: open | `withOutputRawSpan`, `mutableSpan.withUnsafeMutableBytes` |
+| 26 | `ByteOrder` is `@frozen` but its synthesized `==` is a call: 71 instructions against 53 | Ready; new issue | none filed | `switch` over the order |
+| 27 | `.macro` without `import CompilerPluginSupport` is reported as a type-check timeout | Ready; new SwiftPM issue, cross-link swiftlang/swift#89486 | not checked | `import CompilerPluginSupport` |
+| 28 | `.span` of a throwing call's temporary result crashes LLVM verification at `-Onone` | Ready; comment on #94359 | #94359: open | Bind the result to a local first |
+| 29 | A consuming call through an optional chain on a noncopyable `let` | Ready; new issue, cross-link #93788 | #93788 (same diagnostic through an optional chain, for a `consuming get`): open | Unwrap with `if let` |
+| 30 | IRGen overflows its stack on `Continuation<Element, Never>??` at `-Onone` | Ready; new issue | none filed | A noncopyable enum instead of the double optional |
+<!-- src: ~/Scratch/swift-bugs/README.md (rewritten 2026-11-24 and the 2026-11-25 table: "Ready; new swiftlang/swift issue, cross-link #93942" etc.) and reports 22, 24–30; `gh api repos/swiftlang/swift/issues/N` on 2026-11-27: 93942 open issue, 91781 merged PR (2026-09-01T09:13:48Z), 90291 open issue, 94359 open issue, 93788 open issue; the "not checked" cell: swiftlang/swift#89486 and the SwiftPM issue were not looked up -->
+
+### 4. The `unsafe` audit
+
+Strict memory safety is on in every library manifest, so the compiler lists the repository's unsafe code: about 3,939
+`unsafe` lines when the survey counted. Two audits sorted them, one for BytesCompression and one for everything else, and
+they count differently: the first classified 1,148 "origin" lines (an unchecked access) and treated 1,005 more as
+propagation that follows its callers, the second classified 1,825 lines by reading each file against the probes. The counts
+are approximate (the first says plus or minus 10%), and the combined row sums unlike bases. Each line falls in one of four
+categories:
+
+- **Free**: safe now at no cost.
+- **Cost**: safe now but at a measured cost, or a check that stays.
+- **Feature**: needs a language feature to be free (section 3).
+- **Inherent**: C, system calls, optimizer hints, trust.
+
+```mermaid
+flowchart LR
+    A["an unsafe site"] --> B{"safe form exists today?"}
+    B -- "no" --> C{"needs a language feature?"}
+    C -- "yes" --> D["Feature: wait, keep confined"]
+    C -- "no" --> E["Inherent: keep, comment why"]
+    B -- "yes" --> F{"measured cost?"}
+    F -- "none" --> G["Free: convert now"]
+    F -- "yes" --> H["Cost: keep, behind one check"]
+```
+
+<!-- viz: opt-concurrency-unsafe -->
+| Package / module | `unsafe` lines | Free | Cost | Feature | Inherent |
+|---|---:|---:|---:|---:|---:|
+| BytesCompression (origin lines of 2,153) | 1,148 | 229 certain + 295 likely | 256 | 368 | about 1 |
+| Bytes | 408 | 71 | 243 | 84 | 10 |
+| BytesAsync | 57 | 5 | 0 | 46 | 6 |
+| BytesCrypto | 181 | 78 | 64 | 31 | 8 |
+| HTTPBytes | 506 | about 220 | about 230 | about 50 | about 6 |
+| Disk | 465 | about 80 | 0 | about 150 | about 232 |
+| NativeZipArchive | 107 | about 8 | 0 | about 85 | about 12 |
+| NativeAEA | 93 | about 55 | 0 | about 32 | about 6 |
+| BytesFoundation, BytesTestSupport, MQTT, SocketStream | 8 | 2 | 0 | 2 | 4 |
+| **Combined, rough** | | **about 750 (+295 likely)** | **about 800** | **about 850** | **about 285** |
+<!-- /viz -->
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Unsafe code" "Counts by package or module" table (rows as listed; BytesFoundation and BytesTestSupport 4 lines and MQTT with SocketStream 4 lines are summed into one row: 0+2 free, 1+1 feature, 3+1 inherent; "about 3,939 `unsafe` lines (EC)"; the combined row as the survey states it; UC says ±10%) -->
+
+BytesCompression's 1,148 lines by pattern: typed-pointer subscripts 497, loads 211, stores 151, typed carves 121, bulk or
+wild copies 73, fills 28, span-pointer entries 26, `@unsafe` helper calls 24, `unsafeBitCast` of a `SIMDMask` 12,
+allocations 5. About 1,360 lines sit in per-byte or per-symbol functions, 470 per block, 320 per call.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Unsafe code" paragraph after the counts table -->
+
+**What to do first, by the survey's order.** The free group in BytesCompression is the `SIMDMask` casts via
+`replacing(with:where:)` (12), fills via `update(repeating:)` (28), cold header and entry code on checked `RawSpan.load`
+(about 170), checksum helpers on shrinking or constant-size spans (20), and workspace allocations (14). Outside it:
+guarded loads in `FieldName`, `ASCII`, `HTTPDate`, `SegmentCodec`, and `DER`; typed block views for `Adler32`,
+`ChaCha20Poly1305`, `Shuffle`, and `Hexadecimal`; seven `withUnsafeTemporaryAllocation` sites; HTTPBytes' tables on
+`UniqueArray` (+1–3 instructions an access, and five `@unchecked Sendable` extensions go away); and span-taking sink
+APIs in NativeAEA and Disk. Several have landed since the survey (`RelaxedCounters` on `UniqueArray`, `RawStorage`'s
+checked span accessors, `StaticString.bytes`, the `ByteBuffer` growth APIs); the rest are not recorded as done. Every
+conversion is gated on instruction counts, `Tools/calls` for stray `memcpy` and `swift_allocObject`, and the zero-malloc
+thresholds.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Changes that are safe now at no cost (do these first)"; Writeups/Bytes-Survey-2026-11-24.md "Status of the 2026-11-23 survey's items (short)" (RelaxedCounters done; RawStorage spans 78 → about 10–19 hand-built sites); Writeups/Open-Items-2026-11-25.md items 18–21, 23 -->
+
+**What must stay unsafe, and why.**
+
+- **The cursors' `Load`, `Store`, `_copy`, and `_move`** (about 240 sites in `BytesReader` and `BytesWriter`, plus CRC-32
+  tables 24, `ByteRepresentable` 18 (+46% measured with a checked form), and `BitBuffer` 2 (+10% measured)): +18–23% on
+  field parsing under every checked form, and the one free form (a slicing cursor) loses vectorization of single-read
+  loops and does not fit bit offsets or `seek`. They stay confined behind the cursor's one check.
+- **Hot decode and encode loops and wild copies** (BytesCompression's 368 sites; the LZ4 shape is +100%): section 3.3.
+- **RSA limb products** (64 lines, +13–62%) and **HTTPBytes' pointer-and-count HPACK, QPACK, and Huffman decoders** (about
+  230, whose `inout` position has an unknown sign).
+- **System calls, C, and system types** (about 285): Disk's `openat`, `mkdirat`, and `symlinkat` with C strings, ACL and
+  `setattrlist`/`fsetxattr` calls, `TreeRemoval`, `mmap` and `madvise`, `nunzip`'s `fnmatch`, `glob`, and `readpassphrase`,
+  `clock_gettime`, `realpath` and `free`.
+- **Optimizer facts and trust**: six `unsafe assume(...)` calls and `Builtins.swift`, the prefetch, `UTF8Span(unchecked:)` on
+  text already validated, and `withUnsafeContinuation`. The survey advises against `Builtin.assume` to remove bounds checks:
+  the same unsafety with less documentation.
+- **Secret wiping** (`Scrypt`'s `memset_s`, `initializeMemory`, `deallocate`), which must not be optimized away.
+- **Shared mutable memory between tasks by design**: sections 3.1 and 3.8.
+<!-- src: Writeups/Library-Survey-2026-11-23.md "What must stay unsafe, and why" (all bullets, figures as listed) -->
+
+A check of today's tree, which is not the survey's classification: `grep -w unsafe` over each package's `Sources` finds
+4,157 lines (BytesCompression 2,373, Bytes with BytesAsync, BytesCrypto, and the rest of its directory 671, Disk 476,
+HTTPBytes 439, NativeZipArchive 78, Native7z 52, NativeMacEncodings 37, NativeAEA 18, NativeArchives 10, MQTT 2,
+SocketStream 1). That count includes comments and `@unsafe` declarations and covers three packages the survey did not,
+so only the direction is meaningful: NativeAEA fell from 93 lines to 18 and SocketStream stayed at 1.
+<!-- src: `grep -rw unsafe --include='*.swift' <Package>/Sources | wc -l` run per package on 2026-11-27 (totals as listed, sum 4,157); compare Library-Survey-2026-11-23.md NativeAEA 93, SocketStream and MQTT 4 -->
+
+### 5. Available now and not yet adopted
+
+These ship in Swift 6.4.4 (or 6.3) and the survey checked them. Some would remove workarounds listed above; none has been
+applied, mostly because the survey and the owners advise measuring first.
+
+| Feature | Where it applies | Note |
+|---|---|---|
+| `borrow` accessors, [SE-0507](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0507-borrow-accessors.md) (return a stored property; returning a subscript's value is rejected) | `var table: InlineArray<256, Int16> { borrow { _table } }` ends the "stored `InlineArray` is copied at access" trap; relieves some `_overrideLifetime` and "raw memory the decoder owns" workarounds | Verified on 6.4.4; no `borrow {` in Bytes or BytesCompression |
+| `for x in span`, `Iterable`, [SE-0516](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0516-borrowing-sequence.md) | Walkers of `Escapable` elements: HTTP/2 and HTTP/3 settings as `(id, value)` pairs, MQTT `reasonCodes`; `Span`, `InlineArray`, and `UniqueArray` are `Iterable` | Not for fields, properties, or subscriptions (`~Escapable` elements) |
+| `UniqueArray<Atomic<Int>>` in a `Sendable` final class, no `@unchecked` | `RelaxedCounters` (done), the rings, `AsyncIndexPool.free`, HTTPBytes' masked tables and their five `@unchecked Sendable` extensions, `JobQueue`, Disk's planner arena | `UniqueArray` and `UniqueBox` are public in the SDK; `RigidArray` is swift-collections only |
+| `withTemporaryAllocation(of:capacity:)` over `OutputSpan`, [SE-0524](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0524-span-temporary-allocation.md) | The 7 `withUnsafeTemporaryAllocation` sites | 19–26 instructions against 23–30; no allocation call in either |
+| Safe `RawSpan.load`, `MutableRawSpan.storeBytes`, `OutputRawSpan.append(_:as:)`, [SE-0525](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0525-rawspan-safe-loading-api.md); `Span<T>(viewing: RawSpan)` | Cold header and entry code, guarded loads, typed block loops | Not the cursors (section 3.3); conform `Byte2…Byte16` to `ConvertibleFromBytes` so the stdlib loads accept them |
+| `RawSpan.subscript(unchecked:)`, `byteOffsets(of:)`, `extracting(first:/last:/droppingFirst:/droppingLast:)` | The 8 private `byte(_:)` helpers; recovering offsets of returned slices | Probed |
+| `@specialized(where …)`, [SE-0460](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md); `@export(implementation)`, [SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md) | `@specialized` for helpers on `GenericBytesReader<Mode>` that stay unspecialized across modules; `@export(implementation)` would replace `@inlinable` plus `@usableFromInline` pairs (about 1,977 `@inlinable` and 550 `@usableFromInline` lines) | The surveys advise no sweep |
+| `Ref` and `MutableRef`, [SE-0519](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0519-ref-mutableref-types.md) | Cursors with `inout` state without boxes | Probed |
+| `Task.immediate`, task-executor preference, `withDiscardingTaskGroup`, cancellation shields ([SE-0504](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0504-task-cancellation-shields.md)) | `ParallelCodecs` worker 0 (changes the executor: measure); a dedicated writers' executor in Disk | Probed |
+| `Builtin.int_aarch64_*` through `SIMD16<UInt8>._storage._value` | Replace `CBytesCrypto`, `CBytesCRC`, and `CBytesNEON`'s intrinsic wrappers | Experimental `BuiltinModule` is already enabled; verify identical object code per kernel first |
+| `System`: `Stat`, `FileMode`, `FileFlags`, `UserID`, `GroupID`, typed `Errno` (SDK 27.3) | Disk's metadata types and read-only `fstat` paths | Read from the SDK interface only |
+| `UTF8Span` (`isKnownASCII`, `String(copying:)`) | HTTP request targets and `Content-Disposition` filenames | Read from the SDK interface only |
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Available now" table (rows condensed; tags "verified on 6.4.4", "verified (probe)", "interface" as the survey gives them); SE-0507, 0516, 0519, 0524, 0525, 0460, 0497, 0504 statuses read from the proposal headers 2026-11-27; grep for `borrow {` in Bytes and BytesCompression sources finds none; the Units "RelaxedCounters (done)" from Bytes-Survey-2026-11-24.md "Status" -->
+
+**The watch list, and what each landing retires.** In the order the survey records them:
+
+- **SE-0558** reaches an Xcode toolchain: retire the `copyBytes` family after comparing instruction counts.
+- **SE-0564** in a `main` snapshot: retire SocketStream's PR toolchain, after checking that swift-platform-executors'
+  revision still builds there (its PThread executors still `fatalError` on leased buffers).
+- **SE-0556** (`Cell`, `ConstCell`, `Volatile`): `MappedFile` and `RawStorage`.
+- **The Swift 6.5 branch cut** moves `Span(ofOne:)`, the `Hasher` span primitive, `InlineArray: Hashable`, `Disconnected`,
+  `Cell`, and split continuations from the PR toolchain to Xcode, and the SIMD scalar-comparison fix lets the `ByteLanes`
+  splat workarounds go.
+- **`InputSpan`** ([forum 90942](https://forums.swift.org/t/90942)): `ByteBuffer`'s drain-from-the-front and `Pipeline`'s input.
+- **Async access to span pointers** ([forum 91016](https://forums.swift.org/t/91016)) and the `MutableSpan` split gap in
+  SE-0467's future directions: the two places the standard library may make `LentBytes` and its kin unnecessary.
+- **`@lifetime` without the underscore** ([PR 3145](https://github.com/swiftlang/swift-evolution/pull/3145)): every
+  `Lifetimes` use is a source-breaking-risk site until then.
+- **SE-0544** (mutation in `deinit`) for noncopyable secrets, **SE-0529** (`FilePath`), and the accepted noncopyable
+  follow-ups SE-0532, SE-0515, and SE-0562.
+- **swift-async-algorithms' `AsyncStreaming`** (trait `UnstableAsyncStreaming`; `AsyncReader`, `AsyncWriter`, `DuplexChannel`),
+  which is the same design space as BytesAsync and SocketStream; **swift-http-api-proposal** and swift-nio-quic/http3 0.1 as
+  comparators for HTTPBytes; swift-collections' `UniqueDeque`, `RigidDeque`, and `Container` preview.
+- **Typed-throws inference** (`FullTypedThrows`), direct-threaded interpreters ([forum 90750](https://forums.swift.org/t/90750);
+  range coders and HPACK state machines are the target shape), and `Array.map` vectorization ([forum 90500](https://forums.swift.org/t/90500)).
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Watch list" (all bullets, as of 2026-11-23; the survey's own statuses for SE-0532, SE-0515, SE-0562 and the packages were not rechecked); SE-0564 and SE-0558 merge dates from `gh pr view` 2026-11-27 -->
+
+After each Swift release, the survey's rule is to revisit this part against the watch list, starting with split
+continuations and SE-0558, and to retire a workaround only after instruction counts, allocation gates, and (for anything
+reachable from SocketStream) a PR-toolchain build agree.
+<!-- src: Library-Survey-2026-11-23.md "Suggested order of work" last bullet of step 6 ("After each Swift release, revisit ...") and step 3 gates -->
+
+## Part V. Further reading
+
+The pages below are the ones the other Parts and this repository's records cite, grouped by subject. Nearly all are
+stable, widely linked pages. Swift Evolution links use the proposal file names in `swiftlang/swift-evolution`, and each
+number and title was checked against the proposal's own header. A proposal's status moves, so Part IV, [section
+1](#1-where-each-feature-stands), is the place that records statuses, with the date each was checked; the list here
+names only what a proposal is about. The repository's own long-form records are at the end of the list.
+
+### 1. Swift Evolution: memory and lifetimes
 
 - [SE-0390 Noncopyable structs and enums](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0390-noncopyable-structs-and-enums.md):
   `~Copyable`, the basis of `ByteBuffer` and the cursors.
@@ -8001,7 +10795,7 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
 - [SE-0446 Nonescapable types](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0446-non-escapable.md):
   `~Escapable`, the rule that makes spans safe without a lock or a copy.
 - [SE-0447 `Span`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0447-span-access-shared-contiguous-storage.md):
-  `Span` and `RawSpan`, the borrowed views [Part II](#part-ii-the-bytes-toolkit-bottom-up) is built on.
+  `Span` and `RawSpan`, the borrowed views [Part I](#part-i-the-bytes-toolkit-bottom-up) is built on.
 - [SE-0467 `MutableSpan`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0467-MutableSpan.md):
   the writable counterpart.
 - [SE-0485 `OutputSpan`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0485-outputspan.md):
@@ -8013,9 +10807,24 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
   how to say "borrow this" in a signature.
 - [SE-0458 Strict memory safety](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0458-strict-memory-safety.md):
   the `unsafe` expression and `.strictMemorySafety()` these packages build with.
+- [SE-0525 Safe loading API for `RawSpan`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0525-rawspan-safe-loading-api.md):
+  checked `load`, `storeBytes`, and `append(_:as:)`, the safe forms that cold header code can use ([Part IV](#4-the-unsafe-audit)).
+- [SE-0524 `withTemporaryAllocation` using `Output(Raw)Span`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0524-span-temporary-allocation.md):
+  stack scratch space without an `unsafe` buffer.
+- [SE-0507 Borrow and Mutate Accessors](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0507-borrow-accessors.md):
+  accessors that return a stored property in place, the answer to the `InlineArray` copy trap.
+- [SE-0516 `Iterable`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0516-borrowing-sequence.md) and
+  [SE-0519 `Ref` and `MutableRef`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0519-ref-mutableref-types.md):
+  `for` over borrowed elements, and first-class references.
+- [SE-0558 Bulk update operations for `MutableSpan` and `MutableRawSpan`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0558-mutablespan-bulk-updates.md):
+  what would retire Bytes' `copyBytes` family.
+- [SE-0556 `Cell`, `ConstCell`, and `Volatile`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0556-cell.md):
+  interior mutability for memory other parties write.
+- [SE-0544 Mutation and consumption in non-`Copyable` type `deinit`s](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0544-mutate-or-consume-in-deinit.md):
+  wiping a secret held by a noncopyable value.
 <!-- src: each link returns 200; titles checked against raw.githubusercontent.com/swiftlang/swift-evolution/main/proposals/NNNN-….md headers (0390 "Noncopyable structs and enums", 0427 "Noncopyable Generics", 0446 "Nonescapable Types", 0447 "Span: Safe Access to Contiguous Storage", 0467 "MutableSpan and MutableRawSpan", 0485 "OutputSpan", 0453 "InlineArray, a fixed-size array", 0452 "Integer Generic Parameters", 0377 "`borrowing` and `consuming` parameter ownership modifiers", 0458 "Opt-in Strict Memory Safety Checking", which also defines SwiftPM's `strictMemorySafety()`); Bytes/Package.swift line 21 `.strictMemorySafety()`; Lifetimes experimental feature in Bytes/Package.swift line 11; ByteBuffer, GenericBytesReader/Writer are `~Copyable` (Bytes/Sources/Bytes/Buffers.swift 287, BytesReader.swift 92, BytesWriter.swift 50) -->
 
-#### 6.2 Swift Evolution: errors, inlining, and packages
+### 2. Swift Evolution: errors, inlining, and packages
 
 - [SE-0413 Typed throws](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0413-typed-throws.md):
   `throws(BytesError)` and why it avoids boxing.
@@ -8023,9 +10832,12 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
   the guaranteed form, as against the `@inline(__always)` hint.
 - [SE-0450 Package traits](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0450-swiftpm-package-traits.md):
   how Bytes' optimized, portable, and no-C builds are selected.
-<!-- src: titles checked against the raw proposal headers (0413 "Typed throws", 0496 "`@inline(always)` attribute", 0450 "Package traits"); also as used in Bytes/OPTIMIZATION.md (old) §14 -->
+- [SE-0460 Explicit specialization](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md) and
+  [SE-0497 Controlling function definition visibility in clients](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md):
+  `@specialized(where:)` and `@export(implementation)`, available and not yet adopted ([Part IV](#5-available-now-and-not-yet-adopted)).
+<!-- src: titles checked against the raw proposal headers (0413 "Typed throws", 0496 "`@inline(always)` attribute", 0450 "Package traits"); also as used in Bytes/OPTIMIZATION.md (old) §14; 0460 "Explicit Specialization" and 0497 "Controlling function definition visibility in clients" read from the raw files' first lines on 2026-11-27 (both Implemented, Swift 6.3) -->
 
-#### 6.3 Swift Evolution: concurrency
+### 3. Swift Evolution: concurrency
 
 - [SE-0304 Structured concurrency](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0304-structured-concurrency.md):
   tasks, task groups, cancellation.
@@ -8046,15 +10858,25 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
 - [SE-0430 `sending` parameters and results](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0430-transferring-parameters-and-results.md):
   the ownership-transfer form used in place of `@Sendable`.
 - [SE-0461 `nonisolated(nonsending)` and `@concurrent`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0461-async-function-isolation.md):
-  the two spellings this part turns on.
+  the two spellings Part III turns on.
 - [SE-0433 `Mutex`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0433-mutex.md) and
   [SE-0410 `Atomic`](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0410-atomics.md):
   the `Synchronization` module's primitives.
 - [SE-0470 Global-actor isolated conformances](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0470-isolated-conformances.md):
   the proposal behind the `InferIsolatedConformances` upcoming feature, and so behind the warning met in BytesAsync.
+- [SE-0528 `Continuation`: Safe and Performant Async Continuations](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0528-noncopyable-continuation.md):
+  the noncopyable continuation BytesAsync waits on ([section 1.6](#16-continuations-checked-and-unsafe)).
+- [SE-0564 Split continuations](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0564-split-continuations.md):
+  `resumeSynchronously` and cancellation handlers that cannot race the wait; the PR toolchain's feature
+  ([section 2.2](#22-which-interfaces-from-which-toolchain)).
+- [SE-0504 Task Cancellation Shields](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0504-task-cancellation-shields.md)
+  and [SE-0568 Task cancellation scopes](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0568-task-cancellation-scopes.md):
+  clean-up code that runs whatever the task's cancellation state, and a part of a task made cancellable on its own.
+- [SE-0538 Disconnected](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0538-disconnected.md):
+  a type for modeling disconnected values, which builds on region-based isolation and `sending`.
 <!-- src: titles checked against the raw proposal headers (0304, 0306, 0302 "`Sendable` and `@Sendable` closures", 0338 "Clarify the Execution of Non-Actor-Isolated Async Functions", 0381 "DiscardingTaskGroups", 0392 "Custom Actor Executors", 0417 "Task Executor Preference", 0414 "Region based Isolation", 0430 "`sending` parameter and result values", 0461 "Run nonisolated async functions on the caller's actor by default", 0433 "Synchronous Mutual Exclusion Lock", 0410 "Low-Level Atomic Operations", 0470 "Global-actor isolated conformances", whose header names the upcoming feature flag `InferIsolatedConformances`) -->
 
-#### 6.4 Swift performance and compiler docs
+### 4. Swift performance and compiler docs
 
 - [Swift's `OptimizationTips.rst`](https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst):
   the compiler team's own advice on `final`, access control and whole-module optimization, copy-on-write, and generic
@@ -8067,10 +10889,10 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
   used by every executable here.
 <!-- src: OptimizationTips.rst (its "Advice:" headings: final, private/internal with WMO, copy-on-write, generic declarations in the module where used); swift-platform-executors URL in SocketStream/README.md; ordo-one/benchmark in SocketStream/Package.swift (GitHub's repository name is `benchmark`); swift-argument-parser in Package.swift and AGENTS.md "Ground rules" -->
 
-#### 6.5 Arm and CPU documentation
+### 5. Arm and CPU documentation
 
 - [Arm Neon intrinsics reference](https://developer.arm.com/architectures/instruction-sets/intrinsics/):
-  each NEON intrinsic, the instruction it compiles to, and what it does; covers the instructions in [Part I](#part-i-foundations) and [Part III](#part-iii-techniques-by-problem).
+  each NEON intrinsic, the instruction it compiles to, and what it does; covers the instructions in [FOUNDATIONS.md](FOUNDATIONS.md) and [Part II](#part-ii-techniques-by-problem).
 - [Arm Neoverse and Cortex software optimization guides](https://developer.arm.com/documentation/):
   latency and throughput tables, and the meaning of each pipeline's units, for the Arm cores closest to Apple's.
 - [Arm Architecture Reference Manual for A-profile](https://developer.arm.com/documentation/ddi0487/latest):
@@ -8085,7 +10907,7 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
   x86 first, but the chapters on dependency chains, branch prediction, and throughput versus latency apply everywhere.
 <!-- src: Apple guide, NEON intrinsics, Dougall Johnson, Drepper links from Bytes/OPTIMIZATION.md (old) §14; Arm docs and Agner Fog URLs standard, not from the repository. Link check: intrinsics page 200; developer.arm.com/documentation/ and …/ddi0487/latest answer 301 to support.arm.com, which returns 403 to every automated request (its root too), so those two could not be fetched; Agner Fog 200 on GET (406 on HEAD); the rest 200 -->
 
-#### 6.6 SIMD parsing and text
+### 6. SIMD parsing and text
 
 - [Daniel Lemire's blog](https://lemire.me/blog/): years of posts on SIMD parsing, number formatting, and measuring
   with performance counters.
@@ -8095,7 +10917,7 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
   table-driven SIMD validation of UTF-8 text.
 <!-- src: Bytes/OPTIMIZATION.md (old) §14 (Muła/Lemire, Keiser/Lemire, links); lemire.me/blog is Lemire's well-known blog -->
 
-#### 6.7 Compilers and the vectorizer
+### 7. Compilers and the vectorizer
 
 - [LLVM's auto-vectorizers](https://llvm.org/docs/Vectorizers.html):
   what the loop and SLP vectorizers handle, and the remarks they print.
@@ -8105,7 +10927,7 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
   the throughput estimator `Tools/mca` wraps.
 <!-- src: Vectorizers.html link from Bytes/OPTIMIZATION.md (old) §14; Tools/mca described in AGENTS.md; LangRef and llvm-mca pages standard LLVM docs, not from the repository -->
 
-#### 6.8 Formats and algorithms
+### 8. Formats and algorithms
 
 - [RFC 1951, DEFLATE](https://www.rfc-editor.org/rfc/rfc1951): the format of Bytes' first codec.
 - [RFC 1950, zlib](https://www.rfc-editor.org/rfc/rfc1950) and [RFC 1952, gzip](https://www.rfc-editor.org/rfc/rfc1952):
@@ -8117,16 +10939,42 @@ All of these are stable, widely linked pages. Swift Evolution links use the prop
 - [zstd](https://github.com/facebook/zstd) and [Brotli](https://github.com/google/brotli): the reference implementations.
 - [The xz file format](https://tukaani.org/xz/xz-file-format.txt) and the LZMA specification in the
   [LZMA SDK](https://www.7-zip.org/sdk.html): the range coder and the `.xz` container.
-- [RFC 8439, ChaCha20-Poly1305](https://www.rfc-editor.org/rfc/rfc8439): the AEAD whose stitched kernel is in [Part III](#part-iii-techniques-by-problem).
+- [RFC 8439, ChaCha20-Poly1305](https://www.rfc-editor.org/rfc/rfc8439): the AEAD whose stitched kernel is in [Part II](#part-ii-techniques-by-problem).
 - [NIST SP 800-38D, GCM](https://csrc.nist.gov/pubs/sp/800/38/d/final): AES-GCM and GHASH.
 - [RFC 8446, TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446): the key schedule and record layer SocketStream's TLS follows.
 - [RFC 8448, TLS 1.3 example handshake traces](https://www.rfc-editor.org/rfc/rfc8448): the vectors the tests replay.
 - [RFC 9180, HPKE](https://www.rfc-editor.org/rfc/rfc9180): the hybrid public-key encryption used for IPSW keys.
 <!-- src: DEFLATE, Brotli, zstd, LZMA, xz, ChaCha20-Poly1305, GCM, TLS 1.3 named in AGENTS.md Repository table and Lessons; RFC 8448 and RFC 9180 named in AGENTS.md `Tools/test-data` (rfc8448, rfc9180 sets); libdeflate in SocketStream/RESULTS.md and Bytes/Benchmarks/RESULTS.md (Inflate/Deflate dickens, Adler-32 rows); URLs standard, not from the repository; all return 200 -->
 
+### 9. Swift forums and this repository's records
+
+The forum threads Part IV cites, which are pitches and discussions rather than accepted proposals (their state is as
+Part IV records it, with the date):
+
+- [Pitch: Aliased Span and Ref types](https://forums.swift.org/t/pitch-aliased-span-and-ref-types/88529) and
+  [`exclusive` parameter ownership modifier](https://forums.swift.org/t/exclusive-parameter-ownership-modifier/83503):
+  the nearest discussions to splitting a mutable span.
+- [Pitch: Non-escapable types and lifetime dependency](https://forums.swift.org/t/pitch-non-escapable-types-and-lifetime-dependency/69865)
+  and [Pitch: Add Span-providing properties to standard library types](https://forums.swift.org/t/pitch-add-span-providing-properties-to-standard-library-types/76138):
+  the background of `~Escapable` spans and of immortal spans from static data.
+- [Pitch: Span adoption in FileDescriptor I/O](https://forums.swift.org/t/pitch-span-adoption-in-filedescriptor-i-o/84323),
+  [InputSpan](https://forums.swift.org/t/90942), [async access to span pointers](https://forums.swift.org/t/91016), and
+  [What is an immortal static String?](https://forums.swift.org/t/what-is-an-immortal-static-string/88323).
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Swift features this code needs" and "Watch list" (the links and titles as the survey gives them; the threads were not fetched or rechecked on 2026-11-27) -->
+
+The repository's own long-form records, in the repository root's `Writeups/` and `LESSONS.md`: the library survey
+(`Library-Survey-2026-11-23.md`, with its seven read-only surveys and probes), the Bytes survey
+(`Bytes-Survey-2026-11-24.md`), the open-items list (`Open-Items-2026-11-25.md`), the plan and review for the
+noncopyable continuations and leases (`Async-Leases-Plan-2026-11-25.md`), and `LESSONS.md`, which holds what each
+investigation found, by date, with a topic index. The Swift compiler bug reports are kept outside the repository in
+`~/Scratch/swift-bugs/` (an index, one file per report, and a reproducer directory for the newest).
+<!-- src: Writeups/ directory listing; LESSONS.md header ("Where to look" index); ~/Scratch/swift-bugs/README.md -->
+
 ## Glossary
 
-Each term is bold where the text first defines it; this list collects the terms of all four parts alphabetically.
+Each term is bold where the text first defines it; this list collects the terms of all five parts alphabetically, and
+the processor and compiler terms the parts use. Those are explained at length in
+[FOUNDATIONS.md](FOUNDATIONS.md#glossary).
 
 - **Actor**: a type whose mutable state is isolated to it; only code running on the actor's serial executor touches the
   state, so no lock is needed.
@@ -8219,10 +11067,12 @@ Each term is bold where the text first defines it; this list collects the terms 
 - **Content coding**: how an HTTP message body is compressed (`Content-Encoding`: gzip, deflate, br, zstd). HTTPBytes'
   decoder takes a chunked body's data slice by slice, keeping a codec's unconsumed tail in a carry buffer, and is reset for
   each body instead of made. The encoder codes with `ZstdEncoder` at level 3 and a 512 KiB window.
-- **Continuation, checked continuation, unsafe continuation**: a value an `async` function gets from
-  `withCheckedContinuation` or `withUnsafeContinuation` to wait for something that is not `async`; it must be resumed
-  exactly once. The checked form verifies that at the price of an allocation per wait; the unsafe form neither checks nor
-  allocates.
+- **Continuation, checked continuation, unsafe continuation**: a value an `async` function gets to wait for something
+  that is not `async`; it must be resumed exactly once. `CheckedContinuation` verifies that at the price of an allocation
+  per wait; `UnsafeContinuation` neither checks nor allocates; the noncopyable `Continuation` (SE-0528, Swift 6.4), which
+  BytesAsync's waits use, makes a second resume a compile error and a dropped one a trap, and allocates nothing.
+  <!-- src: LESSONS.md "Noncopyable continuations and buffer leases (2026-11-25)"; Writeups/Async-Leases-Plan-2026-11-25.md -->
+  
 - **Cooperative pool**: the default concurrent executor, a fixed set of threads (one per core) shared by every task with
   no other executor; tasks are expected to give their thread back quickly by finishing or suspending.
 - **Cost model**: a compiler's estimate of whether an inlining or vectorization pays.
@@ -8232,7 +11082,7 @@ Each term is bold where the text first defines it; this list collects the terms 
 - **Critical path**: the longest dependency chain in a loop; sets its minimum time per iteration.
 - **Cross-module optimization**: inlining and specializing code from another module, which `@inlinable` makes possible.
   Inlining decisions depend on a module's contents, so moving code between modules changed instruction counts even when
-  it stayed inlined (Part III, ["Inlining and specialization"](#5-inlining-and-specialization)).
+  it stayed inlined (Part II, ["Inlining and specialization"](#5-inlining-and-specialization)).
 - **Cursor**: a small value that remembers a position in a span and reads or writes fields in order (`BytesReader`,
   `BytesWriter`); fast only while its fields stay in registers.
 - **Cursor mode (`BytesCursorMode`)**: the type that specializes `GenericBytesReader` and `GenericBytesWriter`:
@@ -8305,7 +11155,7 @@ Each term is bold where the text first defines it; this list collects the terms 
 - **Geometric mean**: the average of ratios used to summarize many benchmark rows at once (time against a reference build,
   or one machine's time against another's).
 - **GHASH**: AES-GCM's hash, a multiplication by the hash key per block; Bytes computes it with `pmull` (three per multiply,
-  eight blocks summed before one reduction), and without `pmull` bit by bit in constant time.
+  eight blocks summed before one reduction), and without `pmull` by integer products in constant time.
 - **Global actor**: an actor a function can be isolated to by attribute, such as `@MainActor`.
 - **`GroupShuffle`**: Bytes' internal helper that builds a byte shuffle from lanes of a vector picked at constant
   positions, which LLVM compiles to one shuffle (a single-register `tbl`), to pack and unpack 3- to 7-byte groups with no C.
@@ -8326,7 +11176,7 @@ Each term is bold where the text first defines it; this list collects the terms 
   itself cause inlining.
 - **`@inline(always)`, `@inline(__always)`**: the guaranteed and the hint-only inlining attributes. The SIL inliner
   declined an `@inline(__always)` function once its caller's loop grew; `@inline(always)` (Swift 6.3, SE-0496) inlined it
-  (Part I, ["Inlining and its cost model"](#42-inlining-and-its-cost-model)).
+  ([FOUNDATIONS.md, "Inlining and its cost model"](FOUNDATIONS.md#42-inlining-and-its-cost-model)).
 - **`InlineArray`**: `InlineArray<N, T>` stores exactly `N` elements in the value that holds it, with no allocation and no
   reference count. Indexing one that is a stored property or a `borrowing` parameter can copy the whole array per access;
   take its `span` once and index that.

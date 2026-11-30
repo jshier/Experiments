@@ -476,8 +476,9 @@ public struct ZstdEncoder: ~Copyable {
         var output = unsafe MutableRawSpan(_unsafeStart: blocks.stagingPointer + stagedEnd, byteCount: 7)
         var position = 0
         if !frame.lastBlockWritten {
-            output.storeBytes(of: UInt16(1).littleEndian, toByteOffset: 0, as: UInt16.self)
-            output.storeBytes(of: UInt8(0), toByteOffset: 2, as: UInt8.self)
+            let empty = ZstdBlockHeader(isLast: true, type: 0, size: 0).rawValue // An empty raw block.
+            output.storeBytes(of: UInt16(truncatingIfNeeded: empty).littleEndian, toByteOffset: 0, as: UInt16.self)
+            output.storeBytes(of: UInt8(truncatingIfNeeded: empty &>> 16), toByteOffset: 2, as: UInt8.self)
             position = 3
         }
         if let digest = frame.digest ?? frame.hasher?.digest {
@@ -568,23 +569,23 @@ public struct ZstdEncoder: ~Copyable {
                 compressedSize = -1
             }
         }
-        let header: Int
+        let header: ZstdBlockHeader
         switch compressedSize {
         case 0:
             // Raw.
             unsafe (staging + contentPosition).copyMemory(from: source + position, byteCount: size)
-            header = (isLast ? 1 : 0) | size &<< 3
+            header = ZstdBlockHeader(isLast: isLast, type: 0, size: size)
             compressedSize = size
         case -1:
             unsafe staging.storeBytes(of: source.load(fromByteOffset: position, as: UInt8.self), toByteOffset: contentPosition, as: UInt8.self)
-            header = (isLast ? 1 : 0) | 1 &<< 1 | size &<< 3
+            header = ZstdBlockHeader(isLast: isLast, type: 1, size: size) // RLE: the decoded size.
             compressedSize = 1
         default:
             blocks.confirm()
-            header = (isLast ? 1 : 0) | 2 &<< 1 | compressedSize &<< 3
+            header = ZstdBlockHeader(isLast: isLast, type: 2, size: compressedSize)
         }
-        unsafe staging.storeBytes(of: UInt16(truncatingIfNeeded: header).littleEndian, toByteOffset: headerPosition, as: UInt16.self)
-        unsafe staging.storeBytes(of: UInt8(truncatingIfNeeded: header &>> 16), toByteOffset: headerPosition &+ 2, as: UInt8.self)
+        unsafe staging.storeBytes(of: UInt16(truncatingIfNeeded: header.rawValue).littleEndian, toByteOffset: headerPosition, as: UInt16.self)
+        unsafe staging.storeBytes(of: UInt8(truncatingIfNeeded: header.rawValue &>> 16), toByteOffset: headerPosition &+ 2, as: UInt8.self)
         frame.savings &+= size &- (compressedSize &+ 3)
         frame.isFirstBlock = false
         if isLast { frame.lastBlockWritten = true }

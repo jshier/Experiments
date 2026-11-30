@@ -102,7 +102,7 @@ public struct AEARootHeader: Sendable, Equatable {
 
     public init(parsing bytes: RawSpan) throws(AEAError) {
         let record: RootHeaderRecord
-        do {
+        do throws(BytesError) {
             var reader = AlignedBytesReader(bytes)
             record = try reader.read(RootHeaderRecord.self)
         } catch {
@@ -178,7 +178,7 @@ public struct AEAPrologue: Sendable {
     init(parsing bytes: RawSpan) throws(AEAError) {
         var reader = AlignedBytesReader(bytes)
         let head: PrologueHead
-        do {
+        do throws(BytesError) {
             head = try reader.read(PrologueHead.self)
         } catch {
             throw .notAnAEAFile
@@ -191,7 +191,7 @@ public struct AEAPrologue: Sendable {
         // N = 2^(14 + 2 × strength): 0 through 3 (16 MiB to 1 GiB of scratch), what `aea` accepts ("Invalid hardness
         // parameter" above). A larger one from a hostile file would allocate 4 GiB to 1 TiB before any key check.
         if profile == .scrypt, scryptStrength > 3 { throw .invalidHeader("scrypt strength \(scryptStrength)") }
-        do {
+        do throws(BytesError) {
             authData = try Self.bytes(&reader, head.authDataCount)
             signatureOffset = reader.byteOffset
             signature = try Self.bytes(&reader, profile.signatureByteCount)
@@ -212,7 +212,7 @@ public struct AEAPrologue: Sendable {
     /// - Returns: The bytes to read before parsing.
     static func byteCount(parsing bytes: RawSpan) throws(AEAError) -> Int {
         let head: PrologueHead
-        do {
+        do throws(BytesError) {
             var reader = AlignedBytesReader(bytes)
             head = try reader.read(PrologueHead.self)
         } catch {
@@ -230,7 +230,7 @@ public struct AEAPrologue: Sendable {
     /// - Parameter bytes: At least the first 12 bytes of the file.
     static func profile(parsing bytes: RawSpan) throws(AEAError) -> AEAProfile {
         let head: PrologueHead
-        do {
+        do throws(BytesError) {
             var reader = AlignedBytesReader(bytes)
             head = try reader.read(PrologueHead.self)
         } catch {
@@ -252,7 +252,7 @@ public struct AEAPrologue: Sendable {
     public var authDataEntries: [AEAAuthDataEntry]? {
         var entries: [AEAAuthDataEntry] = []
         var reader = AlignedBytesReader(authData.span.bytes)
-        do {
+        do throws(BytesError) {
             while !reader.isAtEnd {
                 var entry = try reader.read(sectionPrefixedBy: Byte4.self, .littleEndian, includingPrefix: true)
                 let key = try String(copying: entry.read(utf8TerminatedBy: 0))

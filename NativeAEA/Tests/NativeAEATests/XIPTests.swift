@@ -528,6 +528,53 @@ func makeXIP(
         // Any caller: truncated to 16 bits (0o400644 → 0o000644: no type bits), never a trap.
         #expect(Cpio.type(0o400644) == nil)
     }
+
+    /// A 110-byte newc (`070701`) or crc (`070702`) header: 13 fields of 8 hex digits, as `fields` gives them.
+    static func newcHeader(_ fields: [String], kind: String = "070701") -> [UInt8] {
+        Array((kind + fields.joined()).utf8)
+    }
+
+    static let newcFields = [
+        "0002e5Ab", "000081A4", "000001f5", "00000014", "00000001", "6553f1C0", "00000Fff",
+        "00000001", "00000004", "00000002", "00000003", "0000000b", "0BADF00d",
+    ]
+
+    /// Every field read, in either case; `dev` and `rdev` packed from their majors and minors; crc's check field read
+    /// and newc's ignored, whatever it holds.
+    @Test func newcFieldsInEitherCase() throws {
+        let parsed = try Cpio.parseNewcHeader(Self.newcHeader(Self.newcFields).span.bytes)
+        #expect(parsed.isNewc && parsed.ino == 0x2E5AB && parsed.mode == 0o100644 && parsed.uid == 0x1F5 && parsed.gid == 20)
+        #expect(parsed.nlink == 1 && parsed.mtime == 0x6553_F1C0 && parsed.fileSize == 0xFFF && parsed.nameSize == 11)
+        #expect(parsed.dev == 1 << 32 | 4 && parsed.rdev == 2 << 24 | 3)
+        #expect(parsed.check == nil)
+        let crc = try Cpio.parseNewcHeader(Self.newcHeader(Self.newcFields, kind: "070702").span.bytes)
+        #expect(crc.check == 0x0BAD_F00D)
+        var junkCheck = Self.newcFields
+        junkCheck[12] = "not hex!"
+        #expect(try Cpio.parseNewcHeader(Self.newcHeader(junkCheck).span.bytes).nameSize == 11)
+    }
+
+    /// A byte that isn't a hex digit in any of the first 12 fields (and crc's 13th) is the same error, wherever it is.
+    @Test func newcRejectsNonHexInEveryField() throws {
+        for kind in ["070701", "070702"] {
+            for field in 0..<(kind == "070702" ? 13 : 12) {
+                for position in 0..<8 {
+                    for bad in ["g", "G", " ", "\0", ":", "@", "`", "-"] {
+                        var fields = Self.newcFields
+                        var digits = Array(fields[field])
+                        digits[position] = Character(bad)
+                        fields[field] = String(digits)
+                        #expect(throws: AEAError.invalidArchive("a cpio header field isn't hex"), "\(kind) \(field) \(position) \(bad)") {
+                            _ = try Cpio.parseNewcHeader(Self.newcHeader(fields, kind: kind).span.bytes)
+                        }
+                    }
+                }
+            }
+        }
+        #expect(throws: AEAError.invalidArchive("no cpio (newc) magic")) {
+            _ = try Cpio.parseNewcHeader(Self.newcHeader(Self.newcFields, kind: "070703").span.bytes)
+        }
+    }
 }
 
 @Suite(.diskLifetimes) struct XARTimeTests {

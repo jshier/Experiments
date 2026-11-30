@@ -7,7 +7,7 @@ import BytesMacros
 /// The prologue's fixed part: magic, profile word (profile | scrypt strength << 24), auth data size.
 @BinaryRecord(.littleEndian)
 struct PrologueHead {
-    @Field(Byte4.self, expecting: 0x3141_4541) var magic: UInt32 // "AEA1"
+    @Magic(ascii: "AEA1") var magic: Magic
     @Field(Byte4.self) var profileWord: UInt32
     @Field(Byte4.self) var authDataCount: Int
 }
@@ -31,6 +31,31 @@ struct RootHeaderRecord {
 struct SegmentSizes {
     @Field(Byte4.self) var raw: Int
     @Field(Byte4.self) var stored: Int
+}
+
+/// An Apple Archive entry's first 6 bytes: its magic (`AA01`, or the older `YAA1`), then the header's size, which
+/// counts these bytes.
+@BinaryRecord(.littleEndian)
+struct EntryPrefix {
+    @Magic(oneOf: "AA01", "YAA1") var magic: Magic
+    @Field(Byte2.self) var size: Int
+}
+
+/// A cpio (odc, POSIX.1 portable) header's 76 bytes: the magic, then numbers in octal digits. The name (`nameSize`
+/// bytes, its NUL counted) and the data (`fileSize`) follow; the walker reads those in stages.
+@BinaryRecord(.littleEndian) // No binary numbers: the order is unused.
+struct OdcHeader {
+    @Magic(ascii: "070707") var magic: Magic
+    @Field(octal: 6) var dev: Int
+    @Field(octal: 6) var ino: Int
+    @Field(octal: 6) var mode: Int
+    @Field(octal: 6) var uid: Int
+    @Field(octal: 6) var gid: Int
+    @Field(octal: 6) var nlink: Int
+    @Field(octal: 6) var rdev: Int
+    @Field(octal: 11) var mtime: Int
+    @Field(octal: 6) var nameSize: Int
+    @Field(octal: 11) var fileSize: Int
 }
 
 // (`pbz` framing, the streams' and blocks' headers, is BytesCompression's `PBZ`.)

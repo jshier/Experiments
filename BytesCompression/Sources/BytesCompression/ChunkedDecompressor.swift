@@ -1,6 +1,6 @@
 public import Bytes
 
-/// A stream decoded a chunk (at most ``chunkSize`` bytes) at a time into one of two buffers it owns, so a consumer can
+/// A stream decoded a chunk (at most `chunkSize` bytes) at a time into one of two buffers it owns, so a consumer can
 /// read one buffer's chunk while the next is decoded into the other: the pump between a container's entries and
 /// ``Decompressor`` (NativeZip's entries, written to disk while the next chunk decodes).
 ///
@@ -24,8 +24,10 @@ public import Bytes
 /// How a stream decodes depends on what's known:
 /// - **Whole:** borrowed input and a decoded size of at most a chunk: one ``Decompressor/decompressAll(_:into:decodedSize:)``
 ///   into the buffer, no window, the size checked.
-/// - **History:** DEFLATE and Deflate64 (``DecompressionFormat/historySize``) decode straight into the buffers, after
-///   the last 32 or 64 KB of the previous chunk moved to the buffer's front.
+/// - **History:** DEFLATE and Deflate64, the LZ4 frame format, and Apple's LZFSE and LZ4 frames
+///   (`DecompressionFormat.historySize`) decode straight into the buffers, after the last 32 KB to 256 KiB of the
+///   previous chunk moved to the buffer's front. The block formats end a chunk early when their next block would fit
+///   the next one whole, and decode a block too large for any chunk apart, delivering it over several.
 /// - **Stream:** the others, through the format's own window, a chunk at a time.
 ///
 /// Input is either **borrowed** (``borrowInput(_:)``: all of it, in memory the caller keeps valid) or **staged**
@@ -38,23 +40,27 @@ public import Bytes
 /// too. After the input has ended, ``nextChunk(into:)`` finishes the stream or throws ``BytesError/insufficientData``;
 /// it never asks for more.
 ///
-/// Its buffers are allocated once (each ``historyCapacity`` + ``chunkSize``; the second's pages are touched only when
-/// chunks alternate), and each format's decoder on its first stream. It's `~Copyable` because it owns them.
+/// Its buffers are allocated once (each `historyCapacity` + `chunkSize`; the history's pages are touched only by
+/// formats with one as long, and the second buffer's only when chunks alternate), and each format's decoder on its
+/// first stream. It's `~Copyable` because it owns them.
 @safe
 public struct ChunkedDecompressor: ~Copyable {
     /// The most output a chunk holds: 1 MiB.
     static var chunkSize: Int { 1 << 20 }
-    /// The most history a buffer holds before its chunk: Deflate64's 64 KB window (DEFLATE uses 32 KB of it).
-    static var historyCapacity: Int { 64 << 10 }
+    /// The most history a buffer holds before its chunk: LZFSE's 256 KiB (Deflate64 and LZ4 use 64 KiB of it, DEFLATE
+    /// 32 KB).
+    static var historyCapacity: Int { 256 << 10 }
     /// The staged input's least size: 256 KB, made by the first ``stageInput()``.
     static var minimumStagingCapacity: Int { 256 << 10 }
 
     /// The staged input's size for streams of `format`: twice the most unconsumed input its decoder may need to make
-    /// progress (``DecompressionFormat/maximumUnitByteCount``), and at least 256 KB, which is every format's now (the
-    /// largest unit is xz's, a 65,542-byte LZMA2 chunk). ``start(_:decodedSize:)`` grows the buffer to it. Public for
-    /// tests that place a stream's end where a fill ends.
+    /// progress (``DecompressionFormat/maximumUnitByteCount``) or twice the input it decodes best from (the LZ4 frame
+    /// format's 4 MiB blocks, which it would otherwise collect), and at least 256 KB, which is every other format's now
+    /// (the largest unit is xz's, a 65,542-byte LZMA2 chunk). ``start(_:decodedSize:)`` grows the buffer to it. Public
+    /// for tests that place a stream's end where a fill ends.
     public static func stagingCapacity(for format: DecompressionFormat) -> Int {
-        max(minimumStagingCapacity, 2 &* (format.maximumUnitByteCount ?? 0))
+        let unit = max(format.maximumUnitByteCount ?? 0, format.preferredInputByteCount ?? 0)
+        return max(minimumStagingCapacity, 2 &* unit)
     }
 
     /// What ``nextChunk(into:)`` did.
@@ -108,8 +114,8 @@ public struct ChunkedDecompressor: ~Copyable {
     private var openHistory = 0
     private var openEnd = 0
 
-    /// Creates a decompressor and allocates its two buffers (about 2 MB; the second's pages are touched only when
-    /// chunks alternate).
+    /// Creates a decompressor and allocates its two buffers (about 2.5 MB; the second's pages are touched only when
+    /// chunks alternate, and the last 192 KiB of each only by LZFSE's larger history).
     public init() {
         let size = Self.historyCapacity + Self.chunkSize
         unsafe buffers = (.allocate(byteCount: size, alignment: 16), .allocate(byteCount: size, alignment: 16))
@@ -236,7 +242,7 @@ public struct ChunkedDecompressor: ~Copyable {
         }
     }
 
-    /// Where a chunk goes in buffer `index` (0 or 1): its ``chunkSize`` bytes after the history room. For containers that
+    /// Where a chunk goes in buffer `index` (0 or 1): its `chunkSize` bytes after the history room. For containers that
     /// fill a chunk themselves (a stored entry decrypted straight into the buffer).
     ///
     /// Unsafe: the decompressor's memory, valid while it lives, written by the next decoding call into this buffer.
@@ -312,8 +318,11 @@ public struct ChunkedDecompressor: ~Copyable {
             }
             end = history
         }
-        // Unsafe: a span over this decompressor's buffer, allocated for its lifetime; it ends with this call.
-        var span = unsafe MutableRawSpan(_unsafeBytes: output)
+        // A chunk's room is what it was with a 64 KB history region (DEFLATE's chunks unchanged), or LZFSE's 256 KiB
+        // history and a chunk. Unsafe: a span over this decompressor's buffer, allocated for its lifetime (`limit` is
+        // within it: at most `historyCapacity + chunkSize`); it ends with this call.
+        let limit = max(64 << 10, historySize) &+ Self.chunkSize
+        var span = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: output[..<limit]))
         var finished = resumesAtFinalEnd()
         while !finished {
             // Unsafe: the pending input, used before it's consumed or refilled (see `pendingInput`).

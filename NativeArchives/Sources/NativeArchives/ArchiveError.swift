@@ -1,0 +1,116 @@
+public import Disk
+public import Native7z
+public import NativeAEA
+public import NativeMacEncodings
+public import NativeZip
+public import System
+
+/// Why an archive couldn't be opened, read, or extracted: each package's error as it threw it (composed, not
+/// flattened), so what to do (ask again, report a cancellation, show a failure) is decided by case, never by message.
+public enum ArchiveError: Error, Sendable, CustomStringConvertible {
+    /// The archive needs a password or key the user hasn't entered (or entered wrongly).
+    case credential(CredentialRequest)
+    /// Neither the file's first bytes nor its extension is an archive's this reads: its name.
+    case unrecognizedFormat(String)
+    /// A system call on the archive file itself failed (it can't be opened or read): the call, the file, the `errno`,
+    /// named by the file's name in the message.
+    case archiveFile(call: String, path: FilePath, code: Int32)
+    /// A format recognized and not read (a XAR archive that isn't a `.xip`), or an encryption that can't be asked for
+    /// (an `.aea` for a recipient's private key): what it is.
+    case unsupported(String)
+    /// NativeZip's.
+    case zip(ZipError)
+    /// NativeAEA's (`.aea`, `.aar`, `.xip`, tar, cpio, compressed files).
+    case appleArchive(AEAError)
+    /// NativeMacEncodings' (MacBinary, BinHex, uuencode, AppleSingle).
+    case macEncoding(MacEncodingError)
+    /// Native7z's.
+    case sevenZip(SevenZipError)
+    /// Disk's: opening the archive file, making, publishing, or discarding the destination.
+    case disk(DiskError)
+    /// The operation was cancelled.
+    case cancelled
+    /// A tool's option couldn't be used (a key file that isn't text, an archive with no key server named): why.
+    case option(String)
+    /// The archive's folder can't be written in, so it can't be expanded beside the archive: the folder, and whether
+    /// its volume is read-only (otherwise permission is denied).
+    case notWritable(folder: FilePath, readOnlyVolume: Bool)
+
+    /// Whether the operation ended because it was cancelled, whichever package noticed.
+    public var isCancellation: Bool {
+        switch self {
+        case .cancelled, .disk(.cancelled): true
+        case let .zip(error): error.isCancellation
+        case let .appleArchive(error): error.isCancellation
+        case let .macEncoding(error): error.isCancellation
+        case let .sevenZip(error): error.isCancellation
+        case .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable: false
+        }
+    }
+
+    /// Disk's error, whichever package passed it on.
+    public var diskError: DiskError? {
+        switch self {
+        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)): error
+        default: nil
+        }
+    }
+
+    /// Whether it failed because the volume is full, whichever package noticed.
+    public var isVolumeFull: Bool {
+        diskError?.isVolumeFull ?? false
+    }
+
+    /// The `errno` of a system call Disk made that failed, if that's what this is.
+    var systemCode: Errno? {
+        if case let .system(_, _, code) = diskError { return code }
+        return nil
+    }
+
+    public var description: String {
+        // Whichever package noticed (a ZIP's write, an Apple format's), in the same words.
+        if isVolumeFull { return "the volume is full" }
+        // Writing where it can't: what the user can act on, then what was being made.
+        if case let .system(_, path, code) = diskError {
+            if code == .readOnlyFileSystem { return "the destination is on a read-only volume (making “\(path)”)" }
+            if code == .permissionDenied || code == .notPermitted { return "you don’t have permission to write “\(path)”" }
+        }
+        return switch self {
+        case let .credential(request):
+            switch (request.kind, request.isRetry) {
+            case (.password, false): "the archive is encrypted and needs its password"
+            case (.password, true): "the password is incorrect"
+            case (.key, false): "the archive is encrypted and needs its symmetric key"
+            case (.key, true): "the key is incorrect (or isn’t 32 bytes in hex or base64)"
+            case (.signingPublicKey, false): "the archive is signed without a certificate chain and needs its signer’s public key"
+            case (.signingPublicKey, true): "the signer’s public key doesn’t match the archive’s signature"
+            }
+        case let .unrecognizedFormat(name): "“\(name)” isn’t an archive or a compressed file"
+        case let .archiveFile(call, path, code): "\(call) “\(path.lastComponent?.string ?? path.string)”: \(Errno(rawValue: code).description)"
+        case let .unsupported(what): "\(what) can’t be read"
+        case let .zip(error): error.description
+        case let .appleArchive(error): error.description
+        case let .macEncoding(error): error.description
+        case let .sevenZip(error): error.description
+        case let .disk(error): error.description
+        case .cancelled: "cancelled"
+        case let .option(why): why
+        case let .notWritable(folder, readOnlyVolume):
+            readOnlyVolume
+                ? "“\(folder.lastComponent?.string ?? folder.string)” is on a read-only volume, so the archive can’t be expanded beside itself"
+                : "you don’t have permission to save in “\(folder.lastComponent?.string ?? folder.string)”, so the archive can’t be expanded beside itself"
+        }
+    }
+
+    /// The description as a sentence, for an alert or a tool's message: capitalized, with a period. Every package's
+    /// errors describe themselves (NativeAEA's and Disk's in lowercase without a period, ZipError's as sentences).
+    public var message: String {
+        Self.sentence(description)
+    }
+
+    /// `text` as a sentence: capitalized, with a period.
+    public static func sentence(_ text: String) -> String {
+        let capitalized = text.prefix(1).uppercased() + text.dropFirst()
+        return capitalized.hasSuffix(".") ? capitalized : capitalized + "."
+    }
+}

@@ -15,13 +15,15 @@ public import Bytes
 /// let secret = privateKey.sharedSecret(with: peerKey)                 // InlineArray<32, UInt8>: x of d·Q
 /// ```
 ///
-/// Verification and key agreement allocate nothing. Key agreement is constant-time in the private key;
-/// verification, which handles only public values, isn't.
+/// Verification, signing, and key agreement allocate nothing. Signing and key agreement are constant-time in the
+/// private key (and the nonce); verification, which handles only public values, isn't.
 ///
 /// One key type serves both ECDSA and ECDH, where CryptoKit has `P256.Signing` and `P256.KeyAgreement`: formats such as
 /// Apple Encrypted Archives use one key for both, and the representations are the same. Keys and signatures convert
-/// to and from CryptoKit's through their raw, X9.63, DER, or PEM forms. Signing isn't implemented: only verification.
-/// Public keys and signatures are `Equatable`; private keys aren't (compare secrets in constant time, if at all).
+/// to and from CryptoKit's through their raw, X9.63, DER, or PEM forms. Signing (RFC 6979's nonces, hedged by default)
+/// is public; signing with a chosen nonce and RFC 6979's nonces themselves are `package` (tests and timing checks:
+/// either can give the key away). Public keys and signatures are `Equatable`; private keys aren't
+/// (compare secrets in constant time, if at all).
 public enum P256 {
     /// A public key: a point on the curve, checked when made.
     public struct PublicKey: Sendable, Equatable {
@@ -69,8 +71,14 @@ public enum P256 {
         /// 04 ‖ x ‖ y: 65 bytes.
         public var x963Representation: [UInt8] { core.x963 }
 
+        /// ``x963Representation`` without allocating.
+        public var x963Bytes: InlineArray<65, UInt8> { inlineBytes { core.point.writeX963(to: &$0) } }
+
         /// 02 or 03 ‖ x: 33 bytes.
         public var compressedRepresentation: [UInt8] { core.compressed }
+
+        /// ``compressedRepresentation`` without allocating.
+        public var compressedBytes: InlineArray<33, UInt8> { inlineBytes { core.point.writeCompressed(to: &$0) } }
 
         /// SubjectPublicKeyInfo DER, the point uncompressed: what ``init(derRepresentation:)`` reads.
         public var derRepresentation: [UInt8] { core.subjectPublicKeyInfo }
@@ -110,6 +118,10 @@ public enum P256 {
     public struct Signature: Sendable, Equatable {
         let core: ECSignatureCore<P256Curve>
 
+        init(core: ECSignatureCore<P256Curve>) {
+            self.core = core
+        }
+
         /// A signature from DER: an ECDSA-Sig-Value, SEQUENCE { INTEGER r, INTEGER s }, strictly encoded.
         ///
         /// - Parameters:
@@ -131,6 +143,9 @@ public enum P256 {
 
         /// r ‖ s: 64 bytes.
         public var rawRepresentation: [UInt8] { core.raw }
+
+        /// ``rawRepresentation`` without allocating.
+        public var rawBytes: InlineArray<64, UInt8> { inlineBytes { core.writeRaw(to: &$0) } }
 
         /// The ECDSA-Sig-Value DER: what ``init(derRepresentation:allowingZeroPadding:)`` reads.
         public var derRepresentation: [UInt8] { core.der }
@@ -199,6 +214,15 @@ public enum P256 {
         /// d, big-endian: 32 bytes.
         public var rawRepresentation: [UInt8] { core.raw }
 
+        /// Calls `body` with ``rawRepresentation``'s bytes in a buffer cleared afterwards: d without a copy in an array
+        /// that outlives its use. Keep it in ``SecretBytes`` to hold it for long.
+        ///
+        /// - Parameter body: What reads d (32 bytes); the span is valid only during the call.
+        /// - Returns: What `body` returns.
+        public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+            try core.withRaw(body)
+        }
+
         /// ECDH (SEC 1, 3.3.1): the x coordinate of d·Q, Q being `publicKey`. Constant-time in d. Allocates
         /// nothing.
         ///
@@ -210,6 +234,73 @@ public enum P256 {
             var bytes = MutableRawSpan(mutating: &span)
             core.sharedSecret(with: publicKey.core, into: &bytes)
             return secret
+        }
+
+        /// ECDSA signature of `message`, hashed with SHA-256, with a hedged nonce: RFC 6979's (from the key and the
+        /// message) with 32 random bytes mixed in, so a failing random generator can't reveal the key, and two
+        /// signatures of one message differ. Constant-time in the key and nonce. Allocates nothing.
+        ///
+        /// - Parameter message: The message.
+        /// - Returns: The signature.
+        public func signature(for message: RawSpan) -> Signature {
+            let random = ECPrivateKeyCore<P256Curve>.freshAdditionalData
+            return Signature(core: core.signature(message: message, additionalData: random.span.bytes))
+        }
+
+        /// ECDSA signature of `message`, hashed with SHA-256, with RFC 6979's nonce and `additionalData` mixed in
+        /// (RFC 6979, 3.6): deterministic; empty additional data gives RFC 6979's own signatures.
+        ///
+        /// - Parameters:
+        ///   - message: The message.
+        ///   - additionalData: Bytes mixed into the nonce.
+        /// - Returns: The signature.
+        public func signature(for message: RawSpan, additionalData: RawSpan) -> Signature {
+            Signature(core: core.signature(message: message, additionalData: additionalData))
+        }
+
+        /// ECDSA signature of a digest made with hash `H` (its leftmost 256 bits signed), the nonce RFC 6979's over
+        /// `H` with `additionalData` mixed in.
+        ///
+        /// - Parameters:
+        ///   - digest: The message's digest.
+        ///   - hash: The hash that made it (the nonce's HMAC uses it).
+        ///   - additionalData: Bytes mixed into the nonce (none for RFC 6979's signatures).
+        /// - Returns: The signature.
+        public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
+            // The curve arithmetic called from here, where the curve is concrete, so it's specialized however `H` is.
+            let e = ECPublicKeyCore<P256Curve>.digestScalar(digest)
+            var nonces = core.nonces(e: e, hash: hash, additionalData: additionalData)
+            defer { nonces.wipe() }
+            return Signature(core: core.signature(e: e) { nonces.next() })
+        }
+
+        /// ECDSA signature of a digest with a given nonce k (32 bytes, big-endian): for known-answer tests and timing
+        /// checks only. A nonce used twice, or one that can be guessed, reveals the key.
+        ///
+        /// - Throws: `BytesError.invalidValue` for a nonce of another length, 0, or n or more.
+        package func signature(digest: RawSpan, nonce: RawSpan) throws(BytesError) -> Signature {
+            try Signature(core: core.signature(digest: digest, nonce: nonce))
+        }
+
+        /// For tests: whether PSTATE.DIT is set while signing runs, read as the signing loop takes its nonce (inside
+        /// the scope `signature(e:nonces:)` opens), for a SHA-256 digest.
+        package func ditIsSetWhileSigning(digest: RawSpan) -> Bool {
+            let e = ECPublicKeyCore<P256Curve>.digestScalar(digest)
+            var nonces = core.nonces(e: e, hash: SHA256.self, additionalData: RawSpan())
+            defer { nonces.wipe() }
+            var observed = false
+            _ = core.signature(e: e) {
+                observed = DataIndependentTiming.isSet
+                return nonces.next()
+            }
+            return observed
+        }
+
+        /// The first `count` nonces RFC 6979 gives for this key and a digest made with `H` (32 bytes each,
+        /// big-endian): for tests of the retry path only. Each is a secret, as the key is (with one, any signature made
+        /// without additional data gives the key away), so neither hook is public.
+        package func deterministicNonces<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, count: Int) -> [[UInt8]] {
+            core.nonceSequence(digest: digest, hash: hash, count: count)
         }
     }
 }
@@ -262,8 +353,14 @@ public enum P384 {
         /// 04 ‖ x ‖ y: 97 bytes.
         public var x963Representation: [UInt8] { core.x963 }
 
+        /// ``x963Representation`` without allocating.
+        public var x963Bytes: InlineArray<97, UInt8> { inlineBytes { core.point.writeX963(to: &$0) } }
+
         /// 02 or 03 ‖ x: 49 bytes.
         public var compressedRepresentation: [UInt8] { core.compressed }
+
+        /// ``compressedRepresentation`` without allocating.
+        public var compressedBytes: InlineArray<49, UInt8> { inlineBytes { core.point.writeCompressed(to: &$0) } }
 
         /// SubjectPublicKeyInfo DER, the point uncompressed: what ``init(derRepresentation:)`` reads.
         public var derRepresentation: [UInt8] { core.subjectPublicKeyInfo }
@@ -303,6 +400,10 @@ public enum P384 {
     public struct Signature: Sendable, Equatable {
         let core: ECSignatureCore<P384Curve>
 
+        init(core: ECSignatureCore<P384Curve>) {
+            self.core = core
+        }
+
         /// A signature from DER: an ECDSA-Sig-Value, strictly encoded (a certificate's signatureValue contents).
         ///
         /// - Parameters:
@@ -323,6 +424,9 @@ public enum P384 {
 
         /// r ‖ s: 96 bytes.
         public var rawRepresentation: [UInt8] { core.raw }
+
+        /// ``rawRepresentation`` without allocating.
+        public var rawBytes: InlineArray<96, UInt8> { inlineBytes { core.writeRaw(to: &$0) } }
 
         /// The ECDSA-Sig-Value DER: what ``init(derRepresentation:allowingZeroPadding:)`` reads.
         public var derRepresentation: [UInt8] { core.der }
@@ -389,6 +493,15 @@ public enum P384 {
         /// d, big-endian: 48 bytes.
         public var rawRepresentation: [UInt8] { core.raw }
 
+        /// Calls `body` with ``rawRepresentation``'s bytes in a buffer cleared afterwards. Keep it in ``SecretBytes``
+        /// to hold it for long.
+        ///
+        /// - Parameter body: What reads d (48 bytes); the span is valid only during the call.
+        /// - Returns: What `body` returns.
+        public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+            try core.withRaw(body)
+        }
+
         /// ECDH: the x coordinate of d·Q. Constant-time in d. Allocates nothing.
         ///
         /// - Parameter publicKey: The other party's key.
@@ -399,6 +512,50 @@ public enum P384 {
             var bytes = MutableRawSpan(mutating: &span)
             core.sharedSecret(with: publicKey.core, into: &bytes)
             return secret
+        }
+
+        /// ECDSA signature of `message`, hashed with SHA-384, with a hedged nonce (RFC 6979's with 32 random bytes
+        /// mixed in). Constant-time in the key and nonce. Allocates nothing.
+        ///
+        /// - Parameter message: The message.
+        /// - Returns: The signature.
+        public func signature(for message: RawSpan) -> Signature {
+            let random = ECPrivateKeyCore<P384Curve>.freshAdditionalData
+            return Signature(core: core.signature(message: message, additionalData: random.span.bytes))
+        }
+
+        /// ECDSA signature of `message`, hashed with SHA-384, with RFC 6979's nonce and `additionalData` mixed in.
+        ///
+        /// - Parameters:
+        ///   - message: The message.
+        ///   - additionalData: Bytes mixed into the nonce.
+        /// - Returns: The signature.
+        public func signature(for message: RawSpan, additionalData: RawSpan) -> Signature {
+            Signature(core: core.signature(message: message, additionalData: additionalData))
+        }
+
+        /// ECDSA signature of a digest made with hash `H` (its leftmost 384 bits signed), the nonce RFC 6979's over
+        /// `H` with `additionalData` mixed in.
+        ///
+        /// - Parameters:
+        ///   - digest: The message's digest.
+        ///   - hash: The hash that made it.
+        ///   - additionalData: Bytes mixed into the nonce.
+        /// - Returns: The signature.
+        public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
+            // As P256's: the curve arithmetic called where the curve is concrete.
+            let e = ECPublicKeyCore<P384Curve>.digestScalar(digest)
+            var nonces = core.nonces(e: e, hash: hash, additionalData: additionalData)
+            defer { nonces.wipe() }
+            return Signature(core: core.signature(e: e) { nonces.next() })
+        }
+
+        /// ECDSA signature of a digest with a given nonce k (48 bytes, big-endian): for known-answer tests and timing
+        /// checks only. A nonce used twice, or one that can be guessed, reveals the key.
+        ///
+        /// - Throws: `BytesError.invalidValue` for a nonce of another length, 0, or n or more.
+        package func signature(digest: RawSpan, nonce: RawSpan) throws(BytesError) -> Signature {
+            try Signature(core: core.signature(digest: digest, nonce: nonce))
         }
     }
 }

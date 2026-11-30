@@ -166,7 +166,57 @@ func countDigitsByByte(_ bytes: RawSpan) -> Int {
     return count
 }
 
+/// cpio (newc)-shaped fields: `count` runs of 13 eight-digit hexadecimal numbers, mixed case.
+func makeHexFields(count: Int) -> [UInt8] {
+    var random = SplitMix64(seed: 0x6E65_7763)
+    let alphabet = Array("0123456789abcdefABCDEF".utf8)
+    return (0..<(count * 13 * 8)).map { _ in alphabet[Int(random.next() % UInt64(alphabet.count))] }
+}
+
+/// The fields' sum through `read(_:asciiHexDigits:)`.
+@inline(never)
+func sumHexFields(_ bytes: RawSpan) throws(BytesError) -> Int {
+    var reader = AlignedBytesReader(bytes)
+    var sum = 0
+    while !reader.isAtEnd {
+        sum &+= try reader.read(Int.self, asciiHexDigits: 8)
+    }
+    return sum
+}
+
+/// The same a digit at a time, as NativeAEA's newc walker read them before (a `switch` per digit).
+@inline(never)
+func sumHexFieldsByDigit(_ bytes: RawSpan) throws(BytesError) -> Int {
+    var sum = 0
+    var offset = 0
+    while offset < bytes.byteCount {
+        var value = 0
+        for index in offset..<(offset + 8) {
+            let byte = bytes.load(fromByteOffset: index, as: UInt8.self)
+            let digit: Int
+            switch byte {
+            case 0x30...0x39: digit = Int(byte &- 0x30)
+            case 0x41...0x46: digit = Int(byte &- 0x37)
+            case 0x61...0x66: digit = Int(byte &- 0x57)
+            default: throw .invalidValue
+            }
+            value = value &<< 4 | digit
+        }
+        sum &+= value
+        offset &+= 8
+    }
+    return sum
+}
+
 func registerASCIIBenchmarks() {
+    let hex = Lazy { makeHexFields(count: 20_000) }
+    register("ASCII: 260,000 hex fields, read(_:asciiHexDigits:)", hex, check: { $1 == (try! sumHexFieldsByDigit($0.span.bytes)) }) { hex in
+        try sumHexFields(hex.span.bytes)
+    }
+    register("ASCII: 260,000 hex fields, a digit at a time", hex) { hex in
+        try sumHexFieldsByDigit(hex.span.bytes)
+    }
+
     // Made by the setup of a benchmark that uses them; each setup checks its parser against the hand-written one.
     let log = Lazy { makeASCIILog(count: 20_000) }
     register("ASCII: 20,000 log lines, read(_:asciiDigits:)", log, check: { $1 == (try! parseASCIILogByDigit($0.span.bytes)) }) { log in

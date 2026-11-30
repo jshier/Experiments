@@ -55,7 +55,7 @@ import Testing
 
         let collected = try await ZipExtractor.extract(into: FilePath(temporary.url.appending(path: "collected").path)) {
             extractor async throws(ZipError) in try await extractor.add(archive)
-        }
+        }.failures
         #expect(collected.count == 1 && isDecoding(collected.first?.error), "\(collected)")
         #expect(collected.first?.path == "text.txt")
     }
@@ -84,7 +84,7 @@ import Testing
         try FileManager.default.createDirectory(at: out.appending(path: "two.txt/inside"), withIntermediateDirectories: true)
         let failures = try await ZipExtractor.extract(into: FilePath(out.path)) { extractor async throws(ZipError) in
             try await extractor.add(archive)
-        }
+        }.failures
         #expect(failures.count == 1, "\(failures)")
         #expect(failures.first?.error == .disk(.exists("two.txt")))
         #expect(failures.first?.path == "two.txt")

@@ -20,6 +20,8 @@ import Testing
         case .lz4(framed: true): .lz4(framed: true)
         case .lzbitmap: .lzbitmap
         case .lzraven: .lzraven
+        case .lz4Frame: .lz4Frame
+        case .lzw: .lzw
         default: nil
         }
     }
@@ -40,17 +42,30 @@ import Testing
         }
     }
 
-    /// More streams: zstd's skippable frames, empty LZFSE and framed LZ4 streams (their end markers alone), zlib with a
-    /// preset dictionary (detected; its decoder says `unsupported`), every bzip2 level, and the standard LZ4 frame
-    /// format and `.lzma` files (not recognized).
+    /// More streams: skippable frames (Zstandard's, unless an LZ4 frame follows within the bytes), empty LZFSE and
+    /// framed LZ4 streams (their end markers alone), zlib with a preset dictionary (detected; its decoder says
+    /// `unsupported`), every bzip2 level, the LZ4 frame format (standard and legacy), compress's `.Z` (its code widths:
+    /// 9–16 only), and `.lzma` files (not recognized).
     @Test func edges() throws {
+        let lz4Frame: [UInt8] = [0x04, 0x22, 0x4D, 0x18, 0x64, 0x40]
+        let skippable: [UInt8] = [0x50, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 9, 9]
         let cases: [([UInt8], DecompressionFormat?)] = [
             ([0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0], .zstd()),
             ([0x5F, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 1, 2, 3, 4], .zstd()),
+            (skippable + lz4Frame, .lz4Frame),
+            (skippable + skippable + [0x02, 0x21, 0x4C, 0x18], .lz4Frame),
+            (skippable + [0x28, 0xB5, 0x2F, 0xFD], .zstd()),
+            (skippable + [0x04, 0x22], .zstd()), // Not enough of the next magic to tell.
             (Array("bvx$".utf8), .lzfse),
             (Array("bv4$".utf8), .lz4(framed: true)),
             ([0x78, 0x20, 0, 0, 0, 1], .deflate(.zlib)),
-            ([0x04, 0x22, 0x4D, 0x18, 0x64, 0x40], nil), // The LZ4 frame format.
+            (lz4Frame, .lz4Frame),
+            ([0x02, 0x21, 0x4C, 0x18, 0x10, 0], .lz4Frame), // The legacy frame.
+            ([0x1F, 0x9D, 0x90, 0x41, 0], .lzw),
+            ([0x1F, 0x9D, 0x09, 0x41, 0], .lzw),
+            ([0x1F, 0x9D, 0x91, 0x41, 0], nil), // 17-bit codes.
+            ([0x1F, 0x9D, 0x88, 0x41, 0], nil), // 8-bit codes.
+            ([0x1F, 0x9D], nil), // Wait for the width.
             ([0x5D, 0, 0, 0x80, 0, 0xFF], nil), // An `.lzma` file's properties and dictionary size.
             (Array("BZh0".utf8) + [0x31, 0x41], nil),
             (Array("ZBM\u{0A}".utf8) + [0, 0], nil),

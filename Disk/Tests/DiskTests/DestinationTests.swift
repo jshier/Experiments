@@ -169,6 +169,65 @@ import Testing
         #expect(extendedAttribute("com.example.empty", of: url) == [])
     }
 
+    /// Attachments by path come after the file's writer gave it its own mode: one that denies its owner read (0o200)
+    /// failed to open ("Permission denied") and failed the extraction; one that denies everything (0o000) too. Opened
+    /// write-only, or after its owner's read is lent by path, and its mode put back.
+    @Test(arguments: [mode_t(0o200), 0o000, 0o400])
+    func attachmentsByPathOnAFileItsOwnerCantRead(_ mode: mode_t) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var options = DestinationOptions()
+        options.permissions = .exact
+        let destination = try Destination(directory.filePath("out"), options: options)
+        defer { destination.close() }
+        var blob = ExtendedAttributeBlob()
+        blob.append(name: "com.example.tag", value: ([7] as [UInt8]).span.bytes)
+        try await Extraction.run(into: destination, source: ArraySource([[1, 2, 3]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try await planFile(&planner, "f", index: 0, size: 3, metadata: EntryMetadata(mode: UInt16(mode)))
+            try withPath("f") { path throws(DiskError) in
+                try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
+            }
+        }
+        let path = directory.path("out/f").path(percentEncoded: false)
+        #expect(stat(directory.path("out/f")).map { $0.st_mode & 0o7777 } == mode)
+        _ = chmod(path, 0o600)
+        #expect(extendedAttribute("com.example.tag", of: path) == [7])
+    }
+
+    /// A directory the user already had, read-only (0o555), is lent its owner's permissions for an archive's files to
+    /// go in: it stayed 0o755 for good. Its own mode is put back at the end (after a failure too), unless the archive
+    /// lists it (then the listing's mode is set).
+    @Test func putsBackTheModesOfDirectoriesThatWereThere() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let out = directory.filePath("out")
+        #expect(mkdir(out.string, 0o755) == 0)
+        for name in ["docs", "docs/deeper", "listed", "failing"] {
+            #expect(mkdir(out.string + "/" + name, 0o755) == 0)
+        }
+        for name in ["docs/deeper", "docs", "listed", "failing"] {
+            #expect(chmod(out.string + "/" + name, 0o555) == 0)
+        }
+        let destination = try Destination(out)
+        defer { destination.close() }
+        try await extract([("docs/new.txt", [1]), ("docs/deeper/more.txt", [2]), ("listed/x", [3])], into: destination)
+        try await Extraction.run(into: destination, source: ArraySource([[4]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try await planFile(&planner, "listed/y", index: 0, size: 1)
+            try withPath("listed") { path throws(DiskError) in _ = try planner.directory(path, metadata: EntryMetadata(mode: 0o750)) }
+        }
+        let failing = ArraySource([[5]])
+        await #expect(throws: ExtractionError<DiskError, DecodingFailure>.self) {
+            try await Extraction.run(into: destination, source: failing) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                _ = try await planFile(&planner, "failing/z", index: 0, size: 1)
+                throw .refused("the plan's own failure")
+            }
+        }
+        for (name, mode) in [("docs", mode_t(0o555)), ("docs/deeper", 0o555), ("listed", 0o750 & ~getumask()), ("failing", 0o555)] {
+            #expect(stat(directory.path("out/" + name)).map { $0.st_mode & 0o7777 } == mode, "\(name)")
+        }
+        #expect(try readItem(at: directory.path("out/docs/deeper/more.txt")).contents == [2])
+    }
+
     @Test func makesLinksAndSpecialFiles() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -239,7 +298,7 @@ import Testing
         }
     }
 
-    @Test func stagesAndPublishesUniquely() throws {
+    @Test func stagesAndPublishesUniquely() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let final = directory.filePath("Archive")
@@ -253,11 +312,11 @@ import Testing
         }
         #expect(published == ["Archive", "Archive 2", "Archive 3"])
         #expect(try readItem(at: directory.path("Archive 3/file2")).contents == [2])
-        // Discarding removes the staging tree, read-only parts included.
+        // Discarding removes the staging tree, read-only parts included (in the background: waited for here).
         let staging = try Destination.staging(for: final)
         try withPath("ro") { try staging.makeDirectory($0, metadata: EntryMetadata(mode: 0o500)) }
         try withPath("ro") { try staging.finishDirectory($0, metadata: EntryMetadata(mode: 0o500)) }
-        staging.discard()
+        await staging.discard()?.wait()
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["Archive", "Archive 2", "Archive 3"])
     }
 }
@@ -319,12 +378,12 @@ import Testing
     @Test(.timeLimit(.minutes(1))) func mapsACopyWhereTruncationFaults() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let image = directory.path("volume.dmg").path, mount = directory.path("mount").path
-        try ExternalTool.run("/usr/bin/hdiutil", ["create", "-quiet", "-size", "64m", "-fs", "ExFAT", "-volname", "DiskTest", "-o", image])
-        try ExternalTool.run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", mount, image])
-        defer { _ = try? ExternalTool.run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", mount]) }
+        // `TestVolume`: its `hdiutil create` and `attach` are retried (they fail now and then while parallel suites make
+        // images).
+        let volume = try TestVolume(.exFAT, in: directory.url)
+        defer { volume.remove() }
         let bytes = testBytes(16 << 20, seed: 14, compressible: false)
-        let file = URL(filePath: mount).appending(path: "archive")
+        let file = volume.path("archive")
         try Data(bytes).write(to: file)
         let mapped = try MappedFile(path: FilePath(file.path), access: .sequential)
         #expect(mapped.isCopy)
@@ -355,6 +414,37 @@ import Testing
 }
 
 @Suite(.diskLifetimes) struct QuarantineTests {
+    /// Directories' quarantines went by the destination's absolute path (taken when it was opened): renamed during the
+    /// extraction, it failed (`ENOENT`), and another directory at its old path got the quarantine. Each goes through a
+    /// descriptor from the destination's now.
+    @Test func quarantinesDirectoriesOfADestinationRenamedMeanwhile() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let value = Array("0083;673e3000;Safari;".utf8)
+        var options = DestinationOptions()
+        options.quarantine = Quarantine(value: value)
+        let out = directory.filePath("out")
+        let destination = try Destination(out, options: options)
+        defer { destination.close() }
+        let source = ArraySource([[1, 2, 3], [4]])
+        try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try await planFile(&planner, "sub/f", index: 0, size: 3)
+            try withPath("listed") { path throws(DiskError) in _ = try planner.directory(path) }
+            _ = try await planFile(&planner, "listed/g", index: 1, size: 1)
+            // Moved, and another directory made where it was, with the same names in it.
+            _ = rename(out.string, directory.filePath("moved").string)
+            _ = mkdir(out.string, 0o755)
+            _ = mkdir(out.string + "/sub", 0o755)
+            _ = mkdir(out.string + "/listed", 0o755)
+        }
+        for path in ["moved/sub", "moved/listed", "moved/sub/f", "moved/listed/g"] {
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == value, "\(path)")
+        }
+        for path in ["out/sub", "out/listed"] {
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == nil, "\(path)")
+        }
+    }
+
     /// Parents an archive doesn't list are made on the way to its files: with a quarantine they get it too (files and
     /// listed directories always did), in both directory resolutions; the destination itself only when asked.
     @Test(arguments: [DirectoryResolution.paths, .descriptors])
@@ -417,13 +507,13 @@ import Testing
         defer { destination.close() }
         if code == EIO {
             // Each item fails (the files and the link; directories fail in their pass).
-            #expect(!report.failures.isEmpty && report.unquarantinedItems == 0)
+            #expect(!report.failures.isEmpty && report.shortfalls.unquarantinedItems == 0)
             #expect(report.failures.allSatisfy { $0.error == .disk(.system("setxattr quarantine", path: $0.path, Errno(rawValue: EIO))) }, "\(report.failures)")
         } else {
             // one, two, three, link, a/b, and a twice (made as a parent, then listed: quarantined both times).
             #expect(report.failures.isEmpty, "\(report.failures)")
             #expect(report.files == 3 && report.symbolicLinks == 1)
-            #expect(report.unquarantinedItems == 7 && destination.unquarantinedItems == 7, "\(report.unquarantinedItems)")
+            #expect(report.shortfalls == VolumeShortfalls(unquarantinedItems: 7) && destination.shortfalls.unquarantinedItems == 7, "\(report.shortfalls)")
             #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out/two")) == nil)
             #expect(try readItem(at: directory.path("out/three")).contents == [3])
         }
@@ -441,7 +531,7 @@ import Testing
         let faults = SyscallFaults(failing: [.fsetxattr: ENOTSUP, .setxattr: ENOTSUP])
         let destination = try faults.run { try Destination(path, options: options) }
         defer { destination.close() }
-        #expect(destination.unquarantinedItems == 1)
+        #expect(destination.shortfalls.unquarantinedItems == 1)
         // A client's reopened destination counts into its caller's: the app reads its staging directory's count.
         let reopened = try destination.reopened(with: options)
         try faults.run {
@@ -449,7 +539,22 @@ import Testing
             try withPath("dir") { try reopened.finishDirectory($0, metadata: EntryMetadata()) }
         }
         reopened.close()
-        #expect(destination.unquarantinedItems == 2)
+        #expect(destination.shortfalls.unquarantinedItems == 2)
+    }
+
+    /// A staging directory whose quarantine fails (`EIO`: not a volume's shortfall) isn't a destination: the directory
+    /// made for it was left behind in its parent. Removed with it now.
+    @Test func aStagingDirectoryWhoseQuarantineFailsIsRemoved() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var options = DestinationOptions()
+        options.quarantine = Quarantine(value: Array("0083;673e3000;Safari;".utf8))
+        options.quarantinesDestination = true
+        let faults = SyscallFaults(failing: [.fsetxattr: EIO])
+        #expect(throws: DiskError.self) { try faults.run { _ = try Destination.staging(for: directory.filePath("Result"), options: options) } }
+        #expect(faults.injected == 1)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).isEmpty)
+        #expect(faults.leftOpen.isEmpty && faults.doubleCloses.isEmpty)
     }
     #endif
 
@@ -491,6 +596,31 @@ import Testing
         let prefix = try MappedFile(descriptor, count: 4_096, access: .sequential)
         try descriptor.close()
         #expect(Array(prefix.buffer(0..<4_096)) == Array(bytes[..<4_096]))
+    }
+
+    /// A file cut short while its private copy is made: the mapping took the size from before the copy, past the copy's
+    /// end, and reading its last byte raised `SIGBUS` (the review's probe: with the cut 200 µs into a 64 MB copy). It
+    /// maps what the copy holds now. (A race: it caught the old code at one delay or another, not each time.)
+    @Test func mapsACopyOfAFileCutShortMeanwhile() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let path = directory.path("big").path(percentEncoded: false)
+        for delay in [0, 200, 1_000, 4_000] {
+            FileManager.default.createFile(atPath: path, contents: Data(count: 64 << 20))
+            let cut = DispatchSemaphore(value: 0)
+            let thread = Thread {
+                usleep(useconds_t(delay))
+                _ = truncate(path, 4096)
+                cut.signal()
+            }
+            thread.start()
+            let mapped = try MappedFile(path: FilePath(path), source: .copy)
+            cut.wait()
+            // Wherever the copy was when the file was cut: as much as it got.
+            #expect(mapped.count >= 4096 && mapped.count <= 64 << 20)
+            // Every page there to read: the last byte of a mapping past its file's end faults.
+            #expect(mapped.bytes.load(fromByteOffset: mapped.count - 1, as: UInt8.self) == 0)
+        }
     }
 
     /// A private copy holds the file's bytes as they were: truncating the file afterwards changes nothing mapped, and

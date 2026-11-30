@@ -34,7 +34,9 @@
 
 # rules
 
---enable isEmpty
+# isEmpty off: it broke types with `count` but no `isEmpty`, touched tuple counts, and made `count > 0` on unsafe
+# buffers an unsafe `isEmpty` call. Write `isEmpty` where it's cheaper than `count == 0` (measure when unsure).
+--disable isEmpty
 --disable andOperator
 --disable docComments
 --disable noForceTryInTests

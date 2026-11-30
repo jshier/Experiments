@@ -173,8 +173,20 @@ public enum Storage: Sendable, Hashable {
     case compressed(StoragePolicy)
 }
 
-enum Decmpfs {
+package enum Decmpfs {
     static let chunkSize = 65_536
+
+    /// Whether a file of `size` bytes can go in a resource fork whatever its chunks compress to: the fork's offsets
+    /// (its table's entries, and `fsetxattr`'s position) are 32-bit, and at worst the fork is a table of `chunks + 1`
+    /// entries and every chunk raw (a marker and the chunk): it ends at `(chunks + 1) * 4 + size + chunks`. The largest
+    /// such file is 65,531 chunks and 15 bytes, about 4 GiB less 320 KiB; a larger one is written plain, on every path
+    /// (whole, streamed, in pieces).
+    package static func forkFits(size: Int) -> Bool {
+        guard size >= 0, size <= Int(UInt32.max) else { return false }
+        let chunks = (size + chunkSize - 1) / chunkSize
+        return (chunks + 1) * 4 + size + chunks <= Int(UInt32.max)
+    }
+
     static let headerSize = 16
     static let maximumInlineAttribute = 3_584
     static let attribute = "com.apple.decmpfs"
@@ -337,7 +349,7 @@ enum FileIO {
             let written = unsafe Sys.pwrite(descriptor, bytes + done, count - done, offset + done)
             if written < 0 {
                 if errno == EINTR { continue }
-                throw .system("write", path: path, code: errno)
+                throw .system("write", path: path, code: VolumeSpace.code(errno, descriptor: descriptor, needed: count - done))
             }
             done += written
         }

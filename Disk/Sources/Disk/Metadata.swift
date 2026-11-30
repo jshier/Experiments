@@ -129,6 +129,25 @@ struct AttributeList {
         }
     }
 
+    /// The flags it sets, if any: the last value (`ATTR_CMN_FLAGS` is the last bit).
+    var flags: UInt32? {
+        guard list.commonattr & attrgroup_t(ATTR_CMN_FLAGS) != 0 else { return nil }
+        // Unsafe: an unchecked, unaligned `UInt32` load at `count - 4`. Safe: with the flags bit set, `append` packed
+        // the flags last, as 4 bytes ending at `count` (at most 64, the array's size).
+        return unsafe values.span.bytes.unsafeLoadUnaligned(fromByteOffset: count - 4, as: UInt32.self)
+    }
+
+    /// Replaces the flags it sets (there must be some), or drops them for `nil`.
+    mutating func replaceFlags(with flags: UInt32?) {
+        precondition(self.flags != nil, "no flags to replace")
+        count -= 4
+        list.commonattr &= ~attrgroup_t(ATTR_CMN_FLAGS)
+        if let flags {
+            list.commonattr |= attrgroup_t(ATTR_CMN_FLAGS)
+            append(flags)
+        }
+    }
+
     /// Sets them on an open file or directory.
     ///
     /// Flags alone go through `fchflags`, which costs the kernel 62,000 instructions less than `fsetattrlist` with
@@ -257,8 +276,26 @@ public struct AccessControlListBlob: Sendable {
 enum EntryAttributes {
     static let quarantine = "com.apple.quarantine"
 
-    /// Sets every attribute of an `XAT` blob on an open file.
-    static func applyExtendedAttributes(_ descriptor: Int32, _ blob: RawSpan, path: PathRef) throws(DiskError) {
+    /// Whether an `XAT` blob sets `com.apple.ResourceFork`: on an APFS-compressed file, setting it makes the kernel
+    /// decompress the file first (its data stays; `UF_COMPRESSED` goes), as AppleDouble from a ZIP, cpio, or tar
+    /// carries for a file with a resource fork.
+    static func setsResourceFork(_ blob: RawSpan) -> Bool {
+        var reader = AlignedBytesReader(blob)
+        while !reader.isAtEnd {
+            guard let entry = try? reader.read(bytesPrefixedBy: Byte4.self, .littleEndian, includingPrefix: true) else { return false }
+            var fields = AlignedBytesReader(entry)
+            guard let name = try? fields.read(bytesTerminatedBy: 0) else { return false }
+            if name.bytesEqual(resourceForkName.span.bytes) { return true }
+        }
+        return false
+    }
+
+    private static let resourceForkName = Array(Decmpfs.resourceFork.utf8)
+
+    /// Sets every attribute of an `XAT` blob on an open file, but one with an empty name (bsdtar passes over them too),
+    /// and the archive's own quarantine when the extraction sets one: the extraction's wins (the archive's could say a
+    /// user approved it).
+    static func applyExtendedAttributes(_ descriptor: Int32, _ blob: RawSpan, path: PathRef, skippingQuarantine: Bool) throws(DiskError) {
         var reader = AlignedBytesReader(blob)
         while !reader.isAtEnd {
             guard let entry = try? reader.read(bytesPrefixedBy: Byte4.self, .littleEndian, includingPrefix: true) else {
@@ -272,10 +309,13 @@ enum EntryAttributes {
             } catch {
                 throw .invalidMetadata("extended attribute name, \(path.string)")
             }
+            if nameCount == 0 { continue }
             // The entry's bytes, used within the call.
             let result: Int32 = entry.withUnsafeBytes { bytes in
                 // The entry holds at least the name's NUL, so it has an address.
                 guard let name = bytes.baseAddress else { return -2 }
+                // Unsafe: the name's bytes, compared. Safe: `nameCount` bytes before the NUL, within the entry.
+                if skippingQuarantine, unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(quarantine.utf8) { return 0 }
                 // Unsafe: a pointer past the NUL. Safe: the NUL is at `nameCount < bytes.count`, so this is within the
                 // entry or one past its end (then the value is empty, and nothing is read).
                 let value = unsafe name + nameCount + 1

@@ -2,9 +2,10 @@
 // SHA-512 steps (`sha1c`/`sha1p`/`sha1m`/`sha1h`/`sha1su0`/`sha1su1`, `sha256h`/`sha256h2`/`sha256su0`/`sha256su1`,
 // `sha512h`/`sha512h2`/`sha512su0`/`sha512su1`),
 // carry-less multiplication (`pmull`, for GHASH), and the byte reversals the hashes' big-endian words need. Swift
-// has no intrinsics and its `Builtin` module doesn't expose CPU-specific ones; everything else (key schedules,
-// rounds, modes, padding) is Swift, in `BytesCrypto`. Each wrapper is `static inline`, so Swift inlines it as the
-// instruction itself.
+// has no public intrinsics; its `Builtin` module (a module with the Builtin feature) reaches some of these (`aese`,
+// `aesmc`, `sha256h`, `pmull`) but not overloaded ones such as `tbl1` (LESSONS.md, 2026-11-28), so they stay here.
+// Everything else (key schedules, rounds, modes, padding) is Swift, in `BytesCrypto`. Each wrapper is `static
+// inline`, so Swift inlines it as the instruction itself.
 //
 // Only defined where the CPU has them (every Apple silicon Mac and device); `BytesCrypto` uses portable,
 // constant-time Swift elsewhere, and on ARM64 with `BYTES_PORTABLE` defined (the package's `Portable` trait).
@@ -189,6 +190,141 @@ BYTES_CRYPTO_INLINE bytes_crypto_u64x2 bytes_xor3(bytes_crypto_u64x2 a, bytes_cr
     return (bytes_crypto_u64x2)veorq_u64(veorq_u64((uint64x2_t)a, (uint64x2_t)b), (uint64x2_t)c);
 #endif
 }
+
+// MARK: Data-independent timing
+
+// PSTATE.DIT (ARMv8.4's FEAT_DIT): while set, the instructions Arm's DIT list names (and, per Apple, others on its
+// cores) take their worst-case time whatever their operands; branches and memory addresses are the code's own
+// business.
+//
+// On Apple platforms BytesCrypto sets it the way Apple's "Writing ARM64 code for Apple platforms" says to:
+// `timingsafe_enable_if_supported()` and `timingsafe_restore_if_supported(_:)` (macOS 15.2, iOS 18.2; Bytes targets
+// 27), which set DIT only where the CPU has it, follow the write with a speculation barrier, and restore per thread.
+// Swift's `Darwin` module doesn't export them, hence the wrappers. (An enable and restore cost about 38 ns on an M1
+// Max, against 20 for the bare `msr` pair below: Writeups/Crypto-Performance-Round2-2026-11-29.md.)
+//
+// The bare register access below stays for reading the state (tests, CryptoTiming's `--dit`). Written by the register's
+// generic name, S3_3_C4_C2_5, so it assembles for any target; setting it traps on a CPU without FEAT_DIT, so callers
+// check `hw.optional.arm.FEAT_DIT` first.
+
+#if defined(__APPLE__)
+#include <timingsafe.h>
+
+/// Sets every timing-safety feature the CPU has (DIT), with Apple's barrier; returns the token for
+/// `bytes_timingsafe_restore`.
+__attribute__((warn_unused_result)) BYTES_CRYPTO_INLINE uint64_t bytes_timingsafe_enable(void) {
+    return timingsafe_enable_if_supported();
+}
+
+/// Puts the features back as `bytes_timingsafe_enable` found them.
+BYTES_CRYPTO_INLINE void bytes_timingsafe_restore(uint64_t token) {
+    timingsafe_restore_if_supported(token);
+}
+#endif
+
+/// Sets PSTATE.DIT and returns the register as it was, for `bytes_dit_restore`.
+BYTES_CRYPTO_INLINE uint64_t bytes_dit_set(void) {
+    uint64_t previous;
+    __asm__ volatile("mrs %0, S3_3_C4_C2_5" : "=r"(previous));
+    __asm__ volatile("msr S3_3_C4_C2_5, %0" : : "r"((uint64_t)1 << 24) : "memory");
+    return previous;
+}
+
+/// Puts PSTATE.DIT back as `bytes_dit_set` found it.
+BYTES_CRYPTO_INLINE void bytes_dit_restore(uint64_t previous) {
+    __asm__ volatile("msr S3_3_C4_C2_5, %0" : : "r"(previous) : "memory");
+}
+
+/// PSTATE.DIT now: 1 when set.
+BYTES_CRYPTO_INLINE uint64_t bytes_dit_current(void) {
+    uint64_t value;
+    __asm__ volatile("mrs %0, S3_3_C4_C2_5" : "=r"(value));
+    return (value >> 24) & 1;
+}
+
+// MARK: P-256's field
+
+// The Montgomery product of P-256's field (`P256Field.*` in Swift, the same algorithm: the 512-bit product by rows,
+// four reduction rounds for −p⁻¹ = 1, one conditional subtraction), with clang's carry builtins: Swift's UInt128
+// carries compiled to longer chains and saved the flags between interleaved ones.
+
+/// Four 64-bit limbs, least significant first.
+typedef struct {
+    uint64_t w0, w1, w2, w3;
+} bytes_p256_limbs;
+
+// The carry through an `unsigned long long` local: casting a `uint64_t *` (an `unsigned long` on LP64 Linux) would pun
+// types.
+BYTES_CRYPTO_INLINE uint64_t bytes_p256_adc(uint64_t a, uint64_t b, uint64_t *carry) {
+    unsigned long long carryOut;
+    unsigned long long out = __builtin_addcll(a, b, *carry, &carryOut);
+    *carry = carryOut;
+    return out;
+}
+
+BYTES_CRYPTO_INLINE uint64_t bytes_p256_sbb(uint64_t a, uint64_t b, uint64_t *borrow) {
+    unsigned long long borrowOut;
+    unsigned long long out = __builtin_subcll(a, b, *borrow, &borrowOut);
+    *borrow = borrowOut;
+    return out;
+}
+
+// Loops here have constant bounds only, and the product is one function: inside Swift's compilation of the header,
+// LLVM left a row helper's loops over computed bounds rolled with the limbs in stack arrays (twice the instructions),
+// and the reduction as a function of its own, taking the limbs by pointer, cost 8% more cycles.
+
+/// a·b·2⁻²⁵⁶ mod p, for a and b below p: the 512-bit product by rows (each row's lows and highs summed in one chain,
+/// added at its offset in another), then the Montgomery reduction, four rounds clearing a limb each (−p⁻¹ = 1: the
+/// multiplier is the limb itself), and one conditional subtraction; constant time.
+BYTES_CRYPTO_INLINE bytes_p256_limbs bytes_p256_multiply(bytes_p256_limbs a, bytes_p256_limbs b) {
+    const uint64_t p0 = 0xFFFFFFFFFFFFFFFFull, p1 = 0x00000000FFFFFFFFull, p3 = 0xFFFFFFFF00000001ull;
+    const uint64_t x[4] = {a.w0, a.w1, a.w2, a.w3}, y[4] = {b.w0, b.w1, b.w2, b.w3};
+    uint64_t z[9] = {0};
+    for (int i = 0; i < 4; i++) {
+        uint64_t lo[4], hi[4];
+        for (int j = 0; j < 4; j++) {
+            unsigned __int128 product = (unsigned __int128)x[j] * y[i];
+            lo[j] = (uint64_t)product;
+            hi[j] = (uint64_t)(product >> 64);
+        }
+        uint64_t rc = 0;
+        uint64_t r1 = bytes_p256_adc(lo[1], hi[0], &rc), r2 = bytes_p256_adc(lo[2], hi[1], &rc);
+        uint64_t r3 = bytes_p256_adc(lo[3], hi[2], &rc), r4 = hi[3] + rc;
+        uint64_t c = 0;
+        z[i] = bytes_p256_adc(z[i], lo[0], &c);
+        z[i + 1] = bytes_p256_adc(z[i + 1], r1, &c);
+        z[i + 2] = bytes_p256_adc(z[i + 2], r2, &c);
+        z[i + 3] = bytes_p256_adc(z[i + 3], r3, &c);
+        z[i + 4] = bytes_p256_adc(z[i + 4], r4, &c);
+    }
+    for (int i = 0; i < 4; i++) {
+        // z + m·p clears limb i (z[i] + m·(2⁶⁴ − 1) = m·2⁶⁴): the next limbs gain m·2³² and m·p₃.
+        uint64_t m = z[i];
+        unsigned __int128 product = (unsigned __int128)m * p3;
+        uint64_t c = 0;
+        z[i + 1] = bytes_p256_adc(z[i + 1], m << 32, &c);
+        z[i + 2] = bytes_p256_adc(z[i + 2], m >> 32, &c);
+        z[i + 3] = bytes_p256_adc(z[i + 3], (uint64_t)product, &c);
+        z[i + 4] = bytes_p256_adc(z[i + 4], (uint64_t)(product >> 64), &c);
+        for (int k = i + 5; k < 9; k++) {
+            z[k] = bytes_p256_adc(z[k], 0, &c);
+        }
+    }
+    // z[4…7] with z[8] is below 2p: subtract p unless that goes negative.
+    uint64_t borrow = 0;
+    uint64_t d0 = bytes_p256_sbb(z[4], p0, &borrow), d1 = bytes_p256_sbb(z[5], p1, &borrow);
+    uint64_t d2 = bytes_p256_sbb(z[6], 0, &borrow), d3 = bytes_p256_sbb(z[7], p3, &borrow);
+    bytes_p256_sbb(z[8], 0, &borrow);
+    uint64_t keep = 0 - borrow;
+    bytes_p256_limbs r = {(z[4] & keep) | (d0 & ~keep), (z[5] & keep) | (d1 & ~keep), (z[6] & keep) | (d2 & ~keep),
+                          (z[7] & keep) | (d3 & ~keep)};
+    return r;
+}
+
+// (Each row's reduction round right after it, coarsely integrated operand scanning with five words of running sum,
+// measured slower: 721 K instructions an ECDH and 215 K cycles, against 537 K and 164 K.)
+// (A dedicated square, the six cross products once and doubled, measured slower: 520 K instructions an ECDH against
+// 537 K, but 170 K cycles against 164 K. The doubling's shifts are one serial chain.)
 
 #endif
 

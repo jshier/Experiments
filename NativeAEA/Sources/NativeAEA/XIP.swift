@@ -307,7 +307,7 @@ public final class XIPArchive: Sendable {
         // If the extraction throws, leaving the scope cancels the check (and waits for it).
         async let mismatch = check?.run()
         let statistics = try await Extractor.extract(
-            source(options.read, heldBeyondDecoding: options.heldBuffers), format: .cpio, into: target, options: options,
+            source(options.read, heldBeyondDecoding: options.heldBuffers), format: .xipCpio, into: target, options: options,
             expectedBytes: metadata?.uncompressedSize ?? contentSize
         )
         if let failure = await mismatch { throw failure }
@@ -331,7 +331,7 @@ public final class XIPArchive: Sendable {
     private nonisolated(nonsending) func list(_ options: AEAReadOptions, _ body: ((AAEntry) -> Void)?) async throws(AEAError) -> AEAStatistics {
         let check = options.verifyChecksums ? contentCheck() : nil
         async let mismatch = check?.run()
-        let statistics = try await Lister.list(source(options, heldBeyondDecoding: 0), format: .cpio, body)
+        let statistics = try await Lister.list(source(options, heldBeyondDecoding: 0), format: .xipCpio, body)
         if let failure = await mismatch { throw failure }
         return statistics
     }

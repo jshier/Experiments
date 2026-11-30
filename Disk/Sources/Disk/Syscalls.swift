@@ -12,10 +12,10 @@ import Synchronization
 /// every thread, the runtime's waits and the allocator's too), so it can't say what one entry costs. These counters
 /// are exactly Disk's calls, by kind. Without the trait (the default) the wrappers are the calls themselves: nothing is
 /// compiled in.
-package enum SyscallKind: Int, CaseIterable, Sendable {
+public enum SyscallKind: Int, CaseIterable, Sendable {
     case openat, close, pwrite, mkdirat, fsetxattr, fsetattrlist, setattrlistat, fchflags
     case symlinkat, linkat, unlinkat, mkfifoat, mknodat, fstatat, fstat, fgetxattr, fremovexattr, setxattr, aclSet
-    case renameat, pread, read, other
+    case renameat, pread, read, fcopyfile, other
 }
 
 #if DISK_SYSCALL_COUNTING
@@ -38,10 +38,15 @@ func countSyscall(_ kind: SyscallKind) {
 func enterSyscall(_ kind: SyscallKind) -> Bool {
     countSyscall(kind)
     #if DEBUG
-    if let faults = SyscallFaults.current, let code = faults.failures[kind] {
-        faults.failed.add(1, ordering: .relaxed)
-        errno = code
-        return true
+    if let faults = SyscallFaults.current {
+        if let call = faults.cancelAtCall, faults.calls.add(1, ordering: .relaxed).newValue == call {
+            faults.canceller.withLock { $0 }?()
+        }
+        if let code = faults.failures[kind] {
+            faults.failed.add(1, ordering: .relaxed)
+            errno = code
+            return true
+        }
     }
     #endif
     return false
@@ -57,54 +62,74 @@ func enterSyscall(_ kind: SyscallKind) -> Bool {
 /// try await faults.run { … }
 /// #expect(faults.doubleCloses.isEmpty && faults.leftOpen.isEmpty)
 /// ```
-package final class SyscallFaults: Sendable {
+///
+/// Public (in debug builds only) so the clients' tests (NativeZip, NativeAEA, NativeArchives) inject faults and
+/// cancellations into the Disk calls their extractions make.
+public final class SyscallFaults: Sendable {
     /// The calls to fail, with the `errno` each sets.
-    package let failures: [SyscallKind: Int32]
+    public let failures: [SyscallKind: Int32]
+    /// The call (counting from 1, every kind together) at which ``onCancel(_:)``'s closure runs: a cancellation at
+    /// every point an extraction makes a call, swept by a test.
+    public let cancelAtCall: Int?
     /// Opens (`true`) and closes, in order.
     private let events = Mutex<[(open: Bool, descriptor: Int32)]>([])
     let failed = Atomic<Int>(0)
+    let calls = Atomic<Int>(0)
+    let canceller = Mutex<(@Sendable () -> Void)?>(nil)
 
     /// Calls failed so far (a test that injects a failure checks the code reached the call).
-    package var injected: Int { failed.load(ordering: .relaxed) }
+    public var injected: Int { failed.load(ordering: .relaxed) }
+
+    /// Calls made so far, every kind together (counted only with ``cancelAtCall``).
+    public var callCount: Int { calls.load(ordering: .relaxed) }
 
     @TaskLocal static var current: SyscallFaults?
 
-    package init(failing failures: [SyscallKind: Int32] = [:]) {
+    public init(failing failures: [SyscallKind: Int32] = [:], cancelAtCall: Int? = nil) {
         self.failures = failures
+        self.cancelAtCall = cancelAtCall
+    }
+
+    /// What runs at ``cancelAtCall``: the test cancels its extraction's task.
+    public func onCancel(_ body: @escaping @Sendable () -> Void) {
+        canceller.withLock { $0 = body }
     }
 
     /// Descriptors opened (`openat`, `fcntl(F_DUPFD)`), in order.
-    package var opened: [Int32] { events.withLock { $0.filter(\.open).map(\.descriptor) } }
+    public var opened: [Int32] { events.withLock { $0.filter(\.open).map(\.descriptor) } }
     /// Descriptors closed, in order.
-    package var closed: [Int32] { events.withLock { $0.filter { !$0.open }.map(\.descriptor) } }
+    public var closed: [Int32] { events.withLock { $0.filter { !$0.open }.map(\.descriptor) } }
 
     /// Descriptors closed when not open (twice, or never opened in this scope): each a close that could have hit
     /// another thread's file.
-    package var doubleCloses: [Int32] { walk().doubleCloses }
+    public var doubleCloses: [Int32] { walk().doubleCloses }
     /// Descriptors opened in this scope and still open.
-    package var leftOpen: [Int32] { walk().open.sorted() }
+    public var leftOpen: [Int32] { walk().open.sorted() }
+    /// The most descriptors opened in this scope that were open at once.
+    public var mostOpen: Int { walk().most }
 
-    private func walk() -> (open: Set<Int32>, doubleCloses: [Int32]) {
-        var open = Set<Int32>(), doubleCloses: [Int32] = []
+    private func walk() -> (open: Set<Int32>, doubleCloses: [Int32], most: Int) {
+        var open = Set<Int32>(), doubleCloses: [Int32] = [], most = 0
         for event in events.withLock({ $0 }) {
             if event.open {
                 open.insert(event.descriptor)
+                most = max(most, open.count)
             } else if open.remove(event.descriptor) == nil {
                 doubleCloses.append(event.descriptor)
             }
         }
-        return (open, doubleCloses)
+        return (open, doubleCloses, most)
     }
 
     /// Runs `body` with these faults.
     @discardableResult
-    package func run<R>(_ body: () throws -> R) rethrows -> R {
+    public func run<R>(_ body: () throws -> R) rethrows -> R {
         try Self.$current.withValue(self) { try body() }
     }
 
     /// Runs `body` with these faults.
     @discardableResult
-    package func run<R>(_ body: () async throws -> R) async rethrows -> R {
+    public func run<R>(_ body: () async throws -> R) async rethrows -> R {
         try await Self.$current.withValue(self) { try await body() }
     }
 
@@ -218,9 +243,14 @@ enum Sys {
     @inline(__always)
     static func fsetxattr(_ descriptor: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ count: Int, _ position: Int, _ options: Int32 = 0) -> Int32 {
         if enterSyscall(.fsetxattr) { return -1 }
+        // The position is 32-bit: one past it fails rather than wrapping onto the fork's start.
+        guard let position = UInt32(exactly: position) else {
+            errno = EFBIG
+            return -1
+        }
         // Unsafe: `name` and `value` to `fsetxattr`. Safe: the caller's NUL-terminated name and `count` readable bytes
         // (or `nil` with 0), read only during the call.
-        return unsafe Darwin.fsetxattr(descriptor, name, value, count, UInt32(truncatingIfNeeded: position), options)
+        return unsafe Darwin.fsetxattr(descriptor, name, value, count, position, options)
     }
 
     @inline(__always)
@@ -297,11 +327,15 @@ enum Sys {
     }
 
     @inline(__always)
-    static func fgetxattr(_ descriptor: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeMutableRawPointer?, _ count: Int, _ position: Int) -> Int {
+    static func fgetxattr(_ descriptor: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeMutableRawPointer?, _ count: Int, _ position: Int, _ options: Int32 = 0) -> Int {
         if enterSyscall(.fgetxattr) { return -1 }
+        guard let position = UInt32(exactly: position) else {
+            errno = EFBIG
+            return -1
+        }
         // Unsafe: `name` and `value` to `fgetxattr`. Safe: the caller's NUL-terminated name, and `count` writable bytes
         // (or `nil` with 0, to ask the size), used only during the call.
-        return unsafe Darwin.fgetxattr(descriptor, name, value, count, UInt32(truncatingIfNeeded: position), 0)
+        return unsafe Darwin.fgetxattr(descriptor, name, value, count, position, options)
     }
 
     @inline(__always)
@@ -309,14 +343,6 @@ enum Sys {
         if enterSyscall(.fremovexattr) { return -1 }
         // Unsafe: `name` to `fremovexattr`. Safe: the caller's NUL-terminated string, read only during the call.
         return unsafe Darwin.fremovexattr(descriptor, name, 0)
-    }
-
-    @inline(__always)
-    static func setxattr(_ path: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ count: Int, _ options: Int32) -> Int32 {
-        if enterSyscall(.setxattr) { return -1 }
-        // Unsafe: `path`, `name`, and `value` to `setxattr`. Safe: the caller's NUL-terminated strings and `count`
-        // readable bytes (or `nil` with 0), read only during the call.
-        return unsafe Darwin.setxattr(path, name, value, count, 0, options)
     }
 
     @inline(__always)
@@ -333,6 +359,34 @@ enum Sys {
         // Unsafe: `from` and `to` to `renameatx_np`. Safe: the caller's NUL-terminated strings, read only during the
         // call.
         return unsafe renameatx_np(fromDirectory, from, toDirectory, to, flags)
+    }
+
+    /// `fcopyfile`: a file's data and extended attributes into another open file (the copy a refused hard link
+    /// becomes).
+    @inline(__always)
+    static func fcopyfile(_ source: Int32, _ target: Int32, _ flags: Int32) -> Int32 {
+        if enterSyscall(.fcopyfile) { return -1 }
+        return Darwin.fcopyfile(source, target, nil, copyfile_flags_t(flags))
+    }
+
+    /// The destination volume's capabilities (`fgetattrlist` of `ATTR_VOL_CAPABILITIES`): the formats' bits and the
+    /// interfaces' bits, or `nil` if the call fails.
+    static func volumeCapabilities(_ descriptor: Int32) -> (format: UInt32, interfaces: UInt32)? {
+        if enterSyscall(.other) { return nil }
+        struct Reply {
+            var length: UInt32 = 0
+            var capabilities = vol_capabilities_attr_t()
+        }
+        var list = attrlist()
+        list.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        list.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_CAPABILITIES)
+        var reply = Reply()
+        // Unsafe: pointers to the list and the reply, to `fgetattrlist`. Safe: both locals, valid for the call, which
+        // writes at most `MemoryLayout<Reply>.size` bytes (the length and the one attribute asked for).
+        guard unsafe Darwin.fgetattrlist(descriptor, &list, &reply, MemoryLayout<Reply>.size, 0) == 0 else { return nil }
+        let format = reply.capabilities.capabilities.0 & reply.capabilities.valid.0
+        let interfaces = reply.capabilities.capabilities.1 & reply.capabilities.valid.1
+        return (format, interfaces)
     }
 
     /// `fcntl(F_DUPFD_CLOEXEC)`: a second descriptor for the same open file.

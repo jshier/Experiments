@@ -86,8 +86,32 @@ enum LZCopy {
         // and left room past it; each 16-byte move at `offset >= 16` reads only bytes already written.
         if likely(offset >= 16) {
             unsafe wild(destination, UnsafeRawPointer(destination - offset), count)
-        } else {
+        } else if count <= 16 {
             unsafe ZstdCopy.overlapping(destination, offset: offset, count: count)
+        } else {
+            unsafe repeating(destination, offset: offset, count: count)
+        }
+    }
+
+    /// Copies a match longer than 16 bytes from `offset` (1 through 15) back: its first 16 bytes as the overlapping
+    /// copy writes them, which hold the match's period, then those 16 bytes stored again every `step` bytes (the
+    /// largest multiple of `offset` up to 16), from a register. Writes up to 15 bytes past the match.
+    ///
+    /// (The overlapping copy's 8-byte steps each read what the step before stored: about 5 cycles per 8 bytes of a run,
+    /// a quarter of LZ4's time on binary files with long runs. Out of line, as a rare path taking values.)
+    @inline(never)
+    static func repeating(_ destination: UnsafeMutableRawPointer, offset: Int, count: Int) {
+        // Unsafe: moves within the output. Safe: as `match`: the first 16 bytes are the overlapping copy's; each later
+        // store starts before `count` and writes 16 bytes, within the room the callers leave past the match.
+        unsafe ZstdCopy.overlapping(destination, offset: offset, count: 16)
+        let pattern = unsafe destination.loadUnaligned(as: SIMD16<UInt8>.self)
+        // A byte per offset: 16, 16, 15, 16, 15, 12, 14 for 1–7; 16, 9, 10, …, 15 for 8–15.
+        let steps: UInt64 = offset < 8 ? 0x0E0C_0F10_0F10_1000 : 0x0F0E_0D0C_0B0A_0910
+        let step = Int(truncatingIfNeeded: steps &>> UInt64((offset & 7) &<< 3) & 0xFF)
+        var index = step
+        while index < count {
+            unsafe (destination + index).storeBytes(of: pattern, as: SIMD16<UInt8>.self)
+            index &+= step
         }
     }
 

@@ -33,6 +33,14 @@ public enum DiskError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The task was cancelled.
     case cancelled
 
+    /// Whether the volume ran out of room (`ENOSPC`, or `EDQUOT`: the user's quota), for a message that says so rather
+    /// than the call that noticed. exFAT and FAT answer `EINVAL` instead when full; Disk reports that as `ENOSPC` where
+    /// the volume's free space shows it (``VolumeSpace``).
+    public var isVolumeFull: Bool {
+        if case let .system(_, _, code) = self { return code == .noSpace || code == .diskQuotaExceeded }
+        return false
+    }
+
     public var description: String {
         switch self {
         case let .unsafePath(path): "unsafe path: \(path)"
@@ -58,5 +66,37 @@ public enum DiskError: Error, Sendable, Equatable, CustomStringConvertible {
         case ENOTDIR: .notADirectory(path)
         default: .system(operation, path: path, Errno(rawValue: code))
         }
+    }
+}
+
+/// exFAT and FAT answer `EINVAL` where other volumes answer `ENOSPC` (measured on `hdiutil` images: a 256 KB exFAT
+/// volume refused the next write with 32 KiB still shown free, an 8 MB one answered `ENOSPC`), and `EINVAL` also means
+/// a name they can't hold. So on those volumes only, a write's `EINVAL` is a full volume when the free bytes are below
+/// what the call needed, and a create's when the name is valid UTF-8 and less than a cluster is free. No other code, and
+/// no other volume, is changed. Only failures get here.
+enum VolumeSpace {
+    /// `code`, or `ENOSPC` for exFAT's or FAT's `EINVAL` from a write of `needed` bytes the volume hasn't room for.
+    static func code(_ code: Int32, descriptor: Int32, needed: Int) -> Int32 {
+        guard code == EINVAL, let space = fatSpace(descriptor) else { return code }
+        return space.free < needed ? ENOSPC : code
+    }
+
+    /// `code`, or `ENOSPC` for exFAT's or FAT's `EINVAL` from creating `name` (a valid UTF-8 name) in `directory` with
+    /// less than a cluster free.
+    static func code(_ code: Int32, directory: Int32, name: UnsafePointer<CChar>) -> Int32 {
+        // Unsafe: `name` to `String(validatingCString:)`. Safe: the caller's NUL-terminated name, read during the call.
+        guard code == EINVAL, unsafe String(validatingCString: name) != nil, let space = fatSpace(directory) else { return code }
+        return space.free < space.cluster ? ENOSPC : code
+    }
+
+    /// The free bytes and the cluster size of the volume holding `descriptor`, if it's exFAT or FAT.
+    private static func fatSpace(_ descriptor: Int32) -> (free: Int, cluster: Int)? {
+        var info = statfs()
+        // Unsafe: `fstatfs` writes `info`. Safe: a local `statfs`.
+        guard unsafe fstatfs(descriptor, &info) == 0 else { return nil }
+        // Unsafe: the name's bytes, a fixed array of `CChar`. Safe: read inside the closure, up to its NUL.
+        let type = withUnsafeBytes(of: info.f_fstypename) { unsafe String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        guard type == "exfat" || type == "msdos" else { return nil }
+        return (Int(info.f_bavail) &* Int(info.f_bsize), Int(info.f_bsize))
     }
 }

@@ -341,6 +341,24 @@ public struct ASN1ObjectIdentifier: Hashable, Sendable, CustomStringConvertible 
     }
 }
 
+package extension ASN1ObjectIdentifier {
+    // Hashes and RSASSA-PSS's mask generation (RFC 8017, A.2.1 and B.1; NIST's arc), as PSS parameters name them.
+    /// `1.2.840.113549.1.1.14`, sha224WithRSAEncryption.
+    static var sha224WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0E]) }
+    /// `1.2.840.113549.1.1.8`, id-mgf1.
+    static var mgf1: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08]) }
+    /// `1.3.14.3.2.26`, id-sha1.
+    static var sha1: Self { Self(known: [0x2B, 0x0E, 0x03, 0x02, 0x1A]) }
+    /// `2.16.840.1.101.3.4.2.4`, id-sha224.
+    static var sha224: Self { Self(known: [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04]) }
+    /// `2.16.840.1.101.3.4.2.1`, id-sha256.
+    static var sha256: Self { Self(known: [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]) }
+    /// `2.16.840.1.101.3.4.2.2`, id-sha384.
+    static var sha384: Self { Self(known: [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]) }
+    /// `2.16.840.1.101.3.4.2.3`, id-sha512.
+    static var sha512: Self { Self(known: [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]) }
+}
+
 public extension ASN1ObjectIdentifier {
     // Signature algorithms (RFC 5758, RFC 8017, RFC 8410).
     /// `1.2.840.10045.4.3.2`, ecdsa-with-SHA256.

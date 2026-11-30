@@ -4,6 +4,30 @@ public import Bytes
 // optionally separated by stream padding. Each block has a header (its sizes and filter chain), compressed
 // data, padding to 4 bytes, and a check of its uncompressed data. Only the LZMA2 filter alone is supported.
 
+/// A stream footer (12 bytes): the CRC-32 of the next 6, the backward size (the index's size / 4 − 1, u32 LE), the
+/// stream flags (a reserved zero byte, then the check type), and "YZ". The streaming decoder checks it against the
+/// index and header, the block finder reads it to find an index, and the size estimate to find the last stream's.
+struct XZStreamFooter {
+    /// The index's size in bytes.
+    let indexSize: Int
+    /// The check type the flags name, to compare with the header's.
+    let checkType: Int
+
+    /// Reads and checks the footer at the start of `footer` (12 bytes or more).
+    ///
+    /// - Throws: ``BytesError/invalidValue`` for the wrong magic; ``BytesError/checksumMismatch`` for a wrong CRC;
+    ///   ``BytesError/mismatch`` for a nonzero reserved flags byte.
+    init(_ footer: RawSpan) throws(BytesError) {
+        guard UInt16(littleEndian: footer.load(fromByteOffset: 10, as: UInt16.self)) == 0x5A59 else { throw .invalidValue } // "YZ"
+        guard CRC32.checksum(footer.extracting(4..<10)) == UInt32(littleEndian: footer.load(fromByteOffset: 0, as: UInt32.self)) else {
+            throw .checksumMismatch
+        }
+        guard footer.load(fromByteOffset: 8, as: UInt8.self) == 0 else { throw .mismatch }
+        indexSize = (Int(UInt32(littleEndian: footer.load(fromByteOffset: 4, as: UInt32.self))) &+ 1) &* 4
+        checkType = Int(footer.load(fromByteOffset: 9, as: UInt8.self))
+    }
+}
+
 /// The `.xz` format's constants.
 enum XZ {
     /// A stream header's magic bytes, FD 37 7A 58 5A 00, as a little-endian integer of six bytes.
@@ -68,16 +92,8 @@ enum XZ {
     /// - Throws: ``BytesError/invalidValue`` for the wrong magic; ``BytesError/checksumMismatch`` for a wrong CRC;
     ///   ``BytesError/mismatch`` for a backward size or flags that differ from the index's and the header's.
     static func checkFooter(_ footer: RawSpan, indexSize: Int, checkType: Int) throws(BytesError) {
-        guard UInt16(littleEndian: footer.load(fromByteOffset: 10, as: UInt16.self)) == 0x5A59 else { throw .invalidValue } // "YZ"
-        guard CRC32.checksum(footer.extracting(4..<10)) == UInt32(littleEndian: footer.load(fromByteOffset: 0, as: UInt32.self)) else {
-            throw .checksumMismatch
-        }
-        let backwardSize = UInt32(littleEndian: footer.load(fromByteOffset: 4, as: UInt32.self))
-        guard (Int(backwardSize) &+ 1) &* 4 == indexSize, footer.load(fromByteOffset: 8, as: UInt8.self) == 0,
-              footer.load(fromByteOffset: 9, as: UInt8.self) == UInt8(checkType)
-        else {
-            throw .mismatch
-        }
+        let parsed = try XZStreamFooter(footer)
+        guard parsed.indexSize == indexSize, parsed.checkType == checkType else { throw .mismatch }
     }
 
     /// The uncompressed size the last stream in `input` (a whole `.xz` file) records in its index, read back from the
@@ -89,8 +105,8 @@ enum XZ {
         while end >= 4 && input.load(fromByteOffset: end &- 4, as: UInt32.self) == 0 {
             end &-= 4
         }
-        guard end >= 2 &* headerSize, UInt16(littleEndian: input.load(fromByteOffset: end &- 2, as: UInt16.self)) == 0x5A59 else { return nil }
-        let backwardSize = (Int(UInt32(littleEndian: input.load(fromByteOffset: end &- 8, as: UInt32.self))) &+ 1) &* 4
+        guard end >= 2 &* headerSize, let footer = try? XZStreamFooter(input.extracting((end &- headerSize)..<end)) else { return nil }
+        let backwardSize = footer.indexSize
         guard backwardSize <= end &- 2 &* headerSize else { return nil }
         let indexStart = end &- headerSize &- backwardSize
         guard input.load(fromByteOffset: indexStart, as: UInt8.self) == 0 else { return nil }
@@ -167,48 +183,41 @@ struct XZIndexSummary: Equatable {
 }
 
 /// Reads the fields of a header or index: bytes and xz's variable-length integers, each checked against the end.
-struct XZCursor: ~Escapable {
-    let bytes: RawSpan
-    var position: Int
+/// A failed read consumes nothing.
+struct XZCursor: ~Copyable, ~Escapable {
+    var reader: AlignedBytesReader
 
+    /// A cursor over `bytes`, at `position` (at most `bytes.byteCount`).
     @_lifetime(copy bytes)
     init(_ bytes: RawSpan, position: Int = 0) {
-        self.bytes = bytes
-        self.position = position
+        // Can't throw: every caller's position is inside the span it passes (the byte after an index indicator or
+        // a header size, which it has just read).
+        reader = try! AlignedBytesReader(bytes, atByteOffset: position)
     }
+
+    /// The offset of the next field.
+    var position: Int { reader.byteOffset }
 
     /// Where the fields end: the span's end.
-    var end: Int { bytes.byteCount }
+    var end: Int { reader.byteOffset &+ reader.remainingByteCount }
 
     /// The next byte.
+    @_lifetime(self: copy self)
     mutating func byte() throws(BytesError) -> UInt8 {
-        guard position < end else { throw .insufficientData }
-        let value = bytes.load(fromByteOffset: position, as: UInt8.self)
-        position &+= 1
-        return value
+        try reader.read(UInt8.self)
     }
 
-    /// A variable-length integer: up to 9 bytes, 7 bits each, least significant first, and minimal (no
-    /// trailing zero byte).
+    /// A variable-length integer: up to 9 bytes, 7 bits each, least significant first, and minimal (no trailing
+    /// zero byte): xz's multibyte integer, which is LEB128 with those limits.
+    @_lifetime(self: copy self)
     mutating func integer() throws(BytesError) -> UInt64 {
-        var value: UInt64 = 0
-        for index in 0..<9 {
-            let byte = try byte()
-            value |= UInt64(byte & 0x7F) &<< UInt64(7 &* index)
-            if byte & 0x80 == 0 {
-                guard byte != 0 || index == 0 else { throw .invalidValue }
-                return value
-            }
-        }
-        throw .invalidValue
+        try reader.read(LEB128.self, maxByteCount: 9, requiringMinimal: true)
     }
 
     /// A little-endian 32-bit integer.
+    @_lifetime(self: copy self)
     mutating func uint32() throws(BytesError) -> UInt32 {
-        guard end &- position >= 4 else { throw .insufficientData }
-        let value = UInt32(littleEndian: bytes.load(fromByteOffset: position, as: UInt32.self))
-        position &+= 4
-        return value
+        try reader.read(UInt32.self, as: Byte4.self, .littleEndian)
     }
 }
 
@@ -324,7 +333,7 @@ extension LZMA2Decoder {
     /// Decodes the block at the start of `block` (the input to its end) into `output` from `start`.
     ///
     /// - Returns: The block's size in the input (header to check), its unpadded size, and the output's end.
-    private mutating func decodeBlock(
+    mutating func decodeBlock(
         _ block: RawSpan, headerSize: Int, checkType: Int, checkSize: Int,
         output: UnsafeMutablePointer<UInt8>, start: Int, capacity: Int
     ) throws(BytesError) -> (consumed: Int, unpadded: Int, end: Int) {

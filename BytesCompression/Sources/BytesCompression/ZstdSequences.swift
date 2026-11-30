@@ -5,8 +5,9 @@ internal import Bytes
 // time with wild copies, edge cases in an out-of-line careful path.
 
 /// The history a block's matches may reach: the frame's output so far in the same buffer, from
-/// `prefixStart`, and for a streaming window that wrapped, an older segment `dictionaryStart..<dictionaryEnd`
-/// that logically precedes it. Offsets into the output buffer.
+/// `prefixStart` (one-shot decoding moves it up to the window's start before each block), and for a streaming
+/// window that wrapped, an older segment `dictionaryStart..<dictionaryEnd` that logically precedes it. Offsets
+/// into the output buffer.
 struct ZstdHistory {
     var prefixStart: Int
     var dictionaryStart = 0

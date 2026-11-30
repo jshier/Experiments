@@ -2,6 +2,9 @@ import ComposableArchitecture
 import Foundation
 import IssueReporting
 
+// The credentials (`ArchiveCredentials`, `CredentialRequest`) are the archive layer's, shared with `nunarchive`.
+import NativeArchives
+
 /// Expands archives: the boundary between the features and the file system, so tests control it.
 ///
 /// ``expand(_:id:credentials:)`` does the whole job (staging, extraction, naming, publishing or discarding) and never
@@ -17,46 +20,12 @@ public protocol ArchiveExpander: Sendable {
     func progress(of id: UUID) -> ExpansionProgress?
 }
 
-/// What an archive can need from the user before it opens.
-public enum CredentialKind: Hashable, Sendable {
-    /// A password: an encrypted ZIP (ZipCrypto, WinZip AES), or an `.aea` of the password profile.
-    case password
-    /// An `.aea`'s 32-byte symmetric key, as `aea -key-value` takes it (hex or `base64:…`).
-    case key
-    /// The public key of whoever signed an `.aea` that carries no certificate chain (a PEM, or the X9.63 point in hex
-    /// or `base64:…`). Not a secret, but the archive can't be verified or read without it.
-    case signingPublicKey
-}
-
-/// What the user has entered for an archive so far, by kind.
-public struct ArchiveCredentials: Equatable, Sendable {
-    public var values: [CredentialKind: String] = [:]
-
-    public init(values: [CredentialKind: String] = [:]) {
-        self.values = values
-    }
-
-    public subscript(kind: CredentialKind) -> String? {
-        get { values[kind] }
-        set { values[kind] = newValue }
-    }
-}
-
-/// An archive can't be opened without `kind`. `isRetry`: one was given and didn't work.
-public struct CredentialRequest: Equatable, Error, Sendable {
-    public var kind: CredentialKind
-    public var isRetry = false
-
-    public init(kind: CredentialKind, isRetry: Bool = false) {
-        self.kind = kind
-        self.isRetry = isRetry
-    }
-}
-
 /// How an expansion ended.
 public enum ExpansionOutcome: Equatable, Sendable {
-    /// Published at this URL (the single top-level item, or the folder holding several).
-    case expanded(URL)
+    /// Published at this URL (the single top-level item, or the folder holding several), with a warning for the user
+    /// if the volume couldn't hold everything they should know about: items it couldn't quarantine (Gatekeeper won't
+    /// check them) or couldn't make (``ExpansionFailure/warning(for:)``).
+    case expanded(URL, warning: String? = nil)
     /// Failed with this message; nothing was left behind.
     case failed(String)
     /// Cancelled; nothing was left behind.
@@ -74,17 +43,21 @@ public struct ExpansionProgress: Equatable, Sendable {
     /// Done, from 0 to 1, when the totals are known: Disk's `ExtractionProgress.read()`, by bytes and entries together
     /// (each entry as 64 KiB, so a `.xip`'s hard links, which write no bytes, move the bar), never going back.
     public var fraction: Double?
+    /// The extraction said it's past writing entries (Disk's `finishing` and `publishing` stages).
+    public var isPastEntries = false
 
-    public init(entries: Int = 0, bytes: Int = 0, fraction: Double? = nil) {
+    public init(entries: Int = 0, bytes: Int = 0, fraction: Double? = nil, isPastEntries: Bool = false) {
         self.entries = entries
         self.bytes = bytes
         self.fraction = fraction
+        self.isPastEntries = isPastEntries
     }
 
     /// Everything counted is written and the expansion hasn't ended: what's left is counted by nothing (directories'
-    /// permissions and times, moving the result into place). The row says so instead of showing a full bar.
+    /// permissions and times, moving the result into place). The row says so instead of showing a full bar. Known from
+    /// the extraction's stage, or from a full fraction when a stage comes late (a bar can fill before the stage moves).
     public var isFinishing: Bool {
-        (fraction ?? 0) >= 1
+        isPastEntries || (fraction ?? 0) >= 1
     }
 
     /// The percent a row reports (VoiceOver's value, the first-fraction log line): `nil` until the extraction has

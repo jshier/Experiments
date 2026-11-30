@@ -93,12 +93,12 @@ public extension DecompressionFormat {
     /// bytes).
     static var detectionByteCount: Int { 6 }
 
-    /// The format of a stream recognized by its first bytes: gzip (`1F 8B 08`), Zstandard (a frame's magic
-    /// `28 B5 2F FD`, or a skippable frame's `5x 2A 4D 18`), xz (`FD 37 7A 58 5A 00`), bzip2 (`BZh` and a block size
-    /// digit), Apple's LZFSE (`bvx2`, `bvx1`, `bvx-`, `bvxn`, `bvx$`), Compression's framed LZ4 (`bv41`, `bv4-`,
-    /// `bv4$`), LZBITMAP (`ZBM` and its variant byte), LZRAVEN (its magic), and zlib (RFC 1950's header test: method 8,
-    /// a window of at most 32 KiB, the check bits; a preset dictionary is still zlib, which its decoder refuses as
-    /// ``BytesError/unsupported``).
+    /// The format of a stream recognized by its first bytes: gzip (`1F 8B 08`), compress's LZW (`1F 9D` and a code
+    /// width of 9 through 16), Zstandard (a frame's magic `28 B5 2F FD`), the LZ4 frame format (`04 22 4D 18`, or the
+    /// legacy frame's `02 21 4C 18`), xz (`FD 37 7A 58 5A 00`), bzip2 (`BZh` and a block size digit), Apple's LZFSE
+    /// (`bvx2`, `bvx1`, `bvx-`, `bvxn`, `bvx$`), Compression's framed LZ4 (`bv41`, `bv4-`, `bv4$`), LZBITMAP (`ZBM` and
+    /// its variant byte), LZRAVEN (its magic), and zlib (RFC 1950's header test: method 8, a window of at most 32 KiB,
+    /// the check bits; a preset dictionary is still zlib, which its decoder refuses as ``BytesError/unsupported``).
     ///
     /// ```swift
     /// guard let format = DecompressionFormat(detecting: file.extracting(first: DecompressionFormat.detectionByteCount)) else {
@@ -106,11 +106,14 @@ public extension DecompressionFormat {
     /// }
     /// ```
     ///
+    /// Skippable frames (`5x 2A 4D 18` and a size), which Zstandard and the LZ4 frame format share, are skipped when the
+    /// bytes reach past them, and the frame after decides; otherwise (or after only skippable frames) they're read as
+    /// Zstandard's.
+    ///
     /// Formats with limits get their defaults (`.zstd()`, `.xz()`): set them from what the caller knows. Not
-    /// recognized, so `nil`: formats with no magic (raw DEFLATE, Deflate64, Brotli, raw LZMA, raw LZ4 blocks, LZVN), the
-    /// standard LZ4 frame format (`04 22 4D 18`, not decoded here), Zstandard's legacy frames, and `.lzma` files.
-    /// Skippable frames are read as Zstandard's, though the LZ4 frame format shares their magic. zlib's two bytes are
-    /// tested last; random bytes pass it about once in 1,000 tries (no other format here starts with bytes that do).
+    /// recognized, so `nil`: formats with no magic (raw DEFLATE, Deflate64, Brotli, raw LZMA, raw LZ4 blocks, LZVN),
+    /// Zstandard's legacy frames, and `.lzma` files. zlib's two bytes are tested last; random bytes pass it about once in
+    /// 1,000 tries (no other format here starts with bytes that do).
     ///
     /// - Parameter bytes: The stream's first bytes: ``detectionByteCount`` of them decide.
     init?(detecting bytes: RawSpan) {
@@ -122,14 +125,21 @@ public extension DecompressionFormat {
             self = .deflate(.gzip)
             return
         }
+        if count >= 3, first == 0x1F, second == 0x9D, (9...16).contains(bytes.load(fromByteOffset: 2, as: UInt8.self) & 0x1F) {
+            self = .lzw
+            return
+        }
         if count >= 4 {
             let magic = UInt32(littleEndian: bytes.load(fromByteOffset: 0, as: UInt32.self))
             switch magic {
             case Zstd.magic:
                 self = .zstd()
                 return
+            case LZ4FrameDecoder.magic, LZ4FrameDecoder.legacyMagic:
+                self = .lz4Frame
+                return
             case _ where magic & 0xFFFF_FFF0 == Zstd.skippableMagic:
-                self = .zstd()
+                self = Self.afterSkippableFrames(bytes)
                 return
             case LZFSEDecoder.Magic.lzfseV2, LZFSEDecoder.Magic.lzfseV1, LZFSEDecoder.Magic.stored, LZFSEDecoder.Magic.lzvn,
                  LZFSEDecoder.Magic.end:
@@ -165,6 +175,27 @@ public extension DecompressionFormat {
             return
         }
         return nil
+    }
+
+    /// The format of a stream that starts with a skippable frame: the LZ4 frame format if the first frame past the
+    /// skippable ones within `bytes` is one of its, Zstandard otherwise.
+    private static func afterSkippableFrames(_ bytes: RawSpan) -> Self {
+        let count = bytes.byteCount
+        var position = 0
+        // Each skippable frame is a magic, a 4-byte size, and that many bytes; sizes are 32-bit, so the sum stays far
+        // from overflowing an `Int`.
+        while count &- position >= 8 {
+            let magic = UInt32(littleEndian: bytes.load(fromByteOffset: position, as: UInt32.self))
+            guard magic & 0xFFFF_FFF0 == Zstd.skippableMagic else {
+                return magic == LZ4FrameDecoder.magic || magic == LZ4FrameDecoder.legacyMagic ? .lz4Frame : .zstd()
+            }
+            position &+= 8 &+ Int(UInt32(littleEndian: bytes.load(fromByteOffset: position &+ 4, as: UInt32.self)))
+        }
+        if count &- position >= 4 {
+            let magic = UInt32(littleEndian: bytes.load(fromByteOffset: position, as: UInt32.self))
+            if magic == LZ4FrameDecoder.magic || magic == LZ4FrameDecoder.legacyMagic { return .lz4Frame }
+        }
+        return .zstd()
     }
 }
 

@@ -3,15 +3,18 @@ internal import Bytes
 internal import CBytesCrypto
 #endif
 
-// AES (FIPS 197) encryption with 128-, 192-, and 256-bit keys, and counter mode (NIST SP 800-38A) in both of
-// the counter layouts formats use: a 128-bit little-endian counter (WinZip AES) and a 32-bit big-endian one in
-// the last four bytes (GCM). Only encryption: counter mode and GCM never run the inverse cipher.
+// AES (FIPS 197) encryption with 128-, 192-, and 256-bit keys, and counter mode (NIST SP 800-38A) in the three
+// counter layouts formats use (`Counter.Layout`): a 128-bit little-endian counter (WinZip AES), a 64-bit big-endian
+// one, and a 32-bit big-endian one in the last four bytes (GCM). Only encryption: counter mode and GCM never run the
+// inverse cipher.
 //
 // On Apple silicon (the `HardwareCrypto` trait, the default) each round is one `aese` + `aesmc` pair through
-// `CBytesCrypto`, eight blocks interleaved so the pipelined AES units stay busy. Elsewhere, and in `Portable`
-// builds, the rounds are computed in plain Swift without tables: SubBytes is the field inversion and affine map
-// evaluated on all sixteen bytes at once with vector arithmetic, so no memory access depends on the key or data
-// (table-based AES leaks its key through cache timing). That path is correct and constant-time, and slow.
+// `CBytesCrypto`, twelve blocks interleaved in counter mode (`counterModeBatches12`, then eight, then one) so the
+// pipelined AES units stay busy. Elsewhere, and in `Portable` builds, the cipher is bitsliced (`AESBitsliced`,
+// BearSSL's `aes_ct64`: four blocks in eight 64-bit planes, the S-box as a Boolean circuit), so no memory access or
+// branch depends on the key or data (table-based AES leaks its key through cache timing). The arithmetic S-box below
+// (the field inversion and affine map on sixteen lanes) runs only in the key schedule and in `encryptPortably`, the
+// tests' second reference.
 
 /// An AES key schedule, for encrypting blocks: counter mode and GCM. 128-, 192-, or 256-bit keys.
 ///
@@ -25,6 +28,10 @@ public struct AES: Sendable {
     @usableFromInline var roundKeys: InlineArray<15, SIMD16<UInt8>>
     /// The number of rounds: 10, 12, or 14.
     public let rounds: Int
+    #if !(HardwareCrypto && arch(arm64) && !Portable)
+    /// The round keys bitsliced, eight words a round (``AESBitsliced``): the portable builds' cipher.
+    @usableFromInline let bitslicedKeys: InlineArray<120, UInt64>
+    #endif
 
     /// A key schedule for `key`.
     ///
@@ -60,6 +67,9 @@ public struct AES: Sendable {
             ))
         }
         roundKeys = keys
+        #if !(HardwareCrypto && arch(arm64) && !Portable)
+        bitslicedKeys = AESBitsliced.roundKeys(keys, rounds: rounds)
+        #endif
     }
 
     /// The S-box applied to each byte of `word`, constant-time.
@@ -83,15 +93,74 @@ public struct AES: Sendable {
     /// - Returns: The ciphertext block.
     public func encrypt(_ block: SIMD16<UInt8>) -> SIMD16<UInt8> {
         #if HardwareCrypto && arch(arm64) && !Portable
-        var state = block
-        for round in 0..<(rounds &- 1) {
-            state = bytes_aes_round(state, roundKeys[round])
-        }
-        return bytes_aese(state, roundKeys[rounds &- 1]) ^ roundKeys[rounds]
+        var blocks = InlineArray<1, SIMD16<UInt8>>(repeating: block)
+        encryptBlocks(&blocks)
+        return blocks[0]
         #else
-        return encryptPortably(block)
+        var blocks = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
+        blocks[0] = block
+        // Unsafe: the bitsliced keys' storage, read inside the closure only; the cipher reads words 0 to 8·rounds + 7,
+        // at most 119 for 14 rounds, of the 120.
+        bitslicedKeys.span.withUnsafeBufferPointer { keys in
+            unsafe AESBitsliced.encrypt(&blocks, keys: keys.baseAddress!, rounds: rounds)
+        }
+        return blocks[0]
         #endif
     }
+
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// Encrypts `count` blocks at once, each round applied to all of them before the next (independent chains for
+    /// the fused rounds' 3-cycle latency): short messages' counter blocks and J₀ in one pass.
+    ///
+    /// The round keys are read at constant indices, all fifteen once, then a `switch` on the round count: indexing
+    /// the stored `InlineArray` with the loop's variable copied the whole array to the stack around every round
+    /// (7 `ldp` and 7 `stp` a round, in the release object of 2026-11-28), as `batches12` had found.
+    @inline(__always)
+    func encryptBlocks<let count: Int>(_ blocks: inout InlineArray<count, SIMD16<UInt8>>) {
+        let k0 = roundKeys[0], k1 = roundKeys[1], k2 = roundKeys[2], k3 = roundKeys[3], k4 = roundKeys[4]
+        let k5 = roundKeys[5], k6 = roundKeys[6], k7 = roundKeys[7], k8 = roundKeys[8], k9 = roundKeys[9]
+        let k10 = roundKeys[10], k11 = roundKeys[11], k12 = roundKeys[12], k13 = roundKeys[13], k14 = roundKeys[14]
+        AES.round(&blocks, k0)
+        AES.round(&blocks, k1)
+        AES.round(&blocks, k2)
+        AES.round(&blocks, k3)
+        AES.round(&blocks, k4)
+        AES.round(&blocks, k5)
+        AES.round(&blocks, k6)
+        AES.round(&blocks, k7)
+        AES.round(&blocks, k8)
+        switch rounds {
+        case 10:
+            AES.lastRound(&blocks, k9, k10)
+        case 12:
+            AES.round(&blocks, k9)
+            AES.round(&blocks, k10)
+            AES.lastRound(&blocks, k11, k12)
+        default:
+            AES.round(&blocks, k9)
+            AES.round(&blocks, k10)
+            AES.round(&blocks, k11)
+            AES.round(&blocks, k12)
+            AES.lastRound(&blocks, k13, k14)
+        }
+    }
+
+    /// One full round (`aese` + `aesmc`) on every block.
+    @inline(__always)
+    static func round<let count: Int>(_ blocks: inout InlineArray<count, SIMD16<UInt8>>, _ key: SIMD16<UInt8>) {
+        for index in 0..<count {
+            blocks[index] = bytes_aes_round(blocks[index], key)
+        }
+    }
+
+    /// The last round (`aese` without MixColumns) and the final key, on every block.
+    @inline(__always)
+    static func lastRound<let count: Int>(_ blocks: inout InlineArray<count, SIMD16<UInt8>>, _ key: SIMD16<UInt8>, _ last: SIMD16<UInt8>) {
+        for index in 0..<count {
+            blocks[index] = bytes_aese(blocks[index], key) ^ last
+        }
+    }
+    #endif
 
     /// The portable cipher: SubBytes by field arithmetic on all lanes, ShiftRows as a constant shuffle,
     /// MixColumns with doublings and lane rotations.
@@ -208,6 +277,14 @@ public struct AES: Sendable {
             layout = .bigEndian32
         }
 
+        /// GCM's counter from J₀ (in memory order): J₀ + 1 onward.
+        @inlinable
+        package init(gcmJ0 j0: SIMD2<UInt64>) {
+            block = j0
+            layout = .bigEndian32
+            _ = next()
+        }
+
         /// A block whose last eight bytes count big-endian, wrapping without a carry into the first eight:
         /// CommonCrypto's CTR mode (`kCCModeOptionCTR_BE`), which Apple Encrypted Archives use from an IV their key
         /// derivation gives.
@@ -219,6 +296,24 @@ public struct AES: Sendable {
             precondition(block.byteCount == 16, "A counter block is 16 bytes")
             self.block = SIMD2(block.load(fromByteOffset: 0, as: UInt64.self), block.load(fromByteOffset: 8, as: UInt64.self))
             layout = .bigEndian64
+        }
+
+        /// Moves the counter `blocks` blocks on, as `blocks` calls to ``next()`` would (each layout's wrapping): where
+        /// a lane's chunk of a message starts. Only between whole blocks (no keystream pending).
+        @inlinable
+        package mutating func advance(by blocks: UInt64) {
+            precondition(pendingCount == 0, "A counter advanced mid-block")
+            switch layout {
+            case .littleEndian128:
+                let (low, carry) = UInt64(littleEndian: block[0]).addingReportingOverflow(blocks)
+                block[0] = low.littleEndian
+                if carry { block[1] = (UInt64(littleEndian: block[1]) &+ 1).littleEndian }
+            case .bigEndian32:
+                let word = UInt32(bigEndian: UInt32(truncatingIfNeeded: block[1] &>> 32)) &+ UInt32(truncatingIfNeeded: blocks)
+                block[1] = block[1] & 0xFFFF_FFFF | UInt64(word.bigEndian) &<< 32
+            case .bigEndian64:
+                block[1] = (UInt64(bigEndian: block[1]) &+ blocks).bigEndian
+            }
         }
 
         /// The current block as bytes, then advances by one.
@@ -293,10 +388,33 @@ public struct AES: Sendable {
             offset &+= 1
         }
         #if HardwareCrypto && arch(arm64) && !Portable
-        // Unsafe: the same buffers, 192 bytes at a time while that many remain, then 128.
+        // Unsafe: the same buffers, 192 bytes at a time while that many remain, then 128, then the rest in one pass.
         offset = unsafe counterModeBatches12(source, target, count: count, counter: &counter, from: offset)
         offset = unsafe counterModeBatches(source, target, count: count, counter: &counter, from: offset)
-        #endif
+        unsafe counterModeTail(source, target, count: count, counter: &counter, from: offset)
+        #else
+        // Four blocks at a time through the bitsliced cipher. Unsafe: its keys' storage, read inside the closure only
+        // (words 0 to 8·rounds + 7, at most 119 of the 120), and the caller's buffers, 64 bytes from `offset` while
+        // that many remain.
+        if count &- offset >= 64 {
+            offset = bitslicedKeys.span.withUnsafeBufferPointer { keys in
+                var offset = offset
+                while count &- offset >= 64 {
+                    var blocks = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
+                    for index in 0..<4 {
+                        blocks[index] = counter.next()
+                    }
+                    unsafe AESBitsliced.encrypt(&blocks, keys: keys.baseAddress!, rounds: rounds)
+                    for index in 0..<4 {
+                        let at = offset &+ 16 &* index
+                        let block = unsafe source.loadUnaligned(fromByteOffset: at, as: SIMD16<UInt8>.self) ^ blocks[index]
+                        unsafe target.storeBytes(of: block, toByteOffset: at, as: SIMD16<UInt8>.self)
+                    }
+                    offset &+= 64
+                }
+                return offset
+            }
+        }
         while count &- offset >= 16 {
             let stream = encrypt(counter.next())
             let block = unsafe source.loadUnaligned(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ stream
@@ -314,7 +432,73 @@ public struct AES: Sendable {
             counter.pending = stream
             counter.pendingCount = 16 &- used
         }
+        #endif
     }
+
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// Counter mode from `start` to `count`, after the batches, which leave under 128 bytes (`counterModeBatches`
+    /// runs while 128 remain, and handles a little-endian counter's carry itself): the rest in one pass of 1, 2, 4,
+    /// or 8 blocks, the smallest that holds it, its blocks independent chains. The counter advances once per block
+    /// used; a partial last block keeps its unused keystream as `pending`. (One block at a time, the 64 bytes a
+    /// kilobyte leaves after the 12-block batches cost four passes, each a block's full latency.)
+    @unsafe
+    func counterModeTail(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, count: Int, counter: inout Counter, from start: Int) {
+        let offset = start
+        let left = count &- offset
+        // A pass holds at most 128 bytes: more left would be dropped, not encrypted.
+        precondition(left < 128, "Counter mode's batches left 128 bytes or more")
+        // Unsafe (each): as above; `left` (under 128) bytes from `offset` fit.
+        if left == 0 {
+            return
+        } else if left <= 16 {
+            var one = InlineArray<1, SIMD16<UInt8>>(repeating: .zero)
+            unsafe counterModePass(&one, source, target, offset: offset, length: left, counter: &counter)
+        } else if left <= 32 {
+            var two = InlineArray<2, SIMD16<UInt8>>(repeating: .zero)
+            unsafe counterModePass(&two, source, target, offset: offset, length: left, counter: &counter)
+        } else if left <= 64 {
+            var four = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
+            unsafe counterModePass(&four, source, target, offset: offset, length: left, counter: &counter)
+        } else {
+            var eight = InlineArray<8, SIMD16<UInt8>>(repeating: .zero)
+            unsafe counterModePass(&eight, source, target, offset: offset, length: left, counter: &counter)
+        }
+    }
+
+    /// `length` bytes (1…16·`blocks`) from `offset` through one pass of `blocks` blocks (`pass` is scratch, its size
+    /// the pass's); slots past what `length` needs encrypt zero and are dropped, without advancing the counter.
+    @unsafe
+    @inline(__always)
+    func counterModePass<let blocks: Int>(
+        _ pass: inout InlineArray<blocks, SIMD16<UInt8>>, _ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer,
+        offset: Int, length: Int, counter: inout Counter
+    ) {
+        let needed = (length &+ 15) &>> 4
+        for index in 0..<blocks {
+            pass[index] = index < needed ? counter.next() : .zero
+        }
+        encryptBlocks(&pass)
+        let whole = length &>> 4
+        for index in 0..<blocks where index < whole {
+            let at = offset &+ 16 &* index
+            // Unsafe: within the `length` bytes from `offset` (the caller's).
+            let block = unsafe source.loadUnaligned(fromByteOffset: at, as: SIMD16<UInt8>.self) ^ pass[index]
+            unsafe target.storeBytes(of: block, toByteOffset: at, as: SIMD16<UInt8>.self)
+        }
+        let used = length &- 16 &* whole
+        if used > 0 {
+            let stream = pass[whole]
+            let at = offset &+ 16 &* whole
+            for index in 0..<used {
+                // Unsafe: the last `used` bytes of the `length` from `offset`.
+                let byte = unsafe source.load(fromByteOffset: at &+ index, as: UInt8.self) ^ stream[index]
+                unsafe target.storeBytes(of: byte, toByteOffset: at &+ index, as: UInt8.self)
+            }
+            counter.pending = stream
+            counter.pendingCount = 16 &- used
+        }
+    }
+    #endif
 
     #if HardwareCrypto && arch(arm64) && !Portable
     /// Counter mode 12 blocks at a time from `start`, while 192 bytes remain; returns where it stopped (the 8-block

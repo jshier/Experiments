@@ -9,8 +9,9 @@ public import System
 public enum AEADecryptionKey: Sendable {
     /// Profiles 1 and 2: the symmetric key (32 bytes), as `aea -key` takes it.
     case symmetric([UInt8])
-    /// Profiles 3 and 4: the recipient's P-256 private key, the raw 32-byte scalar.
-    case recipientPrivateKey([UInt8])
+    /// Profiles 3 and 4: the recipient's P-256 private key, the raw 32-byte scalar, kept where it's cleared when the
+    /// last copy of the key goes.
+    case recipientPrivateKey(SecretBytes)
     /// Profile 5: the password's bytes.
     case password([UInt8])
 
@@ -41,14 +42,16 @@ public enum AEADecryptionKey: Sendable {
     /// -recipient-priv` takes it, or a raw 32-byte scalar.
     public static func recipientPrivateKey(contentsOf path: FilePath) throws(AEAError) -> AEADecryptionKey {
         // Read with Disk's `InputFile`, at most 64 KiB (a PEM private key is about 250 bytes).
-        guard let data = try? InputFile.contents(of: path, maximumCount: AEAKeys.keyFileLimit) else {
+        guard var data = try? InputFile.contents(of: path, maximumCount: AEAKeys.keyFileLimit) else {
             throw .missingKey("a readable key file: \(path)")
         }
-        if data.count == 32 { return .recipientPrivateKey(data) }
+        if data.count == 32 { return .recipientPrivateKey(SecretBytes(clearing: &data)) }
+        // The file's bytes hold the key: cleared once parsed (the PEM text made from them, a `String`, can't be).
+        defer { secureZero(&data) }
         guard let text = String(validating: data, as: UTF8.self), let key = try? P256.PrivateKey(pemRepresentation: text) else {
             throw .missingKey("a P-256 private key in \(path)")
         }
-        return .recipientPrivateKey(key.rawRepresentation)
+        return .recipientPrivateKey(key.withRawRepresentation { SecretBytes(copying: $0) })
     }
 }
 
@@ -64,16 +67,21 @@ extension AEAKeys {
         let salt = prologue.salt.span.bytes
         switch prologue.profile {
         case .signed:
-            return mainKey(prologue, input: prologue.keyMaterial.span.bytes, salt: salt, signing: signing)
+            return mainKey(prologue, input: prologue.keyMaterial.span.bytes, salt: salt, signing: signing.span.bytes)
         case .symmetric, .symmetricSigned:
             guard case let .symmetric(key) = decryptionKey else { throw .missingKey("a symmetric key") }
             guard key.count == 32 else { throw .missingKey("a 32-byte symmetric key (this one has \(key.count))") }
-            return mainKey(prologue, input: key.span.bytes, salt: salt, signing: signing)
+            return mainKey(prologue, input: key.span.bytes, salt: salt, signing: signing.span.bytes)
         case .ecdhe, .ecdheSigned:
             guard case let .recipientPrivateKey(scalar) = decryptionKey else { throw .missingKey("the recipient's private key") }
             // HKDF(ECDH x-coordinate, salt, info … | ephemeral public | recipient public | signing public).
-            let (secret, recipient) = try ecdh(scalar, ephemeralPublicKey: prologue.keyMaterial)
-            return mainKey(prologue, input: secret.span.bytes, salt: salt, sender: prologue.keyMaterial, recipient: recipient, signing: signing)
+            let (secret, recipient) = try scalar.withBytes { scalar throws(AEAError) in
+                try ecdh(scalar, ephemeralPublicKey: prologue.keyMaterial.span.bytes)
+            }
+            return mainKey(
+                prologue, input: secret.span.bytes, salt: salt, sender: prologue.keyMaterial.span.bytes,
+                recipient: recipient.span.bytes, signing: signing.span.bytes
+            )
         case .scrypt:
             guard case let .password(password) = decryptionKey else { throw .missingKey("a password") }
             // The salt extends to 64 bytes: the first half salts scrypt, the second the main key's HKDF.
@@ -93,11 +101,11 @@ extension AEAKeys {
 
     /// ECDH on P-256 (BytesCrypto's, constant-time in the private key): the shared x-coordinate and the recipient's
     /// public key (X9.63).
-    static func ecdh(_ scalar: [UInt8], ephemeralPublicKey: [UInt8]) throws(AEAError) -> (Key32, [UInt8]) {
-        guard let privateKey = try? P256.PrivateKey(rawRepresentation: scalar.span.bytes),
-              let publicKey = try? P256.PublicKey(x963Representation: ephemeralPublicKey.span.bytes)
+    static func ecdh(_ scalar: RawSpan, ephemeralPublicKey: RawSpan) throws(AEAError) -> (Key32, InlineArray<65, UInt8>) {
+        guard let privateKey = try? P256.PrivateKey(rawRepresentation: scalar),
+              let publicKey = try? P256.PublicKey(x963Representation: ephemeralPublicKey)
         else { throw .missingKey("a valid P-256 key pair") }
-        return (privateKey.sharedSecret(with: publicKey), privateKey.publicKey.x963Representation)
+        return (privateKey.sharedSecret(with: publicKey), privateKey.publicKey.x963Bytes)
     }
 
     /// scrypt(password, salt, N = cost, r = 8, p = 1), 32 bytes: BytesCrypto's, with one buffer of N × 1 KiB for

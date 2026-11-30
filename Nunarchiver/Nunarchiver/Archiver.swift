@@ -1,5 +1,6 @@
 import Clocks
 import ComposableArchitecture
+import Disk
 import Foundation
 
 /// The app: archives being expanded, the progress window, and failures to report.
@@ -11,7 +12,8 @@ import Foundation
 ///   is observed per entry: the writers bump relaxed atomics and this polls them. Each tick's byte count is also a
 ///   sample for the row's throughput (``Throughput``: bytes written to disk per second, over the last 2 s of ticks).
 /// - An archive that needs a password or key shows the window at once: its row is the prompt.
-/// - A finished expansion is revealed in the Finder if the setting is on; a failed one queues an alert naming it.
+/// - A finished expansion is revealed in the Finder if the setting is on; a failed one queues an alert naming it, and
+///   so does one that finished with a warning (its volume couldn't quarantine or make some items).
 @Feature public struct Archiver {
     public struct State {
         public var alerts: [FailureAlert] = []
@@ -67,7 +69,10 @@ import Foundation
                 guard let index = state.expansions.firstIndex(where: { $0.id == id }) else { return }
                 let archive = state.expansions.remove(at: index).archive
                 switch outcome {
-                case let .expanded(item):
+                case let .expanded(item, warning):
+                    if let warning {
+                        state.alerts.append(FailureAlert(id: uuid(), archive: archive, message: warning, kind: .warning))
+                    }
                     store.addTask {
                         if workspace.revealsExpandedItems { await workspace.reveal(item) }
                     }
@@ -141,28 +146,45 @@ import Foundation
             for (id, reading) in readings {
                 guard let index = state.expansions.firstIndex(where: { $0.id == id }) else { continue }
                 state.expansions[index].progress = reading
-                state.expansions[index].byteSamples = Throughput.recording(reading.bytes, in: state.expansions[index].byteSamples)
+                state.expansions[index].byteSamples = ExtractionProgress.Rate.recording(reading.bytes, in: state.expansions[index].byteSamples)
             }
         }
     }
 }
 
-/// An expansion that failed, reported in an alert naming the archive.
+/// An expansion that failed, or finished with a warning, reported in an alert naming the archive.
 public struct FailureAlert: Equatable, Identifiable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        /// Nothing was expanded.
+        case failure
+        /// Expanded, but the volume couldn't hold everything (items unquarantined or not made).
+        case warning
+    }
+
     public let id: UUID
     public let archive: URL
     public let message: String
+    public let kind: Kind
 
-    public init(id: UUID, archive: URL, message: String) {
+    public init(id: UUID, archive: URL, message: String, kind: Kind = .failure) {
         self.id = id
         self.archive = archive
         self.message = message
+        self.kind = kind
     }
 
     public var title: LocalizedStringResource {
-        LocalizedStringResource(
-            "Unable to expand “\(archive.lastPathComponent)”.",
-            comment: "Title of the alert for an archive that couldn't be expanded. The variable is the archive's file name."
-        )
+        switch kind {
+        case .failure:
+            LocalizedStringResource(
+                "Unable to expand “\(archive.lastPathComponent)”.",
+                comment: "Title of the alert for an archive that couldn't be expanded. The variable is the archive's file name."
+            )
+        case .warning:
+            LocalizedStringResource(
+                "“\(archive.lastPathComponent)” was expanded with a warning.",
+                comment: "Title of the alert for an archive expanded onto a volume that couldn't hold all of it (a USB drive, a network volume). The variable is the archive's file name."
+            )
+        }
     }
 }

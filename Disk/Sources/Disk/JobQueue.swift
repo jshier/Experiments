@@ -116,7 +116,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         // Unsafe: a raw allocation of slots. Safe: owned by the queue and freed in `deinit`; a slot is initialized
         // only while it holds a job (`offer`, `pop`, `deinit`).
         unsafe ring = .allocate(capacity: self.capacity)
-        pathCapacity = max(pathBytes, Int(PATH_MAX) * 2)
+        pathCapacity = max(pathBytes, Int(PATH_MAX) * 4)
         paths = RawStorage(byteCount: pathCapacity, alignment: RawStorage.small)
         state = Mutex(State(consumers: WaiterQueue(capacity: waiters), producers: WaiterQueue(capacity: 2)))
     }
@@ -208,8 +208,9 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         }
     }
 
-    /// Takes the oldest job, copying its path into `pathBuffer` (at least `PATH_MAX` bytes) with a NUL after it;
-    /// suspends while the queue is empty. `nil` once it's closed and empty.
+    /// Takes the oldest job, copying its path bytes into `pathBuffer` (``WriterCore/pathCapacity`` bytes: one path, or
+    /// two with a NUL between them) with a NUL after them; suspends while the queue is empty. `nil` once it's closed
+    /// and empty.
     nonisolated(nonsending) func pop(pathInto pathBuffer: UnsafeMutableRawPointer) async -> (job: Job, pathCount: Int)? {
         while true {
             let take: Take = state.withLock { state in
@@ -219,7 +220,8 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
                 let slot = unsafe (ring + state.head).move()
                 let start = slot.pathStart, count = slot.pathCount
                 // Unsafe: the path's bytes from the ring into the caller's buffer. Safe: written by `offer` under this
-                // lock, under `PATH_MAX` bytes; the buffer holds `PATH_MAX` and the NUL (the caller's contract).
+                // lock, two paths under `PATH_MAX` bytes and a NUL at most; the buffer holds those and the NUL (the
+                // caller's contract).
                 unsafe pathBuffer.copyMemory(from: paths.base + start, byteCount: count)
                 // Unsafe: the NUL after them. Safe: within the caller's buffer, as above.
                 unsafe pathBuffer.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)

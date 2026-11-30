@@ -1,0 +1,124 @@
+import Contestants
+import Testing
+
+/// Every implementation of each cipher and key derivation gives the same bytes; every AEAD opens BoringSSL's sealing.
+@Suite struct CipherTests {
+    @Test(arguments: [128, 256], [0, 1, 15, 16, 17, 1024, 4099, 1 << 20])
+    func counterModeAgrees(_ bits: Int, _ size: Int) {
+        let contest = AESCTRContest(keyBits: bits, size: size)
+        _ = contest.run(.boringSSL)
+        let reference = contest.ciphertext
+        for implementation in contest.implementations {
+            contest.output.poison()
+            _ = contest.run(implementation)
+            #expect(contest.ciphertext == reference, "AES-\(bits)-CTR \(size): \(implementation.rawValue)")
+        }
+    }
+
+    @Test(arguments: AEADAlgorithm.allCases, [0, 1, 16, 64, 255, 1350, 1373, 16384, 1 << 20])
+    func aeadsAgree(_ algorithm: AEADAlgorithm, _ size: Int) {
+        let contest = AEADContest(algorithm, size: size)
+        for implementation in contest.implementations {
+            contest.resetPlaintext()
+            contest.tag.poison()
+            _ = contest.seal(implementation)
+            #expect(contest.sealedOutput == contest.reference, "\(algorithm.rawValue) seal \(size): \(implementation.rawValue)")
+            #expect(contest.open(implementation) == 1, "\(algorithm.rawValue) open \(size): \(implementation.rawValue)")
+            #expect(contest.openedOutput == contest.expectedPlaintext, "\(algorithm.rawValue) opened \(size): \(implementation.rawValue)")
+        }
+    }
+
+    @Test(arguments: [(1024, 1, 1), (1024, 3, 1), (1024, 3, 2)])
+    func scryptAgrees(_ cost: Int, _ parallelism: Int, _ lanes: Int) {
+        let contest = ScryptContest(cost: cost, parallelism: parallelism, lanes: lanes)
+        _ = contest.run(.boringSSL)
+        let reference = contest.key
+        for implementation in contest.implementations {
+            contest.output.poison()
+            _ = contest.run(implementation)
+            #expect(contest.key == reference, "scrypt \(cost) \(parallelism) \(lanes): \(implementation.rawValue)")
+        }
+    }
+}
+
+/// The curves: every library derives the same public key and shared secret, and every signature verifies with ours.
+@Suite struct CurveTests {
+    @Test(arguments: CurveName.allCases)
+    func curvesAgree(_ curve: CurveName) {
+        let contest = CurveContest(curve)
+        contest.recording = true
+        // Each result's buffer poisoned first: one that records nothing can't pass on the last one's bytes.
+        for implementation in contest.implementations(.publicKey) {
+            contest.output.poison()
+            _ = contest.run(implementation, .publicKey)
+            #expect(contest.recorded == contest.expectedPublicKey, "\(curve.rawValue) public key: \(implementation.rawValue)")
+        }
+        for implementation in contest.implementations(.ecdh) {
+            contest.output.poison()
+            _ = contest.run(implementation, .ecdh)
+            #expect(contest.recorded == contest.expectedSecret, "\(curve.rawValue) ECDH: \(implementation.rawValue)")
+            for operation in [CurveOperation.signDigest, .signMessage] {
+                contest.output.poison()
+                _ = contest.run(implementation, operation)
+                let signature = contest.recorded
+                #expect(contest.ourVerification(of: signature, der: implementation == .security), "\(curve.rawValue) \(operation.rawValue): \(implementation.rawValue)")
+            }
+            // Verification and key generation run their own checks (preconditions).
+            for operation in [CurveOperation.verifyDigest, .verifyMessage, .keyGeneration] {
+                _ = contest.run(implementation, operation)
+            }
+        }
+    }
+}
+
+/// RSA, HPKE, X.509, and key parsing.
+@Suite struct PublicKeyTests {
+    @Test(arguments: [2048, 3072, 4096])
+    func rsaAgrees(_ bits: Int) {
+        let contest = RSAContest(bits: bits)
+        for implementation in contest.implementations {
+            for operation in RSAOperation.allCases {
+                #expect(contest.run(implementation, operation) == 1, "RSA-\(bits) \(operation.rawValue): \(implementation.rawValue)")
+            }
+        }
+        contest.damage()
+        for implementation in contest.implementations {
+            for operation in [RSAOperation.verifyPKCS1, .verifyPSS, .parseAndVerify] {
+                #expect(contest.run(implementation, operation) == 0, "RSA-\(bits) damaged \(operation.rawValue): \(implementation.rawValue)")
+            }
+        }
+    }
+
+    @Test func hpkeAgrees() {
+        let contest = HPKEContest()
+        for implementation in contest.implementations {
+            _ = contest.seal(implementation)
+            contest.output.poison()
+            _ = contest.open(implementation)
+            #expect(contest.openedPlaintext == contest.expectedPlaintext, "HPKE open: \(implementation.rawValue)")
+        }
+    }
+
+    @Test(arguments: ["Apple Root CA - G3", "ACCVRAIZ1"])
+    func x509Agrees(_ name: String) throws {
+        let contest = try X509Contest(name)
+        for implementation in contest.parseImplementations {
+            _ = contest.parse(implementation)
+        }
+        for implementation in contest.verifyImplementations {
+            #expect(contest.verify(implementation) == 1, "\(name) self-signature: \(implementation.rawValue)")
+        }
+    }
+
+    @Test func keysParse() {
+        let contest = KeyParsingContest()
+        let reference = contest.parseDER(.bytes)
+        for implementation in contest.derImplementations where implementation != .boringSSL {
+            #expect(contest.parseDER(implementation) == reference, "DER: \(implementation.rawValue)")
+        }
+        #expect(contest.parseDER(.boringSSL) == 1)
+        for implementation in contest.pemImplementations {
+            #expect(contest.parsePEM(implementation) == reference, "PEM: \(implementation.rawValue)")
+        }
+    }
+}

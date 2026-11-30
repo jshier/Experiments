@@ -94,7 +94,7 @@ public enum CompressionFormat: Hashable, Sendable {
 /// ```
 ///
 /// Each call goes to the format's own encoder (``DeflateEncoder``, ``BrotliEncoder``, ``ZstdEncoder``,
-/// ``LZFSEEncoder``, ``LZVNEncoder``, ``LZBitmapEncoder``) after one `switch`: their loops are unchanged. An encoder is
+/// `LZFSEEncoder`, `LZVNEncoder`, `LZBitmapEncoder`) after one `switch`: their loops are unchanged. An encoder is
 /// made again only when its parameters change (a quality, a window, a DEFLATE container: a DEFLATE level changes in
 /// place, keeping the encoder's memory). It's `~Copyable` because it owns the
 /// encoders' memory.

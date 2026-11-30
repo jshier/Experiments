@@ -322,6 +322,70 @@ enum ECDHFile: String, CaseIterable, Sendable {
     @Test func p384Field() { Self.check(P384Curve.Field.self) }
     @Test func p384Order() { Self.check(P384Curve.Scalar.self) }
 
+    /// P-256's own field type against the generic one, on Montgomery forms at the edges its carry chains and final
+    /// subtraction meet (0, 1, p − k, each limb all ones or one below p's, 2²⁵⁵…) and on those with single bits
+    /// flipped: every operation, limb for limb.
+    @Test func p256FieldMatchesGeneric() {
+        typealias Generic = Residue<4, P256FieldModulus>
+        let p: [UInt64] = [0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_FFFF_FFFF, 0, 0xFFFF_FFFF_0000_0001]
+        func below(_ limbs: [UInt64]) -> Bool {
+            for index in (0..<4).reversed() where limbs[index] != p[index] {
+                return limbs[index] < p[index]
+            }
+            return false
+        }
+        func minus(_ k: UInt64) -> [UInt64] {
+            var limbs = p
+            var borrow = k
+            for index in 0..<4 {
+                let (difference, under) = limbs[index].subtractingReportingOverflow(borrow)
+                limbs[index] = difference
+                borrow = under ? 1 : 0
+            }
+            return limbs
+        }
+        let max = UInt64.max
+        var edges: [[UInt64]] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [0, 0, 0, 1 << 63], [max, max, max, 0],
+                                 [max, 0, 0, 0], [0, max, 0, 0], [0, 0, max, 0], [0, 0, 0, p[3] - 1], [max, max, max, p[3] - 1],
+                                 [0, 0x1_0000_0000, 0, 0], [0, 0, 0, 0xFFFF_FFFF], [max, 0xFFFF_FFFF, max, p[3] - 1]]
+        for k: UInt64 in [1, 2, 3, 4, 0xFFFF_FFFF, 0x1_0000_0000, 1 << 63, max] {
+            edges.append(minus(k))
+        }
+        var values = edges
+        for edge in edges {
+            for bit in stride(from: 0, to: 256, by: 31) {
+                var flipped = edge
+                flipped[bit / 64] ^= 1 << UInt64(bit % 64)
+                values.append(flipped)
+            }
+        }
+        values = values.filter(below)
+        func make<F: ModularArithmetic>(_: F.Type, _ limbs: [UInt64]) -> F {
+            // Unsafe: four limbs, read inside the closure.
+            limbs.withUnsafeBufferPointer { unsafe F(montgomeryLimbs: $0.baseAddress!) }
+        }
+        func limbs(_ value: some ModularArithmetic) -> [UInt64] {
+            var limbs: [UInt64] = []
+            value.appendMontgomeryLimbs(to: &limbs)
+            return limbs
+        }
+        for a in values {
+            let fa = make(P256Field.self, a), ga = make(Generic.self, a)
+            #expect(limbs(fa.squared) == limbs(ga.squared), "\(a)²")
+            #expect(limbs(fa.negated) == limbs(ga.negated), "−\(a)")
+            #expect(limbs(fa.inverted) == limbs(ga.inverted), "\(a)⁻¹")
+            for b in values {
+                let fb = make(P256Field.self, b), gb = make(Generic.self, b)
+                #expect(limbs(fa * fb) == limbs(ga * gb), "\(a) × \(b)")
+                // The Swift product too (the default build's `*` is the C one).
+                #expect(limbs(P256Field.swiftProduct(fa, fb)) == limbs(ga * gb), "\(a) × \(b), Swift")
+                #expect(limbs(fa + fb) == limbs(ga + gb), "\(a) + \(b)")
+                #expect(limbs(fa - fb) == limbs(ga - gb), "\(a) − \(b)")
+            }
+        }
+        #expect(values.count > 150)
+    }
+
     @Test func constants() {
         func checkModulus<M: MontgomeryModulus>(_ type: M.Type, limbs: Int) {
             #expect(M.modulus[0] &* M.negativeInverse == UInt64.max, "−m⁻¹ mod 2⁶⁴")
@@ -584,5 +648,51 @@ enum ECDHFile: String, CaseIterable, Sendable {
             let bigMine = try P384.Signature(rawRepresentation: bigSignature.rawRepresentation.span.bytes)
             #expect(bigMine.derRepresentation == Array(bigSignature.derRepresentation))
         }
+    }
+
+    /// The fixed-size forms hold CryptoKit's bytes, and the scoped raw export d's.
+    @Test func fixedSizeForms() throws {
+        let theirs = CryptoKit.P256.Signing.PrivateKey()
+        let key = try P256.PrivateKey(rawRepresentation: theirs.rawRepresentation.span.bytes)
+        #expect(key.publicKey.x963Bytes.array == Array(theirs.publicKey.x963Representation))
+        #expect(key.publicKey.compressedBytes.array == Array(theirs.publicKey.compressedRepresentation))
+        #expect(key.withRawRepresentation { [UInt8](copying: $0) } == Array(theirs.rawRepresentation))
+        let signature = try theirs.signature(for: Data("message".utf8))
+        let mine = try P256.Signature(rawRepresentation: signature.rawRepresentation.span.bytes)
+        #expect(mine.rawBytes.array == Array(signature.rawRepresentation))
+
+        let big = CryptoKit.P384.Signing.PrivateKey()
+        let bigKey = try P384.PrivateKey(rawRepresentation: big.rawRepresentation.span.bytes)
+        #expect(bigKey.publicKey.x963Bytes.array == Array(big.publicKey.x963Representation))
+        #expect(bigKey.publicKey.compressedBytes.array == Array(big.publicKey.compressedRepresentation))
+        #expect(bigKey.withRawRepresentation { [UInt8](copying: $0) } == Array(big.rawRepresentation))
+        let bigSignature = try big.signature(for: Data("message".utf8))
+        let bigMine = try P384.Signature(rawRepresentation: bigSignature.rawRepresentation.span.bytes)
+        #expect(bigMine.rawBytes.array == Array(bigSignature.rawRepresentation))
+
+        // A throwing body's error comes through, typed.
+        #expect(throws: BytesError.invalidValue) {
+            try key.withRawRepresentation { _ throws(BytesError) in throw .invalidValue }
+        }
+    }
+
+    @Test func secretBytes() {
+        for count in [0, 1, 15, 16, 17, 48, 1000] {
+            let bytes = (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) }
+            let secret = SecretBytes(copying: bytes.span.bytes)
+            #expect(secret.byteCount == count)
+            #expect(secret.withBytes { [UInt8](copying: $0) } == bytes)
+            var handed = bytes
+            let moved = SecretBytes(clearing: &handed)
+            #expect(handed.isEmpty)
+            #expect(moved.withBytes { [UInt8](copying: $0) } == bytes)
+            var cleared = bytes
+            secureZero(&cleared)
+            #expect(cleared == [UInt8](repeating: 0, count: count))
+        }
+        let key = P256.PrivateKey()
+        let kept = key.withRawRepresentation { SecretBytes(copying: $0) }
+        let restored = kept.withBytes { try? P256.PrivateKey(rawRepresentation: $0) }
+        #expect(restored?.publicKey == key.publicKey)
     }
 }

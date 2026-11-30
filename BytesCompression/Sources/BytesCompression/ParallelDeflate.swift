@@ -99,7 +99,7 @@ public struct ParallelDeflateEncoder: ~Copyable {
     ///   - format: The container.
     ///   - level: The compression level, 0 through 9; higher levels run as 9, negative ones trap (as
     ///     ``DeflateEncoder``'s).
-    ///   - chunkSize: The most bytes of input per chunk, 32 KB through ``maximumChunkSize`` (clamped).
+    ///   - chunkSize: The most bytes of input per chunk, 32 KB through `maximumChunkSize` (clamped).
     ///     Larger chunks lose less to chunk boundaries; smaller ones spread a short input over more lanes.
     ///   - lanes: How many chunks to compress at once, at least 1: usually every core. Workers take chunks one
     ///     at a time, up to four a lane, so efficiency cores add their share instead of holding up the call
@@ -163,7 +163,7 @@ public struct ParallelDeflateEncoder: ~Copyable {
     // MARK: - Synchronous
 
     /// Compresses all of `input` into `output` as one stream, header and trailer included, compressing up to
-    /// ``laneCount`` chunks at once. Blocks the calling thread until done.
+    /// `laneCount` chunks at once. Blocks the calling thread until done.
     ///
     /// Every call starts a new stream: an encoder used before (by any call) starts over as after ``reset()``,
     /// keeping its memory.
@@ -308,11 +308,11 @@ public struct ParallelDeflateEncoder: ~Copyable {
     // MARK: - Streaming
 
     /// Compresses `input` as part of one stream, for pipelines: the bytes are copied into the encoder's
-    /// window, and when it holds a round of input (``laneCount`` chunks), or at a flush, everything waiting is
+    /// window, and when it holds a round of input (`laneCount` chunks), or at a flush, everything waiting is
     /// compressed in parallel as the synchronous form does, the call blocking until done. Every chunk ends
     /// with a sync flush, so a `.flush` costs nothing more; `.finish` ends the stream with the trailer.
     ///
-    /// The window (32 KB of history plus ``laneCount`` × ``chunkSize``) is allocated on the first call and
+    /// The window (32 KB of history plus `laneCount` × ``chunkSize``) is allocated on the first call and
     /// kept across ``reset()``: after that, streaming allocates nothing.
     ///
     /// - Returns: The progress: input consumed (copied into the window), output produced, and whether more
@@ -398,10 +398,18 @@ public struct ParallelDeflateEncoder: ~Copyable {
         let lanes = unsafe laneBuffer()
         do {
             let data = window.span.bytes.extracting(0..<windowEnd)
-            // Unsafe: lane `j` from thread `j`. Safe: each thread touches only its own lane, and
-            // `concurrentPerform` returns only when every iteration has finished.
-            DispatchQueue.concurrentPerform(iterations: job.chunkCount) { j in
-                unsafe lanes.buffer[j].compress(data, index: j, job: job)
+            if job.chunkCount == 1 {
+                // One chunk (a flush of up to one chunk's input, the common case for a message at a time): on this
+                // thread. `concurrentPerform` for it cost 5 mallocs and about 3 system calls a round (its closure box,
+                // block copies, and libdispatch's continuations).
+                // Unsafe: lane 0, this thread's alone (no other is running).
+                unsafe lanes.buffer[0].compress(data, index: 0, job: job)
+            } else {
+                // Unsafe: lane `j` from thread `j`. Safe: each thread touches only its own lane, and
+                // `concurrentPerform` returns only when every iteration has finished.
+                DispatchQueue.concurrentPerform(iterations: job.chunkCount) { j in
+                    unsafe lanes.buffer[j].compress(data, index: j, job: job)
+                }
             }
         }
         for j in 0..<job.chunkCount {

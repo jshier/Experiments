@@ -29,14 +29,15 @@ func zstdCompress(_ data: [UInt8], level: Int32 = 3, parameters: [(ZSTD_cParamet
     return Array(output[..<size])
 }
 
-/// libzstd's streaming compression of `data`, without a pledged size: frames that don't state their content
-/// size. Flushed every `flushEvery` bytes, which ends a block there.
+/// libzstd's streaming compression of `data`, without a pledged size unless `pledged`: frames that don't state their
+/// content size. Flushed every `flushEvery` bytes, which ends a block there.
 func zstdCompressStreaming(
-    _ data: [UInt8], level: Int32 = 3, flushEvery: Int = .max, parameters: [(ZSTD_cParameter, Int32)] = []
+    _ data: [UInt8], level: Int32 = 3, flushEvery: Int = .max, parameters: [(ZSTD_cParameter, Int32)] = [], pledged: Bool = false
 ) -> [UInt8] {
     let context = ZSTD_createCCtx()!
     defer { ZSTD_freeCCtx(context) }
     precondition(ZSTD_isError(ZSTD_CCtx_setParameter(context, ZSTD_c_compressionLevel, level)) == 0)
+    if pledged { precondition(ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(context, UInt64(data.count))) == 0) }
     for (parameter, value) in parameters {
         precondition(ZSTD_isError(ZSTD_CCtx_setParameter(context, parameter, value)) == 0)
     }
@@ -440,6 +441,34 @@ struct ZstdDecoderTests {
         switch zstdDecodeStreaming(repeated, chunk: 1_000, outputChunk: 1_000, decoder: &decoder, sizeHint: 10_000) {
         case let .success(decoded): #expect(decoded == twice + twice)
         case .failure: break
+        }
+    }
+
+    /// Matches reaching further back than the frame's window are refused one-shot as streaming refuses them (and
+    /// `zstd -d`): a frame whose window descriptor says 128 KiB, its matches 300,000 bytes back. One-shot decoding had the
+    /// whole frame as history and took them (the parallel stream source decodes frames one-shot, so the two sources
+    /// disagreed). The frame with its own 1 MiB window decodes both ways, and libzstd's frames with small windows (their
+    /// matches up to the window back) still decode one-shot.
+    @Test func matchesPastTheWindowAreRefused() {
+        let random = SampleBytes.random(300_000, seed: 7)
+        let data = random + random
+        // In pieces, so the frame states no size: its window is its descriptor's.
+        let frame = zstdCompressStreaming(data, level: 3, flushEvery: 1 << 17, parameters: [(ZSTD_c_windowLog, 20)])
+        #expect(frame[4] & 0x20 == 0 && frame[5] == 10 << 3, "not a single segment; a window log of 20")
+        #expect(zstdDecodeBothWays(frame, capacity: data.count) == .success(data))
+        var small = frame
+        small[5] = 7 << 3
+        var decoder = ZstdDecoder()
+        #expect(zstdDecodeAll(small, capacity: data.count, decoder: &decoder) == .failure(.invalidValue))
+        #expect(zstdDecodeStreaming(small, chunk: 1 << 16, outputChunk: 1 << 16, decoder: &decoder) == .failure(.invalidValue))
+        // After another frame: the window counts from this frame's start.
+        let both = frame + small
+        #expect(zstdDecodeAll(both, capacity: 2 * data.count, decoder: &decoder) == .failure(.invalidValue))
+
+        let text = zstdSamples().first { $0.name == "mixed" }!.bytes
+        for windowLog: Int32 in [10, 12, 17] {
+            let compressed = zstdCompress(text, level: 19, parameters: [(ZSTD_c_windowLog, windowLog), (ZSTD_c_contentSizeFlag, 0)])
+            #expect(zstdDecodeAll(compressed, capacity: text.count, decoder: &decoder) == .success(text), "window log \(windowLog)")
         }
     }
 

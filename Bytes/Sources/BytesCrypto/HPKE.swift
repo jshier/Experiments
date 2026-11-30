@@ -43,12 +43,7 @@ public enum HPKE {
 
     /// An encryption context's AEAD and nonces (RFC 9180, 5.2), shared by senders and recipients.
     package struct Context: Sendable {
-        enum Cipher: Sendable {
-            case aesGCM(AESGCM)
-            case chaCha20Poly1305(ChaCha20Poly1305)
-        }
-
-        let cipher: Cipher
+        let cipher: KeyedAEAD
         package let baseNonce: InlineArray<12, UInt8>
         package let exporterSecret: InlineArray<32, UInt8>
         var sequence: UInt64 = 0
@@ -93,7 +88,11 @@ public enum HPKE {
                 suite.labeledExpand(prk: secret.span.bytes, label: "exp", info: context.span.bytes, into: &bytes)
             }
             let keyBytes = key.span.bytes.extracting(first: aead.keyByteCount)
-            cipher = aead == .chaCha20Poly1305 ? .chaCha20Poly1305(ChaCha20Poly1305(key: keyBytes)) : .aesGCM(AESGCM(key: keyBytes))
+            // Exhaustive: a new AEAD identifier must say which cipher it is.
+            cipher = switch aead {
+            case .aes128GCM, .aes256GCM: .aesGCM(AESGCM(key: keyBytes))
+            case .chaCha20Poly1305: .chaCha20Poly1305(ChaCha20Poly1305(key: keyBytes))
+            }
             baseNonce = nonce
             exporterSecret = exporter
         }
@@ -103,29 +102,19 @@ public enum HPKE {
         func currentNonce() throws(BytesError) -> InlineArray<12, UInt8> {
             // RFC 9180 stops at 2⁹⁶ − 1 messages; a 64-bit count stops sooner, and never wraps.
             guard sequence != .max else { throw .invalidValue }
-            var nonce = baseNonce
-            for index in 0..<8 {
-                nonce[4 &+ index] ^= UInt8(truncatingIfNeeded: sequence &>> UInt64(56 &- 8 &* index))
-            }
-            return nonce
+            return perMessageNonce(baseNonce, sequence: sequence)
         }
 
         mutating func seal(_ message: inout MutableRawSpan, authenticating aad: RawSpan) throws(BytesError) -> InlineArray<16, UInt8> {
             let nonce = try currentNonce()
-            let tag = switch cipher {
-            case let .aesGCM(aead): aead.seal(&message, nonce: nonce.span.bytes, authenticating: aad)
-            case let .chaCha20Poly1305(aead): aead.seal(&message, nonce: nonce.span.bytes, authenticating: aad)
-            }
+            let tag = cipher.seal(&message, nonce: nonce.span.bytes, authenticating: aad)
             sequence &+= 1
             return tag
         }
 
         mutating func open(_ message: inout MutableRawSpan, authenticating aad: RawSpan, tag: RawSpan) throws(BytesError) {
             let nonce = try currentNonce()
-            switch cipher {
-            case let .aesGCM(aead): try aead.open(&message, nonce: nonce.span.bytes, authenticating: aad, tag: tag)
-            case let .chaCha20Poly1305(aead): try aead.open(&message, nonce: nonce.span.bytes, authenticating: aad, tag: tag)
-            }
+            try cipher.open(&message, nonce: nonce.span.bytes, authenticating: aad, tag: tag)
             // Only after the tag matched: a forged message doesn't desynchronize the ones after it.
             sequence &+= 1
         }
@@ -333,7 +322,10 @@ public enum HPKE {
         /// The AEAD the context uses.
         public let aead: AEAD
         /// enc: the ephemeral public key (65 bytes, uncompressed) the recipient needs to open the messages.
-        public let encapsulatedKey: [UInt8]
+        package let encapsulatedKeyBytes: InlineArray<65, UInt8>
+
+        /// enc in an array: 65 bytes, uncompressed.
+        public var encapsulatedKey: [UInt8] { [UInt8](copying: encapsulatedKeyBytes.span.bytes) }
 
         /// Sets up a base-mode context (SetupBaseS) with a random ephemeral key.
         ///
@@ -347,12 +339,12 @@ public enum HPKE {
 
         /// SetupBaseS with a chosen ephemeral key: for known-answer tests only (an ephemeral key must never be reused).
         package init(recipientKey: P256.PublicKey, aead: AEAD, info: RawSpan, ephemeralKey: P256.PrivateKey) {
-            let enc = ephemeralKey.publicKey.x963Representation
+            let enc = ephemeralKey.publicKey.x963Bytes
             let dh = ephemeralKey.sharedSecret(with: recipientKey)
             let secret = kemSharedSecret(dh: dh.span.bytes, encapsulatedKey: enc.span.bytes, recipientKey: recipientKey)
             context = Context(aead: aead, sharedSecret: secret.span.bytes, info: info)
             self.aead = aead
-            encapsulatedKey = enc
+            encapsulatedKeyBytes = enc
         }
 
         /// Encrypts the next message in place and returns its tag.

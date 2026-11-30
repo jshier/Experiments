@@ -16,7 +16,7 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeZip", targets: ["NativeZip"]),
-        .executable(name: "nunzip", targets: ["nunzip"]),
+        // `nunzip` is in ../NativeArchives (on the archive layer's command-line support).
     ],
     // `SyscallCounting` turns on Disk's trait of that name: the benchmarks then report Disk's file system calls
     // (`Disk syscalls`). `swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-sandbox benchmark`
@@ -25,7 +25,6 @@ let package = Package(
         .default(enabledTraits: []),
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.8.2"),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
@@ -47,18 +46,6 @@ let package = Package(
                 .product(name: "BytesAsync", package: "Bytes"),
                 // Writing the tree, and the mapped archive (`MappedFile`).
                 .product(name: "Disk", package: "Disk"),
-            ],
-            swiftSettings: strictSettings
-        ),
-        .executableTarget(
-            name: "nunzip",
-            dependencies: [
-                "NativeZip",
-                // `DiskError`, for an archive that can't be opened.
-                .product(name: "Disk", package: "Disk"),
-                // `withPriority`.
-                .product(name: "BytesAsync", package: "Bytes"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             swiftSettings: strictSettings
         ),

@@ -342,6 +342,18 @@ let benchmarks: @Sendable () -> Void = {
         _ = try TestData.file(set: "archive-coverage", name: "tree-ditto.zip") // Says which fetch to run.
     }
 
+    // The sdk-shaped set (`Tools/test-data fetch sdk-shaped`; Writeups/Leftovers-Plan-2026-11-27.md): a fixed part of
+    // the macOS SDK, 6,649 items (5,933 files, 91 MB, 151 symbolic links, 22 levels), zipped by `ditto -c -k
+    // --sequesterRsrc --keepParent` (AppleDouble under `__MACOSX`, merged) and by Info-ZIP's `zip -r -y`. Removed after
+    // each sample.
+    let sdkShaped = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(10), maxIterations: 3)
+    for (label, name) in [("ditto", "sdk-ditto.zip"), ("zip -ry", "sdk-zip-ry.zip")] {
+        let url = TestData.directory(set: "sdk-shaped").appending(path: name)
+        extractionBenchmark("Extract SDK-shaped: \(label)", archive: url, removesEachSample: true, configuration: sdkShaped) {
+            _ = try TestData.file(set: "sdk-shaped", name: name) // Says which fetch to run.
+        }
+    }
+
     // The kernel cost of creating the same files with no decoding at all: a floor for extraction.
     Benchmark("Floor: create + write 2,000 files (no decoding)", configuration: files) { benchmark in
         let archive = try ZipArchive(url: Fixtures.smallFiles)
@@ -437,12 +449,12 @@ let benchmarks: @Sendable () -> Void = {
         let destinations = benchmark.scaledIterations.map { _ in FilePath(Fixtures.outputDirectory().path) }
         benchmark.startMeasurement()
         for index in benchmark.scaledIterations {
-            let failures = try await ZipExtractor.extract(into: destinations[index], stopOnFirstError: true) { extractor async throws(ZipError) in
+            let summary = try await ZipExtractor.extract(into: destinations[index], stopOnFirstError: true) { extractor async throws(ZipError) in
                 for archive in archives {
                     try await extractor.add(archive)
                 }
             }
-            precondition(failures.isEmpty)
+            precondition(summary.failures.isEmpty)
         }
         benchmark.stopMeasurement()
         recordDiskSyscalls(benchmark, since: before)

@@ -18,9 +18,36 @@ cd "$ROOT" || exit 2
 
 coverage=()
 [[ " $* " == *" test "* ]] && coverage=(-enableCodeCoverage NO)
-xcodebuild -scmProvider system -project Nunarchiver.xcodeproj -scheme Nunarchiver -configuration "$CONFIG" \
-  "${coverage[@]}" -derivedDataPath "$DD" -destination 'platform=macOS' "${@:-build}" > "$LOG" 2>&1
+build() {
+  xcodebuild -scmProvider system -project Nunarchiver.xcodeproj -scheme Nunarchiver -configuration "$CONFIG" \
+    "${coverage[@]}" -derivedDataPath "$DD" -destination 'platform=macOS' "${@:-build}" > "$LOG" 2>&1
+}
+
+# Xcode 27 sometimes compiles a local package's module but doesn't copy it to Products (Disk's, after a change: its
+# clients then fail with "cannot find …" or undefined symbols; LESSONS.md, 2026-11-27). A product module older than its
+# freshly compiled intermediate is stale: remove it (Xcode copies it again) and build once more.
+stale_modules() {
+  local products="$DD/Build/Products/$CONFIG" product name built
+  for product in "$products"/*.swiftmodule; do
+    [ -d "$product" ] || continue
+    name=$(basename "$product" .swiftmodule)
+    built="$DD/Build/Intermediates.noindex/$name.build/$CONFIG/$name-t.build/Objects-normal/arm64/$name.swiftmodule"
+    if [ -f "$built" ] && [ "$built" -nt "$product/arm64-apple-macos.swiftmodule" ]; then echo "$product"; fi
+  done
+}
+
+build "$@"
 rc=$?
+stale=$(stale_modules)
+if [ -n "$stale" ]; then
+  while IFS= read -r product; do
+    case "$product" in
+      "$DD/Build/Products/"*.swiftmodule) echo "stale product module, removed: $product"; rm -r "$product" ;;
+    esac
+  done <<< "$stale"
+  build "$@"
+  rc=$?
+fi
 echo "exit $rc (log: $LOG)"
 grep -E '(error|warning):' "$LOG" | grep -v appintentsmetadataprocessor | sort -u | head -60
 grep -E '✔|✘' "$LOG" | head -30

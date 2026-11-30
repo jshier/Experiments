@@ -99,7 +99,7 @@ import Testing
             for (index, archive) in archives.enumerated() {
                 try await extractor.add(archive, into: FilePath("\(index)"))
             }
-        }
+        }.failures
         #expect(failures.isEmpty)
         let entries = archives.reduce(0) { $0 + $1.entries.count }
         let bytes = archives.reduce(0) { $0 + $1.entries.filter { $0.kind == .file }.reduce(0) { $0 + Int($1.uncompressedSize) } }

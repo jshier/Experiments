@@ -1,0 +1,57 @@
+#!/bin/bash
+# Checks BytesCrypto's machine code (the optimized build of ../Bytes) against codegen.txt: each hot loop holds the
+# instructions it must (the CPU's crypto instructions, vector arithmetic) and none it mustn't (calls), and the hot
+# functions call no bounds check, allocation, or lazy global. Exit 1 if any line fails (each printed), 0 otherwise.
+#
+# Usage: ./codegen-check [LIST]     (default: codegen.txt beside this script)
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+tools="$here/../Tools"
+list="${1:-$here/codegen.txt}"
+bytes="$here/../Bytes"
+
+failed=0
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in '' | '#'*) continue ;; esac
+    eval "set -- $line"
+    kind=$1
+    shift
+    case $kind in
+    loops)
+        pattern=$1
+        shift
+        if ! "$tools/loops" --target "$bytes" BytesCrypto "$pattern" "$@" > /dev/null 2>&1; then
+            echo "FAIL loops $pattern $*"
+            failed=1
+        else
+            echo "ok   loops $pattern $*"
+        fi
+        ;;
+    none)
+        pattern=$1 callee=$2
+        # The caller pattern must name functions (`loops` fails when none matches): a renamed type would otherwise
+        # pass vacuously. Then `calls` exits 1 when no call matches (the answer wanted), 0 when one does, 2 on errors.
+        if ! "$tools/loops" --target "$bytes" BytesCrypto "$pattern" > /dev/null 2>&1; then
+            echo "FAIL none  $pattern: no function matches"
+            failed=1
+            continue
+        fi
+        rc=0
+        "$tools/calls" --target "$bytes" BytesCrypto "$pattern" --callee "$callee" > /dev/null 2>&1 || rc=$?
+        if [ $rc -eq 1 ]; then
+            echo "ok   none  $pattern calls $callee"
+        elif [ $rc -eq 0 ]; then
+            echo "FAIL none  $pattern calls $callee"
+            failed=1
+        else
+            echo "FAIL none  $pattern: calls exited $rc"
+            failed=1
+        fi
+        ;;
+    *)
+        echo "codegen-check: unknown kind '$kind' in: $line" >&2
+        exit 2
+        ;;
+    esac
+done < "$list"
+exit $failed

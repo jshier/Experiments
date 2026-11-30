@@ -35,6 +35,8 @@ let benchmarks: @Sendable () -> Void = {
     registerBZip2Benchmarks()
     registerBZip2AllocationBenchmarks()
     registerBZip2StreamingBenchmarks()
+    registerStreamedFormatsBenchmarks()
+    registerStreamedFormatsAllocationBenchmarks()
     registerScryptBenchmarks()
     registerX509Benchmarks()
     registerECCBenchmarks()
@@ -48,6 +50,8 @@ let benchmarks: @Sendable () -> Void = {
     registerCryptoAllocationBenchmarks()
     registerOffloadedBenchmarks()
     registerSmallInputBenchmarks()
+    registerStreamSourceBenchmarks()
+    registerStreamSourceAllocationBenchmarks()
 }
 
 // MARK: - Brotli compression

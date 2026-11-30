@@ -13,6 +13,12 @@ parallel). Fewer instructions can be slower: every performance item below needs 
 **Status, 2026-11-25:** bugs 4 and 5 are done (BytesCompression/RESULTS.md, "Memory given back"). What's still open
 from this survey and the ones before it, checked against the code, is in `Open-Items-2026-11-25.md`.
 
+**Status, 2026-11-27:** bugs 1–3 and scenario 1 are done (`Extraction-Volumes-Plan-2026-11-27.md`, Disk/RESULTS.md):
+hard links the volume refuses are copies, and every shortfall is counted, printed, and (for the user's concerns) shown
+by the app. Not as proposed: no `EPERM`/`EXDEV` fallback (a locked file is `EPERM` on every volume), and the counts are
+`VolumeShortfalls` on the destination rather than one `ExtractionSummary`. The matrix leaves `ENOSPC` and colliding
+names for later.
+
 ## Bugs and correctness gaps (do first)
 
 1. **Extraction onto exFAT and FAT32 fails at the first hard link.** *Verified by the lead:* an `aa archive` of a tree

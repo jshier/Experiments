@@ -135,6 +135,134 @@ import Testing
         #expect(decmpfsStoredBytes(url) == decmpfsStoredBytes(directory.path("whole/big")))
     }
 
+    /// Entries skipped under `ExistingItemPolicy.skip` (something kept there) never counted done: the progress ended at
+    /// 1 of 2. A file written whole or streamed, a symbolic link, and a FIFO, each kept, count done with their bytes.
+    @Test func countsSkippedEntriesDone() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let out = directory.filePath("out")
+        var options = DestinationOptions()
+        options.existingItems = .skip
+        let destination = try Destination(out, options: options)
+        defer { destination.close() }
+        for name in ["whole", "streamed", "link", "fifo"] {
+            FileManager.default.createFile(atPath: out.string + "/" + name, contents: Data([9]))
+        }
+        let files = [[UInt8](repeating: 1, count: 2), testBytes(200_000, seed: 14, compressible: false), [3, 3, 3]]
+        let progress = ExtractionProgress(expectedEntries: 5, expectedBytes: files.reduce(0) { $0 + $1.count })
+        var settings = ExtractionSettings()
+        settings.progress = progress
+        settings.stagingCapacity = 64 << 10
+        let report = try await Extraction.run(into: destination, source: ArraySource(files, writesPerFile: 4), settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try await planFile(&planner, "whole", index: 0, size: files[0].count)
+            _ = try await planFile(&planner, "streamed", index: 1, size: files[1].count)
+            _ = try await planFile(&planner, "new", index: 2, size: files[2].count)
+            try withPath("link") { path throws(DiskError) in _ = try planner.symbolicLink(path, target: Array("new".utf8).span.bytes) }
+            try withPath("fifo") { path throws(DiskError) in try planner.specialFile(path, .fifo) }
+        }
+        #expect(report.skipped == 4 && report.files == 1)
+        #expect(progress.entries == 5 && progress.bytes == progress.expectedBytes)
+        #expect(progress.fractionCompleted == 1)
+    }
+
+    /// Pieces that don't tile the file (a gap, an overlap, an empty one, one past its end) were taken as given: a
+    /// compressed file's chunk lengths came out negative and trapped. And a plan that ended with the file still open
+    /// dropped it without a word. Each fails the file now (removed), recorded for its tag or stopping the extraction.
+    @Test(arguments: [false, true])
+    func refusesPiecesThatDontTileTheFile(_ stops: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let size = 100_000
+        let bytes = testBytes(size, seed: 13, compressible: true)
+        // (where, count) after a first piece of 30,000 at 0; `nil`: the plan ends there.
+        let cases: [(String, (Int, Int)?)] = [
+            ("gap", (40_000, 30_000)), ("overlap", (20_000, 30_000)), ("empty", (30_000, 0)), ("past", (30_000, 80_000)), ("unfinished", nil),
+        ]
+        for (name, second) in cases {
+            let pieces = [Array(bytes[0..<30_000]), Array(bytes[30_000..<100_000])]
+            let source = ArraySource([[7]], pieces: pieces)
+            let destination = try Destination(directory.filePath("\(name)-\(stops)"))
+            defer { destination.close() }
+            var settings = ExtractionSettings()
+            settings.stopsOnFirstFailure = stops
+            let run = { () async throws(ExtractionError<DiskError, DecodingFailure>) -> ExtractionReport<DecodingFailure> in
+                try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                    let file = try await withPathAsync("big") { path async throws(DiskError) in
+                        try await planner.beginLargeFile(path, size: size, storage: .compressed(.appleArchive), first: bytes.span.bytes, minimumPieceSize: 10_000, tag: 5)
+                    }
+                    try await planner.piece(-1, of: file, at: 0, count: 30_000)
+                    if let (offset, count) = second {
+                        try await planner.piece(-2, of: file, at: offset, count: count)
+                        // The planner goes on with other entries.
+                        _ = try await planFile(&planner, "after", index: 0, size: 1)
+                    }
+                }
+            }
+            if stops {
+                await #expect(throws: ExtractionError<DiskError, DecodingFailure>.self, "\(name)") { _ = try await run() }
+            } else {
+                let report = try await run()
+                #expect(report.failures.map(\.tag) == [5], "\(name)")
+                #expect(report.files == (second == nil ? 0 : 1), "\(name)")
+            }
+            #expect(!FileManager.default.fileExists(atPath: directory.path("\(name)-\(stops)/big").path), "\(name)")
+            // Every piece given is released once (and `after`'s file, planned only when the failure didn't stop).
+            #expect(source.releaseCount == (second == nil ? 1 : stops ? 2 : 3) + source.retainCount, "\(name)")
+        }
+    }
+
+    /// A streamed file (a single compressed stream's output: its size known only at its last piece) is written plain,
+    /// whatever the pieces' sizes, its size and bytes counted; one cut off before its last piece is removed.
+    @Test(arguments: [1, 3, 47])
+    func writesStreamedFiles(_ pieceCount: Int) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        // Uneven pieces, the last short: a decoder's chunks.
+        let pieceSize = 65_536 + 13
+        let size = pieceSize * (pieceCount - 1) + 1_001
+        let bytes = testBytes(size, seed: 12, compressible: true)
+        let pieces = stride(from: 0, to: size, by: pieceSize).map { Array(bytes[$0..<min(size, $0 + pieceSize)]) }
+        #expect(pieces.count == pieceCount)
+        for cutOff in [false, true] {
+            let source = ArraySource([], pieces: pieces)
+            let destination = try Destination(directory.filePath("out-\(cutOff)"))
+            defer { destination.close() }
+            var options = ExtractionSettings()
+            options.writers = 4
+            let progress = ExtractionProgress(expectedEntries: 1, expectedBytes: size)
+            options.progress = progress
+            let run = { () async throws(ExtractionError<DiskError, DecodingFailure>) -> ExtractionReport<DecodingFailure> in
+                try await Extraction.run(into: destination, source: source, settings: options) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                    let file = try await withPathAsync("streamed") { path async throws(DiskError) in
+                        try await planner.beginStreamedFile(path, metadata: EntryMetadata(mode: 0o640))
+                    }
+                    #expect(!file.isCompressed)
+                    var offset = 0
+                    for index in pieces.indices {
+                        let isLast = index == pieces.count - 1
+                        if cutOff, isLast { throw .invalidMetadata("cut off") }
+                        try await planner.piece(-1 - index, of: file, at: offset, count: pieces[index].count, isLast: isLast)
+                        offset += pieces[index].count
+                    }
+                }
+            }
+            if cutOff {
+                await #expect(throws: ExtractionError<DiskError, DecodingFailure>.self) { _ = try await run() }
+                #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path("out-true").path).isEmpty)
+                #expect(source.releaseCount == pieces.count - 1 + source.retainCount)
+                continue
+            }
+            let report = try await run()
+            #expect(source.releaseCount == pieces.count + source.retainCount)
+            #expect(report.files == 1)
+            #expect(progress.bytes == size && progress.entries == 1)
+            let item = try readItem(at: directory.path("out-false/streamed"))
+            #expect(item.contents == bytes)
+            #expect(item.mode == 0o640)
+            #expect(decmpfsType(directory.path("out-false/streamed")) == nil)
+        }
+    }
+
     /// With failures recorded instead of stopping: the rest is extracted, failures listed by tag, contents released.
     @Test func recordsFailuresAndGoesOn() async throws {
         let directory = try TemporaryDirectory()

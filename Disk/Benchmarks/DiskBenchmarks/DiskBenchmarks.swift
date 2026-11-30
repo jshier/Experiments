@@ -35,6 +35,7 @@ func measure(_ benchmark: Benchmark, _ name: String, _ body: (FilePath) async th
 enum Trees {
     static let small2k = Lazy { Tree.smallFiles(2_000) }
     static let small20k = Lazy { Tree.smallFiles(20_000) }
+    static let nonASCII2k = Lazy { Tree.nonASCIINames(2_000) }
     static let compressible = Lazy { Tree.compressible(2_000) }
     static let attributes = Lazy { Tree.withAttributes(2_000) }
     static let hardLinks = Lazy { Tree.hardLinks(2_000) }
@@ -186,6 +187,12 @@ let benchmarks: @Sendable () -> Void = {
             register("Single writer: 2,000 small files, progress", tree: Trees.small2k, iterations: 3, options: single)
         }
     }
+    // Names that aren't ASCII: each path's claim is folded through Core Foundation, which allocates (documented, and
+    // held to its own threshold so it can't grow unseen). Against "Single writer: 2,000 small files".
+    var nonASCII = ExtractionSettings()
+    nonASCII.writers = 1
+    nonASCII.fileSystemWidth = 1
+    register("Non-ASCII-names-2000-small-files", tree: Trees.nonASCII2k, iterations: 3, options: nonASCII)
 
     // MARK: Probes: raw calls, before choosing
 

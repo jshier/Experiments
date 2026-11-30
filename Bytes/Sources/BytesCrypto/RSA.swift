@@ -1,7 +1,8 @@
 public import Bytes
 
 // RSA public keys and PKCS #1 v1.5 signature verification (RFC 8017, 8.2.2 and 9.2), in Swift: what Apple's `.xip`
-// archives and older certificate chains (Apple Root CA, the Software Update CA) are signed with.
+// archives and older certificate chains (Apple Root CA, the Software Update CA) are signed with. RSASSA-PSS, which shares
+// the arithmetic, is in RSAPSS.swift.
 //
 // Verification computes s^e mod n with Montgomery multiplication on 64-bit limbs, by product scanning (a column of
 // a·b + q·n at a time, in an accumulator of three limbs), with a dedicated squaring, specialized for 16, 24, 32, 48, and
@@ -26,13 +27,16 @@ public import Bytes
 /// Moduli of 1024 to 4096 bits, and public exponents that are odd, at least 3, and fit 64 bits (65537 nearly always).
 /// 1024-bit keys and SHA-1 are accepted for verifying old signatures, but are weak: 1024-bit moduli are within reach
 /// of factoring, and SHA-1 collisions are practical. Verification allocates nothing and isn't constant-time (it
-/// handles only public values). Signing, encryption, and RSA-PSS aren't implemented. Certificates signed with RSA
-/// verify through ``X509Certificate/isSigned(by:)``.
+/// handles only public values). RSASSA-PSS verification is ``RSA/PublicKey/isValidPSSSignature(_:digest:parameters:)``
+/// (certificates signed with it verify through ``X509Certificate/isSigned(by:)``, as RSA PKCS #1 v1.5 ones do); signing
+/// and encryption aren't implemented.
 public enum RSA {
     /// The hash a PKCS #1 v1.5 signature's digest was made with: the DigestInfo the signature encodes.
     public enum DigestAlgorithm: Sendable, Hashable, CaseIterable {
         /// SHA-1 (20 bytes). Weak: accept it only for existing signatures.
         case sha1
+        /// SHA-224 (28 bytes).
+        case sha224
         /// SHA-256 (32 bytes).
         case sha256
         /// SHA-384 (48 bytes).
@@ -44,22 +48,37 @@ public enum RSA {
         public var digestByteCount: Int {
             switch self {
             case .sha1: 20
+            case .sha224: 28
             case .sha256: 32
             case .sha384: 48
             case .sha512: 64
             }
         }
 
-        /// The algorithm of an X.509 signature algorithm identifier (`sha1WithRSAEncryption`, `sha256WithRSAEncryption`,
-        /// `sha384WithRSAEncryption`, `sha512WithRSAEncryption`), or nil for any other.
+        /// The algorithm of an X.509 signature algorithm identifier (`sha1WithRSAEncryption`, `sha224WithRSAEncryption`,
+        /// `sha256WithRSAEncryption`, `sha384WithRSAEncryption`, `sha512WithRSAEncryption`), or nil for any other.
         ///
         /// - Parameter signatureAlgorithm: The identifier, such as ``X509Certificate/signatureAlgorithm``.
         public init?(signatureAlgorithm: ASN1ObjectIdentifier) {
             switch signatureAlgorithm {
             case .sha1WithRSAEncryption: self = .sha1
+            case .sha224WithRSAEncryption: self = .sha224
             case .sha256WithRSAEncryption: self = .sha256
             case .sha384WithRSAEncryption: self = .sha384
             case .sha512WithRSAEncryption: self = .sha512
+            default: return nil
+            }
+        }
+
+        /// The hash of a hash algorithm identifier (`id-sha1`, `id-sha224`, `id-sha256`, `id-sha384`, `id-sha512`), as
+        /// RSASSA-PSS parameters name them; nil for any other.
+        package init?(hashIdentifier: ASN1ObjectIdentifier) {
+            switch hashIdentifier {
+            case .sha1: self = .sha1
+            case .sha224: self = .sha224
+            case .sha256: self = .sha256
+            case .sha384: self = .sha384
+            case .sha512: self = .sha512
             default: return nil
             }
         }
@@ -72,6 +91,10 @@ public enum RSA {
             switch self {
             case .sha1:
                 var hash = SHA1()
+                hash.update(message)
+                hash.finalize(into: &output)
+            case .sha224:
+                var hash = SHA224()
                 hash.update(message)
                 hash.finalize(into: &output)
             case .sha256:
@@ -96,6 +119,8 @@ public enum RSA {
             switch self {
             case .sha1:
                 ([0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14, 0, 0, 0, 0], 15)
+            case .sha224:
+                ([0x30, 0x2D, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04, 0x05, 0x00, 0x04, 0x1C], 19)
             case .sha256:
                 ([0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20], 19)
             case .sha384:
@@ -108,8 +133,9 @@ public enum RSA {
 
     /// An RSA public key (n, e): a modulus of 1024 to 4096 bits and an odd exponent from 3 to 2⁶⁴ − 1.
     ///
-    /// Making a key precomputes what verification needs (−n⁻¹ mod 2⁶⁴ and R² mod n, R = 2^(64·limbs)): about a third
-    /// of a verification's work.
+    /// Making a key precomputes only −n⁻¹ mod 2⁶⁴. Verification takes the signature into Montgomery form by long
+    /// division (`RSAModulus.toMontgomery`), so no key holds R² mod n: computing it when a key was made cost about a
+    /// third of a verification (BoringSSL computes it at a key's first verification and caches it).
     public struct PublicKey: Sendable, Equatable {
         /// The smallest modulus accepted, in bits.
         public static var minimumModulusBitCount: Int { 1024 }
@@ -118,8 +144,6 @@ public enum RSA {
 
         /// n, least significant limb first; limbs from `limbCount` on are 0.
         let modulus: InlineArray<64, UInt64>
-        /// R² mod n, R = 2^(64 · limbCount): a Montgomery product with it takes a value into Montgomery form.
-        let rSquared: InlineArray<64, UInt64>
         /// −n⁻¹ mod 2⁶⁴.
         let negativeInverse: UInt64
         /// The limbs the arithmetic runs on: 16, 24, 32, 48, or 64.
@@ -128,9 +152,29 @@ public enum RSA {
         public let publicExponent: UInt64
         /// The modulus' size in bits (its highest set bit's position plus one): 2048 for a 2048-bit key.
         public let modulusBitCount: Int
+        /// Whether the key came as `id-RSASSA-PSS` (RFC 4055, 1.2): then it verifies RSASSA-PSS signatures only.
+        package internal(set) var isPSSOnly = false
+        /// The RSASSA-PSS parameters an `id-RSASSA-PSS` key carried: then it verifies with those only.
+        package internal(set) var pssParameters: PSSParameters?
 
         /// The size of a signature (and of the modulus) in bytes.
         public var modulusByteCount: Int { (modulusBitCount &+ 7) &>> 3 }
+
+        /// The raw public operation s^e mod n, big-endian in ``modulusByteCount`` bytes, for s of that many bytes
+        /// and below n (else nil): what the tests check the arithmetic with.
+        package func publicOperation(_ signature: RawSpan) -> [UInt8]? {
+            guard signature.byteCount == modulusByteCount else { return nil }
+            var output = InlineArray<512, UInt8>(repeating: 0)
+            let raised = switch limbCount {
+            case 16: RSAModulus<16>.raised(signature, self, into: &output)
+            case 24: RSAModulus<24>.raised(signature, self, into: &output)
+            case 32: RSAModulus<32>.raised(signature, self, into: &output)
+            case 48: RSAModulus<48>.raised(signature, self, into: &output)
+            default: RSAModulus<64>.raised(signature, self, into: &output)
+            }
+            guard raised else { return nil }
+            return (0..<modulusByteCount).map { output[$0] }
+        }
 
         /// A key from its modulus and exponent, big-endian magnitudes (leading zeros allowed).
         ///
@@ -162,17 +206,8 @@ public enum RSA {
 
             let words: InlineArray<64, UInt64> = RSALimbs.read(bigEndian: n)
             let limbs = RSALimbs.arithmeticLimbCount(forBits: bits)
-            let inverse = RSALimbs.negativeInverse(words[0])
-            let rSquared: InlineArray<64, UInt64> = switch limbs {
-            case 16: RSAModulus<16>.rSquared(words, inverse, bits: bits)
-            case 24: RSAModulus<24>.rSquared(words, inverse, bits: bits)
-            case 32: RSAModulus<32>.rSquared(words, inverse, bits: bits)
-            case 48: RSAModulus<48>.rSquared(words, inverse, bits: bits)
-            default: RSAModulus<64>.rSquared(words, inverse, bits: bits)
-            }
             self.modulus = words
-            self.rSquared = rSquared
-            negativeInverse = inverse
+            negativeInverse = RSALimbs.negativeInverse(words[0])
             limbCount = limbs
             self.publicExponent = exponent
             modulusBitCount = bits
@@ -196,8 +231,16 @@ public enum RSA {
                 return
             }
             var algorithm = try AlignedBytesReader(sequence.readASN1Contents(.sequence))
-            guard try ASN1ObjectIdentifier.rsaEncryption.matches(algorithm.readASN1Contents(.objectIdentifier)),
-                  try algorithm.readASN1Contents(.null).byteCount == 0 else { throw .invalidValue }
+            let identifier = try algorithm.readASN1Contents(.objectIdentifier)
+            var parameters: PSSParameters?
+            let isPSS = ASN1ObjectIdentifier.rsassaPSS.matches(identifier)
+            if isPSS {
+                // RFC 4055, 3.1: parameters absent (any PSS parameters), or RSASSA-PSS-params (only those).
+                if algorithm.remainingByteCount > 0 { parameters = try PSSParameters(der: algorithm.readASN1Contents(.sequence)) }
+            } else {
+                guard ASN1ObjectIdentifier.rsaEncryption.matches(identifier),
+                      try algorithm.readASN1Contents(.null).byteCount == 0 else { throw .invalidValue }
+            }
             try algorithm.expectASN1End()
             var key = try AlignedBytesReader(sequence.readASN1BitString())
             try sequence.expectASN1End()
@@ -207,6 +250,8 @@ public enum RSA {
             let e = try values.readASN1UnsignedInteger()
             try values.expectASN1End()
             try self.init(modulus: n, publicExponent: e)
+            isPSSOnly = isPSS
+            pssParameters = parameters
         }
 
         /// A key from PEM: a "PUBLIC KEY" block (SubjectPublicKeyInfo, as `openssl rsa -pubout` writes) or an "RSA
@@ -232,7 +277,8 @@ public enum RSA {
         /// - Throws: ``BytesError/invalidValue`` for another kind of key, and what ``init(derRepresentation:)``
         ///   throws.
         public init(certificate: borrowing X509Certificate) throws(BytesError) {
-            guard certificate.publicKeyAlgorithm == .rsaEncryption else { throw .invalidValue }
+            let algorithm = certificate.publicKeyAlgorithm
+            guard algorithm == .rsaEncryption || algorithm == .rsassaPSS else { throw .invalidValue }
             try self.init(derRepresentation: certificate.subjectPublicKeyInfo)
         }
 
@@ -281,9 +327,12 @@ public enum RSA {
             return PEM.encode(der.span.bytes, label: "PUBLIC KEY")
         }
 
-        /// Whether two keys have the same modulus and exponent.
+        /// Whether two keys have the same modulus and exponent, and the same restriction: an `id-RSASSA-PSS` key (and
+        /// its parameters) isn't equal to the same n and e as `rsaEncryption`, which verifies more (RFC 4055), so
+        /// pinning one by equality can't let the other through.
         public static func ==(a: Self, b: Self) -> Bool {
-            guard a.publicExponent == b.publicExponent, a.modulusBitCount == b.modulusBitCount else { return false }
+            guard a.publicExponent == b.publicExponent, a.modulusBitCount == b.modulusBitCount, a.isPSSOnly == b.isPSSOnly,
+                  a.pssParameters == b.pssParameters else { return false }
             for index in 0..<a.limbCount where a.modulus[index] != b.modulus[index] {
                 return false
             }
@@ -307,7 +356,8 @@ public enum RSA {
             let (prefix, prefixCount) = digestAlgorithm.digestInfoPrefix
             let digestCount = digestAlgorithm.digestByteCount
             let encodedCount = prefixCount &+ digestCount
-            guard digest.byteCount == digestCount, signature.byteCount == k, k >= encodedCount &+ 11 else { return false }
+            // An `id-RSASSA-PSS` key signs nothing else (RFC 4055, 1.2).
+            guard !isPSSOnly, digest.byteCount == digestCount, signature.byteCount == k, k >= encodedCount &+ 11 else { return false }
             // EM = 00 01 FF…FF 00 ‖ prefix ‖ digest, k bytes.
             var expected = InlineArray<512, UInt8>(repeating: 0xFF)
             expected[0] = 0
@@ -587,7 +637,9 @@ enum RSAModulus<let limbs: Int> {
     }
 
     /// Adds column `i` (below 2·limbs − 1) of a² to `column`'s t: twice the cross products aⱼaᵢ₋ⱼ (j < i − j), plus
-    /// a²ᵢ/₂ for even i.
+    /// a²ᵢ/₂ for even i. (One loop taking a cross product and two of the reduction's a pass, in three carry chains, was
+    /// slower: 7.7 instructions a product against 7, and the columns' own work, register moves for the column's state,
+    /// didn't shrink.)
     @inline(__always)
     static func addSquareColumn(_ a: UnsafePointer<UInt64>, _ i: Int, _ column: inout Column) {
         var cross = Column()
@@ -661,67 +713,155 @@ enum RSAModulus<let limbs: Int> {
         return unsafe accumulator
     }
 
-    /// R² mod n, for a modulus of `bits` bits (its first `limbs` limbs in `modulus`): what takes values into
-    /// Montgomery form.
-    static func rSquared(_ modulus: borrowing InlineArray<64, UInt64>, _ inverse: UInt64, bits: Int) -> InlineArray<64, UInt64> {
-        var words = InlineArray<64, UInt64>(repeating: 0)
-        // Unsafe: a workspace of six blocks of `limbs` limbs, for the closure only (the pointer doesn't escape it).
-        let result = unsafe withWorkspace(modulus) { workspace in
-            // Unsafe (throughout): blocks of the workspace, indices below `limbs`.
-            let n = unsafe UnsafePointer(workspace)
-            let x = unsafe workspace + limbs, y = unsafe workspace + 2 &* limbs, q = unsafe workspace + 5 &* limbs
-            // 2^(bits − 1) is below n (n is odd, its top bit bits − 1), so doubling mod n from it reaches
-            // 2^(64·limbs + limbs) mod n: the Montgomery form of 2^limbs. Six Montgomery squarings raise that to
-            // 2^(64·limbs) = R: R·R mod n, R's Montgomery form.
-            unsafe x[(bits &- 1) &>> 6] = 1 &<< UInt64((bits &- 1) & 63)
-            for _ in 0..<(64 &* limbs &- bits &+ 1 &+ limbs) {
+    /// x·R mod n in place, R = 2^(64·limbs), for x below n: Montgomery form by long division, x·2⁶⁴ mod n `limbs`
+    /// times, instead of a Montgomery product with R² mod n (which a key would have to compute when made, about a
+    /// third of a verification, or keep per key: BoringSSL computes it at the first verification and caches it).
+    /// Variable time: for public values (signatures) only.
+    ///
+    /// n is normalized (shifted left until its top limb's top bit is set, into `normalized`) and x with it, so each
+    /// step's quotient digit is estimated from the top two limbs by a 2-by-1 division with n's top limb's reciprocal
+    /// (Möller and Granlund, "Improved division by invariant integers", algorithm 4: arm64 has no 128-by-64 division),
+    /// refined with the third (Knuth's D3, which leaves it at most one too big), then x·2⁶⁴ − q·n′ in one pass, with n′
+    /// added back in the rare case it went negative. `x` and `normalized` are blocks of `limbs` limbs; n has `m`
+    /// significant limbs (at least 16), and limbs from m on stay 0.
+    @unsafe @inline(never)
+    static func toMontgomery(_ x: UnsafeMutablePointer<UInt64>, _ modulus: UnsafePointer<UInt64>, significant m: Int,
+                             normalized: UnsafeMutablePointer<UInt64>) {
+        // Unsafe (throughout): indices below m ≤ limbs, in blocks of `limbs` limbs.
+        let shift = UInt64(unsafe modulus[m &- 1].leadingZeroBitCount)
+        unsafe shiftLeft(modulus, into: normalized, m, by: shift)
+        unsafe shiftLeft(UnsafePointer(x), into: x, m, by: shift)
+        let d = unsafe normalized[m &- 1], d2 = unsafe normalized[m &- 2]
+        let reciprocal = d.dividingFullWidth((UInt64.max &- d, UInt64.max)).quotient
+        for _ in 0..<limbs {
+            // The dividend is x·2⁶⁴: its limbs from the top are x[m − 1], x[m − 2], x[m − 3].
+            let top = unsafe x[m &- 1], next = unsafe x[m &- 2], third = unsafe x[m &- 3]
+            var q: UInt64, r: UInt64, rOverflowed: Bool
+            if top == d {
+                // x < n′ allows top = d: q̂ = 2⁶⁴ − 1, r̂ = top·2⁶⁴ + next − q̂·d = next + d.
+                q = .max
+                (r, rOverflowed) = next.addingReportingOverflow(d)
+            } else {
+                (q, r) = divide(top, next, by: d, reciprocal: reciprocal)
+                rOverflowed = false
+            }
+            while !rOverflowed {
+                let (high, low) = q.multipliedFullWidth(by: d2)
+                guard high > r || (high == r && low > third) else { break }
+                q &-= 1
+                (r, rOverflowed) = r.addingReportingOverflow(d)
+            }
+            // x·2⁶⁴ − q·n′: the dividend's limb j is x[j − 1] (0 for j = 0), kept in `previous` before x[j] is
+            // overwritten.
+            var previous: UInt64 = 0, productCarry: UInt64 = 0, borrow: UInt64 = 0
+            for j in 0..<m {
+                let (high, low) = q.multipliedFullWidth(by: unsafe normalized[j])
+                let (product, carried) = low.addingReportingOverflow(productCarry)
+                productCarry = high &+ (carried ? 1 : 0)
+                let old = unsafe x[j]
+                unsafe (x[j], borrow) = subtractWithBorrow(previous, product, borrow)
+                previous = old
+            }
+            if subtractWithBorrow(previous, productCarry, borrow).borrow != 0 {
+                // q was one too big: n′ back.
                 var carry: UInt64 = 0
-                for index in 0..<limbs {
-                    let word = unsafe x[index]
-                    unsafe x[index] = word &<< 1 | carry
-                    carry = word &>> 63
+                for j in 0..<m {
+                    unsafe (x[j], carry) = addWithCarry(unsafe x[j], unsafe normalized[j], carry)
                 }
-                if unsafe carry != 0 || !isBelow(x, n) { unsafe subtract(x, n) }
             }
-            for _ in 0..<3 {
-                unsafe square(x, n, inverse, q, into: y)
-                unsafe square(y, n, inverse, q, into: x)
-            }
-            var value = Limbs(repeating: 0)
-            for index in 0..<limbs {
-                value[index] = unsafe x[index]
-            }
-            return value
         }
-        for index in 0..<limbs {
-            words[index] = result[index]
+        unsafe shiftRight(x, m, by: shift)
+    }
+
+    /// (high·2⁶⁴ + low) ÷ d and the remainder, for d with its top bit set and high < d, with d's reciprocal
+    /// ⌊(2¹²⁸ − 1)/d⌋ − 2⁶⁴ (Möller and Granlund's algorithm 4).
+    @inline(__always)
+    static func divide(_ high: UInt64, _ low: UInt64, by d: UInt64, reciprocal: UInt64) -> (quotient: UInt64, remainder: UInt64) {
+        let (productHigh, productLow) = reciprocal.multipliedFullWidth(by: high)
+        let (q0, carry) = productLow.addingReportingOverflow(low)
+        var q1 = productHigh &+ high &+ (carry ? 1 : 0) &+ 1
+        var r = low &- q1 &* d
+        if r > q0 {
+            q1 &-= 1
+            r &+= d
         }
-        return words
+        if r >= d {
+            q1 &+= 1
+            r &-= d
+        }
+        return (q1, r)
+    }
+
+    /// The first `count` limbs of `value` shifted left by `shift` (below 64) into `result`, which may be `value`
+    /// (written from the top down): bits shifted out of the top are dropped (the callers' values fit).
+    @unsafe @inline(__always)
+    static func shiftLeft(_ value: UnsafePointer<UInt64>, into result: UnsafeMutablePointer<UInt64>, _ count: Int, by shift: UInt64) {
+        // Unsafe (throughout): indices below `count`, within both blocks.
+        guard shift != 0 else {
+            if unsafe UnsafePointer(result) != value { unsafe result.update(from: value, count: count) }
+            return
+        }
+        var index = count &- 1
+        while index > 0 {
+            unsafe result[index] = unsafe value[index] &<< shift | value[index &- 1] &>> (64 &- shift)
+            index &-= 1
+        }
+        unsafe result[0] = unsafe value[0] &<< shift
+    }
+
+    /// The first `count` limbs of `value` shifted right by `shift` (below 64), in place.
+    @unsafe @inline(__always)
+    static func shiftRight(_ value: UnsafeMutablePointer<UInt64>, _ count: Int, by shift: UInt64) {
+        // Unsafe (throughout): indices below `count`.
+        guard shift != 0 else { return }
+        for index in 0..<(count &- 1) {
+            unsafe value[index] = unsafe value[index] &>> shift | value[index &+ 1] &<< (64 &- shift)
+        }
+        unsafe value[count &- 1] &>>= shift
     }
 
     /// Whether s^e mod n, for the signature s (big-endian, below n), equals `encoded` (big-endian, as long).
     @inline(never)
     static func verify(_ signature: RawSpan, _ encoded: RawSpan, _ key: borrowing RSA.PublicKey) -> Bool {
-        let s: Limbs = RSALimbs.read(bigEndian: signature)
         let expected: Limbs = RSALimbs.read(bigEndian: encoded)
-        let exponent = key.publicExponent, inverse = key.negativeInverse
-        var rSquared = Limbs(repeating: 0)
-        for index in 0..<limbs {
-            rSquared[index] = key.rSquared[index]
+        guard let result = raised(signature, key) else { return false }
+        for index in 0..<limbs where result[index] != expected[index] {
+            return false
         }
+        return true
+    }
+
+    /// s^e mod n written big-endian into the first ``RSA/PublicKey/modulusByteCount`` bytes of `output`: the encoded
+    /// message RSASSA-PSS checks; `false` if s isn't below n.
+    @inline(never)
+    static func raised(_ signature: RawSpan, _ key: borrowing RSA.PublicKey, into output: inout InlineArray<512, UInt8>) -> Bool {
+        guard let result = raised(signature, key) else { return false }
+        let count = key.modulusByteCount
+        for index in 0..<count {
+            let fromEnd = count &- 1 &- index
+            output[index] = UInt8(truncatingIfNeeded: result[fromEnd &>> 3] &>> UInt64((fromEnd & 7) &* 8))
+        }
+        return true
+    }
+
+    /// s^e mod n for the signature s (big-endian), or nil if s isn't below n.
+    @inline(__always)
+    static func raised(_ signature: RawSpan, _ key: borrowing RSA.PublicKey) -> Limbs? {
+        let s: Limbs = RSALimbs.read(bigEndian: signature)
+        let exponent = key.publicExponent, inverse = key.negativeInverse
+        let significant = (key.modulusBitCount &+ 63) &>> 6
         // Unsafe: a workspace of six blocks of `limbs` limbs, for the closure only (the pointer doesn't escape it).
-        let result: Limbs? = unsafe withWorkspace(key.modulus) { workspace in
+        return unsafe withWorkspace(key.modulus) { workspace in
             // Unsafe (throughout): blocks of the workspace, indices below `limbs`.
             let n = unsafe UnsafePointer(workspace)
             let base = unsafe workspace + limbs, x = unsafe workspace + 2 &* limbs, y = unsafe workspace + 3 &* limbs
             let factor = unsafe workspace + 4 &* limbs, q = unsafe workspace + 5 &* limbs
             for index in 0..<limbs {
-                unsafe x[index] = s[index]
-                unsafe factor[index] = rSquared[index]
+                unsafe base[index] = s[index]
             }
-            guard unsafe isBelow(x, n) else { return nil }
-            // sR (s·R²·R⁻¹), then (sR)^e = s^e·R, then s^e.
-            unsafe multiply(x, factor, n, inverse, q, into: base)
+            guard unsafe isBelow(base, n) else { return nil }
+            // sR (by division, `factor` holding the normalized n), then (sR)^e = s^e·R, then s^e.
+            unsafe toMontgomery(base, n, significant: significant, normalized: factor)
             let raised = unsafe power(base, exponent, n, inverse, q, x, y)
             unsafe reduce(raised, n, inverse, q, into: factor)
             var value = Limbs(repeating: 0)
@@ -730,10 +870,5 @@ enum RSAModulus<let limbs: Int> {
             }
             return value
         }
-        guard let result else { return false }
-        for index in 0..<limbs where result[index] != expected[index] {
-            return false
-        }
-        return true
     }
 }

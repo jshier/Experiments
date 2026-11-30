@@ -2,72 +2,58 @@ import BytesTestSupport
 import Disk
 import DiskTestSupport
 import Foundation
-import NativeAEA
+import NativeArchives
+import NativeZip
 import Nunarchiver
 import System
 import Testing
 
 /// The live expander on real archives (made here with `/usr/bin/zip`, `ditto`, and `aea`), in a temporary directory of
-/// each test's own: naming, the folder Archive Utility makes, passwords, and cancellation. (The publishing itself is
-/// Disk's `Destination.publishUnwrapped`, tested there; the comparison with Archive Utility's output, item by item, is
-/// in Disk/RESULTS.md.)
+/// each test's own: naming, the folder Archive Utility makes, passwords, and cancellation. (The expansion is
+/// NativeArchives' `ArchiveExpansion`, whose tests cover formats, folder names, and warnings; the publishing is Disk's
+/// `Destination.publishUnwrapped`, tested there; the comparison with Archive Utility's output, item by item, is in
+/// Disk/RESULTS.md.)
 @Suite struct ExpanderTests {
-    /// NativeAEA's `ArchiveKind` recognizes the formats (its tests cover every magic); here, the app's use of it and
-    /// the alerts' messages.
-    @Test func `a file's format is its first bytes', else its extension's`() async throws {
-        try await withTemporaryDirectory { directory in
-            func format(_ name: String, _ contents: String) throws -> ArchiveKind {
-                let file = directory.appending(path: name)
-                try Data(contents.utf8).write(to: file)
-                return try ArchiveKind.detect(FilePath(file.path))
-            }
-            let cases: [(name: String, contents: String, format: ArchiveKind)] = [
-                // The contents win over a wrong extension, and need none.
-                ("Renamed.xip", "PK\u{3}\u{4}....", .zip),
-                ("NoExtension", "AEA1....", .appleEncryptedArchive),
-                // Unrecognized contents (here, none; a file shorter than any magic): the extension, in any case.
-                ("Empty.zip", "", .zip),
-                ("Short.AEA", "AE", .appleEncryptedArchive),
-                ("Old.yaa", "....", .appleArchive),
-                ("Other.aar", "....", .appleArchive),
-                ("Xcode.XIP", "....", .xip),
-            ]
-            for (name, contents, expected) in cases {
-                let detected = try format(name, contents)
-                #expect(detected == expected, "\(name)")
-            }
-
-            // Neither says: a failure naming the file.
-            let failure = #expect(throws: ExpansionError.self) { _ = try format("Notes.pdf", "%PDF-1.7") }
-            #expect(failure?.description == "“Notes.pdf” isn’t a ZIP, Apple Archive, Apple Encrypted Archive, or XIP archive.")
-            // A file that can't be read: the call and the system's reason.
-            let missing = #expect(throws: ExpansionError.self) {
-                _ = try ArchiveKind.detect(FilePath(directory.appending(path: "Missing.zip").path))
-            }
-            #expect(missing?.description == "open “Missing.zip”: No such file or directory")
-        }
-    }
-
     /// A file that's no archive fails with a message for the alert, and leaves nothing beside it.
     @Test func `a file that's no archive fails and leaves nothing`() async throws {
         try await withTemporaryDirectory { directory in
             let file = directory.appending(path: "Notes.txt")
             try Data("just text\n".utf8).write(to: file)
-            let expander = LiveArchiveExpander()
+            let expander = LiveArchiveExpander(journal: nil)
             let id = UUID()
             #expect(expander.progress(of: id) == nil)
             let outcome = await expander.expand(file, id: id, credentials: ArchiveCredentials())
-            #expect(outcome == .failed("“Notes.txt” isn’t a ZIP, Apple Archive, Apple Encrypted Archive, or XIP archive."))
+            #expect(outcome == .failed("“Notes.txt” isn’t an archive or a compressed file."))
             #expect(expander.progress(of: id) == nil)
             #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["Notes.txt"])
         }
     }
 
-    @Test func `folders are named after the archive without its extension`() {
-        #expect(Expander.folderName(for: "/a/Photos.zip") == "Photos")
-        #expect(Expander.folderName(for: "/a/Xcode_27.3_beta.xip") == "Xcode_27.3_beta")
-        #expect(Expander.folderName(for: "/a/backup.tar.zip") == "backup.tar")
-        #expect(Expander.folderName(for: "/a/README") == "README")
+    /// A single compressed file expands to one file beside it, named for it (`gzip`'s own output here).
+    @Test func `a compressed file expands to the file it holds`() async throws {
+        try await withTemporaryDirectory { directory in
+            let text = Data(String(repeating: "compressed text\n", count: 5_000).utf8)
+            try text.write(to: directory.appending(path: "notes.txt"))
+            try ExternalTool.run("/usr/bin/gzip", [directory.appending(path: "notes.txt").path])
+            let outcome = await LiveArchiveExpander(journal: nil).expand(directory.appending(path: "notes.txt.gz"), id: UUID(), credentials: ArchiveCredentials())
+            #expect(outcome == .expanded(directory.appending(path: "notes.txt")))
+            #expect(try Data(contentsOf: directory.appending(path: "notes.txt")) == text)
+        }
+    }
+
+    /// A compressed tar expands as the tree it holds (one top-level folder moved out), not as a `.tar` file.
+    @Test func `a compressed tar expands as its tree`() async throws {
+        try await withTemporaryDirectory { directory in
+            let source = directory.appending(path: "source/Project")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("hello\n".utf8).write(to: source.appending(path: "hello.txt"))
+            let archive = directory.appending(path: "Project.tgz")
+            try ExternalTool.run("/usr/bin/tar", ["-c", "-z", "-f", archive.path, "Project"], in: directory.appending(path: "source"))
+            try FileManager.default.removeItem(at: directory.appending(path: "source"))
+            let outcome = await LiveArchiveExpander(journal: nil).expand(archive, id: UUID(), credentials: ArchiveCredentials())
+            #expect(outcome == .expanded(directory.appending(path: "Project")))
+            #expect(try Data(contentsOf: directory.appending(path: "Project/hello.txt")) == Data("hello\n".utf8))
+        }
     }
 
     @Test func `one top-level item is moved out, uniquely named, and the archive stays`() async throws {
@@ -80,12 +66,42 @@ import Testing
             try FileManager.default.removeItem(at: directory.appending(path: "source"))
 
             for expected in ["Project", "Project 2", "Project 3"] {
-                let outcome = await LiveArchiveExpander().expand(archive, id: UUID(), credentials: ArchiveCredentials())
+                let outcome = await LiveArchiveExpander(journal: nil).expand(archive, id: UUID(), credentials: ArchiveCredentials())
                 #expect(outcome == .expanded(directory.appending(path: expected)))
             }
             let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
             #expect(names == ["Archive.zip", "Project", "Project 2", "Project 3"])
             #expect(try Data(contentsOf: directory.appending(path: "Project 3/hello.txt")) == Data("hello\n".utf8))
+        }
+    }
+
+    /// On a USB drive's volume (exFAT: no hard links, every item with an AppleDouble `._` file): an Apple Archive with
+    /// a hard link expands, its one top-level item moved out past its `._` file, the link a copy (logged, no
+    /// warning: nothing the user relies on changes), everything quarantined.
+    @Test(.timeLimit(.minutes(1))) func `an archive expands onto exFAT`() async throws {
+        try await withTemporaryDirectory { directory in
+            let source = directory.appending(path: "source/Project")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("hello\n".utf8).write(to: source.appending(path: "hello.txt"))
+            #expect(link(source.appending(path: "hello.txt").path, source.appending(path: "again.txt").path) == 0)
+            let volume = try TestVolume(.exFAT, in: directory)
+            defer { volume.remove() }
+            let archive = volume.path("Archive.aar")
+            try ExternalTool.run("/usr/bin/aa", ["archive", "-d", directory.appending(path: "source").path, "-o", archive.path])
+            let quarantine = Array("0081;673e3000;Safari;11111111-2222-3333-4444-555555555555".utf8)
+            // Unsafe: `setxattr` reads through a pointer. Safe: the array's own storage, with its own count.
+            #expect(setxattr(archive.path, "com.apple.quarantine", quarantine, quarantine.count, 0, 0) == 0)
+
+            let outcome = await LiveArchiveExpander(journal: nil).expand(archive, id: UUID(), credentials: ArchiveCredentials())
+            #expect(outcome == .expanded(volume.path("Project")))
+            for name in ["hello.txt", "again.txt"] {
+                let item = try readItem(at: volume.path("Project/\(name)"), including: [.contents, .attributes])
+                #expect(item.contents == Array("hello\n".utf8), "\(name)")
+                #expect(item.attributes?["com.apple.quarantine"] == quarantine, "\(name)")
+            }
+            // No staging directory left behind (nor its `._` file).
+            let names = try FileManager.default.contentsOfDirectory(atPath: volume.url.path).filter { $0.contains(".partial-") || $0.contains(".discarded-") }
+            #expect(names.isEmpty, "\(names)")
         }
     }
 
@@ -110,7 +126,7 @@ import Testing
             #expect(setxattr(archive.path, "com.apple.quarantine", quarantine, quarantine.count, 0, 0) == 0)
 
             for expected in ["Archive", "Archive 2"] {
-                let outcome = await LiveArchiveExpander().expand(archive, id: UUID(), credentials: ArchiveCredentials())
+                let outcome = await LiveArchiveExpander(journal: nil).expand(archive, id: UUID(), credentials: ArchiveCredentials())
                 let folder = directory.appending(path: expected)
                 #expect(outcome == .expanded(folder))
                 let item = try readItem(at: folder, including: .attributes)
@@ -128,6 +144,25 @@ import Testing
         }
     }
 
+    /// Traditional encryption checks a password against one byte: about 1 wrong password in 256 passes and decrypts
+    /// garbage, which fails the entry's decoding or CRC. That asks for the password again too (it was a flaky 1-in-256
+    /// failure of the test below).
+    @Test func `a wrong password that passes the check byte asks again`() async throws {
+        try await withTemporaryDirectory { directory in
+            let source = directory.appending(path: "source")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data(String(repeating: "secret text\n", count: 200).utf8).write(to: source.appending(path: "secret.txt"))
+            let archive = directory.appending(path: "Secret.zip")
+            try ExternalTool.run("/usr/bin/zip", ["-q", "-P", "sesame", archive.path, "secret.txt"], in: source)
+            try FileManager.default.removeItem(at: source)
+            let zip = try ZipArchive(url: archive)
+            let entry = try #require(zip.entries.first)
+            let wrong = try #require((0..<100_000).lazy.map { "guess\($0)" }.first { zip.passwordMatches($0, for: entry) })
+            let outcome = await LiveArchiveExpander(journal: nil).expand(archive, id: UUID(), credentials: ArchiveCredentials(values: [.password: wrong]))
+            #expect(outcome == .needsCredential(CredentialRequest(kind: .password, isRetry: true)), "\(wrong)")
+        }
+    }
+
     @Test func `an encrypted zip asks for its password, and again for a wrong one`() async throws {
         try await withTemporaryDirectory { directory in
             let source = directory.appending(path: "source")
@@ -136,7 +171,7 @@ import Testing
             let archive = directory.appending(path: "Secret.zip")
             try ExternalTool.run("/usr/bin/zip", ["-q", "-P", "sesame", archive.path, "secret.txt"], in: source)
             try FileManager.default.removeItem(at: source)
-            let expander = LiveArchiveExpander()
+            let expander = LiveArchiveExpander(journal: nil)
 
             #expect(await expander.expand(archive, id: UUID(), credentials: ArchiveCredentials()) == .needsCredential(CredentialRequest(kind: .password)))
             let wrong = ArchiveCredentials(values: [.password: "guess"])
@@ -160,7 +195,7 @@ import Testing
             let plain = directory.appending(path: "plain.aar")
             try ExternalTool.run("/usr/bin/aa", ["archive", "-d", source.path, "-o", plain.path, "-include-path", "file.txt"])
             try FileManager.default.removeItem(at: source)
-            let expander = LiveArchiveExpander()
+            let expander = LiveArchiveExpander(journal: nil)
             let expanded = directory.appending(path: "file.txt")
             func expand(_ archive: URL, _ values: [CredentialKind: String]) async -> ExpansionOutcome {
                 await expander.expand(archive, id: UUID(), credentials: ArchiveCredentials(values: values))
@@ -226,7 +261,7 @@ import Testing
             try ExternalTool.run("/usr/bin/zip", ["-q", "-r", "-1", archive.path, "."], in: source)
             try FileManager.default.removeItem(at: source)
 
-            let expander = LiveArchiveExpander()
+            let expander = LiveArchiveExpander(journal: nil)
             let id = UUID()
             let expansion = Task { await expander.expand(archive, id: id, credentials: ArchiveCredentials()) }
             // Once it's writing: cancel.
@@ -244,7 +279,17 @@ import Testing
             // already has a fraction: the row's bar is determinate from then.
             #expect(atCancel.barFraction != nil, "no fraction with \(entriesAtCancel) entries written")
             #expect(outcome == .cancelled)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["Many.zip"])
+            // Nothing visible is left at once: what was staged is set aside under a hidden `.discarded-` name and
+            // removed in the background (Disk's `Destination.discard()`), gone soon after.
+            let left = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            #expect(left.filter { !$0.hasPrefix(".") } == ["Many.zip"])
+            #expect(left.allSatisfy { $0 == "Many.zip" || $0.hasPrefix(".Many.discarded-") }, "\(left)")
+            var remaining = left
+            for _ in 0..<500 where remaining != ["Many.zip"] {
+                try await Task.sleep(for: .milliseconds(10))
+                remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            }
+            #expect(remaining == ["Many.zip"])
             #expect(expander.progress(of: id) == nil)
         }
     }

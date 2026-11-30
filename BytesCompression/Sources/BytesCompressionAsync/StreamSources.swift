@@ -1,0 +1,136 @@
+public import BytesCompression
+
+// Choosing a compressed stream's source: in parallel where its units decode independently and fit the budget, in
+// order (`StreamBlockSource`) otherwise.
+
+extension ParallelStreamSource {
+    /// The bytes a decoder may take when the client gives no budget: as NativeAEA's default, 1 GiB.
+    static var defaultBudget: Int { 1 << 30 }
+
+    /// The largest unit decoded into a slot: larger `.xz` blocks and `.zst` frames decode in order.
+    static var maximumUnitSize: Int { 128 << 20 }
+
+    /// Slots beyond one per decoder: how far decoding may run ahead of the unit being handed out.
+    static var extraSlots: Int { 2 }
+
+    /// A source for the compressed stream `file` of the stage's input: a ``ParallelStreamSource`` when its units decode
+    /// independently (a multi-block `.xz` file, a `.zst` file of several frames, a `.bz2` file of 1 MiB or more) and at
+    /// least two decoders fit the budget, a ``StreamBlockSource`` otherwise. Both hand out the same blocks, in the same
+    /// pool sizing, with the same contract.
+    ///
+    /// Reads a little of the stream through the stage first: an `.xz` file's indexes (from its end), a `.zst` file's
+    /// first two frames' headers and block headers, a `.bz2` file's header. Anything irregular (an index that doesn't
+    /// check out, a frame that doesn't walk, a read that fails) chooses the source decoding in order, which then reports
+    /// it as it always has.
+    ///
+    /// - Parameters:
+    ///   - stage: Reads the compressed stream (``BlockReadingStage/read(at:into:)``) from its input.
+    ///   - format: The stream's format (`DecompressionFormat(detecting:)`'s, or a container's).
+    ///   - file: The compressed stream's bytes in the stage's input.
+    ///   - blockSize: The decoded bytes per block (the walkers' segment size).
+    ///   - decoders: Decoder tasks at most (the processors to use).
+    ///   - extraBuffers: How far decoding may run ahead of the consumer, in blocks.
+    ///   - heldBuffers: What the consumer's side holds beyond decoding (writers' references).
+    ///   - consumerBuffers: What the consumer holds while it waits for its next block.
+    ///   - carryCapacity: The room before each block for what the consumer carries into it.
+    ///   - budget: Bytes for the pool and the decoders' slots, read buffers, and state, or `nil` for 1 GiB: decoders
+    ///     come down to fit (to the source decoding in order, below two).
+    public static func make(
+        stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, extraBuffers: Int, heldBuffers: Int = 0,
+        consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
+    ) -> any StreamingBlockSource<Stage.Failure> {
+        if let source = parallel(
+            stage: stage, format: format, file: file, blockSize: blockSize, decoders: decoders, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
+            consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
+        ) {
+            return source
+        }
+        return StreamBlockSource(
+            stage: stage, format: format, file: file, blockSize: blockSize, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
+            consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
+        )
+    }
+
+    /// ``make(stage:format:file:blockSize:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s
+    /// parallel source, or `nil` where it chooses the one decoding in order; with `smallUnits`, also for streams it
+    /// leaves in order only because they're small (`.bz2` files under 1 MiB, `.xz` blocks under 64 KiB): for tests.
+    package static func parallel(
+        stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, extraBuffers: Int, heldBuffers: Int = 0,
+        consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil, smallUnits: Bool = false
+    ) -> ParallelStreamSource? {
+        guard decoders >= 2, !file.isEmpty, let shape = shape(of: stage, format: format, file: file, smallUnits: smallUnits) else { return nil }
+        let sizing = BlockBufferPool.sizing(
+            blockCapacity: blockSize, carryCapacity: carryCapacity, decoders: 1, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
+            consumerBuffers: consumerBuffers, budget: budget
+        )
+        let room = (budget ?? defaultBudget) - sizing.byteCount - extraSlots * shape.slotCapacity
+        let perDecoder = shape.slotCapacity + shape.readCapacity + shape.stateSize
+        let count = min(decoders, shape.units, max(0, room) / perDecoder)
+        guard count >= 2 else { return nil }
+        return ParallelStreamSource(
+            stage: stage, file: file, plan: shape.plan, sizing: sizing, blockSize: blockSize, decoders: count, slotCount: count + extraSlots,
+            slotCapacity: shape.slotCapacity, readCapacity: shape.readCapacity
+        )
+    }
+
+    /// What the stream's units are, if it has independent ones: the plan, how many (`Int.max` while unknown), and the
+    /// memory each decoder takes.
+    struct Shape {
+        var plan: Plan
+        var units: Int
+        var slotCapacity: Int
+        var readCapacity: Int
+        /// A decoder's own state: its codec's tables and workspace.
+        var stateSize: Int
+    }
+
+    static func shape(of stage: Stage, format: DecompressionFormat, file: Range<Int>, smallUnits: Bool) -> Shape? {
+        // Reads for the analysis (a few, or a few thousand 3-byte block headers for Zstandard): an array reused.
+        let read: (Int, Int, inout [UInt8]) -> Bool = { offset, count, buffer in
+            guard offset >= 0, count >= 0, count <= file.count - offset else { return false }
+            if buffer.count != count { buffer = [UInt8](repeating: 0, count: count) }
+            return buffer.withUnsafeMutableBytes { raw in
+                do throws(Stage.Failure) {
+                    // Unsafe: the array's `count` bytes, valid for the closure.
+                    try unsafe stage.read(at: file.lowerBound + offset, into: raw)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+        }
+        switch format {
+        case .xz:
+            guard let blocks = XZBlockIndex.locate(fileSize: file.count, read: read), blocks.count >= 2 else { return nil }
+            var largest = 0, stored = 0, total = 0
+            for block in blocks {
+                largest = max(largest, block.uncompressedSize)
+                stored = max(stored, block.storedSize)
+                total += block.uncompressedSize
+            }
+            // Small blocks cost more in handing them round than they gain.
+            guard largest <= maximumUnitSize, smallUnits || total / blocks.count >= 64 << 10 else { return nil }
+            return Shape(plan: .xz(blocks), units: blocks.count, slotCapacity: max(largest, 1), readCapacity: stored + 64, stateSize: 64 << 10)
+        case let .zstd(maximumWindowSize, sizeHint):
+            guard let frames = ZstdFrameIndex.locate(
+                fileSize: file.count, maximumFrameSize: maximumUnitSize, maximumWindowSize: maximumWindowSize, stoppingAfter: 2, read: read
+            ), frames.count >= 2 else { return nil }
+            // Room for frames up to twice the first ones' size (larger ones decode in order, through one decoder);
+            // compressed frames at most a little larger than what they decode to. (Sizing from every frame would walk
+            // the whole file, a read per block, before decoding starts; files of frames are mostly one size.)
+            let largest = frames.map(\.decodedBound).max() ?? 0
+            let slot = min(maximumUnitSize, max(1 << 20, (largest * 2 + 0xFFFF) & ~0xFFFF))
+            return Shape(plan: .zstd(maximumWindowSize: maximumWindowSize, sizeHint: sizeHint), units: .max, slotCapacity: slot, readCapacity: slot + slot / 64 + (64 << 10), stateSize: 1 << 20)
+        case .bzip2:
+            var header: [UInt8] = []
+            // A file large enough for several blocks, starting with a stream's header.
+            guard smallUnits || file.count >= 1 << 20, read(0, min(4, file.count), &header), header.count == 4, header[0] == 0x42, header[1] == 0x5A, header[2] == 0x68, header[3] >= 0x31,
+                  header[3] <= 0x39
+            else { return nil }
+            // Slots for most blocks' bytes as handed out (a `-9` block's 900,000 bytes, a few times over through runs).
+            return Shape(plan: .bzip2, units: .max, slotCapacity: 4 << 20, readCapacity: bzip2Reach, stateSize: 8 << 20)
+        default:
+            return nil
+        }
+    }
+}

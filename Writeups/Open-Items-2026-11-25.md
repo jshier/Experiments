@@ -85,19 +85,18 @@ That gap is a new item (13a below).
    from 1 KB up; CRC-32 −11%, level with libdeflate. Departure: scalar `crc32x` streams beside the fold not built
    (in-cache only, never a bottleneck).
 
+Survey bugs 1–3 and its volume matrix. **Extraction onto exFAT and FAT** (2026-11-27, Disk/RESULTS.md; plan,
+review, and outcome in `Extraction-Volumes-Plan-2026-11-27.md`). Hard links the volume refuses are copies; links and
+FIFOs it can't hold, flags it refuses, and items it can't quarantine are counted (`VolumeShortfalls`), printed by the
+CLIs, and the user's concerns shown by the app. Also fixed: publishing (no exclusive rename there), `.xip` and other
+compressed files (written plain), and unwrapping past AppleDouble `._` files. Open: `ENOSPC`, colliding names.
+
 ## Performance: Bytes
 
-3. **[H] Block loads are checked one by one.** `byteBlock(at:)` has one precondition, but `ByteBlock(loading:)`
-   (`ByteBlock.swift:52–56`) does four checked loads; the survey found they don't fold in loops. The same holds for
-   `containsByte`, `firstByteOffset(where:)`, and `bytesEqual` (`ByteScan.swift:191,249,287`), SHA-1/256/512
-   (`SHA.swift:214,384,538`), and GHASH (`AESGCM.swift:501`).
-4. **[H] `ByteLanes.matching(_:)` is still SWAR** (`ByteScan.swift:35–36`). One `cmeq` would do instead; a 64-byte
-   mask would go from 38 to 25 instructions.
-5. **[M–L] `firstByteOffset(of:)` and `lastByteOffset(of:)` test candidates a lane at a time**
-   (`BytesReader.swift:1396,1426`). That is about 100 instructions a block, where walking a mask costs about 9 a
-   candidate.
-6. **[H–M] BytesAsync shadows the SDK's noncopyable `Continuation`** (SE-0528; `Waiting.swift:15,31`). It also has two
-   `[Element?]` rings that index with `%` (`WaiterQueue`, `AsyncQueue`).
+3. ~~**[H] Block loads are checked one by one.**~~ (done, above).
+4. ~~**[H] `ByteLanes.matching(_:)` is still SWAR.**~~ (done, above).
+5. ~~**[M–L] `firstByteOffset(of:)` and `lastByteOffset(of:)` test candidates a lane at a time.**~~ (done, above).
+6. ~~**[H–M] BytesAsync shadows the SDK's noncopyable `Continuation`.**~~ (done, above).
 7. ~~**[M] AES-CTR and stitched AES-GCM run 8 blocks in flight.**~~ (done, above: CTR only; GCM measured and left).
 8. ~~**[L] `AsyncByteTransform.transform(_:appending:)` zero-fills every round.**~~ (done, above).
 9. ~~Not tried, from RESULTS.~~ (done, above; the `crc32x` hybrid left out).
@@ -117,29 +116,27 @@ That gap is a new item (13a below).
 
 ## API: Bytes
 
-16. **`ByteMatches` is high-bit only** (`ByteScan.swift:49,55`). Missing: full lanes, an initializer from `SIMDMask`,
-    and `matching(lessThan:)`/`matching(atLeast:)`.
-17. **A public typed block view** (`RawSpan.blocks<let n>()` or `ByteBlock(InlineArray<64, UInt8>)`), with
-    `WordReads` moved down from BytesCompression. This goes with item 3.
+16. ~~**`ByteMatches` is high-bit only.**~~ (done, above).
+17. ~~**A public typed block view.**~~ (done, above).
 18. ~~**`ByteBuffer` gaps.**~~ (done, above).
 19. ~~**The sync/async `withLentBytes` name clash.**~~ (done, above).
 20. ~~**`RawStorage` vends pointers only.**~~ (done, above).
 21. ~~**Missing helpers.**~~ (done, above).
-22. **Scoped resources:** `AsyncLimiter.withPermit`, a `~Copyable` lease from `AsyncIndexPool`, a closable pool in
-    BytesAsync.
+22. ~~**Scoped resources.**~~ (done, above).
 23. ~~**Small cleanups.**~~ (done, above).
 
 ## API: BytesCompression
 
 24. ~~**Format detection and gzip headers.**~~ (done, above).
 25. ~~**`Compressor` gaps.**~~ (done, above).
-26. **`BlockBufferPool` hands out `Int` indices** with manual `retain`/`release` (`BlockBufferPool.swift:307,313`).
-    The proposal is a `~Copyable` lease.
+26. ~~**`BlockBufferPool` hands out `Int` indices.**~~ (done, above).
 27. ~~**Error vocabulary.**~~ (done, above).
 28. **Smaller items:**
-    - `ParallelDeflateDecoder.decompressAllConcurrently` is `package`.
+    - ~~`ParallelDeflateDecoder.decompressAllConcurrently` is `package`.~~ (correct as is: no caller outside the
+      package; 2026-11-28.)
     - No streaming `ParallelBrotliEncoder`.
-    - `XZCursor.integer()` should use Bytes' LEB128.
+    - ~~`XZCursor.integer()` should use Bytes' LEB128.~~ (done 2026-11-28: `XZCursor` reads through an
+      `AlignedBytesReader`.)
     - The `Deflate.swift:49` doc says "0 through 12".
     - No DocC catalogs for BytesCompression or BytesCrypto.
 
@@ -153,8 +150,10 @@ That gap is a new item (13a below).
 
 ## Macros
 
-30. **Generated code uses `@inline(__always)`, not `@inline(always)`.** Measure on the ZIP and AEA records.
-31. **Expansions, ranked:**
+30. ~~**Generated code uses `@inline(__always)`, not `@inline(always)`.**~~ (done 2026-11-28: `@inline(always)`, and
+    Bytes' record wrappers too; Writeups/Macros-Plan-2026-11-28.md.)
+31. **Expansions, ranked** (2026-11-28: `@Magic` and ASCII octal/hex fields done; trailing spans, validation with the
+    client's errors, and merged magics measured or traced and not built; the rest left, below; see the plan):
     - One-of magics merged into one compare.
     - Trailing `RawSpan` fields.
     - `validate()` with the client's errors.
@@ -165,19 +164,40 @@ That gap is a new item (13a below).
 
 ## BytesCrypto
 
-32. **An `AEAD` protocol** (`TLSRecord.swift:38`, `HPKE.swift:46`).
-33. **An X.509 chain validator**, and `bytesEqual` in place of `X509Certificate.swift:163`'s byte loop.
-34. **Missing primitives:** X25519, Ed25519, RSA-PSS, ECDSA signing, SHA-3.
-35. **Secrets and serializers:** secret wiping (only scrypt wipes) and fixed-size key serializers.
+32. ~~**An `AEAD` protocol**~~ (done 2026-11-28: `AEAD.swift`, Codecs-Crypto-Plan phase 2).
+33. **An X.509 chain validator** (`bytesEqual` in place of the byte loop: done 2026-11-28).
+34. **Missing primitives:** X25519, Ed25519, SHA-3 (RSA-PSS verification, ECDSA signing, and SHA-224 done
+    2026-11-28, Codecs-Crypto-Plan phase 3).
+35. ~~**Secrets and serializers**~~ (done 2026-11-28: `SecretBytes`, `secureZero`, fixed-size key and signature forms;
+    Codecs-Crypto-Plan phase 2).
 36. **The C shims to `Builtin.int_aarch64_*`.**
+41. ~~**[M–H] P-256 signing and key generation by a precomputed generator table**~~ (done 2026-11-28: a signed 7-bit
+    comb, 37 windows × 64 entries scanned with NEON masks; signing 168 → 21 µs against BoringSSL's 16, key generation
+    12 µs against 11; CryptoComparison/RESULTS.md, phase 3 and the final run). What's left is the field product
+    (C against BoringSSL's assembly).
+
+## Allocations and system calls (left from the 2026-11-28 surveys)
+
+The fixes that cost nothing are done (Disk/RESULTS.md and BytesCompression/RESULTS.md, "allocations and system
+calls"). Left, each new concurrency, unsafe code, or API, so each needs a review:
+
+37. **[L–M] Disk writers made on demand**: about 6 mallocs a writer that never gets work (a 2-file extraction still
+    starts every writer).
+38. **[M] Extended attributes read up front** in Disk's copy and metadata paths: 11 → 7 calls a file.
+39. **[L] `dispatch_apply_f` through a C shim** for ParallelDeflate's multi-chunk rounds: about 3 of 5 mallocs a round
+    (the closure box and two block copies; libdispatch's continuations stay). Tiny beside compressing the round.
+40. **[L] The rest of the compression survey**: task frames overflowing their first slab (1–2 a decoder task), the
+    shape analysis' small arrays (about 8 an xz stream), Brotli's decoder (13 mallocs when made; clients reuse it).
 
 ## Features no client asks for
 
 - zstd dictionaries.
 - xz filters other than LZMA2.
-- The standard LZ4 frame format.
+- ~~The standard LZ4 frame format.~~ (done 2026-11-27: `LZ4FrameDecoder`, Archives-Plan step 6.)
 - LZMA, bzip2, and LZ4 encoders.
-- Parallel Brotli, zstd, xz, and bzip2 decoders.
+- Parallel decoders: zstd, xz, and bzip2 decode in parallel when a file has more than one unit (`ParallelStreamSource`,
+  2026-11-27); left: single-member gzip through `ParallelDeflateDecoder`, and Brotli, which has no independent units
+  (impossible). Planned in Writeups/Codecs-Crypto-Plan-2026-11-28.md.
 
 ## Benchmarks the performance items need
 
@@ -194,4 +214,5 @@ HTTPBytes/Benchmarks, and MQTT), and so are 6 with 22 and 26 (`async-before` →
 NativeAEA), 10–11 with 13a (`zstd-before` → `zstd-after` in BytesCompression), and 27, 25, 24 with 15 (`api-before` →
 `api-after` in BytesCompression and SocketStream), and 18–21 with 23 (`bytesapi-before` → `bytesapi-after` in Bytes,
 HTTPBytes/Benchmarks, MQTT, NativeAEA, Disk, and SocketStream; BytesCompression's against `api-after`), 7 and 8
-(`ctr12-*`, `append-*`), and 9 (`short-*`, `b64-*`, `crc-*`). Narrowing (29) goes last.
+(`ctr12-*`, `append-*`), and 9 (`short-*`, `b64-*`, `crc-*`), and the survey's extraction bugs with its volume matrix
+(`vol-old-1` → `vol-new-1` in Disk). Narrowing (29) goes last.

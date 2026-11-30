@@ -1,0 +1,66 @@
+#!/bin/bash
+# Runs the comparison against one of Bytes' three builds and one of BoringSSL's two, each combination with its own build
+# directory so switching doesn't rebuild:
+#
+#   optimized       Bytes' default: ARM's crypto instructions (Apple silicon's build)
+#   portable        Bytes' portable fallbacks (`--traits Portable`)
+#   portable-no-c   no C modules, Swift only (`--disable-default-traits`)
+#
+#   --reference asm     BoringSSL with its assembly (the default), and swift-crypto on it
+#   --reference noasm   BoringSSL from its portable C (`OPENSSL_NO_ASM`), and swift-crypto on it
+#
+# Usage: ./bench [optimized|portable|portable-no-c] [--reference asm|noasm] [benchmark arguments...]
+#   ./bench --filter 'P-256 .*'
+#   ./bench portable --reference noasm baseline update cmp-portable-noasm --no-progress
+#   ./bench check-references      after a build: swift-crypto's objects call no CryptoKit, CommonCrypto, or Security
+#
+# Needs `Tools/test-data fetch swift-crypto-boring` first.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+build=optimized
+case "${1:-}" in
+optimized | portable | portable-no-c) build=$1; shift ;;
+check-references)
+    # Every object of swift-crypto's Crypto and CryptoExtras in the optimized build: no undefined CryptoKit,
+    # CommonCrypto, or Security symbol (the patch forced every gate to BoringSSL).
+    found=0
+    checked=0
+    while IFS= read -r -d '' object; do
+        checked=$((checked + 1))
+        # shellcheck disable=SC2016 # `$s9CryptoKit` is a mangled-name prefix, not an expansion.
+        if grep -Eq '(\$s9CryptoKit|_CC[A-Z_]|_CCHmac|_CCKeyDerivation|_SecKey|_SecRandom)' < <(nm -u "$object"); then
+            echo "check-references: $object calls Apple's crypto" >&2
+            found=1
+        fi
+    done < <(find .build/out/Intermediates.noindex/swift-crypto.build \( -path '*/Crypto-t.build/*' -o -path '*/CryptoExtras-t.build/*' \) -name '*.o' -print0)
+    [ $checked -gt 0 ] || { echo "check-references: no objects of swift-crypto's found: build first" >&2; exit 2; }
+    echo "check-references: $checked objects, $( [ $found = 0 ] && echo "none calls" || echo "some call" ) Apple's crypto"
+    exit $found
+    ;;
+-h | --help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+
+reference=asm
+if [ "${1:-}" = --reference ]; then
+    reference=${2:-}
+    shift 2
+fi
+
+case $build in
+# `default` named: naming any trait (ReferenceNoAsm below) otherwise drops the default ones, and "optimized" would
+# build without HardwareCrypto.
+optimized) traits=(default) ;;
+portable) traits=(Portable) ;;
+portable-no-c) traits=() ;;
+esac
+[ "$reference" = noasm ] && traits+=(ReferenceNoAsm)
+case $reference in asm | noasm) ;; *) echo "bench: --reference asm or noasm" >&2; exit 2 ;; esac
+
+options=()
+if [ "$build" = portable-no-c ]; then options+=(--disable-default-traits); fi
+if [ ${#traits[@]} -gt 0 ]; then options+=(--traits "$(IFS=,; echo "${traits[*]}")"); fi
+if [ "$build" != optimized ] || [ "$reference" != asm ]; then options+=(--scratch-path ".build-$build-$reference"); fi
+
+# (Bash 3.2 calls an empty array unbound under `set -u`.)
+exec swift package ${options[@]+"${options[@]}"} --disable-sandbox benchmark "$@"

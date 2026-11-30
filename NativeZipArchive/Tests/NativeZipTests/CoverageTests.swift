@@ -115,8 +115,9 @@ enum ZipCoverage {
     /// Names that differ only by case, zipped on a case-sensitive volume, extracted onto this case-insensitive one.
     /// `ditto -x -k` reports the collisions and carries on (exit status 1), leaving a tree that mixes both names'
     /// items and modes 0600/0700 (collisions-ditto.json, collisions-zip-y.json). NativeZip replaces files it may (the
-    /// default overwrite policy) but stops at a file where a directory is (`Name` against `name/`): an error, rather
-    /// than a tree that silently lacks entries.
+    /// default duplicates policy, `.keepLast`) but fails a file where a directory is (`Name` against `name/`: Disk never
+    /// replaces one with the other), thrown once the rest is extracted: an error, rather than a tree that silently
+    /// lacks entries.
     @Test(arguments: ["collisions-ditto.zip", "collisions-zip-y.zip"])
     func refusesCollidingNames(_ name: String) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeZipTests")

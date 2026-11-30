@@ -39,6 +39,38 @@ check "--callee matching nothing" "$?" 1
 "$calls" "$work/probe.o" '^_probe_caller$' --callee > /dev/null 2>&1
 check "--callee without a value" "$?" 2
 
+# --branches: conditional branches with their direction (a loop's back edge, an early exit forward), and no calls; without
+# it, a function of branches only has no calls (exit 1).
+cat > "$work/branches.s" <<'EOF'
+    .text
+    .p2align 2
+    .globl _branchy
+_branchy:
+Lb_head:
+    ldr w9, [x0], #4
+    cmp w9, #7
+    b.eq Lb_found
+    subs x1, x1, #1
+    b.ne Lb_head
+    mov w0, #0
+    ret
+Lb_found:
+    cbz w9, Lb_head
+    tbz w9, #3, Lb_bit
+    mov w0, #1
+    ret
+Lb_bit:
+    tbnz x9, #60, Lb_head
+    mov w0, #2
+    ret
+EOF
+xcrun clang -c -o "$work/branches.o" "$work/branches.s" || { echo "FAIL: couldn't assemble branches.s"; exit 1; }
+# (`tbz`'s bit number is a hex operand too: the direction is the target's, the last operand.)
+want="$(printf '_branchy\tbranch\t1\tb.eq forward\n_branchy\tbranch\t1\tb.ne back\n_branchy\tbranch\t1\tcbz back\n_branchy\tbranch\t1\ttbnz back\n_branchy\tbranch\t1\ttbz forward')"
+check "--branches: each conditional branch and its direction" "$("$calls" "$work/branches.o" '^_branchy$' --branches 2> /dev/null)" "$want"
+"$calls" "$work/branches.o" '^_branchy$' > /dev/null 2>&1
+check "without --branches: no calls, exit 1" "$?" 1
+
 # A jump table inside a loop, as LLVM lays out a switch.
 cat > "$work/switch.s" <<'EOF'
     .text

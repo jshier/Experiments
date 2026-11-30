@@ -354,7 +354,10 @@ struct LZFSEBlockHeader {
               lState < 64, mState < 64, dState < 256
         else { throw .invalidValue }
         literalCount = (literalCount &+ 3) & ~3
-        guard unsafe Self.sum(table, 20) <= 64, unsafe Self.sum(table + 20, 20) <= 64, unsafe Self.sum(table + 40, 64) <= 256,
+        // No more than its literals and its matches' longest (M's largest value, 312 + 2^11 − 1): 23.6 MB at most, a
+        // bound streaming's window relies on.
+        guard decodedSize <= literalCount &+ matchCount &* 2_359,
+              unsafe Self.sum(table, 20) <= 64, unsafe Self.sum(table + 20, 20) <= 64, unsafe Self.sum(table + 40, 64) <= 256,
               unsafe Self.sum(table + 104, 256) <= 1024
         else { throw .invalidValue }
         guard literalPayloadSize &+ lmdPayloadSize <= available &- headerSize else { throw .insufficientData }

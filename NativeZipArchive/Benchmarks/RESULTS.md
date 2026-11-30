@@ -5,6 +5,92 @@ Each step is saved as a named baseline in `.benchmarkBaselines/` and can be re-c
 `../Tools/bench-table . --metric 'Time \(wall clock\)|Instructions|Malloc' <a> <b>`.
 The 2026-11-19 section below compares this machine's numbers with an M1 Max's (baseline `m1max`).
 
+## 2026-11-28 (step 8): records inlined for certain, signatures as `@Magic` (baselines `macro-before` → `macro-p1` → `macro-p1b` → `macro-p3`, M1 Max)
+
+Writeups/Macros-Plan-2026-11-28.md.
+
+| Row | `macro-before` | `@inline(always)` generated | + Bytes' wrappers | + `@Magic`, new records |
+|---|---:|---:|---:|---:|
+| Parse central directory (2,000 entries) | 4.321 M | 4.334 M | 4.301 M | 4.301 M |
+| Locate 2,000 payloads | 3.297 M | 3.297 M | 3.297 M | 3.297 M |
+| Parse central directory: original ByteReader (control) | 5.870 M | 5.853 M | 5.870 M | 5.870 M |
+
+With only the generated members forced inline, `reader.read(CentralDirectoryHeader.self)` stayed a call (Bytes' generic
+wrapper outgrew its `@inline(__always)`); forcing the wrappers too removed it (−0.5%). The control row's ±0.3% is the
+noise. `LocalFileHeader`, `EndOfCentralDirectory`, `Zip64Locator`, and `Zip64EndOfCentralDirectory` replaced hand
+reads at the same instruction counts. A trailing-span probe (name, extra field, and comment in one `~Escapable` view
+with one bounds check) measured 4.289 M (−0.3%, the control row's noise) and was reverted (`macro-p4-probe`).
+
+## 2026-11-28 (step 7): an archive's own duplicates through Disk (baselines `step7-before` → `step7-after`, M1 Max, under load)
+
+`Writeups/Leftovers-Plan-2026-11-27.md`, decisions 2, 5, 6. Other agents were building throughout: instructions and
+mallocs only.
+
+**What changed.** NativeZip's own ordering is gone: `ClaimKey` (whose `==` compared non-ASCII names by canonical
+equivalence while its hash took their bytes, so an NFC/NFD pair trapped a dictionary: "Duplicate keys of type
+'ClaimKey'", 9 runs in 60 in the measurement, 5 in 10 here on a zip of 200 such pairs with the old `nunzip`),
+`Contents.replaces`, and `SourceState.waitUntilWritten`. Disk orders replacements and decides what's one item (folded,
+confirmed by the volume). New: `ZipExtractionOptions.duplicates` (`DuplicatePolicy`, default `.keepLast`) for
+`ZipArchive.extract`, and `ZipExtractor.extract(…, duplicates:)` for several archives (one policy per extraction, as
+Disk's). Symbolic links are planned in archive order (they were planned after every archive), so a later file replaces,
+or loses to, an earlier link as any entry does. `-n`, the prompt, `-f`, and `-u` decide an earlier entry's item from the
+plan (`Planner.claim(at:)`: its kind and time) before looking at the disk, so they no longer depend on which writer got
+there first; they do so under `.keepLast` (the only policy where planning such an entry means replacing), and under
+`.keepFirst` and `.fail` the entry goes to Disk to be dropped or failed. The default path (`.always`, every entry)
+looks nothing up. A package-level `beforeWrite` hook on the options lets tests hold back one entry's writer.
+
+**unzip, probed** (`~/Scratch/step7-zip7z.noindex/probe/run-probes.sh`, the measurement's `a`–`e` archives; case-
+insensitive APFS):
+
+| | one name twice, case pair, NFC/NFD pair | a file, then `DATA/x.txt` |
+|---|---|---|
+| `unzip` (asks) | answered `y`: the later; `n`: the first; EOF: "None", the first, **exit 1** | `checkdir error`, exit 2 |
+| `unzip -o` | the later (its spelling) | the same |
+| `unzip -n` | the first, nothing printed for the later | the same |
+| `unzip -u` | the first (the later isn't newer: same time) | the same |
+| `unzip -f` | nothing (neither is on disk) | nothing |
+
+So: the default stays `.keepLast` with `overwrite` `.always` (`-o`); `-n` is `.keepFirst` (or `.never` under
+`.keepLast`, which skips with an event); unzip's default is the prompt under `.keepLast` (yes replaces, no keeps the
+first). `.fail` is unzip's EOF answer without the prompt: the first stays, the rest is extracted, the extraction fails at
+the end.
+
+**Tests** (`DuplicateTests`, fast; three forced orders: the earlier file's writer held back 60 ms, the later's, or both
+queued behind a held file with one writer): one name twice, a case pair, an NFC/NFD pair, a pair in a subdirectory,
+under each policy; directories twice (merged), a file then `DATA/x.txt`, the directory first; a link then a file, a file
+then a link, a link with a file beneath (nothing written through it); 200 NFC/NFD pairs under every policy and every
+overwrite policy (no trap); `-n`, the prompt both ways, `-u` both ways, and `-f` on an archive's own duplicates; progress
+reaching its totals; `.fail` thrown after everything else; top-level names decomposed (`decomposesNames`: one name for an
+NFC/NFD pair; as stored, two). Bulk (`SDKShapedBulkTests`): both SDK-shaped zips against `ditto -x -k`'s manifests,
+6,649 items each; the deliberate differences, listed in the test: directories' archived times (ditto's read now: 456 in
+`sdk-ditto.zip`, 77 in `sdk-zip-ry.zip`), and in Info-ZIP's archive odd seconds from the extended timestamp, where
+ditto reads the MS-DOS time and rounds them up (1,519). Their top-level names: one, `MacOSX.sdk`.
+
+Each fix broken once, its test seen failing: the policy not passed to Disk (`collidingFiles`, `linksTakeTheirPlaceInOrder`,
+`normalizationPairsDontTrap`, `failingDuplicatesThrowAfterEverythingElse`: 102 issues); `claim(at:)` skipped (the disk
+alone: `overwriteAndUpdateDecideFromThePlan` fails with the earlier writer held back and with both queued, as it
+should; with the later held back the earlier is on disk in time); links planned after the files
+(`linksTakeTheirPlaceInOrder`, every policy and order). The trap: the old `nunzip` (14:02 build) on
+`~/Scratch/step7-zip7z.noindex/probe/nfc-nfd.zip` trapped in 5 of 10 runs; the new code extracts the same 200 pairs nine
+ways in the test.
+
+**Numbers** (`Tools/bench-table . step7-before step7-after`; times not compared):
+
+| Row | Instructions | Mallocs |
+|---|---|---|
+| Extract 2,000 small files: Bytes | 2,691 M → 2,657 M (−1.3%) | 3,075 → 3,059 |
+| Extract 2,000 small files (1 worker) | 2,657 M → 2,636 M (−0.8%) | 2,955 → 2,939 |
+| Extract 2,000 small files (8 workers) | 2,722 M → 2,632 M (−3.3%) | 3,075 → 3,059 |
+| Extract 20,000 small files | 23.0 G → 22.0 G (−4.3%) | 1,207 → 1,189 |
+| Extract 32 MB text: Bytes | 169 M → 169 M | 118 → 114 |
+| Extract 8 archives of 64 MB text (one pool) | 2,680 M → 2,674 M | 269 → 263 |
+| Extract coverage tree: ditto AppleDouble | 2,420 M → 2,378 M (−1.7%) | 7,995 → 7,203 (`ClaimKey`'s strings for non-ASCII names) |
+| Extract SDK-shaped: ditto (new) | 11.0 G | 84 K (AppleDouble merging: about 12 an item, as the coverage row) |
+| Extract SDK-shaped: zip -ry (new) | 7.85 G | 10 K |
+
+The other rows: the 2,000-file ones (2 and 4 workers, progress) −0.5% to −4.2% instructions, the 32 MB ones (every
+method) within ±0.6%; mallocs −4 to −18 everywhere, flat in the entry count. No thresholds in this package.
+
 ## 2026-11-25: replacements wait on the standard library's `Continuation` (open item 6; no benchmark change)
 
 A replacement (an archive path planned again) waited for the earlier job on a `CheckedContinuation` in an array of

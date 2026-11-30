@@ -1,5 +1,31 @@
 package import Bytes
 
+/// A block header (RFC 8878, 3.1.1.2): 3 bytes, little-endian; bit 0 marks the frame's last block, bits 1–2 are the
+/// type (0 raw, 1 RLE, 2 compressed, 3 reserved), bits 3–23 the size. The two decoders, the frame walker, and the
+/// encoder each load or store its 3 bytes their own way (a span, a pointer, an array, staging memory); the layout is
+/// here once.
+struct ZstdBlockHeader {
+    /// The header's 24 bits.
+    let rawValue: Int
+
+    @inline(__always)
+    init(rawValue: Int) {
+        self.rawValue = rawValue
+    }
+
+    @inline(__always)
+    init(isLast: Bool, type: Int, size: Int) {
+        rawValue = (isLast ? 1 : 0) | type &<< 1 | size &<< 3
+    }
+
+    /// Whether this is the frame's last block.
+    @inline(__always) var isLast: Bool { rawValue & 1 != 0 }
+    /// 0 raw, 1 RLE, 2 compressed, 3 reserved (an error).
+    @inline(__always) var type: Int { (rawValue &>> 1) & 3 }
+    /// The block's size: its bytes for a raw or compressed block, its decoded size for an RLE block.
+    @inline(__always) var size: Int { rawValue &>> 3 }
+}
+
 /// Zstandard (RFC 8878) constants and the format's fixed tables.
 enum Zstd {
     /// A frame's magic number, little-endian at its start.

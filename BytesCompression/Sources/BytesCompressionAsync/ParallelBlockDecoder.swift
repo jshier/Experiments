@@ -55,6 +55,8 @@ public enum BlockKind: String, Sendable, Hashable {
     case pbz
     /// Slices of a plain stream.
     case slice
+    /// Blocks of one compressed stream decoded in order (``StreamBlockSource``).
+    case stream
 }
 
 /// Why the engine itself stopped: a block that didn't decode, framing it couldn't read, or cancellation. A client's
@@ -77,6 +79,7 @@ public enum BlockDecodingError: Error, Sendable, Hashable, CustomStringConvertib
             case .indexed: "block \(block) failed to decompress: \(error)"
             case .pbz: "pbz block \(block) failed to decompress: \(error)"
             case .slice: "slice \(block) failed to decompress: \(error)"
+            case .stream: "the stream failed to decompress in block \(block): \(error)"
             }
         case let .notCompressed(block): "block \(block) is compressed in a stream without compression"
         case let .framing(error): error.description
@@ -240,7 +243,7 @@ public struct BlockContext: ~Copyable {
 ///
 /// A stage has the requirements its source needs, so none traps by default: an indexed stream's stage describes its
 /// blocks (``IndexedBlockStage``); a stream read from the stage's input reads it (``BlockReadingStage``, whose default
-/// ``decode(_:into:context:)`` reads, prepares, decodes, and verifies each block with the stage's hooks); a stream
+/// ``BlockStage/decode(_:into:context:)`` reads, prepares, decodes, and verifies each block with the stage's hooks); a stream
 /// read from an upstream source's blocks needs neither (``UpstreamBlocks``).
 public protocol BlockStage: Sendable {
     associatedtype Failure: BlockDecodingFailure
@@ -253,7 +256,7 @@ public protocol BlockStage: Sendable {
     @unsafe func decode(_ job: BlockJob, into output: UnsafeMutableRawBufferPointer, context: inout BlockContext) throws(Failure)
 }
 
-/// The stage of an indexed stream (``ParallelBlockDecoder/init(stage:blocks:format:blockCapacity:decoders:extraBuffers:heldBuffers:heldUntilActivated:scratchCapacity:)``):
+/// The stage of an indexed stream (`ParallelBlockDecoder.init(stage:blocks:format:blockCapacity:decoders:extraBuffers:heldBuffers:heldUntilActivated:scratchCapacity:)`):
 /// it describes each block.
 public protocol IndexedBlockStage: BlockStage {
     /// Block `index`: its sizes and where it's stored.
@@ -263,7 +266,7 @@ public protocol IndexedBlockStage: BlockStage {
 /// The stage of a stream whose stored bytes are in the stage's input (a file): it reads them, and may check or
 /// transform them around decoding with its hooks, each a no-op by default.
 ///
-/// The default ``decode(_:into:context:)`` gets a block's stored bytes (``storedBytes(of:)``, or ``read(at:into:)``:
+/// The default ``BlockStage/decode(_:into:context:)`` gets a block's stored bytes (``storedBytes(of:)``, or ``read(at:into:)``:
 /// a stored block straight into its output, others into the context's read buffer), lets ``prepare(_:stored:into:)``
 /// check and transform them (an AEA segment's MAC, decryption: into the output for a stored block, the read buffer
 /// otherwise), decodes them unless the block is stored, and lets ``verify(_:raw:)`` check the result (a checksum).

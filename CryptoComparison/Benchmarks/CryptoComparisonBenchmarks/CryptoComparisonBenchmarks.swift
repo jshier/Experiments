@@ -1,0 +1,150 @@
+import Benchmark
+import BytesTestSupport
+import Contestants
+
+// Every BytesCrypto primitive against the other libraries that have it (MATRIX.md). Rows are named
+// "<primitive> <size> [core|API]: <implementation>"; each runs one operation per (scaled) iteration on a fixture made in
+// setup. Timing rows measure time, instructions, and CPU; the "Allocations:" rows, single-threaded and apart (the
+// malloc interposer perturbs timing), count mallocs and system calls.
+
+/// Under ~50 µs an operation: 1,000 per iteration, as "(K)" in the tables.
+var small: Benchmark.Configuration { Benchmark.Configuration(
+    metrics: [.wallClock, .instructions, .cpuTotal], warmupIterations: 2, scalingFactor: .kilo, maxDuration: .seconds(1), maxIterations: 200
+) }
+/// Longer operations: one per iteration.
+var large: Benchmark.Configuration { Benchmark.Configuration(
+    metrics: [.wallClock, .instructions, .cpuTotal, .throughput], warmupIterations: 2, scalingFactor: .one, maxDuration: .seconds(1),
+    maxIterations: 1000
+) }
+/// Mallocs and system calls per operation (one per iteration, a few iterations).
+var counting: Benchmark.Configuration { Benchmark.Configuration(
+    metrics: [.mallocCountTotal, .syscalls], warmupIterations: 2, scalingFactor: .one, maxDuration: .seconds(1), maxIterations: 20
+) }
+
+let benchmarks: @Sendable () -> Void = {
+    registerAll()
+}
+
+/// The rows. Which implementations each has is fixed by the primitive (MATRIX.md), so registration lists them without
+/// making a fixture.
+func registerAll() {
+    for algorithm in HashAlgorithm.allCases {
+        let implementations: [Implementation] = algorithm == .sha224 ? [.bytes, .commonCrypto, .boringSSL] : [.bytes, .cryptoKit, .commonCrypto, .boringSSL, .swiftCrypto]
+        for (size, label) in [(64, "64 B"), (1 << 20, "1 MB")] {
+            let fixture = Lazy { HashContest(algorithm, size: size) }
+            register("\(algorithm.rawValue) \(label)", fixture, implementations, isSmall: size < 4096) { $0.run($1) }
+            let mac = Lazy { HMACContest(algorithm, size: size) }
+            register("HMAC-\(algorithm.rawValue) \(label)", mac, implementations, isSmall: size < 4096) { $0.run($1) }
+        }
+    }
+    register("HKDF-SHA-256 32 B", Lazy { HKDFContest() }, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1) }
+    for (algorithm, count) in [(HashAlgorithm.sha1, 66), (.sha1, 20), (.sha256, 32)] {
+        register("PBKDF2-HMAC-\(algorithm.rawValue) x1000 \(count) B", Lazy { PBKDF2Contest(algorithm, outputByteCount: count) },
+                 [.bytes, .commonCrypto, .boringSSL, .swiftCrypto], isSmall: false) { $0.run($1) }
+    }
+    for bits in [128, 256] {
+        for (size, label) in [(1024, "1 KB"), (1 << 20, "1 MB")] {
+            register("AES-\(bits)-CTR \(label)", Lazy { AESCTRContest(keyBits: bits, size: size) },
+                     [.bytes, .commonCrypto, .boringSSL, .swiftCrypto], isSmall: size < 4096) { $0.run($1) }
+        }
+    }
+    let aeadSizes = [(0, "0 B"), (16, "16 B"), (64, "64 B"), (1350, "1,350 B"), (1373, "1,373 B"), (16384, "16 KB"), (1 << 20, "1 MB")]
+    for algorithm in AEADAlgorithm.allCases {
+        for (size, label) in aeadSizes {
+            let fixture = Lazy { AEADContest(algorithm, size: size) }
+            register("\(algorithm.rawValue) seal \(label)", fixture, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: size < 65536) { $0.seal($1) }
+            register("\(algorithm.rawValue) open \(label)", fixture, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: size < 65536, checks: true) {
+                $0.open($1)
+            }
+        }
+    }
+    // The multi-core forms (Bytes only: no other library has one), on the performance cores.
+    let lanes = parallelLanes
+    for (size, label) in [(1 << 20, "1 MB"), (16 << 20, "16 MB")] {
+        for algorithm in AEADAlgorithm.allCases {
+            let fixture = Lazy { AEADContest(algorithm, size: size) }
+            register("\(algorithm.rawValue) seal \(label) \(lanes) lanes", fixture, [.bytes], isSmall: false, threaded: true) { contest, _ in
+                contest.sealLanes(lanes)
+            }
+            register("\(algorithm.rawValue) open \(label) \(lanes) lanes", fixture, [.bytes], isSmall: false, checks: true, threaded: true) { contest, _ in
+                contest.openLanes(lanes)
+            }
+        }
+        for bits in [128, 256] {
+            register("AES-\(bits)-CTR \(label) \(lanes) lanes", Lazy { AESCTRContest(keyBits: bits, size: size) }, [.bytes], isSmall: false, threaded: true) {
+                contest, _ in contest.runLanes(lanes)
+            }
+        }
+    }
+    for (cost, parallelism, lanes) in [(1 << 14, 1, 1), (1 << 14, 4, 1), (1 << 14, 4, 4)] {
+        let label = "scrypt N=2^14 r=8 p=\(parallelism)" + (lanes > 1 ? " \(lanes) lanes" : "")
+        let implementations: [Implementation] = lanes > 1 ? [.bytes] : [.bytes, .boringSSL, .swiftCrypto]
+        register(label, Lazy { ScryptContest(cost: cost, parallelism: parallelism, lanes: lanes) }, implementations, isSmall: false, threaded: lanes > 1) {
+            $0.run($1)
+        }
+    }
+    for curve in CurveName.allCases {
+        let fixture = Lazy { CurveContest(curve) }
+        for operation in CurveOperation.allCases {
+            // Security can't derive a public key: its only private form with the scalar carries the point too, and
+            // it copies that (6 µs for either curve). Its row would compare nothing.
+            let implementations: [Implementation] = operation == .publicKey
+                ? [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] : [.bytes, .cryptoKit, .security, .boringSSL, .swiftCrypto]
+            register("\(curve.rawValue) \(operation.rawValue)", fixture, implementations, isSmall: true) {
+                $0.run($1, operation)
+            }
+        }
+    }
+    for bits in [2048, 3072, 4096] {
+        let fixture = Lazy { RSAContest(bits: bits) }
+        for operation in RSAOperation.allCases {
+            register("RSA-\(bits) \(operation.rawValue)", fixture, [.bytes, .security, .boringSSL, .swiftCrypto], isSmall: true, checks: true) {
+                $0.run($1, operation)
+            }
+        }
+    }
+    let hpke = Lazy { HPKEContest() }
+    register("HPKE P-256 AES-256-GCM seal 32 B", hpke, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.seal($1) }
+    register("HPKE P-256 AES-256-GCM open 32 B", hpke, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.open($1) }
+    for (name, label) in [("Apple Root CA - G3", "G3 (P-384)"), ("ACCVRAIZ1", "ACCVRAIZ1 (RSA-4096)")] {
+        let fixture = Lazy { try! X509Contest(name) }
+        register("X.509 parse \(label)", fixture, [.bytes, .security, .boringSSL], isSmall: true) { $0.parse($1) }
+        register("X.509 parse and check self-signature \(label)", fixture, [.bytes, .boringSSL], isSmall: true, checks: true) { $0.verify($1) }
+    }
+    let keys = Lazy { KeyParsingContest() }
+    register("P-256 public key DER parse", keys, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.parseDER($1) }
+    register("P-256 public key PEM parse", keys, [.bytes, .cryptoKit, .swiftCrypto], isSmall: true) { $0.parsePEM($1) }
+}
+
+/// A timing row and an allocation row for each implementation listed.
+///
+/// - Parameters:
+///   - checks: The operation returns 1 for success (opens, verifies, parses): setup requires it, so a row can't time a
+///     failure path in a build the tests don't cover.
+///   - threaded: The operation runs on several threads: no allocation row (the malloc interposer counts only
+///     single-threaded work reliably).
+func register<F>(
+    _ title: String, _ fixture: Lazy<F>, _ implementations: [Implementation], isSmall: Bool, checks: Bool = false, threaded: Bool = false,
+    _ operation: @escaping (F, Implementation) -> UInt8
+) {
+    for implementation in implementations {
+        Benchmark("\(title): \(implementation.rawValue)", configuration: isSmall ? small : large) { benchmark in
+            let fixture = fixture.value
+            for _ in benchmark.scaledIterations {
+                blackHole(operation(fixture, implementation))
+            }
+        } setup: {
+            let result = operation(fixture.value, implementation)
+            precondition(!checks || result == 1, "\(title): \(implementation.rawValue) failed")
+        }
+        guard !threaded else { continue }
+        Benchmark("Allocations: \(title): \(implementation.rawValue)", configuration: counting) { benchmark in
+            let fixture = fixture.value
+            for _ in benchmark.scaledIterations {
+                blackHole(operation(fixture, implementation))
+            }
+        } setup: {
+            _ = operation(fixture.value, implementation)
+        }
+    }
+}

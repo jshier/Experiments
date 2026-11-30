@@ -154,3 +154,40 @@ public macro Field(_ group: Any.Type) = #externalMacro(module: "BytesMacrosPlugi
 @attached(peer)
 public macro Field(_ group: Any.Type, expecting expected: Int) =
     #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A field of a `@BinaryRecord` written as exactly `digits` ASCII octal digits, most significant first (cpio's odc
+/// headers, tar's): an integer property, read with `read(_:asciiOctalDigits:)` and written with leading zeros. 1 to 21
+/// digits.
+@attached(peer)
+public macro Field(octal digits: Int) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A field of a `@BinaryRecord` written as exactly `digits` ASCII hexadecimal digits, most significant first, either
+/// case (cpio's newc headers): an integer property, read with `read(_:asciiHexDigits:)` and written in lowercase with
+/// leading zeros. 1 to 16 digits.
+@attached(peer)
+public macro Field(hex digits: Int) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+// MARK: - Magic numbers
+
+/// A `@BinaryRecord`'s constant bytes, spelled in ASCII: `@Magic(ascii: "xar!") var magic: Magic`. Escapes are the
+/// string's (`"ustar\0"`); the text must be ASCII, 1 to 16 bytes. Reading other bytes throws `BytesError.mismatch`;
+/// writing writes these. The property, of type `Magic`, stores nothing and defaults in the memberwise initializer.
+@attached(peer)
+public macro Magic(ascii: String) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A `@BinaryRecord`'s constant bytes, in memory order: `@Magic(bytes: 0x1F, 0x8B) var magic: Magic`.
+@attached(peer)
+public macro Magic(bytes: UInt8...) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A `@BinaryRecord`'s constant number, stored as `group` in the record's byte order: `@Magic(Byte4.self,
+/// 0x0403_4B50) var signature: Magic` (ZIP's local header, "PK\3\4" in a file). Only in a record with a byte order:
+/// in one read in the cursor's order, the bytes would depend on the cursor.
+@attached(peer)
+public macro Magic(_ group: Any.Type, _ value: Int) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// One of several constant byte sequences of the same width, in ASCII: `@Magic(oneOf: "AA01", "YAA1")`. On a
+/// `Magic` property, any is accepted and the first is written; on an `Int` property (or an enum with `Int` raw
+/// values 0, 1, …), the alternative's index is stored and its bytes written back. Others throw
+/// `BytesError.mismatch`.
+@attached(peer)
+public macro Magic(oneOf alternatives: String...) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")

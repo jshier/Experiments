@@ -62,7 +62,8 @@ let package = Package(
         ),
         .target(
             name: "DiskTestSupport",
-            dependencies: ["Disk"],
+            // BytesTestSupport: `ExternalTool` for `hdiutil` (`TestVolume`).
+            dependencies: ["Disk", .product(name: "BytesTestSupport", package: "Bytes")],
             swiftSettings: commonSettings + [.strictMemorySafety()]
         ),
         .testTarget(

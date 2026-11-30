@@ -1,0 +1,33 @@
+# BytesCrypto's hot loops and what their machine code must hold (optimized build), checked by ./codegen-check.
+# Each line: `loops PATTERN [--require OPS] [--forbid OPS]` (Tools/loops: every matching function needs an innermost
+# loop that passes) or `none PATTERN CALLEE` (Tools/calls: no call matching CALLEE from functions matching PATTERN).
+# Patterns are Perl regexes on demangled names.
+
+# AES: twelve interleaved chains of fused rounds, the counters XORed by `eor3`, no calls.
+loops 'AES\.counterModeBatches12' --require aese,aesmc,eor3 --forbid bl,blr
+loops 'AES\.counterModeBatches\(' --require aese,aesmc --forbid bl,blr
+# GCM: AES and carry-less multiplication stitched in one loop; GHASH alone aggregated over eight blocks.
+loops 'AESGCM\.sealBatches' --require aese,aesmc,pmull,pmull2 --forbid bl,blr
+loops 'AESGCM\.openBatches' --require aese,aesmc,pmull,pmull2 --forbid bl,blr
+loops 'AESGCM\.absorbBatches' --require pmull,pmull2 --forbid bl,blr
+# ChaCha20: eight blocks (512 bytes) at a time, then four, one block per vector lane (the rotations as shl + usra,
+# the 16-bit one as rev32).
+loops 'static ChaCha20\.xor' --require add.4s,eor.16b,usra.4s,rev32.8h --forbid bl,blr
+loops 'static ChaCha20\.seal' --require add.4s,eor.16b,usra.4s --forbid bl,blr
+loops 'static ChaCha20\.open' --require add.4s,eor.16b,usra.4s --forbid bl,blr
+# Hashes: ARM's SHA instructions.
+loops 'SHA1\.compressWithInstructions' --require sha1c,sha1p,sha1m,sha1su0,sha1su1 --forbid bl,blr
+loops 'SHA256\.compressWithInstructions' --require sha256h,sha256h2,sha256su0,sha256su1 --forbid bl,blr
+loops 'SHA512Core\.compressWithInstructions' --require sha512h,sha512h2,sha512su0,sha512su1 --forbid bl,blr
+# Bignums: 64×64 → 128 products, carries in flags.
+loops 'RSAModulus\.multiply' --require mul,umulh,adds,adcs --forbid bl,blr
+loops 'RSAModulus\.square' --require mul,umulh,adds,adcs --forbid bl,blr
+
+# The P-256 comb's table scan: 128-bit loads ANDed with a `cmeq` mask, no calls.
+loops 'JacobianPoint\.combSelect' --require cmeq.2d,and.16b,orr.16b --forbid bl,blr
+
+# No bounds checks left as calls, no allocations, no lazy globals in the hot functions. Excluded: table building
+# (`JacobianPoint.multiples`, and arrays' buffers specialized for points and residues, which match by their mangled
+# names), used by CryptoTables and the tests, never by an operation.
+none 'JacobianPoint|P256Field|Residue|AESGCM|ChaCha20|Poly1305|SHA1|SHA256|SHA512|RSAModulus|HMAC|PBKDF2|Scrypt' '_checkIndex'
+none '^(?!.*ArrayBuffer)(?:.*JacobianPoint\.(?!multiples)|.*P256Field\.|.*Residue|.*AESGCM\.(seal|open)|.*ChaCha20\.|.*SHA1\.|.*SHA256\.|.*SHA512Core\.|.*RSAModulus)' 'swift_allocObject|swift_once'

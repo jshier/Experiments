@@ -78,17 +78,29 @@ public final class MappedFile: Sendable {
         case .copy: Self.privateCopy(of: descriptor)
         case .automatic: Self.truncationFaults(descriptor) ? Self.privateCopy(of: descriptor) : -1
         }
-        if copy >= 0 { descriptor = copy }
+        var count = file.count
+        if copy >= 0 {
+            descriptor = copy
+            // The copy holds what the file held as it was copied: one cut short since it was opened has a shorter copy,
+            // and a mapping past the end of its file faults (`SIGBUS`). Mapped as far as the copy goes.
+            var info = stat()
+            guard Sys.fstat(copy, &info) == 0 else {
+                let code = errno
+                Sys.close(copy)
+                throw .system("stat", path: path.string, code: code)
+            }
+            count = min(count, Int(info.st_size))
+        }
         defer { if copy >= 0 { Sys.close(copy) } }
         let (base, lead): (UnsafeRawPointer?, Int)
         do throws(Errno) {
             // Unsafe: the mapping's address. Safe: handed straight to `self.init`, which owns it.
-            unsafe (base, lead) = try Self.map(descriptor, range: 0..<file.count, access: access)
+            unsafe (base, lead) = try Self.map(descriptor, range: 0..<count, access: access)
         } catch {
             throw .system("mmap", path: path.string, error)
         }
-        // Unsafe: the mapping just made, `file.count` bytes after `lead`. Safe: owned from here by `self`.
-        unsafe self.init(base: base, count: file.count, lead: lead, isCopy: copy >= 0)
+        // Unsafe: the mapping just made, `count` bytes after `lead`. Safe: owned from here by `self`.
+        unsafe self.init(base: base, count: count, lead: lead, isCopy: copy >= 0)
     }
 
     /// Whether a mapping of `descriptor`'s file can fault when someone else truncates it: true except on APFS and HFS+

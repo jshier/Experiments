@@ -1,0 +1,203 @@
+import Darwin
+package import Disk
+import Dispatch
+import Foundation
+import Synchronization
+
+// What nunarchive and nunzip share: unbuffered output, prompts that Ctrl-C ends cleanly, Ctrl-C cancelling the work
+// (a second one exits at once), a progress line, and the notes for what a volume couldn't hold.
+
+/// Unbuffered output, so prompts and progress interleave correctly with input and binary output.
+package enum Console {
+    /// A line on standard output. While a progress line shows, it's erased first (it's redrawn at its next reading).
+    package static func out(_ line: String, terminator: String = "\n") {
+        try? FileHandle.standardOutput.write(contentsOf: Data((ProgressLine.erasure + line + terminator).utf8))
+    }
+
+    /// A line on standard error, after erasing a progress line that shows.
+    package static func error(_ line: String, terminator: String = "\n") {
+        raw(ProgressLine.erasure + line + terminator)
+    }
+
+    /// Standard error as given: the progress line's own drawing.
+    static func raw(_ text: String) {
+        try? FileHandle.standardError.write(contentsOf: Data(text.utf8))
+    }
+
+    /// Reads a password from the terminal without echoing it. Ctrl-C at the prompt restores the terminal and ends the
+    /// process (as the shell expects: status 130): `readpassphrase` handles the signal itself while it reads, so the
+    /// interrupt handling is set aside meanwhile. A progress line is erased and not drawn until the answer.
+    package static func readPassword(_ prompt: String) -> String? {
+        ProgressLine.suspended { Interrupts.withDefaultHandling {
+            var buffer = [CChar](repeating: 0, count: 1024)
+            // Unsafe: readpassphrase(3) writes a NUL-terminated string into the buffer, within its count.
+            let result = buffer.withUnsafeMutableBufferPointer { buffer in
+                unsafe readpassphrase(prompt, buffer.baseAddress, buffer.count, RPP_REQUIRE_TTY)
+            }
+            guard unsafe result != nil else { return nil }
+            // Unsafe: the buffer as a C string. Safe: `readpassphrase` NUL-terminated it within the buffer.
+            return buffer.withUnsafeBufferPointer { unsafe String(cString: $0.baseAddress!) }
+        } }
+    }
+
+    /// Reads a line of input (a prompt's answer), Ctrl-C ending the process as at a password prompt; a progress line
+    /// waits as for a password.
+    package static func readLine() -> String? {
+        ProgressLine.suspended { Interrupts.withDefaultHandling { Swift.readLine() } }
+    }
+}
+
+/// Ctrl-C (and `SIGTERM`): the first cancels the work (``onInterrupt(_:)``'s closure), which ends as a cancellation
+/// (the file being written removed, as a failed one is); a second exits at once (status 130), leaving what's set aside
+/// for a later sweep.
+package enum Interrupts {
+    private static let state = Mutex<(cancel: (@Sendable () -> Void)?, interrupts: Int, sources: [any DispatchSourceSignal])>((nil, 0, []))
+    /// Whether an interrupt came (the tool then exits 130).
+    private static let interrupted = Atomic<Bool>(false)
+
+    /// Routes `SIGINT` and `SIGTERM` to `cancel` (cancelling the work's task) from now on.
+    package static func onInterrupt(_ cancel: @escaping @Sendable () -> Void) {
+        state.withLock { state in
+            state.cancel = cancel
+            guard state.sources.isEmpty else { return }
+            for signalNumber in [SIGINT, SIGTERM] {
+                signal(signalNumber, SIG_IGN)
+                let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .global())
+                // A source coalesces signals that come close together: `data` is how many this event stands for.
+                source.setEventHandler { Self.received(Int(source.data)) }
+                source.resume()
+                state.sources.append(source)
+            }
+        }
+    }
+
+    private static func received(_ signals: Int) {
+        interrupted.store(true, ordering: .relaxed)
+        let (cancel, count) = state.withLock { state in
+            state.interrupts += max(1, signals)
+            return (state.cancel, state.interrupts)
+        }
+        if count > 1 { _exit(130) }
+        cancel?()
+    }
+
+    /// Whether an interrupt cancelled the work.
+    package static var wasInterrupted: Bool { interrupted.load(ordering: .relaxed) }
+
+    /// Runs `body` with the default handling of `SIGINT` and `SIGTERM` (a prompt reading the terminal: the signal ends
+    /// the process after the reading function restores the terminal), then routes them back to cancelling.
+    static func withDefaultHandling<R>(_ body: () -> R) -> R {
+        let routed = state.withLock { !$0.sources.isEmpty }
+        if routed {
+            signal(SIGINT, SIG_DFL)
+            signal(SIGTERM, SIG_DFL)
+        }
+        defer {
+            if routed {
+                signal(SIGINT, SIG_IGN)
+                signal(SIGTERM, SIG_IGN)
+            }
+        }
+        return body()
+    }
+}
+
+/// A progress line on standard error, redrawn twice a second from an extraction's counters (polled, as the app's
+/// window polls them): the percent done, entries, and MiB, then the rate.
+package enum ProgressLine {
+    /// Lines showing, and prompts under way (a line isn't drawn during one).
+    private static let showing = Atomic<Int>(0)
+    private static let prompts = Atomic<Int>(0)
+
+    /// What erases a showing line before other output: a carriage return and an erase to the line's end, or nothing.
+    static var erasure: String {
+        showing.load(ordering: .relaxed) > 0 ? "\r\u{1B}[K" : ""
+    }
+
+    /// Runs `body` (a prompt and its answer) with progress lines erased and not drawn.
+    package static func suspended<R>(_ body: () -> R) -> R {
+        prompts.add(1, ordering: .relaxed)
+        defer { prompts.subtract(1, ordering: .relaxed) }
+        Console.raw(erasure)
+        return body()
+    }
+
+    /// Runs `body` with `progress` drawn (when `shown`), then sets it `done` and ends the line, whether `body` returned
+    /// or threw, so what's printed next starts on a line of its own.
+    package static func around<R, E: Error>(
+        _ progress: ExtractionProgress, shown: Bool, _ body: () async throws(E) -> R
+    ) async throws(E) -> R {
+        guard shown else { return try await body() }
+        let line = show(progress)
+        let result: Result<R, E>
+        do throws(E) {
+            result = try await .success(body())
+        } catch {
+            result = .failure(error)
+        }
+        await end(line, progress)
+        return try result.get()
+    }
+
+    /// Sets `progress` `done` and waits for `line` (from ``show(_:)``, or `nil` when not shown) to end.
+    package static func end(_ line: Task<Void, Never>?, _ progress: ExtractionProgress) async {
+        progress.setStage(.done)
+        await line?.value
+    }
+
+    /// Draws `progress` until its stage is `done` or the returned task is cancelled; ends the line (or erases it, when
+    /// nothing was counted: an archive that failed to open).
+    package static func show(_ progress: ExtractionProgress) -> Task<Void, Never> {
+        showing.add(1, ordering: .relaxed)
+        return Task {
+            var samples: [Int] = []
+            let interval = Duration.milliseconds(500)
+            for await reading in progress.readings(every: interval) {
+                // The last reading (`done`) is drawn once, below.
+                if reading.stage == .done { break }
+                samples = ExtractionProgress.Rate.recording(reading.bytes, in: samples)
+                if prompts.load(ordering: .relaxed) > 0 { continue }
+                draw(reading, rate: ExtractionProgress.Rate.bytesPerSecond(samples: samples, interval: interval), end: "")
+            }
+            let last = progress.read()
+            if last.entries == 0, last.expectedEntries == 0 {
+                Console.raw("\r\u{1B}[K")
+            } else {
+                draw(last, rate: nil, end: "\n")
+            }
+            showing.subtract(1, ordering: .relaxed)
+        }
+    }
+
+    private static func draw(_ reading: ExtractionProgress.Reading, rate: Double?, end: String) {
+        // Before the totals are known there's nothing to count against.
+        guard reading.stage != .preparing else {
+            Console.raw("\rpreparing\u{1B}[K" + end)
+            return
+        }
+        let percent = reading.fraction.map { fraction in
+            let tenths = Int(fraction * 1_000)
+            return "\(tenths / 10).\(tenths % 10)%"
+        } ?? "?"
+        let stage = switch reading.stage {
+        case .finishing: "  finishing"
+        case .publishing: "  publishing"
+        case .discarding: "  stopping"
+        default: ""
+        }
+        let speed = rate.map { "  \(Int($0) >> 20) MiB/s" } ?? ""
+        Console.raw(
+            "\r\(percent)  \(reading.entries) of \(reading.expectedEntries) entries, \(reading.bytes >> 20) of \(reading.expectedBytes >> 20) MiB\(speed)\(stage)\u{1B}[K" + end
+        )
+    }
+}
+
+package enum ShortfallNotes {
+    /// One line on standard error for each thing the volume couldn't hold (hard links made as copies on exFAT, items
+    /// unquarantined, …): none is a failure, so the exit status doesn't change.
+    package static func print(_ shortfalls: VolumeShortfalls, tool: String) {
+        for note in shortfalls.notes {
+            Console.error("\(tool): \(note)")
+        }
+    }
+}

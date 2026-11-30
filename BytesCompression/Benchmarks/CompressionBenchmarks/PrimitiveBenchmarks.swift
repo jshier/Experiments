@@ -58,6 +58,7 @@ func registerPrimitiveBenchmarks() {
     register("SHA-1 1 MB: CryptoKit", fixture) { f in Insecure.SHA1.hash(data: f.data) }
     register("SHA-256 1 MB: Bytes", fixture) { f in BytesCrypto.SHA256.hash(f.message.span.bytes) }
     register("SHA-256 1 MB: CryptoKit", fixture) { f in CryptoKit.SHA256.hash(data: f.data) }
+    // (SHA-224, `package`, is measured in Bytes' BytesBenchmarks.)
     let sha512Matches = { (f: PrimitiveFixture, digest: InlineArray<64, UInt8>) in
         (0..<64).map { digest[$0] } == Array(CryptoKit.SHA512.hash(data: f.data))
     }

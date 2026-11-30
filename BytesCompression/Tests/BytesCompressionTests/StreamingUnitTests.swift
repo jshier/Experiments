@@ -4,6 +4,7 @@ import BytesTesting
 import BytesTestSupport
 import CBrotli
 import CLZMA
+import Compression
 import Foundation
 import Testing
 
@@ -17,7 +18,7 @@ import Testing
 @Suite struct StreamingUnitTests {
     /// Each streaming format, with a sample stream.
     enum Kind: String, CaseIterable, CustomTestStringConvertible {
-        case deflate, zlib, gzip, deflate64, brotli, zstd, bzip2, lzma, xz
+        case deflate, zlib, gzip, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, appleLZ4, lz4Frame, lzw
         var testDescription: String { rawValue }
 
         /// The format, a stream of it, and what the stream decodes to.
@@ -38,6 +39,13 @@ import Testing
                 let properties = try LZMAProperties(byte: 0x5D, dictionarySize: 8 << 20) // liblzma's preset 6
                 return (.lzma(properties), lzma1Compress(text, options: lzmaOptions(preset: 6), marker: true), text)
             case .xz: return (.xz(), xzCompress(text, preset: 6), text)
+            case .lzfse: return (.lzfse, appleEncode(text, COMPRESSION_LZFSE), text)
+            case .appleLZ4: return (.lz4(framed: true), appleEncode(text, COMPRESSION_LZ4), text)
+            // Without the tools, the reference encoder's LZW and an empty skippable frame.
+            case .lz4Frame:
+                guard ReferenceTools.lz4 != nil else { return (.lz4Frame, [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0], []) }
+                return try (.lz4Frame, ReferenceTools.lz4Frame(text, ["-B4", "-BD", "-BX"]), text)
+            case .lzw: return (.lzw, LZWTestEncoder.encode(text, maximumBits: 12, blockMode: true), text)
             }
         }
     }
@@ -97,13 +105,18 @@ import Testing
         let units: [(DecompressionFormat, Int)] = try [
             (.deflate(.raw), 289), (.deflate(.gzip), 289), (.deflate64, 289), (.brotli, 451), (.zstd(), 1), (.bzip2, 1_324),
             (.lzma(LZMAProperties(dictionarySize: 1 << 20)), 20), (.xz(), 65_542),
+            // The block formats and LZW collect partial units themselves.
+            (.lzfse, 1), (.lz4(framed: true), 1), (.lzw, 1),
         ]
         for (format, unit) in units {
             #expect(format.maximumUnitByteCount == unit, "\(format)")
             // Staged input holds two units, and 256 KB at least.
             #expect(ChunkedDecompressor.stagingCapacity(for: format) == 256 << 10, "\(format)")
         }
-        for format: DecompressionFormat in [.lzfse, .lzvn, .lz4(framed: false), .lzbitmap, .lzraven] {
+        // The LZ4 frame format collects its blocks too, but stages two of the largest (4 MiB) so they decode in place.
+        #expect(DecompressionFormat.lz4Frame.maximumUnitByteCount == 1)
+        #expect(ChunkedDecompressor.stagingCapacity(for: .lz4Frame) == 2 * ((4 << 20) + 8))
+        for format: DecompressionFormat in [.lzvn, .lz4(framed: false), .lzbitmap, .lzraven] {
             #expect(format.maximumUnitByteCount == nil, "\(format)")
         }
         #expect(Decompressor.maximumUnitByteCount == 65_542)

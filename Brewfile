@@ -11,3 +11,17 @@ brew "xz"          # test-data's nativezip-lzma generator
 brew "python"      # python3 3.14 or later: test-data's nativezip-formats and archive-coverage generators
 brew "gh"          # GitHub: compiler bug searches, PRs
 brew "shellcheck"  # linting the Tools
+
+# Unarchivers and decompressors the archive work compares against (Writeups/Archives-Plan-2026-11-27.md): output
+# item by item, then time.
+brew "sevenzip"    # 7zz: 7z, and every other format it reads
+brew "libarchive"  # a current bsdtar and bsdcpio (keg-only: /opt/homebrew/opt/libarchive/bin)
+brew "gnu-tar"     # gtar
+brew "unzip"       # Info-ZIP's current unzip (keg-only: /opt/homebrew/opt/unzip/bin)
+brew "pigz"        # parallel gzip
+brew "pbzip2"      # parallel bzip2
+brew "ouch"        # a multi-format Rust unarchiver
+brew "unar"        # The Unarchiver's unar and lsar
+brew "zstd"        # zstd, pzstd
+brew "brotli"
+brew "libdeflate"  # libdeflate-gunzip

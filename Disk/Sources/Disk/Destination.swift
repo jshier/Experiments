@@ -1,5 +1,6 @@
 import Bytes
 import BytesAsync
+import CoreFoundation
 import Darwin
 public import System
 
@@ -94,15 +95,23 @@ public final class Destination: Sendable {
     /// Where it is (as given).
     public let path: FilePath
     public let options: DestinationOptions
-    /// Items the quarantine wasn't set on because the volume doesn't take extended attributes there (`ENOTSUP`):
-    /// shared with destinations reopened from this one, so a caller sees what a client extracted into its directory.
-    private let unquarantined: RelaxedCounter
+    /// What the volume couldn't hold (``shortfalls``), one counter per ``VolumeShortfalls/Kind``: shared with
+    /// destinations reopened from this one, so a caller sees what a client extracted into its directory.
+    let shortfallCounters: RelaxedCounters
+    /// Whether the volume stores APFS/HFS+ compression (`VOL_CAP_FMT_DECMPFS_COMPRESSION`; not exFAT or FAT): files
+    /// are written plain where it doesn't.
+    let compresses: Bool
+    /// Whether the volume keeps extended attributes itself (`VOL_CAP_INT_EXTENDED_ATTR`). Where it doesn't (exFAT, FAT,
+    /// some network volumes), macOS keeps them in an AppleDouble file beside each item, `._NAME`.
+    let hasNativeExtendedAttributes: Bool
+    /// Whether an item's device and inode stay its own (`VOL_CAP_FMT_PERSISTENTOBJECTIDS`: APFS, HFS+; not exFAT or FAT,
+    /// whose inode numbers change after a file is written), so the passes after the writers can check that what they
+    /// reopen by path is what was made there (``FileIdentities``). Where they don't, files have no other names either.
+    let identifiesFiles: Bool
     /// The process's umask, read once without setting it (`getumask()`): setting and restoring it raced between
     /// concurrent extractions (NativeAEA, 2026-11-19).
     let umask: mode_t
     let isRoot: Bool
-    /// The destination's absolute path, resolved (`F_GETPATH`), for the calls that take only a path.
-    let resolvedPath: [UInt8]
     /// `O_RESOLVE_BENEATH` and `AT_RESOLVE_BENEATH` if the options ask.
     let openBeneath: Int32
     let atBeneath: Int32
@@ -136,22 +145,27 @@ public final class Destination: Sendable {
         stagingParent = if let staging { DescriptorSlot(OwnedDescriptor(adopting: staging.parent, kind: .stagingParent)) }
         else { DescriptorSlot(empty: .stagingParent) }
         stagingName = staging?.name
-        unquarantined = RelaxedCounter()
+        shortfallCounters = RelaxedCounters(count: VolumeShortfalls.Kind.allCases.count)
+        // Unknown capabilities (the call failed): assumed present, as before they were read.
+        let capabilities = Sys.volumeCapabilities(root)
+        compresses = capabilities.map { $0.format & UInt32(VOL_CAP_FMT_DECMPFS_COMPRESSION) != 0 } ?? true
+        hasNativeExtendedAttributes = capabilities.map { $0.interfaces & UInt32(VOL_CAP_INT_EXTENDED_ATTR) != 0 } ?? true
+        identifiesFiles = capabilities.map { $0.format & UInt32(VOL_CAP_FMT_PERSISTENTOBJECTIDS) != 0 } ?? false
         self.path = path
         self.options = options
         umask = getumask()
         isRoot = geteuid() == 0
         openBeneath = options.resolvesBeneath ? O_RESOLVE_BENEATH : 0
         atBeneath = options.resolvesBeneath ? AT_RESOLVE_BENEATH : 0
-        var resolved = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
-        // Unsafe: the array's buffer to `fcntl(F_GETPATH)`, which writes the descriptor's path there. Safe: `MAXPATHLEN`
-        // bytes, the most `F_GETPATH` writes (so not `nil`), valid inside `withUnsafeMutableBytes`.
-        let got = resolved.withUnsafeMutableBytes { unsafe fcntl(root, F_GETPATH, $0.baseAddress!) }
-        resolvedPath = got == 0 ? Array(resolved.prefix { $0 != 0 }) : []
         if options.quarantinesDestination, let quarantine = options.quarantine {
             do {
                 if let code = quarantine.apply(root) { try quarantineFailed(code, path: .none) }
             } catch {
+                // A staging directory just made for this destination is removed with it (empty: nothing is in it yet).
+                if let staging {
+                    // Unsafe: `CString.with`'s NUL-terminated copy of the name to `unlinkat`. Safe: valid inside the body.
+                    _ = unsafe CString.with(staging.name.span.bytes) { unsafe Sys.unlinkat(staging.parent, $0, AT_REMOVEDIR) }
+                }
                 // Every property is set, so `deinit` runs after this throw: the slots close once, here, and their
                 // `deinit` then finds them empty. (Closing the raw descriptor here and again in `deinit` was the double
                 // close the 2026-11-23 survey found.)
@@ -168,12 +182,14 @@ public final class Destination: Sendable {
         rootSlot = DescriptorSlot(OwnedDescriptor(adopting: root, kind: .reopenedDestination))
         stagingParent = DescriptorSlot(empty: .stagingParent)
         stagingName = nil
-        unquarantined = original.unquarantined
+        shortfallCounters = original.shortfallCounters
+        compresses = original.compresses
+        hasNativeExtendedAttributes = original.hasNativeExtendedAttributes
+        identifiesFiles = original.identifiesFiles
         path = original.path
         self.options = options
         umask = original.umask
         isRoot = original.isRoot
-        resolvedPath = original.resolvedPath
         openBeneath = options.resolvesBeneath ? O_RESOLVE_BENEATH : 0
         atBeneath = options.resolvesBeneath ? AT_RESOLVE_BENEATH : 0
     }
@@ -197,14 +213,20 @@ public final class Destination: Sendable {
         return Destination(reopening: self, root: duplicate, options: options)
     }
 
-    /// How many items (files, directories, links) this destination made without the options' quarantine because their
-    /// volume doesn't support extended attributes (`setxattr` fails with `ENOTSUP`: some network and FAT volumes).
-    /// Such an item isn't a failure: the volume can't hold the attribute, as it couldn't hold the archive's. Counted
-    /// per attempt: a directory made as a parent and listed later counts twice.
-    public var unquarantinedItems: Int { unquarantined.value }
+    /// What this destination (and those reopened from it) made differently, or didn't make, because the volume can't
+    /// hold it: none of it a failure. See ``VolumeShortfalls``.
+    public var shortfalls: VolumeShortfalls {
+        VolumeShortfalls(counters: shortfallCounters)
+    }
+
+    /// Counts one item that fell short.
+    @inline(__always)
+    func countShortfall(_ kind: VolumeShortfalls.Kind) {
+        shortfallCounters.add(at: kind.rawValue)
+    }
 
     /// Sets the options' quarantine (if any) on an open item. A volume that can't hold it (`ENOTSUP`, `EOPNOTSUPP`)
-    /// counts the item in ``unquarantinedItems`` instead of failing it; any other error throws.
+    /// counts the item in ``VolumeShortfalls/unquarantinedItems`` instead of failing it; any other error throws.
     @inline(__always)
     func quarantine(_ descriptor: Int32, path: PathRef) throws(DiskError) {
         guard let quarantine = options.quarantine else { return }
@@ -213,8 +235,8 @@ public final class Destination: Sendable {
 
     /// A failed quarantine: counted if the volume doesn't support it, thrown otherwise.
     func quarantineFailed(_ code: Int32, path: PathRef) throws(DiskError) {
-        if code == ENOTSUP || code == EOPNOTSUPP {
-            _ = unquarantined.add()
+        if Self.isUnsupported(code) {
+            countShortfall(.unquarantined)
             return
         }
         throw .system("setxattr quarantine", path: path, code: code)
@@ -232,37 +254,43 @@ public final class Destination: Sendable {
         stagingParent.close()
     }
 
-    /// `mkdir -p`: the directory and its missing parents (following links in it: the caller's own path).
+    /// `mkdir -p`: the directory and its missing parents (following links in it: the caller's own path). The whole path
+    /// first, so a directory whose parents exist (the usual case) is one call; the parents are made, nearest last, only
+    /// when that call finds one missing (`ENOENT`). (A `mkdirat` per component cost one call per level: 7 of a 32 KB
+    /// file's 14.)
     static func makeDirectories(_ directory: FilePath) throws(DiskError) {
-        var made = FilePath(directory.root?.string ?? "")
-        for component in directory.components {
-            made.append(component)
-            // Unsafe: `withPlatformString`'s C string to `mkdirat`. Safe: NUL-terminated and valid inside the closure,
-            // which the call returns within.
-            let result = unsafe made.withPlatformString { unsafe Sys.mkdirat(AT_FDCWD, $0, 0o755) }
-            if result != 0, errno != EEXIST { throw .system("mkdir", path: made.string, code: errno) }
-        }
+        // Unsafe: `withPlatformString`'s C string to `mkdirat`. Safe: NUL-terminated and valid inside the closure,
+        // which the call returns within.
+        let result = unsafe directory.withPlatformString { unsafe Sys.mkdirat(AT_FDCWD, $0, 0o755) }
+        let code = result == 0 ? 0 : errno
+        if code == 0 || code == EEXIST { return }
+        let parent = directory.removingLastComponent()
+        guard code == ENOENT, parent != directory, !parent.isEmpty else { throw .system("mkdir", path: directory.string, code: code) }
+        try makeDirectories(parent)
+        // Unsafe: as above.
+        let retried = unsafe directory.withPlatformString { unsafe Sys.mkdirat(AT_FDCWD, $0, 0o755) }
+        if retried != 0, errno != EEXIST { throw .system("mkdir", path: directory.string, code: errno) }
     }
 
     // MARK: Staging
 
-    /// A hidden staging directory beside `final` (`.NAME.partial-XXXXXX` in its parent), for extracting where nothing
+    /// A hidden staging directory beside `final` (`.NAME.partial-HOST.PID.START.RANDOM` in its parent: see
+    /// ``sweepAbandoned(in:)``), for extracting where nothing
     /// is visible until ``publish(as:uniquing:)`` renames it into place: what an app shows the user only when complete.
     ///
     /// - Parameters:
     ///   - final: Where the result will go (its parent must exist).
     ///   - options: How entries are made.
     public static func staging(for final: FilePath, options: DestinationOptions = .init()) throws(DiskError) -> Destination {
-        let parentPath = final.removingLastComponent()
+        // A bare name's parent is the working directory (`removingLastComponent` leaves an empty path, which no call opens).
+        let parentPath = final.components.count == 1 && final.root == nil ? FilePath(".") : final.removingLastComponent()
         // Unsafe: `withPlatformString`'s C string to `openat`. Safe: NUL-terminated and valid inside the closure, which
         // the call returns within.
         let parent = unsafe parentPath.withPlatformString { unsafe Sys.openat(AT_FDCWD, $0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
         guard parent >= 0 else { throw .system("open", path: parentPath.string, code: errno) }
         let base = final.lastComponent?.string ?? "Extracted"
-        var generator = SystemRandomNumberGenerator()
         for _ in 0..<64 {
-            let suffix = String(generator.next() & 0xFF_FFFF, radix: 16)
-            let name = Array(".\(base).partial-\(suffix)".utf8)
+            let name = StagingName.make(base: base, kind: StagingName.partial)
             // Unsafe: `CString.with`'s pointer to `mkdirat`. Safe: its NUL-terminated copy of `name`, valid inside
             // the body, which the call returns within.
             let made = unsafe CString.with(name.span.bytes) { unsafe Sys.mkdirat(parent, $0, 0o700) }
@@ -289,22 +317,41 @@ public final class Destination: Sendable {
 
     /// Moves a staging destination into place as `final` (in the same parent), atomically and without replacing
     /// anything (`renameatx_np` with `RENAME_EXCL`). With `uniquing`, a taken name becomes `NAME 2`, `NAME 3`, … as the
-    /// Finder and Archive Utility name them.
+    /// Finder and Archive Utility name them. A folder locked by its root entry's flags is published with them.
     ///
     /// - Returns: Where it went.
+    /// - Throws: ``DiskError/refused(_:)`` if `final`'s parent is another directory than the staging directory's (it
+    ///   goes only beside it: ``staging(for:options:)``'s `final`).
     @discardableResult
     public func publish(as final: FilePath, uniquing: Bool = true) throws(DiskError) -> FilePath {
         guard let staging else { throw .refused("publish: not a staging destination") }
-        let base = final.lastComponent?.stem ?? "Extracted"
-        let ext = final.lastComponent?.extension.map { ".\($0)" } ?? ""
+        try checkSibling(final)
+        let whole = final.lastComponent?.string ?? "Extracted"
+        let (base, ext) = Self.uniquingParts(whole)
+        /// The folder's locking flags (an archive's entry for its root gave them), lifted for the rename.
+        var lifted: UInt32?
+        defer { if let lifted { _ = Sys.fchflags(root, lifted) } }
         for attempt in 1...10_000 {
-            let name = attempt == 1 ? (final.lastComponent?.string ?? base) : "\(base) \(attempt)\(ext)"
-            // Unsafe (both lines): two C strings to `renameatx_np`. Safe: `from` is `CString.with`'s NUL-terminated copy
-            // of the staging name and `$0` is `withCString`'s; each is valid inside its closure; the call is in both.
-            let moved = unsafe CString.with(staging.name.span.bytes) { from in
-                name.withCString { unsafe Sys.renameatx(staging.parent, from, staging.parent, $0, UInt32(RENAME_EXCL)) }
+            let name = attempt == 1 ? whole : "\(base) \(attempt)\(ext)"
+            // Unsafe (both lines): two C strings to `renameExclusively`. Safe: `from` is `CString.with`'s NUL-terminated
+            // copy of the staging name and `$0` is `withCString`'s; each is valid inside its closure; the call is in both.
+            var moved = unsafe CString.with(staging.name.span.bytes) { from in
+                name.withCString { unsafe Self.renameExclusively(staging.parent, from, staging.parent, $0) }
+            }
+            if moved != 0, errno == EPERM, lifted == nil, let flags = Self.liftLocks(root) {
+                // A locked folder (`uchg`, `uappnd`) isn't renamed: its flags lifted through its descriptor for the
+                // rename and put back after (the `defer`), as `setAside` does for an item.
+                lifted = flags
+                // Unsafe: as above.
+                moved = unsafe CString.with(staging.name.span.bytes) { from in
+                    name.withCString { unsafe Self.renameExclusively(staging.parent, from, staging.parent, $0) }
+                }
             }
             if moved == 0 {
+                if let restored = lifted {
+                    _ = Sys.fchflags(root, restored)
+                    lifted = nil
+                }
                 close()
                 return final.removingLastComponent().appending(name)
             }
@@ -312,6 +359,36 @@ public final class Destination: Sendable {
             guard code == EEXIST, uniquing else { throw .system("rename", path: final.string, code: code) }
         }
         throw .exists(final.string)
+    }
+
+    /// The locking flags that stop a rename (`EPERM`): `UF_IMMUTABLE`, `UF_APPEND`, and `SF_IMMUTABLE`, `SF_APPEND` (only
+    /// root lifts those).
+    private static var renameLocks: UInt32 { UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) }
+
+    /// Lifts an open item's locking flags: the flags to put back after, or `nil` if it has none (or they can't be lifted).
+    private static func liftLocks(_ descriptor: Int32) -> UInt32? {
+        var info = stat()
+        guard Sys.fstat(descriptor, &info) == 0, info.st_flags & renameLocks != 0,
+              Sys.fchflags(descriptor, info.st_flags & ~renameLocks) == 0
+        else { return nil }
+        return info.st_flags
+    }
+
+    /// Refuses a `final` whose parent is another directory than the staging directory's: publishing renames within that
+    /// directory (never into another), so a name in another one would say where it didn't go. Compared by the
+    /// directories themselves (device and inode), not their spellings; a parent no longer at its path (renamed since
+    /// the staging directory was made) isn't another directory, and publishing goes on in the staging directory's.
+    private func checkSibling(_ final: FilePath) throws(DiskError) {
+        guard let staging else { return }
+        let parentPath = final.components.count == 1 && final.root == nil ? FilePath(".") : final.removingLastComponent()
+        var given = stat(), own = stat()
+        // Unsafe: `withPlatformString`'s C string to `fstatat`, which fills `given`. Safe: NUL-terminated, valid inside
+        // the closure; `given` is a local.
+        guard unsafe parentPath.withPlatformString({ unsafe Sys.fstatat(AT_FDCWD, $0, &given, 0) }) == 0, Sys.fstat(staging.parent, &own) == 0
+        else { return }
+        if given.st_dev != own.st_dev || given.st_ino != own.st_ino {
+            throw .refused("publish: \(final.string) isn't beside the staging directory")
+        }
     }
 
     /// Publishes a staging destination as Archive Utility publishes an expansion (measured, 2026-11-21): one top-level
@@ -322,60 +399,269 @@ public final class Destination: Sendable {
     ///
     /// The folder keeps the staging directory's mode (0700, as Archive Utility's folders have) unless an entry set it
     /// (an archive's entry for its root); the quarantine it gets is the options' (``DestinationOptions/quarantinesDestination``).
-    /// A single item keeps everything its entries gave it.
+    /// A single item keeps everything its entries gave it (locking flags included: lifted for the rename and put back).
+    /// `final`'s parent must be the staging directory's, as for ``publish(as:uniquing:)``.
     ///
+    /// - Parameter topLevel: The archive's top-level names as the extraction planned them
+    ///   (``ExtractionReport/topLevelNames``): Archive Utility counts the archive's names, not what's on disk, so several
+    ///   names publish the folder even when one item came out (a duplicate dropped, an entry that failed). One name
+    ///   still needs one item there (a refused symbolic link or a skipped device publishes the folder). `nil`: the
+    ///   listing alone decides.
     /// - Returns: Where the item or folder went.
     @discardableResult
-    public func publishUnwrapped(as final: FilePath) throws(DiskError) -> FilePath {
+    public func publishUnwrapped(as final: FilePath, topLevel: TopLevelNames? = nil) throws(DiskError) -> FilePath {
         guard let staging else { throw .refused("publish: not a staging destination") }
+        if let topLevel, !topLevel.isSingle { return try publish(as: final, uniquing: true) }
+        try checkSibling(final)
         guard let name = try onlyItem() else { return try publish(as: final, uniquing: true) }
         let text = String(decoding: name, as: UTF8.self)
-        let component = FilePath.Component(text)
-        let base = component?.stem ?? text
-        let ext = component?.extension.map { ".\($0)" } ?? ""
+        let (base, ext) = Self.uniquingParts(text)
         let parentPath = final.removingLastComponent()
         var lentWrite: mode_t?
+        /// The item, open while its locking flags are lifted for the rename (`EPERM`), and the flags to put back.
+        var locked: (descriptor: Int32, flags: UInt32)?
+        defer {
+            if let locked {
+                _ = Sys.fchflags(locked.descriptor, locked.flags)
+                Sys.close(locked.descriptor)
+            }
+        }
+        /// The spelling the item is renamed through: the listing's, unless the volume finds it only through another.
+        var source = name
+        var triedSpellings = false
         for attempt in 1...10_000 {
             let candidate = attempt == 1 ? text : "\(base) \(attempt)\(ext)"
-            // Unsafe (both lines): two C strings to `renameatx_np`. Safe: `from` is `CString.with`'s NUL-terminated copy
-            // of the item's name and `$0` is `withCString`'s; each is valid inside its closure; the call is in both.
-            var moved = unsafe CString.with(name.span.bytes) { from in
-                candidate.withCString { unsafe Sys.renameatx(root, from, staging.parent, $0, UInt32(RENAME_EXCL)) }
+            // Unsafe (both lines): two C strings to `renameExclusively`. Safe: `from` is `CString.with`'s NUL-terminated
+            // copy of the item's name and `$0` is `withCString`'s; each is valid inside its closure; the call is in both.
+            var moved = unsafe CString.with(source.span.bytes) { from in
+                candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
             }
             var code = errno
+            if moved != 0, code == ENOENT, !triedSpellings {
+                // FAT lists an item made under a composed name decomposed, but renames it only through the spelling
+                // that made it (`stat` finds either): the other normalizations, whichever attempt first gets here (a
+                // taken name fails before the source is looked up: `EEXIST` first, `ENOENT` at `NAME 2`). The one that
+                // works is kept for the attempts after.
+                triedSpellings = true
+                for spelling in Self.otherSpellings(of: name) {
+                    // Unsafe: as above, with the other spelling.
+                    moved = unsafe CString.with(spelling.span.bytes) { from in
+                        candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
+                    }
+                    code = errno
+                    if moved == 0 || code != ENOENT {
+                        source = spelling
+                        break
+                    }
+                }
+            }
+            if moved != 0, code == EPERM, locked == nil {
+                // A locked item (`uchg`, `uappnd`) isn't renamed: its flags lifted through a descriptor for the rename
+                // and put back after (the `defer`), as `setAside` does.
+                // Unsafe: the item's name to `openat` (the item itself, a link not followed). Safe: `CString.with`'s
+                // NUL-terminated copy, valid inside the body.
+                let item = unsafe CString.with(source.span.bytes) { unsafe Sys.openat(root, $0, O_RDONLY | O_SYMLINK | O_CLOEXEC) }
+                if item >= 0, let flags = Self.liftLocks(item) {
+                    locked = (item, flags)
+                    // Unsafe: as for the first rename.
+                    moved = unsafe CString.with(source.span.bytes) { from in
+                        candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
+                    }
+                    code = errno
+                } else if item >= 0 {
+                    Sys.close(item)
+                }
+            }
             if moved != 0, code == EACCES, lentWrite == nil {
                 // A directory moved to another parent needs write permission on itself (its `..` changes): lend a
                 // read-only one the owner's write bit for the rename.
                 var info = stat()
                 // Unsafe (the next two): the item's name to `fstatat` (which fills `info`) and to `fchmodat`. Safe:
                 // `CString.with`'s NUL-terminated copy, valid inside each body; `info` is a local `stat`.
-                let found = unsafe CString.with(name.span.bytes) { unsafe Sys.fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW) }
+                let found = unsafe CString.with(source.span.bytes) { unsafe Sys.fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW) }
                 guard found == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_mode & S_IWUSR == 0,
-                      unsafe CString.with(name.span.bytes, { unsafe fchmodat(root, $0, (info.st_mode & 0o7777) | S_IWUSR, 0) }) == 0
+                      unsafe CString.with(source.span.bytes, { unsafe fchmodat(root, $0, (info.st_mode & 0o7777) | S_IWUSR, 0) }) == 0
                 else { throw .system("rename", path: path.appending(text).string, code: EACCES) }
                 lentWrite = info.st_mode & 0o7777
                 // Unsafe: as for the first rename.
-                moved = unsafe CString.with(name.span.bytes) { from in
-                    candidate.withCString { unsafe Sys.renameatx(root, from, staging.parent, $0, UInt32(RENAME_EXCL)) }
+                moved = unsafe CString.with(source.span.bytes) { from in
+                    candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
                 }
                 code = errno
             }
             if moved == 0 {
                 // Unsafe: the new name to `fchmodat`. Safe: `withCString`'s, valid inside the closure.
                 if let lentWrite { _ = candidate.withCString { unsafe fchmodat(staging.parent, $0, lentWrite, 0) } }
-                discard()
+                discardEmptied()
                 return parentPath.appending(candidate)
             }
             guard code == EEXIST else {
                 // Unsafe: the item's name to `fchmodat`. Safe: `CString.with`'s NUL-terminated copy, valid in the body.
-                if let lentWrite { _ = unsafe CString.with(name.span.bytes) { unsafe fchmodat(root, $0, lentWrite, 0) } }
+                if let lentWrite { _ = unsafe CString.with(source.span.bytes) { unsafe fchmodat(root, $0, lentWrite, 0) } }
                 throw .system("rename", path: path.appending(text).string, code: code)
             }
         }
         throw .exists(parentPath.appending(text).string)
     }
 
-    /// The name of the destination's only item, or `nil` if it holds none or several.
+    /// `unlinkat` of `name` (a name, or a path from `directory`) for `.replace`; where the volume finds the item through
+    /// `name` but unlinks it only through the spelling that made it (exFAT: `ENOENT` through the decomposed spelling of
+    /// a name made composed, which is also how it lists it; probed), through another normalization of the name or of
+    /// the listed one, checked to be the same item (device and inode, and only one name: no hard-link sibling).
+    ///
+    /// - Returns: 0, or -1 with `errno` set.
+    func unlinkItem(_ directory: Int32, _ name: UnsafePointer<CChar>, flags: Int32) -> Int32 {
+        // The caller's contract: `name` NUL-terminated, valid for the call.
+        // Unsafe: `name` to `unlinkat`. Safe: as above; read only during the call.
+        if unsafe Sys.unlinkat(directory, name, flags) == 0 { return 0 }
+        guard errno == ENOENT else { return -1 }
+        var item = stat()
+        // Unsafe: `name` to `fstatat`, which fills `item`. Safe: as above; `item` is a local.
+        guard unsafe Sys.fstatat(directory, name, &item, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0, item.st_nlink == 1 else {
+            errno = ENOENT
+            return -1
+        }
+        // Unsafe: `name`'s length, and its bytes read by `lastSlash`. Safe: NUL-terminated.
+        let count = unsafe strlen(name)
+        var slash = count - 1
+        // Unsafe: reads byte `slash`. Safe: `0 <= slash < count`.
+        while slash >= 0, unsafe name[slash] != 0x2F {
+            slash -= 1
+        }
+        // Unsafe: the parent's path (a NUL-terminated copy of `name`'s first `slash` bytes) or a literal to `openat`.
+        // Safe: each valid for its call.
+        let parent = slash > 0
+            ? unsafe CString.with(UnsafeRawPointer(name), count: slash) { unsafe Sys.openat(directory, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | openBeneath) }
+            : unsafe Sys.openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else {
+            errno = ENOENT
+            return -1
+        }
+        defer { Sys.close(parent) }
+        // The candidates: the leaf's other normalizations (exFAT unlinks an item made composed only through the
+        // composed spelling, and lists it decomposed), then the names the directory lists for the same item, and theirs.
+        // Unsafe: the leaf's bytes, after the slash. Safe: within `name`, before its NUL.
+        let leaf = unsafe [UInt8](UnsafeRawBufferPointer(start: name + (slash + 1), count: count - slash - 1))
+        var candidates = Self.otherSpellings(of: leaf)
+        for listed in Self.listedNames(of: item, in: parent) {
+            candidates.append(listed)
+            candidates.append(contentsOf: Self.otherSpellings(of: listed))
+        }
+        for candidate in candidates where candidate != leaf {
+            var info = stat()
+            // Unsafe (the next two): the candidate's NUL-terminated copy to `fstatat` and `unlinkat`. Safe: valid inside
+            // each body; `info` is a local.
+            guard unsafe CString.with(candidate.span.bytes, { unsafe Sys.fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
+                  info.st_dev == item.st_dev, info.st_ino == item.st_ino
+            else { continue }
+            if unsafe CString.with(candidate.span.bytes, { unsafe Sys.unlinkat(parent, $0, flags & AT_REMOVEDIR) }) == 0 { return 0 }
+        }
+        errno = ENOENT
+        return -1
+    }
+
+    /// The names `directory` lists for `item` (its device and inode).
+    private static func listedNames(of item: stat, in directory: Int32) -> [[UInt8]] {
+        // `fdopendir` takes the descriptor it's given: a duplicate, so the caller's stays open.
+        let own = Sys.duplicate(directory)
+        guard own >= 0 else { return [] }
+        // Unsafe: `fdopendir` returns a stream pointer, which takes `own`. Safe: checked for `nil`; closed once (the
+        // `defer`) on every path after.
+        guard let stream = unsafe fdopendir(own) else {
+            Sys.close(own)
+            return []
+        }
+        // Unsafe: `closedir` on the stream. Safe: open until then, closed exactly once.
+        defer { unsafe Sys.closedir(stream, descriptor: own) }
+        var names: [[UInt8]] = []
+        // Unsafe: `readdir` on the stream. Safe: the entry is valid for this iteration only, where it's used.
+        while let entry = unsafe readdir(stream) {
+            // Unsafe: the entry's name, as a C string, to `fstatat` and copied out. Safe: `d_name` is NUL-terminated
+            // within the entry, valid inside this iteration's closure.
+            let name: [UInt8]? = unsafe withUnsafePointer(to: entry.pointee.d_name) { tuple in
+                let listed = unsafe UnsafeRawPointer(tuple).assumingMemoryBound(to: CChar.self)
+                if unsafe strcmp(listed, ".") == 0 || strcmp(listed, "..") == 0 { return nil }
+                var info = stat()
+                guard unsafe Sys.fstatat(directory, listed, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == item.st_dev, info.st_ino == item.st_ino
+                else { return nil }
+                return unsafe [UInt8](UnsafeRawBufferPointer(start: listed, count: strlen(listed)))
+            }
+            if let name { names.append(name) }
+        }
+        return names
+    }
+
+    /// How a taken name is uniqued (`NAME 2`, `NAME 2.ext`): its base and its extension (with the dot). A name whose base
+    /// would be empty, `.`, or `..` (`..gz`, `...gz`, `.zip`) is uniqued whole, as Archive Utility does (`..gz 2`).
+    static func uniquingParts(_ name: String) -> (base: String, ext: String) {
+        guard let component = FilePath.Component(name), let ext = component.extension else { return (name, "") }
+        let stem = component.stem
+        if stem.isEmpty || stem == "." || stem == ".." { return (name, "") }
+        return (stem, ".\(ext)")
+    }
+
+    /// `name` composed (NFC) and decomposed (NFD), each where it differs from `name`: the spellings a volume may know an
+    /// item by when its listing gives another. Empty for an ASCII name; a name that isn't UTF-8 has none.
+    static func otherSpellings(of name: [UInt8]) -> [[UInt8]] {
+        guard name.contains(where: { $0 >= 0x80 }) else { return [] }
+        let utf8 = CFStringBuiltInEncodings.UTF8.rawValue
+        // Unsafe: the name's bytes to `CFStringCreateWithBytes`, which copies them. Safe: the buffer is valid inside the
+        // closure, `count` bytes long.
+        guard let string = name.withUnsafeBufferPointer({ unsafe CFStringCreateWithBytes(nil, $0.baseAddress, $0.count, utf8, false) })
+        else { return [] }
+        var spellings: [[UInt8]] = []
+        for form in [CFStringNormalizationForm.C, .D] {
+            guard let mutable = CFStringCreateMutableCopy(nil, 0, string) else { continue }
+            CFStringNormalize(mutable, form)
+            let range = CFRange(location: 0, length: CFStringGetLength(mutable))
+            var used = 0
+            // Unsafe: `CFStringGetBytes` measuring (no buffer) into a local. Safe: `nil` and 0 for the buffer.
+            _ = unsafe CFStringGetBytes(mutable, range, utf8, 0, false, nil, 0, &used)
+            var bytes = [UInt8](repeating: 0, count: used)
+            // Unsafe: `CFStringGetBytes` into `bytes`. Safe: `used` bytes, as measured above, fit the buffer exactly.
+            _ = bytes.withUnsafeMutableBufferPointer { unsafe CFStringGetBytes(mutable, range, utf8, 0, false, $0.baseAddress, used, nil) }
+            if bytes != name, !spellings.contains(bytes) { spellings.append(bytes) }
+        }
+        return spellings
+    }
+
+    /// Renames `from` (in `fromDirectory`) to `to` (in `toDirectory`) without replacing anything: `renameatx_np` with
+    /// `RENAME_EXCL`. A volume without it (exFAT, FAT: `ENOTSUP`) gets a placeholder made exclusively under the new
+    /// name (a directory for a directory, an empty file otherwise), which the rename then replaces: only the
+    /// placeholder can be replaced, never an item someone else made there.
+    ///
+    /// - Returns: 0, or -1 with `errno` set (`EEXIST`: the name is taken).
+    static func renameExclusively(_ fromDirectory: Int32, _ from: UnsafePointer<CChar>, _ toDirectory: Int32, _ to: UnsafePointer<CChar>) -> Int32 {
+        // The caller's contract: both names NUL-terminated, valid for the call.
+        // Unsafe: both names to `renameatx`. Safe: as above; read only during the call.
+        if unsafe Sys.renameatx(fromDirectory, from, toDirectory, to, UInt32(RENAME_EXCL)) == 0 { return 0 }
+        let code = errno
+        guard isUnsupported(code) else { return -1 }
+        var info = stat()
+        // Unsafe: `from` to `fstatat`, which fills `info`. Safe: NUL-terminated; `info` is a local.
+        guard unsafe Sys.fstatat(fromDirectory, from, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return -1 }
+        let isDirectory = info.st_mode & S_IFMT == S_IFDIR
+        if isDirectory {
+            // Unsafe: `to` to `mkdirat`. Safe: NUL-terminated; read only during the call.
+            guard unsafe Sys.mkdirat(toDirectory, to, 0o700) == 0 else { return -1 }
+        } else {
+            // Unsafe: `to` to `openat`. Safe: NUL-terminated; read only during the call.
+            let placeholder = unsafe Sys.openat(toDirectory, to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard placeholder >= 0 else { return -1 }
+            Sys.close(placeholder)
+        }
+        // Unsafe: both names to `renameatx` (no flags: `renameat`). Safe: as above.
+        if unsafe Sys.renameatx(fromDirectory, from, toDirectory, to, 0) == 0 { return 0 }
+        let failure = errno
+        // Unsafe: `to` to `unlinkat`. Safe: NUL-terminated; read only during the call.
+        _ = unsafe Sys.unlinkat(toDirectory, to, isDirectory ? AT_REMOVEDIR : 0)
+        errno = failure
+        return -1
+    }
+
+    /// The name of the destination's only item, or `nil` if it holds none or several. On a volume without native
+    /// extended attributes, `._NAME` beside `NAME` is `NAME`'s attributes (AppleDouble: every item has one there, the
+    /// kernel's provenance attribute alone makes it), not an item: a rename of `NAME` takes it along.
     func onlyItem() throws(DiskError) -> [UInt8]? {
         // `fdopendir` takes the descriptor it's given (and `closedir` closes it): a second one, so `root` stays open.
         // Unsafe: a literal's C string to `openat`. Safe: NUL-terminated, read only during the call.
@@ -391,6 +677,8 @@ public final class Destination: Sendable {
         // Unsafe: `closedir` on the stream. Safe: open until then, closed exactly once, and not used after.
         defer { unsafe Sys.closedir(stream, descriptor: directory) }
         var only: [UInt8]?
+        /// A `._` name, on a volume without native extended attributes: an item's AppleDouble file, or an item.
+        var appleDouble: [UInt8]?
         // Unsafe: `readdir` on the stream, returning a pointer to an entry. Safe: the open stream; the entry is the
         // stream's, valid until the next `readdir` or `closedir` on it, and used only in this iteration's body.
         while let entry = unsafe readdir(stream) {
@@ -404,20 +692,91 @@ public final class Destination: Sendable {
                 return unsafe Array(UnsafeRawBufferPointer(start: bytes, count: strlen(bytes.assumingMemoryBound(to: CChar.self))))
             }
             if name == [0x2E] || name == [0x2E, 0x2E] { continue }
+            if !hasNativeExtendedAttributes, name.starts(with: [0x2E, 0x5F]) {
+                // Two `._` names: two items at least.
+                if appleDouble != nil { return nil }
+                appleDouble = name
+                continue
+            }
             if only != nil { return nil }
             only = name
         }
-        return only
+        guard let appleDouble else { return only }
+        guard let only else { return appleDouble }
+        // `._NAME` with `NAME` is one item; with another name, two.
+        return appleDouble.count == only.count + 2 && appleDouble.dropFirst(2).elementsEqual(only) ? only : nil
     }
 
-    /// Removes a staging destination and everything in it (after a failure or cancellation), then closes it
-    /// (``close()``). A destination that isn't a staging one is only closed: what it wrote stays.
-    public func discard() {
-        guard let staging else { return close() }
-        // The root is inside what's removed: closed first, then the parent once the removal is done.
+    /// Discards a staging destination and everything in it (after a failure or cancellation), and closes it
+    /// (``close()``). Instant whatever it holds: the directory is renamed aside (`.NAME.discarded-…`, hidden, in the same
+    /// parent) and removed on a background queue (a ``Removal``), so nothing the user sees remains when this returns.
+    /// A process that ends before the removal does leaves the directory for ``sweepAbandoned(in:)``. A destination
+    /// that isn't a staging one is only closed: what it wrote stays.
+    ///
+    /// - Returns: The removal, for a caller that waits for it (a test); `nil` for a destination that isn't a staging
+    ///   one.
+    @discardableResult
+    public func discard() -> Removal? {
+        guard let staging else {
+            close()
+            return nil
+        }
+        // The removal's own descriptor of the directory: it empties that directory, whatever is renamed afterwards,
+        // and removes the name only while it's still this directory.
+        let held = Sys.duplicate(root)
         rootSlot.close()
-        TreeRemoval.remove(name: staging.name, in: staging.parent)
+        // Renamed aside, so the staging name is free and the tree out of the way at once; if that fails (it shouldn't:
+        // the parent and the name are this destination's), the removal takes the staging name itself.
+        var name = staging.name
+        for _ in 0..<64 {
+            let aside = StagingName.make(base: Self.baseName(ofStaging: staging.name), kind: StagingName.discarded)
+            // Unsafe (both lines): two C strings to `renameExclusively`. Safe: `CString.with`'s NUL-terminated copies,
+            // each valid inside its closure; the call is in both.
+            let moved = unsafe CString.with(staging.name.span.bytes) { from in
+                unsafe CString.with(aside.span.bytes) { unsafe Self.renameExclusively(staging.parent, from, staging.parent, $0) }
+            }
+            if moved == 0 {
+                name = aside
+                break
+            }
+            if errno != EEXIST { break }
+        }
+        // The removal's own descriptor of the parent: this destination's closes now.
+        let parent = Sys.duplicate(staging.parent)
+        if parent < 0 || held < 0 {
+            // Out of descriptors: removed here, as before.
+            if held >= 0 { Sys.close(held) }
+            if parent >= 0 { Sys.close(parent) }
+            TreeRemoval.remove(name: name, in: staging.parent)
+            close()
+            return nil
+        }
         close()
+        return Removal(directory: held, name: name, in: parent)
+    }
+
+    /// Removes a staging directory its only item was moved out of: empty (one `rmdir`, done before this returns), or
+    /// holding what a volume adds (an AppleDouble `._` file left by a failed move), discarded as any staging directory.
+    func discardEmptied() {
+        guard let staging else { return close() }
+        rootSlot.close()
+        // Unsafe: `CString.with`'s NUL-terminated copy of the name to `unlinkat`. Safe: valid inside the closure.
+        let removed = unsafe CString.with(staging.name.span.bytes) { unsafe Sys.unlinkat(staging.parent, $0, AT_REMOVEDIR) } == 0
+        if removed {
+            close()
+        } else {
+            discard()
+        }
+    }
+
+    /// The `NAME` part of a staging directory's name (`.NAME.partial-…`), for its discarded name.
+    static func baseName(ofStaging name: [UInt8]) -> String {
+        let marker = Array(".\(StagingName.partial)-".utf8)
+        var end = max(0, name.count - marker.count)
+        while end > 0, !name[end..<(end + marker.count)].elementsEqual(marker) {
+            end -= 1
+        }
+        return end > 1 ? String(decoding: name[1..<end], as: UTF8.self) : "Extracted"
     }
 
     // MARK: Modes
@@ -480,7 +839,8 @@ public final class Destination: Sendable {
         // parameter's contract); read only during the call.
         var descriptor = unsafe Sys.openat(directory, name, flags, mode)
         if descriptor >= 0 { return descriptor }
-        var code = errno
+        // Unsafe: `name` to `code`. Safe: as above.
+        var code = unsafe VolumeSpace.code(errno, directory: directory, name: name)
         if code == EEXIST {
             switch options.existingItems {
             case .fail: throw .exists(path.string)
@@ -489,7 +849,7 @@ public final class Destination: Sendable {
                 // A file or link (not a directory: `unlinkat` without `AT_REMOVEDIR` leaves those), the name itself.
                 // Unsafe (the next two): `name` to `unlinkat` and to `openat` again. Safe: the caller's NUL-terminated
                 // name, as above; read only during each call.
-                if unsafe Sys.unlinkat(directory, name, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0 {
+                if unsafe unlinkItem(directory, name, flags: AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0 {
                     descriptor = unsafe Sys.openat(directory, name, flags, mode)
                     if descriptor >= 0 { return descriptor }
                 }
@@ -504,7 +864,39 @@ public final class Destination: Sendable {
     @inline(__always)
     func finish(_ descriptor: Int32, attributes: inout AttributeList, path: PathRef) throws(DiskError) {
         try quarantine(descriptor, path: path)
-        if attributes.apply(descriptor) != 0 { throw .system("setattrlist", path: path, code: errno) }
+        try apply(&attributes, descriptor, path: path)
+    }
+
+    /// Sets `attributes` on an open item. Flags the volume refuses (`EINVAL`, `ENOTSUP`: exFAT and FAT keep only
+    /// `UF_HIDDEN` and `UF_IMMUTABLE`) are dropped on a retry and the item counted in
+    /// ``VolumeShortfalls/itemsWithoutFlags``; any other failure throws.
+    @inline(__always)
+    func apply(_ attributes: inout AttributeList, _ descriptor: Int32, path: PathRef) throws(DiskError) {
+        if attributes.apply(descriptor) == 0 { return }
+        try applyWithoutRefusedFlags(&attributes, descriptor, code: errno, path: path)
+    }
+
+    /// The retry: the flags every volume with flags keeps (and `UF_COMPRESSED`, which the writer set because the
+    /// volume compresses), then only `UF_COMPRESSED`. Out of line: only a failure gets here.
+    @inline(never)
+    func applyWithoutRefusedFlags(_ attributes: inout AttributeList, _ descriptor: Int32, code: Int32, path: PathRef) throws(DiskError) {
+        let compressed = UInt32(UF_COMPRESSED)
+        guard code == EINVAL || code == ENOTSUP || code == EOPNOTSUPP, let flags = attributes.flags, flags & ~compressed != 0 else {
+            throw .system("setattrlist", path: path, code: code)
+        }
+        let kept = flags & (compressed | UInt32(UF_HIDDEN) | UInt32(UF_IMMUTABLE))
+        // Each retry once: the second is skipped when it's the first again (no flags kept, or only `UF_COMPRESSED`),
+        // which would replace flags the first already dropped (a trap).
+        var tried = flags
+        for retry in [kept, flags & compressed] where retry != tried {
+            tried = retry
+            attributes.replaceFlags(with: retry != 0 ? retry : nil)
+            if attributes.apply(descriptor) == 0 {
+                countShortfall(.withoutFlags)
+                return
+            }
+        }
+        throw .system("setattrlist", path: path, code: code)
     }
 
     /// Opens `path`'s parent without following links (or uses the destination for a single name) and calls `body`
@@ -535,15 +927,25 @@ public final class Destination: Sendable {
         return try unsafe body(parent, path + slash + 1)
     }
 
+    /// How ``makeDirectory(_:_:mode:path:)`` found a directory.
+    enum DirectoryOutcome: Equatable {
+        /// It made it.
+        case made
+        /// It was there, owner-writable already.
+        case existed
+        /// It was there with this mode, which lacked the owner's read, write, or search: lent them (0700) while its
+        /// contents go in, to be put back after (the scheduler's directory pass does).
+        case lent(mode_t)
+    }
+
     /// Makes the directory `name` in `directory` (a checked parent), owner-writable while its contents go in; reuses
     /// one that's there.
-    ///
-    /// - Returns: Whether it was made (`false`: it was there).
-    func makeDirectory(_ directory: Int32, _ name: UnsafePointer<CChar>, mode: mode_t, path: PathRef) throws(DiskError) -> Bool {
+    func makeDirectory(_ directory: Int32, _ name: UnsafePointer<CChar>, mode: mode_t, path: PathRef) throws(DiskError) -> DirectoryOutcome {
         // The caller's contract: `name` is a NUL-terminated name, valid and unchanged for this call.
         // Unsafe: `name` to `mkdirat`. Safe: as above; read only during the call.
-        if unsafe Sys.mkdirat(directory, name, mode | 0o700) == 0 { return true }
-        let code = errno
+        if unsafe Sys.mkdirat(directory, name, mode | 0o700) == 0 { return .made }
+        // Unsafe: `name` to `code`. Safe: as above.
+        let code = unsafe VolumeSpace.code(errno, directory: directory, name: name)
         guard code == EEXIST else { throw .system("mkdir", path: path, code: code) }
         var info = stat()
         // Unsafe: `name` to `fstatat`, which fills `info`. Safe: `name` as above; `info` is a local `stat`.
@@ -551,20 +953,19 @@ public final class Destination: Sendable {
             throw .system("stat", path: path, code: errno)
         }
         if info.st_mode & S_IFMT == S_IFDIR {
-            if info.st_mode & 0o700 != 0o700 {
-                // Unsafe: `name` to `fchmodat`. Safe: the caller's NUL-terminated name; read only during the call.
-                _ = unsafe fchmodat(directory, name, (info.st_mode & 0o7777) | 0o700, AT_SYMLINK_NOFOLLOW_ANY | atBeneath)
-                Sys.countOther()
-            }
-            return false
+            guard info.st_mode & 0o700 != 0o700 else { return .existed }
+            // Unsafe: `name` to `fchmodat`. Safe: the caller's NUL-terminated name; read only during the call.
+            let lent = unsafe fchmodat(directory, name, (info.st_mode & 0o7777) | 0o700, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0
+            Sys.countOther()
+            return lent ? .lent(info.st_mode & 0o7777) : .existed
         }
         // A file or link where a directory goes.
         // Unsafe (the next two lines): `name` to `unlinkat` and `mkdirat`. Safe: the caller's NUL-terminated name;
         // read only during each call.
-        guard options.existingItems == .replace, unsafe Sys.unlinkat(directory, name, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0,
+        guard options.existingItems == .replace, unsafe unlinkItem(directory, name, flags: AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0,
               unsafe Sys.mkdirat(directory, name, mode | 0o700) == 0
         else { throw .notADirectory(path.string) }
-        return true
+        return .made
     }
 
     /// Makes every missing directory of `path`'s parent, from the top, checking each that was there (a directory, not a
@@ -626,14 +1027,26 @@ public final class Destination: Sendable {
                 // Unsafe: `name` as a `PathRef`. Safe: as above; read only during the call, inside this body.
                 try unsafe quarantine(descriptor, path: PathRef(cString: name))
             }
-            // Unsafe: `name` as a `PathRef`. Safe: as above; read at once, into the error.
-            if attributes.apply(descriptor) != 0 { throw unsafe .system("setattrlist", path: PathRef(cString: name), code: errno) }
+            // Unsafe: `name` as a `PathRef`. Safe: as above; read only during the call, inside this body.
+            try unsafe apply(&attributes, descriptor, path: PathRef(cString: name))
         }
     }
 
-    /// Makes a symbolic link, with its mode and times (on the link itself).
+    /// Makes a symbolic link, with its mode and times (on the link itself). With ``SymbolicLinkPolicy/withinDestination``
+    /// its target is followed through the links already in the destination (``LinkResolution``); links made after it
+    /// aren't checked against it (an extraction's are: it checks every link against the whole plan).
     package func makeSymbolicLink(_ path: EntryPath, to target: RawSpan, metadata: EntryMetadata = .init()) throws(DiskError) {
         guard !path.isRoot else { throw .unsafePath("") }
+        if options.symbolicLinks == .withinDestination {
+            var resolution = LinkResolution(link: Array(copying: path.bytes), target: Array(copying: target))
+            resolving: while true {
+                switch resolution.next() {
+                case .inside: break resolving
+                case .outside: throw .refused("a symbolic link out of the destination: \(String(decoding: Array(copying: path.bytes), as: UTF8.self))")
+                case .lookUp: if let next = existingLinkTarget(resolution.resolved) { resolution.follow(next) }
+                }
+            }
+        }
         // Unsafe (the next two lines): `CString.with` hands each body a pointer. Safe: NUL-terminated copies of the
         // path's bytes (`byteCount` of them before the NUL: an `EntryPath` has none) and of the target's, each valid
         // inside its body; nothing below keeps either.
@@ -682,13 +1095,34 @@ public final class Destination: Sendable {
         return true
     }
 
+    /// The target of the symbolic link already at `path` (from the destination, no link before its last component), or
+    /// `nil` if what's there isn't one (or nothing is).
+    func existingLinkTarget(_ path: [UInt8]) -> [UInt8]? {
+        var info = stat()
+        // Unsafe: `CString.with`'s NUL-terminated copy of the path to `fstatat`, which fills `info`. Safe: valid inside
+        // the body; `info` is a local.
+        let found = unsafe CString.with(path.span.bytes) { unsafe Sys.fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) }
+        guard found == 0, info.st_mode & S_IFMT == S_IFLNK else { return nil }
+        var target = [UInt8](repeating: 0, count: Int(PATH_MAX))
+        Sys.countOther()
+        // Unsafe: the path's NUL-terminated copy and the array's buffer to `readlinkat`. Safe: both valid inside their
+        // closures; it writes at most `PATH_MAX` bytes, the buffer's size.
+        let count = unsafe CString.with(path.span.bytes) { name in
+            target.withUnsafeMutableBytes { unsafe readlinkat(root, name, $0.baseAddress!.assumingMemoryBound(to: CChar.self), $0.count) }
+        }
+        guard count >= 0 else { return nil }
+        target.removeLast(target.count - count)
+        return target
+    }
+
     /// Makes one symbolic link `path` (NUL-terminated, valid) pointing at `target`, in its parent opened without
     /// following links, then its mode and times on the link, its extended attributes and the quarantine through
     /// `O_SYMLINK`.
     ///
-    /// - Returns: `false` if something was there and the policy is ``ExistingItemPolicy/skip``.
+    /// - Returns: ``ItemOutcome/skipped`` if something was there and the policy is ``ExistingItemPolicy/skip``;
+    ///   ``ItemOutcome/unsupported`` (counted) if the volume has no symbolic links.
     @discardableResult
-    func makeSymbolicLink(_ path: UnsafePointer<CChar>, count: Int, target: UnsafePointer<CChar>, metadata: EntryMetadata, attributes blob: RawSpan?) throws(DiskError) -> Bool {
+    func makeSymbolicLink(_ path: UnsafePointer<CChar>, count: Int, target: UnsafePointer<CChar>, metadata: EntryMetadata, attributes blob: RawSpan?) throws(DiskError) -> ItemOutcome {
         // The caller's contract: `path` has `count` bytes and then a NUL, and `target` is NUL-terminated; both valid and
         // unchanged for this call. Every `PathRef` of `path` below is read before this returns (into an error's
         // string, or by the call it's passed to).
@@ -699,7 +1133,7 @@ public final class Destination: Sendable {
         }
         // Unsafe: `path` to `withParent`, which hands the body `name`. Safe: `count` bytes and a NUL, as above; `name`
         // is NUL-terminated (a pointer into `path`, or the whole of it), valid inside the body.
-        return try unsafe withParent(of: path, count: count) { directory, name throws(DiskError) -> Bool in
+        return try unsafe withParent(of: path, count: count) { directory, name throws(DiskError) -> ItemOutcome in
             // Unsafe: `target` and `name` to `symlinkat`. Safe: both NUL-terminated, valid in this body; read only
             // during the call.
             var created = unsafe Sys.symlinkat(target, directory, name) == 0
@@ -707,15 +1141,22 @@ public final class Destination: Sendable {
                 switch options.existingItems {
                 // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error's string.
                 case .fail: throw .exists(unsafe PathRef(cString: path).string)
-                case .skip: return false
+                case .skip: return .skipped
                 case .replace:
                     // Unsafe: `name` to `unlinkat`, then `target` and `name` to `symlinkat`. Safe: as for the first
                     // `symlinkat`.
-                    created = unsafe Sys.unlinkat(directory, name, 0) == 0 && Sys.symlinkat(target, directory, name) == 0
+                    created = unsafe unlinkItem(directory, name, flags: 0) == 0 && Sys.symlinkat(target, directory, name) == 0
                 }
             }
-            // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.
-            guard created else { throw .system("symlink", path: unsafe PathRef(cString: path), code: errno) }
+            guard created else {
+                let code = errno
+                if Self.isUnsupported(code) {
+                    countShortfall(.unsupported)
+                    return .unsupported
+                }
+                // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.
+                throw .system("symlink", path: unsafe PathRef(cString: path), code: code)
+            }
             // Links get 0755 whatever the umask; the archived mode otherwise (umask and special bits as for files).
             let mode = finalMode(metadata.mode, default: 0o755) & 0o777
             if options.quarantine != nil || blob != nil {
@@ -727,7 +1168,9 @@ public final class Destination: Sendable {
                 // Unsafe (the next two): `path` as a `PathRef`, to `apply` and `applyExtendedAttributes`. Safe:
                 // NUL-terminated; each reads the reference only while it runs, inside this call.
                 try unsafe quarantine(descriptor, path: PathRef(cString: path))
-                if let blob { try unsafe EntryAttributes.applyExtendedAttributes(descriptor, blob, path: PathRef(cString: path)) }
+                if let blob {
+                    try unsafe EntryAttributes.applyExtendedAttributes(descriptor, blob, path: PathRef(cString: path), skippingQuarantine: options.quarantine != nil)
+                }
             }
             var attributes = AttributeList(
                 times: metadata.times, owner: finalOwner(metadata.owner), mode: mode != 0o755 ? mode : nil,
@@ -736,12 +1179,13 @@ public final class Destination: Sendable {
             // Unsafe: `name` to `apply` (`setattrlistat`), and `path` as a `PathRef`. Safe: both NUL-terminated, valid
             // in this body; `name` is read during the call, the reference at once, into the error.
             if unsafe attributes.apply(directory, name) != 0 { throw .system("setattrlist", path: unsafe PathRef(cString: path), code: errno) }
-            return true
+            return .made
         }
     }
 
     /// Makes `path` another name of the file at `existing`, both inside the destination, following no link in either
-    /// path (`AT_SYMLINK_NOFOLLOW_ANY`, `AT_RESOLVE_BENEATH`).
+    /// path (`AT_SYMLINK_NOFOLLOW_ANY`, `AT_RESOLVE_BENEATH`); a copy of it where the volume refuses the link
+    /// (``copyRefusedHardLink(_:to:)``: call it once `existing` is finished).
     package func makeHardLink(_ path: EntryPath, to existing: EntryPath) throws(DiskError) {
         guard !path.isRoot, !existing.isRoot else { throw .unsafePath("") }
         // Unsafe (the next two lines): `CString.with` hands each body a pointer. Safe: NUL-terminated copies of the
@@ -751,44 +1195,61 @@ public final class Destination: Sendable {
             try unsafe CString.with(existing.bytes) { target throws(DiskError) in
                 // Unsafe: `name` to `makeParents`. Safe: `byteCount` bytes and a NUL (above), valid for the call.
                 try unsafe makeParents(of: name, count: path.bytes.byteCount)
-                // Unsafe: `name` and `target` to `makeHardLink`. Safe: both NUL-terminated and valid for the call,
-                // inside both bodies.
-                try unsafe makeHardLink(name, to: target)
+                // Unsafe: `name` and `target` to `makeHardLink`, then to `copyRefusedHardLink`. Safe: both
+                // NUL-terminated and valid for the calls, inside both bodies.
+                if try unsafe makeHardLink(name, to: target) == .unsupported {
+                    try unsafe copyRefusedHardLink(name, to: target)
+                }
             }
         }
     }
 
     /// One `linkat`, both paths from the destination.
+    ///
+    /// - Returns: ``ItemOutcome/skipped`` if something was there and the policy is ``ExistingItemPolicy/skip``;
+    ///   ``ItemOutcome/unsupported`` if the volume refused the link (`ENOTSUP`: exFAT, FAT; `EMLINK`: the file has as
+    ///   many names as it can): nothing is made, for ``copyRefusedHardLink(_:to:)`` once the target is finished.
     @discardableResult
-    func makeHardLink(_ path: UnsafePointer<CChar>, to target: UnsafePointer<CChar>) throws(DiskError) -> Bool {
+    func makeHardLink(_ path: UnsafePointer<CChar>, to target: UnsafePointer<CChar>) throws(DiskError) -> ItemOutcome {
         // The caller's contract: `path` and `target` are NUL-terminated, valid and unchanged for this call.
         let flags = AT_SYMLINK_NOFOLLOW_ANY | atBeneath
         // Unsafe: both strings to `linkat`. Safe: as above; read only during the call.
-        if unsafe Sys.linkat(root, target, root, path, flags) == 0 { return true }
-        // Unsafe: `path` as a `PathRef` (`strlen`, then its bytes). Safe: NUL-terminated; read at once, into the error.
-        guard errno == EEXIST else { throw .system("link", path: unsafe PathRef(cString: path), code: errno) }
-        switch options.existingItems {
-        // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error's string.
-        case .fail: throw .exists(unsafe PathRef(cString: path).string)
-        case .skip: return false
-        case .replace:
-            // Unsafe (both on this line): `path` to `unlinkat`, then both strings to `linkat`. Safe: NUL-terminated,
-            // the caller's; read only during each call.
-            if unsafe Sys.unlinkat(root, path, flags) == 0, unsafe Sys.linkat(root, target, root, path, flags) == 0 { return true }
-            // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.
-            throw .system("link", path: unsafe PathRef(cString: path), code: errno)
+        if unsafe Sys.linkat(root, target, root, path, flags) == 0 { return .made }
+        var code = errno
+        if code == EEXIST {
+            switch options.existingItems {
+            // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error's string.
+            case .fail: throw .exists(unsafe PathRef(cString: path).string)
+            case .skip: return .skipped
+            case .replace:
+                // Unsafe (both on this line): `path` to `unlinkat`, then both strings to `linkat`. Safe:
+                // NUL-terminated, the caller's; read only during each call.
+                if unsafe unlinkItem(root, path, flags: flags) == 0, unsafe Sys.linkat(root, target, root, path, flags) == 0 { return .made }
+                code = errno
+            }
         }
+        // Not `EPERM` (a locked target, on any volume) or `EXDEV`: those are failures, not the volume's limits.
+        if Self.isUnsupported(code) || code == EMLINK { return .unsupported }
+        // Unsafe: `path` as a `PathRef` (`strlen`, then its bytes). Safe: NUL-terminated; read at once, into the error.
+        throw .system("link", path: unsafe PathRef(cString: path), code: code)
+    }
+
+    /// Whether `code` says the volume doesn't support the call (`ENOTSUP` and `EOPNOTSUPP` differ on Darwin).
+    @inline(__always)
+    static func isUnsupported(_ code: Int32) -> Bool {
+        code == ENOTSUP || code == EOPNOTSUPP
     }
 
     /// Makes a FIFO or (as root, with ``DestinationOptions/allowsDevices``) a device.
     ///
-    /// - Returns: `false` if a device was skipped (not root).
+    /// - Returns: ``ItemOutcome/skipped`` if a device was skipped (not root) or something was there and the policy is
+    ///   ``ExistingItemPolicy/skip``; ``ItemOutcome/unsupported`` (counted) if the volume can't hold it (FAT's FIFOs).
     @discardableResult
-    package func makeSpecialFile(_ path: EntryPath, _ kind: SpecialFileKind, metadata: EntryMetadata = .init()) throws(DiskError) -> Bool {
+    package func makeSpecialFile(_ path: EntryPath, _ kind: SpecialFileKind, metadata: EntryMetadata = .init()) throws(DiskError) -> ItemOutcome {
         guard !path.isRoot else { throw .unsafePath("") }
         // Unsafe: `CString.with` hands the body a pointer. Safe: its NUL-terminated copy of the path's bytes
         // (`byteCount` of them before the NUL: an `EntryPath` has none), valid inside the body, which keeps nothing.
-        return try unsafe CString.with(path.bytes) { name throws(DiskError) -> Bool in
+        return try unsafe CString.with(path.bytes) { name throws(DiskError) -> ItemOutcome in
             // Unsafe: `name` to `makeParents`. Safe: `byteCount` bytes and a NUL (above), valid for the call.
             try unsafe makeParents(of: name, count: path.bytes.byteCount)
             // Unsafe: `name` to `makeSpecialFile`. Safe: the same string, valid for the call.
@@ -796,18 +1257,18 @@ public final class Destination: Sendable {
         }
     }
 
-    func makeSpecialFile(_ path: UnsafePointer<CChar>, count: Int, _ kind: SpecialFileKind, metadata: EntryMetadata) throws(DiskError) -> Bool {
+    func makeSpecialFile(_ path: UnsafePointer<CChar>, count: Int, _ kind: SpecialFileKind, metadata: EntryMetadata) throws(DiskError) -> ItemOutcome {
         // The caller's contract: `path` has `count` bytes and then a NUL, valid and unchanged for this call. Every
         // `PathRef` of it below is read before this returns (into an error).
         if case .fifo = kind {} else {
             // Unsafe: `path` as a `PathRef` (`strlen`, then its bytes). Safe: NUL-terminated; read at once.
             guard options.allowsDevices else { throw .refused("a device: \(unsafe PathRef(cString: path).string)") }
-            guard isRoot else { return false }
+            guard isRoot else { return .skipped }
         }
         let mode = finalMode(metadata.mode, default: 0o644)
         // Unsafe: `path` to `withParent`, which hands the body `name`. Safe: `count` bytes and a NUL, as above; `name`
         // is NUL-terminated (a pointer into `path`, or the whole of it), valid inside the body.
-        return try unsafe withParent(of: path, count: count) { directory, name throws(DiskError) -> Bool in
+        return try unsafe withParent(of: path, count: count) { directory, name throws(DiskError) -> ItemOutcome in
             func make() -> Int32 {
                 // Unsafe (the three calls): `name` to `mkfifoat` or `mknodat`. Safe: NUL-terminated, valid in the
                 // body, where `make` is called; read only during the call.
@@ -822,13 +1283,20 @@ public final class Destination: Sendable {
                 switch options.existingItems {
                 // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error's string.
                 case .fail: throw .exists(unsafe PathRef(cString: path).string)
-                case .skip: return false
+                case .skip: return .skipped
                 // Unsafe: `name` to `unlinkat`. Safe: NUL-terminated, valid in this body; read only during the call.
-                case .replace: if unsafe Sys.unlinkat(directory, name, 0) == 0 { result = make() }
+                case .replace: if unsafe unlinkItem(directory, name, flags: 0) == 0 { result = make() }
                 }
             }
-            // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.
-            guard result == 0 else { throw .system("mknod", path: unsafe PathRef(cString: path), code: errno) }
+            guard result == 0 else {
+                let code = errno
+                if Self.isUnsupported(code) {
+                    countShortfall(.unsupported)
+                    return .unsupported
+                }
+                // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.
+                throw .system("mknod", path: unsafe PathRef(cString: path), code: code)
+            }
             var attributes = AttributeList(
                 times: metadata.times, owner: finalOwner(metadata.owner), mode: mode != createdMode(mode) ? mode : nil,
                 flags: nil
@@ -836,7 +1304,7 @@ public final class Destination: Sendable {
             // Unsafe: `name` to `apply` (`setattrlistat`), and `path` as a `PathRef`. Safe: both NUL-terminated, valid
             // in this body; `name` is read during the call, the reference at once, into the error.
             if unsafe attributes.apply(directory, name) != 0 { throw .system("setattrlist", path: unsafe PathRef(cString: path), code: errno) }
-            return true
+            return .made
         }
     }
 
@@ -876,6 +1344,87 @@ public final class Destination: Sendable {
                 kind: kind, size: Int(info.st_size),
                 modification: Timestamp(seconds: Int64(info.st_mtimespec.tv_sec), nanoseconds: UInt32(info.st_mtimespec.tv_nsec))
             )
+        }
+    }
+}
+
+/// A symbolic link's target followed from the link's directory as the kernel follows it, a component at a time: `..`
+/// climbs, and a component that names another symbolic link (one the plan makes, or one already in the destination:
+/// the caller looks each up) is replaced by that link's target. Checked lexically, a chain escapes (`a/b -> ..`, then
+/// `a/escape -> b/..`: each stays inside alone, and `a/escape` is the destination's parent).
+///
+/// ```swift
+/// var resolution = LinkResolution(link: path, target: target)
+/// while case .lookUp = resolution.next() {
+///     if let next = linkTarget(at: resolution.resolved) { resolution.follow(next) }
+/// }
+/// ```
+struct LinkResolution {
+    enum Step {
+        /// Followed to the end, inside the destination.
+        case inside
+        /// It climbs above the destination, or reaches an absolute (or empty) target, or follows more links than the
+        /// kernel would (`MAXSYMLINKS`).
+        case outside
+        /// The last component of ``resolved`` is new: look it up, and ``follow(_:)`` it if it's a link.
+        case lookUp
+    }
+
+    /// The path reached so far, from the destination (components joined by `/`).
+    private(set) var resolved: [UInt8]
+    /// The components still to follow, the next last.
+    private var pending: [[UInt8]] = []
+    private var substitutions = 0
+    private var leaves = false
+
+    /// A link at `link` (a path from the destination) to `target`.
+    init(link: [UInt8], target: [UInt8]) {
+        resolved = link.lastIndex(of: 0x2F).map { Array(link[..<$0]) } ?? []
+        leaves = target.isEmpty || target.first == 0x2F
+        push(target)
+    }
+
+    /// The next step.
+    mutating func next() -> Step {
+        if leaves { return .outside }
+        while let component = pending.popLast() {
+            if component == [0x2E] { continue }
+            if component == [0x2E, 0x2E] {
+                guard !resolved.isEmpty else { return .outside }
+                dropLastComponent()
+                continue
+            }
+            if !resolved.isEmpty { resolved.append(0x2F) }
+            resolved.append(contentsOf: component)
+            // Longer than a path can be: the kernel wouldn't resolve it either; refused rather than looked up.
+            if resolved.count >= Int(PATH_MAX) { return .outside }
+            return .lookUp
+        }
+        return .inside
+    }
+
+    /// The component just looked up is a symbolic link to `target`: followed from the directory it's in.
+    mutating func follow(_ target: [UInt8]) {
+        substitutions += 1
+        if substitutions > Int(MAXSYMLINKS) || target.isEmpty || target.first == 0x2F {
+            leaves = true
+            return
+        }
+        dropLastComponent()
+        push(target)
+    }
+
+    private mutating func push(_ target: [UInt8]) {
+        for component in target.split(separator: 0x2F).reversed() {
+            pending.append(Array(component))
+        }
+    }
+
+    private mutating func dropLastComponent() {
+        if let slash = resolved.lastIndex(of: 0x2F) {
+            resolved.removeLast(resolved.count - slash)
+        } else {
+            resolved.removeAll(keepingCapacity: true)
         }
     }
 }

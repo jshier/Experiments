@@ -36,6 +36,7 @@ let macroTargets: [Target] = [
         dependencies: [
             .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
             .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
+            .product(name: "SwiftParser", package: "swift-syntax"), // String literals' values (`@Magic(ascii:)`).
         ],
         swiftSettings: commonSettings
     ),
@@ -113,6 +114,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // CryptoTiming's options (benchmark already depends on it).
+        .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
         .package(url: "https://github.com/swiftlang/swift-syntax", from: "603.0.0"),
         .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.6.5"),
     ],
@@ -195,12 +198,36 @@ let package = Package(
             dependencies: [
                 "Bytes",
                 "BytesAsync",
+                // Its `package` signing and RSA-PSS rows (Crypto.swift); the rest of its rows are in BytesCompression.
+                "BytesCrypto",
                 "BytesTestSupport",
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/BytesBenchmarks",
             swiftSettings: commonSettings + portableSwiftSettings,
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
+        ),
+        // One secret-handling operation of BytesCrypto run many times with a chosen secret, printing the instructions
+        // and cycles it took: `Tools/ct-check` compares them across secrets (constant time, decision 3 of
+        // Writeups/Codecs-Crypto-Plan-2026-11-28.md). Here, not in BytesCompression, for the `package` signing hooks.
+        .executableTarget(
+            name: "CryptoTiming",
+            dependencies: [
+                "Bytes",
+                "BytesCrypto",
+                // `--dit`: PSTATE.DIT set around the loop, to measure what it costs.
+                .target(name: "CBytesCrypto", condition: .when(traits: ["HardwareCrypto"])),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "Benchmarks/CryptoTiming",
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
+        // Writes BytesCrypto's precomputed curve tables (ECGeneratorTables.swift) from its own arithmetic.
+        .executableTarget(
+            name: "CryptoTables",
+            dependencies: ["BytesCrypto"],
+            path: "Benchmarks/CryptoTables",
+            swiftSettings: commonSettings + portableSwiftSettings
         ),
         // Named as when Base64 was its own package, so its thresholds and baselines still match.
         .executableTarget(

@@ -1,0 +1,102 @@
+// swift-tools-version: 6.4
+
+import PackageDescription
+
+let strictSettings: [SwiftSetting] = [
+    .swiftLanguageMode(.v6),
+    .strictMemorySafety(),
+    // `@_lifetime` lets non-escapable types (Span, RawSpan) be returned and stored.
+    .enableExperimentalFeature("Lifetimes"),
+    // Async functions run on the caller's executor unless marked `@concurrent` (every one here is annotated).
+    .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+]
+
+let testSettings: [SwiftSetting] = [
+    .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+]
+
+// One archive layer over the format packages (Writeups/Archives-Plan-2026-11-27.md): what nunarchive, nunzip, and the
+// Nunarchiver app share.
+let package = Package(
+    name: "NativeArchives",
+    platforms: [.macOS(.v27)],
+    products: [
+        .library(name: "NativeArchives", targets: ["NativeArchives"]),
+        // ArchiveCommandLine is the two tools' own (`package`): no product.
+        .executable(name: "nunarchive", targets: ["nunarchive"]),
+        .executable(name: "nunzip", targets: ["nunzip"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.8.2"),
+        .package(path: "../Bytes"),
+        .package(path: "../BytesCompression"),
+        .package(path: "../Disk"),
+        .package(path: "../Native7z"),
+        .package(path: "../NativeAEA"),
+        .package(path: "../NativeMacEncodings"),
+        .package(path: "../NativeZipArchive"),
+    ],
+    targets: [
+        .target(
+            name: "NativeArchives",
+            dependencies: [
+                .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesAsync", package: "Bytes"),
+                .product(name: "BytesCompression", package: "BytesCompression"),
+                .product(name: "Disk", package: "Disk"),
+                .product(name: "NativeAEA", package: "NativeAEA"),
+                .product(name: "NativeMacEncodings", package: "NativeMacEncodings"),
+                .product(name: "Native7z", package: "Native7z"),
+                .product(name: "NativeZip", package: "NativeZipArchive"),
+            ],
+            swiftSettings: strictSettings
+        ),
+        .target(
+            name: "ArchiveCommandLine",
+            dependencies: [
+                "NativeArchives",
+                .product(name: "Disk", package: "Disk"),
+            ],
+            swiftSettings: strictSettings
+        ),
+        .executableTarget(
+            name: "nunarchive",
+            dependencies: [
+                "NativeArchives", "ArchiveCommandLine",
+                .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesAsync", package: "Bytes"),
+                .product(name: "Disk", package: "Disk"),
+                .product(name: "NativeAEA", package: "NativeAEA"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            swiftSettings: strictSettings
+        ),
+        .executableTarget(
+            name: "nunzip",
+            dependencies: [
+                "NativeArchives", "ArchiveCommandLine",
+                .product(name: "NativeZip", package: "NativeZipArchive"),
+                .product(name: "Disk", package: "Disk"),
+                .product(name: "BytesAsync", package: "Bytes"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            swiftSettings: strictSettings
+        ),
+        .testTarget(
+            name: "NativeArchivesTests",
+            dependencies: [
+                "NativeArchives", "ArchiveCommandLine",
+                .product(name: "Disk", package: "Disk"),
+                .product(name: "DiskTestSupport", package: "Disk"),
+                .product(name: "NativeAEA", package: "NativeAEA"),
+                .product(name: "NativeZip", package: "NativeZipArchive"),
+                .product(name: "Bytes", package: "Bytes"),
+                // Compressed files' fixtures.
+                .product(name: "BytesCompression", package: "BytesCompression"),
+                .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesTesting", package: "Bytes"),
+            ],
+            swiftSettings: testSettings
+        ),
+    ]
+)

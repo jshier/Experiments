@@ -13,6 +13,347 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-11-28, allocations and system calls (baselines `da-before` → `da-step1`, M1 Max, under load)
+
+A survey of where an extraction allocates and calls the kernel (`~/Scratch/disk-alloc-survey.noindex`), then the fixes
+that cost nothing in time. `Tools/bench-table Disk --metric 'Malloc|syscalls' da-before da-step1`:
+
+| Benchmark | Mallocs | Disk syscalls |
+|---|---|---|
+| Hard links: 2,000 files + 2,000 links | 4,195 → 177 | 10 K → 10 K |
+| Non-ASCII names, 2,000 small files | 2,119 → 84 | 8,030 → 8,026 |
+| Xcode-like: 5,000 files, plain / LZVN / LZBITMAP | 1,215 → 200 / 1,263 → 264 / 1,263 → 264 | unchanged |
+| One file: 32 KB (and LZBITMAP) | 119 → 104 (122 → 108) | 14 → 8 |
+| Large file: 1 GB, one write / 8 MiB writes | 119 → 104 / 109 → 94 | 14 → 8 / 140 → 134 |
+| Every other row | 14–23 fewer (168 → 146 for 2,000 small files) | 4 fewer |
+
+- **The post passes' `contains(where: \.toLink)`** ran unspecialized (`Sequence.contains(where:)` across a module,
+  a key path for the predicate): each element was boxed to be tested, a malloc per entry. An index loop, and both
+  passes return at once when they have nothing to do (`PostPasses.swift`).
+- **The duplicate-name fold** (`Claims.swift`, `NameFold`) copied every name into a new `CFString` to fold it. Now a
+  per-claims scratch transcodes the name to UTF-16 into its own buffer, points a reused `CFMutableString` at it
+  (`CFStringSetExternalCharactersNoCopy`), and folds in place; a name past 1,024 bytes (or one whose fold outgrows the
+  32 KiB buffer, checked with `CFStringGetCharactersPtr`) takes the copying path. `NameFoldTests.inPlaceAndCopyingAgree`
+  checks both paths give the same hash for names the fold treats specially (growing case, the longest decomposition,
+  ignorables, invalid UTF-8, the limit and one past it). Gate: `Non-ASCII-names-2000-small-files` at 250 mallocs.
+- **A destination's directories** were made a component at a time (`mkdirat` per level, each an `EEXIST` when there):
+  now the whole path first, recursing to the parent only on `ENOENT` (`Destination.makeDirectories`): 6 calls fewer
+  for every extraction. `NameFoldTests.makesDestinationDirectoriesWhateverExists` covers all, some, or none of the
+  path existing and a file in the way.
+- **A writer's chunk encoders** (`FileWriter.ChunkEncoders`, for compressed files) are made on first use: writers that
+  never compress don't make them (the 14–23 fewer on every row).
+
+The time columns move within the run's noise (±5%, under load); one row's instructions moved (single writer, 2,000
+files, +11.8%) while its twin with progress moved +1.4% and the 20,000-file row +4.8%: spinning in waits, which these
+rows count, not the passes (their own instructions fell where they ran: Xcode-like −2–4%).
+
+Not done, each needing new concurrency or API (and so a review): writers made on demand (about 6 mallocs a writer
+that never gets work), and extended attributes read up front (11 → 7 calls a file). Open-Items 37–38.
+
+**A flaky test that was a bug** (found running the suites side by side): `DecmpfsTests.aResourceForkDecompressesAndIsCountedSo`
+failed about once in 300 runs, alone or under load, with the report's inline count 1 and fork count −1. Review 3's
+`isInline` (fix 14) read `com.apple.decmpfs` into 16 bytes: the kernel answers from the header it caches, but without
+one the file system refuses a buffer smaller than the value, and an inline file's value is the header and its data
+(`ERANGE`). The failed read meant "fork". It now reads the whole value on `ERANGE` (rare: an array); 1,500 repetitions
+pass.
+
+## 2026-11-28, review 3: the package as a whole (baselines `review3-before` → `review3-after`, M1 Max, under load)
+
+An adversarial review of the whole package (probes in `~/Scratch/disk-review.noindex/Disk/Tests/DiskTests/ReviewProbes.swift`)
+found 14 defects and three suspicions. Each fix has a test in Disk's own target that failed with the fix broken: the
+new tests were also run against the original sources (a copy in `~/Scratch/disk-fixes.noindex/original-package`) and
+every one failed there (the shrinking mapping and the deep removal with `SIGBUS`).
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | Removal recursed per directory (a 1 KB `d_name` copy and a descriptor per level) on the removal queue's 512 KB stacks: 380 levels overflowed (`SIGBUS`), and an app's 256-descriptor limit left a 250-level tree whole (`EMFILE`); `discard()`'s fallback and `sweepAbandoned` the same | `TreeRemoval` iterative, its levels on the heap, at most 32 directories open (`defaultDescriptorBudget`), the shallowest closed going deeper and reopened coming back (through the child's `..`, checked by device and inode; else a name at a time from an open ancestor), its listing resumed after the entries it kept; `d_name` read in place | `StagingTests.deepTreesAreRemovedWithinADescriptorBudget` (512 levels, budgets 1, 3, 32: at most budget + 3 open, `SyscallFaults.mostOpen`), `discardsADeepTree` |
+| 2 | A streamed compressed file allowed up to 4 GiB trapped storing a fork table entry past `UInt32.max` (incompressible: from 4 GiB − 320 KiB); whole files had no limit; `fsetxattr`'s position wrapped | One limit on every path, `Decmpfs.forkFits` (the worst-case fork, every chunk raw, ends at `(chunks + 1) * 4 + size + chunks` ≤ `UInt32.max`: 65,531 chunks and 15 bytes); positions past 32 bits fail `EFBIG` | `DecmpfsTests.forksFitThirtyTwoBitOffsets`; opt-in `DecmpfsBulkTests.aStreamedFilePastTheForkLimitIsPlain` (`DISK_HUGE=1`: a 4 GiB incompressible stream one byte past the limit, plain in 13 s; the old limit traps, `SIGTRAP`. A first version of the test, at 65,531 chunks and 1 byte, passed with the old code: the last chunk is short, and an exact limit needed the bound `size + chunks`, not `chunks * 65,537`) |
+| 3 | `.withinDestination` checked targets lexically: `a/b -> ..` then `a/escape -> b/..` was out's parent; a tar hard link to a link at another depth (`l2` to `a/b/l -> ../../x`) climbed two levels | `LinkResolution` follows a target as the kernel does, a planned (or existing) link's target substituted, 32 at most; an extraction checks every link and hard link to a link against the whole plan before any is made | `SecurityTests.symbolicLinkChainsStayWithinTheDestination` (both orders, a folded spelling, an existing link, the hard link) |
+| 4 | The deferred pass reopened files by path: another user who can write the directory swapped in a hard link to the user's file, and the archive's mode and attributes landed on it (0600 → 0666) | Device and inode recorded when a deferred file is made (`FileIdentities`, the writer's `fstat`, only where inodes are stable), checked on reopening, with the link count (no more names than planned); a deferred file its writer skipped (`.skip`) is left alone | `SecurityTests.deferredMetadataLandsOnlyOnWhatWasWritten` (planned and by path; `.skip`) |
+| 5 | Directories' quarantine went by the destination's absolute path from when it was opened: renamed meanwhile, the extraction failed `ENOENT`, and another directory there got the quarantine | Always through a descriptor from the destination's; `resolvedPath` (and its `F_GETPATH`) gone | `QuarantineTests.quarantinesDirectoriesOfADestinationRenamedMeanwhile` |
+| 6 | Publishing a locked single item, or a folder its root entry locked, failed `EPERM` | The locks lifted through a descriptor for the rename and put back | `PublishTests.publishesLockedItems` |
+| 7 | A read-only directory the user had (0555) became 0755 for good | Its mode recorded when lent and put back in the directory pass (and after a failure), unless the archive lists it | `DestinationTests.putsBackTheModesOfDirectoriesThatWereThere` |
+| 8 | `piece` took any offset and count: compressed files computed negative lengths and trapped | Pieces must tile the file (contiguous, a byte at least but a streamed file's last, within the size), else `.invalidMetadata` for the file | `ExtractionTests.refusesPiecesThatDontTileTheFile` |
+| 9 | A plan returning with a large file open dropped it silently | A failure for its tag | same test (`unfinished`) |
+| 10 | Entries skipped under `.skip` never counted done (0.5 at the end) | Counted done with their bytes: files whole or streamed, links, special files, copies | `ExtractionTests.countsSkippedEntriesDone` |
+| 11 | `publish(as:)` with another parent renamed beside the staging directory and returned the other path | Refused when `final`'s parent is another directory (by device and inode; a parent no longer at its path isn't); clients all pass the sibling: unchanged | `PublishTests.publishesOnlyBesideTheStagingDirectory` |
+| 12 | A staging directory whose quarantine failed was left behind | Removed with the destination that failed | `QuarantineTests.aStagingDirectoryWhoseQuarantineFailsIsRemoved` |
+| 13 | Attachments by path to a file whose mode denies its owner read (0o200) failed the extraction | Opened write-only; with no access at all (0o000), read lent by path and its mode put back | `DestinationTests.attachmentsByPathOnAFileItsOwnerCantRead` (0o200, 0o000, 0o400) |
+| 14 | A resource fork among a compressed file's attributes made the kernel decompress it, and the report still counted it compressed | Counted plain (the `decmpfs` type read first, with `XATTR_SHOWCOMPRESSION`, to know inline from fork); the flags put back drop `UF_COMPRESSED`. Kept the fork (dropping it loses data); `ditto --hfsCompression` on APFS left both a forked and a plain control file uncompressed, so no reference | `DecmpfsTests.aResourceForkDecompressesAndIsCountedSo` |
+
+The suspicions: **`MappedFile`'s private copy** was real (a file cut 200 µs into a 64 MB copy: the mapping, sized at
+the open, ran past the copy and its last byte raised `SIGBUS`): mapped as far as the copy goes
+(`FilesTests.mapsACopyOfAFileCutShortMeanwhile`, a race that caught the old code). **`setAside` of a hidden item
+across a mount point** is real by reading (`EXDEV` throws; the hidden name and the links made from it can't cross
+volumes): left, documented (ARCHITECTURE.md §6); it needs a probe directory on each volume. **A probe directory a crash
+leaves in a destination that isn't a staging directory** has a staging name, so `sweepAbandoned(in:)` on that
+directory takes it: proposed for the clients that extract into one (`nunzip -d`, `Archive.extract(to:)`, NativeZip's
+extractor), not changed here.
+
+**Two tests that failed under five packages' test runs at once.** `DuplicateTests.jobStatesLoseNoWakeUp`'s watchdog
+stopped the states after 30 s of wall time, failing every wait left (39,558 issues): it stops them only after 30 s
+without a wait ending, and reports one issue naming the job that hung (checked by never finishing job 4,321: one
+issue, after 32 s). `waitsEndWhenTheExtractionStops` opened its gate at a 20 s deadline, after which the replacement
+went on to be written: the deadline is 180 s, for a hang only (the gate stays shut until the waiter gives up).
+`CancellationSweepTests` counted the removal's calls once `TreeRemoval` went through the `Sys` wrappers: it counts the
+extraction's calls before the discard.
+
+**The cost** (`./bench syscalls baseline update NAME --skip 'Probe.*' --skip 'Workers.*'`, under load: instructions
+are the minimum of each row's iterations, the process's, kernel included; `Disk syscalls` exact):
+
+| Row | Instructions | Disk syscalls | Mallocs |
+|---|---:|---:|---:|
+| Small files: 2,000 x 1-8 KB | 2.101 → 2.099 G | 8,030 → 8,030 | 161 → 168 |
+| Small files: 20,000 x 1-8 KB | 21.0 → 21.0 G | 80,000 → 80,000 | 179 → 186 |
+| Single writer: 2,000 small files | 2.032 → 2.031 G | 8,030 → 8,030 | 91 → 91 |
+| Small files: 20,000, quarantined | 25.0 → 25.0 G | 100,000 → 101,000 | 200 → 208 |
+| Extended attributes: 2,000 files x 3 | 3.794 → 3.802 G (+0.2%) | 20,000 → 22,000 | 197 → 207 |
+| Hard links: 2,000 files + 2,000 links | 14.0 → 14.0 G | 10,000 → 10,000 | 4,191 → 4,195 |
+| Xcode-like: 5,000 files, plain | 9.320 → 9.253 G | 21,000 → 21,000 | 1,208 → 1,215 |
+| Large file: 1 GB, LZBITMAP | 37.0 → 37.0 G | 1,039 → 1,039 | 130 → 129 |
+| FileWriter-1000-small-files | 1.348 → 1.310 G | 5,000 → 5,000 | 0 → 0 |
+| One file: 32 KB | 2.462 → 2.509 M | 14 → 14 | 120 → 119 |
+
+Every other row moved within ±1.1% of instructions (FileWriter −2.8% and the plain compressed row −2.6% are the
+load's: neither runs changed code), with the same `Disk syscalls`. The calls added are where the fixes are: a `fstat`
+per deferred file (the attributes row, +1 of 11), and two per directory whose quarantine went by path (open and close
+around the `fsetxattr`). **Why the identity is recorded only for deferred files:** one `fstat` per file, measured
+first on every whole file (`review3-fstat-probe`: the three small-file rows), cost +0.8% and +1.3% of the 2,000-file
+rows' instructions (the 20,000-file row's resolution hides it) and +25% of `Disk syscalls`: over the budget, so files
+the passes don't reopen record nothing (hard-link targets that aren't deferred included: only a refused link's copy on
+APFS, at `EMLINK`, would check them). Mallocs: −1 to −2 a destination (the `F_GETPATH` path and its buffer are gone),
++1 an extraction (`FileIdentities`, whose chunks are made only for deferred files), and +1 per writer that runs
+(presumably the writer's async frame, 16 bytes larger with `FileOutput`'s identity slot, past its task's first
+allocator slab: not traced); a fixed few per extraction, never per entry (the 2,000- and 20,000-file rows add the same 7 with 8 writers, the single
+writer none). `thresholds check` passes.
+
+**Tests:** Disk 148 fast (was 132), the bulk set; NativeZip (81), Native7z (47), NativeAEA (115), NativeMacEncodings
+(32), NativeArchives (29) pass unchanged, and NativeArchives' bulk set; no warnings; Nunarchiver builds clean.
+
+`Writeups/Leftovers-Plan-2026-11-27.md`, Decisions 1–4 and 7 and Disk's part of 2 and 6 (ARCHITECTURE.md §6 has the
+design). Measured inputs: `~/Scratch/step7-measure.noindex/REPORT.md` and the plan review's probes
+(`~/Scratch/step7-review.noindex/probes/`).
+
+**What changed.**
+
+| Before | After |
+|---|---|
+| Two entries at one item raced: which one won changed run to run (aar, tar, cpio, 7z); `EEXIST` failed the later under `existingItems = .fail` | `ExtractionSettings.duplicates`: `.keepFirst` (dropped, counted), `.keepLast` (replaces in archive order), `.fail` (fails without stopping, thrown at the end) |
+| A file `data` then `DATA/x.txt` made `DATA` first and failed `data` ("Already exists" even with `.replace`) | `data` stays; `DATA/x.txt` dropped or fails "not a directory" (the directory's claim is checked before `mkdir`) |
+| Directories listed twice got two fixes, applied in parallel lanes | One per folded path |
+| Hard links to a dropped or replaced file failed or got the later contents | The file is written under a hidden name and its links made from there |
+| `publishUnwrapped` counted what survived | It takes the archive's top-level names (`TopLevelNames`) |
+| A full exFAT volume answered `EINVAL` ("Invalid argument") | `isVolumeFull` (exFAT and FAT only, by the free space) |
+
+**No folding matches every volume, so the volume decides.** The review's 30 name pairs (`DuplicateTests`, and on
+case-sensitive APFS, HFS+, exFAT, and FAT images in `DuplicateBulkTests`) all hash alike under the fold (Core
+Foundation's case, diacritic, and width folding, then NFKD), and the probe directory's exclusive creates confirm
+exactly the pairs each volume makes one name of. The first bulk run found what a fold-only design would have missed
+and the plan didn't say: **exFAT finds a case-folded name, and FAT a decomposed one, only through the spelling that
+made it**: an `O_EXCL` create through the other spelling fails `EEXIST`, but a rename through it fails `ENOENT`. So
+an earlier item is set aside through its own path (carried with the later job, after its own, in the path ring); 17
+pairs on exFAT and 2 on FAT failed before that.
+
+**The cost on the success path** (`step7-before` → `step7-after`; minimum instructions of each row's iterations, the
+process's, kernel included; the default policy, `.keepLast`, so job states included):
+
+| Row | Before | After | Change | Mallocs |
+|---|---:|---:|---:|---:|
+| Small files: 2,000 x 1-8 KB | 2.1179 G | 2.0970 G | −1.0% | 139 → 151 |
+| Small files: 20,000 x 1-8 KB | 21.338 G | 21.165 G | −0.8% | 145 → 168 |
+| Single writer: 20,000 small files | 20.764 G | 20.528 G | −1.1% | 81 → 105 |
+| Hard links: 2,000 files + 2,000 links | 13.869 G | 13.868 G | −0.0% | 164 → 178 |
+| Xcode-like: 5,000 files, plain | 9.2593 G | 9.2534 G | −0.1% | 183 → 198 |
+| Large file: 1 GB, 8 MiB writes | 547.8 M | 546.8 M | −0.2% | 99 → 107 |
+| FileWriter-1000-small-files | 1.3055 G | 1.3035 G | −0.1% | 0 → 0 |
+
+The planner's added work per entry (an eight-byte-at-a-time fold and SipHash of the path, a table probe and insert, the
+path appended to the arena, a job state's compare-and-exchange and exchange) is below what these rows resolve: every row
+moved within −1.1% to 0.0%, the kernel's calls dominating, and the before ran under other agents' load. Budget (under
+1%): met. Mallocs rise by a fixed few per extraction and logarithmically with entries, never per entry: the claims'
+array and slots doubling, the arena now holding every path, the job states' chunk directory and one chunk per 16,384
+jobs, the probe directory's object; 2,000 → 20,000 files adds 11 (151 → 168 against 139 → 145 before). The
+FileWriter threshold (0 mallocs) holds. Times: not compared (under load; the after happened to run faster).
+
+**Names that aren't ASCII** (`Non-ASCII-names-2000-small-files`, one writer, against `Single writer: 2,000 small
+files`, `step7-names`): 2,000 files in 20 directories, every name accented and CJK.
+
+| | ASCII names | Non-ASCII | Per name |
+|---|---:|---:|---:|
+| Instructions (min) | 2.022–2.046 G | 2.0951 G | +24–36 K (+2.4–3.6% of the row) |
+| Mallocs | 88 | 2,116 (min; 2,278 max) | 1.0 |
+
+(The ASCII row's minimum moved 2.022–2.046 G between three runs, hence the range.) Core Foundation's folding as first
+written (an immutable string, a mutable copy, NFKD, folding, NFKD) cost 3.0 mallocs and 40 K instructions a name;
+reusing one mutable string brought it to one malloc (the name's own string, which validates the UTF-8 without copying
+it), and dropping the first NFKD (diacritic folding decomposes what it folds) to 28 K; the review's uppercase pass
+(below) put back a few thousand. The threshold (`Thresholds/`) is a range, 2,000–2,500 mallocs: the row varies by
+about 160 between runs (process-wide counts), and a second allocation per name (+2,020) fails it. `thresholds check`
+passes for it and for `FileWriter-1000-small-files` (0). `Tools/calls` on the planner's entry methods, the fold, the
+claims table, the job states, and the writer's loop: no `swift_allocObject` but one in `Planner.file`, the two-path
+buffer made on the first replacement (the fold's scratch object is made out of line, once).
+
+**The adversarial review** (a read-only agent with probes in `~/Scratch/step7-disk.noindex/review/`) found no lost
+wake-up or deadlock in the job states, and six defects, each now with a test that failed with its fix broken:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | The fold missed 73 pairs APFS makes one name (U+0345 and Ι, U+1C80–1C88 and Cyrillic capitals, Greek iota subscripts): Core Foundation's case folding lowercases, APFS folds fully; and 15 characters HFS+ ignores (`x‍y` is `xy`) | Uppercase before folding; HFS+'s ignorables removed from the folded bytes; five pairs added to the test's list |
+| 2 | `.keepLast`: `t/a`, `t/b` → `t/a`, `t/A` → `t/b` lost the file (the target was resolved before `A` replaced `a` and hid it) | The target resolved again after the replacement |
+| 3 | A `._NAME` after an entry `.fail` refused landed on the first entry | A refused entry's attachments by path go with it, as a dropped one's |
+| 4 | Removing the probe directory cleared the flags of a locked hidden item, which its visible links share | Hidden names unlinked first, their locks lifted through a descriptor and put back on the inode |
+| 5 | A hard link at its own file's item added nothing to the progress | Counted done |
+| 6 | An entry replaced for one whose create then failed was replaced (and counted) again by the next | Its claim made vacant (passed over by lookups); the same for a reserved link whose target fails |
+
+Also from the review: a file at the large file still being planned is refused, but links and special files no longer
+are (they set it aside after the writers); a directory replaces only a symbolic link under `.keepLast`, as the plan
+says (it replaced special files too); `Destination.applyWithoutRefusedFlags` trapped when no flag was kept and the
+retry failed too (it replaced flags the first retry had dropped; a fault-injection test now gets a failure). Left as
+they are: a claim is about 48 bytes (plus its slot), not the plan's 24 (Xcode's 167,541 entries: about 10 MB with the
+slots, the paths 15 MB beside them); a reserved link never filled keeps its claim (a client bug, reported when the
+links are made); a probe directory a crash leaves in a `-d` folder isn't swept unless the client sweeps that folder.
+
+**Clients.** NativeZipArchive, Native7z, NativeAEA, NativeMacEncodings, and NativeArchives build with tests and no
+warnings, unchanged. NativeZip's (71) and Native7z's (39) suites pass with their own ordering still in place under the
+default `.keepLast`. NativeAEA's `neverWritesThroughALink` (a link `evil` to outside, then `evil/planted`) no longer
+throws: under `.keepLast` the directory replaces the link (nothing is written outside, which the test also checks);
+it threw before because the link pass found the directory. Its migration chooses the policy (`.fail` keeps the error).
+
+**Tests** (`DuplicateTests`, 25 fast; `DuplicateBulkTests`, the five volume types, 13 s in release): the 30 pairs and the review's five (and, in bulk,
+invalid UTF-8); the cases (a)–(e) and a directory first, in every mode, each with the earlier file forced queued (every
+writer held at a gate), under way, or done when the later is planned, with 4 writers and 1; `.fail` throwing after the
+rest; aar clusters whose first name drops or whose file is replaced; tar links to replaced, dropped, and refused names;
+`._NAME` after a dropped and a replaced entry; a replaced file with attachments and `uchg` (moved aside through the
+lock); directories listed twice; links and files replacing each other; entries beneath a link; no claim for a failed
+entry; top-level names and unwrapping; `claim(at:)`; reserved links; a stop and a cancellation while a writer and while
+the planner wait (the earlier file held at a gate throughout); 400 replacements racing slow sources with 1, 8, and 24
+writers under a watchdog; the job states alone (40,000 finish/wait races); `EINVAL` on APFS stays `EINVAL`; full 256 KB
+and 8 MB exFAT, 40 MB FAT32, and 16 MB APFS images report `isVolumeFull`. **Each check broken once failed its test**:
+the probe (pairs), the waited bit (job states, stress), stop waking waiters (waits), the writer's wait and aside
+(collisions, clusters, links), the supersede inheritance and hidden names (clusters), redirects (clusters, links),
+strikes (attachments, metadata), the dropped `._NAME` (attachments), one fix per path (directories, once the first
+listing set a time), progress for dropped entries (collisions), `.fail`'s end (failing duplicates), top-level names
+(unwrapping), a claim after a failed parent (no claim), and the exFAT mapping (the 256 KB image answers
+`EINVAL`). Two tests were too weak until a break showed it: the collision cases relied on delays and rarely took the
+wait path (now forced orderings), and the failed-entry test couldn't see a claim (now the obstacle is removed between
+the two entries).
+
+**After the clients moved (2026-11-28).** Two Disk fixes the clients' tests found:
+
+- *Post-pass allocations.* The deferred pass's two `filter`s and the directory pass's `filter` + `sorted` (step 7 split
+  one filter into two and added the second) ran unspecialized over the records and boxed every element: about 4 mallocs
+  a deferred file and 17 a directory (NativeAEA's `--allocation-stacks` on the SDK-shaped aar). Index arrays instead:
+
+  | Row (mallocs, p90) | Step 7 as first written | Indices | Before step 7 |
+  |---|---:|---:|---:|
+  | NativeAEA SDK-aar (6,649 items) | 36,712 | 654 | — |
+  | NativeAEA SDK-cpgz | 27,533 | 17,918 | — |
+  | NativeAEA SDK-tar-gz | 76,208 | 40,444 (pax xattrs: NativeAEA's) | — |
+  | Native7z SDK-shaped | 10,480 | 870 | — |
+  | Native7z solid on, 1,000 files | 422 | 258 | 333 |
+  | NativeAEA StreamArchive-tar-1000files | 345 | 279 | 308 |
+
+  The "flat +100 an extraction since step 7" Native7z's migration saw was this. Thresholds re-taken (malloc counts
+  only); Disk's own pass.
+- *Publishing a single item on FAT.* FAT lists an item made under a composed name decomposed, and renames it only
+  through the composed spelling (`ENOENT` through the listed one; `stat` finds either). `publishUnwrapped` renamed
+  through the listing's name, so a 7z's `é.txt` expanded beside itself on FAT failed (NativeArchives' collision matrix).
+  It now retries through the other normalizations (`otherSpellings(of:)`, Core Foundation) on `ENOENT`.
+  `PublishBulkTests.movesOutANonASCIIItem` (NFC and NFD, all five volume types) fails on FAT32 with the retry removed.
+
+**Review 2 (the whole change, after the clients moved; probes in `~/Scratch/step7-review2.noindex/`).** Each fix has a
+test that failed with the fix broken:
+
+| Finding | Fix |
+|---|---|
+| An aar cluster whose first name drops because its *parent* collides (`DATA`, then `data/x.txt` with `y.txt` linked) stopped the extraction: the dropped entry's token had no path, and the link to it was "refused" | A `hardLinked` file (or large file) whose parent collides is written under a hidden name, as one whose own name collides is (`DuplicateTests.aClusterWhoseParentCollides`) |
+| A tar link by path to an entry dropped that way stopped at `linkat` (`ENOTDIR`) | Dropped and refused entries keep a claim of their own (`.dropped`, passed over by every other lookup); a link by path to one goes with it: dropped, or failing without stopping (`aLinkToADroppedEntry`) |
+| A tar hard link to a symbolic link failed (`ENOENT`: hard links are made before symbolic links), losing the link too | Such links (and chains through them) are made after the symbolic links; `linkat` with Disk's flags links the link itself (probed), as bsdtar does (link count 3 for `l`, `h`, `h2`). Where hard links are refused (exFAT, FAT), the copy is another symbolic link with the target (`aHardLinkToASymbolicLink`, `aHardLinkToASymbolicLinkWithoutHardLinks`) |
+| FAT, one non-ASCII item published where its name is taken: the other spellings were tried only on the first attempt, so `NAME 2` failed `ENOENT` | Tried on whichever attempt first gets `ENOENT`, the working one kept (`movesOutANonASCIIItem` publishes each spelling twice) |
+| exFAT, `--overwrite` of an item made under the other normalization: "Open é.txt: No such file or directory" | `.replace`'s unlinks (files, directories' obstacles, links, hard links, special files) fall back to the other normalizations of the name and of the listed name, each checked to be the same item (device, inode, one name). Probed: exFAT lists a composed name decomposed and `lstat`s it through any spelling, but unlinks it only through the composed one; FAT unlinks through any (`replacingThroughAnotherSpelling`, all five volume types, files and links) |
+| `..gz` taken became `. 2.gz` | A name whose base would be empty, `.`, or `..` is uniqued whole (`..gz 2`), in `publish` and `publishUnwrapped` (`UniquingTests`) |
+
+The suspicions: all five real, all fixed. A probe directory made but not opened (`EMFILE`) is removed again
+(`aProbeDirectoryThatFailsToOpen`). A deny-delete ACL on a hidden item stopped its removal (probed: the owner can't
+unlink such a name); it's lifted through a descriptor and put back, as locks are (`hiddenItemsWithADenyDeleteACL`). The
+probe's failures name the destination, map a full exFAT or FAT's `EINVAL`, and a probe create that fails for anything
+but an unholdable name (`EINVAL`, `EILSEQ`, `ENAMETOOLONG`) is an error rather than "different names". A reserved link
+that replaced a written file and then failed its target still sets that file aside (it was counted replaced;
+`aReservedLinkWhoseTargetFails`), and a fill after a later entry replaced the link does nothing. Names under a mount point
+inside the destination are probed on their own volume (a short-lived probe directory there, only for candidates), and a
+replaced item there is removed in place when it can't be moved into the probe directory (`EXDEV`)
+(`DuplicateBulkTests.namesBeneathAMountPoint`: a case-sensitive image keeps `x` and `X`, a case-insensitive one replaces
+`y`). None of this runs on a success path without duplicates: no instruction or allocation count changed, thresholds
+untouched. Also: `TestVolume` retries `hdiutil create` and `attach` (each failed now and then, silently, while parallel
+suites made images). Disk: 132 tests, the bulk set, no warnings; NativeArchives (29), NativeZip (81), Native7z (47),
+NativeAEA (115) pass, and NativeArchives' bulk set.
+
+## 2026-11-27, later: a large file's plain pieces in order (M1 Max, idle)
+
+A plain large file's pieces were written in any order by whichever writers took them; now they take turns (piece
+order), as compressed pieces did. A probe (1 GiB in 1 MiB `pwrite`s to one file, hyperfine mean of 6;
+`~/Scratch/step6-parallel.noindex/probe-pwrite`):
+
+| Threads | Any order | Truncated first | `F_PREALLOCATE` | Turns |
+|---|---|---|---|---|
+| 1 | 236 ms | 234 | 234 | 235 |
+| 4 | 323 | 270 | 377 ± 95 | 246 |
+| 8 | 331 | 264 | 321 | 253 |
+
+Through `nunarchive -d` (default 8 writers; before → after):
+
+| Input | Before | After | Reference |
+|---|---|---|---|
+| `big.bin.pzstd.zst` (716 MB, 1.06 GB out) | 275 ± 40 ms | **197 ± 7.5** | `pzstd -dc > file` 242 ± 5 |
+| A 1 GB file in a plain tar | 266 ± 69 | **162 ± 5** | 1 writer: 160 ± 4 |
+
+APFS serializes one file's writes; writers queued at its lock, extending it out of order, cost 40% (and the variance).
+Different files still write in parallel. Disk's 94 tests and its bulk sweeps pass.
+
+The step-6 review's Disk findings (tests in NativeAEA's `TarEdgeTests`, each failing with its fix broken; LESSONS.md,
+"tar and cpio"): an archive's own `com.apple.quarantine` no longer replaces the extraction's (`applyExtendedAttributes`
+skips it whenever the extraction sets one; `.aar` had it too); attachments given by path to a finished read-only or
+locked file lend owner-write and lift `UF_IMMUTABLE`/`UF_APPEND` for the calls, in a pass after the full deferred
+records; `hardLink(_:toPath:)` resolves a link to a link's name to the file (the pass makes links in any order) and
+leaves a link to itself; attributes with empty names are passed over; `AppleDouble.hasMagic(_:)` for walkers.
+
+## 2026-11-27: exFAT, FAT, and what a volume refuses (baselines `vol-old-1` → `vol-new-1`, M1 Max)
+
+The survey's bugs 1–2 and its volume matrix (`Writeups/Extraction-Volumes-Plan-2026-11-27.md`: probes, review, outcome;
+`LESSONS.md`, same date). Probed on `hdiutil` images: exFAT and FAT refuse `link` and `mkfifo` (`ENOTSUP`), every user
+flag but `UF_HIDDEN` and `UF_IMMUTABLE` (`EINVAL`), `decmpfs`, and `RENAME_EXCL` (`ENOTSUP`); they keep extended
+attributes in AppleDouble `._` files, one per item.
+
+| Before | After |
+|---|---|
+| The first hard link failed the extraction (`stopsOnFirstFailure`: later links, symbolic links, deferred metadata never made) | Copied after the deferred pass (data, attributes, quarantine, ACL, mode, times, flags), counted |
+| A FIFO or symbolic link the volume refuses failed | Skipped, counted |
+| A refused flag (`UF_NODUMP`, …) failed the item | Dropped on a retry, counted |
+| A compressed file (every `.xip` file over 16 KiB) failed at `UF_COMPRESSED` | Written plain where the volume can't compress |
+| Publishing failed on exFAT and FAT (`RENAME_EXCL`) | A placeholder made exclusively, renamed over |
+| One top-level item beside its `._` file was published as a folder | Unwrapped |
+| The unquarantined count reached no user | `VolumeShortfalls`: CLIs print, the app warns (unquarantined, not made) and logs |
+
+**The success path is flat.** Old (HEAD's Disk, a copy beside the same Bytes) and new run one after the other on the
+rows the change touches; exact minimums of instructions (`.statistics.histogram.minNonZeroValue`):
+
+| Row | Old | New | Change |
+|---|---:|---:|---:|
+| Hard links: 2,000 files + 2,000 links | 13.854 G | 13.857 G | +0.02% |
+| Small files: 2,000 x 1-8 KB | 2.121 G | 2.103 G | −0.9% |
+| Small files: 20,000 x 1-8 KB, quarantined | 25.18 G | 25.32 G | +0.6% |
+| Single writer: 2,000 small files | 2.045 G | 2.046 G | +0.05% |
+| Extended attributes: 2,000 files x 3 | 3.784 G | 3.764 G | −0.5% |
+| Compressed: 2,000 x 1-64 KB: LZBITMAP (aa) | 5.031 G | 4.921 G | −2.2% |
+| One file: 32 KB | 2.340 M | 2.358 M | +0.8% |
+| One file: 32 KB, LZBITMAP | 3.451 M | 3.498 M | +1.4% |
+
+Mallocs +2 per extraction (the destination's four counters in one `RelaxedCounters`, and the refused links' list);
+one `fgetattrlist` more per destination (the volume's capabilities). Times moved −24% to +32% between the two runs in
+both directions on multi-threaded rows (the file-system rows' usual spread; not interleaved): not a result. On exFAT
+(fast set), the matrix of four volumes (bulk, 7 s), NativeAEA against `aa extract` on the same volume, NativeZip, and
+the app all pass; each fix broken once failed its test.
+
 ## 2026-11-25: waits on the standard library's `Continuation` (baselines `async-before` → `async-after`, M1 Max)
 
 Open items 6 and 22 (`Writeups/Async-Leases-Plan-2026-11-25.md`): the write queue, the large files' turns, and every

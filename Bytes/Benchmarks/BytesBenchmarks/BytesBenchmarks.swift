@@ -57,6 +57,7 @@ let benchmarks: @Sendable () -> Void = {
     registerTypedCursorBenchmarks()
     registerCoreAdditionsBenchmarks()
     registerAsyncBenchmarks()
+    registerCryptoBenchmarks()
 
     // MARK: Field parsing: a 2,000-entry zip central directory (~170 KB)
 
@@ -174,5 +175,5 @@ let benchmarks: @Sendable () -> Void = {
         ("ByteBuffer: 64 MB through 256 KB", { blackHole(streamThroughByteBuffer(byteBufferFixture.value)) }),
     ] + runsAndCopiesWorkloads().map { workload in
         (workload.name, { blackHole(workload.run()) })
-    })
+    } + cryptoAllocationWorkloads())
 }

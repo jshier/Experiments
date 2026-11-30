@@ -1,6 +1,5 @@
 internal import BytesAsync
 import Disk
-import Synchronization
 
 /// One archive's part of an extraction, shared by its jobs: what a writer needs to decode an entry.
 final class ArchiveJob: Sendable {
@@ -10,12 +9,15 @@ final class ArchiveJob: Sendable {
     let password: String?
     /// Where the archive's entries go in the destination, with a trailing `/` (empty: the destination itself).
     let prefix: String
+    /// ``ZipExtractionOptions/beforeWrite``.
+    let beforeWrite: (@Sendable (Int) async -> Void)?
 
-    init(archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String) {
+    init(archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String, beforeWrite: (@Sendable (Int) async -> Void)? = nil) {
         self.archive = archive
         self.entries = entries
         self.password = password
         self.prefix = prefix
+        self.beforeWrite = beforeWrite
     }
 }
 
@@ -40,10 +42,6 @@ struct ZipContentSource: ContentSource {
         let job: ArchiveJob
         /// The entry's index in `job.entries`.
         let entry: Int32
-        /// The entry's place in the plan.
-        let tag: Int32
-        /// An earlier file at the same path that this one replaces (its tag), or -1: this one is written after it.
-        let replaces: Int32
     }
 
     /// Compressed entries at least this big decode in a child task while the writer writes (several chunks' worth).
@@ -60,14 +58,13 @@ struct ZipContentSource: ContentSource {
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<ZipError>) {
         let job = contents.job
         let entry = job.entries[Int(contents.entry)]
-        // The earlier entry at this path is written first, then replaced (Disk's `.replace`): the archive's order.
-        if contents.replaces >= 0 { await state.waitUntilWritten(Int(contents.replaces)) }
+        if let beforeWrite = job.beforeWrite { await beforeWrite(Int(contents.entry)) }
         try await Self.write(entry, of: job, to: &output, state: state)
     }
 
-    func release(_ contents: Contents) {
-        state.written(Int(contents.tag))
-    }
+    /// Nothing to give back: a job holds its archive, released with it. (Entries that are one item are Disk's to
+    /// order: a later one waits for or supersedes the earlier.)
+    func release(_ contents: Contents) {}
 
     // MARK: Writing an entry
 
@@ -252,14 +249,12 @@ struct DecoderSlot: @unchecked Sendable {
     let pointer: UnsafeMutablePointer<ZipDecoder?>
 }
 
-/// What the source's writers share: a decoder per writer (made on first use), and which jobs are written (for
-/// replacements, which wait).
+/// What the source's writers share: a decoder per writer (made on first use).
 @safe
 final class SourceState: Sendable {
     // Unchecked state below: raw slots, each used by one writer at a time (Disk's `FileOutput.writerIndex`).
     private let writers: Int
     private nonisolated(unsafe) let decoders: UnsafeMutablePointer<ZipDecoder?>
-    private let completion = Mutex(Completion())
 
     init(writers: Int) {
         self.writers = max(1, writers)
@@ -284,58 +279,5 @@ final class SourceState: Sendable {
         let slot = unsafe decoders + index
         if unsafe slot.pointee == nil { unsafe slot.pointee = ZipDecoder() }
         return unsafe slot
-    }
-
-    // MARK: Replacements
-
-    /// A replacement waiting for the job with `tag` to be written.
-    struct Waiter: ~Copyable {
-        let tag: Int
-        let continuation: Continuation<Void, Never>
-    }
-
-    /// Which plan tags have been written (released by the writers), and who waits for one.
-    struct Completion: ~Copyable {
-        var written: [UInt64] = []
-        var waiters = WaiterQueue<Waiter>(capacity: 1)
-
-        func isWritten(_ tag: Int) -> Bool {
-            let word = tag >> 6
-            return word < written.count && written[word] & (1 << UInt64(tag & 63)) != 0
-        }
-
-        mutating func reserve(_ tags: Int) {
-            let words = (tags + 63) >> 6
-            if words > written.count { written.append(contentsOf: repeatElement(0, count: words - written.count)) }
-        }
-    }
-
-    /// Makes room to record tags below `tags`, so writers never grow the record (the planner calls it before queuing).
-    func reserve(tags: Int) {
-        completion.withLock { $0.reserve(tags) }
-    }
-
-    /// A writer is done with a job (written, failed, or skipped): wakes a replacement waiting for it.
-    func written(_ tag: Int) {
-        // Every waiter for this tag (no allocation when none waits), resumed out of the lock.
-        var woken = completion.withLock { state -> WaiterQueue<Waiter> in
-            state.reserve(tag + 1)
-            state.written[tag >> 6] |= 1 << UInt64(tag & 63)
-            return state.waiters.removeAll { $0.tag == tag }
-        }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume()
-        }
-    }
-
-    /// Waits until the job with `tag` has been written. It was queued before the caller's job, so a writer has it or
-    /// will take it before this one: the wait ends. Rare (one archive path planned twice).
-    nonisolated(nonsending) func waitUntilWritten(_ tag: Int) async {
-        if completion.withLock({ $0.isWritten(tag) }) { return }
-        await wait(in: completion) { state, continuation in
-            if state.isWritten(tag) { return () }
-            state.waiters.append(Waiter(tag: tag, continuation: continuation.take()!))
-            return nil
-        }
     }
 }

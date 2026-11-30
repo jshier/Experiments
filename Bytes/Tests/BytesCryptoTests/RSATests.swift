@@ -31,10 +31,11 @@ struct RSAVectors: Decodable {
     let testGroups: [Group]
 }
 
-/// The digest algorithm Wycheproof names, or nil for one RSA here doesn't support (SHA-224, SHA-3, SHA-512/256).
+/// The digest algorithm Wycheproof names, or nil for one RSA here doesn't support (SHA-3, SHA-512/224, SHA-512/256).
 func rsaDigestAlgorithm(_ name: String) -> RSA.DigestAlgorithm? {
     switch name {
     case "SHA-1": .sha1
+    case "SHA-224": .sha224
     case "SHA-256": .sha256
     case "SHA-384": .sha384
     case "SHA-512": .sha512
@@ -46,6 +47,7 @@ func rsaDigestAlgorithm(_ name: String) -> RSA.DigestAlgorithm? {
 func securityAlgorithms(_ algorithm: RSA.DigestAlgorithm) -> (message: SecKeyAlgorithm, digest: SecKeyAlgorithm) {
     switch algorithm {
     case .sha1: (.rsaSignatureMessagePKCS1v15SHA1, .rsaSignatureDigestPKCS1v15SHA1)
+    case .sha224: (.rsaSignatureMessagePKCS1v15SHA224, .rsaSignatureDigestPKCS1v15SHA224)
     case .sha256: (.rsaSignatureMessagePKCS1v15SHA256, .rsaSignatureDigestPKCS1v15SHA256)
     case .sha384: (.rsaSignatureMessagePKCS1v15SHA384, .rsaSignatureDigestPKCS1v15SHA384)
     case .sha512: (.rsaSignatureMessagePKCS1v15SHA512, .rsaSignatureDigestPKCS1v15SHA512)
@@ -232,7 +234,8 @@ enum RSAFile: String, CaseIterable, Sendable {
 @Suite struct RSATests {
     // MARK: Wycheproof
 
-    /// Every set is whole: 2,464 vectors, of which the 24 skipped are the signature-generation sets' SHA-224 groups.
+    /// Every set is whole: 2,488 vectors, the signature-generation sets' SHA-224 groups included (skipped before
+    /// SHA-224, 2026-11-28).
     @Test func wycheproofCounts() throws {
         var counts: [String: Int] = [:]
         var skipped = 0
@@ -247,8 +250,8 @@ enum RSAFile: String, CaseIterable, Sendable {
                 }
             }
         }
-        #expect(counts == ["valid": 140, "invalid": 2253, "acceptable": 71], "\(counts)")
-        #expect(skipped == 24)
+        #expect(counts == ["valid": 148, "invalid": 2253, "acceptable": 87], "\(counts)")
+        #expect(skipped == 0)
     }
 
     /// Every group's key, and one vector of every class (`VectorSplit`) of every set; `RSABulkTests` checks the others.
@@ -438,8 +441,8 @@ enum RSAFile: String, CaseIterable, Sendable {
             #expect(intermediate.subject.commonName == "Apple Software Update Certification Authority")
             #expect(leaf.signatureAlgorithm == .sha256WithRSAEncryption)
             #expect(intermediate.signatureAlgorithm == .sha256WithRSAEncryption)
-            let leafIssuedByIntermediate = leaf.issuer.der.equals(intermediate.subject.der)
-            let intermediateIssuedByRoot = intermediate.issuer.der.equals(root.subject.der)
+            let leafIssuedByIntermediate = leaf.issuer.der.bytesEqual(intermediate.subject.der)
+            let intermediateIssuedByRoot = intermediate.issuer.der.bytesEqual(root.subject.der)
             #expect(leafIssuedByIntermediate)
             #expect(intermediateIssuedByRoot)
             #expect(intermediate.basicConstraints?.isCertificateAuthority == true)
@@ -464,16 +467,104 @@ enum RSAFile: String, CaseIterable, Sendable {
 
     // MARK: Keys
 
+    static func tlv(_ tag: UInt8, _ contents: [UInt8]) -> [UInt8] {
+        let length: [UInt8] = if contents.count < 0x80 { [UInt8(contents.count)] }
+        else if contents.count < 0x100 { [0x81, UInt8(contents.count)] }
+        else { [0x82, UInt8(contents.count >> 8), UInt8(contents.count & 0xFF)] }
+        return [tag] + length + contents
+    }
+
+    static func integer(_ magnitude: [UInt8]) -> [UInt8] { tlv(0x02, magnitude.first! & 0x80 != 0 ? [0] + magnitude : magnitude) }
+    static func pkcs1(_ n: [UInt8], _ e: [UInt8]) -> [UInt8] { tlv(0x30, integer(n) + integer(e)) }
+
+    /// Big-endian bytes, `count` of them, from limbs least significant first.
+    static func bigEndian(_ limbs: [UInt64], count: Int) -> [UInt8] {
+        (0..<count).map { index in
+            let fromEnd = count - 1 - index
+            return fromEnd / 8 < limbs.count ? UInt8(truncatingIfNeeded: limbs[fromEnd / 8] >> (8 * UInt64(fromEnd % 8))) : 0
+        }
+    }
+
+    /// The raw public operation s^e mod n against Security's (`rsaEncryptionRaw`), for moduli and values that reach
+    /// every path of the long division that takes s into Montgomery form: moduli whose top limb is already
+    /// normalized and not (a shift of 56), with fewer significant limbs than the arithmetic's (2056 bits: 33 of
+    /// 48), and Security's own keys; values 0, 1, 2, n − 1, n − 2, random ones, and one whose first quotient digit
+    /// is one too big even after Knuth's correction (the add-back: Hacker's Delight's divmnu case, normalized x's top
+    /// limbs 2⁶³ − 1 and 2⁶³ over n′'s 2⁶³, 0, …, its low limb nonzero).
+    @Test func publicOperationMatchesSecurity() throws {
+        func power(of two: Int) -> [UInt8] {
+            // 2^two + 1, big-endian.
+            var bytes = [UInt8](repeating: 0, count: two / 8 + 1)
+            bytes[0] = UInt8(1) << UInt8(two % 8)
+            bytes[bytes.count - 1] |= 1
+            return bytes
+        }
+        var cases: [(modulus: [UInt8], exponent: [UInt8])] = [
+            (power(of: 2047), [0x01, 0x00, 0x01]), (power(of: 2047), [3]), (power(of: 2055), [0x01, 0x00, 0x01]),
+        ]
+        for bits in [1024, 2048] {
+            let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: bits] as CFDictionary
+            let privateKey = try #require(SecKeyCreateRandomKey(attributes, nil))
+            let publicKey = try #require(SecKeyCopyPublicKey(privateKey))
+            let pkcs1 = try [UInt8](#require(SecKeyCopyExternalRepresentation(publicKey, nil) as Data?))
+            let key = try RSA.PublicKey(derRepresentation: pkcs1.span.bytes)
+            cases.append((key.modulusBytes, [0x01, 0x00, 0x01]))
+        }
+        var generator = SplitMix64(seed: 0x5253_4100)
+        for (modulus, exponent) in cases {
+            let key = try RSA.PublicKey(modulus: modulus.span.bytes, publicExponent: exponent.span.bytes)
+            let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary
+            let reference = try #require(SecKeyCreateWithData(Data(Self.pkcs1(modulus, exponent)) as CFData, attributes, nil))
+            let k = key.modulusByteCount
+            let n = key.modulusBytes
+            var values: [[UInt8]] = []
+            for small: UInt64 in [0, 1, 2] {
+                values.append(Self.bigEndian([small], count: k))
+            }
+            for minus in [1, 2] {
+                var value = n
+                var borrow = minus
+                for index in (0..<k).reversed() where borrow > 0 {
+                    let difference = Int(value[index]) - borrow
+                    value[index] = UInt8(truncatingIfNeeded: difference)
+                    borrow = difference < 0 ? 1 : 0
+                }
+                values.append(value)
+            }
+            // The add-back: normalized limbs m − 1 and m − 2 are 2⁶³ − 1 and 2⁶³, shifted back by n's leading zeros.
+            let m = (key.modulusBitCount + 63) / 64, shift = UInt64(64 * m - key.modulusBitCount)
+            var normalized = [UInt64](repeating: 0, count: m)
+            normalized[m - 1] = (1 << 63) - 1
+            normalized[m - 2] = 1 << 63
+            let crafted = (0..<m).map { index in
+                normalized[index] >> shift | (shift == 0 || index + 1 == m ? 0 : normalized[index + 1] << (64 - shift))
+            }
+            values.append(Self.bigEndian(crafted, count: k))
+            for _ in 0..<8 {
+                var value = (0..<k).map { _ in UInt8.random(in: 0...255, using: &generator) }
+                value[0] = 0
+                values.append(value)
+            }
+            for value in values {
+                let result = key.publicOperation(value.span.bytes)
+                let ours = try #require(result, "below n")
+                let theirs: [UInt8] = if value.allSatisfy({ $0 == 0 }) || value == Self.bigEndian([1], count: k) {
+                    value // 0^e and 1^e (Security's raw operation refuses them)
+                } else {
+                    try [UInt8](#require(SecKeyCreateEncryptedData(reference, .rsaEncryptionRaw, Data(value) as CFData, nil) as Data?))
+                }
+                #expect(ours == theirs, "n = \(modulus.prefix(4))…, e = \(exponent), s = \(value.prefix(4))…\(value.suffix(2))")
+            }
+            let atN = key.publicOperation(n.span.bytes)
+            #expect(atN == nil)
+        }
+    }
+
     /// Keys outside the supported ranges, and malformed or mislabeled DER.
     @Test func rejectedKeys() throws {
-        func tlv(_ tag: UInt8, _ contents: [UInt8]) -> [UInt8] {
-            let length: [UInt8] = if contents.count < 0x80 { [UInt8(contents.count)] }
-            else if contents.count < 0x100 { [0x81, UInt8(contents.count)] }
-            else { [0x82, UInt8(contents.count >> 8), UInt8(contents.count & 0xFF)] }
-            return [tag] + length + contents
-        }
-        func integer(_ magnitude: [UInt8]) -> [UInt8] { tlv(0x02, magnitude.first! & 0x80 != 0 ? [0] + magnitude : magnitude) }
-        func pkcs1(_ n: [UInt8], _ e: [UInt8]) -> [UInt8] { tlv(0x30, integer(n) + integer(e)) }
+        func tlv(_ tag: UInt8, _ contents: [UInt8]) -> [UInt8] { Self.tlv(tag, contents) }
+        func integer(_ magnitude: [UInt8]) -> [UInt8] { Self.integer(magnitude) }
+        func pkcs1(_ n: [UInt8], _ e: [UInt8]) -> [UInt8] { Self.pkcs1(n, e) }
         func modulus(bits: Int) -> [UInt8] {
             var bytes = [UInt8](repeating: 0xA5, count: (bits + 7) / 8)
             bytes[0] = bits % 8 == 0 ? 0xC3 : UInt8(1) << UInt8(bits % 8 - 1)
@@ -516,8 +607,7 @@ enum RSAFile: String, CaseIterable, Sendable {
         #expect(throws: BytesError.insufficientData) { _ = try RSA.PublicKey(pemRepresentation: "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n") }
     }
 
-    /// −n⁻¹ mod 2⁶⁴ by Newton's iteration. (R^e mod n, the other precomputed constant, takes part in every
-    /// verification above.)
+    /// −n⁻¹ mod 2⁶⁴ by Newton's iteration, the one constant a key precomputes.
     @Test func negativeInverse() {
         var generator = SplitMix64(seed: 7)
         for _ in 0..<1000 {

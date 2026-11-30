@@ -144,13 +144,14 @@ public enum AEAKeys {
     /// symmetric key (1, 2), the ECDH shared secret (3, 4), or the scrypt-derived password key (5, whose salt is
     /// derived too).
     static func mainKey(
-        _ prologue: AEAPrologue, input: RawSpan, salt: RawSpan, sender: [UInt8] = [], recipient: [UInt8] = [], signing: [UInt8] = []
+        _ prologue: AEAPrologue, input: RawSpan, salt: RawSpan, sender: RawSpan = RawSpan(), recipient: RawSpan = RawSpan(),
+        signing: RawSpan = RawSpan()
     ) -> Key32 {
         var info = Array("AEA_AMK".utf8)
         info.append(prologue.profileWord, as: Byte4.self, .littleEndian)
-        info += sender
-        info += recipient
-        info += signing
+        info.append(copying: sender)
+        info.append(copying: recipient)
+        info.append(copying: signing)
         return derive(input, salt: salt, info: info.span.bytes)
     }
 

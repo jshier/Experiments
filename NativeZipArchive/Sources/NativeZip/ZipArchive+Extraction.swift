@@ -19,18 +19,36 @@ public enum ZipExtractionEvent {
     case pathAdjusted(ZipEntry, path: FilePath)
 }
 
-/// What to do when an item already exists at an entry's destination: on disk, or planned by an earlier
-/// entry (an archive can hold one name twice, or two names a case-insensitive volume treats as one).
-public enum OverwritePolicy {
+/// What to do when an item already exists at an entry's destination: on disk, or planned by an earlier entry (an
+/// archive can hold one name twice, or two names the volume treats as one) when ``ZipExtractionOptions/duplicates`` is
+/// `.keepLast` (the other policies decide an earlier entry's item themselves).
+public enum OverwritePolicy: Sendable, Hashable {
     /// Replace existing items without asking. (An existing directory is never removed to make room for a file.)
     case always
     /// Keep existing items and skip their entries.
     case never
-    /// Ask per item; return `true` to replace it. Called serially, in archive order, during planning.
-    case ask((_ entry: ZipEntry, _ path: FilePath) -> Bool)
+    /// Ask per item: ``ZipExtractionObserver/shouldOverwrite`` (kept, if there's none).
+    case ask
 }
 
-/// Which entries to extract, given what's on disk: Info-ZIP's freshen (`-f`) and update (`-u`).
+/// What planning tells its caller, and asks it: the events of each entry planned, and whether to replace an item that's
+/// there (``OverwritePolicy/ask``). Called serially, in archive order, on the planning task (the caller's), so the
+/// closures may capture and change the caller's state; apart from the options, which are `Sendable` values.
+public struct ZipExtractionObserver {
+    /// Each entry's event, for progress reporting.
+    public var onEvent: ((ZipExtractionEvent) -> Void)?
+    /// With ``OverwritePolicy/ask``: `true` to replace the item at `path` (relative to the destination) with `entry`:
+    /// one on disk, or (with `duplicates` `.keepLast`) one an earlier entry planned, asked about before it's written.
+    public var shouldOverwrite: ((_ entry: ZipEntry, _ path: FilePath) -> Bool)?
+
+    public init(onEvent: ((ZipExtractionEvent) -> Void)? = nil, shouldOverwrite: ((_ entry: ZipEntry, _ path: FilePath) -> Bool)? = nil) {
+        self.onEvent = onEvent
+        self.shouldOverwrite = shouldOverwrite
+    }
+}
+
+/// Which entries to extract, given what's on disk: Info-ZIP's freshen (`-f`) and update (`-u`). An earlier entry's item
+/// counts as being there, with that entry's time (as `unzip -u` sees it once written).
 public enum UpdateMode: Sendable {
     /// Every entry.
     case all
@@ -42,7 +60,7 @@ public enum UpdateMode: Sendable {
 
 /// Settings for one archive's extraction: ``ZipArchive/extract(_:to:options:)`` and
 /// ``ZipExtractor/add(_:entries:into:options:)``.
-public struct ZipExtractionOptions {
+public struct ZipExtractionOptions: Sendable {
     /// Creates options with the defaults below.
     public init() {}
 
@@ -60,12 +78,24 @@ public struct ZipExtractionOptions {
     public var lowercaseNames = LowercaseNames.none
     /// What to do when an item already exists. The default is ``OverwritePolicy/always``.
     public var overwrite = OverwritePolicy.always
+    /// For ``ZipArchive/extract(_:to:options:observer:)`` and ``ZipArchive/extract(_:into:options:observer:)``: what to
+    /// do with an entry that's the same item as an earlier one on the destination's volume (one name twice, or names
+    /// it folds together: case, NFC and NFD), Disk's `ExtractionSettings.duplicates`. ``ZipExtractor`` takes its own,
+    /// for every archive it adds.
+    ///
+    /// - `.keepLast` (the default, with ``overwrite`` `.always`: `unzip -o`): the later entry replaces the earlier, in
+    ///   archive order. ``overwrite`` and ``update`` decide first, as for an item on disk: `.never` (`unzip -n`) skips
+    ///   the later entry, `.ask` asks (`unzip` without `-o` asks too; with no answer it keeps the first and fails at
+    ///   the end), freshen and update compare with the earlier entry's time.
+    /// - `.keepFirst`: the later entry is dropped silently, counted in the report's `duplicatesDropped` (Archive
+    ///   Utility).
+    /// - `.fail`: the later entry fails without stopping the extraction; with `stopOnFirstError` the extraction throws
+    ///   it at the end.
+    public var duplicates = DuplicatePolicy.keepLast
     /// Which entries to extract given what's on disk.
     public var update = UpdateMode.all
     /// The password for encrypted entries.
     public var password: String?
-    /// Progress reporting. Paths are relative to the destination.
-    public var onEvent: ((ZipExtractionEvent) -> Void)?
     /// For ``ZipArchive/extract(_:to:options:)`` and ``ZipArchive/extract(_:into:options:)``: the most files written at
     /// once (Disk's writers, each decoding its own). `nil`, the default: Disk's machine defaults, one writer per
     /// performance core with a quarter of them (2 to 6) in file system calls at once.
@@ -94,16 +124,36 @@ public struct ZipExtractionOptions {
     /// diaeresis), as Archive Utility does, instead of the archive's own bytes (the default, as Info-ZIP's `unzip`).
     /// APFS finds a file by either form but keeps the bytes it was made with, which is what a listing returns.
     public var decomposesNames = false
+    /// Called by a writer before it writes one of this archive's files, with the entry's index in the selection (for
+    /// tests: delaying one entry forces an order on writers that would otherwise race).
+    package var beforeWrite: (@Sendable (_ entry: Int) async -> Void)?
 
     public enum LowercaseNames: Sendable {
         case none, fromUppercaseHosts, all
     }
 }
 
+/// What an extraction did: every failure, with its archive and entry, and Disk's report (counts, bytes, what the
+/// volume couldn't hold, timings).
+public struct ZipExtractionSummary: Sendable {
+    /// Every failure, in plan order (empty if everything was extracted).
+    public var failures: [ZipExtractionFailure]
+    /// Disk's report of the extraction (its own `failures` are the raw ones ``failures`` describes). Its
+    /// `duplicatesDropped` counts entries dropped or replaced as duplicates (``ZipExtractionOptions/duplicates``; not
+    /// entries skipped by ``OverwritePolicy`` or ``UpdateMode``), and its `topLevelNames` the entries' first components
+    /// as planned: decomposed with ``ZipExtractionOptions/decomposesNames``, as Archive Utility counts a zip's.
+    public var report: ExtractionReport<ZipError>
+
+    public init(failures: [ZipExtractionFailure] = [], report: ExtractionReport<ZipError> = .init()) {
+        self.failures = failures
+        self.report = report
+    }
+}
+
 /// An entry that failed to extract, and why.
 public struct ZipExtractionFailure: Error, Sendable, CustomStringConvertible {
     /// The archive the entry is in.
-    public let archive: URL
+    public let archive: FilePath
     public let entry: ZipEntry
     /// Where it was to be written, relative to its archive's destination.
     public let path: FilePath
@@ -126,12 +176,15 @@ public extension ZipArchive {
     ///   - options: Path handling, timestamps, overwrite policy, password, events, concurrency, progress.
     /// - Throws: The errors of ``ZipArchive/contents(of:using:password:_:)-77zt7`` for damaged entries; ``ZipError/disk(_:)`` for file
     ///   system failures; ``ZipError/cancelled`` if the task is cancelled.
-    @concurrent
-    func extract(_ entries: [ZipEntry]? = nil, to destination: FilePath, options: ZipExtractionOptions = .init()) async throws(ZipError) {
-        _ = try await ZipExtractor.extract(
-            into: destination, maxConcurrency: writers(for: entries, options), stopOnFirstError: true, progress: options.progress
+    @concurrent @discardableResult
+    func extract(
+        _ entries: [ZipEntry]? = nil, to destination: FilePath, options: ZipExtractionOptions = .init(), observer: ZipExtractionObserver = .init()
+    ) async throws(ZipError) -> ZipExtractionSummary {
+        try await ZipExtractor.extract(
+            into: destination, maxConcurrency: writers(for: entries, options), stopOnFirstError: true, progress: options.progress,
+            duplicates: options.duplicates
         ) { extractor async throws(ZipError) in
-            try await extractor.add(self, entries: entries, options: options)
+            try await extractor.add(self, entries: entries, options: options, observer: observer)
         }
     }
 
@@ -139,12 +192,16 @@ public extension ZipArchive {
     /// directory an app publishes when it's done): as ``extract(_:to:options:)``, with NativeZip's policies on a
     /// duplicate of the destination's descriptor (`Destination.reopened(with:)`), so nothing is looked up by path.
     /// Everything extracted gets the destination's quarantine (its options'); the directory itself is left as it is.
-    @concurrent
-    func extract(_ entries: [ZipEntry]? = nil, into destination: Destination, options: ZipExtractionOptions = .init()) async throws(ZipError) {
-        _ = try await ZipExtractor.extract(
-            into: destination, maxConcurrency: writers(for: entries, options), stopOnFirstError: true, progress: options.progress
+    @concurrent @discardableResult
+    func extract(
+        _ entries: [ZipEntry]? = nil, into destination: Destination, options: ZipExtractionOptions = .init(),
+        observer: ZipExtractionObserver = .init()
+    ) async throws(ZipError) -> ZipExtractionSummary {
+        try await ZipExtractor.extract(
+            into: destination, maxConcurrency: writers(for: entries, options), stopOnFirstError: true, progress: options.progress,
+            duplicates: options.duplicates
         ) { extractor async throws(ZipError) in
-            try await extractor.add(self, entries: entries, options: options)
+            try await extractor.add(self, entries: entries, options: options, observer: observer)
         }
     }
 
@@ -158,13 +215,14 @@ public extension ZipArchive {
 /// Extracts any number of archives into one destination with one pool of writers, writing files while it's still
 /// planning.
 ///
-/// ``extract(into:maxConcurrency:stopOnFirstError:progress:_:)-(FilePath,_,_,_,_)`` opens the destination and starts Disk's writers
+/// ``extract(into:maxConcurrency:stopOnFirstError:progress:duplicates:_:)-(FilePath,_,_,_,_,_)`` opens the destination and starts Disk's writers
 /// (`Extraction`), then calls its closure, which adds archives with ``add(_:entries:into:options:)``. Adding plans
 /// an archive serially, in archive order: it sanitizes paths, applies the overwrite and update policies (asking, if the
-/// policy asks), reports events, and resolves entries that would land on the same item (the later one replaces the
-/// earlier, after it's written, or is skipped, per the policy). Each file is queued for the writers as soon as it's
-/// planned; directories are made at once. After the last file, symbolic links are made (after every file, so no entry
-/// is written through a link from an archive), then directories' permissions and timestamps, deepest first.
+/// policy asks), reports events, and leaves entries that land on the same item to Disk's duplicate policy (the later
+/// replaces the earlier in archive order, is dropped, or fails: the extraction's `duplicates`). Each file is queued for
+/// the writers as soon as it's planned; directories are made at once; symbolic links are planned in archive order and
+/// made after every file (so no entry is written through a link from an archive), then directories' permissions and
+/// timestamps, deepest first.
 ///
 /// Paths are made safe as Info-ZIP does: a leading `/` and any `..` components are removed (reported as
 /// ``ZipExtractionEvent/pathAdjusted(_:path:)``). Disk then makes every entry relative to the destination's descriptor,
@@ -181,26 +239,21 @@ public struct ZipExtractor: ~Copyable {
     private let record: PlanRecord
     private let stopOnFirstError: Bool
     private let progress: ExtractionProgress?
-    /// Whether the destination's volume distinguishes case (APFS volumes usually don't).
-    private let caseSensitive: Bool
+    /// The extraction's duplicate policy (Disk's): under `.keepLast`, an entry at an earlier entry's item goes through
+    /// the overwrite and update policies first.
+    private let duplicates: DuplicatePolicy
     /// The process's umask, for entries without a mode (0644 and 0755 less it, as `open` and `mkdir` would leave).
     private let umask: mode_t
-    /// Planned items by destination (case-folded on case-insensitive volumes): which entry writes each.
-    private var claims: [ClaimKey: Claim] = [:]
-    /// Each archive subdirectory's number, for claim keys.
-    private var roots: [String: Int] = [:]
     /// Decodes symbolic links' destinations during planning.
     private var linkDecoder: ZipDecoder?
     /// The entry's path in the destination, built here: the archive's subdirectory and `/`, then the cleaned name.
     private var path = [UInt8](repeating: 0, count: Int(PATH_MAX) * 2)
-
-    private enum Claim {
-        case file(tag: Int), link(Int)
-    }
+    /// The observer of the archive being planned (``add(_:entries:into:options:observer:)``'s).
+    private var observer = ZipExtractionObserver()
 
     fileprivate init(
         planner: consuming Planner<ZipContentSource>, destination: Destination, source: ZipContentSource, record: PlanRecord,
-        stopOnFirstError: Bool, progress: ExtractionProgress?, caseSensitive: Bool
+        stopOnFirstError: Bool, progress: ExtractionProgress?, duplicates: DuplicatePolicy
     ) {
         self.planner = planner
         self.destination = destination
@@ -208,7 +261,7 @@ public struct ZipExtractor: ~Copyable {
         self.record = record
         self.stopOnFirstError = stopOnFirstError
         self.progress = progress
-        self.caseSensitive = caseSensitive
+        self.duplicates = duplicates
         umask = getumask()
     }
 
@@ -230,6 +283,9 @@ public struct ZipExtractor: ~Copyable {
     ///   - progress: Where entries and bytes are counted as they're written, for a client to poll. Each
     ///     ``add(_:entries:into:options:)`` adds its archive's entries and uncompressed bytes to the totals (from the
     ///     central directory) before planning them; entries it skips are taken off again.
+    ///   - duplicates: What to do with an entry that's the same item as an earlier one, in any archive added
+    ///     (``ZipExtractionOptions/duplicates``, which ``add(_:entries:into:options:observer:)`` doesn't use). Default
+    ///     `.keepLast`.
     ///   - plan: Adds archives with ``add(_:entries:into:options:)``. It runs while files are written.
     /// - Returns: Every failure, in plan order (empty if everything was extracted).
     /// - Throws: Whatever `plan` throws; with `stopOnFirstError`, the first failure's error; ``ZipError/cancelled`` if
@@ -241,8 +297,9 @@ public struct ZipExtractor: ~Copyable {
         maxConcurrency: Int? = nil,
         stopOnFirstError: Bool = false,
         progress: ExtractionProgress? = nil,
+        duplicates: DuplicatePolicy = .keepLast,
         _ plan: (inout ZipExtractor) async throws(ZipError) -> Void
-    ) async throws(ZipError) -> [ZipExtractionFailure] {
+    ) async throws(ZipError) -> ZipExtractionSummary {
         let root = (destination.isAbsolute ? destination : FilePath(FileManager.default.currentDirectoryPath).pushing(destination))
             .lexicallyNormalized()
         let target: Destination
@@ -251,7 +308,9 @@ public struct ZipExtractor: ~Copyable {
         } catch {
             throw ZipError(error)
         }
-        return try await extract(target, maxConcurrency: maxConcurrency, stopOnFirstError: stopOnFirstError, progress: progress, plan)
+        return try await extract(
+            target, maxConcurrency: maxConcurrency, stopOnFirstError: stopOnFirstError, progress: progress, duplicates: duplicates, plan
+        )
     }
 
     /// Extracts the archives `plan` adds into `destination`, a directory the caller opened (a staging directory an app
@@ -270,15 +329,18 @@ public struct ZipExtractor: ~Copyable {
         maxConcurrency: Int? = nil,
         stopOnFirstError: Bool = false,
         progress: ExtractionProgress? = nil,
+        duplicates: DuplicatePolicy = .keepLast,
         _ plan: (inout ZipExtractor) async throws(ZipError) -> Void
-    ) async throws(ZipError) -> [ZipExtractionFailure] {
+    ) async throws(ZipError) -> ZipExtractionSummary {
         let target: Destination
         do throws(DiskError) {
             target = try destination.reopened(with: destinationOptions(quarantine: destination.options.quarantine))
         } catch {
             throw ZipError(error)
         }
-        return try await extract(target, maxConcurrency: maxConcurrency, stopOnFirstError: stopOnFirstError, progress: progress, plan)
+        return try await extract(
+            target, maxConcurrency: maxConcurrency, stopOnFirstError: stopOnFirstError, progress: progress, duplicates: duplicates, plan
+        )
     }
 
     /// NativeZip's policies for a destination, with `quarantine` on everything extracted.
@@ -302,11 +364,9 @@ public struct ZipExtractor: ~Copyable {
     /// planning closure stays in their task's region, so Disk's extraction can take it.
     @concurrent
     private static func extract(
-        _ target: Destination, maxConcurrency: Int?, stopOnFirstError: Bool, progress: ExtractionProgress?,
+        _ target: Destination, maxConcurrency: Int?, stopOnFirstError: Bool, progress: ExtractionProgress?, duplicates: DuplicatePolicy,
         _ plan: (inout ZipExtractor) async throws(ZipError) -> Void
-    ) async throws(ZipError) -> [ZipExtractionFailure] {
-        let caseSensitive = target.isCaseSensitive
-
+    ) async throws(ZipError) -> ZipExtractionSummary {
         // Disk's defaults otherwise: writers make their scratch on their first job, and large-file slots on first use
         // (none here: files are written whole or streamed), so a small archive costs no more than it uses.
         let writers = max(1, maxConcurrency ?? DiskDefaults.writers)
@@ -315,6 +375,7 @@ public struct ZipExtractor: ~Copyable {
         options.fileSystemWidth = min(DiskDefaults.fileSystemWidth, writers)
         options.stopsOnFirstFailure = stopOnFirstError
         options.progress = progress
+        options.duplicates = duplicates
         let source = ZipContentSource(writers: writers)
         let record = PlanRecord()
 
@@ -324,11 +385,10 @@ public struct ZipExtractor: ~Copyable {
                 (planner: inout Planner<ZipContentSource>) async throws(ZipError) in
                 var extractor = ZipExtractor(
                     planner: planner, destination: target, source: source, record: record, stopOnFirstError: stopOnFirstError,
-                    progress: progress, caseSensitive: caseSensitive
+                    progress: progress, duplicates: duplicates
                 )
                 do throws(ZipError) {
                     try await plan(&extractor)
-                    try extractor.planLinks()
                 } catch {
                     planner = extractor.finish()
                     throw error
@@ -357,10 +417,10 @@ public struct ZipExtractor: ~Copyable {
             }
             let relative = failure.path.hasPrefix(job.prefix) ? String(failure.path.dropFirst(job.prefix.count)) : failure.path
             failures.append((failure.tag, ZipExtractionFailure(
-                archive: job.archive.url, entry: job.entries[Int(entryIndex)], path: FilePath(relative), error: error
+                archive: job.archive.path, entry: job.entries[Int(entryIndex)], path: FilePath(relative), error: error
             )))
         }
-        return failures.sorted { $0.tag < $1.tag }.map(\.failure)
+        return ZipExtractionSummary(failures: failures.sorted { $0.tag < $1.tag }.map(\.failure), report: report)
     }
 
     /// Plans an archive's extraction: see ``ZipExtractor``. Each file is queued for the writers once planned
@@ -372,10 +432,10 @@ public struct ZipExtractor: ~Copyable {
     ///   - subdirectory: Where in the destination the archive goes (a relative path, made if needed); the destination
     ///     itself by default.
     ///   - options: Path handling, timestamps, overwrite and update policies, password, and events (its
-    ///     `maxConcurrency` and `progress` are the extraction's, given to
-    ///     ``extract(into:maxConcurrency:stopOnFirstError:progress:_:)-(FilePath,_,_,_,_)``).
+    ///     `maxConcurrency`, `progress`, and `duplicates` are the extraction's, given to
+    ///     ``extract(into:maxConcurrency:stopOnFirstError:progress:duplicates:_:)-(FilePath,_,_,_,_,_)``).
     /// - Returns: The failures planning found (also returned by
-    ///   ``extract(into:maxConcurrency:stopOnFirstError:progress:_:)-(FilePath,_,_,_,_)``): entries that can't be read, symbolic links
+    ///   ``extract(into:maxConcurrency:stopOnFirstError:progress:duplicates:_:)-(FilePath,_,_,_,_,_)``): entries that can't be read, symbolic links
     ///   that couldn't be read. (Directories that couldn't be made are among the extraction's failures.)
     /// - Throws: With `stopOnFirstError`, the first failure's error; ``ZipError/cancelled`` if the task is cancelled;
     ///   ``ZipError/disk(_:)`` with `DiskError.unsafePath` for a `subdirectory` that isn't a relative path inside the
@@ -383,8 +443,10 @@ public struct ZipExtractor: ~Copyable {
     ///   the extraction throws).
     @discardableResult
     public mutating func add(
-        _ archive: ZipArchive, entries: [ZipEntry]? = nil, into subdirectory: FilePath = FilePath(), options: ZipExtractionOptions = .init()
+        _ archive: ZipArchive, entries: [ZipEntry]? = nil, into subdirectory: FilePath = FilePath(), options: ZipExtractionOptions = .init(),
+        observer: ZipExtractionObserver = .init()
     ) async throws(ZipError) -> [ZipExtractionFailure] {
+        self.observer = observer
         let selected = entries ?? archive.entries
         let prefix = subdirectory.lexicallyNormalized().string
         let prefixCount: Int
@@ -393,15 +455,12 @@ public struct ZipExtractor: ~Copyable {
         } catch {
             throw ZipError(error)
         }
-        let rootIndex = roots[prefix] ?? roots.count
-        roots[prefix] = rootIndex
         let job = ArchiveJob(
             archive: archive, entries: selected, password: options.password,
-            prefix: prefixCount > 0 ? prefix + "/" : ""
+            prefix: prefixCount > 0 ? prefix + "/" : "", beforeWrite: options.beforeWrite
         )
         let jobIndex = record.jobs.count
         record.jobs.append(job)
-        source.state.reserve(tags: record.tags.count + selected.count)
         let failureCount = record.failures.count
 
         // The totals from the central directory, before anything of this archive is queued.
@@ -426,14 +485,14 @@ public struct ZipExtractor: ~Copyable {
                     planned = false
                 } else {
                     planned = try await plan(
-                        entry, index: index, tag: tag, job: job, prefixCount: prefixCount, root: rootIndex, options: options,
+                        entry, index: index, tag: tag, job: job, prefixCount: prefixCount, options: options,
                         appleDouble: appleDoubles?.attachments[index]
                     )
                 }
             } catch {
                 // The extraction is over (cancelled, or stopped by another entry's failure): not this entry's.
                 if stopOnFirstError || error.isCancellation || error == .disk(.stopped) { throw error }
-                record.failures.append((tag, ZipExtractionFailure(archive: archive.url, entry: entry, path: Self.cleaned(entry.path), error: error)))
+                record.failures.append((tag, ZipExtractionFailure(archive: archive.path, entry: entry, path: Self.cleaned(entry.path), error: error)))
                 planned = false
             }
             if !planned {
@@ -515,7 +574,7 @@ public struct ZipExtractor: ~Copyable {
     ///
     /// - Returns: Whether it was planned (`false`: skipped).
     private mutating func plan(
-        _ entry: ZipEntry, index: Int, tag: Int, job: ArchiveJob, prefixCount: Int, root: Int, options: ZipExtractionOptions,
+        _ entry: ZipEntry, index: Int, tag: Int, job: ArchiveJob, prefixCount: Int, options: ZipExtractionOptions,
         appleDouble: AppleDouble?
     ) async throws(ZipError) -> Bool {
         // The name, cleaned, after the subdirectory.
@@ -525,12 +584,10 @@ public struct ZipExtractor: ~Copyable {
         case .fromUppercaseHosts: if entry.hostSystem == 0, name.uppercased() == name { name = name.lowercased() }
         case .all: name = name.lowercased()
         }
-        var renamed = options.lowercaseNames != .none
         if options.decomposesNames, !name.utf8.allSatisfy({ $0 < 0x80 }) {
             // Unsafe: `fileSystemRepresentation` returns a pointer to a C string. Safe: NUL-terminated, valid until the
             // autorelease pool drains (after this statement at the earliest); `String(cString:)` copies it at once.
             name = unsafe String(cString: (name as NSString).fileSystemRepresentation)
-            renamed = true
         }
         let nameBytes = name.utf8.span.bytes
         if path.count < prefixCount + nameBytes.byteCount { path += [UInt8](repeating: 0, count: prefixCount + nameBytes.byteCount - path.count) }
@@ -546,10 +603,10 @@ public struct ZipExtractor: ~Copyable {
         if options.junkPaths { nameCount = junkPath(at: prefixCount, count: nameCount) }
         let count = prefixCount + nameCount
         guard nameCount > 0 else {
-            options.onEvent?(.pathAdjusted(entry, path: FilePath()))
+            observer.onEvent?(.pathAdjusted(entry, path: FilePath()))
             return false
         }
-        if sanitized.adjusted { options.onEvent?(.pathAdjusted(entry, path: relativePath(prefixCount..<count))) }
+        if sanitized.adjusted { observer.onEvent?(.pathAdjusted(entry, path: relativePath(prefixCount..<count))) }
         let entryPath = try Self.entryPath(path.span.bytes.extracting(0..<count))
 
         let mask: UInt16 = options.keepsSpecialBits ? 0o7777 : 0o777
@@ -564,7 +621,7 @@ public struct ZipExtractor: ~Copyable {
         }
 
         if entry.kind == .directory {
-            options.onEvent?(.creatingDirectory(entry, path: relativePath(prefixCount..<count)))
+            observer.onEvent?(.creatingDirectory(entry, path: relativePath(prefixCount..<count)))
             // Applied last, so read-only directories and mtimes aren't disturbed by their contents.
             if !options.restoresDirectoryTimestamps { metadata.times = EntryTimes() }
             do throws(DiskError) {
@@ -581,72 +638,74 @@ public struct ZipExtractor: ~Copyable {
         if case .unsupported = entry.encryption { throw .unsupportedEncryption(entry.path) }
         if entry.isEncrypted, options.password == nil { throw .passwordRequired(entry.path) }
 
-        // What's at the path now, looked up only when a policy needs it.
-        var looked = false
-        var existing: Destination.ExistingItem?
-        if options.update != .all {
-            existing = try? destination.existingItem(at: entryPath)
-            looked = true
-            if let existing {
-                // DOS times have 2-second resolution: an entry within a second of the item isn't newer.
-                let itemTime = Double(existing.modification.seconds) + Double(existing.modification.nanoseconds) / 1e9
-                if !time.isNaN, time <= itemTime + 1 { return false }
-            } else if options.update == .freshen {
-                return false
+        // What's there, looked up only when a policy needs it: an earlier entry's item (Disk's claims, folded as the
+        // volume folds names: decided from the plan, not from whichever writer got there first), else the disk's.
+        // Under `.keepFirst` and `.fail` an earlier entry's item is Disk's to decide: the entry goes to it as it is.
+        let range = prefixCount..<count
+        policies: do {
+            guard options.update != .all || options.overwrite != .always else { break policies }
+            let earlier: PlannedItem?
+            do throws(DiskError) {
+                earlier = try planner.claim(at: entryPath)
+            } catch {
+                throw ZipError(error)
             }
-        }
-
-        // The short relative name, not the whole path: cheaper to hash. For a clean name, the entry's own string (no
-        // copy). (Subdirectories nested inside one another aren't matched up.)
-        let isEntryName = nameCount == entry.path.utf8.count && !renamed
-        let key = ClaimKey(root: root, path: isEntryName ? entry.path : String(decoding: path[prefixCount..<count], as: UTF8.self), caseSensitive: caseSensitive)
-
-        // An earlier entry at the same place, or an item on disk: the entry replaces it (an earlier file once it's
-        // written), or is skipped.
-        var replaces: Int32 = -1
-        var replacesItem = false
-        if let claim = claims[key] {
-            replacesItem = true
-            if case let .link(link) = claim { record.links[link] = nil }
-            if case let .file(earlier) = claim { replaces = Int32(earlier) }
-        } else if case .always = options.overwrite, entry.kind == .file {
-            // Nothing to ask: Disk replaces what's there (`.replace`: a file or link is unlinked; a directory stays, and
-            // the file fails).
-        } else {
-            if !looked { existing = try? destination.existingItem(at: entryPath) }
-            replacesItem = existing != nil
-        }
-        if replacesItem {
-            var replace = false
-            switch options.overwrite {
-            case .always: replace = true
-            case .never: break
-            case let .ask(shouldOverwrite): replace = shouldOverwrite(entry, relativePath(prefixCount..<count))
+            var exists = false
+            var modification: Timestamp?
+            if let earlier {
+                guard duplicates == .keepLast else { break policies }
+                exists = true
+                modification = earlier.modification
+            } else if let item = try? destination.existingItem(at: entryPath) {
+                exists = true
+                modification = item.modification
             }
-            guard replace else {
-                options.onEvent?(.skipped(entry, path: relativePath(prefixCount..<count)))
-                return false
+            if options.update != .all {
+                if exists {
+                    // DOS times have 2-second resolution: an entry within a second of the item isn't newer. An earlier
+                    // entry planned without a time is one made now: newer.
+                    guard let modification else { return skip(entry, range) }
+                    let itemTime = Double(modification.seconds) + Double(modification.nanoseconds) / 1e9
+                    if !time.isNaN, time <= itemTime + 1 { return skip(entry, range) }
+                } else if options.update == .freshen {
+                    return false
+                }
+            }
+            // An item there: the entry replaces it (Disk's `.replace`, or `.keepLast` for an earlier entry's), or is
+            // skipped.
+            if exists {
+                let replace = switch options.overwrite {
+                case .always: true
+                case .never: false
+                case .ask: observer.shouldOverwrite?(entry, relativePath(range)) ?? false
+                }
+                guard replace else { return skip(entry, range) }
             }
         }
 
         if !options.restoresTimestamps { metadata.times = EntryTimes() }
         if entry.kind == .symlink {
-            // Read now (links are small), so the event can name the destination; made after every file.
+            // Read now (links are small), so the event can name the destination. Planned in archive order (a later
+            // entry at its item replaces it, or is dropped, as any entry), made after every file.
             if linkDecoder == nil { linkDecoder = ZipDecoder() }
             var target: [UInt8] = []
             try job.archive.contents(of: entry, using: &linkDecoder!, password: options.password) { target.append(copying: $0) }
-            options.onEvent?(.linking(entry, path: relativePath(prefixCount..<count), destination: String(decoding: target, as: UTF8.self)))
-            claims[key] = .link(record.links.count)
-            // As Info-ZIP does, only the owner (no mode) on the link; its time when asked (Archive Utility's).
-            record.links.append(PlanRecord.Link(
-                path: Array(path[0..<count]), target: target, owner: metadata.owner,
-                times: options.restoresLinkTimestamps ? metadata.times : EntryTimes(), appleDouble: appleDouble, tag: tag
-            ))
+            observer.onEvent?(.linking(entry, path: relativePath(range), destination: String(decoding: target, as: UTF8.self)))
+            do throws(DiskError) {
+                // As Info-ZIP does, only the owner (no mode) on the link; its time when asked (Archive Utility's).
+                let token = try planner.symbolicLink(
+                    entryPath, target: target.span.bytes,
+                    metadata: EntryMetadata(owner: metadata.owner, times: options.restoresLinkTimestamps ? metadata.times : EntryTimes()),
+                    attachments: appleDouble != nil, tag: tag
+                )
+                if let appleDouble { try Self.attach(appleDouble, to: token, in: &planner) }
+            } catch {
+                throw ZipError(error)
+            }
             return true
         }
-        options.onEvent?(.extracting(entry, path: relativePath(prefixCount..<count)))
-        claims[key] = .file(tag: tag)
-        let contents = ZipContentSource.Contents(job: job, entry: Int32(index), tag: Int32(tag), replaces: replaces)
+        observer.onEvent?(.extracting(entry, path: relativePath(range)))
+        let contents = ZipContentSource.Contents(job: job, entry: Int32(index))
         do throws(DiskError) {
             let token = try await planner.file(
                 entryPath, size: Int(clamping: entry.uncompressedSize), contents: contents, metadata: metadata, attachments: appleDouble != nil, tag: tag
@@ -656,6 +715,12 @@ public struct ZipExtractor: ~Copyable {
             throw ZipError(error)
         }
         return true
+    }
+
+    /// An entry not extracted because of what's there (``OverwritePolicy``, ``UpdateMode``): its event.
+    private func skip(_ entry: ZipEntry, _ range: Range<Int>) -> Bool {
+        observer.onEvent?(.skipped(entry, path: relativePath(range)))
+        return false
     }
 
     /// `bytes` as an entry's path: Disk's validation, its error as ``ZipError/disk(_:)``.
@@ -703,95 +768,13 @@ public struct ZipExtractor: ~Copyable {
         }
         return leaf
     }
-
-    /// Records the symbolic links planning kept (after every archive, so a later entry can still replace one): Disk
-    /// makes them after the files.
-    private mutating func planLinks() throws(ZipError) {
-        for link in record.links {
-            guard let link else { continue }
-            let bytes = link.path
-            let target = link.target
-            do throws(DiskError) {
-                let entryPath = try EntryPath(validating: bytes.span.bytes)
-                let token = try planner.symbolicLink(
-                    entryPath, target: target.span.bytes, metadata: EntryMetadata(owner: link.owner, times: link.times),
-                    attachments: link.appleDouble != nil, tag: link.tag
-                )
-                if let appleDouble = link.appleDouble { try Self.attach(appleDouble, to: token, in: &planner) }
-            } catch {
-                throw ZipError(error)
-            }
-        }
-    }
 }
 
-/// What planning keeps for the end of the extraction: archives, which entry each plan tag is, failures planning found,
-/// and the symbolic links to make.
+/// What planning keeps for the end of the extraction: archives, which entry each plan tag is, and failures planning
+/// found.
 final class PlanRecord {
-    struct Link {
-        var path: [UInt8]
-        var target: [UInt8]
-        var owner: Owner?
-        var times: EntryTimes
-        /// The link's own AppleDouble file, merged: its attributes go on the link.
-        var appleDouble: AppleDouble?
-        var tag: Int
-    }
-
     var jobs: [ArchiveJob] = []
     /// By plan tag: the archive (its index in `jobs`) and the entry (its index in the job's entries).
     var tags: [(job: Int32, entry: Int32)] = []
     var failures: [(tag: Int, failure: ZipExtractionFailure)] = []
-    /// Symbolic links to make; `nil` for one a later entry replaced.
-    var links: [Link?] = []
-}
-
-/// A destination, as its volume compares names: its root's number and its path relative to the root, with case
-/// ignored where the volume ignores it (APFS's default).
-///
-/// Compared and hashed in place, ASCII case folded byte by byte: building a `"\(root)/\(path.lowercased())"` key
-/// was two or three allocations per entry. A non-ASCII name on a case-insensitive volume falls back to
-/// `lowercased()`, as before.
-struct ClaimKey: Hashable {
-    let root: Int
-    let path: String
-    let caseSensitive: Bool
-
-    /// Whether every byte of `path` is ASCII.
-    private var isASCII: Bool { path.utf8.allSatisfy { $0 < 0x80 } }
-
-    /// An ASCII letter in lowercase; any other byte as it is.
-    @inline(__always)
-    private static func folded(_ byte: UInt8) -> UInt8 {
-        byte &- UInt8(ascii: "A") < 26 ? byte | 0x20 : byte
-    }
-
-    static func ==(lhs: ClaimKey, rhs: ClaimKey) -> Bool {
-        guard lhs.root == rhs.root else { return false }
-        if lhs.caseSensitive { return lhs.path == rhs.path }
-        guard lhs.isASCII, rhs.isASCII else { return lhs.path.lowercased() == rhs.path.lowercased() }
-        return lhs.path.utf8.elementsEqual(rhs.path.utf8) { folded($0) == folded($1) }
-    }
-
-    func hash(into hasher: inout Hasher) {
-        hasher.combine(root)
-        if caseSensitive {
-            hasher.combine(path)
-            return
-        }
-        // Case-folded bytes, 8 at a time. A non-ASCII name hashes its lowercased form the same way, so names
-        // equal under `lowercased()` hash alike.
-        func combine(_ bytes: some Sequence<UInt8>) {
-            var word: UInt64 = 0
-            var count = 0
-            for byte in bytes {
-                word = word &<< 8 | UInt64(Self.folded(byte))
-                count &+= 1
-                if count & 7 == 0 { hasher.combine(word); word = 0 }
-            }
-            hasher.combine(word)
-            hasher.combine(count)
-        }
-        if isASCII { combine(path.utf8) } else { combine(path.lowercased().utf8) }
-    }
 }

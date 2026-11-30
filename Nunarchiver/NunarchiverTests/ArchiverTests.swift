@@ -3,6 +3,7 @@ import ComposableArchitecture
 import ComposableArchitectureTestSupport
 import Disk
 import Foundation
+import NativeArchives
 import Nunarchiver
 import Synchronization
 import Testing
@@ -292,6 +293,34 @@ struct ArchiverTests {
         #expect(await store.run { $0.state.isIdle })
         // Nothing left to dismiss: nothing happens.
         await store.send(.alertDismissed)
+        await store.dismount()
+    }
+
+    /// An expansion that finished with a warning (its volume couldn't quarantine or make some items) is revealed, and
+    /// queues an alert of its own kind, which the app waits on before it's idle.
+    @Test func `a warning shows an alert and still reveals`() async {
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+
+        await store.send(.archivesOpened([Self.zip])) {
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(1), archive: Self.zip)]
+        }
+        #expect(await expander.waitForStart(of: Self.zip))
+        let warning = "2 items weren’t quarantined: the volume doesn’t keep extended attributes."
+        expander.finish(Self.zip, with: .expanded(URL(filePath: "/archives/Photos"), warning: warning))
+        await store.receive(\.expansions, timeout: .seconds(5)) {
+            $0.expansions = []
+            $0.alerts = [FailureAlert(id: UUID(2), archive: Self.zip, message: warning, kind: .warning)]
+        }?.value
+        let title = await store.run { $0.state.alerts.first?.title }
+        #expect(title?.english == "“Photos.zip” was expanded with a warning.")
+        #expect(workspace.revealedURLs == [URL(filePath: "/archives/Photos")])
+        #expect(await !store.run { $0.state.isIdle })
+        await store.send(.alertDismissed) {
+            $0.alerts = []
+        }
+        #expect(await store.run { $0.state.isIdle })
         await store.dismount()
     }
 
@@ -692,51 +721,11 @@ struct CredentialTests {
     }
 }
 
-/// The throughput arithmetic: pure functions of the polled byte counts.
+/// The throughput's label (its arithmetic is Disk's `ExtractionProgress.Rate`, tested there).
 @Suite struct ThroughputTests {
-    @Test func `rate over the window of ticks`() {
-        let tick = Duration.milliseconds(250)
-        #expect(Throughput.bytesPerSecond(samples: [], interval: tick) == nil)
-        #expect(Throughput.bytesPerSecond(samples: [5], interval: tick) == nil)
-        // 250 MB in one tick is 1 GB/s; the same over four ticks, a quarter of it.
-        #expect(Throughput.bytesPerSecond(samples: [0, 250_000_000], interval: tick) == 1_000_000_000)
-        #expect(Throughput.bytesPerSecond(samples: [0, 0, 0, 0, 250_000_000], interval: tick) == 250_000_000)
-        // Only the ends matter: bursts inside the window are averaged.
-        #expect(Throughput.bytesPerSecond(samples: [100, 100, 900, 900, 1_100], interval: .seconds(1)) == 250)
-        // Stalled: nothing written across the window.
-        #expect(Throughput.bytesPerSecond(samples: [7, 7, 7], interval: tick) == 0)
-        // A counter that went back (an expansion started over) is no rate.
-        #expect(Throughput.bytesPerSecond(samples: [900, 100], interval: tick) == nil)
-    }
-
-    @Test func `edges: no time, one byte, the largest counts`() {
-        // No time between samples is no rate (not a division by zero), nor is time running backwards.
-        #expect(Throughput.bytesPerSecond(samples: [0, 100], interval: .zero) == nil)
-        #expect(Throughput.bytesPerSecond(samples: [0, 100], interval: .milliseconds(-250)) == nil)
-        // A back step inside the window doesn't matter if the ends are in order.
-        #expect(Throughput.bytesPerSecond(samples: [10, 5, 30], interval: .seconds(1)) == 10)
-        #expect(Throughput.bytesPerSecond(samples: [0, 1], interval: .seconds(1)) == 1)
-        // Counts near `Int.max` don't overflow (the difference is taken first, and it fits).
-        #expect(Throughput.bytesPerSecond(samples: [Int.max - 1_000, Int.max], interval: .seconds(1)) == 1_000)
-        #expect(Throughput.bytesPerSecond(samples: [0, Int.max], interval: .seconds(1)) == Double(Int.max))
-    }
-
-    @Test func `the window keeps the last eight ticks`() {
-        var samples: [Int] = []
-        for tick in 0..<20 {
-            samples = Throughput.recording(tick * 1_000, in: samples)
-            // Never more than a sample per tick of the window, plus the one it starts from.
-            #expect(samples.count == min(tick + 1, Throughput.windowTicks + 1))
-            #expect(samples.last == tick * 1_000)
-        }
-        #expect(samples == Array(stride(from: 11_000, through: 19_000, by: 1_000)))
-        // 8,000 bytes over 8 ticks of 250 ms.
-        #expect(Throughput.bytesPerSecond(samples: samples, interval: Archiver.pollInterval) == 4_000)
-        // Exactly full: the next sample pushes the oldest out.
-        let full = Array(0...Throughput.windowTicks)
-        #expect(Throughput.recording(99, in: full) == Array(1...Throughput.windowTicks) + [99])
-        // An over-long history (none is ever made) is trimmed in one step.
-        #expect(Throughput.recording(1, in: Array(repeating: 0, count: 30)).count == Throughput.windowTicks + 1)
+    /// The poll interval is the rate's window unit: 8 ticks of it are Disk's 2 s window.
+    @Test func `the window is two seconds of polls`() {
+        #expect(Archiver.pollInterval * ExtractionProgress.Rate.windowTicks == .seconds(2))
     }
 
     /// Foundation's byte count format (the Finder's units and digits, for the locale given), per second.
@@ -793,8 +782,12 @@ struct CredentialTests {
         let finishing = ExpansionProgress(entries: 100, bytes: 1_000, fraction: 1)
         #expect(finishing.isFinishing)
         #expect(finishing.barFraction == nil)
-        // Totals unknown: never "finishing".
+        // Totals unknown: not "finishing" by the fraction…
         #expect(!ExpansionProgress(entries: 100, bytes: 1_000, fraction: nil).isFinishing)
+        // …but by the extraction's stage, whatever the fraction (a bar short of full when the totals were estimates).
+        let past = ExpansionProgress(entries: 100, bytes: 1_000, fraction: 0.8, isPastEntries: true)
+        #expect(past.isFinishing)
+        #expect(past.barFraction == nil)
     }
 
     /// The fraction counts entries beside bytes (each entry as 64 KiB), so work that writes no bytes moves the bar: Disk's

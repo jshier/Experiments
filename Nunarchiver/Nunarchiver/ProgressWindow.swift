@@ -1,5 +1,6 @@
 import AppKit
 import ComposableArchitecture
+import NativeArchives
 import SwiftUI
 
 /// The small progress window, like Archive Utility's: a row per archive in flight.

@@ -1,5 +1,6 @@
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTestSupport
 import Foundation
 import NativeAEA
@@ -118,26 +119,64 @@ enum Coverage {
         try await Coverage.check(name)
     }
 
-    /// Names that differ only by case (archived on a case-sensitive volume), extracted onto this case-insensitive one.
-    /// `aa extract` reports each collision and carries on (exit status 1), leaving one item per name
-    /// (collisions-aa.json, made with one thread: `README.txt` with `readme.txt`'s contents, `docs/` merged into
-    /// `Docs/`, the file `Name` and not the directory `name` or what's in it, the link `Link` and not the file `link`;
-    /// with several threads which name wins varies). NativeAEA stops at the first collision it can't resolve, a file
-    /// where a directory is (`Name` against `name/`), whether or not it may replace files: an error rather than a tree
-    /// that silently lacks entries.
-    @Test func refusesCollidingNames() async throws {
+    /// Names that differ only by case (archived on a case-sensitive volume, in this order: `Docs/`, `Docs/a.txt`, the
+    /// link `Link`, the file `Name`, `README.txt`, `docs/`, `docs/b.txt`, the file `link`, `name/`, `name/inside.txt`,
+    /// `readme.txt`), extracted onto this case-insensitive one under each duplicates policy, whatever `overwrite` says
+    /// (it's about items already there). `aa extract` reports each collision and carries on (exit status 1), leaving
+    /// one item per name (collisions-aa.json, made with one thread: `README.txt` with `readme.txt`'s contents, `docs/`
+    /// merged into `Docs/`, the file `Name` and not the directory `name` or what's in it, the link `Link` and not the
+    /// file `link`). Compared item by item with it, the deliberate differences made in the expected manifest:
+    /// - `.keepLast`: the later's name (`readme.txt`, as bsdtar names it; `aa` keeps the first's); the file `link`
+    ///   replaces the link `Link` (in archive order: `aa` makes links after files, so its link outlives the file);
+    ///   `Docs/` gets the last listing's metadata (`docs/`'s time). `name/` and what's in it fail without stopping (a
+    ///   directory never replaces a file), as `aa`'s do.
+    /// - `.keepFirst` (Archive Utility's) and `.fail`: the first of each pair (`README.txt` with its own contents); the
+    ///   later ones dropped, or failed without stopping.
+    @Test(arguments: [DuplicatePolicy.keepFirst, .keepLast, .fail])
+    func collidingNamesByPolicy(_ policy: DuplicatePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
+        let aa = try Coverage.manifest("collisions-aa.json"), source = try Coverage.manifest("collisions-source.json")
+        func item(_ manifest: TreeManifest, _ path: String) throws -> TreeManifest.Item {
+            try #require(manifest.items.first { $0.path == path }, "\(path)")
+        }
+        var expected = aa
+        func replace(_ path: String, with item: TreeManifest.Item?) {
+            expected.items.removeAll { $0.path == path }
+            if let item { expected.items.append(item) }
+        }
+        switch policy {
+        case .keepLast:
+            replace("README.txt", with: nil)
+            try replace("readme.txt", with: item(source, "readme.txt"))
+            replace("Link", with: nil)
+            try replace("link", with: item(source, "link"))
+            var docs = try item(aa, "Docs")
+            docs.mtime = try item(source, "docs").mtime
+            replace("Docs", with: docs)
+        case .keepFirst, .fail:
+            try replace("README.txt", with: item(source, "README.txt"))
+        }
         for overwrite in [false, true] {
             var options = AEAExtractionOptions()
             options.overwrite = overwrite
-            let destination = directory.path("out-\(overwrite)")
-            do {
-                _ = try await Coverage.extract("collisions.aar", to: destination, options: options)
-                Issue.record("overwrite \(overwrite): extracted colliding names without an error")
-            } catch let error as AEAError {
-                #expect("\(error)".contains("already exists: Name"), "overwrite \(overwrite): \(error)")
+            options.disk.duplicates = policy
+            options.disk.stopsOnFirstFailure = false
+            let destination = directory.path("out-\(policy)-\(overwrite)")
+            let started = Int(Date().timeIntervalSince1970)
+            let archive = try AppleArchiveFile(path: FilePath(Coverage.file("collisions.aar").path))
+            defer { archive.close() }
+            let statistics = try await archive.extract(to: FilePath(destination.path), options: options)
+            let differences = try TreeManifest(of: destination, nowAfter: started).differences(from: expected)
+            #expect(differences.isEmpty, "\(policy), overwrite \(overwrite):\n\(differences.map(\.description).joined(separator: "\n"))")
+            // `.keepLast`: two replaced (`README.txt`, `Link`), two failed (`name`, `name/inside.txt`); otherwise the
+            // four later ones (`link`, `name`, `name/inside.txt`, `readme.txt`) dropped or failed.
+            let (dropped, failed) = switch policy {
+            case .keepFirst: (4, 0)
+            case .keepLast: (2, 2)
+            case .fail: (0, 4)
             }
+            #expect(statistics.duplicatesDropped == dropped && statistics.failures.count == failed, "\(policy): \(statistics.failures)")
         }
     }
 

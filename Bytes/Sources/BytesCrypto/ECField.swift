@@ -93,6 +93,12 @@ package protocol ModularArithmetic: Sendable {
     var isOdd: Bool { get }
     /// self^exponent, the exponent public: branches on its bits.
     func power(_ exponent: InlineArray<6, UInt64>) -> Self
+    /// The number of 64-bit limbs: 4 or 6.
+    static var limbCount: Int { get }
+    /// A value already in Montgomery form, from ``limbCount`` limbs at `limbs` (a precomputed table's).
+    @unsafe init(montgomeryLimbs limbs: UnsafePointer<UInt64>)
+    /// The Montgomery form's ``limbCount`` limbs, least significant first, appended to `limbs` (a table being made).
+    func appendMontgomeryLimbs(to limbs: inout [UInt64])
 }
 
 /// An integer mod `M.modulus` in Montgomery form, `limbs` 64-bit limbs.
@@ -119,6 +125,24 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
     @inline(__always)
     init(montgomery value: InlineArray<6, UInt64>) {
         words = Self.constant(value)
+    }
+
+    package static var limbCount: Int { @inline(__always) get { limbs } }
+
+    @unsafe @inline(__always)
+    package init(montgomeryLimbs pointer: UnsafePointer<UInt64>) {
+        var words = InlineArray<limbs, UInt64>(repeating: 0)
+        for index in 0..<limbs {
+            // Unsafe: the caller's `limbs` limbs at `pointer`, as the protocol requires.
+            words[index] = unsafe pointer[index]
+        }
+        self.words = words
+    }
+
+    package func appendMontgomeryLimbs(to limbs: inout [UInt64]) {
+        for index in 0..<Self.limbCount {
+            limbs.append(words[index])
+        }
     }
 
     package static var byteCount: Int { @inline(__always) get { limbs &* 8 } }

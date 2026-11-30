@@ -52,6 +52,22 @@ public struct HMAC<H: HashFunction>: Sendable {
         }
         outer = H()
         outer.update(padded.span.bytes.extracting(first: blockByteCount))
+        // The key, padded: cleared with a store the optimizer keeps.
+        // Only the block's bytes: the rest of the buffer was never written.
+        var span = padded.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        var block = bytes._mutatingExtracting(0..<blockByteCount)
+        secureZero(&block)
+    }
+
+    /// Clears the keyed states (and the message's last partial block in them): for a MAC keyed with a secret, once
+    /// it's done. The MAC can't be used afterwards.
+    package mutating func wipe() {
+        // The hash functions are plain values (inline arrays of words and a count): their bytes are the whole state.
+        precondition(_isPOD(H.self), "HMAC.wipe clears plain hash states only")
+        // Unsafe: `inner` and `outer` are plain values (checked above), overwritten in place within these closures.
+        withUnsafeMutableBytes(of: &inner) { unsafe secureZero($0) }
+        withUnsafeMutableBytes(of: &outer) { unsafe secureZero($0) }
     }
 
     /// Adds `bytes` to the message.

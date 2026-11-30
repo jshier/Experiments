@@ -46,6 +46,9 @@ struct SharedArena: @unchecked Sendable {
 extension Planner {
     /// The passes after the writers: hard links, special files, symbolic links, deferred metadata, directories.
     mutating func finish() async throws(DiskError) {
+        // Links leaving the destination are refused first: struck before the passes (what such a link replaced is set
+        // aside all the same, as for a link whose target failed).
+        try refuseLinksLeavingDestination()
         var phaseStarted = MonotonicClock.now
         func phase(_ name: ExtractionPhase, _ phases: inout [ExtractionPhase: Double]) {
             let now = MonotonicClock.now
@@ -63,15 +66,25 @@ extension Planner {
         let shared = unsafe SharedArena(arena.withUnsafeBytes { $0.baseAddress! })
         defer { withExtendedLifetime(arena) {} }
         do {
-            try await hardLinkPass(shared, width: width, progress: progress)
+            // Files the links and special files replace (`.keepLast`), set aside before anything takes their names.
+            try setAsideReplaced(shared)
+            let refused = try await hardLinkPass(shared, width: width, progress: progress)
             phase(.hardLinks, &phases)
             try specialPass(shared, progress: progress)
             phase(.specialFiles, &phases)
             try await linkPass(shared, width: width, progress: progress)
+            // Hard links to symbolic links (tar's), now that the links are there: each links the link itself.
+            let refusedToLinks = try await hardLinkPass(shared, width: width, progress: progress, toLinks: true)
             phase(.symbolicLinks, &phases)
             try await deferredPass(shared, width: width)
             phase(.deferred, &phases)
+            // After the deferred pass (the files they copy are finished), before the directories' (their times).
+            try await copyPass(refused + refusedToLinks, shared, width: width, progress: progress)
+            // Hidden names are linked and copied by now; removed before the directories' times are set (the
+            // destination's own included).
+            context.probe.remove(from: destination)
             try await directoryPass(shared, width: width)
+            directoriesDone = true
             phase(.directories, &phases)
         }
     }
@@ -121,23 +134,109 @@ extension Planner {
         throw error
     }
 
+    // MARK: Replaced files
+
+    /// The files that links, hard links, and special files replace (``DuplicatePolicy/keepLast``), finished by the
+    /// writers: each set aside through its own spelling (removed, or kept under a hidden name for the links to it).
+    /// One at a time: rare.
+    private func setAsideReplaced(_ arena: SharedArena) throws(DiskError) {
+        guard let states = context.jobStates, !asides.isEmpty else { return }
+        let destination = destination, probe = context.probe, asides = asides
+        func setAside(_ index: Int, path: Int, tag: Int) throws(DiskError) {
+            guard index >= 0, states.isMade(asides[index].after) else { return }
+            if Task.isCancelled { throw .cancelled }
+            let earlier = asides[index]
+            do throws(DiskError) {
+                // Unsafe: the earlier item's path, and the replacing entry's (for messages), from the arena, to
+                // `setAside`. Safe: `storePath`'s NUL-terminated copies, in the arena, which outlives the pass.
+                try unsafe destination.setAside(
+                    destination.root, arena.cString(earlier.path), sequence: earlier.after, hidden: earlier.hide, probe: probe, path: PathRef(cString: arena.cString(path))
+                )
+            } catch {
+                // Unsafe: the path to `record`. Safe: as above.
+                try unsafe Self.record(context, error, path: arena.cString(path), tag: tag)
+            }
+        }
+        // (A link whose target failed still takes what it replaced away: that was counted replaced.)
+        for link in links where !link.struck || link.targetFailed {
+            try setAside(link.aside, path: link.path, tag: link.tag)
+        }
+        for link in hardLinks where !link.struck {
+            try setAside(link.aside, path: link.path, tag: link.tag)
+        }
+        for special in specials where !special.struck {
+            try setAside(special.aside, path: special.path, tag: special.tag)
+        }
+    }
+
     // MARK: Hard links
 
-    private mutating func hardLinkPass(_ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?) async throws(DiskError) {
+    /// - Parameter toLinks: Only the links to symbolic links (made after the symbolic links), or only the others.
+    /// - Returns: The links the volume refused (indexes in `hardLinks`), for ``copyPass(_:_:width:progress:)``.
+    private mutating func hardLinkPass(_ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?, toLinks: Bool = false) async throws(DiskError) -> [Int] {
+        let links = hardLinks, destination = destination
+        let context = context
+        // Nothing to make: return before the counters, the lock, and the closure allocate.
+        if links.isEmpty { return [] }
+        if toLinks {
+            // An index loop: `contains(where: \.toLink)` ran the standard library's unspecialized `Sequence` code, which
+            // boxed every record twice (2 mallocs a hard link: LESSONS, 2026-11-28).
+            var any = false
+            for index in links.indices where links[index].toLink {
+                any = true
+                break
+            }
+            if !any { return [] }
+        }
+        let counter = RelaxedCounter(), skipped = RelaxedCounter()
+        let refused = Mutex<[Int]>([])
+        try await inLanes(links.count, width: width) { index throws(DiskError) in
+            let link = links[index]
+            // Replaced by a later entry at the same item; or not this pass's.
+            if link.struck || link.toLink != toLinks { return }
+            do throws(DiskError) {
+                // Unsafe: two C strings from the arena to `makeHardLink`. Safe: `link.path` and `link.target` are
+                // offsets `storePath` returned (the link's path, and the path of the file it names: from the token
+                // this planner gave for it, or the earlier entry's path `hardLink(_:toPath:tag:)` took):
+                // NUL-terminated strings in the arena, which outlives the pass.
+                switch try unsafe destination.makeHardLink(arena.cString(link.path), to: arena.cString(link.target)) {
+                case .made:
+                    counter.add()
+                    progress?.add(entries: 1, bytes: 0)
+                case .skipped:
+                    // Something kept there (`ExistingItemPolicy.skip`): done all the same.
+                    skipped.add()
+                    progress?.add(entries: 1, bytes: 0)
+                case .unsupported:
+                    refused.withLock { $0.append(index) }
+                }
+            } catch {
+                // Unsafe: the link's path, from the arena, to `record`. Safe: the same NUL-terminated string.
+                try unsafe Self.record(context, error, path: arena.cString(link.path), tag: link.tag)
+            }
+        }
+        report.hardLinks += counter.value
+        report.skipped += skipped.value
+        return refused.withLock { $0 }
+    }
+
+    /// The hard links the volume refused, made as copies of their files (``Destination/copyRefusedHardLink(_:to:)``).
+    private mutating func copyPass(_ refused: [Int], _ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?) async throws(DiskError) {
+        guard !refused.isEmpty else { return }
         let links = hardLinks, destination = destination
         let context = context
         let counter = RelaxedCounter(), skipped = RelaxedCounter()
-        try await inLanes(links.count, width: width) { index throws(DiskError) in
-            let link = links[index]
+        try await inLanes(refused.count, width: width) { index throws(DiskError) in
+            let link = links[refused[index]]
             do throws(DiskError) {
-                // Unsafe: two C strings from the arena to `makeHardLink`. Safe: `link.path` and `link.target` are
-                // offsets `storePath` returned (the link's path, and the path of the file it names, from the token
-                // this planner gave for it): NUL-terminated strings in the arena, which outlives the pass.
-                if try unsafe destination.makeHardLink(arena.cString(link.path), to: arena.cString(link.target)) {
+                // Unsafe: two C strings from the arena to `copyRefusedHardLink`. Safe: as in the hard-link pass.
+                let made = link.targetIdentity >= 0 ? context.identities[link.targetIdentity] : nil
+                if try unsafe destination.copyRefusedHardLink(arena.cString(link.path), to: arena.cString(link.target), toLink: link.toLink, made: made) == .made {
                     counter.add()
                     progress?.add(entries: 1, bytes: 0)
                 } else {
                     skipped.add()
+                    progress?.add(entries: 1, bytes: 0)
                 }
             } catch {
                 // Unsafe: the link's path, from the arena, to `record`. Safe: the same NUL-terminated string.
@@ -151,17 +250,22 @@ extension Planner {
     // MARK: Special files
 
     private mutating func specialPass(_ arena: SharedArena, progress: ExtractionProgress.Slot?) throws(DiskError) {
-        for special in specials {
+        for special in specials where !special.struck {
             if Task.isCancelled { throw .cancelled }
             do throws(DiskError) {
                 // Unsafe: a C string from the arena to `makeSpecialFile`. Safe: `special.path` is the offset
                 // `storePath` returned for its path: `special.count` bytes and a NUL, in the arena, which outlives
                 // the pass.
-                if try unsafe destination.makeSpecialFile(arena.cString(special.path), count: special.count, special.kind, metadata: special.metadata) {
+                switch try unsafe destination.makeSpecialFile(arena.cString(special.path), count: special.count, special.kind, metadata: special.metadata) {
+                case .made:
                     report.specialFiles += 1
                     progress?.add(entries: 1, bytes: 0)
-                } else {
+                case .skipped:
                     report.skipped += 1
+                    progress?.add(entries: 1, bytes: 0)
+                case .unsupported:
+                    // Counted in the destination's shortfalls; done as far as progress goes.
+                    progress?.add(entries: 1, bytes: 0)
                 }
             } catch {
                 // Unsafe: the file's path, from the arena, to `record`. Safe: the same NUL-terminated string.
@@ -175,19 +279,30 @@ extension Planner {
     private mutating func linkPass(_ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?) async throws(DiskError) {
         let links = links, deferred = deferred, destination = destination
         let context = context
+        // Nothing to make: return before the counters and the closure allocate.
+        if links.isEmpty { return }
         let counter = RelaxedCounter(), skipped = RelaxedCounter()
         try await inLanes(links.count, width: width) { index throws(DiskError) in
             let link = links[index]
+            // Replaced by a later entry at the same item.
+            if link.struck { return }
             let blob = link.deferred >= 0 && !deferred[link.deferred].extendedAttributes.isEmpty ? arena.span(deferred[link.deferred].extendedAttributes) : nil
             do throws(DiskError) {
+                // Unsafe: the link's path, from the arena, into the error. Safe: `storePath`'s NUL-terminated copy.
+                guard link.target >= 0 else { throw .invalidMetadata("a symbolic link reserved without a target: \(unsafe PathRef(cString: arena.cString(link.path)).string)") }
                 // Unsafe: two C strings from the arena to `makeSymbolicLink`. Safe: `link.path` is the offset
                 // `storePath` returned (`link.count` bytes and a NUL) and `link.target` where `symbolicLink` appended
                 // the target and a NUL: both in the arena, which outlives the pass.
-                if try unsafe destination.makeSymbolicLink(arena.cString(link.path), count: link.count, target: arena.cString(link.target), metadata: link.metadata, attributes: blob) {
+                switch try unsafe destination.makeSymbolicLink(arena.cString(link.path), count: link.count, target: arena.cString(link.target), metadata: link.metadata, attributes: blob) {
+                case .made:
                     counter.add()
                     progress?.add(entries: 1, bytes: 0)
-                } else {
+                case .skipped:
                     skipped.add()
+                    progress?.add(entries: 1, bytes: 0)
+                case .unsupported:
+                    // Counted in the destination's shortfalls; done as far as progress goes.
+                    progress?.add(entries: 1, bytes: 0)
                 }
             } catch {
                 // Unsafe: the link's path, from the arena, to `record`. Safe: the same NUL-terminated string.
@@ -201,49 +316,244 @@ extension Planner {
     // MARK: Deferred files
 
     /// Files that waited for the writers: extended attributes and ACLs, then mode, times, owner, and flags in one call.
+    /// Attachments given by path come after the rest (one may name a file another record finishes).
     private func deferredPass(_ arena: SharedArena, width: Int) async throws(DiskError) {
-        let files = deferred.filter { $0.kind == .file }
+        // Indices, not filtered copies: `filter` on these records runs unspecialized and boxes every element (about
+        // four mallocs a file for the two passes).
+        var full: [Int] = []
+        var attachmentsOnly: [Int] = []
+        for index in deferred.indices where deferred[index].kind == .file && !deferred[index].struck {
+            if deferred[index].attachmentsOnly {
+                attachmentsOnly.append(index)
+            } else {
+                full.append(index)
+            }
+        }
+        try await deferredPass(full, arena, width: width)
+        try await deferredPass(attachmentsOnly, arena, width: width)
+    }
+
+    /// The deferred records at `indices`, in parallel.
+    private func deferredPass(_ indices: [Int], _ arena: SharedArena, width: Int) async throws(DiskError) {
+        guard !indices.isEmpty else { return }
         let destination = destination
         let context = context
-        try await inLanes(files.count, width: width) { index throws(DiskError) in
-            let entry = files[index]
+        let deferred = deferred
+        // The names each file may have: itself and the hard links planned to it. One with more isn't the file the
+        // extraction made (another name for someone else's file, put at its path since).
+        var linksTo: [Int: Int] = [:]
+        for link in hardLinks where !link.struck {
+            linksTo[link.target, default: 0] += 1
+        }
+        var names: [Int] = []
+        names.reserveCapacity(indices.count)
+        for index in indices {
+            let entry = deferred[index]
+            let file = entry.attachmentsOnly ? (entry.file >= 0 ? linkTarget(entry.file) : -1) : entry.path
+            names.append(1 + (file >= 0 ? linksTo[file] ?? 0 : 0))
+        }
+        let allowedNames = names
+        try await inLanes(indices.count, width: width) { index throws(DiskError) in
+            let entry = deferred[indices[index]]
             // Unsafe: a C string from the arena, kept for this item. Safe: `entry.path` is the offset `storePath`
             // returned for the file's path: NUL-terminated, in the arena, which outlives the pass. Every `PathRef` of
             // it below is read before this closure returns.
             let path = unsafe arena.cString(entry.path)
             do throws(DiskError) {
-                // Unsafe: `path` to `openat`. Safe: NUL-terminated (above); read only during the call.
-                let descriptor = unsafe Sys.openat(destination.root, path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | destination.openBeneath)
+                // Unsafe: `path` to `openForMetadata`. Safe: NUL-terminated (above); read only during the call.
+                let (descriptor, lentRead) = try unsafe Self.openForMetadata(destination, path, attachmentsOnly: entry.attachmentsOnly)
                 // A file the writers skipped or that failed isn't there: nothing to finish.
-                guard descriptor >= 0 else {
-                    if errno == ENOENT { return }
-                    // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
-                    throw .system("open", path: unsafe PathRef(cString: path), code: errno)
-                }
+                guard descriptor >= 0 else { return }
                 defer { Sys.close(descriptor) }
-                if !entry.extendedAttributes.isEmpty {
-                    // Unsafe: `path` as a `PathRef`, to `applyExtendedAttributes`. Safe: as above; read while it runs.
-                    try unsafe EntryAttributes.applyExtendedAttributes(descriptor, arena.span(entry.extendedAttributes), path: PathRef(cString: path))
-                }
-                if !entry.accessControlList.isEmpty {
-                    // Unsafe: `path` as a `PathRef`, to `applyAccessControlList`. Safe: as above; read while it runs.
-                    try unsafe EntryAttributes.applyAccessControlList(descriptor, arena.span(entry.accessControlList), path: PathRef(cString: path))
-                }
-                // The writer set `UF_COMPRESSED` if it compressed the file.
                 var info = stat()
                 // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
                 guard Sys.fstat(descriptor, &info) == 0 else { throw .system("stat", path: unsafe PathRef(cString: path), code: errno) }
-                let compressed = info.st_flags & UInt32(UF_COMPRESSED) != 0
+                // What the extraction made, and no other names than planned (another user who can write the directory
+                // can unlink it and link one of the user's files there instead: `O_NOFOLLOW_ANY` doesn't stop that).
+                var made = true
+                var replaced = false
+                if entry.identity >= 0 {
+                    if let identity = context.identities[entry.identity] {
+                        replaced = identity.device != info.st_dev || identity.inode != info.st_ino
+                    } else {
+                        // Its writer didn't make it (skipped: something kept there; or failed): not the extraction's.
+                        made = false
+                    }
+                }
+                replaced = replaced || Int(info.st_nlink) > allowedNames[index]
+                guard made, !replaced else {
+                    if let lentRead { Self.restoreMode(descriptor, lentRead) }
+                    // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
+                    if replaced { throw .refused("\(unsafe PathRef(cString: path).string) was replaced after it was written: its metadata not applied") }
+                    return
+                }
+                // Attachments by path to a file already finished (made read-only, or locked by its flags, as `ditto`'s
+                // `._NAME` after `NAME` finds it): owner-write and the user's locks lent for the calls, then restored.
+                // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read only during the calls.
+                var lent = entry.attachmentsOnly ? try unsafe Self.lendWriting(descriptor, info, lentRead: lentRead, path: PathRef(cString: path)) : nil
+                // A resource fork set on a compressed file decompresses it (the kernel's doing): counted as it ends up.
+                let compressedBefore = info.st_flags & UInt32(UF_COMPRESSED) != 0
+                let forkDecompresses = compressedBefore && !entry.extendedAttributes.isEmpty
+                    && EntryAttributes.setsResourceFork(arena.span(entry.extendedAttributes))
+                let wasInline = forkDecompresses && Self.isInline(descriptor)
+                do throws(DiskError) {
+                    if !entry.extendedAttributes.isEmpty {
+                        // Unsafe: `path` as a `PathRef`, to `applyExtendedAttributes`. Safe: as above; read while it runs.
+                        try unsafe EntryAttributes.applyExtendedAttributes(
+                            descriptor, arena.span(entry.extendedAttributes), path: PathRef(cString: path),
+                            skippingQuarantine: destination.options.quarantine != nil
+                        )
+                    }
+                    if !entry.accessControlList.isEmpty {
+                        // Unsafe: `path` as a `PathRef`, to `applyAccessControlList`. Safe: as above; read while it runs.
+                        try unsafe EntryAttributes.applyAccessControlList(descriptor, arena.span(entry.accessControlList), path: PathRef(cString: path))
+                    }
+                } catch {
+                    if let lent { _ = Self.restoreWriting(descriptor, lent) }
+                    throw error
+                }
+                var compressed = compressedBefore
+                if forkDecompresses {
+                    var after = stat()
+                    if Sys.fstat(descriptor, &after) == 0 { compressed = after.st_flags & UInt32(UF_COMPRESSED) != 0 }
+                    if !compressed {
+                        context.counters.decompressed(inline: wasInline)
+                        // The flags put back mustn't claim a compression the file no longer has.
+                        if let flags = lent?.flags { lent?.flags = flags & ~UInt32(UF_COMPRESSED) }
+                    }
+                }
+                if let lent, !Self.restoreWriting(descriptor, lent) {
+                    // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
+                    throw .system("setattrlist", path: unsafe PathRef(cString: path), code: errno)
+                }
+                // An entry finished by its writer, given attachments afterwards: nothing more.
+                if entry.attachmentsOnly { return }
+                // The writer set `UF_COMPRESSED` if it compressed the file.
                 let final = destination.finalMode(entry.metadata.mode, default: 0o644)
                 // The mode always: the file was made owner-writable.
                 var attributes = destination.attributes(entry.metadata, mode: final, created: ~final, compressed: compressed)
-                // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
-                if attributes.apply(descriptor) != 0 { throw .system("setattrlist", path: unsafe PathRef(cString: path), code: errno) }
+                // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read only during the call.
+                try destination.apply(&attributes, descriptor, path: unsafe PathRef(cString: path))
             } catch {
                 // Unsafe: `path` to `record`. Safe: the same NUL-terminated string; `record` reads it at once.
                 try unsafe Self.record(context, error, path: path, tag: entry.tag)
             }
         }
+    }
+
+    /// What ``lendWriting(_:_:lentRead:path:)`` changed: the mode and flags to put back.
+    struct LentWriting {
+        var mode: mode_t?
+        var flags: UInt32?
+    }
+
+    /// Opens a file the deferred pass finishes, by path, never through a link: read-only; write-only if its mode
+    /// denies its owner read (an archive's 0o200: attachments by path come after its writer finished it); or, if it
+    /// denies both (0o000), read-only after lending its owner read by path (`fchmodat`, no link followed), the mode
+    /// it had returned to be restored.
+    ///
+    /// - Returns: -1 if nothing is there (or, for attachments by path, a symbolic link is): passed over.
+    private static func openForMetadata(_ destination: Destination, _ path: UnsafePointer<CChar>, attachmentsOnly: Bool) throws(DiskError) -> (descriptor: Int32, lentRead: mode_t?) {
+        // The caller's contract: `path` NUL-terminated, valid for the call.
+        let flags = O_NOFOLLOW_ANY | O_CLOEXEC | destination.openBeneath
+        // Unsafe (the calls below): `path` to `openat`, `fstatat`, and `fchmodat`, and as a `PathRef`. Safe: as above;
+        // read only during each call.
+        var descriptor = unsafe Sys.openat(destination.root, path, O_RDONLY | flags)
+        if descriptor < 0, errno == EACCES { descriptor = unsafe Sys.openat(destination.root, path, O_WRONLY | flags) }
+        var lentRead: mode_t?
+        if descriptor < 0, errno == EACCES {
+            var info = stat()
+            let at = AT_SYMLINK_NOFOLLOW_ANY | destination.atBeneath
+            if unsafe Sys.fstatat(destination.root, path, &info, at) == 0, info.st_mode & S_IFMT == S_IFREG,
+               unsafe fchmodat(destination.root, path, (info.st_mode & 0o7777) | S_IRUSR, at) == 0 {
+                Sys.countOther()
+                lentRead = info.st_mode & 0o7777
+                descriptor = unsafe Sys.openat(destination.root, path, O_RDONLY | flags)
+                if descriptor < 0 {
+                    let code = errno
+                    _ = unsafe fchmodat(destination.root, path, info.st_mode & 0o7777, at)
+                    errno = code
+                }
+            }
+        }
+        guard descriptor >= 0 else {
+            // (A symbolic link given attachments by path, which can't be opened without following it: passed over.)
+            if errno == ENOENT || (attachmentsOnly && errno == ELOOP) { return (-1, nil) }
+            throw .system("open", path: unsafe PathRef(cString: path), code: errno)
+        }
+        return (descriptor, lentRead)
+    }
+
+    /// Puts back the mode ``openForMetadata(_:_:attachmentsOnly:)`` lent read with.
+    private static func restoreMode(_ descriptor: Int32, _ mode: mode_t) {
+        var attributes = AttributeList(times: EntryTimes(), owner: nil, mode: mode, flags: nil)
+        _ = attributes.apply(descriptor)
+    }
+
+    /// Whether an APFS-compressed file keeps its data inline (in `com.apple.decmpfs`; odd types), not in its fork.
+    private static func isInline(_ descriptor: Int32) -> Bool {
+        var header = InlineArray<16, UInt8>(repeating: 0)
+        var span = header.mutableSpan
+        let read = span.withUnsafeMutableBytes { buffer in
+            // Unsafe: the attribute's name and the header's 16 bytes to `fgetxattr` (a compressed file shows its
+            // `decmpfs` only when asked). Safe: a constant's C string, and a buffer of the size given, valid inside the
+            // closure.
+            unsafe Sys.fgetxattr(descriptor, Decmpfs.attribute, buffer.baseAddress, buffer.count, 0, XATTR_SHOWCOMPRESSION)
+        }
+        if read >= 8 { return header[4] & 1 == 1 }
+        // An inline file's value is the header and its data. The kernel answers from the header it caches, but without
+        // one the file system refuses a buffer smaller than the value (`ERANGE`, about once in 300 runs of
+        // `DecmpfsTests.aResourceForkDecompressesAndIsCountedSo`, which then counted the inline file as forked): read
+        // it whole. Rare, so an array.
+        guard read < 0, errno == ERANGE else { return false }
+        // Unsafe: the name to `fgetxattr` for the value's size (no buffer). Safe: a constant's C string.
+        let size = unsafe Sys.fgetxattr(descriptor, Decmpfs.attribute, nil, 0, 0, XATTR_SHOWCOMPRESSION)
+        guard size >= 8 else { return false }
+        var value = [UInt8](repeating: 0, count: size)
+        let whole = value.withUnsafeMutableBytes { buffer in
+            // Unsafe: the name and the array's `size` bytes to `fgetxattr`. Safe: a constant's C string, and a buffer
+            // of the size given, valid inside the closure.
+            unsafe Sys.fgetxattr(descriptor, Decmpfs.attribute, buffer.baseAddress, buffer.count, 0, XATTR_SHOWCOMPRESSION)
+        }
+        return whole >= 8 && value[4] & 1 == 1
+    }
+
+    /// Makes an open file owner-writable and lifts `UF_IMMUTABLE` and `UF_APPEND`, if it needs that (`info` is its
+    /// `fstat`; `lentRead`, the mode it had before ``openForMetadata(_:_:attachmentsOnly:)`` lent it read): what to
+    /// restore, or `nil` if nothing changed.
+    private static func lendWriting(_ descriptor: Int32, _ info: stat, lentRead: mode_t?, path: PathRef) throws(DiskError) -> LentWriting? {
+        let locks = UInt32(UF_IMMUTABLE | UF_APPEND)
+        var lent = LentWriting(mode: lentRead, flags: nil)
+        if info.st_flags & locks != 0 {
+            guard Sys.fchflags(descriptor, info.st_flags & ~locks) == 0 else {
+                let code = errno
+                if let lentRead { restoreMode(descriptor, lentRead) }
+                throw .system("chflags", path: path, code: code)
+            }
+            lent.flags = info.st_flags
+        }
+        if info.st_mode & 0o200 == 0 {
+            var attributes = AttributeList(times: EntryTimes(), owner: nil, mode: (info.st_mode | 0o200) & 0o7777, flags: nil)
+            guard attributes.apply(descriptor) == 0 else {
+                let code = errno
+                if let lentRead { restoreMode(descriptor, lentRead) }
+                if let restore = lent.flags { _ = Sys.fchflags(descriptor, restore) }
+                throw .system("setattrlist", path: path, code: code)
+            }
+            lent.mode = lent.mode ?? info.st_mode & 0o7777
+        }
+        return lent.mode == nil && lent.flags == nil ? nil : lent
+    }
+
+    /// Puts back what ``lendWriting(_:path:)`` changed: the mode, then the flags (which may lock it).
+    private static func restoreWriting(_ descriptor: Int32, _ lent: LentWriting) -> Bool {
+        var restored = true
+        if let mode = lent.mode {
+            var attributes = AttributeList(times: EntryTimes(), owner: nil, mode: mode, flags: nil)
+            restored = attributes.apply(descriptor) == 0
+        }
+        if let flags = lent.flags { restored = Sys.fchflags(descriptor, flags) == 0 && restored }
+        return restored
     }
 
     // MARK: Directories
@@ -252,18 +562,26 @@ extension Planner {
     /// opening what's in it), each depth's in parallel.
     private func directoryPass(_ arena: SharedArena, width: Int) async throws(DiskError) {
         guard !fixes.isEmpty else { return }
-        let sorted = fixes.sorted { $0.depth > $1.depth }
+        // Indices sorted, not the records: filtering and sorting these records runs unspecialized and boxes them (about
+        // 17 mallocs a directory).
+        let fixes = fixes
+        var sorted: [Int] = []
+        sorted.reserveCapacity(fixes.count)
+        for index in fixes.indices where !fixes[index].struck {
+            sorted.append(index)
+        }
+        sorted.sort { fixes[$0].depth > fixes[$1].depth }
         let context = context
         let deferred = deferred, destination = destination
         var start = 0
         while start < sorted.count {
             var end = start
-            while end < sorted.count, sorted[end].depth == sorted[start].depth {
+            while end < sorted.count, fixes[sorted[end]].depth == fixes[sorted[start]].depth {
                 end += 1
             }
             let level = Array(sorted[start..<end])
             try await inLanes(level.count, width: width) { index throws(DiskError) in
-                let fix = level[index]
+                let fix = fixes[level[index]]
                 // Unsafe: a C string from the arena, kept for this item. Safe: `fix.path` is the offset `storePath`
                 // returned for the directory's path: `fix.count` bytes and a NUL, in the arena, which outlives the
                 // pass.
@@ -281,37 +599,61 @@ extension Planner {
         }
     }
 
+    /// Puts back the mode of a directory that was there before the extraction (open as `descriptor`, or at `path`).
+    static func restoreLentMode(_ destination: Destination, _ descriptor: Int32, path: UnsafePointer<CChar>, mode: mode_t) throws(DiskError) {
+        // The caller's contract: `path` NUL-terminated, valid for the call.
+        // Unsafe: `path` for messages and to `openat`. Safe: as above; read only during each call.
+        let name = unsafe PathRef(cString: path)
+        var directory = descriptor
+        if directory < 0 {
+            directory = unsafe Sys.openat(destination.root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | destination.openBeneath)
+            guard directory >= 0 else { throw .system("open", path: name, code: errno) }
+        }
+        defer { if descriptor < 0 { Sys.close(directory) } }
+        var attributes = AttributeList(times: EntryTimes(), owner: nil, mode: mode, flags: nil)
+        try destination.apply(&attributes, directory, path: name)
+    }
+
+    /// After a failure that kept the directory pass from running: directories that were there get their own modes back
+    /// all the same (deepest first; errors ignored: the extraction's failure is what's reported).
+    func restoreLentDirectories() {
+        guard !fixes.isEmpty else { return }
+        var lent: [Int] = []
+        for index in fixes.indices where fixes[index].restoresMode != nil && !fixes[index].struck {
+            lent.append(index)
+        }
+        let fixes = fixes
+        lent.sort { fixes[$0].depth > fixes[$1].depth }
+        arena.withUnsafeBytes { bytes in
+            for index in lent {
+                // Unsafe: the directory's path, a C string in the arena. Safe: `storePath`'s NUL-terminated copy, in
+                // the array's buffer, valid inside this closure.
+                let path = unsafe bytes.baseAddress!.advanced(by: fixes[index].path).assumingMemoryBound(to: CChar.self)
+                // Unsafe: `path` to `restoreLentMode`. Safe: as above.
+                try? unsafe Self.restoreLentMode(destination, fixes[index].descriptor, path: path, mode: fixes[index].restoresMode!)
+            }
+        }
+    }
+
     private static func fixDirectory(
         _ destination: Destination, _ fix: DirectoryFix, path: UnsafePointer<CChar>, attachments: DeferredEntry?, _ arena: SharedArena
     ) throws(DiskError) {
         let isRoot = fix.count == 0
+        if let mode = fix.restoresMode {
+            // A directory that was there (the user's), lent its owner's permissions: its own mode back, nothing else.
+            // Unsafe: `path` to `restoreLentMode`. Safe: NUL-terminated in the arena, valid for the call.
+            try unsafe Self.restoreLentMode(destination, fix.descriptor, path: path, mode: mode)
+            return
+        }
         let final = destination.finalMode(fix.metadata.mode, default: 0o755)
         // What it has now, as far as it's known: `~final` (never equal) makes the mode be set.
         let created = fix.setsMode ? ~final : destination.createdMode(final | 0o700)
         let quarantine = isRoot && !destination.options.quarantinesDestination ? nil : destination.options.quarantine
         // A parent the archive didn't list gets the quarantine and nothing else (its mode is what `mkdir` gave it).
         if fix.quarantineOnly, quarantine == nil { return }
-        // Only the quarantine to set (the common case): by path, one call instead of open, set, close.
-        let onlyQuarantine = fix.quarantineOnly || (attachments == nil && final == created && fix.metadata.times.isEmpty
-            && destination.finalFlags(fix.metadata.flags, compressed: false) == 0 && destination.finalOwner(fix.metadata.owner) == nil)
-        if fix.descriptor < 0, !isRoot, let quarantine, !destination.resolvedPath.isEmpty, onlyQuarantine {
-            let total = destination.resolvedPath.count + 1 + fix.count
-            let result = withUnsafeTemporaryAllocation(byteCount: total + 1, alignment: 1) { buffer -> Int32 in
-                // Unsafe: builds root | "/" | path | NUL in the stack buffer. Safe: `total + 1` bytes of it, from the
-                // resolved root (its count) and the arena's `fix.count` path bytes.
-                destination.resolvedPath.withUnsafeBytes { unsafe buffer.baseAddress!.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-                unsafe buffer.storeBytes(of: 0x2F, toByteOffset: destination.resolvedPath.count, as: UInt8.self)
-                unsafe (buffer.baseAddress! + destination.resolvedPath.count + 1).copyMemory(from: path, byteCount: fix.count)
-                unsafe buffer.storeBytes(of: 0, toByteOffset: total, as: UInt8.self)
-                return quarantine.value.withUnsafeBytes {
-                    // Unsafe: the C string just built and the value's bytes. Safe: both valid for the call.
-                    unsafe Sys.setxattr(buffer.baseAddress!.assumingMemoryBound(to: CChar.self), EntryAttributes.quarantine, $0.baseAddress, $0.count, XATTR_NOFOLLOW_ANY)
-                }
-            }
-            // Unsafe: `path` for the message. Safe: NUL-terminated in the arena, which outlives the pass.
-            if result != 0 { try destination.quarantineFailed(errno, path: unsafe PathRef(cString: path)) }
-            return
-        }
+        // Every directory through a descriptor opened from the destination's, never by an absolute path: the destination
+        // may have been renamed since it was opened (another directory at its old path then got the quarantine, and
+        // the extraction failed `ENOENT`). Two calls more than `setxattr` by path, for a directory.
         // Unsafe: `path` for messages. Safe: NUL-terminated in the arena, which outlives the pass.
         let name = unsafe PathRef(cString: path)
         var descriptor = fix.descriptor
@@ -328,13 +670,13 @@ extension Planner {
         if fix.quarantineOnly { return }
         if let attachments {
             if !attachments.extendedAttributes.isEmpty {
-                try EntryAttributes.applyExtendedAttributes(descriptor, arena.span(attachments.extendedAttributes), path: name)
+                try EntryAttributes.applyExtendedAttributes(descriptor, arena.span(attachments.extendedAttributes), path: name, skippingQuarantine: quarantine != nil)
             }
             if !attachments.accessControlList.isEmpty {
                 try EntryAttributes.applyAccessControlList(descriptor, arena.span(attachments.accessControlList), path: name)
             }
         }
         var attributes = destination.attributes(fix.metadata, mode: final, created: created, compressed: false)
-        if attributes.apply(descriptor) != 0 { throw .system("setattrlist", path: name, code: errno) }
+        try destination.apply(&attributes, descriptor, path: name)
     }
 }

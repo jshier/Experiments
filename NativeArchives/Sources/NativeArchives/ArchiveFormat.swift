@@ -1,0 +1,135 @@
+import Bytes
+import BytesCompression
+import Disk
+import NativeAEA
+package import NativeMacEncodings
+package import System
+
+/// The archive formats `NativeArchives` reads, recognized by their first bytes (then by extension): which reader opens
+/// a file. (Moved from NativeAEA's `ArchiveKind`, 2026-11-27.)
+package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
+    /// `.zip` (NativeZip): a local file header, an empty archive's end record, or a spanned archive's marker (`PK` and
+    /// 3 4, 5 6, or 7 8).
+    case zip
+    /// `.aea` (NativeAEA's `AEAArchive`, `AEA1`).
+    case appleEncryptedArchive
+    /// `.aar`, `.yaa`, plain (`AA01`, `YAA1`) or `pbz`-compressed (NativeAEA's `AppleArchiveFile`).
+    case appleArchive
+    /// `.xip` (NativeAEA's `XIPArchive`: a XAR archive, `xar!`, named `.xip`).
+    case xip
+    /// A XAR archive that isn't a `.xip` (a `.pkg`, a `.xar`): recognized, not read.
+    case xar
+    /// A single compressed file (NativeAEA's `CompressedFile`): gzip, bzip2, xz, or Zstandard by their magic; `.lzma`
+    /// (which has none) and the others by extension.
+    case compressedFile
+    /// A tar archive (v7, ustar, pax, GNU), by its first header (NativeAEA's `StreamArchive`). Compressed ones are found
+    /// inside a ``compressedFile`` when it's opened.
+    case tar
+    /// A cpio archive (odc, newc, crc), by its magic (NativeAEA's `StreamArchive`); `.cpgz` is a ``compressedFile``.
+    case cpio
+    /// A classic Mac encoding (NativeMacEncodings' `MacEncodedFile`): MacBinary, BinHex, uuencode or `begin-base64`,
+    /// AppleSingle, AppleDouble.
+    case macEncoded(MacEncodingFormat)
+    /// 7z (Native7z's `SevenZipArchive`): `7z` 0xBC 0xAF 0x27 0x1C.
+    case sevenZip
+
+    /// The bytes ``init(magic:pathExtension:)`` looks at: a file's first 512 (a tar header).
+    package static let magicCount = 512
+
+    /// Single compressed files' extensions, `.tgz` and its kind included (they decode to a `.tar`).
+    static let compressedExtensions: Set<String> = [
+        "gz", "gzip", "tgz", "taz", "cpgz", "bz2", "bz", "tbz", "tbz2", "xz", "txz", "zst", "tzst", "lzma", "z", "tz", "lz4", "lzfse",
+    ]
+
+    package var description: String {
+        switch self {
+        case .zip: "ZIP"
+        case .appleEncryptedArchive: "Apple Encrypted Archive"
+        case .appleArchive: "Apple Archive"
+        case .xip: "XIP"
+        case .xar: "XAR"
+        case .compressedFile: "compressed file"
+        case .tar: "tar"
+        case .cpio: "cpio"
+        case let .macEncoded(format): format.description
+        case .sevenZip: "7z"
+        }
+    }
+
+    /// The format of a file whose first bytes are `bytes` (``magicCount`` of them, or the whole file if it's
+    /// shorter), named with `pathExtension` (lowercased or not): its bytes decide, its extension only where they don't
+    /// (a `xar!` file is a `.xip` only when named one) or say nothing.
+    ///
+    /// - Parameter fileSize: The whole file's size, when `bytes` are its first ``MacEncodingFormat/detectionByteCount``
+    ///   (or all of it): the Mac encodings are recognized only then, after every archive and compressed format.
+    package init?(magic bytes: RawSpan, pathExtension: String?, fileSize: Int? = nil) {
+        let head = [UInt8](copying: bytes.extracting(0..<min(Self.magicCount, bytes.byteCount)))
+        let ext = pathExtension?.lowercased()
+        func starts(_ prefix: String) -> Bool { head.starts(with: prefix.utf8) }
+        // A tar header with its checksum first: its first member's name can spell another format's magic (`bvx2…`,
+        // `BZh9…`, `PK…`), and a header that sums right is no accident.
+        if Tar.startsAnArchive(head.span.bytes) {
+            self = .tar
+        } else if starts("PK\u{3}\u{4}") || starts("PK\u{5}\u{6}") || starts("PK\u{7}\u{8}") {
+            self = .zip
+        } else if starts("AEA1") {
+            self = .appleEncryptedArchive
+        } else if starts("xar!") {
+            self = ext == "xip" ? .xip : .xar
+        } else if starts("AA01") || starts("YAA1") || starts("pbz") {
+            self = .appleArchive
+        } else if head.starts(with: [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+            self = .sevenZip
+        } else if let format = DecompressionFormat(detecting: bytes.extracting(0..<min(16, bytes.byteCount))), format.streamsAsAFile {
+            self = .compressedFile
+        } else if let kind = StreamArchive.kind(of: head) {
+            self = kind == .tar ? .tar : .cpio
+        } else if let fileSize, let format = MacEncodingFormat(detecting: bytes, fileSize: fileSize, pathExtension: pathExtension) {
+            self = .macEncoded(format)
+        } else {
+            switch ext {
+            case "zip": self = .zip
+            case "aea": self = .appleEncryptedArchive
+            case "aar", "yaa": self = .appleArchive
+            case "xip": self = .xip
+            case "tar": self = .tar
+            case "cpio": self = .cpio
+            case "7z": self = .sevenZip
+            case let ext? where Self.compressedExtensions.contains(ext): self = .compressedFile
+            default: return nil
+            }
+        }
+    }
+
+    /// The format of the file at `path`.
+    ///
+    /// - Returns: `nil` if neither its bytes nor its extension says.
+    /// - Throws: ``ArchiveError/archiveFile(call:path:code:)`` if the file can't be opened or read.
+    package init?(detecting path: FilePath) throws(ArchiveError) {
+        let head: [UInt8]
+        let fileSize: Int
+        do throws(DiskError) {
+            let file = try InputFile(path)
+            defer { file.close() }
+            // Enough for the Mac encodings' detection (BinHex's banner can come after a mail's headers).
+            head = try file.read(at: 0, count: min(max(Self.magicCount, MacEncodingFormat.detectionByteCount), file.count))
+            fileSize = file.count
+        } catch {
+            // The call and `errno`, with the archive's own path (a message names the file, not Disk's path).
+            if case let .system(call, _, code) = error { throw .archiveFile(call: call, path: path, code: code.rawValue) }
+            throw .disk(error)
+        }
+        self.init(magic: head.span.bytes, pathExtension: path.extension, fileSize: fileSize)
+    }
+}
+
+extension DecompressionFormat {
+    /// Whether a file of this format is a single compressed file NativeAEA's `CompressedFile` decodes (the formats that
+    /// stream; Apple's whole-buffer ones aren't yet).
+    var streamsAsAFile: Bool {
+        switch self {
+        case .deflate(.gzip), .bzip2, .xz, .zstd, .lzw, .lz4Frame, .lzfse, .lz4(framed: true): true
+        default: false
+        }
+    }
+}

@@ -9,7 +9,7 @@ public import Bytes
 /// ```
 public enum DecompressionFormat: Hashable, Sendable {
     /// DEFLATE (RFC 1951) in its container: raw (zip's method 8, PNG), zlib, or gzip (one member or several). Streams,
-    /// and decodes into the caller's buffers after history (``historySize``).
+    /// and decodes into the caller's buffers after history (`historySize`).
     case deflate(DeflateFormat)
     /// PKWARE's Deflate64 (zip's method 9), raw. Streams, and decodes into the caller's buffers after history.
     case deflate64
@@ -46,38 +46,47 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// - Parameter sizeHint: The file's decompressed size, if the container records it (zip does): the streaming
     ///   window is no larger.
     case xz(sizeHint: Int? = nil)
-    /// Apple's LZFSE (`bvx2`, `bvx-`, `bvxn` blocks). Whole buffers only.
+    /// Apple's LZFSE (`bvx2`, `bvx1`, `bvx-`, `bvxn` blocks, ending with `bvx$`): `.lzfse` files, `compression_tool`'s
+    /// output, and Apple Archive's `pbze` blocks. Streams, a block at a time, with a 256 KiB history.
     case lzfse
     /// Apple's LZVN, a raw stream. Whole buffers only.
     case lzvn
-    /// LZ4: one raw block (Apple Encrypted Archives' segments), or Compression's `bv41` frames (`framed`). Whole
-    /// buffers only; a raw block needs its decoded size (``Decompressor/decompressAll(_:into:decodedSize:)``).
+    /// LZ4: one raw block (Apple Encrypted Archives' segments; whole buffers only, and it needs its decoded size,
+    /// ``Decompressor/decompressAll(_:into:decodedSize:)``), or Compression's `bv41` frames (`framed`: Apple's `.lz4`,
+    /// `compression_tool`'s output, `pbz4` blocks; streams, a block at a time).
     case lz4(framed: Bool)
     /// Apple's LZBITMAP. Whole buffers only.
     case lzbitmap
     /// Apple's LZRAVEN. Whole buffers only.
     case lzraven
+    /// The LZ4 frame format (`04 22 4D 18`): the `lz4` tool's `.lz4` files, one frame or several, with skippable frames
+    /// and the legacy frame (`lz4 -l`). Streams. (Compression's own LZ4 frames are ``lz4(framed:)``.)
+    case lz4Frame
+    /// compress(1)'s LZW (`1F 9D`): `.Z` files. Streams. The format has no end of its own: the stream ends with the
+    /// input.
+    case lzw
 
     /// Zstandard for HTTP's `zstd` content coding (RFC 9659 §3): frames needing a window over 8 MiB are refused
     /// (``BytesError/limitExceeded``) before anything is allocated. ``CompressionFormat/zstdForHTTP(level:)`` encodes
     /// within it.
     public static var zstdForHTTP: Self { .zstd(maximumWindowSize: 8 << 20) }
 
-    /// Whether ``Decompressor/decompress(_:into:)`` decodes it in pieces: everything but Apple's LZ formats and
-    /// LZ4, which decode only whole buffers (``Decompressor/decompressAll(_:into:decodedSize:)``).
+    /// Whether ``Decompressor/decompress(_:into:)`` decodes it in pieces: everything but raw LZ4 blocks, LZVN,
+    /// LZBITMAP, and LZRAVEN, which decode only whole buffers (``Decompressor/decompressAll(_:into:decodedSize:)``).
     public var isStreamable: Bool {
         switch self {
-        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz: true
-        case .lzfse, .lzvn, .lz4, .lzbitmap, .lzraven: false
+        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzfse, .lz4(framed: true), .lz4Frame, .lzw: true
+        case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: false
         }
     }
 
-    /// Whether another stream may follow the end of one, decoded as its continuation: gzip members, Zstandard frames,
-    /// xz and bzip2 streams. A decoder of these that reports ``TransformStatus/finished`` with input still to come may
-    /// go on when given more (``endIsFinal(unconsumed:inputEnded:)``).
+    /// Whether another stream may follow the end of one, decoded as its continuation: gzip members, Zstandard and LZ4
+    /// frames, xz and bzip2 streams; and `.Z` files, whose end is wherever the input ends. A decoder of these that
+    /// reports ``TransformStatus/finished`` with input still to come may go on when given more
+    /// (`endIsFinal(unconsumed:inputEnded:)`).
     public var allowsConcatenation: Bool {
         switch self {
-        case .deflate(.gzip), .zstd, .xz, .bzip2: true
+        case .deflate(.gzip), .zstd, .xz, .bzip2, .lz4Frame, .lzw: true
         default: false
         }
     }
@@ -85,13 +94,15 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// Whether a stream's end, reported by its decoder with `unconsumed` bytes of the input it was given left over, is
     /// the end of the data: always when the input has ended or the format doesn't concatenate; otherwise only when the
     /// decoder saw what follows and left it, which only bzip2 does (four or more bytes that aren't a `BZh` header).
-    /// gzip, Zstandard, and xz report an end only with all their input consumed (a following byte is read as the next
-    /// stream's start); bzip2 also reports one with 1–3 bytes left, too few to tell.
+    /// gzip, Zstandard, LZ4 frames, xz, and LZW report an end only with all their input consumed (a following byte is
+    /// read as the next stream's start, or LZW's next code); bzip2 also reports one with 1–3 bytes left, too few to
+    /// tell.
     ///
     /// - Parameters:
     ///   - unconsumed: The input bytes the decoder didn't consume.
     ///   - inputEnded: Whether no more input will come.
-    func endIsFinal(unconsumed: Int, inputEnded: Bool) -> Bool {
+    @inlinable
+    public func endIsFinal(unconsumed: Int, inputEnded: Bool) -> Bool {
         guard !inputEnded, allowsConcatenation else { return true }
         if case .bzip2 = self { return unconsumed >= 4 }
         return false
@@ -99,11 +110,24 @@ public enum DecompressionFormat: Hashable, Sendable {
 
     /// For the formats that decode straight into the caller's buffers
     /// (``Decompressor/decompress(_:into:historyCount:)``), how much of the latest output each buffer must start
-    /// with: DEFLATE's 32 KB window, Deflate64's 64 KB. `nil` for the others, which keep their own windows.
+    /// with: DEFLATE's 32 KB window, Deflate64's 64 KB, LZ4's 64 KiB (frames of either kind), LZFSE's 256 KiB (its
+    /// matches reach 262,139 bytes back). `nil` for the others, which keep their own windows.
     package var historySize: Int? {
         switch self {
         case .deflate: DeflateVariant.deflate.windowSize
         case .deflate64: DeflateVariant.deflate64.windowSize
+        case .lz4Frame: LZ4FrameDecoder.historySize
+        case .lz4(framed: true): AppleFrameStream.historySize(.lz4)
+        case .lzfse: AppleFrameStream.historySize(.lzfse)
+        default: nil
+        }
+    }
+
+    /// For the formats that stream, the input a call ideally has at once, when it's more than the unit: the LZ4 frame
+    /// format's largest block (4 MiB), so its blocks decode from the input rather than being collected first.
+    package var preferredInputByteCount: Int? {
+        switch self {
+        case .lz4Frame: LZ4FrameDecoder.maximumBlockSize &+ 8
         default: nil
         }
     }
@@ -113,8 +137,9 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// can stall with the buffer full. `nil` for the formats that decode only whole buffers (``isStreamable``).
     ///
     /// DEFLATE and Deflate64: 289 bytes (a dynamic block's header); Brotli: 451 (a command tree's prefix code; a
-    /// meta-block's header is read a prefix code and context map entry at a time); Zstandard: 1 (it keeps partial
-    /// units itself); bzip2: 1,324 (one Huffman table's code lengths); raw LZMA: 20; xz: 65,542 (an LZMA2 chunk).
+    /// meta-block's header is read a prefix code and context map entry at a time); Zstandard, Apple's LZFSE and LZ4
+    /// frames, LZ4 frames, and LZW: 1 (they keep partial units themselves); bzip2: 1,324 (one Huffman table's code
+    /// lengths); raw LZMA: 20; xz: 65,542 (an LZMA2 chunk).
     public var maximumUnitByteCount: Int? {
         switch self {
         case .deflate, .deflate64: DeflateDecoder.maximumUnitByteCount
@@ -123,7 +148,10 @@ public enum DecompressionFormat: Hashable, Sendable {
         case .bzip2: BZip2Decoder.maximumUnitByteCount
         case .lzma: LZMADecoder.maximumUnitByteCount
         case .xz: XZDecoder.maximumUnitByteCount
-        case .lzfse, .lzvn, .lz4, .lzbitmap, .lzraven: nil
+        case .lzfse, .lz4(framed: true): 1
+        case .lz4Frame: LZ4FrameDecoder.maximumUnitByteCount
+        case .lzw: LZWDecoder.maximumUnitByteCount
+        case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: nil
         }
     }
 }
@@ -148,7 +176,7 @@ public enum DecompressionFormat: Hashable, Sendable {
 /// let step = try decompressor.decompress(payload, into: &buffer, historyCount: history)
 /// ```
 ///
-/// Each call goes to the format's own decoder (``DeflateDecoder``, ``BZip2Decoder``, ``XZDecoder``, …) after one
+/// Each call goes to the format's own decoder (``DeflateDecoder``, `BZip2Decoder`, `XZDecoder`, …) after one
 /// `switch`: their loops are unchanged. Raw LZMA and xz share one streaming window: the one decoding has it.
 /// It's `~Copyable` because it owns the decoders' memory.
 @safe
@@ -158,11 +186,12 @@ public struct Decompressor: ~Copyable {
 
     /// Which decoder the current format uses.
     private enum Codec {
-        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven
+        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven, lz4Frame, lzw
     }
 
     private var codec: Codec
-    /// A raw LZMA or xz stream was started (``reset(for:)``) and its streaming decoder not yet made or reset.
+    /// A raw LZMA, xz, LZFSE, or framed LZ4 stream was started (``reset(for:)``) and its streaming decoder not yet made
+    /// or reset.
     private var streamPending = false
 
     // Each made on its first stream, then kept.
@@ -178,9 +207,15 @@ public struct Decompressor: ~Copyable {
     private var xz: XZDecoder?
     /// Whole buffers of raw LZMA and xz, decoded straight into the caller's output (no window).
     private var lzma2: LZMA2Decoder?
+    /// Whole buffers of LZFSE (made on the first).
     private var lzfse: LZFSEDecoder?
     private var lzbitmap: LZBitmapDecoder?
     private var lzraven: LZRAVENDecoder?
+    /// Streaming Apple's LZFSE and framed LZ4, a block at a time.
+    private var lzfseStream: AppleFrameStream?
+    private var lz4Stream: AppleFrameStream?
+    private var lz4Frame: LZ4FrameDecoder?
+    private var lzw: LZWDecoder?
 
     /// Creates a decoder for `format`, making that format's state.
     ///
@@ -229,7 +264,7 @@ public struct Decompressor: ~Copyable {
             codec = .bzip2
             if bzip2 == nil { bzip2 = BZip2Decoder() } else { bzip2!.reset() }
         // Raw LZMA and xz: the streaming decoder (its model and window) is made or reset on the first streaming call,
-        // so a stream decoded whole (``decompressAll(_:into:decodedSize:)``, with ``LZMA2Decoder``) makes only one
+        // so a stream decoded whole (``decompressAll(_:into:decodedSize:)``, with `LZMA2Decoder`) makes only one
         // probability model.
         case let .lzma(_, uncompressedSize, maximumSize):
             if let uncompressedSize, uncompressedSize < 0 { throw .invalidValue }
@@ -240,19 +275,27 @@ public struct Decompressor: ~Copyable {
             if let sizeHint, sizeHint < 0 { throw .invalidValue }
             codec = .xz
             streamPending = true
+        // LZFSE and framed LZ4: the whole-buffer decoder or the streaming one is made on the first call of its kind.
         case .lzfse:
             codec = .lzfse
-            if lzfse == nil { lzfse = LZFSEDecoder() }
+            streamPending = true
         case .lzvn:
             codec = .lzvn
         case let .lz4(framed):
             codec = framed ? .lz4Framed : .lz4Raw
+            streamPending = framed
         case .lzbitmap:
             codec = .lzbitmap
             if lzbitmap == nil { lzbitmap = LZBitmapDecoder() }
         case .lzraven:
             codec = .lzraven
             if lzraven == nil { lzraven = LZRAVENDecoder() }
+        case .lz4Frame:
+            codec = .lz4Frame
+            if lz4Frame == nil { lz4Frame = LZ4FrameDecoder() } else { lz4Frame!.reset() }
+        case .lzw:
+            codec = .lzw
+            if lzw == nil { lzw = LZWDecoder() } else { lzw!.reset() }
         }
     }
 
@@ -286,10 +329,14 @@ public struct Decompressor: ~Copyable {
         lzfse = nil
         lzbitmap = nil
         lzraven = nil
+        lzfseStream = nil
+        lz4Stream = nil
+        lz4Frame = nil
+        lzw = nil
     }
 
-    /// Makes or resets the raw LZMA or xz streaming decoder for the current format, on the first streaming call after
-    /// ``reset(for:)``.
+    /// Makes or resets the streaming decoder of a raw LZMA, xz, LZFSE, or framed LZ4 stream for the current format, on
+    /// the first streaming call after ``reset(for:)``.
     private mutating func startStream() throws(BytesError) {
         streamPending = false
         switch format {
@@ -301,6 +348,10 @@ public struct Decompressor: ~Copyable {
             if xz == nil { xz = XZDecoder() }
             takeWindow(forXZ: true)
             xz!.reset(sizeHint: sizeHint)
+        case .lzfse?:
+            if lzfseStream == nil { lzfseStream = AppleFrameStream(family: .lzfse) } else { lzfseStream!.reset() }
+        case .lz4(framed: true)?:
+            if lz4Stream == nil { lz4Stream = AppleFrameStream(family: .lz4) } else { lz4Stream!.reset() }
         default:
             break
         }
@@ -321,8 +372,8 @@ public struct Decompressor: ~Copyable {
         }
     }
 
-    /// Whether the stream has ended and all its output has been delivered. Always `false` for formats that decode
-    /// only whole buffers.
+    /// Whether the stream has ended and all its output has been delivered (for LZ4 frames and `.Z` files, which may go
+    /// on: whether the input so far ends where a stream may). Always `false` for formats that decode only whole buffers.
     public var isFinished: Bool {
         // Borrowed with `switch` (`x!.property` would consume the optional).
         switch codec {
@@ -333,7 +384,11 @@ public struct Decompressor: ~Copyable {
         case .bzip2: switch bzip2 { case let .some(d): d.isFinished; case .none: false }
         case .lzma: !streamPending && { switch lzma { case let .some(d): d.isFinished; case .none: false } }()
         case .xz: !streamPending && { switch xz { case let .some(d): d.isFinished; case .none: false } }()
-        case .none, .lzfse, .lzvn, .lz4Raw, .lz4Framed, .lzbitmap, .lzraven: false
+        case .lzfse: !streamPending && { switch lzfseStream { case let .some(d): d.isFinished; case .none: false } }()
+        case .lz4Framed: !streamPending && { switch lz4Stream { case let .some(d): d.isFinished; case .none: false } }()
+        case .lz4Frame: switch lz4Frame { case let .some(d): d.isFinished; case .none: false }
+        case .lzw: switch lzw { case let .some(d): d.isFinished; case .none: false }
+        case .none, .lzvn, .lz4Raw, .lzbitmap, .lzraven: false
         }
     }
 
@@ -360,14 +415,26 @@ public struct Decompressor: ~Copyable {
         case .bzip2: try bzip2!.decompress(input, into: &output)
         case .lzma: try lzma!.decompress(input, into: &output)
         case .xz: try xz!.decompress(input, into: &output)
-        case .lzfse, .lzvn, .lz4Raw, .lz4Framed, .lzbitmap, .lzraven: throw .unsupported
+        case .lzfse: try lzfseStream!.decompress(input, into: &output)
+        case .lz4Framed: try lz4Stream!.decompress(input, into: &output)
+        case .lz4Frame: try lz4Frame!.decompress(input, into: &output)
+        case .lzw: try lzw!.decompress(input, into: &output)
+        case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue
         }
     }
 
     /// Decodes as much of `input` as it can into `buffer` after its first `historyCount` bytes, continuing the
-    /// current stream, for the formats with a ``DecompressionFormat/historySize``: DEFLATE's
-    /// ``DeflateDecoder/decompress(_:into:historyCount:)``, which says how to move the history between calls.
+    /// current stream, for the formats with a `DecompressionFormat.historySize`: DEFLATE's
+    /// ``DeflateDecoder/decompress(_:into:historyCount:)``, which says how to move the history between calls, and the
+    /// block formats (LZ4 frames, Apple's LZFSE and LZ4 frames).
+    ///
+    /// The buffer's first `historyCount` bytes are the stream's latest output: at least the format's history size of
+    /// it (all of it, if less), then whatever this stream decoded into the buffer before. The block formats decode a
+    /// block straight into the buffer when it fits the room left, and may return ``TransformStatus/needsOutput`` with
+    /// room left when it doesn't but would fit an emptier buffer (once: the next call places it, decoded apart if it
+    /// still doesn't fit, so a caller keeping more history than the least always makes progress); a block that wouldn't
+    /// fit any is decoded apart and delivered in pieces.
     ///
     /// - Parameters:
     ///   - input: The compressed bytes, starting with any not consumed last time.
@@ -379,9 +446,13 @@ public struct Decompressor: ~Copyable {
     public mutating func decompress(
         _ input: RawSpan, into buffer: inout MutableRawSpan, historyCount: Int
     ) throws(BytesError) -> TransformProgress {
-        switch codec {
+        if streamPending { try startStream() }
+        return switch codec {
         case .deflate: try deflate!.decompress(input, into: &buffer, historyCount: historyCount)
         case .deflate64: try deflate64!.decompress(input, into: &buffer, historyCount: historyCount)
+        case .lz4Frame: try lz4Frame!.decompress(input, into: &buffer, historyCount: historyCount)
+        case .lzfse: try lzfseStream!.decompress(input, into: &buffer, historyCount: historyCount)
+        case .lz4Framed: try lz4Stream!.decompress(input, into: &buffer, historyCount: historyCount)
         case .none: throw .invalidValue
         default: throw .unsupported
         }
@@ -394,7 +465,7 @@ public struct Decompressor: ~Copyable {
     /// whatever was decoded before, keeping the decoders' memory; it discards any stream ``decompress(_:into:)`` was
     /// decoding (the next one starts with ``reset(for:)``).
     ///
-    /// Raw LZMA and xz decode with ``LZMA2Decoder`` here, straight into `output`: no window is made.
+    /// Raw LZMA and xz decode with `LZMA2Decoder` here, straight into `output`: no window is made.
     ///
     /// - Parameters:
     ///   - input: The stream. Bytes after its end are left alone (all of a raw LZ4 block, LZRAVEN buffer, or LZVN
@@ -453,11 +524,18 @@ public struct Decompressor: ~Copyable {
             streamPending = true
             consumed = try lzma2!.decompressAll(input, into: &output)
         case .lzfse:
+            if lzfse == nil { lzfse = LZFSEDecoder() }
+            streamPending = true // A streaming call after this starts the stream over.
             consumed = try lzfse!.decompressAll(input, into: &output)
         case .lzvn:
             consumed = try LZVNDecoder().decompressAll(input, into: &output)
         case .lz4Framed:
+            streamPending = true
             consumed = try LZ4Decoder().decompressFramed(input, into: &output)
+        case .lz4Frame:
+            consumed = try lz4Frame!.decompressAll(input, into: &output)
+        case .lzw:
+            consumed = try lzw!.decompressAll(input, into: &output)
         }
         if let decodedSize, output.byteCount &- start != decodedSize { throw .mismatch }
         return consumed
@@ -516,8 +594,13 @@ public struct Decompressor: ~Copyable {
     static func startingCapacity(_ format: DecompressionFormat, _ input: RawSpan) -> Int {
         let count = input.byteCount
         // Saturating: a stated size is a starting point, never more than the input can become (DEFLATE expands at most
-        // 1032:1; the others' runs reach further, Zstandard's RLE blocks 32,768:1).
-        let expansion = if case .deflate = format { 1032 } else { 1 << 15 }
+        // 1032:1, LZ4 about 255:1, a length byte of 255 a byte; the others' runs reach further, Zstandard's RLE blocks
+        // 32,768:1).
+        let expansion = switch format {
+        case .deflate: 1032
+        case .lz4Frame, .lz4: 256
+        default: 1 << 15
+        }
         let ceiling = count > Int.max / expansion ? Int.max : count &* expansion
         if let stated = statedSize(format, input) { return min(stated, ceiling) }
         return count > Int.max / 4 ? Int.max : count &* 4
@@ -543,6 +626,8 @@ public struct Decompressor: ~Copyable {
             return uncompressedSize
         case .lz4(framed: true):
             return LZ4Decoder.framedSize(input)
+        case .lz4Frame:
+            return LZ4FrameDecoder.statedSize(input)
         default:
             return nil
         }
@@ -609,8 +694,22 @@ extension Decompressor: ResettableByteTransform {
         case .bzip2: try bzip2!.transform(input, into: &output, flush: flush)
         case .lzma: try lzma!.transform(input, into: &output, flush: flush)
         case .xz: try xz!.transform(input, into: &output, flush: flush)
-        case .lzfse, .lzvn, .lz4Raw, .lz4Framed, .lzbitmap, .lzraven: throw .unsupported
+        case .lzfse: try Self.transformAppleFrames(&lzfseStream!, input, into: &output, flush: flush)
+        case .lz4Framed: try Self.transformAppleFrames(&lz4Stream!, input, into: &output, flush: flush)
+        case .lz4Frame: try lz4Frame!.transform(input, into: &output, flush: flush)
+        case .lzw: try lzw!.transform(input, into: &output, flush: flush)
+        case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue
         }
+    }
+
+    /// Apple's frames end at their end block, so `.finished` stands before `.finish`; at `.finish`, input that ends
+    /// before the end block throws ``BytesError/insufficientData``.
+    private static func transformAppleFrames(
+        _ stream: inout AppleFrameStream, _ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush
+    ) throws(BytesError) -> TransformProgress {
+        let progress = try stream.decompress(input, into: &output)
+        if flush == .finish, progress.status == .needsInput { throw .insufficientData }
+        return progress
     }
 }

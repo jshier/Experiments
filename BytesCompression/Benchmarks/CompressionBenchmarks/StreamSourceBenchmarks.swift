@@ -1,0 +1,209 @@
+import Benchmark
+import Bytes
+import BytesCompression
+import BytesCompressionAsync
+import BytesTestSupport
+import CBZip2
+import CLZMA
+import Synchronization
+
+// MARK: - Streams decoded in parallel
+
+/// The failure type of the benchmarks' stage.
+enum StreamBenchmarkFailure: BlockDecodingFailure {
+    case engine(BlockDecodingError)
+    init(_ error: BlockDecodingError) { self = .engine(error) }
+}
+
+/// A compressed stream in memory, read as a file is (a copy per read).
+struct MemoryFileStage: BlockReadingStage {
+    typealias Failure = StreamBenchmarkFailure
+    let bytes: [UInt8]
+
+    @unsafe
+    func read(at offset: Int, into destination: UnsafeMutableRawBufferPointer) throws(StreamBenchmarkFailure) {
+        // Within the array (the sources read only their stream's range), into the engine's destination.
+        bytes.withUnsafeBytes { unsafe destination.copyMemory(from: UnsafeRawBufferPointer(rebasing: $0[offset..<(offset + destination.count)])) }
+    }
+}
+
+final class StreamSourceFixture: @unchecked Sendable { // Made by one benchmark's setup, read by its iterations.
+    let original: [UInt8]
+    let compressed: [UInt8]
+    let format: DecompressionFormat
+
+    init(original: [UInt8], compressed: [UInt8], format: DecompressionFormat) {
+        self.original = original
+        self.compressed = compressed
+        self.format = format
+    }
+
+    /// The source NativeAEA makes for a compressed file: 1 MiB blocks, 8 extra, the consumer holding two.
+    func source(parallel: Bool) -> any StreamingBlockSource<StreamBenchmarkFailure> {
+        let stage = MemoryFileStage(bytes: compressed)
+        let file = 0..<compressed.count
+        guard parallel else {
+            return StreamBlockSource(stage: stage, format: format, file: file, blockSize: 1 << 20, extraBuffers: 8, consumerBuffers: 2)
+        }
+        return ParallelStreamSource.make(stage: stage, format: format, file: file, blockSize: 1 << 20, decoders: allCores, extraBuffers: 8, consumerBuffers: 2)
+    }
+
+    /// Takes every block, as a consumer does; returns the bytes handed out (and their sum, folded, when `checked`).
+    func decode(parallel: Bool, checked: Bool = false) async -> (count: Int, matches: Bool) {
+        let source = source(parallel: parallel)
+        return await Self.drain(source, original: checked ? original : nil)
+    }
+
+    static func drain(_ source: some StreamingBlockSource<StreamBenchmarkFailure>, original: [UInt8]?) async -> (count: Int, matches: Bool) {
+        let pool = source.pool
+        return await source.withDecoding { _ in
+            var count = 0
+            var matches = true
+            while let block = try? await source.nextBlock() {
+                if let original {
+                    matches = matches && Self.equal(pool, block.buffer.index, block.rawOffset, block.rawSize, original)
+                }
+                count += block.rawSize
+            }
+            return (count, matches)
+        }
+    }
+
+    /// Whether `count` bytes of buffer `index` are `original`'s at `offset`.
+    static func equal(_ pool: BlockBufferPool, _ index: Int, _ offset: Int, _ count: Int, _ original: [UInt8]) -> Bool {
+        guard offset + count <= original.count else { return false }
+        let bytes = pool.bytes(index, at: 0, count: count)
+        return bytes.bytesEqual(original.span.bytes.extracting(offset..<(offset + count)))
+    }
+}
+
+enum StreamSourceFixtures {
+    /// Mixed text and random bytes, `megabytes` MiB.
+    static func content(_ megabytes: Int) -> [UInt8] {
+        SampleBytes.mixed(megabytes << 20, seed: 51)
+    }
+
+    /// liblzma's multithreaded encoder on one thread: `.xz` blocks of `blockSize` bytes (as `xz -T0` writes them).
+    static func xzBlocks(_ data: [UInt8], preset: UInt32, blockSize: UInt64) -> [UInt8] {
+        var stream = lzma_stream()
+        var options = lzma_mt()
+        options.threads = 1
+        options.block_size = blockSize
+        options.preset = preset
+        options.check = LZMA_CHECK_CRC64
+        precondition(lzma_stream_encoder_mt(&stream, &options) == LZMA_OK)
+        defer { lzma_end(&stream) }
+        var output = [UInt8](repeating: 0, count: lzma_stream_buffer_bound(data.count))
+        let status = data.withUnsafeBufferPointer { input in
+            output.withUnsafeMutableBufferPointer { out in
+                stream.next_in = input.baseAddress
+                stream.avail_in = input.count
+                stream.next_out = out.baseAddress
+                stream.avail_out = out.count
+                return lzma_code(&stream, LZMA_FINISH)
+            }
+        }
+        precondition(status == LZMA_STREAM_END)
+        return Array(output[..<(output.count - stream.avail_out)])
+    }
+
+    /// Zstandard frames of `frameSize` bytes, as pzstd writes them (without its skippable frames).
+    static func zstdFrames(_ data: [UInt8], frameSize: Int) -> [UInt8] {
+        var output: [UInt8] = []
+        var start = 0
+        while start < data.count {
+            let end = min(data.count, start + frameSize)
+            var compressor = try! Compressor(for: .zstd(level: 3))
+            var frame = [UInt8](repeating: 0, count: (end - start) * 2 + 4_096)
+            let count = try! frame.withOutputRawSpan { span throws(BytesError) -> Int in
+                try compressor.compressAll(data.span.bytes.extracting(start..<end), into: &span)
+                return span.byteCount
+            }
+            output += frame[..<count]
+            start = end
+        }
+        return output
+    }
+
+    static func fixture(_ format: String, megabytes: Int) -> StreamSourceFixture {
+        let original = content(megabytes)
+        switch format {
+        // Units small enough that both sizes have one for every decoder (decoders, each with its buffers, are what
+        // allocates: the counts are flat only at equal decoder counts).
+        case "xz": return StreamSourceFixture(original: original, compressed: xzBlocks(original, preset: 3, blockSize: 512 << 10), format: .xz())
+        case "zstd": return StreamSourceFixture(original: original, compressed: zstdFrames(original, frameSize: 512 << 10), format: .zstd())
+        default: return StreamSourceFixture(original: original, compressed: BZip2Fixtures.compress(original, level: 9), format: .bzip2)
+        }
+    }
+}
+
+/// One compressed stream into NativeAEA's 1 MiB blocks: multi-block `.xz` (`-3`, 512 KiB blocks: `xz -T0`'s shape at
+/// a smaller size), Zstandard in 512 KiB frames (pzstd's shape), and `bzip2 -9` (one stream, its blocks found by
+/// scanning), each decoded in parallel (`ParallelStreamSource`, every core) and in order (`StreamBlockSource`), at 8
+/// and 32 MiB. Setup checks every block against the input.
+func registerStreamSourceBenchmarks() {
+    for format in ["xz", "zstd", "bzip2"] {
+        for megabytes in [8, 32] {
+            let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
+            for parallel in [true, false] {
+                let name = "Stream source \(format) \(megabytes) MiB: \(parallel ? "parallel" : "in order")"
+                Benchmark(name, configuration: StreamSourceFixtures.timing(megabytes: megabytes)) { (benchmark: Benchmark) async in
+                    let fixture = fixture.value
+                    for _ in benchmark.scaledIterations {
+                        await blackHole(fixture.decode(parallel: parallel))
+                    }
+                } setup: {
+                    let fixture = fixture.value
+                    let (count, matches) = await fixture.decode(parallel: parallel, checked: true)
+                    precondition(count == fixture.original.count && matches, "\(name): wrong result")
+                }
+            }
+        }
+    }
+}
+
+/// The parallel sources' mallocs, flat in the stream's size (nothing per unit or block): thresholds in `Thresholds/`
+/// (the same count at 8 and 32 MiB, within a few for the task runtime).
+///
+///     swift package --disable-sandbox benchmark thresholds check --filter 'Allocations:Stream_.*'
+func registerStreamSourceAllocationBenchmarks() {
+    for format in ["xz", "zstd", "bzip2"] {
+        for megabytes in [8, 32] {
+            let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
+            let name = "Allocations:Stream_\(format)_parallel_\(megabytes)MiB"
+            Benchmark(name, configuration: StreamSourceFixtures.allocations) { (benchmark: Benchmark) async in
+                let fixture = fixture.value
+                for _ in benchmark.scaledIterations {
+                    await blackHole(fixture.decode(parallel: true))
+                }
+            } setup: {
+                let fixture = fixture.value
+                let (count, matches) = await fixture.decode(parallel: true, checked: true)
+                precondition(count == fixture.original.count && matches, "\(name): wrong result")
+            }
+        }
+    }
+}
+
+extension StreamSourceFixtures {
+    /// 8 MiB rows take 5–150 ms, 32 MiB ones 20–600 ms: as many samples as fit in a second, at most 20.
+    static func timing(megabytes: Int) -> Benchmark.Configuration {
+        .init(
+            metrics: [.wallClock, .instructions, .throughput, .cpuTotal],
+            warmupIterations: 0,
+            scalingFactor: .one,
+            maxDuration: .seconds(1),
+            maxIterations: megabytes > 8 ? 5 : 20
+        )
+    }
+
+    /// Mallocs per decode (counted in every thread): the thresholds come from `benchmark thresholds update`. Within 16:
+    /// decoders make their read buffers and state on their first unit, so the count depends on how many of the 10 took
+    /// one (151–163 on one 8 MiB row across runs); something per unit would grow 4x from 8 to 32 MiB.
+    static var allocations: Benchmark.Configuration {
+        .init(
+            metrics: [.mallocCountTotal], warmupIterations: 1, maxIterations: 5,
+            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 16])]
+        )
+    }
+}

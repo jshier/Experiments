@@ -1,8 +1,5 @@
 public import Bytes
 internal import Dispatch
-#if canImport(Darwin)
-internal import Darwin
-#endif
 
 /// scrypt (RFC 7914): a key from a password, made expensive in memory as well as time. PBKDF2-HMAC-SHA256 spreads
 /// the password and salt over `p` blocks of `128 × r` bytes, ROMix runs each through `N` steps of BlockMix (Salsa20/8)
@@ -30,7 +27,8 @@ internal import Darwin
 ///
 /// Not constant-time, by design: ROMix's second loop reads the table at an index taken from the block, which depends on
 /// the password, so an attacker sharing the CPU's caches can learn about the password from the access pattern (as with
-/// every scrypt implementation; Argon2id's first half avoids this). The scratch memory this function allocates is
+/// every scrypt implementation; Argon2i avoids it, and Argon2id only for the first two slices of its first pass, RFC
+/// 9106 §3.4.1.3). The scratch memory this function allocates is
 /// cleared before it's freed; memory passed in is the caller's to clear.
 public enum Scrypt {
     /// The bytes of scratch memory ``deriveKey(password:salt:cost:blockSize:parallelism:lanes:scratch:into:)`` needs:
@@ -140,15 +138,10 @@ public enum Scrypt {
     ) throws(BytesError) {
         let count = try scratchByteCount(cost: n, blockSize: r, parallelism: p, lanes: lanes)
         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 64)
-        // Unsafe: memory this function allocated, initialized as bytes before the span views it, cleared and freed at
-        // the end; the span doesn't outlive this scope. The clearing before `deallocate` is a dead store the optimizer
-        // may drop, so it goes through `memset_s`, which it may not (C11, K.3.7.4.1).
+        // Unsafe: memory this function allocated, initialized as bytes before the span views it, cleared (by a store
+        // the optimizer keeps) and freed at the end; the span doesn't outlive this scope.
         defer {
-            #if canImport(Darwin)
-            _ = unsafe memset_s(buffer.baseAddress, count, 0, count)
-            #else
-            unsafe buffer.initializeMemory(as: UInt8.self, repeating: 0)
-            #endif
+            unsafe secureZero(buffer)
             unsafe buffer.deallocate()
         }
         unsafe buffer.initializeMemory(as: UInt8.self, repeating: 0)

@@ -28,10 +28,71 @@ public struct ExtractionSettings: Sendable {
     /// Stop at the first entry that fails (and throw it), or record failures and go on
     /// (``ExtractionReport/failures``). Cancellation always stops.
     public var stopsOnFirstFailure = true
+    /// What to do when two entries are one item on the destination's volume (one path twice, or names the volume
+    /// folds together: case, normalization). See ``DuplicatePolicy``.
+    public var duplicates = DuplicatePolicy.keepLast
     /// Where to count entries and bytes as they're written, for a client to poll.
     public var progress: ExtractionProgress?
     /// Measure time per kind of work (``ExtractionReport/phaseSeconds``, ``ExtractionReport/writerSeconds``).
     public var collectsTimings = false
+}
+
+/// What an extraction does with entries that are one item on the destination's volume: one path named twice, or two
+/// names the volume treats as one (`Readme.txt` and `README.txt` where case folds, `é` composed and decomposed on every
+/// Mac volume). The volume decides: the planner finds candidates under a generous folding and confirms each with the
+/// volume itself (the parents' inodes, and the two names created in a private probe directory). Directories merge
+/// under every policy.
+///
+/// A directory never replaces a file, and a file never replaces a directory: the later is dropped (``keepFirst``) or
+/// fails (``keepLast``, ``fail``) without stopping the extraction. An entry beneath a path a file or link claims is the
+/// directory that path would need.
+public enum DuplicatePolicy: Sendable, Hashable {
+    /// The first entry stays; later ones are dropped silently (Archive Utility's expansion), their contents and
+    /// attachments with them, counted done in the progress and in ``ExtractionReport/duplicatesDropped``. A dropped
+    /// file other names link to (planned `hardLinked`) is still written under a hidden name, its links made from there.
+    case keepFirst
+    /// The later entry replaces the earlier, in archive order (`unzip -o`, `tar`): an earlier file not yet started is
+    /// skipped; one under way is waited for, then set aside and removed (only the extraction's own item, whatever
+    /// ``DestinationOptions/existingItems`` says); an earlier link or special file isn't made. A later directory, or
+    /// entries beneath it, replace an earlier symbolic link. Replaced entries count in
+    /// ``ExtractionReport/duplicatesDropped``.
+    case keepLast
+    /// The later entry fails (``DiskError/exists(_:)``, or ``DiskError/notADirectory(_:)`` for a directory where a file
+    /// is) without stopping the extraction, whatever ``ExtractionSettings/stopsOnFirstFailure`` says: the first stays,
+    /// the rest is extracted, and then the extraction fails (with ``ExtractionSettings/stopsOnFirstFailure``) or lists
+    /// the failure (``ExtractionReport/failures``), as `unzip` without `-o` does.
+    case fail
+}
+
+/// The archive's top-level names as an extraction planned them, Archive Utility's count for publishing one item
+/// unwrapped (``Destination/publishUnwrapped(as:topLevel:)``): each entry's first component, exact bytes (no folding),
+/// the archive's root entry left out, dropped duplicates included. Only the first name is kept.
+public struct TopLevelNames: Sendable, Hashable {
+    public init() {}
+
+    /// The first top-level name planned, or `nil` if none was.
+    public private(set) var first: [UInt8]?
+    /// Whether a top-level name other than ``first`` was planned.
+    public private(set) var hasOthers = false
+
+    /// Exactly one top-level name.
+    public var isSingle: Bool { first != nil && !hasOthers }
+
+    /// Adds an entry's first component.
+    public mutating func add(_ name: RawSpan) {
+        guard !hasOthers, name.byteCount > 0 else { return }
+        guard let first else {
+            first = [UInt8](copying: name)
+            return
+        }
+        if !first.span.bytes.bytesEqual(name) { hasOthers = true }
+    }
+
+    /// Adds another extraction's names (several extractions into one folder).
+    public mutating func add(_ other: TopLevelNames) {
+        if other.hasOthers { hasOthers = true }
+        if let name = other.first { add(name.span.bytes) }
+    }
 }
 
 /// Why an entry failed: Disk's own error, or the source's (``ContentSource/Failure``: decoding, a checksum), each as it
@@ -84,6 +145,9 @@ extension EntryFailure: Sendable where SourceFailure: Sendable {}
 
 /// What an extraction did. Generic over the source's failure only for ``failures``.
 public struct ExtractionReport<SourceFailure: Error> {
+    /// An empty report (what a client's summary starts from).
+    public init() {}
+
     public var directories = 0
     public var files = 0
     public var symbolicLinks = 0
@@ -91,11 +155,17 @@ public struct ExtractionReport<SourceFailure: Error> {
     public var specialFiles = 0
     /// Entries left alone: existing items under ``ExistingItemPolicy/skip``, devices without root.
     public var skipped = 0
+    /// Entries that aren't in the result because another entry is the same item (``ExtractionSettings/duplicates``):
+    /// later ones dropped (``DuplicatePolicy/keepFirst``), earlier ones replaced (``DuplicatePolicy/keepLast``).
+    /// Directories that merge aren't counted.
+    public var duplicatesDropped = 0
+    /// The top-level names planned, for ``Destination/publishUnwrapped(as:topLevel:)``.
+    public var topLevelNames = TopLevelNames()
     /// Bytes of file contents (before compression).
     public var fileBytes = 0
-    /// Items made without the destination's quarantine because their volume can't hold extended attributes
-    /// (``Destination/unquarantinedItems``, counted for this extraction): an app can say so once.
-    public var unquarantinedItems = 0
+    /// What the volume couldn't hold, counted for this extraction (``Destination/shortfalls`` after it, less before):
+    /// items unquarantined, hard links copied, items not made, flags dropped. An app can say so once.
+    public var shortfalls = VolumeShortfalls()
     /// Files stored plain, inline, and in resource forks.
     package var plainFiles = 0
     package var inlineFiles = 0
@@ -161,6 +231,8 @@ public struct EntryToken: Sendable, Hashable {
     let deferred: Int
     /// The entry's path in the planner's arena (files planned `hardLinked`), or -1.
     let path: Int
+    /// The file's slot in ``FileIdentities`` (a deferred file planned `hardLinked`), or -1.
+    var identity = -1
 
     /// No entry: nothing can be added to it.
     public static var none: EntryToken { EntryToken(deferred: -1, path: -1) }
@@ -168,6 +240,9 @@ public struct EntryToken: Sendable, Hashable {
 
 /// A large file being written in pieces.
 public struct LargeFileToken: Sendable {
+    /// A streamed file's size until its last piece (``Planner/beginStreamedFile(_:metadata:attachments:hardLinked:tag:)``).
+    static let unknownSize = Int.max
+
     let slot: Int
     let size: Int
 
@@ -212,9 +287,10 @@ public enum Extraction {
         _ plan: (inout Planner<Source>) async throws(PlanFailure) -> Void
     ) async throws(ExtractionError<PlanFailure, Source.Failure>) -> ExtractionReport<Source.Failure> {
         let started = MonotonicClock.now
-        let unquarantinedBefore = destination.unquarantinedItems
+        let shortfallsBefore = destination.shortfalls
         if settings.writers > 0, destination.options.directoryResolution == .descriptors { DiskDefaults.raiseDescriptorLimit() }
         let context = ExtractionContext(destination: destination, source: source, options: settings)
+        settings.progress?.setStage(.extracting)
         var planner = Planner(context)
         var planFailure: PlanFailure?
         let writers = max(1, settings.writers)
@@ -239,7 +315,7 @@ public enum Extraction {
                         context.fail(.disk(.cancelled), path: "", tag: -1, stopping: true)
                     }
                 }
-                await planner.abandonOpenFile()
+                await planner.abandonOpenFile(planReturned: planFailure == nil)
                 context.queue.close()
                 planner.phases[.planning] = MonotonicClock.seconds(since: planStarted)
                 await writersDone.wait()
@@ -247,9 +323,16 @@ public enum Extraction {
         } onCancel: {
             context.fail(.disk(.cancelled), path: "", tag: -1, stopping: true)
         }
-        defer { planner.closeDirectories() }
+        defer {
+            // After a failure: directories that were there, lent their owner's permissions, get their own back.
+            if !planner.directoriesDone { planner.restoreLentDirectories() }
+            planner.closeDirectories()
+            // After a failure: the passes that remove it didn't run.
+            context.probe.remove(from: destination)
+        }
         if let planFailure { throw .plan(planFailure) }
         if let failure = context.stoppingFailure { throw ExtractionError(failure) }
+        settings.progress?.setStage(.finishing)
         do throws(DiskError) {
             try await planner.finish()
         } catch {
@@ -257,10 +340,13 @@ public enum Extraction {
             if let failure = context.stoppingFailure { throw ExtractionError(failure) }
             throw .disk(error)
         }
+        // Duplicates refused without stopping, once everything else is extracted.
+        if settings.stopsOnFirstFailure, let failure = context.unstoppingFailure { throw ExtractionError(failure) }
         var report = planner.report
         context.counters.add(to: &report)
+        report.topLevelNames = planner.topLevel
         report.failures = context.failures.withLock { $0 }
-        report.unquarantinedItems = destination.unquarantinedItems - unquarantinedBefore
+        report.shortfalls = destination.shortfalls - shortfallsBefore
         report.seconds = MonotonicClock.seconds(since: started)
         report.phaseSeconds = planner.phases
         report.writerSeconds = context.timings.seconds
@@ -292,6 +378,17 @@ final class WriterCounters: Sendable {
         }
         files.add(1, ordering: .relaxed)
         bytes.add(byteCount, ordering: .relaxed)
+    }
+
+    /// A file counted compressed (`inline`, or in the fork) that the kernel decompressed afterwards (a resource fork
+    /// set on it by the deferred pass): counted plain.
+    func decompressed(inline wasInline: Bool) {
+        if wasInline {
+            inline.subtract(1, ordering: .relaxed)
+        } else {
+            fork.subtract(1, ordering: .relaxed)
+        }
+        plain.add(1, ordering: .relaxed)
     }
 
     func add<Failure>(to report: inout ExtractionReport<Failure>) {
@@ -349,6 +446,18 @@ struct WriteJob<Contents: Sendable>: Sendable {
     /// Bytes of the bridge's pieces that had no job of their own (no chunk ends in them): counted in the progress with
     /// this piece's.
     var bridgedBytes = 0
+    /// Files under ``DuplicatePolicy/keepLast``: the job's sequence number in ``JobStates`` (-1: none).
+    var sequence = -1
+    /// An earlier job at the same item, to wait for and set aside before this file is made (-1: none).
+    var after = -1
+    /// The file's slot in ``FileIdentities`` (a deferred file: the passes reopen it), or -1.
+    var identity = -1
+    /// The hidden name (``ProbeDirectory``, `hN`) the earlier item is kept under, when other names link to it; -1: it's
+    /// removed.
+    var hide = -1
+    /// Where the earlier item's path (from the destination, the spelling that made it) starts in the job's path bytes,
+    /// after this file's own and a NUL; 0: none.
+    var asidePath = 0
 }
 
 /// Pieces whose bytes begin a chunk that a later piece completes: each piece's contents and where its bytes go.
@@ -397,6 +506,15 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     let freeLargeFiles: AsyncIndexPool
     /// Every writer's path buffer, one allocation (``WriterCore/pathCapacity`` bytes a writer).
     let writerPaths: RawStorage
+    /// The jobs' states, under ``DuplicatePolicy/keepLast`` (`nil` otherwise).
+    let jobStates: JobStates?
+    /// The private directory where names are probed and replaced or hidden items kept, made on the first need.
+    let probe = ProbeDirectory()
+    /// What the passes after the writers check before applying metadata by path.
+    let identities = FileIdentities()
+    /// Failures recorded without stopping (duplicates under ``DuplicatePolicy/fail``, and kinds that can't replace each
+    /// other): the first, thrown at the end with ``ExtractionSettings/stopsOnFirstFailure``.
+    private let firstUnstopping = Mutex<EntryError<Source.Failure>?>(nil)
 
     init(destination: Destination, source: Source, options: ExtractionSettings) {
         self.destination = destination
@@ -408,6 +526,7 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         largeFiles = LargeFileTable(count: max(1, options.largeFileSlots), writers: writers)
         freeLargeFiles = AsyncIndexPool(count: max(1, options.largeFileSlots))
         writerPaths = RawStorage(byteCount: writers * WriterCore.pathCapacity, alignment: RawStorage.small)
+        jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1) : nil
     }
 
     var stoppingFailure: EntryError<Source.Failure>? { stopping.withLock { $0 } }
@@ -428,11 +547,23 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         if force || options.stopsOnFirstFailure {
             stopping.withLock { if $0 == nil { $0 = error } }
             stopped.store(true, ordering: .relaxed)
+            // Whoever waits for a job (a replacement) stops waiting.
+            jobStates?.stop()
         } else {
             let failure = EntryFailure(path: path(), tag: tag, error: error)
             failures.withLock { $0.append(failure) }
         }
     }
+
+    /// Records a failure that doesn't stop the extraction whatever the settings say (a duplicate the policy refuses):
+    /// listed, and with ``ExtractionSettings/stopsOnFirstFailure`` thrown once everything else is extracted.
+    func failWithoutStopping(_ error: EntryError<Source.Failure>, path: String, tag: Int) {
+        failures.withLock { $0.append(EntryFailure(path: path, tag: tag, error: error)) }
+        firstUnstopping.withLock { if $0 == nil { $0 = error } }
+    }
+
+    /// The first failure recorded without stopping, if any.
+    var unstoppingFailure: EntryError<Source.Failure>? { firstUnstopping.withLock { $0 } }
 
     var isStopped: Bool { stopped.load(ordering: .relaxed) }
 }
@@ -503,14 +634,16 @@ final class LargeFile: @unchecked Sendable {
     var mode: mode_t = 0
     var deferred = false
     var tag = 0
+    /// The file's sequence number in ``JobStates`` (-1: none): it ends when the file is finished or abandoned.
+    var sequence = -1
     /// The storage policy, or `nil` for a plain file.
     var policy: StoragePolicy?
     var chunkCount = 0
     /// Pieces not yet written, plus one the planner holds until it queues the last.
     let outstanding = Atomic<Int>(0)
 
-    /// Compressed pieces go into the fork in order: piece `next` writes at `forkOffset`. Pieces that come to their turn
-    /// early (they compress in parallel first) wait here.
+    /// Pieces are written in order: piece `next` writes now (a compressed one at `forkOffset` in the fork). Pieces that
+    /// come to their turn early (compressed ones compress in parallel first) wait here.
     private struct Turn: ~Copyable {
         var next = 0
         var forkOffset = 0

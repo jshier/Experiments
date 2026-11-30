@@ -16,12 +16,12 @@ public import Bytes
 ///
 /// - ``decompressAll(_:into:)`` decodes a whole stream into the caller's buffer, as libdeflate does.
 /// - ``decompress(_:into:historyCount:)`` decodes in steps into the caller's buffers, each starting with the
-///   output that back-references can reach (``historySize`` bytes, which the caller moves there): no copies by
+///   output that back-references can reach (`historySize` bytes, which the caller moves there): no copies by
 ///   the decoder. For a whole stream in memory decoded a chunk at a time.
 /// - ``decompress(_:into:)`` decodes into a window of its own, which keeps that history, and copies out: any
 ///   output buffer will do.
 ///
-/// ``init(variant:)`` makes a decoder for raw Deflate64 streams (zip method 9): see ``DeflateVariant``.
+/// `init(variant:)` makes a decoder for raw Deflate64 streams (zip method 9): see `DeflateVariant`.
 ///
 /// ## gzip members
 ///
@@ -37,7 +37,7 @@ public import Bytes
 /// and all output delivered: the stream is complete if the input has ended, and a call with more input decodes
 /// the next member. As a pipeline stage (``transform(_:into:flush:)``) that end reads as
 /// ``TransformStatus/needsInput`` until `.finish` says the input has ended, so `.finished` there means the whole
-/// stream has. Raw and zlib streams have one stream and end at it. ``gzipHeader`` is the latest member's header.
+/// stream has. Raw and zlib streams have one stream and end at it. `gzipHeader` is the latest member's header.
 ///
 /// The decode loop is libdeflate's design: packed table entries holding a length's base and extra-bit count
 /// and flags tested one bit at a time, the next entry looked up before the current symbol is finished, up to
@@ -162,8 +162,8 @@ public struct DeflateDecoder: ~Copyable {
     /// current stream: for decoding a stream in chunks into buffers of the caller's, with no copies.
     ///
     /// The first `historyCount` bytes of `buffer` must be the stream's latest output, which back-references
-    /// can reach: at least ``historySize`` bytes of it, or all of it when there's less. Between calls, move
-    /// the last ``historySize`` bytes of output to the front of the next buffer (or keep decoding after them
+    /// can reach: at least `historySize` bytes of it, or all of it when there's less. Between calls, move
+    /// the last `historySize` bytes of output to the front of the next buffer (or keep decoding after them
     /// in the same one). The decoder writes from `historyCount` on, and reports how much in
     /// ``TransformProgress/produced``; bytes after those may be overwritten too.
     ///
@@ -184,7 +184,7 @@ public struct DeflateDecoder: ~Copyable {
     /// anywhere), or the whole rest of the stream every time, the fastest way.
     ///
     /// The call returns `.needsOutput` when the next symbol doesn't fit. Any room makes progress except before a
-    /// match longer than it, so a call with ``DeflateVariant/maximumMatchLength`` bytes of room (258, or 65,538
+    /// match longer than it, so a call with `DeflateVariant.maximumMatchLength` bytes of room (258, or 65,538
     /// for Deflate64) always makes progress. Give it far more: the fast loop runs only while 3 + 258 + 32 bytes
     /// are free, and a long Deflate64 match is left for the next call when it doesn't fit. In 1 MB chunks (with
     /// the history moved before each) it ran within 0.5% of the instructions of one call for the whole stream.

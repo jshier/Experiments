@@ -2,7 +2,7 @@
 # calls — what compiled functions call, and how often: runtime entry points (swift_retain, swift_task_switch,
 # swift_allocObject), outlined value operations ("outlined destroy of …"), generic or unspecialized paths.
 #
-# usage: Tools/calls FILE PATTERN [--callee REGEX] [--sum]
+# usage: Tools/calls FILE PATTERN [--callee REGEX] [--sum] [--branches]
 #        Tools/calls --target PACKAGE_DIR TARGET PATTERN [options]
 #
 #   FILE      a Mach-O object (.o) or linked binary
@@ -10,6 +10,9 @@
 #   PATTERN   Perl regex matched against the calling functions' demangled (or mangled) names
 #   --callee  only callees whose demangled name matches this Perl regex
 #   --sum     one line per callee, summed over all matching functions
+#   --branches  conditional branches instead of calls (kind `branch`, "callee" the mnemonic and `back` for a target
+#             at or before the branch, a loop's, or `forward`): constant-time code's review list, every one on a
+#             public value (a loop counter, a stack guard, a trap) or it's a leak; pin the counts where it matters
 #
 # Output, tab-separated: caller, kind, count, callee (demangled). Kinds:
 #   call   `bl` to a symbol, or `blr` (and its pointer-authenticated forms) with callee "(indirect)"
@@ -47,11 +50,12 @@ stop_on_signals
 read_input_stoppable "$@"; shift "$INPUT_ARGS"
 [[ $# -ge 1 ]] || usage 2
 file="$INPUT" pattern="$1"; shift
-target='.' sum=''
+target='.' sum='' branches=''
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --callee) need_value "$@"; target="$2"; shift ;;
         --sum) sum=1 ;;
+        --branches) branches=1 ;;
         -h|--help) usage ;;
         *) die "unknown option $1" ;;
     esac
@@ -157,9 +161,14 @@ find_sites() {
         # An object: callees from relocations. A linked binary: a `bl`/`b` whose target is a stub or a symbol.
         # The whole name after the relocation kind: Objective-C methods hold spaces.
         if (/ARM64_RELOC_BRANCH26\s+(.+?)\s*$/) { emit(($last eq "b" ? "tail" : "call") . "\t$1") }
-        elsif (/^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$/) {
-            my ($m, $o) = ($1, $2);
+        elsif (/^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$/) {
+            my ($pc, $m, $o) = (hex $1, $2, $3);
             $last = $m;
+            # A conditional branch: its mnemonic, and whether it goes back (a loop) or forward.
+            # The target is the last operand (`tbz w0, #0x3, 0x38 <…>`: not the bit number before it).
+            if ($m =~ /^(b\.\w+|bc\.\w+|cbn?z|tbn?z)$/ && $o =~ /(?:^|,\s*)0x([0-9a-f]+)(?:\s+<.*)?\s*$/) {
+                emit("branch\t$m " . (hex($1) <= $pc ? "back" : "forward"));
+            }
             if ($ENV{KIND} ne "object" && $m =~ /^(bl|b)$/ && $o =~ /^0x([0-9a-f]+)/) {
                 my $callee = $stub_at{hex $1} // $name_at{hex $1};
                 emit(($m eq "b" ? "tail" : "call") . "\t$callee") if defined $callee;
@@ -173,12 +182,15 @@ run_stoppable find_sites || die "objdump couldn't disassemble $INPUT (see above)
 # Callees demangled in one run, callers named, then counted.
 count_sites() {
     paste <(cut -f1,2 "$SCRATCH/sites") <(cut -f3 "$SCRATCH/sites" | demangle) |
-        TARGET="$target" SUM="$sum" perl -F'\t' -ane '
+        TARGET="$target" SUM="$sum" BRANCHES="$branches" perl -F'\t' -ane '
             BEGIN { open my $f, "<", $ENV{FUNCTIONS} or die; while (<$f>) { chomp; push @caller, (split /\t/)[1] } }
             chomp $F[2]; next unless $F[2] =~ /$ENV{TARGET}/;
+            # Conditional branches with --branches, calls and jumps without.
+            next unless ($F[1] eq "branch") == ($ENV{BRANCHES} ne "");
             my $key = $ENV{SUM} ? "(all)\t$F[1]\t$F[2]" : "$caller[$F[0]]\t$F[1]\t$F[2]";
             $count{$key}++;
             END { for (sort { $count{$b} <=> $count{$a} || $a cmp $b } keys %count) { my ($c, $k, $t) = split /\t/; print "$c\t$k\t$count{$_}\t$t\n" }
-                  unless (%count) { print STDERR "no calls", ($ENV{TARGET} ne "." ? " matching /$ENV{TARGET}/" : ""), " in the matching functions\n"; exit 1 } }'
+                  unless (%count) { print STDERR "no ", ($ENV{BRANCHES} ne "" ? "conditional branches" : "calls"),
+                      ($ENV{TARGET} ne "." ? " matching /$ENV{TARGET}/" : ""), " in the matching functions\n"; exit 1 } }'
 }
 run_stoppable count_sites

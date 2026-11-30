@@ -82,11 +82,14 @@ captured again when `Package.swift` is newer, the target's Swift files change, o
 to get SIL, IR or remarks for a package target with its real flags and dependencies. (`-Xswiftc -save-optimization-record` in
 a normal SwiftPM build produces empty records or multi-threaded-WMO errors.)
 
-**`Tools/calls FILE|--target PKG TARGET PATTERN [--callee REGEX] [--sum]`** — static call sites per caller
+**`Tools/calls FILE|--target PKG TARGET PATTERN [--callee REGEX] [--sum] [--branches]`** — static call sites per caller
 and callee (demangled): from relocations in objects (`objdump -dr`); in linked binaries, from objdump with targets named from the stubs
 (`otool -Iv`) or the symbol at the address. Kinds: `call` (`bl`; `blr` as `(indirect)`), `tail` (`b`
 to a symbol), `jump` (`br`: `(jump table)` when its register was last written by an `add` of a table entry, else
-`(indirect)`). One disassembly and one bulk demangle for all matches (about 0.5 s for a 2 MB object). Exit 1 when
+`(indirect)`). `--branches` lists conditional branches instead (`b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`), kind `branch`,
+"callee" the mnemonic and `back` (a target at or before it: a loop's) or `forward`: constant-time code's review list,
+where each must test a public value (a loop counter, a bounds trap, the stack guard), or it's a leak (2026-11-28, the
+P-256/P-384 ladder, inversion, and signing step, each forward branch traced to its compare). One disassembly and one bulk demangle for all matches (about 0.5 s for a 2 MB object). Exit 1 when
 nothing matches
 (`--callee swift_retain` finding none is that answer). Aliases are counted like the function they name. A name defined in several merged
 objects (or several objects of a linked binary) gets a note; its counts cover every copy. Callee names are read whole
@@ -156,6 +159,19 @@ which program and that the dSYM may not match.
 **`Tools/sample-top [--seconds N] [--delay N] -- PROGRAM`** (or `--pid`, `--file`) — macOS `sample`, self
 samples per thread with kernel waits folded into "(waiting)". No Instruments; attaches to a running process. A
 launched PROGRAM is stopped once sampling ends; a `--pid` process is left running.
+
+**`Tools/ct-check [--repeats R] [--per N] [--tolerance T] [--compare NAME]... --variant V... -- PROGRAM ARGS`** —
+constant time by counts: PROGRAM runs once per variant (a secret's name, substituted for each `{}` in ARGS) and repeat,
+printing `count<TAB>NAME<TAB>VALUE` lines for its measured loop (Bytes/Benchmarks/CryptoTiming prints `proc_pid_rusage`'s
+instructions and cycles, after an unmeasured warm-up pass). Each variant's count is its minimum over the repeats (the
+kernel's interrupts and page faults only add); the noise is the largest gap between a variant's two smallest runs (the
+widest spread, used first, let one interrupted run hide a real difference: the review's probe, 2026-11-28). Prints each
+variant's counts per operation, then per compared count (`instructions` by default) the spread between variants, the
+noise, and `same` (within max(T, 3 × noise)) or `differs`; exit 1 when any differs, 2 for bad usage, a run that fails
+or prints no counts, or a `--compare` name no run printed. Noise at microsecond operations: about 50–300 instructions
+per operation; the positive control (ECDSA verification, variable-time by design, `p256-verify-control`) differs by
+3,459 against 63. The exact check is static
+(`Tools/calls --branches`); this one catches a secret-dependent loop or path of different length.
 
 **`Tools/runtime-count [--break SYM[@MODULE]]... [--who SYM=REG]... [--timeout S] -- PROGRAM ARGS`** — LLDB breakpoints
 that count and continue: `swift_task_switch@libswift_Concurrency.dylib` (executor hops), `swift_allocObject`,

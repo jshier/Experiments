@@ -1,0 +1,77 @@
+import Bytes
+
+/// CRC-16/XMODEM (polynomial 0x1021, initial value 0, high bit first, nothing reflected or XORed out): BinHex 4.0's
+/// checks of its header and forks, and MacBinary II's of its header. BinHex specifies it as the CRC with two zero bytes
+/// appended, which is the same value.
+///
+/// Slicing by 8: eight 256-entry tables, each the CRC of a byte followed by 0–7 zero bytes, so 8 bytes take 8 loads
+/// and XORs and no dependent chain between them but the last (about 1 byte a cycle on the M1 Max, against 3–4 cycles a
+/// byte one at a time).
+struct CRC16 {
+    /// The tables, 8 × 256 entries: table `k` at `k * 256`.
+    private let tables = RawStorage(byteCount: 8 * 256 * 2, alignment: RawStorage.small)
+
+    init() {
+        // Unsafe (the stores below): the storage's bytes as `UInt16`s. Safe: 2,048 entries of 2 bytes, the storage's
+        // 4,096 bytes, 2-byte aligned (16-byte alignment); written only here, before any read.
+        let entries = unsafe tables.base.bindMemory(to: UInt16.self, capacity: 8 * 256)
+        for byte in 0..<256 {
+            var crc = UInt16(byte) << 8
+            for _ in 0..<8 {
+                crc = crc & 0x8000 != 0 ? (crc << 1) ^ 0x1021 : crc << 1
+            }
+            unsafe entries[byte] = crc
+        }
+        for table in 1..<8 {
+            for byte in 0..<256 {
+                // One more zero byte after the last table's: shift it a byte and fold the byte shifted out.
+                let previous = unsafe entries[(table - 1) * 256 + byte]
+                unsafe entries[table * 256 + byte] = (previous << 8) ^ entries[Int(previous >> 8)]
+            }
+        }
+    }
+
+    /// `crc` updated with `bytes`.
+    func update(_ crc: UInt16, _ bytes: RawSpan) -> UInt16 {
+        // Unsafe: the tables as `UInt16`s, read below at indices under 2,048. Safe: `init` bound and wrote all of them;
+        // the storage lives as long as `self`, which this call borrows.
+        let table = unsafe UnsafePointer(tables.base.assumingMemoryBound(to: UInt16.self))
+        var crc = crc
+        let count = bytes.byteCount
+        var offset = 0
+        // Unsafe (the loops' loads): table entries at `k * 256 + byte`, `k` under 8 and `byte` under 256, and the span's
+        // bytes at `offset + 7 < count` (and `offset < count` after). Safe: within the tables and the span.
+        while offset &+ 8 <= count {
+            let word = UInt64(bigEndian: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self))
+            let high = UInt64(crc) << 48
+            let mixed = word ^ high
+            crc = unsafe table[7 &* 256 &+ Int(mixed >> 56)]
+                ^ table[6 &* 256 &+ Int((mixed >> 48) & 0xFF)]
+                ^ table[5 &* 256 &+ Int((mixed >> 40) & 0xFF)]
+                ^ table[4 &* 256 &+ Int((mixed >> 32) & 0xFF)]
+                ^ table[3 &* 256 &+ Int((mixed >> 24) & 0xFF)]
+                ^ table[2 &* 256 &+ Int((mixed >> 16) & 0xFF)]
+                ^ table[256 &+ Int((mixed >> 8) & 0xFF)]
+                ^ table[Int(mixed & 0xFF)]
+            offset &+= 8
+        }
+        while offset < count {
+            let byte = unsafe bytes.unsafeLoad(fromUncheckedByteOffset: offset, as: UInt8.self)
+            crc = unsafe (crc << 8) ^ table[Int(UInt8(truncatingIfNeeded: crc >> 8) ^ byte)]
+            offset &+= 1
+        }
+        return crc
+    }
+
+    /// The CRC of `bytes` alone, one byte at a time: for headers, and as the tests' reference.
+    static func checksum(_ bytes: RawSpan) -> UInt16 {
+        var crc: UInt16 = 0
+        for index in 0..<bytes.byteCount {
+            crc ^= UInt16(bytes.load(fromByteOffset: index, as: UInt8.self)) << 8
+            for _ in 0..<8 {
+                crc = crc & 0x8000 != 0 ? (crc << 1) ^ 0x1021 : crc << 1
+            }
+        }
+        return crc
+    }
+}

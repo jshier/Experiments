@@ -13,7 +13,7 @@ public import Bytes
 ///
 /// Decodes zstd frames (every header form, raw, RLE, and compressed blocks, every literal and sequence
 /// coding) and skips skippable frames; a stream may hold several of each, end to end. Content checksums are
-/// verified. Frames that need a dictionary (``ZstdFrameHeader/dictionaryID`` not 0) aren't supported.
+/// verified. Frames that need a dictionary (`ZstdFrameHeader.dictionaryID` not 0) aren't supported.
 ///
 /// ``decompressAll(_:into:)`` decodes into the caller's buffer, which holds the history, so any window size
 /// works and nothing is allocated for it. ``decompress(_:into:)`` keeps a window of its own, up to
@@ -112,8 +112,10 @@ public struct ZstdDecoder: ~Copyable {
 
     /// Decodes every frame in `input`, from the start of a stream, straight into `output`'s free capacity.
     ///
-    /// The fastest way to decode: the output is the history, so there's no window and no copying. Every call starts
-    /// a new stream: a decoder used before (by any call) starts over as after ``reset()``, keeping its memory.
+    /// The fastest way to decode: the output is the history, so there's no window and no copying. Matches still reach
+    /// no further back than each frame's window (within a block of it), as streaming's do: what one refuses, so does
+    /// the other. Every call starts a new stream: a decoder used before (by any call) starts over as after ``reset()``,
+    /// keeping its memory.
     ///
     /// - Parameters:
     ///   - input: One or more frames (skippable frames are skipped), and nothing else.
@@ -125,24 +127,32 @@ public struct ZstdDecoder: ~Copyable {
     ///   frame; ``BytesError/checksumMismatch`` for a wrong checksum; ``BytesError/mismatch`` for a wrong content
     ///   size; ``BytesError/unsupported`` for a frame needing a dictionary (or setting its reserved bit).
     public mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
+        try decompressAll(input, into: &output, sizeHint: nil)
+    }
+
+    /// Decodes as ``decompressAll(_:into:)`` does, each frame's window no larger than `sizeHint` (as
+    /// ``reset(sizeHint:)`` bounds streaming's): matches reaching further back are refused, as streaming refuses them.
+    /// For a part of a stream decoded apart (`ParallelStreamSource`'s frames), so both decoders take the same streams.
+    package mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan, sizeHint: Int?) throws(BytesError) -> Int {
         reset()
         guard input.byteCount > 0 else { throw .insufficientData }
         return try output.withFreeCapacity { span, written throws(BytesError) -> Int in
             try span.withUnsafeMutableBytes { outputBuffer throws(BytesError) -> Int in
                 // Unsafe: the output's base address (a placeholder for an empty output, never written).
                 written = try unsafe decodeFrames(
-                    input, into: outputBuffer.baseAddress ?? UnsafeMutableRawPointer(bitPattern: 1)!, capacity: outputBuffer.count
+                    input, into: outputBuffer.baseAddress ?? UnsafeMutableRawPointer(bitPattern: 1)!, capacity: outputBuffer.count,
+                    sizeHint: sizeHint.map { max($0, 0) }
                 )
                 return input.byteCount
             }
         }
     }
 
-    /// Decodes whole frames from `input` into `output`.
+    /// Decodes whole frames from `input` into `output`, no frame's window larger than `sizeHint`.
     ///
     /// - Returns: The bytes written.
     private mutating func decodeFrames(
-        _ input: RawSpan, into output: UnsafeMutableRawPointer, capacity: Int
+        _ input: RawSpan, into output: UnsafeMutableRawPointer, capacity: Int, sizeHint: Int?
     ) throws(BytesError) -> Int {
         var position = 0
         var end = 0
@@ -167,17 +177,26 @@ public struct ZstdDecoder: ~Copyable {
             let frameStart = end
             var hasher = header.hasChecksum ? XXHash64() : nil
             let blockSizeMaximum = header.blockSizeMaximum
-            let history = ZstdHistory(prefixStart: frameStart)
+            // How far back matches may reach: the frame's window (its content size, if smaller; the hint, if smaller), as
+            // streaming's (`startFrame`). Each compressed block's history starts that far before the block (or at the
+            // frame's start), so matches past it take the careful path, which refuses them (the older segment is
+            // empty). Within a block the reach grows with it, by at most a block: streaming's window, whose segments
+            // are the window plus a block, is as lenient, and so is libzstd's.
+            var window = header.windowSize
+            if let contentSize = header.contentSize { window = min(window, contentSize) }
+            if let sizeHint { window = min(window, UInt64(sizeHint)) }
+            let windowSize = Int(min(window, UInt64(Int.max)))
+            var history = ZstdHistory(prefixStart: frameStart)
             while true {
                 guard count &- position >= 3 else { throw .insufficientData }
-                let blockHeader = Int(input.load(fromByteOffset: position, as: UInt8.self))
-                    | Int(UInt16(littleEndian: input.load(fromByteOffset: position &+ 1, as: UInt16.self))) &<< 8
+                let blockHeader = ZstdBlockHeader(rawValue: Int(input.load(fromByteOffset: position, as: UInt8.self))
+                    | Int(UInt16(littleEndian: input.load(fromByteOffset: position &+ 1, as: UInt16.self))) &<< 8)
                 position &+= 3
-                let size = blockHeader &>> 3
+                let size = blockHeader.size
                 let produced: Int
                 // Whether the block's bytes went into the checksum as they were copied.
                 var hashed = false
-                switch (blockHeader &>> 1) & 3 {
+                switch blockHeader.type {
                 case 0: // Raw.
                     guard size <= blockSizeMaximum else { throw .invalidValue }
                     guard size <= count &- position else { throw .insufficientData }
@@ -206,6 +225,7 @@ public struct ZstdDecoder: ~Copyable {
                     produced = size
                 case 2: // Compressed.
                     guard size <= count &- position else { throw .insufficientData }
+                    if end &- frameStart > windowSize { history.prefixStart = end &- windowSize }
                     let output = unsafe output
                     produced = try input.extracting(position..<(position &+ size)).withUnsafeBytes { block throws(BytesError) in
                         // Unsafe and safe as `decodeCompressedBlock`: the block's `size` bytes (a placeholder, never
@@ -223,7 +243,7 @@ public struct ZstdDecoder: ~Copyable {
                     unsafe hasher!.update(output + end, count: produced)
                 }
                 end &+= produced
-                if blockHeader & 1 != 0 { break }
+                if blockHeader.isLast { break }
             }
             if let contentSize = header.contentSize, UInt64(end &- frameStart) != contentSize {
                 throw .mismatch
@@ -309,13 +329,13 @@ public struct ZstdDecoder: ~Copyable {
                 guard let bytes = unsafe unit(3, input, count: count, at: &position) else {
                     return TransformProgress(consumed: position, produced: produced, status: .needsInput)
                 }
-                let blockHeader = Int(unsafe bytes.load(as: UInt8.self)) | Int(unsafe bytes.load(fromByteOffset: 1, as: UInt8.self)) &<< 8
-                    | Int(unsafe bytes.load(fromByteOffset: 2, as: UInt8.self)) &<< 16
+                // Unsafe: loads from the 3-byte unit `unit` returned.
+                let blockHeader = ZstdBlockHeader(rawValue: Int(unsafe bytes.load(as: UInt8.self))
+                    | Int(unsafe bytes.load(fromByteOffset: 1, as: UInt8.self)) &<< 8
+                    | Int(unsafe bytes.load(fromByteOffset: 2, as: UInt8.self)) &<< 16)
                 unsafe finishUnit(3, bytes, input, at: &position)
-                let type = (blockHeader &>> 1) & 3
-                let size = blockHeader &>> 3
-                guard type != 3, size <= frame.blockSizeMaximum else { throw .invalidValue }
-                stage = .block(type: type, size: size, isLast: blockHeader & 1 != 0)
+                guard blockHeader.type != 3, blockHeader.size <= frame.blockSizeMaximum else { throw .invalidValue }
+                stage = .block(type: blockHeader.type, size: blockHeader.size, isLast: blockHeader.isLast)
             case let .block(type, size, isLast):
                 let unitSize = type == 1 ? 1 : size
                 guard let bytes = unsafe unit(unitSize, input, count: count, at: &position) else {

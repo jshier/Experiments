@@ -3,6 +3,7 @@
 # baseline, and the change from the first to the last.
 #
 # usage: Tools/bench-table PACKAGE_DIR [--metric REGEX] [--filter REGEX] [--percentile P] BASELINE [BASELINE...]
+#        Tools/bench-table PACKAGE_DIR --pivot IMPL [--metric REGEX] [--filter REGEX] [--percentile P] BASELINE
 #
 #   PACKAGE_DIR    the package with the benchmarks (baselines are in its .benchmarkBaselines/)
 #   --metric       metrics to show, a Perl regex on the metric name (default: everything). Names as the
@@ -10,6 +11,11 @@
 #                  "Throughput (MB/s)" (custom metrics keep their names).
 #   --filter       benchmarks to show, a Perl regex on the name
 #   --percentile   p0, p25, p50 (default), p75, p90, p99, p100
+#   --pivot IMPL   one baseline, its benchmarks named "ROW: IMPLEMENTATION" (CryptoComparison's): one line per row
+#                  and metric, a column per implementation (in the order first seen; "-" where a row lacks it),
+#                  then "best other" (the best implementation but IMPL) and "IMPL ÷ best other": below 1 means IMPL
+#                  wins (for throughput, a higher value is better, and the ratio is inverted to keep that reading);
+#                  "-" where IMPL or every other is missing
 #
 # Output, tab-separated: benchmark, metric, one value per baseline, change (last vs first). Values are in
 # base units, whatever scale the tool printed: counts unscaled (its "(K)" through "(P)" removed), times in
@@ -25,7 +31,7 @@
 #   Tools/bench-table Bytes --metric 'Throughput|Instructions' --filter '^Encode.*Bytes \(' v1 tbl zip final
 source "$(dirname "$0")/lib/common.sh" || exit 2
 
-metric='.' filter='.' percentile=p50 baselines=()
+metric='.' filter='.' percentile=p50 pivot='' baselines=()
 [[ $# -ge 1 && ( "$1" == "-h" || "$1" == "--help" ) ]] && usage
 [[ $# -ge 2 ]] || usage 2
 package="$1"; shift
@@ -34,6 +40,7 @@ while [[ $# -gt 0 ]]; do
         --metric) need_value "$@"; metric="$2"; shift ;;
         --filter) need_value "$@"; filter="$2"; shift ;;
         --percentile) need_value "$@"; percentile="$2"; shift ;;
+        --pivot) need_value "$@"; pivot="$2"; shift ;;
         -h|--help) usage ;;
         -*) die "unknown option $1" ;;
         *) baselines+=("$1") ;;
@@ -41,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 [[ ${#baselines[@]} -ge 1 ]] || usage 2
+[[ -z "$pivot" || ${#baselines[@]} -eq 1 ]] || die "--pivot takes one baseline"
 case "$percentile" in
     p0|p25|p50|p75|p90|p99|p100) ;;
     *) die "--percentile is one of p0, p25, p50, p75, p90, p99, p100, not '$percentile'" ;;
@@ -57,7 +65,7 @@ for baseline in "${baselines[@]}"; do
 done
 
 # Markdown: "## <benchmark target>", "### <benchmark>", then "| <Metric> (<unit>) * | p0 | p25 | p50 | … |" rows.
-METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@]}" NAMES="${baselines[*]}" perl -e '
+METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@]}" NAMES="${baselines[*]}" PIVOT="$pivot" perl -e '
     my %scale = (K => 1e3, M => 1e6, G => 1e9, T => 1e12, P => 1e15,
                  ns => 1e-3, "μs" => 1, us => 1, ms => 1e3, s => 1e6, ks => 1e9, Ms => 1e12);
     my @percentiles = qw(p0 p25 p50 p75 p90 p99 p100);
@@ -87,6 +95,40 @@ METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@
     }
     # The benchmark as shown: its name, or "TARGET: NAME" when targets share the name.
     my %shown = map { my ($t, $bench, $name) = split /\t/; ($_ => (keys %{$targets{$bench}} > 1 ? "$t: $bench" : $bench) . "\t$name") } @order;
+    my $format = sub { my $v = shift; defined $v ? ($v == int($v) ? int($v) : sprintf("%.4g", $v)) : "-" };
+    if (length $ENV{PIVOT}) {
+        # "ROW: IMPLEMENTATION" names: one line per row and metric, a column per implementation.
+        my (%cell, @rows, %rowSeen, @implementations, %implementationSeen);
+        for my $key (@order) {
+            my ($row, $metric) = split /\t/, $shown{$key};
+            next unless $row =~ /^(.*): ([^:]+)$/;
+            my ($title, $implementation) = ($1, $2);
+            my $line = "$title\t$metric";
+            push @rows, $line unless $rowSeen{$line}++;
+            push @implementations, $implementation unless $implementationSeen{$implementation}++;
+            $cell{$line}{$implementation} = $value{$key}[0];
+        }
+        my $pivot = $ENV{PIVOT};
+        die "no implementation named $pivot\n" unless $implementationSeen{$pivot};
+        print join("\t", "row", "metric", @implementations, "best other", "$pivot ÷ best other"), "\n";
+        for my $line (@rows) {
+            my $higherIsBetter = $line =~ /\tThroughput/;
+            my ($best, $bestValue);
+            for my $implementation (@implementations) {
+                next if $implementation eq $pivot;
+                my $v = $cell{$line}{$implementation};
+                next unless defined $v;
+                if (!defined $bestValue || ($higherIsBetter ? $v > $bestValue : $v < $bestValue)) { ($best, $bestValue) = ($implementation, $v) }
+            }
+            my $mine = $cell{$line}{$pivot};
+            my $ratio = "-";
+            if (defined $mine && defined $bestValue && $mine > 0 && $bestValue > 0) {
+                $ratio = sprintf("%.2f", $higherIsBetter ? $bestValue / $mine : $mine / $bestValue);
+            }
+            print join("\t", $line, (map { $format->($cell{$line}{$_}) } @implementations), $best // "-", $ratio), "\n";
+        }
+        exit 0;
+    }
     print join("\t", "benchmark", "metric", split(" ", $ENV{NAMES}), "change"), "\n";
     for my $key (sort { $shown{$a} cmp $shown{$b} } @order) {
         my @v = map { $value{$key}[$_] } 0 .. $ENV{COUNT} - 1;

@@ -163,6 +163,34 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
             #expect((0..<16).map { ciphertext[$0] } == hex(expected), "\(key.count * 4)-bit key")
             let portable = aes.encryptPortably(block)
             #expect((0..<16).map { portable[$0] } == hex(expected), "\(key.count * 4)-bit key, portable")
+            // The bitsliced cipher, the block in each of its four positions.
+            for position in 0..<4 {
+                var blocks = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
+                blocks[position] = block
+                aes.encryptBitsliced(&blocks)
+                #expect((0..<16).map { blocks[position][$0] } == hex(expected), "\(key.count * 4)-bit key, bitsliced, block \(position)")
+            }
+        }
+    }
+
+    /// The bitsliced cipher against the field-arithmetic one: random keys of each size, four random blocks at a time.
+    @Test func bitslicedMatchesPortable() {
+        var rng = SplitMix64(seed: 0x6274_736C)
+        for keyLength in [16, 24, 32] {
+            for _ in 0..<50 {
+                let aes = AES(key: rng.bytes(keyLength).span.bytes)
+                var blocks = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
+                var expected: [SIMD16<UInt8>] = []
+                for index in 0..<4 {
+                    let bytes = rng.bytes(16)
+                    blocks[index] = SIMD16((0..<16).map { bytes[$0] })
+                    expected.append(aes.encryptPortably(blocks[index]))
+                }
+                aes.encryptBitsliced(&blocks)
+                for index in 0..<4 {
+                    #expect(blocks[index] == expected[index], "\(keyLength * 8)-bit key, block \(index)")
+                }
+            }
         }
     }
 
@@ -265,7 +293,12 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
             models.append(.bigEndian64(prefix: prefix8, low: UInt64.max - UInt64(back)))
             models.append(.bigEndian32(prefix: prefix12, low: UInt32.max - UInt32(back)))
         }
-        let lengths = [0, 1, 15, 16, 17, 127, 128, 129, 191, 192, 193, 255, 256, 319, 320, 321, 383, 384, 385, 575, 576, 577, 4_099]
+        // Also every size of the tail's one pass (1, 2, 4, or 8 blocks) at its edges, alone and after a 12-block batch,
+        // and 1,024 (a batch-sized tail of four blocks).
+        let lengths = [
+            0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 97, 112, 113, 127, 128, 129, 191, 192, 193, 207, 208, 209,
+            223, 224, 225, 255, 256, 257, 289, 305, 319, 320, 321, 383, 384, 385, 575, 576, 577, 1_024, 4_099,
+        ]
         for model in models {
             let stream = (0..<(message.count / 16 + 1)).flatMap { index in
                 let block = aes.encrypt(SIMD16<UInt8>(model.block(index)))
@@ -273,9 +306,12 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
             }
             for length in lengths {
                 let expected = (0..<length).map { message[$0] ^ stream[$0] }
-                for splits in [[], [5, 200, 391]] {
+                // Splits leave keystream pending into the next call, also inside a tail's pass.
+                // 32 guard bytes after the output: a write past a piece's or the message's end shows (a piece's overrun
+                // into the next piece would be overwritten by the next call; one past the last piece wouldn't).
+                for splits in [[], [5, 200, 391], [3, 37, 230], [1, 18, 35]] {
                     var counter = model.counter()
-                    var output = [UInt8](repeating: 0, count: length)
+                    var output = [UInt8](repeating: 0xA5, count: length + 32)
                     var begin = 0
                     for split in splits + [length] where split >= begin && split <= length {
                         var span = output.mutableSpan
@@ -284,14 +320,17 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                         aes.counterMode(message.span.bytes.extracting(begin..<split), into: &piece, counter: &counter)
                         begin = split
                     }
-                    #expect(output == expected, "\(model), \(length) bytes, split at \(splits)")
+                    #expect(Array(output.prefix(length)) == expected, "\(model), \(length) bytes, split at \(splits)")
+                    #expect(output.suffix(32).allSatisfy { $0 == 0xA5 }, "\(model), \(length) bytes: wrote past the end")
                 }
-                var inPlace = Array(message.prefix(length))
+                var inPlace = Array(message.prefix(length)) + [UInt8](repeating: 0xA5, count: 32)
                 var counter = model.counter()
                 var span = inPlace.mutableSpan
                 var raw = MutableRawSpan(mutating: &span)
-                aes.counterMode(&raw, counter: &counter)
-                #expect(inPlace == expected, "\(model), \(length) bytes, in place")
+                var message = raw._mutatingExtracting(0..<length)
+                aes.counterMode(&message, counter: &counter)
+                #expect(Array(inPlace.prefix(length)) == expected, "\(model), \(length) bytes, in place")
+                #expect(inPlace.suffix(32).allSatisfy { $0 == 0xA5 }, "\(model), \(length) bytes, in place: wrote past the end")
             }
         }
     }

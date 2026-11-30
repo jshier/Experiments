@@ -124,6 +124,19 @@ final class Tree: @unchecked Sendable {
         }
     }
 
+    /// `count` files of 1–8 KB as ``smallFiles(_:)`` makes them, with names that aren't ASCII (accented Latin and CJK,
+    /// in their directories' names too): each is folded through Core Foundation for its claim.
+    static func nonASCIINames(_ count: Int) -> Tree {
+        Tree { builder in
+            var generator = SplitMix64(seed: UInt64(count))
+            for index in 0..<count {
+                if index % 100 == 0 { builder.directory("dossier-é\(index / 100)") }
+                let size = 1_024 + Int(generator.next() % 7_168)
+                builder.file("dossier-é\(index / 100)/fichier-\(index)-日本語.txt", SampleBytes.text(size, seed: UInt64(index)))
+            }
+        }
+    }
+
     /// `count` files of 1–64 KB of mixed contents (for APFS compression).
     static func compressible(_ count: Int) -> Tree {
         Tree { builder in

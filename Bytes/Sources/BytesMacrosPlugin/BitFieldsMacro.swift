@@ -92,6 +92,8 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
                                  descriptor: "BitField<\(valueType)>(bitsFromMostSignificant: \(bits.trimmedDescription), of: \(storage.bitCount))")
                 }
                 throw MacroError("@Field needs bits: or bitsFromMostSignificant:", at: property.declaration)
+            case "Magic":
+                throw MacroError("@Magic belongs in a @BinaryRecord", at: property.declaration)
             default:
                 throw MacroError("'\(property.name)' needs @Flag or @Field: every stored property of a @BitFields struct is a field", at: property.declaration)
             }
@@ -117,7 +119,7 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
             let storage = try storage(of: node)
             let fields = try fields(of: declaration, storage: storage)
             let access = declaration.accessPrefix
-            let inlinable = access.isEmpty ? "@inline(__always) " : "@inlinable @inline(__always) "
+            let inlinable = inliningAttributes(access)
 
             var decode = reservedRanges(of: node).map { "try rawValue.requireZero(BitField<Int>(bits: \($0)))" }
             var encode: [String] = []
@@ -171,7 +173,7 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
         do {
             let storage = try storage(of: node)
             let access = declaration.accessPrefix
-            let inlinable = access.isEmpty ? "@inline(__always) " : "@inlinable @inline(__always) "
+            let inlinable = inliningAttributes(access)
             let (conformances, mode) = storage.inCursorOrder
                 ? ("ByteOrderedParsable, ByteOrderedWritable", "ByteOrderedCursorMode")
                 : ("BinaryParsable, BinaryWritable", "BytesCursorMode")

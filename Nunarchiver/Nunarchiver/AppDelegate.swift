@@ -12,12 +12,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Archiver()
     }
 
-    /// The archive types Nunarchiver expands (all declared by the system; see Info.plist).
+    /// The archive types Nunarchiver expands (Info.plist's document types: the system's, and two it imports).
     static let archiveTypes: [UTType] = [
         .zip,
         UTType("com.apple.encrypted-archive"),
         UTType("com.apple.archive"),
         UTType("com.apple.xip-archive"),
+        .gzip,
+        .bz2,
+        UTType("org.tukaani.xz-archive"),
+        UTType(importedAs: "com.facebook.zstandard-archive"),
+        UTType(importedAs: "org.tukaani.lzma-archive"),
+        UTType("public.tar-archive"),
+        UTType("org.tukaani.tar-xz-archive"),
+        UTType("public.cpio-archive"),
+        UTType("com.apple.bom-compressed-cpio"),
+        UTType("com.apple.macbinary-archive"),
+        UTType("com.apple.binhex-archive"),
+        UTType("public.uuencoded-archive"),
+        UTType("com.apple.applesingle-archive"),
+        UTType("public.z-archive"),
+        UTType(importedAs: "org.lz4.lz4-archive"),
+        UTType(importedAs: "com.apple.lzfse-archive"),
+        UTType("org.7-zip.7-zip-archive"),
     ].compactMap(\.self)
 
     private lazy var progressWindow = ProgressWindowController(store: store)
@@ -36,6 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isLaunching = false
         // As the tests' host, the app shows nothing and watches nothing (IssueReporting's check).
         guard !isTesting else { return }
+        // What an earlier run left where it was expanding (it crashed, was force quit, or quit without waiting).
+        SweepJournal.shared.sweepLeftovers()
         observe()
         if !launchedWithArchives {
             chooseArchives()
@@ -51,12 +70,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    /// Quitting mid-expansion cancels every expansion and waits for each to remove what it staged.
+    /// Quitting mid-expansion cancels every expansion, then waits for what they staged to be removed (Disk removes a
+    /// discarded staging directory in the background; quitting earlier would leave it hidden until a later expansion
+    /// in that folder sweeps it).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !store.expansions.isEmpty else { return .terminateNow }
+        guard !store.expansions.isEmpty || LiveArchiveExpander.hasPendingRemovals else {
+            SweepJournal.shared.prune()
+            return .terminateNow
+        }
         store.send(.quitRequested)
         Task { [store] in
             for await isDone in Observations({ store.expansions.isEmpty }) where isDone {
+                await LiveArchiveExpander.waitForRemovals()
+                SweepJournal.shared.prune()
                 NSApp.reply(toApplicationShouldTerminate: true)
                 return
             }

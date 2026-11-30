@@ -1,7 +1,7 @@
 public import Bytes
 
 /// ChaCha20-Poly1305 (RFC 8439), the AEAD of TLS 1.3's `TLS_CHACHA20_POLY1305_SHA256`: encrypts and
-/// authenticates in place or between buffers, allocating nothing.
+/// authenticates in place, allocating nothing.
 ///
 /// ```swift
 /// let aead = ChaCha20Poly1305(key: key)                       // 32 bytes
@@ -14,13 +14,19 @@ public import Bytes
 /// block; a 4×4 transpose per group of words puts each block's keystream back in order. Poly1305 works in
 /// radix 2^64 with 64 × 64 → 128-bit multiplies, as OpenSSL's 64-bit code.
 ///
-/// Security: tested against RFC 8439's vectors and all of Project Wycheproof's for this AEAD; no table lookup or
-/// branch depends on the key or data, and the tag is compared in constant time. Opening authenticates before
-/// releasing plaintext (a forged message is left as it was). A message is at most 2³² − 1 blocks (RFC 8439's limit,
-/// which keeps the 32-bit block counter from wrapping). Not independently audited.
+/// Security: tested against all of Project Wycheproof's vectors for this AEAD (RFC 8439 §2.8.2's is its first) and
+/// CryptoKit; no table lookup or branch depends on the key or data (Poly1305's carries are 128-bit sums: written as
+/// `Bool`s they compiled to branches in some inlined copies; checked with `Tools/calls --branches` on `seal`, `open`,
+/// and `ChaCha20.seal`/`open`, 2026-11-29), and the tag is compared in constant time.
+///
+/// Opening leaves a forged message as it was: messages under 512 bytes are authenticated before anything is decrypted; longer ones are decrypted while they're
+/// authenticated and encrypted back if the tag doesn't match, so don't read the buffer from elsewhere during the call.
+/// A message is at most 2³² − 1 blocks (RFC 8439's limit, which keeps the 32-bit block counter from wrapping). Not
+/// independently audited.
 public struct ChaCha20Poly1305: Sendable {
-    /// The longest message: 2³² − 1 blocks of 64 bytes (block 0 makes the Poly1305 key).
-    public static var maximumMessageByteCount: Int { Int(UInt32.max) &* 64 }
+    /// The longest message: 2³² − 1 blocks of 64 bytes (block 0 makes the Poly1305 key), or `Int.max` where that's less
+    /// (32-bit platforms, where the product would overflow).
+    public static var maximumMessageByteCount: Int { Int(clamping: UInt64(UInt32.max) &* 64) }
 
     /// The key, as eight little-endian words.
     let key: InlineArray<8, UInt32>
@@ -60,15 +66,26 @@ public struct ChaCha20Poly1305: Sendable {
     public func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
         precondition(message.byteCount <= Self.maximumMessageByteCount, "ChaCha20-Poly1305 messages are at most 2^32 - 1 blocks")
         let (n0, n1, n2) = Self.nonceWords(nonce)
-        let polyKey = ChaCha20.block(key: key, counter: 0, nonce: (n0, n1, n2))
-        var mac = Poly1305(key: polyKey)
+        let count = message.byteCount
+        if count >= 1, count <= 192 {
+            // The Poly1305 key (block 0) and the keystream (blocks 1–3) in one vector pass.
+            let blocks = ChaCha20.blocks4(key: key, counter: 0, nonce: (n0, n1, n2))
+            var mac = Poly1305(r: blocks[0], s: blocks[1])
+            mac.blocks(aad)
+            ChaCha20.xorChunks(&message, from: 0, count: count, blocks, first: 4)
+            mac.blocks(message.bytes)
+            mac.lengths(aad: aad.byteCount, ciphertext: count)
+            return mac.tag()
+        }
+        let (r, s) = ChaCha20.keyBlock(key: key, counter: 0, nonce: (n0, n1, n2))
+        var mac = Poly1305(r: r, s: s)
         mac.blocks(aad)
         // Stitched from one eight-block batch on; shorter messages in two passes (the stitched path's split
         // tail cost 180 instructions more per 64-byte seal).
         if message.byteCount >= 512 {
             ChaCha20.seal(&message, key: key, counter: 1, nonce: (n0, n1, n2), mac: &mac)
         } else {
-            ChaCha20.xor(&message, key: key, counter: 1, nonce: (n0, n1, n2))
+            Self.xorShort(&message, key: key, nonce: (n0, n1, n2))
             mac.blocks(message.bytes)
         }
         mac.lengths(aad: aad.byteCount, ciphertext: message.byteCount)
@@ -90,8 +107,21 @@ public struct ChaCha20Poly1305: Sendable {
     ) throws(BytesError) {
         guard tag.byteCount == 16, message.byteCount <= Self.maximumMessageByteCount else { throw .invalidValue }
         let (n0, n1, n2) = Self.nonceWords(nonce)
-        let polyKey = ChaCha20.block(key: key, counter: 0, nonce: (n0, n1, n2))
-        var mac = Poly1305(key: polyKey)
+        let count = message.byteCount
+        if count >= 1, count <= 192 {
+            // The Poly1305 key (block 0) and the keystream (blocks 1–3) in one vector pass; decrypted once checked.
+            let blocks = ChaCha20.blocks4(key: key, counter: 0, nonce: (n0, n1, n2))
+            var mac = Poly1305(r: blocks[0], s: blocks[1])
+            mac.blocks(aad)
+            mac.blocks(message.bytes)
+            mac.lengths(aad: aad.byteCount, ciphertext: count)
+            let expected = mac.tag()
+            guard constantTimeEquals(expected.span.bytes, tag) else { throw .mismatch }
+            ChaCha20.xorChunks(&message, from: 0, count: count, blocks, first: 4)
+            return
+        }
+        let (r, s) = ChaCha20.keyBlock(key: key, counter: 0, nonce: (n0, n1, n2))
+        var mac = Poly1305(r: r, s: s)
         mac.blocks(aad)
         // From one eight-block batch on, decrypted while authenticated (stitched), and re-encrypted below if
         // the tag doesn't match; shorter messages authenticated first.
@@ -103,17 +133,26 @@ public struct ChaCha20Poly1305: Sendable {
         }
         mac.lengths(aad: aad.byteCount, ciphertext: message.byteCount)
         let expected = mac.tag()
-        // Compared without an early exit.
-        var difference: UInt8 = 0
-        for index in 0..<16 {
-            difference |= expected[index] ^ tag.load(fromByteOffset: index, as: UInt8.self)
-        }
-        guard difference == 0 else {
+        guard constantTimeEquals(expected.span.bytes, tag) else {
             // XOR again with the same keystream: the ciphertext, as it was.
             if stitched { ChaCha20.xor(&message, key: key, counter: 1, nonce: (n0, n1, n2)) }
             throw .mismatch
         }
-        if !stitched { ChaCha20.xor(&message, key: key, counter: 1, nonce: (n0, n1, n2)) }
+        if !stitched { Self.xorShort(&message, key: key, nonce: (n0, n1, n2)) }
+    }
+
+    /// A message under 512 bytes XORed with the keystream from block 1: up to 256 bytes in one four-block vector
+    /// pass, more through ``ChaCha20/xor(_:key:counter:nonce:)``.
+    @inline(__always)
+    static func xorShort(_ message: inout MutableRawSpan, key: InlineArray<8, UInt32>, nonce: (UInt32, UInt32, UInt32)) {
+        let count = message.byteCount
+        guard count > 0 else { return }
+        if count <= 256 {
+            let blocks = ChaCha20.blocks4(key: key, counter: 1, nonce: nonce)
+            ChaCha20.xorChunks(&message, from: 0, count: count, blocks, first: 0)
+        } else {
+            ChaCha20.xor(&message, key: key, counter: 1, nonce: nonce)
+        }
     }
 }
 
@@ -122,8 +161,11 @@ enum ChaCha20 {
     /// "expand 32-byte k".
     static var constants: (UInt32, UInt32, UInt32, UInt32) { (0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574) }
 
-    /// One 64-byte keystream block.
-    static func block(key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32)) -> InlineArray<64, UInt8> {
+    /// Block `counter`'s first 32 bytes as four little-endian words each (the Poly1305 key: r, then s), in scalar
+    /// code: four independent quarter rounds of one-cycle operations, a shorter chain than the vector pass's (an
+    /// empty message sealed in 0.183 µs with this, 0.295 with the key from a vector pass), and it overlaps a short
+    /// message's vector keystream.
+    static func keyBlock(key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32)) -> (SIMD4<UInt32>, SIMD4<UInt32>) {
         var state = InlineArray<16, UInt32>(repeating: 0)
         let c = constants
         state[0] = c.0; state[1] = c.1; state[2] = c.2; state[3] = c.3
@@ -143,15 +185,8 @@ enum ChaCha20 {
             quarter(0, 4, 8, 12); quarter(1, 5, 9, 13); quarter(2, 6, 10, 14); quarter(3, 7, 11, 15)
             quarter(0, 5, 10, 15); quarter(1, 6, 11, 12); quarter(2, 7, 8, 13); quarter(3, 4, 9, 14)
         }
-        var output = InlineArray<64, UInt8>(repeating: 0)
-        for index in 0..<16 {
-            let word = x[index] &+ state[index]
-            output[index &* 4] = UInt8(truncatingIfNeeded: word)
-            output[index &* 4 &+ 1] = UInt8(truncatingIfNeeded: word &>> 8)
-            output[index &* 4 &+ 2] = UInt8(truncatingIfNeeded: word &>> 16)
-            output[index &* 4 &+ 3] = UInt8(truncatingIfNeeded: word &>> 24)
-        }
-        return output
+        return (SIMD4(x[0] &+ state[0], x[1] &+ state[1], x[2] &+ state[2], x[3] &+ state[3]),
+                SIMD4(x[4] &+ state[4], x[5] &+ state[5], x[6] &+ state[6], x[7] &+ state[7]))
     }
 
     @inline(__always)
@@ -260,15 +295,10 @@ enum ChaCha20 {
             offset &+= 256
             blockCounter &+= 4
         }
-        while offset < count {
-            let keystream = block(key: key, counter: blockCounter, nonce: nonce)
-            let length = min(64, count &- offset)
-            for index in 0..<length {
-                let value = message.bytes.load(fromByteOffset: offset &+ index, as: UInt8.self) ^ keystream[index]
-                message.storeBytes(of: value, toByteOffset: offset &+ index, as: UInt8.self)
-            }
-            offset &+= length
-            blockCounter &+= 1
+        // The rest (under 256 bytes): four blocks in one vector pass.
+        if offset < count {
+            let blocks = blocks4(key: key, counter: blockCounter, nonce: nonce)
+            xorChunks(&message, from: offset, count: count &- offset, blocks, first: 0)
         }
     }
 
@@ -387,6 +417,90 @@ enum ChaCha20 {
         if sealing { mac.blocks(message.bytes.extracting(authenticated...)) }
     }
 
+    /// Four keystream blocks from `counter` on, in one pass across vector lanes: element 4b + q is block b's bytes
+    /// 16q…16q + 15, as little-endian words. Short messages' keystream and, with counter 0, the Poly1305 key with
+    /// the first three blocks (one block at a time in scalar code, a 64-byte seal ran five blocks' rounds serially).
+    @inline(__always)
+    static func blocks4(key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32)) -> InlineArray<16, SIMD4<UInt32>> {
+        let c = constants
+        let c0 = SIMD4(repeating: c.0), c1 = SIMD4(repeating: c.1), c2 = SIMD4(repeating: c.2), c3 = SIMD4(repeating: c.3)
+        let k0 = SIMD4(repeating: key[0]), k1 = SIMD4(repeating: key[1]), k2 = SIMD4(repeating: key[2]), k3 = SIMD4(repeating: key[3])
+        let k4 = SIMD4(repeating: key[4]), k5 = SIMD4(repeating: key[5]), k6 = SIMD4(repeating: key[6]), k7 = SIMD4(repeating: key[7])
+        let n0 = SIMD4(repeating: nonce.0), n1 = SIMD4(repeating: nonce.1), n2 = SIMD4(repeating: nonce.2)
+        let counters = SIMD4(repeating: counter) &+ SIMD4<UInt32>(0, 1, 2, 3)
+        var x0 = c0, x1 = c1, x2 = c2, x3 = c3
+        var x4 = k0, x5 = k1, x6 = k2, x7 = k3, x8 = k4, x9 = k5, x10 = k6, x11 = k7
+        var x12 = counters, x13 = n0, x14 = n1, x15 = n2
+        for _ in 0..<10 {
+            x0 &+= x4; x12 ^= x0; x12 = rotate(x12, 16); x8 &+= x12; x4 ^= x8; x4 = rotate(x4, 12)
+            x0 &+= x4; x12 ^= x0; x12 = rotate(x12, 8); x8 &+= x12; x4 ^= x8; x4 = rotate(x4, 7)
+            x1 &+= x5; x13 ^= x1; x13 = rotate(x13, 16); x9 &+= x13; x5 ^= x9; x5 = rotate(x5, 12)
+            x1 &+= x5; x13 ^= x1; x13 = rotate(x13, 8); x9 &+= x13; x5 ^= x9; x5 = rotate(x5, 7)
+            x2 &+= x6; x14 ^= x2; x14 = rotate(x14, 16); x10 &+= x14; x6 ^= x10; x6 = rotate(x6, 12)
+            x2 &+= x6; x14 ^= x2; x14 = rotate(x14, 8); x10 &+= x14; x6 ^= x10; x6 = rotate(x6, 7)
+            x3 &+= x7; x15 ^= x3; x15 = rotate(x15, 16); x11 &+= x15; x7 ^= x11; x7 = rotate(x7, 12)
+            x3 &+= x7; x15 ^= x3; x15 = rotate(x15, 8); x11 &+= x15; x7 ^= x11; x7 = rotate(x7, 7)
+            x0 &+= x5; x15 ^= x0; x15 = rotate(x15, 16); x10 &+= x15; x5 ^= x10; x5 = rotate(x5, 12)
+            x0 &+= x5; x15 ^= x0; x15 = rotate(x15, 8); x10 &+= x15; x5 ^= x10; x5 = rotate(x5, 7)
+            x1 &+= x6; x12 ^= x1; x12 = rotate(x12, 16); x11 &+= x12; x6 ^= x11; x6 = rotate(x6, 12)
+            x1 &+= x6; x12 ^= x1; x12 = rotate(x12, 8); x11 &+= x12; x6 ^= x11; x6 = rotate(x6, 7)
+            x2 &+= x7; x13 ^= x2; x13 = rotate(x13, 16); x8 &+= x13; x7 ^= x8; x7 = rotate(x7, 12)
+            x2 &+= x7; x13 ^= x2; x13 = rotate(x13, 8); x8 &+= x13; x7 ^= x8; x7 = rotate(x7, 7)
+            x3 &+= x4; x14 ^= x3; x14 = rotate(x14, 16); x9 &+= x14; x4 ^= x9; x4 = rotate(x4, 12)
+            x3 &+= x4; x14 ^= x3; x14 = rotate(x14, 8); x9 &+= x14; x4 ^= x9; x4 = rotate(x4, 7)
+        }
+        x0 &+= c0; x1 &+= c1; x2 &+= c2; x3 &+= c3
+        x4 &+= k0; x5 &+= k1; x6 &+= k2; x7 &+= k3; x8 &+= k4; x9 &+= k5; x10 &+= k6; x11 &+= k7
+        x12 &+= counters; x13 &+= n0; x14 &+= n1; x15 &+= n2
+        var blocks = InlineArray<16, SIMD4<UInt32>>(repeating: .zero)
+        place(&blocks, 0, x0, x1, x2, x3)
+        place(&blocks, 1, x4, x5, x6, x7)
+        place(&blocks, 2, x8, x9, x10, x11)
+        place(&blocks, 3, x12, x13, x14, x15)
+        return blocks
+    }
+
+    /// Transposes four words of the four blocks (lane b of `a`…`d` is block b's words 4q…4q + 3) into `blocks`'s
+    /// chunks q, 4 + q, 8 + q, 12 + q. A static function: as a nested one capturing `var blocks` it cost a
+    /// `swift_beginAccess` call on every message of 1–511 bytes.
+    @inline(__always)
+    static func place(
+        _ blocks: inout InlineArray<16, SIMD4<UInt32>>, _ q: Int, _ a: SIMD4<UInt32>, _ b: SIMD4<UInt32>, _ c: SIMD4<UInt32>,
+        _ d: SIMD4<UInt32>
+    ) {
+        let ab01 = SIMD4(a[0], b[0], a[1], b[1]), cd01 = SIMD4(c[0], d[0], c[1], d[1])
+        let ab23 = SIMD4(a[2], b[2], a[3], b[3]), cd23 = SIMD4(c[2], d[2], c[3], d[3])
+        blocks[q] = SIMD4(ab01[0], ab01[1], cd01[0], cd01[1])
+        blocks[4 &+ q] = SIMD4(ab01[2], ab01[3], cd01[2], cd01[3])
+        blocks[8 &+ q] = SIMD4(ab23[0], ab23[1], cd23[0], cd23[1])
+        blocks[12 &+ q] = SIMD4(ab23[2], ab23[3], cd23[2], cd23[3])
+    }
+
+    /// XORs `count` bytes of `message` from `offset` with the chunks of `blocks` from chunk `first` on (16 bytes
+    /// each; a last partial chunk byte by byte).
+    @inline(__always)
+    static func xorChunks(_ message: inout MutableRawSpan, from offset: Int, count: Int,
+                          _ blocks: borrowing InlineArray<16, SIMD4<UInt32>>, first: Int) {
+        var done = 0, chunk = first
+        while count &- done >= 16 {
+            let words = message.bytes.load(fromByteOffset: offset &+ done, as: SIMD4<UInt32>.self)
+            #if _endian(little)
+            message.storeBytes(of: words ^ blocks[chunk], toByteOffset: offset &+ done, as: SIMD4<UInt32>.self)
+            #else
+            message.storeBytes(of: words ^ blocks[chunk].byteSwapped, toByteOffset: offset &+ done, as: SIMD4<UInt32>.self)
+            #endif
+            done &+= 16
+            chunk &+= 1
+        }
+        if done < count {
+            let keystream = bitCast(blocks[chunk].littleEndianBytes, to: SIMD16<UInt8>.self)
+            for index in 0..<(count &- done) {
+                let byte = message.bytes.load(fromByteOffset: offset &+ done &+ index, as: UInt8.self) ^ keystream[index]
+                message.storeBytes(of: byte, toByteOffset: offset &+ done &+ index, as: UInt8.self)
+            }
+        }
+    }
+
     /// XORs four words of four blocks into `message`: `a`, `b`, `c`, `d` hold words w to w + 3, lane b for
     /// block b; block b's 16 bytes go at `offset + 64b`. (The eight-block loop calls it once per half.)
     @inline(__always)
@@ -422,12 +536,21 @@ enum ChaCha20 {
 
 extension SIMD4 where Scalar == UInt32 {
     var byteSwapped: Self { Self(self[0].byteSwapped, self[1].byteSwapped, self[2].byteSwapped, self[3].byteSwapped) }
+
+    /// The words in little-endian byte order (a keystream chunk's bytes in memory).
+    var littleEndianBytes: Self {
+        #if _endian(little)
+        self
+        #else
+        byteSwapped
+        #endif
+    }
 }
 
 /// Poly1305 (RFC 8439, 2.5) in radix 2^64, as OpenSSL's 64-bit code: h in two 64-bit limbs and a few bits
 /// more, so a block is four 64 × 64 → 128-bit products and two 64-bit ones. (44-bit limbs, poly1305-donna-64,
 /// took nine 128-bit products.)
-struct Poly1305 {
+package struct Poly1305 {
     /// r, clamped, and `s1` = r1 × 5/4: r1's low 2 bits are clamped to zero, so the products that pass 2^130
     /// fold back as r1 + r1 >> 2.
     var r0: UInt64, r1: UInt64, s1: UInt64
@@ -435,19 +558,21 @@ struct Poly1305 {
     var h0: UInt64 = 0, h1: UInt64 = 0, h2: UInt64 = 0
     var pad0: UInt64, pad1: UInt64
 
-    init(key: InlineArray<64, UInt8>) {
-        func word(_ offset: Int) -> UInt64 {
-            var value: UInt64 = 0
-            for index in 0..<8 {
-                value |= UInt64(key[offset &+ index]) &<< UInt64(8 &* index)
-            }
-            return value
-        }
-        r0 = word(0) & 0x0FFF_FFFC_0FFF_FFFF
-        r1 = word(8) & 0x0FFF_FFFC_0FFF_FFFC
+    /// The key from a ChaCha20 block's first 32 bytes as two 16-byte vectors of little-endian words: r, then s.
+    init(r: SIMD4<UInt32>, s: SIMD4<UInt32>) {
+        let rWords = bitCast(r.littleEndianBytes, to: SIMD2<UInt64>.self), sWords = bitCast(s.littleEndianBytes, to: SIMD2<UInt64>.self)
+        self.init(UInt64(littleEndian: rWords[0]), UInt64(littleEndian: rWords[1]), UInt64(littleEndian: sWords[0]),
+                  UInt64(littleEndian: sWords[1]))
+    }
+
+    /// From r's and s's words (native order).
+    @inline(__always)
+    init(_ rLow: UInt64, _ rHigh: UInt64, _ sLow: UInt64, _ sHigh: UInt64) {
+        r0 = rLow & 0x0FFF_FFFC_0FFF_FFFF
+        r1 = rHigh & 0x0FFF_FFFC_0FFF_FFFC
         s1 = r1 &+ (r1 &>> 2)
-        pad0 = word(16)
-        pad1 = word(24)
+        pad0 = sLow
+        pad1 = sHigh
     }
 
     /// Adds one 16-byte block, `t0` and `t1` its two little-endian halves, with 2^128 for its padding bit.
@@ -461,11 +586,13 @@ struct Poly1305 {
     static func absorb(
         _ t0: UInt64, _ t1: UInt64, into h0: inout UInt64, _ h1: inout UInt64, _ h2: inout UInt64, r0: UInt64, r1: UInt64, s1: UInt64
     ) {
-        // h += the block, with 2^128 for its padding bit.
-        let (a0, c0) = h0.addingReportingOverflow(t0)
-        let (a1, c1) = h1.addingReportingOverflow(t1)
-        let (b1, c2) = a1.addingReportingOverflow(c0 ? 1 : 0)
-        h2 &+= 1 &+ (c1 ? 1 : 0) &+ (c2 ? 1 : 0)
+        // h += the block, with 2^128 for its padding bit. Every carry here is a 128-bit sum's top word, never a Bool:
+        // `c ? 1 : 0` let LLVM turn carries of the secret-dependent accumulator into branches where this was inlined
+        // (`b.lo` after `adds` in `ChaCha20Poly1305.seal`, 2026-11-29 review).
+        let sum0 = UInt128(h0) &+ UInt128(t0)
+        let sum1 = UInt128(h1) &+ UInt128(t1) &+ (sum0 &>> 64)
+        let a0 = UInt64(truncatingIfNeeded: sum0), b1 = UInt64(truncatingIfNeeded: sum1)
+        h2 &+= 1 &+ UInt64(truncatingIfNeeded: sum1 &>> 64)
         // h × r, folding the products past 2^130 back (2^130 ≡ 5).
         let d0 = UInt128(a0) &* UInt128(r0) &+ UInt128(b1) &* UInt128(s1)
         let d1 = UInt128(a0) &* UInt128(r1) &+ UInt128(b1) &* UInt128(r0) &+ UInt128(h2 &* s1) &+ (d0 &>> 64)
@@ -473,41 +600,34 @@ struct Poly1305 {
         // Partial reduction: top × 2^128 = (top >> 2) × 2^130 + (top & 3) × 2^128, and 2^130 ≡ 5.
         let fold = (top &>> 2) &+ (top & ~3)
         h2 = top & 3
-        let (e0, c3) = UInt64(truncatingIfNeeded: d0).addingReportingOverflow(fold)
-        let (e1, c4) = UInt64(truncatingIfNeeded: d1).addingReportingOverflow(c3 ? 1 : 0)
-        h0 = e0
-        h1 = e1
-        h2 &+= c4 ? 1 : 0
+        let e0 = UInt128(UInt64(truncatingIfNeeded: d0)) &+ UInt128(fold)
+        let e1 = UInt128(UInt64(truncatingIfNeeded: d1)) &+ (e0 &>> 64)
+        h0 = UInt64(truncatingIfNeeded: e0)
+        h1 = UInt64(truncatingIfNeeded: e1)
+        h2 &+= UInt64(truncatingIfNeeded: e1 &>> 64)
     }
 
     /// Adds full 16-byte blocks of `data`, and a last partial block zero-padded (RFC 8439, 2.8).
-    @inline(__always)
+    ///
+    /// `@inline(always)`: with `@inline(__always)` the SIL inliner left three calls to it in `ChaCha20Poly1305.seal`
+    /// (the release object of 2026-11-28), a fixed cost on every short message.
+    @inline(always)
     mutating func blocks(_ data: RawSpan) {
         var offset = 0
         let count = data.byteCount
         var h0 = h0, h1 = h1, h2 = h2
         let r0 = r0, r1 = r1, s1 = s1
-        @inline(__always)
-        func process(_ t0: UInt64, _ t1: UInt64) { Self.absorb(t0, t1, into: &h0, &h1, &h2, r0: r0, r1: r1, s1: s1) }
         // The whole blocks as 16-byte elements, each read as two words by `bitCast`: no checks within an element, and no
         // stack copy (reading it through its `span` made one).
         let whole = data.chunks(of: InlineArray<16, UInt8>.self)
         for index in whole.indices {
             let words = bitCast(whole[index], to: InlineArray<2, UInt64>.self)
-            process(UInt64(littleEndian: words[0]), UInt64(littleEndian: words[1]))
+            Self.absorb(UInt64(littleEndian: words[0]), UInt64(littleEndian: words[1]), into: &h0, &h1, &h2, r0: r0, r1: r1, s1: s1)
         }
         offset = count & ~15
         if offset < count {
-            var block = InlineArray<16, UInt8>(repeating: 0)
-            for index in 0..<(count &- offset) {
-                block[index] = data.load(fromByteOffset: offset &+ index, as: UInt8.self)
-            }
-            var t0: UInt64 = 0, t1: UInt64 = 0
-            for index in 0..<8 {
-                t0 |= UInt64(block[index]) &<< UInt64(8 &* index)
-                t1 |= UInt64(block[8 &+ index]) &<< UInt64(8 &* index)
-            }
-            process(t0, t1)
+            let (t0, t1) = loadPaddedWords(data, at: offset, count: count &- offset)
+            Self.absorb(t0, t1, into: &h0, &h1, &h2, r0: r0, r1: r1, s1: s1)
         }
         self.h0 = h0
         self.h1 = h1
@@ -523,27 +643,26 @@ struct Poly1305 {
     }
 
     /// The MAC input's last block: the additional data's and the ciphertext's lengths.
+    @inline(__always)
     mutating func lengths(aad: Int, ciphertext: Int) {
         absorb(UInt64(aad), UInt64(ciphertext))
     }
 
     /// The tag: h reduced modulo 2^130 - 5, plus the pad, modulo 2^128.
+    @inline(__always)
     func tag() -> InlineArray<16, UInt8> {
         // h is below 2^130 + a little (h2 ≤ 4); h - p = h + 5 - 2^130: if that reaches 2^130, take it.
-        let (g0, c0) = h0.addingReportingOverflow(5)
-        let (g1, c1) = h1.addingReportingOverflow(c0 ? 1 : 0)
-        let g2 = h2 &+ (c1 ? 1 : 0)
+        // Carries as 128-bit sums' top words, as in `absorb` (no Bool for LLVM to branch on).
+        let g0 = UInt128(h0) &+ 5
+        let g1 = UInt128(h1) &+ (g0 &>> 64)
+        let g2 = h2 &+ UInt64(truncatingIfNeeded: g1 &>> 64)
         // All ones if g2 reached 4 (h ≥ p), else zero; selects without branching.
         let mask = 0 &- (g2 &>> 2)
-        let low = (h0 & ~mask) | (g0 & mask)
-        let high = (h1 & ~mask) | (g1 & mask)
-        let (sum0, overflow) = low.addingReportingOverflow(pad0)
-        let sum1 = high &+ pad1 &+ (overflow ? 1 : 0)
-        var tag = InlineArray<16, UInt8>(repeating: 0)
-        for index in 0..<8 {
-            tag[index] = UInt8(truncatingIfNeeded: sum0 &>> UInt64(8 &* index))
-            tag[8 &+ index] = UInt8(truncatingIfNeeded: sum1 &>> UInt64(8 &* index))
-        }
-        return tag
+        let low = (h0 & ~mask) | (UInt64(truncatingIfNeeded: g0) & mask)
+        let high = (h1 & ~mask) | (UInt64(truncatingIfNeeded: g1) & mask)
+        let sum = UInt128(low) &+ UInt128(pad0)
+        let sum0 = UInt64(truncatingIfNeeded: sum)
+        let sum1 = high &+ pad1 &+ UInt64(truncatingIfNeeded: sum &>> 64)
+        return bitCast(SIMD2(sum0.littleEndian, sum1.littleEndian), to: InlineArray<16, UInt8>.self)
     }
 }
