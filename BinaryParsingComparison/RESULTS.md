@@ -1,7 +1,8 @@
 # Bytes vs swift-binary-parsing
 
 `Bytes` (../Bytes) against Apple's [swift-binary-parsing](https://github.com/apple/swift-binary-parsing)
-0.0.4 (`BinaryParsing`, `ParserSpan`) on the same work. Two directions:
+(`BinaryParsing`, `ParserSpan`) at `main` (`b98530d`, 2026-11-19; the 0.0.4 tag with `BINARY_PARSING=0.0.4`) on
+the same work. Two directions:
 
 - Our parsers ported to `ParserSpan`: the zip central directory, integer runs, and an MQTT PUBLISH stream.
 - All six of its example parsers ported to `Bytes`: QOI, LZ4, ELF, PNG, PCAPNG, and BPList.
@@ -10,8 +11,55 @@ The example parsers are also measured as published (`Sources/Workloads/Example*.
 their types renamed). Every variant of a workload produces identical output (`swift test`): the LZ4
 decoders reproduce the original files, and the QOI decoders match the example's pixels.
 
-Medians from `swift package --disable-sandbox benchmark`, M3 Ultra, macOS 27.2, Swift 6.4.2. (The 2026-11-19 section
-below repeats every benchmark on an M1 Max and checks which of the speedups survive; the sections under it are M3 Ultra.)
+Medians from `swift package --disable-sandbox benchmark`, M3 Ultra, macOS 27.2.1, Swift 6.4.4 (2026-12-06; earlier sections
+name their own versions). The 2026-11-19 section repeats every benchmark on an M1 Max; the others are M3 Ultra.
+`COMPARISON.md` is the write-up for swift-binary-parsing's authors: results, causes in the machine code, and a patch.
+
+## 2026-12-06: Bytes at 3426f29 against `main`, 0.0.4, and a patched `main` (baselines `bpc-1206-v004`, `bpc-1206-main`, `bpc-1206-tuned3`)
+
+Every benchmark against three versions of swift-binary-parsing, on the M3 Ultra (macOS 27.2.1, Swift 6.4.4, Xcode
+27.3), Bytes at `3426f29`. `Package.swift` now pins `main` at `b98530d` by default; `BINARY_PARSING=0.0.4` selects the
+tag and `BINARY_PARSING=/abs/path` a local checkout. The full tables, the causes from the machine code, and twelve
+recommendations are in `COMPARISON.md` (also published as a doc); this section keeps the summary.
+
+**New benchmarks:**
+
+- "Zip directory, checked once: ParserSpan (_unchecked)": `_checkCount(minimum: 46)` and `_unchecked:` reads, what
+  swift-binary-parsing's unexposed `ParserMacro` generates, against Bytes' `@BinaryRecord`.
+- "UInt32 big-endian, into an array": Bytes `forEach` and append against `Array(parsing:count:)`.
+
+**Bytes against `main`** (`bpc-1206-main`, time and instructions, "×" = `ParserSpan` over Bytes):
+
+| Row | Bytes | `ParserSpan` | × time |
+|---|---|---|---:|
+| Zip, field by field | 9.9 µs, 285 K | 17 µs, 420 K | 1.72 |
+| Zip, sub-cursors | 7.4 µs, 199 K | 13 µs, 318 K | 1.75 |
+| Zip, checked once | 7.4 µs, 200 K | 15 µs, 300 K | 2.02 |
+| `UInt32` into an array | 76 µs, 2,365 K | 359 µs, 2,759 K | 4.72 |
+| 24-bit per value | 56 µs, 1,427 K | 159 µs, 4,461 K | 2.84 |
+| MQTT PUBLISH stream | 165 µs, 2,978 K | 253 µs, 4,078 K | 1.53 |
+
+The same-algorithm LZ4 and QOI rows tie (0.94–1.01× time). The examples as published are 1.2–2.2× slower than their
+Bytes ports (ELF `swift-help` 2.21×), QOI 4.7–61× and LZ4 50–69× (their output side).
+
+**0.0.4 → `main`** (#74, `&+=` in `consumeUnchecked`): zip field by field −9.1% instructions, −26% time; QOI −5.8%;
+MQTT −2.9%; LZ4 +1.9%/+2.8% (not traced); the rest within ±1%.
+
+**The patched `main`** (`Patches/swift-binary-parsing-tuned.patch`, 161 lines added, 34 removed; its 65 tests pass;
+the fork is in `~/Scratch/binary-parsing-comparison.noindex/tuned`): `_divide` and `sliceSpan` inlined without the
+redundant preconditions, `ParsingError`'s statics `@inlinable`, a one-load run-time-endianness read, odd widths from
+one 8-byte load, a word-at-a-time NUL scan, and `Array(parsing:count:)` written in place with the reservation capped.
+Against Bytes in the same run: zip 0.85–0.97× time (faster than Bytes), `UInt32` into an array 0.19× (14 µs), 24-bit
+1.75×, MQTT 1.10×, ELF `swift-help` 1.5×.
+
+- The in-place untyped-closure `Array(parsing:count:)` (run `bpc-1206-tuned2`, not kept) cost ELF `helloworld` 7,699
+  → 9,423 instructions: the untyped closure isn't inlined, and the in-place path adds a loop and an allocation call.
+  Only the typed-throws form writes in place.
+- `Array(parsing:count:)` on `main` crashes on a hostile count: a 14-byte input claiming 2^53 `UInt32`s dies in
+  `reserveCapacity` ("failed to allocate 36028797018964000 bytes").
+
+**For Bytes:** the patched `Array(parsing:count:)` is 5× faster than `forEach` and append. Bytes has no in-place bulk
+read into an array, and should get one (`LESSONS.md`, 2026-12-06).
 
 ## 2026-11-19: M1 Max against M3 Ultra (baselines `trk-final` → `m1max`)
 

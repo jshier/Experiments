@@ -1,5 +1,5 @@
 {
-  "originHash" : "98056e165f3df147163f3c3fe763dd384e6e2e47a748064ec33ba111f096be91",
+  "originHash" : "9c4fb7e139dff292d9fa224a18d2949a5b9931ef5b34fa1d4c656167ecf3bfb7",
   "pins" : [
     {
       "identity" : "benchmark",
@@ -51,8 +51,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-binary-parsing",
       "state" : {
-        "revision" : "8f0f56a795e36eff6d532b01e8e94f640e3443dd",
-        "version" : "0.0.4"
+        "revision" : "b98530d677cbc5e55fa07362e10ead062adc2ab0"
       }
     },
     {

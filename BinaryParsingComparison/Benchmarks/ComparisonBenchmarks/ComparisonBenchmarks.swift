@@ -104,6 +104,13 @@ let benchmarks: @Sendable () -> Void = {
             try blackHole(CentralDirectory.parseWithParserSpanRecords(directory.span.bytes))
         }
     }, setup: prepareDirectory)
+    // Each header's length checked once, its fields read with `_unchecked:` (swift-binary-parsing's public fast path).
+    Benchmark("Zip directory, checked once: ParserSpan (_unchecked)", closure: { benchmark in
+        let directory = directoryFixture.value
+        for _ in benchmark.scaledIterations {
+            try blackHole(CentralDirectory.parseWithParserSpanPrechecked(directory.span.bytes))
+        }
+    }, setup: prepareDirectory)
     // The records declared with `@BinaryRecord` and `@BitFields`; checked against the hand-written parser first.
     Benchmark("Zip directory, macro records: Bytes", closure: { benchmark in
         let directory = directoryFixture.value
@@ -131,6 +138,18 @@ let benchmarks: @Sendable () -> Void = {
         let integers = integersFixture.value
         for _ in benchmark.scaledIterations {
             try blackHole(Integers.sum32ParserSpan(integers.span.bytes))
+        }
+    }, setup: prepareIntegers)
+    Benchmark("UInt32 big-endian, into an array: Bytes (forEach)", closure: { benchmark in
+        let integers = integersFixture.value
+        for _ in benchmark.scaledIterations {
+            blackHole(Integers.array32BytesForEach(integers.span.bytes))
+        }
+    }, setup: prepareIntegers)
+    Benchmark("UInt32 big-endian, into an array: ParserSpan (Array(parsing:count:))", closure: { benchmark in
+        let integers = integersFixture.value
+        for _ in benchmark.scaledIterations {
+            try blackHole(Integers.array32ParserSpan(integers.span.bytes))
         }
     }, setup: prepareIntegers)
     Benchmark("24-bit big-endian, per value: Bytes", closure: { benchmark in

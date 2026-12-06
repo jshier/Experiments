@@ -27,6 +27,20 @@ struct MissingTestFile: Error, CustomStringConvertible {
         #expect(try CentralDirectory.parseWithBytesRecords(span) == expected)
         #expect(try CentralDirectory.parseWithParserSpan(span) == expected)
         #expect(try CentralDirectory.parseWithParserSpanRecords(span) == expected)
+        #expect(try CentralDirectory.parseWithParserSpanPrechecked(span) == expected)
+    }
+
+    /// The checked-once parser still rejects a cut-short header, a bad signature, and an extra field past its block.
+    @Test func centralDirectoryPrecheckedRejects() throws {
+        let entry = makeCentralDirectory(count: 1)
+        var badSignature = entry
+        badSignature[0] = 0
+        var longField = entry
+        longField[entry.count - 7] = 6 // The timestamp field's size, past the 9-byte extra block.
+        for bad in [Array(entry.prefix(45)), Array(entry.dropLast()), badSignature, longField] {
+            #expect(throws: (any Error).self) { _ = try CentralDirectory.parseWithParserSpanPrechecked(bad.span.bytes) }
+            #expect(throws: (any Error).self) { _ = try CentralDirectory.parseWithBytes(bad.span.bytes) }
+        }
     }
 
     @Test func mqttPublish() throws {
@@ -50,6 +64,10 @@ struct MissingTestFile: Error, CustomStringConvertible {
         let sum32 = try Integers.sum32Bytes(span)
         #expect(Integers.sum32BytesForEach(span) == sum32)
         #expect(try Integers.sum32ParserSpan(span) == sum32)
+        let array32 = Integers.array32BytesForEach(span)
+        #expect(array32.count == 3_000)
+        #expect(array32.reduce(0) { $0 &+ UInt64($1) } == sum32)
+        #expect(try Integers.array32ParserSpan(span) == array32)
         let sum24 = try Integers.sum24Bytes(span)
         #expect(Integers.sum24BytesForEach(span) == sum24)
         #expect(try Integers.sum24ParserSpan(span) == sum24)

@@ -47,6 +47,33 @@ public enum Integers {
         return sum
     }
 
+    // MARK: 32-bit, into an array
+
+    /// The big-endian `UInt32`s of `span` as an array, with `forEach`; a partial last value is ignored.
+    ///
+    /// - Parameter span: The bytes.
+    /// - Returns: The values.
+    public static func array32BytesForEach(_ span: RawSpan) -> [UInt32] {
+        var reader = AlignedBytesReader(span)
+        var values: [UInt32] = []
+        values.reserveCapacity(span.byteCount / 4)
+        reader.forEach(Byte4.self, .bigEndian) { values.append($0) }
+        return values
+    }
+
+    /// The big-endian `UInt32`s of `span` as an array, with `Array(parsing:count:parser:)`; a partial last value is
+    /// ignored.
+    ///
+    /// - Parameter span: The bytes.
+    /// - Returns: The values.
+    /// - Throws: Never in practice: the count is of values known to remain.
+    public static func array32ParserSpan(_ span: RawSpan) throws(ParsingError) -> [UInt32] {
+        var input = ParserSpan(span)
+        return try [UInt32](parsing: &input, count: span.byteCount / 4) { (input) throws(ParsingError) in
+            try UInt32(parsingBigEndian: &input)
+        }
+    }
+
     // MARK: 24-bit
 
     /// Sums the big-endian 24-bit integers of `span`, one `read` each; a partial last value is ignored.

@@ -220,4 +220,52 @@ public enum CentralDirectory {
         }
         return fields.checksum
     }
+
+    /// Parses a central directory with `ParserSpan`, checking each fixed 46-byte header's length once and then reading
+    /// its fields unchecked: the code swift-binary-parsing's (unexposed) parser macro generates, and its
+    /// `OptimizationTests` write by hand, with the public `_checkCount(minimum:)` and `_unchecked:` initializers.
+    ///
+    /// - Parameter span: The directory.
+    /// - Returns: The sum of the fields read, as ``parseWithBytes(_:)``.
+    /// - Throws: As ``parseWithParserSpan(_:)``.
+    public static func parseWithParserSpanPrechecked(_ span: RawSpan) throws -> UInt64 {
+        var input = ParserSpan(span)
+        var fields = Fields()
+        while !input.isEmpty {
+            try input._checkCount(minimum: 46)
+            // Safe: the check above covers the 46 bytes these reads (and the two skips) consume.
+            guard unsafe UInt32(_unchecked: (), parsingLittleEndian: &input) == 0x0201_4B50 else { throw BadSignature() }
+            unsafe fields.add(UInt16(_unchecked: (), parsingLittleEndian: &input)) // made by
+            try input.seek(toRelativeOffset: 2)
+            unsafe fields.add(UInt16(_unchecked: (), parsingLittleEndian: &input)) // flags
+            unsafe fields.add(UInt16(_unchecked: (), parsingLittleEndian: &input)) // method
+            unsafe fields.add(UInt16(_unchecked: (), parsingLittleEndian: &input)) // time
+            unsafe fields.add(UInt16(_unchecked: (), parsingLittleEndian: &input)) // date
+            unsafe fields.add(UInt32(_unchecked: (), parsingLittleEndian: &input)) // CRC
+            unsafe fields.add(UInt32(_unchecked: (), parsingLittleEndian: &input)) // compressed
+            unsafe fields.add(UInt32(_unchecked: (), parsingLittleEndian: &input)) // uncompressed
+            let nameLength = unsafe Int(UInt16(_unchecked: (), parsingLittleEndian: &input))
+            let extraLength = unsafe Int(UInt16(_unchecked: (), parsingLittleEndian: &input))
+            let commentLength = unsafe Int(UInt16(_unchecked: (), parsingLittleEndian: &input))
+            try input.seek(toRelativeOffset: 4)
+            unsafe fields.add(UInt32(_unchecked: (), parsingLittleEndian: &input)) // external attributes
+            unsafe fields.add(UInt32(_unchecked: (), parsingLittleEndian: &input)) // local header offset
+            try fields.add(input.sliceSpan(byteCount: nameLength).count)
+            var extra = try input.sliceSpan(byteCount: extraLength)
+            try input.seek(toRelativeOffset: commentLength)
+            while extra.count >= 4 {
+                // Safe: the loop's condition covers these 4 bytes.
+                let id = unsafe UInt16(_unchecked: (), parsingLittleEndian: &extra)
+                let size = unsafe Int(UInt16(_unchecked: (), parsingLittleEndian: &extra))
+                var field = try extra.sliceSpan(byteCount: size)
+                if id == 0x5455, size >= 5 {
+                    // Safe: `size >= 5` covers the flags byte and the 4-byte time.
+                    if unsafe UInt8(_unchecked: (), parsing: &field) & 1 != 0 {
+                        unsafe fields.add(Int32(_unchecked: (), parsingLittleEndian: &field))
+                    }
+                }
+            }
+        }
+        return fields.checksum
+    }
 }

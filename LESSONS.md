@@ -14,7 +14,9 @@ Where to look:
   crypto", "The 2026-11-18 pass", "Every zip method in Swift", "Making decoders…", "The record macros' expansions"
   (forced inlining and its callers, `~Escapable` records, generated names), "Signing, constant time by counts, and
   partial specialization" (a generic parameter left free unspecializes the rest), "A benchmark pass on the M3 Ultra…"
-  (`@export(implementation)` against `@inlinable`, default CMO, LTO, a stale inlined body in debug test builds).
+  (`@export(implementation)` against `@inlinable`, default CMO, LTO, a stale inlined body in debug test builds). Why
+  another library's reads don't inline (non-inlinable error constants, `@usableFromInline` generics, counted append
+  loops): "Bytes against swift-binary-parsing `main`…".
 - Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization"; a borrow
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
@@ -2166,3 +2168,37 @@ NativeAEA/RESULTS.md, 2026-12-05 (later still). Every `decmpfs` codec is in Byte
   assesses as "source=Notarized Developer ID" (`spctl -a -vv -t exec`).
 - **notarytool's keychain profiles are invisible to `security find-generic-password`** (the data-protection keychain).
   Prove a profile with `xcrun notarytool history --keychain-profile NAME`: it authenticates and uploads nothing.
+
+## Bytes against swift-binary-parsing `main`: why a library's reads don't inline (2026-12-06)
+
+`BinaryParsingComparison/RESULTS.md` (2026-12-06) and `COMPARISON.md` (the write-up, with the patch in
+`BinaryParsingComparison/Patches/`).
+
+- **A counted append loop with a throwing call inside runs at store-to-load forwarding speed**: `for _ in 0..<count
+  { try a.append(read()) }` stores the array's new count and reloads it from the header next iteration (7.3 cycles
+  per `UInt32`, 343 µs for 196,608 values). `while input.count >= 4` with the same append took 76 µs (the count stays
+  in a register), and `Array(unsafeUninitializedCapacity:)` with an index 12.8 µs (27×). A local array instead of
+  `self.append` in an initializer changed nothing. Building an array from a throwing read: write in place, bounded by
+  what the input can hold.
+- **In place isn't free behind an untyped closure**: the untyped-`rethrows` form isn't inlined, so the second loop
+  and the allocation call cost ELF's small tables 5–22%. Write in place where the closure inlines (typed throws).
+- **`@usableFromInline` without `@inlinable` on a generic means clients call the unspecialized copy** (309
+  instructions through witness tables for a two-guard divide). Check a library's hot internals with `Tools/calls`
+  for `unspecialized` or plain generic callees.
+- **An out-of-line getter on a throw path blocks inlining of the success path**: a public non-`@inlinable` `static
+  var` used as an error constant is a call at every throw site, and with typed throws' availability check
+  (`_stdlib_isOSVersionAtLeast…`) and `swift_willThrowTypedImpl` it pushed a 3-line slice past the inliner (44–48
+  instructions). Making the constants `@inlinable` and dropping preconditions the guard had proven cut the zip parser
+  34–54% in instructions.
+- **An error that carries its location makes every throw site its own block** (no merging, more register pressure:
+  the cursor spilled in the loop). A one-byte error enum merges them; the location can come from the cursor, since a
+  throwing read consumes nothing.
+- **Run-time byte order as `cond ? readBig() : readLittle()`** inlines two whole reads with their checks; one check,
+  one load, and a select between `bigEndian`/`littleEndian` inlines.
+- **Odd widths**: an 8-byte load at the value's start (or ending at its end, near the buffer's end) and a shift
+  replaces a byte fold (4,461 K → 2,886 K instructions for 24-bit), but the run-time choice of position keeps the
+  loop scalar; a literal width's overlapping loads inside the value (Bytes' `Byte3`) have no branch and vectorize.
+- **Bytes lacks an in-place bulk read into an array**: the patched `Array(parsing:count:)` is 5× faster than Bytes'
+  `forEach` and append (14 µs against 76 µs). Candidate API.
+- **Reserving from an untrusted count**: `reserveCapacity(count)` before reading crashed on a claim of 2^53 elements
+  (a 14-byte input) and reserved 4 TB on 2^40. Cap reservations at what the input can hold (AGENTS.md's hostile sizes).

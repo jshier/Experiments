@@ -1,0 +1,360 @@
+diff --git a/Sources/BinaryParsing/Parser Types/ParserSpan.swift b/Sources/BinaryParsing/Parser Types/ParserSpan.swift
+index 07080d2..97f1f91 100644
+--- a/Sources/BinaryParsing/Parser Types/ParserSpan.swift	
++++ b/Sources/BinaryParsing/Parser Types/ParserSpan.swift	
+@@ -156,7 +156,8 @@ extension ParserSpan {
+ 
+ extension ParserSpan {
+   @_lifetime(copy self)
+-  @usableFromInline
++  @inlinable
++  @inline(__always)
+   internal mutating func _divide(
+     atByteOffset count: some FixedWidthInteger
+   ) throws(ParsingError) -> ParserSpan {
+@@ -166,7 +167,83 @@ extension ParserSpan {
+     guard self.count >= count else {
+       throw ParsingError(status: .insufficientData, location: startPosition)
+     }
+-    return divide(atOffset: count)
++    return _divideUnchecked(atOffset: count)
++  }
++
++  /// Consumes the next `byteCount` bytes (1 through 8, known to remain) as an
++  /// unsigned value in the given byte order: one 8-byte load where the
++  /// underlying memory has 8 bytes from here (or 8 bytes ending at the value),
++  /// then a shift or a mask, in place of a loop over the bytes.
++  @unsafe
++  @inlinable
++  @inline(__always)
++  mutating func _consumeUnsignedBytes(_ byteCount: Int, bigEndian: Bool) -> UInt64 {
++    let start = _lowerBound
++    _lowerBound &+= byteCount
++    let unused = UInt64(64 &- 8 &* byteCount)
++    if _bytes.byteCount &- start >= 8 {
++      // The value is the word's first `byteCount` bytes.
++      let word = unsafe _bytes.unsafeLoadUnaligned(
++        fromUncheckedByteOffset: start, as: UInt64.self)
++      return bigEndian
++        ? word.bigEndian &>> unused
++        : (word.littleEndian &<< unused) &>> unused
++    }
++    if _lowerBound >= 8 {
++      // Near the end of the memory: the value is the word's last bytes.
++      let word = unsafe _bytes.unsafeLoadUnaligned(
++        fromUncheckedByteOffset: _lowerBound &- 8, as: UInt64.self)
++      return bigEndian
++        ? (word.bigEndian &<< unused) &>> unused
++        : word.littleEndian &>> unused
++    }
++    // Fewer than 8 bytes in all: a byte at a time.
++    var value: UInt64 = 0
++    for offset in 0..<byteCount {
++      let byte = UInt64(unsafe _bytes.unsafeLoad(
++        fromUncheckedByteOffset: start &+ offset, as: UInt8.self))
++      value |= bigEndian
++        ? byte &<< UInt64(8 &* (byteCount &- 1 &- offset))
++        : byte &<< UInt64(8 &* offset)
++    }
++    return value
++  }
++
++  /// The offset from the start of this span of its first zero byte, or `nil`:
++  /// 8 bytes a step (the classic has-zero-byte test; its lowest flagged byte
++  /// is the first zero), then a byte at a time.
++  @inlinable
++  func _firstZeroByteOffset() -> Int? {
++    var offset = _lowerBound
++    while _upperBound &- offset >= 8 {
++      let word = unsafe _bytes.unsafeLoadUnaligned(
++        fromUncheckedByteOffset: offset, as: UInt64.self
++      ).littleEndian
++      let zeros = (word &- 0x0101_0101_0101_0101) & ~word & 0x8080_8080_8080_8080
++      if zeros != 0 {
++        return (offset &- _lowerBound) &+ (zeros.trailingZeroBitCount &>> 3)
++      }
++      offset &+= 8
++    }
++    while offset < _upperBound {
++      if unsafe _bytes.unsafeLoad(fromUncheckedByteOffset: offset, as: UInt8.self) == 0 {
++        return offset &- _lowerBound
++      }
++      offset &+= 1
++    }
++    return nil
++  }
++
++  /// Divides the buffer at `offset`, known to be in `0...count`: the
++  /// preconditions of `divide(at:)`, which the callers' checks have proven.
++  @_lifetime(copy self)
++  @inlinable
++  @inline(__always)
++  internal mutating func _divideUnchecked(atOffset offset: Int) -> ParserSpan {
++    var result = ParserSpan(copying: self)
++    result._upperBound = _lowerBound &+ offset
++    self._lowerBound = result._upperBound
++    return result
+   }
+ }
+ 
+diff --git a/Sources/BinaryParsing/Parser Types/ParsingError.swift b/Sources/BinaryParsing/Parser Types/ParsingError.swift
+index a39bb2b..3684fe2 100644
+--- a/Sources/BinaryParsing/Parser Types/ParsingError.swift	
++++ b/Sources/BinaryParsing/Parser Types/ParsingError.swift	
+@@ -13,24 +13,34 @@
+ public struct ParsingError: Error {
+   /// The different kinds of parsing errors.
+   public struct Status: Equatable, Sendable {
+-    enum RawValue {
++    @usableFromInline
++    enum RawValue: Sendable {
+       case insufficientData
+       case invalidValue
+       case userError
+     }
+ 
++    @usableFromInline
+     var rawValue: RawValue
+ 
++    @inlinable
++    init(rawValue: RawValue) {
++      self.rawValue = rawValue
++    }
++
+     /// Parsing failed due to insufficient data.
++    @inlinable
+     public static var insufficientData: Self {
+       .init(rawValue: .insufficientData)
+     }
+     /// Parsing failed due to an invalid parsed value (for example, due to
+     /// overflow) or an invalid parameter passed to a parsing function.
++    @inlinable
+     public static var invalidValue: Self {
+       .init(rawValue: .invalidValue)
+     }
+     /// Parsing failed for another reason, as described by the user error.
++    @inlinable
+     public static var userError: Self {
+       .init(rawValue: .userError)
+     }
+@@ -41,6 +51,7 @@ public struct ParsingError: Error {
+ 
+   /// The index of the first byte that caused the error, or `-1` if the error
+   /// did not occur while parsing.
++  @usableFromInline
+   var _location: Int
+ 
+   /// The index of the first byte that caused the error, or `nil` if the error
+@@ -65,13 +76,13 @@ public struct ParsingError: Error {
+   }
+   #endif
+ 
+-  @usableFromInline
++  @inlinable
+   init(status: Status, location: Int) {
+     self.status = status
+     self._location = location
+   }
+ 
+-  @usableFromInline
++  @inlinable
+   init(statusOnly status: Status) {
+     self.status = status
+     self._location = -1
+diff --git a/Sources/BinaryParsing/Parser Types/Seeking.swift b/Sources/BinaryParsing/Parser Types/Seeking.swift
+index 6e94348..c8c6562 100644
+--- a/Sources/BinaryParsing/Parser Types/Seeking.swift	
++++ b/Sources/BinaryParsing/Parser Types/Seeking.swift	
+@@ -217,7 +217,7 @@ extension ParserSpan {
+     else {
+       throw ParsingError(status: .invalidValue, location: startPosition)
+     }
+-    self._lowerBound += offset
++    self._lowerBound &+= offset
+   }
+ 
+   /// Updates this parser span by moving the start position to the specified
+diff --git a/Sources/BinaryParsing/Parser Types/Slicing.swift b/Sources/BinaryParsing/Parser Types/Slicing.swift
+index b97d81c..3aea95f 100644
+--- a/Sources/BinaryParsing/Parser Types/Slicing.swift	
++++ b/Sources/BinaryParsing/Parser Types/Slicing.swift	
+@@ -29,17 +29,12 @@ extension ParserSpan {
+   ///   `Int`, if it's negative, or if there aren't enough bytes in the
+   ///   original span.
+   @inlinable
++  @inline(__always)
+   @_lifetime(copy self)
+   public mutating func sliceSpan(byteCount: some FixedWidthInteger)
+     throws(ParsingError) -> ParserSpan
+   {
+-    guard let byteCount = Int(exactly: byteCount), byteCount >= 0 else {
+-      throw ParsingError(status: .invalidValue, location: startPosition)
+-    }
+-    guard count >= byteCount else {
+-      throw ParsingError(status: .insufficientData, location: startPosition)
+-    }
+-    return divide(atOffset: byteCount)
++    try _divide(atByteOffset: byteCount)
+   }
+ 
+   /// Returns a new parser span covering the specified number of bytes
+diff --git a/Sources/BinaryParsing/Parsers/Array.swift b/Sources/BinaryParsing/Parsers/Array.swift
+index 8aac8ed..4f35aae 100644
+--- a/Sources/BinaryParsing/Parsers/Array.swift
++++ b/Sources/BinaryParsing/Parsers/Array.swift
+@@ -80,13 +80,18 @@ extension Array {
+     guard let count = Int(exactly: count), count >= 0 else {
+       throw ParsingError(statusOnly: .invalidValue)
+     }
+-    self = []
+-    self.reserveCapacity(count)
++    // The reservation capped by the bytes left, so a hostile count can't
++    // reserve gigabytes. (Writing in place, as the typed-throws form below
++    // does, cost ELF's small header tables 5-20%: this untyped closure isn't
++    // inlined, and the in-place path adds a second loop and an allocation.)
++    var result: [Element] = []
++    result.reserveCapacity(Swift.min(count, input.count))
+     // This doesn't throw (e.g. on empty) because `parser` can produce valid
+     // values no matter the state of `input`.
+     for _ in 0..<count {
+-      try self.append(parser(&input))
++      try result.append(parser(&input))
+     }
++    self = result
+   }
+   #endif
+ 
+@@ -124,13 +129,30 @@ extension Array {
+     guard count >= 0 else {
+       throw ParsingError(statusOnly: .invalidValue)
+     }
+-    self = []
+-    self.reserveCapacity(count)
++    if count <= input.count {
++      // Written in place: `append` in a counted loop reloaded the array's
++      // count from memory after each store (about 27x slower for `UInt32`s).
++      // Only when the count is no more than the bytes left, so a hostile
++      // count can't allocate more than the input's size in elements.
++      // Safe: `initialized` counts only elements already written, below
++      // `count`, the capacity.
++      self = try unsafe Array(unsafeUninitializedCapacity: count) {
++        (buffer, initialized) throws(ParsingError) in
++        for index in 0..<count {
++          unsafe buffer.initializeElement(at: index, to: try parser(&input))
++          initialized = index &+ 1
++        }
++      }
++      return
++    }
++    var result: [Element] = []
++    result.reserveCapacity(input.count)
+     // This doesn't throw (e.g. on empty) because `parser` can produce valid
+     // values no matter the state of `input`.
+     for _ in 0..<count {
+-      try self.append(parser(&input))
++      try result.append(parser(&input))
+     }
++    self = result
+   }
+ 
+   /// Creates a new array by parsing elements from the given parser span until empty,
+@@ -161,9 +183,10 @@ extension Array {
+     parsingAll input: inout ParserSpan,
+     parser: (inout ParserSpan) throws(E) -> Element
+   ) throws(E) {
+-    self = []
++    var result: [Element] = []
+     while !input.isEmpty {
+-      try self.append(parser(&input))
++      try result.append(parser(&input))
+     }
++    self = result
+   }
+ }
+diff --git a/Sources/BinaryParsing/Parsers/Integer.swift b/Sources/BinaryParsing/Parsers/Integer.swift
+index 42cbd76..124ce10 100644
+--- a/Sources/BinaryParsing/Parsers/Integer.swift
++++ b/Sources/BinaryParsing/Parsers/Integer.swift
+@@ -75,6 +75,15 @@ extension FixedWidthInteger where Self: BitwiseCopyable {
+   ) {
+     assert(MemoryLayout<Self>.size > byteCount)
+ 
++    if MemoryLayout<Self>.size <= 8 {
++      // The value from one load, sign-extended from its top bit.
++      let value = unsafe input._consumeUnsignedBytes(
++        byteCount, bigEndian: endianness.isBigEndian)
++      let unused = UInt64(64 &- 8 &* byteCount)
++      self = Self(truncatingIfNeeded: Int64(bitPattern: value &<< unused) &>> unused)
++      return
++    }
++
+     let buffer = input.divide(atOffset: byteCount)
+     let loadedResult = unsafe buffer.withUnsafeBytes { bytes in
+       unsafe bytes.reduce(0) { result, byte in result << 8 | Self(byte) }
+@@ -111,6 +120,11 @@ extension FixedWidthInteger where Self: BitwiseCopyable {
+     byteCount: Int
+   ) {
+     assert(MemoryLayout<Self>.size > byteCount)
++    if MemoryLayout<Self>.size <= 8 {
++      self = Self(truncatingIfNeeded: unsafe input._consumeUnsignedBytes(
++        byteCount, bigEndian: endianness.isBigEndian))
++      return
++    }
+     let buffer = input.divide(atOffset: byteCount)
+     let loadedResult = unsafe buffer.withUnsafeBytes { bytes in
+       unsafe bytes.reduce(0) { result, byte in result << 8 | Self(byte) }
+@@ -330,13 +344,15 @@ extension MultiByteInteger {
+   /// - Throws: A `ParsingError` if `input` does not have enough bytes to store
+   ///   this integer type.
+   @inlinable
++  @inline(__always)
+   public init(parsing input: inout ParserSpan, endianness: Endianness)
+     throws(ParsingError)
+   {
+-    self =
+-      try endianness.isBigEndian
+-      ? Self(_parsingBigEndian: &input)
+-      : Self(_parsingLittleEndian: &input)
++    // One check and one load whichever the order; the order picks a byte swap
++    // (a select), not a second copy of the read.
++    try input._checkCount(minimum: MemoryLayout<Self>.size)
++    let raw = unsafe input.consumeUnchecked(type: Self.self)
++    self = endianness.isBigEndian ? raw.bigEndian : raw.littleEndian
+   }
+ }
+ 
+@@ -604,15 +620,13 @@ extension FixedWidthInteger where Self: BitwiseCopyable {
+   ///   `storageType`, or if converting the parsed value to this integer type
+   ///   overflows.
+   @inlinable
++  @inline(__always)
+   public init<T: MultiByteInteger>(
+     parsing input: inout ParserSpan,
+     storedAs storageType: T.Type,
+     endianness: Endianness
+   ) throws(ParsingError) {
+-    let result =
+-      try endianness.isBigEndian
+-      ? T(_parsingBigEndian: &input)
+-      : T(_parsingLittleEndian: &input)
++    let result = try T(parsing: &input, endianness: endianness)
+     self = try Self(_throwing: result)
+   }
+ 
+diff --git a/Sources/BinaryParsing/Parsers/String.swift b/Sources/BinaryParsing/Parsers/String.swift
+index 28aae71..707d1d8 100644
+--- a/Sources/BinaryParsing/Parsers/String.swift
++++ b/Sources/BinaryParsing/Parsers/String.swift
+@@ -17,11 +17,7 @@ extension String {
+   @inlinable
+   public init(parsingNulTerminated input: inout ParserSpan) throws(ParsingError)
+   {
+-    guard
+-      let nulOffset = unsafe input.withUnsafeBytes({ buffer in
+-        unsafe buffer.firstIndex(of: 0)
+-      })
+-    else {
++    guard let nulOffset = input._firstZeroByteOffset() else {
+       throw ParsingError(status: .invalidValue, location: input.startPosition)
+     }
+     try self.init(parsingUTF8: &input, count: nulOffset)
