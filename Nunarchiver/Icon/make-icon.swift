@@ -1,22 +1,30 @@
 // Draws Nunarchiver's app icon: a disk drive with flames behind it, on a macOS icon tile.
 //
-//   swift Icon/make-icon.swift Nunarchiver/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+//   mise run icons    (from Nunarchiver/: both icons, in their appiconsets; `mise run --force icons` when up to date)
 //
-// One 1024×1024 PNG (the asset catalog's single-size macOS icon). Everything is drawn here with CoreGraphics:
-// no assets. The tile is macOS's icon shape: 824×824 centered in the canvas, corner radius 185, with a soft shadow.
-// Coordinates are in the 1024 canvas, y up.
+//   swift Icon/make-icon.swift [--debug] OUTPUT.png
+//
+// One 1024×1024 PNG (the asset catalog's single-size macOS icon). Everything is drawn here with CoreGraphics and
+// CoreText: no assets. The tile is macOS's icon shape: 824×824 centered in the canvas, corner radius 185, with a soft
+// shadow. Coordinates are in the 1024 canvas, y up. `--debug` draws the Debug build's icon (`AppIcon-Debug`, "Nunarchiver
+// Debug"): the same icon with a construction-tape sash reading DEBUG across its top-right corner, so the two builds
+// are told apart in the Dock, the Finder, and Open With.
 
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-guard CommandLine.arguments.count == 2 else {
-    FileHandle.standardError.write(Data("usage: swift make-icon.swift OUTPUT.png\n".utf8))
+var arguments = Array(CommandLine.arguments.dropFirst())
+let isDebug = arguments.first == "--debug"
+if isDebug { arguments.removeFirst() }
+guard arguments.count == 1, !arguments[0].hasPrefix("-") else {
+    FileHandle.standardError.write(Data("usage: swift make-icon.swift [--debug] OUTPUT.png\n".utf8))
     exit(2)
 }
 
-let output = URL(fileURLWithPath: CommandLine.arguments[1])
+let output = URL(fileURLWithPath: arguments[0])
 let canvas = 1024
 let space = CGColorSpace(name: CGColorSpace.sRGB)!
 guard let context = CGContext(
@@ -196,6 +204,79 @@ fill(
 )
 
 context.restoreGState()
+
+// MARK: Debug sash
+
+// Construction tape across the top-right corner: a yellow band edged with black-and-yellow hazard stripes, DEBUG
+// in heavy black type along it, under a shadow so it reads as lying on the tile.
+if isDebug {
+    let center = CGPoint(x: 776, y: 776)
+    let thickness: CGFloat = 156
+    let edge: CGFloat = 26
+    let length: CGFloat = 900
+
+    context.saveGState()
+    context.addPath(tile)
+    context.clip()
+    // The band's own coordinates: x along it (upper left to lower right), y across it, the origin at its center.
+    context.translateBy(x: center.x, y: center.y)
+    context.rotate(by: -.pi / 4)
+
+    let bandRect = CGRect(x: -length / 2, y: -thickness / 2, width: length, height: thickness)
+    context.saveGState()
+    context.setShadow(offset: CGSize(width: 0, height: -8), blur: 24, color: color(0x000000, 0.5))
+    context.setFillColor(color(0xFFC21A))
+    context.fill(bandRect)
+    context.restoreGState()
+    fill(
+        CGPath(rect: bandRect, transform: nil), [color(0xF2A900), color(0xFFD23A), color(0xFFE066)],
+        locations: [0, 0.5, 1], from: CGPoint(x: 0, y: bandRect.minY), to: CGPoint(x: 0, y: bandRect.maxY)
+    )
+
+    // Hazard stripes along both edges: black parallelograms leaning 45°, 28 wide every 56.
+    for y in [bandRect.minY, bandRect.maxY - edge] {
+        let strip = CGRect(x: bandRect.minX, y: y, width: length, height: edge)
+        context.saveGState()
+        context.clip(to: strip)
+        context.setFillColor(color(0x1A1A1A))
+        var x = strip.minX - edge
+        while x < strip.maxX {
+            let stripe = CGMutablePath()
+            stripe.move(to: CGPoint(x: x, y: strip.minY))
+            stripe.addLine(to: CGPoint(x: x + 28, y: strip.minY))
+            stripe.addLine(to: CGPoint(x: x + 28 + edge, y: strip.maxY))
+            stripe.addLine(to: CGPoint(x: x + edge, y: strip.maxY))
+            stripe.closeSubpath()
+            context.addPath(stripe)
+            x += 56
+        }
+        context.fillPath()
+        context.restoreGState()
+    }
+
+    // DEBUG, centered in the yellow between the stripes.
+    let font = CTFontCreateUIFontForLanguage(.emphasizedSystem, 74, nil)!
+    let heavy = CTFontCreateCopyWithAttributes(
+        font, 74, nil,
+        CTFontDescriptorCreateWithAttributes(
+            [kCTFontTraitsAttribute: [kCTFontWeightTrait: 0.62]] as CFDictionary
+        )
+    )
+    let text = NSAttributedString(
+        string: "DEBUG",
+        attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): heavy,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color(0x1A1A1A),
+            NSAttributedString.Key(kCTKernAttributeName as String): 6,
+        ]
+    )
+    let line = CTLineCreateWithAttributedString(text)
+    let bounds = CTLineGetImageBounds(line, context)
+    context.textMatrix = .identity
+    context.textPosition = CGPoint(x: -bounds.midX, y: -bounds.midY)
+    CTLineDraw(line, context)
+    context.restoreGState()
+}
 
 // A hairline of light inside the tile's top edge.
 context.saveGState()

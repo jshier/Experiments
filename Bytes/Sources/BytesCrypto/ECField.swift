@@ -37,10 +37,27 @@ func addWithCarry(_ a: UInt64, _ b: UInt64, _ carry: UInt64) -> (sum: UInt64, ca
 }
 
 /// a − b − borrow, and the borrow out (0 or 1).
+///
+/// Two `subtractingReportingOverflow`s, which become one `sbcs` in a chain, as `P256Field.sbb`: the borrow through
+/// a UInt128's bit 127 compiled to five instructions a limb (`subs`, `ngc`, `adds`, `adc`, `asr`; LESSONS.md,
+/// 2026-11-28), and P-384's field and RSA's arithmetic still took it (P-384 ECDH −11% instructions).
 @inline(__always)
 func subtractWithBorrow(_ a: UInt64, _ b: UInt64, _ borrow: UInt64) -> (difference: UInt64, borrow: UInt64) {
-    let difference = UInt128(a) &- UInt128(b) &- UInt128(borrow)
-    return (UInt64(truncatingIfNeeded: difference), UInt64(truncatingIfNeeded: difference &>> 64) & 1)
+    let (first, under1) = a.subtractingReportingOverflow(b)
+    let (second, under2) = first.subtractingReportingOverflow(borrow)
+    return (second, UInt64(under1 ? 1 : 0) | UInt64(under2 ? 1 : 0))
+}
+
+/// The borrow out (0 or 1) of a − b − borrow, for comparisons that keep only the borrow.
+///
+/// Through a UInt128's bit 64, not `subtractWithBorrow`'s overflow flags: with the differences unused, LLVM turned
+/// that form's chain into a limb-by-limb comparison with an early `b.lo` (`Residue.init(canonicalWords:)` on P-256's
+/// and P-384's order, which sees RFC 6979's nonce candidates and imported private keys: a branch on a secret; review
+/// 2026-12-05). Bit 127, the same value, still left one on P-384's order, whose top three limbs are all ones. This
+/// form keeps one test of the final borrow; `CryptoComparison/codegen-check` asserts it (`nobranch`).
+@inline(__always)
+func borrowOut(_ a: UInt64, _ b: UInt64, _ borrow: UInt64) -> UInt64 {
+    UInt64(truncatingIfNeeded: (UInt128(a) &- UInt128(b) &- UInt128(borrow)) &>> 64) & 1
 }
 
 /// All ones if `value` is zero, else zero, without a branch.
@@ -154,14 +171,17 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
     /// t + top·R − m if that isn't negative, else t: the final step of each operation, for t + top·R < 2m.
     @inline(__always)
     static func subtractModulusIfAbove(_ t: InlineArray<limbs, UInt64>, top: UInt64) -> InlineArray<limbs, UInt64> {
-        var difference = InlineArray<limbs, UInt64>(repeating: 0)
+        // Every limb of `difference` and `result` is written below: starting from `t` instead of
+        // `InlineArray(repeating: 0)`, which P-384's full point addition called out of line (50 calls per addition;
+        // `limbs` is generic, so it can't be a literal as in `montgomerySquare`). The same in `+`, `-`, and the square.
+        var difference = t
         var borrow: UInt64 = 0
         for index in 0..<limbs {
             (difference[index], borrow) = subtractWithBorrow(t[index], M.modulus[index], borrow)
         }
         // Negative exactly when the borrow out exceeds the top word (both 0 or 1).
         let keep = 0 &- (borrow & ~top & 1)
-        var result = InlineArray<limbs, UInt64>(repeating: 0)
+        var result = t
         for index in 0..<limbs {
             result[index] = (t[index] & keep) | (difference[index] & ~keep)
         }
@@ -170,7 +190,7 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
 
     @inline(__always)
     package static func +(a: Self, b: Self) -> Self {
-        var sum = InlineArray<limbs, UInt64>(repeating: 0)
+        var sum = a.words
         var carry: UInt64 = 0
         for index in 0..<limbs {
             (sum[index], carry) = addWithCarry(a.words[index], b.words[index], carry)
@@ -180,7 +200,7 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
 
     @inline(__always)
     package static func -(a: Self, b: Self) -> Self {
-        var difference = InlineArray<limbs, UInt64>(repeating: 0)
+        var difference = a.words
         var borrow: UInt64 = 0
         for index in 0..<limbs {
             (difference[index], borrow) = subtractWithBorrow(a.words[index], b.words[index], borrow)
@@ -202,7 +222,12 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
     /// each row, a multiple of m clears the lowest limb, which is dropped.
     @inline(__always)
     static func montgomeryProduct(_ a: InlineArray<limbs, UInt64>, _ b: InlineArray<limbs, UInt64>) -> InlineArray<limbs, UInt64> {
-        var t = InlineArray<limbs, UInt64>(repeating: 0)
+        // Zeros, from a copy of `a` cleared limb by limb: `InlineArray(repeating: 0)` was a call (see
+        // `subtractModulusIfAbove`).
+        var t = a
+        for index in 0..<limbs {
+            t[index] = 0
+        }
         var top: UInt64 = 0
         // LLVM leaves the row loop rolled, `t` in memory; written out for the curves' sizes, `t` stays in registers.
         if limbs == 4 {
@@ -253,7 +278,9 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
     /// n²), then the reduction one limb at a time (SOS).
     @inline(__always)
     static func montgomerySquare(_ a: InlineArray<limbs, UInt64>) -> InlineArray<limbs, UInt64> {
-        var t = InlineArray<12, UInt64>(repeating: 0) // 2 × limbs, at most 12.
+        // 2 × limbs, at most 12. A literal: `InlineArray(repeating:)` here was a call to its specialized closure on
+        // every square (P-384 ECDH −15% instructions without it).
+        var t: InlineArray<12, UInt64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         // Cross products aᵢaⱼ, i < j.
         for i in 0..<(limbs &- 1) {
             var carry: UInt64 = 0
@@ -289,7 +316,7 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
                 reductionStep(i, &t, &extra)
             }
         }
-        var result = InlineArray<limbs, UInt64>(repeating: 0)
+        var result = a
         for index in 0..<limbs {
             result[index] = t[limbs &+ index]
         }
@@ -337,7 +364,7 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
 
     @inline(__always)
     package static func select(_ a: Self, _ b: Self, mask: UInt64) -> Self {
-        var words = InlineArray<limbs, UInt64>(repeating: 0)
+        var words = a.words
         for index in 0..<limbs {
             words[index] = (a.words[index] & ~mask) | (b.words[index] & mask)
         }
@@ -439,7 +466,7 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
         let value = Self.constant(canonical)
         var borrow: UInt64 = 0
         for index in 0..<limbs {
-            (_, borrow) = subtractWithBorrow(value[index], M.modulus[index], borrow)
+            borrow = borrowOut(value[index], M.modulus[index], borrow)
         }
         guard borrow == 1 else { return nil }
         words = Self.montgomeryProduct(value, Self.constant(M.rSquared))
@@ -511,7 +538,7 @@ extension InlineArray where Element == UInt64 {
     func isAtLeast(_ other: Self) -> Bool {
         var borrow: UInt64 = 0
         for index in 0..<count {
-            (_, borrow) = subtractWithBorrow(self[index], other[index], borrow)
+            borrow = borrowOut(self[index], other[index], borrow)
         }
         return borrow == 0
     }

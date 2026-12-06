@@ -114,12 +114,12 @@ public final class AsyncQueue<Element: Sendable>: Sendable {
         case closed
     }
 
-    @usableFromInline let state: Mutex<State>
+    @export(implementation) let state: Mutex<State>
 
     /// - Parameters:
     ///   - capacity: Elements held at once (at least 1).
     ///   - waiters: Consumers expected to wait at once, reserved for (more grow the storage once).
-    @inlinable
+    @export(implementation)
     public init(capacity: Int, waiters: Int = 32) {
         state = Mutex(State(capacity: capacity, waiters: waiters))
     }
@@ -127,7 +127,7 @@ public final class AsyncQueue<Element: Sendable>: Sendable {
     /// Adds an element, suspending while the queue is full.
     ///
     /// - Returns: `false` if the queue was closed instead (the element isn't added: what it holds is the caller's).
-    @inlinable @discardableResult
+    @export(implementation) @discardableResult
     public nonisolated(nonsending) func push(_ element: Element) async -> Bool {
         switch state.withLock({ $0.offer(element) }) {
         case .added: return true
@@ -157,7 +157,7 @@ public final class AsyncQueue<Element: Sendable>: Sendable {
     }
 
     /// Takes the oldest element, suspending while the queue is empty; `nil` once it's closed and empty.
-    @inlinable
+    @export(implementation)
     public nonisolated(nonsending) func pop() async -> Element? {
         switch state.withLock({ state -> Pop in
             if let taken = state.take() { return .taken(taken) }
@@ -185,7 +185,7 @@ public final class AsyncQueue<Element: Sendable>: Sendable {
 
     /// Takes every element left without waiting (after the tasks using the queue have ended), to release what they
     /// hold.
-    @inlinable
+    @export(implementation)
     public func drain(_ body: (Element) -> Void) {
         while var taken = state.withLock({ $0.take() }) {
             taken.producer.take()?.resume(returning: true)
@@ -290,15 +290,15 @@ public final class AsyncHandoff<Element: Sendable>: Sendable {
         case wait
     }
 
-    @usableFromInline let state = Mutex(State())
+    @export(implementation) let state = Mutex(State())
 
-    @inlinable
+    @export(implementation)
     public init() {}
 
     /// Hands `element` to the consumer, waiting until it's free.
     ///
     /// - Returns: `false` if the consumer failed (the element wasn't taken).
-    @inlinable
+    @export(implementation)
     public nonisolated(nonsending) func send(_ element: Element) async -> Bool {
         // Fast path: the consumer is already waiting (or has failed): no suspension.
         switch state.withLock({ state -> Send in
@@ -362,7 +362,7 @@ public final class AsyncHandoff<Element: Sendable>: Sendable {
 
     /// No more elements: a waiting consumer gets `nil`, and so does every later `receive` (after an element a waiting
     /// producer still holds).
-    @inlinable
+    @export(implementation)
     public func close() {
         let consumer = state.withLock { state in
             state.closed = true

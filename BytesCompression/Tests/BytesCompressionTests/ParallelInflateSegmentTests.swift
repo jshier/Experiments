@@ -187,6 +187,65 @@ extension ParallelInflateSegmentTests {
     }
 }
 
+extension ParallelInflateSegmentTests {
+    /// zlib's encoding with a full flush every 32 KB and, after each flush, 48 KB of empty stored blocks
+    /// (`00 00 00 FF FF`, each a split point): most of the input, so several split points land in each run, and the
+    /// segments between them decode to nothing. They're accepted as they are (0 bytes at their offset, nothing
+    /// decoded again), and the stream decodes, into room for exactly its bytes too.
+    @Test(arguments: [8, 32])
+    func emptySegmentsBetweenFlushes(lanes: Int) throws {
+        let text = Array(largePrefix().prefix(256 << 10))
+        for format: DeflateFormat in [.raw, .zlib, .gzip] {
+            let flushed = zlibCompressFlushing(text, format: format, every: 32 << 10, flushes: [Z_FULL_FLUSH])
+            let compressed = try #require(Self.withEmptyBlocks(flushed, format: format, text: text))
+            var decoder = ParallelDeflateDecoder(format: format, lanes: lanes)
+            for capacity in [text.count, text.count + 1_000] {
+                let result = parallelDecodeAll(&decoder, compressed, capacity: capacity)
+                #expect(result.0 == .decoded(text), "\(format), \(lanes) lanes, \(capacity)")
+                #expect(decoder.lastRepairCount == 0, "\(format), \(lanes) lanes")
+                // More splits than flushes: some in the runs, two in one run making an empty segment.
+                #expect(decoder.lastSplitCount > 2 * 8, "\(format), \(lanes) lanes: \(decoder.lastSplitCount) splits")
+            }
+        }
+    }
+
+    /// `compressed` with a run of empty stored blocks after each full flush (a `00 00 FF FF` that, followed by the
+    /// run, still decodes to `text`: not one inside a block), or `nil` if fewer than 7 were found.
+    static func withEmptyBlocks(_ compressed: [UInt8], format: DeflateFormat, text: [UInt8]) -> [UInt8]? {
+        let run = Array(repeating: [UInt8]([0, 0, 0, 0xFF, 0xFF]), count: 9_800).flatMap(\.self)
+        var stream = compressed
+        var inserted = 0
+        // From the end, so the markers before stay where they were found.
+        for index in stride(from: compressed.count - 4, through: 0, by: -1) where compressed[index..<(index + 4)].elementsEqual([0, 0, 0xFF, 0xFF]) {
+            var candidate = stream
+            candidate.insert(contentsOf: run, at: index + 4)
+            if zlibDecompress(candidate, format: format) == .decoded(text) {
+                stream = candidate
+                inserted += 1
+            }
+        }
+        return inserted >= 7 ? stream : nil
+    }
+
+    /// Room that runs out at points through the stream (in a segment, at a segment's end, at the first byte):
+    /// segments are delivered while they fit, then the call throws `insufficientCapacity`, as a sequential decode
+    /// does; the decoder then decodes the stream into enough room (its segments' buffers reused, not cleared).
+    @Test(arguments: [2, 8, 32])
+    func outputFullMidDelivery(lanes: Int) throws {
+        let text = largePrefix()
+        var encoder = ParallelDeflateEncoder(format: .gzip, level: 6, chunkSize: 32 << 10, lanes: 4, independentChunks: true)
+        let compressed = try parallelEncodeAll(&encoder, text)
+        var decoder = ParallelDeflateDecoder(format: .gzip, lanes: lanes)
+        for capacity in [0, 1, 32 << 10, (32 << 10) + 1, text.count / 3, text.count / 2 + 7, text.count - (32 << 10), text.count - 1] {
+            var output = [UInt8](repeating: 0, count: capacity)
+            #expect(throws: BytesError.insufficientCapacity, "\(lanes) lanes, \(capacity)") {
+                _ = try output.withOutputRawSpan { span throws(BytesError) in try decoder.decompressAll(compressed.span.bytes, into: &span) }
+            }
+            #expect(parallelDecodeAll(&decoder, compressed, capacity: text.count).0 == .decoded(text), "\(lanes) lanes, after \(capacity)")
+        }
+    }
+}
+
 @Suite(.bulk) struct ParallelInflateSegmentBulkTests {
     @Test func corpusAtEveryLaneCount() throws { try ParallelInflateSegmentTests.checkCorpusAtEveryLaneCount() }
 }

@@ -82,6 +82,6 @@ public extension UInt64 {
 
 public extension Bits {
     /// The `width` bits in reverse order: bit 0 becomes bit `width - 1`.
-    @inlinable
+    @export(implementation)
     var bitReversed: Self { Self(_unchecked: rawValue.bitReversed &>> UInt8(8 &- width)) }
 }

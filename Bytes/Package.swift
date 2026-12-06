@@ -116,7 +116,8 @@ let package = Package(
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
         // CryptoTiming's options (benchmark already depends on it).
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
-        .package(url: "https://github.com/swiftlang/swift-syntax", from: "603.0.0"),
+        // Through 604 (Swift 6.4's), as TCA26, swift-case-paths, and swift-macro-testing allow it.
+        .package(url: "https://github.com/swiftlang/swift-syntax", "603.0.0"..<"605.0.0"),
         .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.6.5"),
     ],
     targets: [

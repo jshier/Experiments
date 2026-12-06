@@ -1,0 +1,6 @@
+instruction	latency_cycles	per_cycle	best_chains	per_cycle_8chains	per_cycle_16chains	per_cycle_24chains	latency_spread_pct	per_cycle_spread_pct
+tbx 1 reg	2.02	4.00	8	4.00	4.00	2.84	0.8	0.3
+tbx 2 regs	4.03	2.00	8	2.00	2.00	1.72	0.5	0.5
+tbx 4 regs	2.03	1.00	8	1.00	1.00	0.89	0.2	0.9
+tbx 2 regs via index	4.04	1.99	16	1.68	1.99	1.72	0.4	1.1
+tbx 4 regs via index	6.06	1.00	8	1.00	0.96	0.98	0.3	1.6

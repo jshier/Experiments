@@ -18,21 +18,61 @@ public struct AEAReadOptions: Sendable {
 
     /// Segments (or blocks) decoded at once: one child task each.
     public var decodeThreads = ProcessInfo.processInfo.activeProcessorCount
-    /// Decoded segments held at once beyond one per decoder: room for writing to lag decoding.
-    public var extraBuffers = 8
-    /// Bytes of buffers decoding may take at once: decoded segments and blocks (writers' included), the decoders' read
-    /// buffers, and a `pbz` stream's staging inside segments. When the archive's blocks are large (`pbz` and AEA allow
-    /// 256 MiB), writers come down first (to as many as fit beside one decoder), then ``extraBuffers``, then
-    /// ``decodeThreads`` (BytesCompressionAsync's `BlockBufferPool.sizing`); never below one decoder, one writer, and
-    /// the walk's buffers, so a 256 MiB-block archive still takes about three blocks' worth. With 16 MiB blocks (Xcode's)
-    /// the default counts take 594 MiB extracting on 10 cores (8 performance), 851 MiB on 16 (12), 1,557 MiB on 32 (24):
-    /// about 48 MiB a core. The default, 64 MiB a core and at least 1 GiB (1 GiB on 10 cores, 2 GiB on 32), keeps them,
-    /// and it's what a hostile archive can make decoding take (a 2.6 MB `.aar` of 256 MiB blocks took 5.1 GB listing,
-    /// 27 GB extracting, before the budget; a flat 2 GiB left 128 MiB segments at 2.0 GB on 10 cores).
-    public var bufferBudget = AEAReadOptions.defaultBufferBudget
+    /// Decoded segments held at once beyond one per decoder: how far decoding may run ahead of what reads it. `nil`
+    /// chooses by the reader (``resolvedExtraBuffers(held:)``).
+    public var extraBuffers: Int?
 
-    /// ``bufferBudget``'s default: 64 MiB per active processor, at least 1 GiB.
+    /// ``extraBuffers``, or one chosen by the reader when it's `nil`: 8 for an extraction (writers holding `held`
+    /// buffers), four times the decoders for a reader that writes nothing (verifying, listing, decrypting to a file),
+    /// within its budget (``resolvedBufferBudget(held:)``). Segments are consumed in order, and one several times slower
+    /// than the rest (LZMA's time per byte varies 4x with content) keeps every buffer decoded after it: a short window
+    /// stops each decoder that finishes ahead. Twice the decoders took verifying Xcode 27.3 beta 2's `.aea` from 2.60 to
+    /// 2.04 s and Xcode 27.2's `.xip` from 2.03 to 1.64 s on 32 cores, for 0.85 GB more; four times left no decoder
+    /// waiting for a buffer behind the first, slowest segments (NativeAEA/RESULTS.md, 2026-12-05). An extraction is
+    /// bound by the file system: there the deeper window changed nothing but the memory.
+    package func resolvedExtraBuffers(held: Int) -> Int {
+        extraBuffers ?? (held > 0 ? 8 : 4 * max(1, decodeThreads))
+    }
+
+    /// Bytes of buffers decoding may take at once, or `nil` to have the reader choose (``resolvedBufferBudget(held:)``):
+    /// decoded segments and blocks (writers' included), the decoders' read buffers, and a `pbz` stream's staging inside
+    /// segments. When the archive's blocks are large (`pbz` and AEA allow 256 MiB), writers come down first (to as many
+    /// as fit beside one decoder), then ``extraBuffers``, then ``decodeThreads`` (BytesCompressionAsync's
+    /// `BlockBufferPool.sizing`); never below one decoder, one writer, and the walk's buffers, so a 256 MiB-block archive
+    /// still takes about three blocks' worth. It's what a hostile archive can make decoding take (a 2.6 MB `.aar` of 256
+    /// MiB blocks took 5.1 GB listing, 27 GB extracting, before the budget; a flat 2 GiB left 128 MiB segments at 2.0 GB
+    /// on 10 cores).
+    public var bufferBudget: Int?
+
+    /// ``bufferBudget``, or one chosen by the reader when it's `nil`: an extraction's (writers holding `held` buffers),
+    /// ``defaultBufferBudget``; a reader's that writes nothing, ``readerBufferBudget``.
+    package func resolvedBufferBudget(held: Int) -> Int {
+        bufferBudget ?? (held > 0 ? Self.defaultBufferBudget : Self.readerBufferBudget)
+    }
+
+    /// The budget of a `pbz` stream's blocks decoded from segments whose buffers take `segments` bytes: what those leave
+    /// of ``resolvedBufferBudget(held:)``, and, when the budget is the reader's choice (``bufferBudget`` is `nil`), at
+    /// least half of ``defaultBufferBudget``, so a deep window of large segments can't leave the blocks one decoder.
+    package func blockBudget(held: Int, beside segments: Int) -> Int {
+        let left = resolvedBufferBudget(held: held) - segments
+        return bufferBudget == nil ? max(left, Self.defaultBufferBudget / 2) : left
+    }
+
+    /// An extraction's budget: 64 MiB per active processor, at least 1 GiB. With 16 MiB blocks (Xcode's) the default
+    /// counts take 594 MiB extracting on 10 cores (8 performance), 851 MiB on 16 (12), 1,557 MiB on 32 (24): about 48
+    /// MiB a core, which this keeps (1 GiB on 10 cores, 2 GiB on 32).
     public static var defaultBufferBudget: Int { max(1 << 30, ProcessInfo.processInfo.activeProcessorCount &* (64 << 20)) }
+
+    /// A budget for a reader that writes nothing (verifying, listing, decrypting to a file): room for its deeper window,
+    /// 100 MiB per active processor (with 16 MiB blocks, a decoder's buffer and read buffer and four decoded blocks), at
+    /// most an eighth of the memory, and at least ``defaultBufferBudget``: 3.1 GiB on 32 cores, the default where memory
+    /// is short.
+    public static var readerBufferBudget: Int {
+        let process = ProcessInfo.processInfo
+        let memory = Int(clamping: process.physicalMemory)
+        return max(defaultBufferBudget, min(memory / 8, process.activeProcessorCount &* (100 << 20)))
+    }
+
     public var input = SegmentInput.read
     /// Check each segment's MAC (over its stored bytes) before decoding it.
     public var verifyMACs = true

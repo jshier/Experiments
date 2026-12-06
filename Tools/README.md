@@ -200,6 +200,24 @@ id, `NAME (0x…)`); totals. It records moves, not executor checks (`swift_task_
 it with `Tools/runtime-count` for those. (Before 2026-11-24 it merged every pool thread into one, so its thread and
 switch counts read 1 and 0: recheck conclusions drawn from them, such as SocketStream's "zero hops".)
 
+**`Tools/syscalls [--threads] [--callers N] [--call REGEX] [--all-processes] [--keep DIR] [--time-limit T] [--timeout S] -- PROGRAM ARGS`**
+(or `--attach PID|NAME [--duration T]`, or `--input F.trace`) — which system calls a program made, and who made them:
+Instruments' System Trace, no sudo, no `get-task-allow` (a kernel trace attaches to nothing, so PROGRAM runs as built).
+package-benchmark's `.syscalls` counts them; this names them. One row per syscall, most frequent first: count, total µs,
+wait µs (blocked, off core), cpu µs, errors (non-zero errno), then a `total` row. `--threads` adds a table per thread
+(threads named with their id), `--callers N` the N most frequent callers per syscall: the first backtrace frame outside
+libsystem_kernel, libsystem_pthread, and libdispatch, demangled, with its binary (an unsymbolicated frame is its
+address); `--call` keeps the names matching a regex (exit 1 when none do). It reports the recorded process only (the
+table is recorded per target); `--all-processes` records the whole system and keeps every process (xctrace refuses it
+with `--launch`, so it takes `--duration` and PROGRAM runs separately). Interned values are resolved by id in Perl.
+**No events are dropped** (measured 2026-12-05, `write`s to `/dev/null`, about 1 µs each untraced): 100,000 writes were
+recorded as 100,000, 1,000,000 on one thread as 1,000,000, and 4 threads × 250,000 as 1,000,000 (the other rows are the
+program's ~270 startup calls). Recording costs about 28 µs of wall clock per call (1 M writes: 36 s against 8 s for an
+empty program, the save included; a 1 M-call trace is 214 MB), so a program making millions of calls runs tens of
+times longer: judge counts, not its total time (the per-call durations shown are the kernel's, about 1 µs for such a
+write). Reading a recording back is slow: 1 M calls took 53 s to export and 43 s to read, so keep recordings short.
+`cpu µs` can exceed `total µs`: it is Instruments' on-core accounting, not part of the duration.
+
 The recording tools (`allocations`, `counters`, `profile`, `tasks`) share these rules: xctrace's own `--time-limit`
 ends PROGRAM; if xctrace hangs 60 s past it (an attach prompt), it's interrupted and only the processes it started are
 stopped; Ctrl-C or TERM to the tool does the same. A recording whose table is empty or missing (a failed recording, a
@@ -302,7 +320,8 @@ instructions the chip lacks skipped by `FEAT_*` sysctl), `mem` (pointer-chase la
 bandwidth, read bandwidth by thread count), `bytes` (BytesProbe: CRC-32/Adler-32 by size, parallel DEFLATE by lane
 count, decoder segments at every lane count; needs `Tools/corpus fetch`). `Tools/probe all` writes one TSV per table to
 `~/Scratch/probes/CHIP-DATE/` (about 1.5 minutes); `Tools/probe compare A B` puts directories side by side with ratios.
-Reference sets in `Tools/probes/results/`; method and pitfalls in `Tools/probes/README.md`. Run on an idle Mac on AC
+Reference sets in `Tools/probes/results/` (`M3-Ultra-2026-11-20`; `M3-Ultra-2026-11-29` is the newer one, with `extra/`'s
+`tbl`/`tbx` reruns and `cpu-probe` tables); method and pitfalls in `Tools/probes/README.md`. Run on an idle Mac on AC
 power (`machine.tsv` records load and power).
 
 **`Tools/toolchain …`** — non-Xcode toolchains: `list`, `install`, `register`, and running commands,

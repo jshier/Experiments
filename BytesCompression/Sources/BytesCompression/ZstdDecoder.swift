@@ -170,8 +170,13 @@ public struct ZstdDecoder: ~Copyable {
             // A dictionary is valid Zstandard that no decoder here takes.
             guard header.dictionaryID == 0 else { throw .unsupported }
             position &+= header.headerSize
-            if let contentSize = header.contentSize, contentSize > UInt64(capacity &- end) {
-                throw .insufficientCapacity
+            if let contentSize = header.contentSize {
+                // A claim the rest of the input can't expand to (Zstandard's bound, as `decompress(_:maximumSize:)`
+                // checks) is input that ended (cut short, or corrupt: they can't be told apart), not a call for more
+                // room: `Decompressor` grew its buffer for it up to the limit.
+                let (expansion, overflow) = UInt64(count &- position).multipliedReportingOverflow(by: 1 << 15)
+                guard overflow || contentSize <= expansion else { throw .insufficientData }
+                guard contentSize <= UInt64(capacity &- end) else { throw .insufficientCapacity }
             }
             blocks.startFrame()
             let frameStart = end
@@ -227,13 +232,24 @@ public struct ZstdDecoder: ~Copyable {
                     guard size <= count &- position else { throw .insufficientData }
                     if end &- frameStart > windowSize { history.prefixStart = end &- windowSize }
                     let output = unsafe output
-                    produced = try input.extracting(position..<(position &+ size)).withUnsafeBytes { block throws(BytesError) in
-                        // Unsafe and safe as `decodeCompressedBlock`: the block's `size` bytes (a placeholder, never
-                        // read, for an empty one), and the output up to `capacity`.
-                        try unsafe blocks.decodeCompressedBlock(
-                            block.baseAddress ?? UnsafeRawPointer(output), count: size, into: output, at: end, limit: capacity,
-                            history: history, blockSizeMaximum: blockSizeMaximum
-                        )
+                    // The block may write no further than a block's maximum and the wild copies' overrun: a corrupt
+                    // block's sequences are only checked against the maximum after they've run, and with the whole
+                    // output as its limit one wrote all of it (and `Decompressor` grew the buffer for more). Every
+                    // valid sequence ends by `end + blockSizeMaximum`, so the fast path's reach is unchanged.
+                    let blockLimit = capacity &- end > blockSizeMaximum &+ Zstd.wildCopyOverrun
+                        ? end &+ blockSizeMaximum &+ Zstd.wildCopyOverrun : capacity
+                    do throws(BytesError) {
+                        produced = try input.extracting(position..<(position &+ size)).withUnsafeBytes { block throws(BytesError) in
+                            // Unsafe and safe as `decodeCompressedBlock`: the block's `size` bytes (a placeholder,
+                            // never read, for an empty one), and the output up to `blockLimit`, within `capacity`.
+                            try unsafe blocks.decodeCompressedBlock(
+                                block.baseAddress ?? UnsafeRawPointer(output), count: size, into: output, at: end,
+                                limit: blockLimit, history: history, blockSizeMaximum: blockSizeMaximum
+                            )
+                        }
+                    } catch {
+                        // Out of room before the output's end: the block outgrew its maximum.
+                        throw error == .insufficientCapacity && blockLimit < capacity ? .invalidValue : error
                     }
                     position &+= size
                 default:

@@ -13,8 +13,10 @@ Where to look:
 - Inlining, allocations, codegen traps, typed throws: "Allocations, concurrency, and codegen", "Compression and
   crypto", "The 2026-11-18 pass", "Every zip method in Swift", "Making decoders…", "The record macros' expansions"
   (forced inlining and its callers, `~Escapable` records, generated names), "Signing, constant time by counts, and
-  partial specialization" (a generic parameter left free unspecializes the rest).
-- Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization".
+  partial specialization" (a generic parameter left free unspecializes the rest), "A benchmark pass on the M3 Ultra…"
+  (`@export(implementation)` against `@inlinable`, default CMO, LTO, a stale inlined body in debug test builds).
+- Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization"; a borrow
+  chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
   storage…". Secrets (clearing, where `~Copyable` spreads): "One AEAD protocol, fixed-size keys, and secrets".
 - Compression codecs: "Compression and crypto", "Apple Encrypted Archives and the LZMA decoder", "Xcode's `.xip`…",
@@ -25,15 +27,18 @@ Where to look:
   encoder…".
 - Concurrency and parallel work: "Allocations, concurrency, and codegen", "Threads to structured concurrency", "Bytes
   cleanup", "One codec layer", "The fix plan", "Noncopyable continuations and buffer leases", "Growing buffers…"
-  (cancellation as `CancellableError`).
+  (cancellation as `CancellableError`), "A benchmark pass on the M3 Ultra…" (parking workers without lost wake-ups,
+  checking a stop before taking work, copying out in parallel), "Against xaea…" (an ordered consumer's decode window).
 - File systems, extraction, Apple's archive tools, Archive Utility: "Apple Encrypted Archives…", "Xcode's `.xip`…",
   "The Disk package and the Nunarchiver app", "Matching Archive Utility", "The survey's bugs", "The archive-coverage
   set", "exFAT, FAT, and what a volume refuses" (hard links, flags, compression, exclusive renames, AppleDouble),
   "Decoding multi-unit streams in parallel" (one file's writes in order), "Names an archive repeats…" (folding per
   volume, spellings on exFAT/FAT, what each tool keeps), "Disk as a whole, reviewed" (deep trees, re-opens by path,
-  link chains, exact bounds).
+  link chains, exact bounds), "Against xaea…" (another extractor's syscalls, file-system width re-measured).
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
-- The app (TCA26, SwiftUI, AppKit): "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app".
+- The app (TCA26, SwiftUI, AppKit): "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app",
+  "Distributing and measuring the app" (Developer ID export, `mise run bench`), "Separate Debug and Release apps"
+  (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments).
 - Tooling, Instruments, LLDB, the Edit tool's traps: "Every zip method in Swift", "The second cleanup pass", "The
   survey's bugs", "Masked tables…".
 - Memory footprint, malloc's caching, `mmap`/`madvise`: "Giving memory back, and positions past 2^32".
@@ -1928,3 +1933,209 @@ Numbers in CryptoComparison/RESULTS.md "2026-11-29: round 2"; plan, review, and 
   four leads in an afternoon that two optimization phases had walked past: the key copies, the out-of-line calls, the
   capture, and a stale comment that sent the docs the wrong way. Describe the code from its object file, not from its
   comments, and treat every "why is this here" as a measurement to take.
+
+## Distributing and measuring the app (2026-11-29)
+
+`Nunarchiver/RESULTS.md`.
+
+- **A distributable build without a Developer ID certificate on the Mac**: `xcodebuild archive -allowProvisioningUpdates`,
+  then `-exportArchive` with `method` `developer-id`, `destination` `export`, `signingStyle` `automatic`, and the team:
+  Xcode makes the Developer ID Application certificate through the signed-in account. Check with `codesign -dvv`
+  (Authority, `flags=0x10000(runtime)`, Timestamp) and `spctl -a -vv -t exec`. Notarizing uploads the app to Apple: ask first.
+- **Time the app by its own log line, not `open -W`**: `open -W -n -a APP ARCHIVE` (with the archive cloned into an
+  empty directory) also counts the launch and the second the app waits before quitting, ~1.35 s of every row.
+  Nunarchiver's `mise run bench` does it for every format; a failure's alert holds `open -W` until someone clicks OK or
+  the time limit kills the app.
+- **Read a fixture's generator before adding it to a benchmark list**: `nativezip-formats/ppmd.zip` is method 98 on a
+  payload that isn't PPMd, the unsupported-method case, and the app's alert for it is right.
+- **archive-coverage's trees have a read-only directory** (`modes/read-only-directory`): `rm -rf` of an expanded tree
+  fails until `chmod -R u+w` (and `chflags -R nouchg` for flags).
+
+## Separate Debug and Release apps (2026-12-04)
+
+`Nunarchiver/mise.toml`.
+
+- **In an Xcode 27 JSON project (`project.xcproj`), a plain setting beats its `[config=…]` variant in the same
+  dictionary**: a target's `"PRODUCT_NAME": "Nunarchiver"` beside `"PRODUCT_NAME[config=Debug]": "Nunarchiver Debug"`
+  built Debug as `Nunarchiver.app`, silently (xcconfig files resolve the other way). Write every configuration's key
+  (`[config=Debug]` and `[config=Release]`) and check with `xcodebuild -showBuildSettings -configuration Debug`.
+- **Two builds of one app need more than two bundle identifiers to stay apart**: Nunarchiver's Debug build is
+  "Nunarchiver Debug" (`com.jonshier.Nunarchiver.debug`, `AppIcon-Debug`), and also logs under its own subsystem, keeps
+  its own Application Support folder (both builds rewrote one sweep journal, each dropping the other's folders), and
+  ranks its document types `Alternate` (`LSHandlerRank` in Info.plist takes `$(NUNARCHIVER_HANDLER_RANK)`), so it never
+  becomes the default for archives. Keep `PRODUCT_MODULE_NAME` fixed when the product name changes, and point the tests'
+  `TEST_HOST` at each configuration's executable. Remove (and `lsregister -u`) the old build under the old name.
+
+## Build actions as mise tasks (2026-12-04)
+
+`Nunarchiver/mise.toml` (mise 2026.12.2) replaced Nunarchiver's `build.sh` and `bench.sh` and the icon commands.
+
+- **mise renders every `run` script as a Tera template**: Bash's `${#array[@]}` opens a Tera comment ("Closing comment
+  tag `#}` not found"), and `{{`/`{%` would be read too. Wrap each script's Bash in `{% raw %}` … `{% endraw %}`.
+- **Shared shell functions without a separate file**: a `[vars]` string inserted with `{{vars.lib}}` before the raw
+  block. mise expands `$VAR`s in vars as it loads them, warning about every undefined local variable in the functions:
+  `[settings] env_shell_expand = false` in that file stops it.
+- **Arguments through `usage`** (a KDL spec; options are `flag "--app <app>"`, not `option`): each lands in an
+  environment variable (`usage_app`, `usage_release=true`); a variadic `arg "[x]..." var=#true` arrives shell-quoted in
+  one variable (`'a b' 'C=1'`), so `args=(); eval "args=(${usage_x:-})"`. `$@` is empty. Options for a variadic
+  argument go after `--`.
+- Inline scripts run with `sh -o errexit -c` unless the task says `shell = "bash -c"` (macOS's Bash 3.2); `quiet =
+  true` drops the echoed first line, so stdout carries only the script's output; the task's exit status is mise's; the
+  working directory is the file's directory from anywhere below it (`mise -C DIR` from elsewhere). A new file needs
+  `mise trust FILE` once.
+- `sources`/`outputs` skip a task while every output is newer than every source (`mise run --force TASK` runs it).
+- **`grep -q` under `pipefail` can turn a match into a failure**: grep exits at the first match, the writer (`otool -l`)
+  dies of SIGPIPE, and the pipeline's status is the writer's. Use `grep … > /dev/null` where pipefail is on (shellcheck's
+  SC2337 finds it).
+
+## A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)
+
+Numbers: `Bytes/Benchmarks/RESULTS.md`, `BytesCompression/RESULTS.md`, `CryptoComparison/RESULTS.md`; the plan and
+every finding's disposition: `Writeups/Perf-Pass-Plan-2026-12-05.md`.
+
+**`@export` and cross-module optimization** (Swift 6.4.4, measured on every benchmark binary):
+
+- `@export(implementation)` (≈ `@_alwaysEmitIntoClient`) on **generic** code gives clients the same code as
+  `@inlinable` and stops the library emitting unspecialized generic copies, which survive `-dead_strip` in executables:
+  613 declarations in Bytes took 9.6–20.3% of `__text` off each benchmark binary (535 after the exception below; the
+  binaries ended the pass 331–363 KB, 8.5–19.5%, smaller), instruction counts the
+  same except LEB128's read, 8.7% fewer (an `@usableFromInline` helper had been a thunk to a signature-optimized copy
+  made only because Bytes emitted the generic caller). On **non-generic** code that isn't inlined it compiles one copy
+  per client module, differently (Base64's 40 B rows ±0.6%): keep `@inlinable` there. On internal stored properties it
+  replaces `@usableFromInline` and drops the unused accessors.
+- It refuses what `@inlinable` allows: "cannot partially consume … of non-frozen usableFromInline type within a function
+  annotated `@_alwaysEmitIntoClient`" (four of `AsyncQueue`'s, left `@inlinable`). It's a silent no-op on a type.
+- **Not inside an internal or `package` type**: a 6.5-dev compiler (SocketStream's PR toolchain) fails SIL verification
+  ("alwaysEmitIntoClient function must be serialized") on any `@export(implementation)` member of a non-public type,
+  nested or not, under `-enable-testing`, which every debug `swift build` passes; members of public types, `package`
+  members of public types, and top-level declarations are fine, and 6.4 accepts all of them. swiftlang/swift#90225,
+  fixed upstream after that toolchain. The 78 such declarations (`Load`, `Store`, the shuffles, `AsyncQueue`'s and
+  `AsyncLimits`' states, `HashBuffer`, `P256Field`, `FieldElement`, …) went back to `@inlinable`/`@usableFromInline`.
+  Found only by building every package: build the toolchain-pinned ones after a change to Bytes' attributes.
+- `@export(interface)` can't be combined with `@usableFromInline`, and an internal or `package` declaration with it
+  can't be called from `@inlinable` code: it's for public API only, and changed nothing on helpers already out of line.
+- **Default CMO is load-bearing**: SwiftPM's release builds (whole-module, with the driver's `-enable-default-cmo`)
+  carry small public and `@usableFromInline` bodies, synthesized `==` of public enums (`BitOrder`, 14 calls in a hot
+  loop), and small getters to clients unmarked. Without it (`-disable-cmo`, the driver flag; `-Xfrontend -disable-cmo`
+  is overridden) Bits rows took +267%. A mark matters only for what CMO doesn't carry: generics, large bodies.
+- Rejected: `-Xswiftc -cross-module-optimization` (breaks linking swift-argument-parser's conformance descriptor in
+  package-benchmark's tool; on library targets alone it took CRC-32 of 64 B −14%, which `@inlinable` wrappers over an
+  `@usableFromInline` `_update` give without it); full LTO (`--experimental-lto-mode=full`; `-Xswiftc -lto=llvm-full`
+  breaks Swift Build): Bytes rows +50–200%, `__text` +7–9%; one LLVM module per Swift module (`-num-threads 0`, which
+  Swift Build overrides with its own `-num-threads 32`): LLVM then inlined `BrotliStream.decodeCommands` and
+  `decodeCommandsFast` into `run` (+8% on Brotli decode). A hot callee that must stay out of line says
+  `@inline(never)`; the file split isn't a promise.
+
+**Bounds that wrapped** (each found by review, each test seen failing first):
+
+- A guard `count + overrun <= room` in signed arithmetic wraps for a count near `Int.max` and lets unchecked moves
+  write past the buffer (`BytesWriter.copy(fromDistance:count:allowingOverrun:)`); `offset + width <= limit` likewise
+  (bit fields, `commonPrefixLength`). Compare in unsigned, or subtract on the side that can't go negative. One more
+  instruction per copy costs Brotli's decode 0.8–2.1% (millions of short copies): measure each form.
+- An exit test's `.failure` passes on any crash, an out-of-bounds read's SIGBUS included, so a test meant to see a
+  precondition passed with the fix reverted: `#expect(processExitsWith: .signal(SIGTRAP))`.
+- **SwiftPM's debug builds didn't recompile a test file after an `@inline(always)` body in Bytes changed**: the test
+  ran the old body inlined, passed with the fix reverted, and crashed with it in. Touch the test files after changing an
+  inlined body, before believing a before/after test result.
+- A corrupt Zstandard block wrote past its 128 KiB maximum until the output ended (a 37-byte frame filled 4 MiB, and
+  `Decompressor` grew its buffer to its limit for it): bound each block by the maximum plus the wild copies' overrun,
+  and report reaching that bound as corrupt. A content size the input can't expand to is input that ended (a cut
+  frame looks the same), which the truncation tests expect.
+
+**Constant time**: `subtractWithBorrow` rewritten with two `subtractingReportingOverflow`s became one `sbcs` per limb
+where the differences are used, but in a loop keeping only the borrow (`Residue.init(canonicalWords:)`, which sees RFC
+6979's nonce candidates and imported keys) LLVM made it a limb-by-limb comparison with an early `b.lo`. A borrow through
+a UInt128's bit 127 still left one on P-384's order (top three limbs all ones); bit 64 (`>> 64 & 1`) left none.
+`CryptoComparison/codegen-check` now has `nobranch PATTERN KINDS` to hold it. Guard pages (`mmap`, `PROT_NONE` either
+side) catch over-reads a guard band in an array can't: a padded load reading past the message and masking the extra
+gave correct results and died only there (`GuardPageTests`).
+
+**Parking workers** (`ChunkScheduler`, the parallel encoders): spinning on `sched_yield` while a slot's previous chunk
+was undelivered made 1,600–1,900 syscalls per call at 32 lanes. Waking every parked worker on each delivery tripled the
+syscalls of a 24-lane row (52 → 160). Parking after 16 rounds on a semaphore per slot looked right and had a lost
+wake-up: workers for chunks `i` and `i + slotCount` share the slot, and the later one could take the signal meant for
+the earlier, which then waited for a delivery only it could cause (seen only with delays injected between registering
+and waiting). One semaphore per worker, the registry (`waitingFor`) under the lock and out of the slots (TSan flagged
+the slots' shared field), each registration signalled exactly once. The same review found an older hang: a worker took
+an index, then saw the stop flag and dropped the chunk, and the worker `slotCount` later waited for it forever: check
+the stop before taking work, never after.
+
+**Copying out in parallel**: decoders of multi-unit streams copy their own units into the consumer's blocks (offsets
+assigned in order under the lock, buffers acquired strictly in block order, full blocks pushed by whoever holds a
+token, re-checking after each push: without the re-check a block filled meanwhile was stranded): zstd at 32 decoders
+−20%, not the −40% hoped, because the rest is decode and task start-up (a version copying nothing reached only −30%).
+Measure what a removed stage would save before restructuring for it.
+
+**Tools**: package-benchmark runs every executable target whose directory is `Benchmarks`, so a driver there (Bytes'
+`CryptoTiming`) fails the whole run: `--skip-target` (Bytes' `bench` passes it). `Tools/syscalls` (System Trace, no
+sudo) names the calls behind package-benchmark's `.syscalls` count and their callers; no events dropped at a million
+calls; ~28 µs of recording per call. Patching with `patch` leaves `.orig` files beside a hunk applied with an offset:
+SwiftPM then warns about an unhandled file. A Perl substitution whose replacement holds a non-ASCII character upgrades
+the whole file to characters and writes every existing UTF-8 byte encoded again (`…` became `â¦`): `-CSD`, or the
+Edit tool.
+
+## Against xaea: a decode window by its reader (2026-12-05)
+
+NativeAEA/RESULTS.md, 2026-12-05. xaea (Rust, v0.2.2) extracts Xcode's `.aea` with 7-Zip's LZMA decoder (hand-written
+aarch64 loop), all file-system calls on 6–10 writer threads, and up to 160 decoded segments buffered ahead.
+
+- **An ordered consumer needs a window several times the decoders when nothing else limits it.** Segments decode in
+  parallel but are consumed in order, and LZMA's time per byte varies 4x with content: one slow segment holds every
+  buffer decoded after it, and with 8 extra buffers on 32 decoders the rest stopped. Verifying used 21 of 32 cores
+  (54 s of CPU in 2.60 s) where xaea used 28 with more CPU (58 s in 2.08 s). Twice the decoders: 2.04 s (`.aea`),
+  1.64 s from 2.03 (`.xip`). Read cores busy (CPU over wall) before blaming the decoder.
+- **The same window bought an extraction nothing**, compressed or plain: it's bound by the file system (six writers
+  in the kernel stayed best; 4, 8, and 10 were slower, 8 and 10 with 7–12 s more system time; 32 writers equal to 24;
+  16 decoders equal to 32). So the window is chosen by the reader: deep when nothing holds buffers (verify, list,
+  decrypt), 8 when writers do, rather than 0.85 GB more for every extraction.
+- **Speculating on a file's storage form buys no wall time**: Xcode's two plain `.pkg`s (483 MB, 85% of the way
+  through) are compressed, found not to pay, and read back and rewritten (17,664 `fgetxattr`s); storing them plain from
+  the start (a throwaway build) saved 1.4 s of CPU and nothing of the 8 s. xaea's early give-up (2 MiB saving under
+  2%) can't keep `aa extract`'s bytes: later chunks can make a fork pay.
+- **Our other ideas' counterparts were already in place**: mode, times, and flags in one `fsetattrlist` (xaea's
+  skipped `fchmod`s), 30,083 `mkdirat`s against xaea's 90,486 (60,404 `EEXIST`), positioned reads with MACs checked on
+  the decoders. Each file's wait for a file-system permit is a task resume: 94,000 `workq_kernreturn` wakes from
+  `swift_task_enqueueGlobalImpl` and 130,000 `bsdthread_ctl` QoS changes from `flagAsRunning`, off the critical path.
+
+## Against xaea, second pass: lanes off the pool, the tail, two SHA streams (2026-12-05)
+
+NativeAEA/RESULTS.md and Disk/RESULTS.md, 2026-12-05 (later).
+
+- **Blocking work fed from the cooperative pool waits for the pool.** A writer resumed with a file system permit
+  needed a pool thread first, and the decoders had them: the file system idled. Jobs on threads outside the pool
+  (dispatch's global queues, or threads of one's own) start at once: compressed extraction 7.97 → 7.57 s, and the best
+  file system width fell from 6 to 5 (system time grows with every lane: 15.9 s at 4, 36.1 s at 12, plain).
+- **A thread per extraction costs a small extraction 40%** (141–145 against 100–104 µs for one file): drain on
+  dispatch's threads and run the first few jobs on the caller (101–107 µs). Task-locals (injected faults, audits)
+  don't follow work to another thread: capture and re-bind them in the job.
+- **Whoever batches work must let a waiter take the batch.** Files prepared by a writer and made later were waited
+  for by the planner while that writer's source waited for the planner. Offer the batch while blocked; the waiter sets
+  its waited bit, then looks at the offers; the writer checks waited bits under the offers' lock, so one sees the other.
+- **The end of an ordered parallel decode is one block long unless the tail is ordered by cost.** The last
+  `decoders + extraBuffers` blocks claimed largest-stored-first: verify 2.04 → 1.87 s with a deeper window.
+- **The kernel serializes writes to one file less than an in-order writer does**: decoders `pwrite` their own segments
+  as they finish (2.22 → 2.00 s decrypting); truncate through the open file on failure, never by path.
+- **Two interleaved SHA-256 streams run 1.52x one** on Apple cores (`sha256h` is latency-bound): worth it where two
+  messages are at hand (MAC-only verification, 62 → 47 ms), a loss when it halves the tasks (pair only when messages
+  outnumber cores).
+- **`/.vol/DEVICE/INODE/path` with `XATTR_NOFOLLOW_ANY`** sets an attribute on a just-made directory in one call,
+  safely against renames (the inode anchors it; no symlink is followed).
+- **Swift 6.4 -Onone miscompiles a noncopyable enum with an `Optional<noncopyable>` payload** moved through a
+  `switch consume` (a continuation destroyed without being resumed, debug builds only, intermittent): made the type
+  copyable. Reproducer (25 lines, not filed): `~/Scratch/aea-fix-write.noindex/repro-cont/`.
+- **Watchdogs in tests are tasks too**: one polling with a deadline reported a rescue when the full run kept it off
+  the pool past the deadline; check the condition once more after the deadline. BytesCompression's full debug run
+  starves async tests the same way (130–160 s before some run; a 1-minute limit then fails now and then).
+- **Timing sweeps**: a few variants around the expected optimum, 2–3 rounds; stop when the trend is clear.
+
+## APFS compression's codecs, chosen (2026-12-05)
+
+NativeAEA/RESULTS.md, 2026-12-05 (later still). Every `decmpfs` codec is in BytesCompression.
+
+- **zlib's resource-fork form (type 4) works** with afsctool's Resource Manager layout; the resource map at its end
+  is required (without it `open` fails `EINVAL`, which an earlier probe took for "unsupported").
+- **Rank codecs by the whole extraction, not the encoder**: with the file system the limit on 24 cores, LZFSE's 27%
+  more CPU than LZBITMAP cost 0.2 s, and zlib 9's 1.7x zlib 6's CPU 3 s for no space. A 10-second chunk-level sweep
+  on a 1/16 sample found the same order and ratios as the 2-minute Xcode runs: sweep small, confirm the finalists.
+- **Read-back speed differs too**: zlib decodes at a quarter of LZBITMAP's speed per core (reading Xcode back: 5.1 s
+  against 3.2 s); offer it as the smallest, not the default.

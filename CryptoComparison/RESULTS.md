@@ -235,3 +235,33 @@ cycles; the carry chains are serial where predicted branches let the core run ah
   1.23).** Open at 1,350–1,373 B is level (1.01). The four-block vector pass's latency.
 - **AES-CTR at 1 MB (1.15–1.25× CommonCrypto).** About 12.5–12.9 vector µops a block.
 - **The P-256 and RSA products against assembly**, and SHA's register assignment, as before.
+
+## 2026-12-05: the M3 Ultra benchmark pass (baselines `m3u-1205-before` → `m3u-1205-crypto` → `m3u-1205-after`)
+
+Optimized Bytes, BoringSSL with assembly, every package at its latest version (swift-crypto, BoringSSL, and the rest:
+`Writeups/Perf-Pass-Plan-2026-12-05.md`, phase 1). Other sessions kept the load at 12–27: instructions carry the
+claims; wall times below are rough (one loaded run).
+
+BytesCrypto's changes: AES-GCM, AES-CTR, and ChaCha20 partial blocks by one padded load and at most four stores, GHASH
+fed from registers; GCM's tail counters by lane adds; TLS record protection's AEAD reached in place (it was copied, 560
+bytes, three times a record); the AES key schedule's SubWord on `aese`; P-384's borrow chain in the `sbcs` form and
+squares from copies, not zeroed arrays; RFC 6979 specialized per hash; scrypt's table not zeroed first. A review found
+the borrow rewrite had put a secret-dependent `b.lo` into the scalar range check (RFC 6979's candidates, imported keys):
+fixed, and `codegen-check` now asserts it (`nobranch`).
+
+Instructions (Bytes rows, `m3u-1205-before` → `m3u-1205-after`; nothing rose but multi-lane rows, which a rerun put
+back within 0.5%):
+
+| Rows | change |
+|---|---:|
+| Every P-384 operation (key generation, ECDH, sign, verify, X.509 G3) | −15 to −17% |
+| P-256 sign digest | −9.9% |
+| AES-GCM 16–64 B, and 1,373 B (a tail) | −4 to −10% |
+| AES-GCM 0 B and 1,350 B | −2 to −4% |
+| CTR, ChaCha20-Poly1305, scrypt, RSA, hashes | within ±0.3% |
+
+Where Bytes stands (wall clock, `Tools/bench-table . --pivot Bytes … m3u-1205-after`, Bytes ÷ the best other):
+P-384 is now the fastest everywhere, 0.64–0.75 of the best other (CryptoKit or BoringSSL) for key generation, ECDH,
+signing, and verification; X.509 G3 parse and check 0.58; scrypt 0.67–0.73. AES-GCM open of 64 B–1,373 B matches
+BoringSSL (1.00–1.05); seal of 16 B–1,373 B is still 1.18–1.34 of it; P-256 ECDH 1.30 and signing 1.23 (BoringSSL's
+P-256 is assembly).

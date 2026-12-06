@@ -15,7 +15,7 @@ public extension RawRepresentable where RawValue: BinaryInteger {
     /// To read a field as an `R` directly, use `read(_:as:)` on ``BytesReader``.
     ///
     /// - Parameter bits: The field.
-    @inlinable
+    @export(implementation)
     init?<let width: Int>(rawBits bits: Bits<width>) {
         guard let raw = RawValue(exactly: bits.rawValue) else { return nil }
         self.init(rawValue: raw)
@@ -36,7 +36,7 @@ public extension BytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain;
     ///   ``BytesError/invalidValue`` if the field isn't a valid raw value. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable, let width: Int>(
         _ type: R.Type, as fieldType: Bits<width>.Type
@@ -56,7 +56,7 @@ public extension BytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than 8 bits remain; ``BytesError/invalidValue`` if
     ///   the byte isn't a valid raw value. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable>(_ type: R.Type, as fieldType: Byte.Type) throws(BytesError) -> R
         where R.RawValue: BinaryInteger {
@@ -77,7 +77,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains; ``BytesError/invalidValue`` if the
     ///   byte isn't a valid raw value. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable>(_ type: R.Type, as fieldType: Byte.Type) throws(BytesError) -> R
         where R.RawValue: BinaryInteger {
@@ -96,7 +96,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than the field takes;
     ///   ``BytesError/invalidValue`` if the field isn't a valid raw value. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable, T: ByteGroup>(
         _ type: R.Type, as fieldType: T.Type, _ byteOrder: ByteOrder
@@ -124,7 +124,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than the field takes;
     ///   ``BytesError/invalidValue`` if `I` can't represent the value. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger, T: ByteGroup>(
         _ type: I.Type, as fieldType: T.Type, _ byteOrder: ByteOrder
@@ -144,7 +144,7 @@ public extension BytesWriter {
     ///   - value: The value whose raw value to write.
     ///   - fieldType: The field's width, such as `Crumb.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable, let width: Int>(
         _ value: R, as fieldType: Bits<width>.Type
@@ -162,7 +162,7 @@ public extension BytesWriter {
     ///   - value: The value whose raw value to write.
     ///   - fieldType: `Byte.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable>(_ value: R, as fieldType: Byte.Type) throws(BytesError)
         where R.RawValue: BinaryInteger {
@@ -179,7 +179,7 @@ public extension GenericBytesWriter {
     ///   - value: The value whose raw value to write.
     ///   - fieldType: `Byte.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable>(_ value: R, as fieldType: Byte.Type) throws(BytesError)
         where R.RawValue: BinaryInteger {
@@ -195,7 +195,7 @@ public extension GenericBytesWriter {
     ///   - fieldType: The byte group to store the field as, such as `Byte2.self`.
     ///   - byteOrder: The byte order of the field.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable, T: ByteGroup>(
         _ value: R, as fieldType: T.Type, _ byteOrder: ByteOrder
@@ -224,7 +224,7 @@ public extension GenericBytesReader {
     /// - Parameter type: The type to load, such as `Float.self`. Inferred from context when omitted.
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than `T` takes.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func peekLoad<T: ConvertibleFromBytes>(_ type: T.Type = T.self) throws(BytesError) -> T {
         _assumeInvariant()
         let size = MemoryLayout<T>.size
@@ -250,7 +250,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than `T` takes, consuming
     ///   nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func load<T: ConvertibleFromBytes>(_ type: T.Type = T.self) throws(BytesError) -> T {
         let value = try peekLoad(T.self)
@@ -279,7 +279,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/misaligned`` if the bytes
     ///   aren't aligned for `T`; ``BytesError/invalidValue`` if `count` is negative. Nothing is consumed.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read<T: ConvertibleFromBytes>(_ type: T.Type, count: Int) throws(BytesError) -> Span<T> {

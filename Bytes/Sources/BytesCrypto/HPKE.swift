@@ -43,7 +43,8 @@ public enum HPKE {
 
     /// An encryption context's AEAD and nonces (RFC 9180, 5.2), shared by senders and recipients.
     package struct Context: Sendable {
-        let cipher: KeyedAEAD
+        /// `var` for `KeyedAEAD`'s in-place calls; never reassigned.
+        var cipher: KeyedAEAD
         package let baseNonce: InlineArray<12, UInt8>
         package let exporterSecret: InlineArray<32, UInt8>
         var sequence: UInt64 = 0
@@ -99,6 +100,8 @@ public enum HPKE {
 
         /// The current message's nonce: base_nonce XOR the sequence number, big-endian in its last 8 bytes. The
         /// sequence advances only once the message is sealed or opened (RFC 9180, 5.2: a failed open leaves it).
+        /// Inlined: called out of line from the `mutating` seal and open, it took a copy of the whole context (656 bytes).
+        @inline(__always)
         func currentNonce() throws(BytesError) -> InlineArray<12, UInt8> {
             // RFC 9180 stops at 2⁹⁶ − 1 messages; a 64-bit count stops sooner, and never wraps.
             guard sequence != .max else { throw .invalidValue }

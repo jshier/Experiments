@@ -33,7 +33,7 @@ func perform<T: Sendable>(_ work: @Sendable () -> T) async -> T {
 ///   - queue: Where `work` runs.
 ///   - work: The synchronous work.
 /// - Returns: What `work` returns.
-@inlinable
+@export(implementation)
 public nonisolated(nonsending) func perform<T: Sendable>(on queue: DispatchQueue, _ work: @escaping @Sendable () -> T) async -> T {
     // Unsafe: an unchecked continuation (a checked one allocates its checker per call). Safe: resumed exactly once,
     // by the block, after `work` returns.
@@ -61,7 +61,7 @@ public nonisolated(nonsending) func perform<T: Sendable>(on queue: DispatchQueue
 ///   - operation: The work.
 /// - Returns: What `operation` returns.
 /// - Throws: What `operation` throws.
-@inlinable
+@export(implementation)
 public nonisolated(nonsending) func withPriority<T: Sendable, E: Error>(
     _ priority: TaskPriority, operation: sending @escaping () async throws(E) -> T
 ) async throws(E) -> T {

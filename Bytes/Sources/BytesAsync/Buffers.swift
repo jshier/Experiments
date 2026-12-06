@@ -80,7 +80,7 @@ public extension ByteBuffer {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     /// - Precondition: `body` leaves the output span it was given in place.
-    @inlinable
+    @export(implementation)
     nonisolated(nonsending) mutating func receive<R, E: Error>(
         _ body: nonisolated(nonsending) (inout OutputRawSpan) async throws(E) -> R
     ) async throws(E) -> R {

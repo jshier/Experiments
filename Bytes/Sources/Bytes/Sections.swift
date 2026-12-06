@@ -56,7 +56,7 @@ public extension GenericBytesReader {
     ///   ``BytesError/invalidValue`` if it's longer than `maxByteCount` bytes, doesn't fit in 64 bits, or is
     ///   padded when `requiringMinimal`.
     /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read(_ format: LEB128.Type, maxByteCount: Int = 10, requiringMinimal: Bool = false) throws(BytesError) -> UInt64 {
         precondition(maxByteCount >= 1 && maxByteCount <= 10, "LEB128 integers are 1 through 10 bytes")
@@ -121,7 +121,7 @@ extension GenericBytesWriter {
     ///   - format: `LEB128.self`, which selects this encoding.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room, writing nothing.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     public mutating func write(_ value: UInt64, as format: LEB128.Type) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing LEB128 requires byte alignment: call alignToByte() first")
@@ -146,7 +146,7 @@ extension GenericBytesWriter {
     ///   - byteCount: The number of bytes to write, 1 through 10.
     ///   - bytes: The buffer to write into.
     ///   - offset: The byte offset of the first byte.
-    @inlinable
+    @export(implementation)
     static func _storeLEB128(_ value: UInt64, byteCount: Int, to bytes: inout MutableRawSpan, at offset: Int) {
         var remaining = value
         for index in 0..<byteCount {
@@ -173,7 +173,7 @@ public extension GenericBytesReader {
     ///   `byteCount` is negative (a length computed from the data, such as a block's length less its header).
     ///   Nothing is consumed either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func readSection(byteCount: Int) throws(BytesError) -> Self {
@@ -197,7 +197,7 @@ public extension GenericBytesReader {
     ///   ``BytesError/invalidValue`` if the length doesn't fit in an `Int`, or is less than `L.byteCount` when
     ///   `includingPrefix`. Nothing is consumed, not even the length.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(
@@ -224,7 +224,7 @@ public extension GenericBytesReader {
     ///   ``BytesError/invalidValue`` if the length is longer than `maxByteCount`, doesn't fit in an `Int`, or
     ///   is padded when `requiringMinimal`. Nothing is consumed, not even the length.
     /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(
@@ -248,7 +248,7 @@ public extension GenericBytesReader {
     ///   ``BytesError/invalidValue`` if the count doesn't fit in an `Int`, or is less than `L.byteCount` when
     ///   `includingPrefix`. Nothing is consumed.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(
@@ -290,7 +290,7 @@ public extension GenericBytesReader {
     ///   - byteOrder: The byte order of the length.
     /// - Returns: A cursor over the section, borrowing the same memory, or `nil` if it isn't all there.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func readSectionIfComplete<L: ByteGroup>(prefixedBy lengthType: L.Type, _ byteOrder: ByteOrder) -> Self? {
@@ -343,7 +343,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if a record's value or its padding isn't all there;
     ///   ``BytesError/invalidValue`` if its length doesn't fit in an `Int`; or whatever `body` throws.
     /// - Precondition: `alignment` is a power of two, and the cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func forEachRecord<Tag: ByteGroup, Length: ByteGroup>(
         tag tagType: Tag.Type, length lengthType: Length.Type, _ byteOrder: ByteOrder, paddedTo alignment: Int = 1,
@@ -390,7 +390,7 @@ public extension GenericBytesReader {
     ///   ``BytesError/invalidValue`` if the count is longer than `maxByteCount`, doesn't fit in an `Int`, or is
     ///   padded when `requiringMinimal`. Nothing is consumed.
     /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(
@@ -416,7 +416,7 @@ public extension GenericBytesReader {
     /// Checks that every byte has been read (see ``isAtEnd``): for checking that a section was fully consumed.
     ///
     /// - Throws: ``BytesError/trailingData`` if any remain.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func expectEnd() throws(BytesError) {
         guard likely(_byteOffset == span.byteCount) else { throw .trailingData }
     }
@@ -433,7 +433,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if they
     ///   aren't valid UTF-8, or `byteCount` is negative. Nothing is consumed.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(utf8ByteCount byteCount: Int) throws(BytesError) -> UTF8Span {
@@ -451,7 +451,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if they
     ///   aren't valid UTF-8, one matches `excluded`, or `byteCount` is negative. Nothing is consumed.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(utf8ByteCount byteCount: Int, excluding excluded: (ByteLanes) -> ByteMatches) throws(BytesError) -> UTF8Span {
@@ -478,7 +478,7 @@ public extension GenericBytesReader {
     ///   ``BytesError/invalidValue`` if the count doesn't fit in an `Int` or the bytes aren't valid UTF-8.
     ///   Nothing is consumed.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(utf8PrefixedBy lengthType: L.Type, _ byteOrder: ByteOrder) throws(BytesError) -> UTF8Span {
@@ -502,7 +502,7 @@ public extension GenericBytesReader {
     ///   ``BytesError/invalidValue`` if the count doesn't fit in an `Int`, the bytes aren't valid UTF-8, or one
     ///   matches `excluded`. Nothing is consumed.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(
@@ -530,7 +530,7 @@ public extension GenericBytesReader {
     /// - Returns: A span of the bytes, not including the terminator.
     /// - Throws: ``BytesError/insufficientData`` if no terminator follows, consuming nothing.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(bytesTerminatedBy terminator: UInt8) throws(BytesError) -> RawSpan {
@@ -557,7 +557,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if no terminator follows; ``BytesError/invalidValue`` if the
     ///   bytes before it aren't valid UTF-8. Nothing is consumed either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(utf8TerminatedBy terminator: UInt8) throws(BytesError) -> UTF8Span {
@@ -583,7 +583,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if the count doesn't fit in `L`;
     ///   ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<L: ByteGroup>(_ bytes: RawSpan, prefixedBy lengthType: L.Type, _ byteOrder: ByteOrder) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing a span requires byte alignment: call alignToByte() first")
@@ -606,7 +606,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if the count doesn't fit in `L`;
     ///   ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<L: ByteGroup>(_ text: UTF8Span, prefixedBy lengthType: L.Type, _ byteOrder: ByteOrder) throws(BytesError) {
         try write(text.span.bytes, prefixedBy: L.self, byteOrder)
@@ -620,7 +620,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if `bytes` contains `terminator` (a reader would stop there);
     ///   ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write(_ bytes: RawSpan, terminatedBy terminator: UInt8) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing a span requires byte alignment: call alignToByte() first")
@@ -642,7 +642,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if `text` contains `terminator`;
     ///   ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write(_ text: UTF8Span, terminatedBy terminator: UInt8) throws(BytesError) {
         try write(text.span.bytes, terminatedBy: terminator)
@@ -655,7 +655,7 @@ public extension GenericBytesWriter {
     ///   - lengthType: `LEB128.self`, which selects this count encoding.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room, writing nothing.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write(_ bytes: RawSpan, prefixedBy lengthType: LEB128.Type) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing a span requires byte alignment: call alignToByte() first")
@@ -685,7 +685,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room for the count; ``BytesError/invalidValue``
     ///   if the section is too long for `L`; or whatever `body` throws.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<L: ByteGroup, R: ~Copyable>(
         sectionPrefixedBy lengthType: L.Type, _ byteOrder: ByteOrder, _ body: (inout Self) throws(BytesError) -> R
@@ -724,7 +724,7 @@ public extension GenericBytesWriter {
     ///   ``BytesError/invalidValue`` if the section is too long for `maxByteCount` bytes of LEB128; or whatever
     ///   `body` throws.
     /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<R: ~Copyable>(
         sectionPrefixedBy lengthType: LEB128.Type, maxByteCount: Int, _ body: (inout Self) throws(BytesError) -> R
@@ -761,7 +761,7 @@ public extension GenericBytesWriter {
     ///   - body: Writes the section.
     /// - Returns: What `body` returns.
     /// - Throws: Whatever `body` throws.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal mutating func _writeSection<R: ~Copyable>(
         from start: Int, written: inout Int, _ body: (inout Self) throws(BytesError) -> R
     ) throws(BytesError) -> R {

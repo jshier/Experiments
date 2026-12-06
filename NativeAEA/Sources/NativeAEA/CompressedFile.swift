@@ -221,8 +221,8 @@ public final class CompressedFile: Sendable {
         // order.
         ParallelStreamSource.make(
             stage: ArchiveFileStage(file: file), format: format, file: streamStart..<size, blockSize: Self.pieceSize,
-            decoders: options.decodeThreads, extraBuffers: options.extraBuffers, heldBuffers: held, consumerBuffers: 2,
-            budget: options.bufferBudget
+            decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held, consumerBuffers: 2,
+            budget: options.resolvedBufferBudget(held: held)
         )
     }
 

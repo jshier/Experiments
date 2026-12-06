@@ -11,7 +11,16 @@ import System
 /// A folder is written before its expansion makes anything there and stays until its expansion has ended and no
 /// removal is running: removals aren't tracked by folder, so the journal is pruned whenever none is.
 public final class SweepJournal: Sendable {
-    static let shared = SweepJournal(file: URL.applicationSupportDirectory.appending(path: "Nunarchiver/Sweep Folders.json"))
+    /// The app's journal, in a folder named after the build ("Nunarchiver", "Nunarchiver Debug"): a Debug build running
+    /// beside the Release one keeps its own, so neither overwrites the other's folders or sweeps after it.
+    static let shared = SweepJournal(
+        file: URL.applicationSupportDirectory.appending(path: "\(appName)/Sweep Folders.json")
+    )
+
+    /// The bundle's name (`CFBundleName`, the build's product name).
+    static var appName: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Nunarchiver"
+    }
 
     private let file: URL
     /// The journal's folders, with how many expansions of this process run in each.

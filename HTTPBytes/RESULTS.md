@@ -865,3 +865,13 @@ body keeping the encoder's memory. 1 MB of text with a reused encoder (p50, unde
 
 `Allocations:Body_encode_zstd`: 0. Tests: zstd bodies decoded whole and fed 7 and 1,000 bytes at a time, and through the
 coding-then-chunking pipeline and `HTTPBodyDecoder`.
+
+## 2026-12-05: the M3 Ultra benchmark pass (baselines `m3u-1205-predeps` → `m3u-1205-before` → `m3u-1205-after`)
+
+`HTTPBytes/Benchmarks`, instructions (other sessions kept the load at 3–27; times aren't compared).
+
+- **The references' updates** (`predeps` → `before`: llhttp v9.4.4 → v9.5.0, ls-hpack to `604c00f`, swift-nio 2.105.3,
+  swift-nio-http2 1.46.1): llhttp's rows took 4–7% more instructions (request heads +4–7%, response heads +5.6–5.9%,
+  chunked bodies +5–6%); nothing else moved more than 3%. HTTPBytes' lead over llhttp grew by as much.
+- **This pass's Bytes and BytesCompression** (`before` → `after`): no HTTPBytes row moved more than 2% (only
+  NIOHPACK's decode, −3.9%, not ours). Bytes' bounds fixes and `@export(implementation)` left HTTPBytes' code as it was.

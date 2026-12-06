@@ -492,6 +492,18 @@ public struct Quarantine: Sendable, Hashable {
         let result = value.withUnsafeBytes { unsafe Sys.fsetxattr(descriptor, EntryAttributes.quarantine, $0.baseAddress, $0.count, 0) }
         return result == 0 ? nil : errno
     }
+
+    /// Sets it on the item at `path` (NUL-terminated), following no symbolic link in it, the last component's included
+    /// (`XATTR_NOFOLLOW_ANY`).
+    ///
+    /// - Returns: `nil`, or the `errno` of a failure.
+    func apply(path: UnsafePointer<CChar>) -> Int32? {
+        // Unsafe: `path` and the value's buffer to `setxattr`. Safe: the caller's NUL-terminated path, and the array's own
+        // `count` bytes (or `nil` and 0), valid inside `withUnsafeBytes`, read only during the call; the name is a string
+        // constant's C string.
+        let result = value.withUnsafeBytes { unsafe Sys.setxattr(path, EntryAttributes.quarantine, $0.baseAddress, $0.count, XATTR_NOFOLLOW_ANY) }
+        return result == 0 ? nil : errno
+    }
 }
 
 /// NUL-terminated copies of byte runs, on the stack.

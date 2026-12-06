@@ -13,8 +13,8 @@ internal import CBytesCrypto
 // pipelined AES units stay busy. Elsewhere, and in `Portable` builds, the cipher is bitsliced (`AESBitsliced`,
 // BearSSL's `aes_ct64`: four blocks in eight 64-bit planes, the S-box as a Boolean circuit), so no memory access or
 // branch depends on the key or data (table-based AES leaks its key through cache timing). The arithmetic S-box below
-// (the field inversion and affine map on sixteen lanes) runs only in the key schedule and in `encryptPortably`, the
-// tests' second reference.
+// (the field inversion and affine map on sixteen lanes) runs only in the portable builds' key schedule and in
+// `encryptPortably`, the tests' second reference; with the instructions the key schedule's SubWord is an `aese`.
 
 /// An AES key schedule, for encrypting blocks: counter mode and GCM. 128-, 192-, or 256-bit keys.
 ///
@@ -25,12 +25,12 @@ internal import CBytesCrypto
 /// ```
 public struct AES: Sendable {
     /// The round keys: one per round and one more, 11, 13, or 15.
-    @usableFromInline var roundKeys: InlineArray<15, SIMD16<UInt8>>
+    @export(implementation) var roundKeys: InlineArray<15, SIMD16<UInt8>>
     /// The number of rounds: 10, 12, or 14.
     public let rounds: Int
     #if !(HardwareCrypto && arch(arm64) && !Portable)
     /// The round keys bitsliced, eight words a round (``AESBitsliced``): the portable builds' cipher.
-    @usableFromInline let bitslicedKeys: InlineArray<120, UInt64>
+    @export(implementation) let bitslicedKeys: InlineArray<120, UInt64>
     #endif
 
     /// A key schedule for `key`.
@@ -73,10 +73,20 @@ public struct AES: Sendable {
     }
 
     /// The S-box applied to each byte of `word`, constant-time.
+    ///
+    /// With the AES instructions, `aese` with a zero round key on the word in all four columns: SubBytes on every
+    /// byte, and ShiftRows, which moves bytes between columns, changes nothing when the columns are equal. About ten
+    /// instructions a word; the arithmetic S-box below took about 600 (a 128-bit key schedule 7,269 instructions).
+    @inline(__always)
     static func subWord(_ word: UInt32) -> UInt32 {
+        #if HardwareCrypto && arch(arm64) && !Portable
+        let columns = bitCast(SIMD4<UInt32>(repeating: word), to: SIMD16<UInt8>.self)
+        return bitCast(bytes_aese(columns, .zero), to: SIMD4<UInt32>.self)[0]
+        #else
         let lanes = SIMD16<UInt8>(truncatingIfNeeded: SIMD16<UInt32>(word, word >> 8, word >> 16, word >> 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
         let substituted = AES.substitute(lanes)
         return UInt32(substituted[0]) | UInt32(substituted[1]) << 8 | UInt32(substituted[2]) << 16 | UInt32(substituted[3]) << 24
+        #endif
     }
 
     /// `x × 2` in AES's field, GF(2⁸) modulo x⁸ + x⁴ + x³ + x + 1.
@@ -251,11 +261,11 @@ public struct AES: Sendable {
         }
 
         /// The next counter block, in memory order.
-        @usableFromInline var block: SIMD2<UInt64>
-        @usableFromInline let layout: Layout
+        @export(implementation) var block: SIMD2<UInt64>
+        @export(implementation) let layout: Layout
         /// Keystream bytes made but not yet used, from a call that ended mid-block.
-        @usableFromInline var pending = SIMD16<UInt8>.zero
-        @usableFromInline var pendingCount = 0
+        @export(implementation) var pending = SIMD16<UInt8>.zero
+        @export(implementation) var pendingCount = 0
 
         /// A 128-bit little-endian counter starting at `value`: WinZip AES's (which starts at 1).
         ///
@@ -379,13 +389,11 @@ public struct AES: Sendable {
         guard count > 0, let source = unsafe source, let target = unsafe target else { return }
         var offset = 0
         // Unsafe (throughout): the caller's `count` bytes at `source` and `target` (see the callers); every access
-        // below is at an offset under `count`, a byte or a whole 16-byte block that fits.
-        // Finish the keystream block a previous call started.
-        while counter.pendingCount > 0 && offset < count {
-            let byte = unsafe source.load(fromByteOffset: offset, as: UInt8.self) ^ counter.pending[16 &- counter.pendingCount]
-            unsafe target.storeBytes(of: byte, toByteOffset: offset, as: UInt8.self)
-            counter.pendingCount &-= 1
-            offset &+= 1
+        // below is at an offset under `count`: a whole 16-byte block that fits, or a partial block's loads and stores
+        // within the bytes left (`xorPartialBlock`).
+        // Finish the keystream block a previous call started (out of line: only streams in pieces get here).
+        if counter.pendingCount > 0 {
+            offset = unsafe Self.finishPending(source, target, count: count, counter: &counter)
         }
         #if HardwareCrypto && arch(arm64) && !Portable
         // Unsafe: the same buffers, 192 bytes at a time while that many remain, then 128, then the rest in one pass.
@@ -425,14 +433,24 @@ public struct AES: Sendable {
             // A partial block: use what's needed, keep the rest.
             let stream = encrypt(counter.next())
             let used = count &- offset
-            for index in 0..<used {
-                let byte = unsafe source.load(fromByteOffset: offset &+ index, as: UInt8.self) ^ stream[index]
-                unsafe target.storeBytes(of: byte, toByteOffset: offset &+ index, as: UInt8.self)
-            }
+            unsafe xorPartialBlock(source + offset, target + offset, count: used, stream)
             counter.pending = stream
             counter.pendingCount = 16 &- used
         }
         #endif
+    }
+
+    /// XORs the first bytes of `count` (at least 1) with the keystream `counter` has pending, as many as both have:
+    /// its unused bytes (the last `pendingCount`) shifted down to the start, then one partial block. Returns how many.
+    @unsafe @inline(never)
+    static func finishPending(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, count: Int, counter: inout Counter) -> Int {
+        let take = min(counter.pendingCount, count)
+        let shift = UInt128(truncatingIfNeeded: 8 &* (16 &- counter.pendingCount))
+        let stream = UInt128(littleEndian: bitCast(counter.pending, to: UInt128.self)) &>> shift
+        // Unsafe: the caller's first `count` bytes at each pointer; `take` (1…15) of them.
+        unsafe xorPartialBlock(source, target, count: take, bitCast(stream.littleEndian, to: SIMD16<UInt8>.self))
+        counter.pendingCount &-= take
+        return take
     }
 
     #if HardwareCrypto && arch(arm64) && !Portable
@@ -448,55 +466,59 @@ public struct AES: Sendable {
         // A pass holds at most 128 bytes: more left would be dropped, not encrypted.
         precondition(left < 128, "Counter mode's batches left 128 bytes or more")
         // Unsafe (each): as above; `left` (under 128) bytes from `offset` fit.
+        let stream: SIMD16<UInt8>
         if left == 0 {
             return
         } else if left <= 16 {
             var one = InlineArray<1, SIMD16<UInt8>>(repeating: .zero)
-            unsafe counterModePass(&one, source, target, offset: offset, length: left, counter: &counter)
+            stream = unsafe counterModePass(&one, source, target, offset: offset, length: left, counter: &counter)
         } else if left <= 32 {
             var two = InlineArray<2, SIMD16<UInt8>>(repeating: .zero)
-            unsafe counterModePass(&two, source, target, offset: offset, length: left, counter: &counter)
+            stream = unsafe counterModePass(&two, source, target, offset: offset, length: left, counter: &counter)
         } else if left <= 64 {
             var four = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
-            unsafe counterModePass(&four, source, target, offset: offset, length: left, counter: &counter)
+            stream = unsafe counterModePass(&four, source, target, offset: offset, length: left, counter: &counter)
         } else {
             var eight = InlineArray<8, SIMD16<UInt8>>(repeating: .zero)
-            unsafe counterModePass(&eight, source, target, offset: offset, length: left, counter: &counter)
+            stream = unsafe counterModePass(&eight, source, target, offset: offset, length: left, counter: &counter)
+        }
+        // A partial last block, once for every pass size: use what's needed, keep the rest.
+        let used = left & 15
+        if used > 0 {
+            // Unsafe: the last `used` bytes of the `left` from `offset`.
+            unsafe xorPartialBlock(source + (count &- used), target + (count &- used), count: used, stream)
+            counter.pending = stream
+            counter.pendingCount = 16 &- used
         }
     }
 
-    /// `length` bytes (1…16·`blocks`) from `offset` through one pass of `blocks` blocks (`pass` is scratch, its size
-    /// the pass's); slots past what `length` needs encrypt zero and are dropped, without advancing the counter.
+    /// The whole blocks of `length` bytes (1…16·`blocks`) from `offset` through one pass of `blocks` blocks (`pass` is
+    /// scratch, its size the pass's); returns the keystream block after them, for a partial last block (zero if
+    /// there's none). Slots past what `length` needs encrypt zero and are dropped, without advancing the counter.
     @unsafe
     @inline(__always)
     func counterModePass<let blocks: Int>(
         _ pass: inout InlineArray<blocks, SIMD16<UInt8>>, _ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer,
         offset: Int, length: Int, counter: inout Counter
-    ) {
+    ) -> SIMD16<UInt8> {
         let needed = (length &+ 15) &>> 4
         for index in 0..<blocks {
             pass[index] = index < needed ? counter.next() : .zero
         }
         encryptBlocks(&pass)
         let whole = length &>> 4
-        for index in 0..<blocks where index < whole {
-            let at = offset &+ 16 &* index
-            // Unsafe: within the `length` bytes from `offset` (the caller's).
-            let block = unsafe source.loadUnaligned(fromByteOffset: at, as: SIMD16<UInt8>.self) ^ pass[index]
-            unsafe target.storeBytes(of: block, toByteOffset: at, as: SIMD16<UInt8>.self)
-        }
-        let used = length &- 16 &* whole
-        if used > 0 {
-            let stream = pass[whole]
-            let at = offset &+ 16 &* whole
-            for index in 0..<used {
-                // Unsafe: the last `used` bytes of the `length` from `offset`.
-                let byte = unsafe source.load(fromByteOffset: at &+ index, as: UInt8.self) ^ stream[index]
-                unsafe target.storeBytes(of: byte, toByteOffset: at &+ index, as: UInt8.self)
+        var stream = SIMD16<UInt8>.zero
+        for index in 0..<blocks {
+            if index < whole {
+                let at = offset &+ 16 &* index
+                // Unsafe: within the `length` bytes from `offset` (the caller's).
+                let block = unsafe source.loadUnaligned(fromByteOffset: at, as: SIMD16<UInt8>.self) ^ pass[index]
+                unsafe target.storeBytes(of: block, toByteOffset: at, as: SIMD16<UInt8>.self)
+            } else if index == whole {
+                stream = pass[index]
             }
-            counter.pending = stream
-            counter.pendingCount = 16 &- used
         }
+        return stream
     }
     #endif
 

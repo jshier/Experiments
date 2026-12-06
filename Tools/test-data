@@ -41,7 +41,7 @@
 #   structured-field-tests  httpwg/structured-field-tests: RFC 9651's test suite (JSON). HTTPBytes' Structured Fields.
 #   picohttpparser, llhttp, ls-hpack, ls-qpack
 #                         C references for HTTPBytes' benchmarks and differential tests (MIT licensed): h2o's
-#                         picohttpparser, llhttp's release v9.4.4 (generated C), LiteSpeed's ls-hpack and ls-qpack
+#                         picohttpparser, llhttp's release v9.5.0 (generated C), LiteSpeed's ls-hpack and ls-qpack
 #                         v2.7.1. HTTPBytes/Benchmarks builds them from here.
 #   llhttp-tests          llhttp's source tree: its markdown test suite (test/request, test/response), malformed and
 #                         smuggling cases for HTTPBytes' HTTP/1 tests.
@@ -115,6 +115,10 @@
 #                         and `7zz a` (when installed), with manifests of what `aa extract`, `ditto -x`, bsdtar, and
 #                         `7zz x` make of each, for the archive packages' bulk tests and benchmarks
 #                         (NativeArchives/Fixtures/sdk-shaped; about 150 MB, a minute; made again for a new SDK).
+#   sdk-compressed        sdk-shaped's tar as one single compressed file per codec (bzip2, xz, .lzma, zstd, lz4,
+#                         LZFSE, compress's .Z) and plain, each checked to decompress to the same tar, for the Nunarchiver
+#                         app's baseline (Nunarchiver's `mise run bench`) and the single-file decoders
+#                         (NativeArchives/Fixtures/sdk-compressed; needs sdk-shaped, Homebrew's xz, zstd, lz4; about 250 MB).
 #
 # To add a set: add lines to DOWNLOADS (set, URL, SHA-256, file name) or a line to GENERATED (set, generator
 # script relative to the repository, then after commas any files outside its directory it reads (hashed with it), the
@@ -211,9 +215,9 @@ hpack-test-case https://github.com/http2jp/hpack-test-case/archive/8a1406e7d14bf
 qifs https://github.com/qpackers/qifs/archive/da52cd936b3e34dac7ac12aa8066fc57676af106.tar.gz 2c0c04bab6ff5b8c93a6a7ce1a4fdda5f6ef158b2e1ad112e7dbca26125f3f47 qifs-da52cd9.unpack.tar.gz
 structured-field-tests https://github.com/httpwg/structured-field-tests/archive/4a4782f8234512af133f6f57c4ca998578b57110.tar.gz 6fabcf493c28a1550d076b423bff2210f5891cad61bcd1bf627a978299b5a8f6 structured-field-tests-4a4782f.unpack.tar.gz
 picohttpparser https://github.com/h2o/picohttpparser/archive/dd573d8fa9264c646a400e96ce9f07dea6f156e4.tar.gz 242e0de712cbaf326a507028101916ab8310b34fd4eef112339c71fcbb02a753 picohttpparser-dd573d8.unpack.tar.gz
-llhttp https://github.com/nodejs/llhttp/archive/816485216511b86459b2e6478190e14c38c14891.tar.gz b7b066789a497396aa6a49394fbe75dc8342bf71a29c5da6ac58c0075f3de3f9 llhttp-release-v9.4.4.unpack.tar.gz
-llhttp-tests https://github.com/nodejs/llhttp/archive/85c5d42cd563d5426a478d32248a45ee81f4b635.tar.gz c6479645e1e74af8476f818859857f5b72df5776112eebfd26351d3a8ce3b3df llhttp-85c5d42.unpack.tar.gz
-ls-hpack https://github.com/litespeedtech/ls-hpack/archive/1e86be72a85e8f72a7f42254a1d97a4eb0bf988f.tar.gz 2ce3cc4bf4352408a11fab5c6ad4a1634c86a45d756871310baa58c4e0a3b720 ls-hpack-1e86be7.unpack.tar.gz
+llhttp https://github.com/nodejs/llhttp/archive/ef74aca5c673d6f682214a63ec9f5d23aff977f4.tar.gz 00f3865dca2eefc444a0ba8fa030bc91a0b314e1de79b0463429261f41252822 llhttp-release-v9.5.0.unpack.tar.gz
+llhttp-tests https://github.com/nodejs/llhttp/archive/51a7cb1fbc1426ff4c3528d771e0563d3c9a17f7.tar.gz 11e8657550b31ef330a54321e4c38eacf384aaf70513097f87d13deea1122030 llhttp-v9.5.0-51a7cb1.unpack.tar.gz
+ls-hpack https://github.com/litespeedtech/ls-hpack/archive/604c00f2f6a5c5c3ce796d6024b45975fd31b5fe.tar.gz 0d9ee44749bdad35778fef0f45fe82bc1e30e4763440f5c182a2a9b8644583f7 ls-hpack-604c00f.unpack.tar.gz
 ls-qpack https://github.com/litespeedtech/ls-qpack/archive/a80aaa1a0292c1bc6c47259b29828a3cf1e67120.tar.gz 86daa11dcaef9a44175e44eb95cb05057dc5d04114098ad86d8cb71613d815d7 ls-qpack-v2.7.1.unpack.tar.gz
 cursed-http https://github.com/public/cursed-http/archive/5e10ca8a31c04868a4c74d8cd901dbad941e03eb.tar.gz 65b6a17d7de90c7249f983eb87512e3b7f8e3df71dd21c58b4769b34f0eaa696 cursed-http-5e10ca8.unpack.tar.gz
 http-garden https://raw.githubusercontent.com/narfindustries/http-garden/b417e806c1b15e8ea0b9312f81a91fbdcbc7a83e/TROPHIES.md 2dd921d89f1b14d977408c568abba66a40c2c6b87a2ebb72bc7573ea516598ea TROPHIES.md
@@ -240,6 +244,7 @@ archive-coverage Disk/Fixtures/archive-coverage/make-archives.sh - python3,opens
 mac-encodings NativeMacEncodings/Tests/NativeMacEncodingsTests/Fixtures/make-fixtures.sh - unar,perl,macos
 native7z-formats Native7z/Tests/Native7zTests/Fixtures/make-fixtures.sh - 7zz,macos
 sdk-shaped NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh,Disk/Fixtures/archive-coverage/manifest.py - python3,7zz,macos,sdk
+sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk-shaped xz,zstd,lz4,macos
 swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring.sh swift-crypto -
 "
 STAMP=".generator"

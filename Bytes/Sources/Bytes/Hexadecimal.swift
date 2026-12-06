@@ -31,7 +31,7 @@ public extension [UInt8] {
     /// - Parameter text: The digits, with nothing between them.
     /// - Throws: ``BytesError/invalidValue`` if `text` has an odd number of characters or one that isn't a hex
     ///   digit.
-    @inlinable
+    @export(implementation)
     init(hexadecimal text: some StringProtocol) throws(BytesError) {
         var string = String(text)
         string.makeContiguousUTF8() // `utf8Span` needs native, contiguous UTF-8.
@@ -72,7 +72,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than twice `bytes.byteCount` bytes remain. Nothing
     ///   is written.
     /// - Precondition: The writer is byte-aligned.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func write(hexadecimal bytes: RawSpan, uppercase: Bool = false) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing hexadecimal requires byte alignment: call alignToByte() first")
@@ -89,7 +89,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than half `text.byteCount` bytes remain;
     ///   ``BytesError/invalidValue`` for a byte that isn't a hex digit. The cursor doesn't move either way (an
     ///   invalid digit leaves the bytes before it written).
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     internal mutating func _write(hexadecimalDigits text: RawSpan) throws(BytesError) {
         precondition(_bitOffset == 0 && text.byteCount & 1 == 0)

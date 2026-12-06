@@ -104,12 +104,15 @@ extension ParallelStreamSource {
             guard let blocks = XZBlockIndex.locate(fileSize: file.count, read: read), blocks.count >= 2 else { return nil }
             var largest = 0, stored = 0, total = 0
             for block in blocks {
+                // Each block refused past the unit size before it's added: the sum then can't overflow (a forged index
+                // claiming sizes near `Int.max / 4` in several streams trapped here).
+                guard block.uncompressedSize <= maximumUnitSize else { return nil }
                 largest = max(largest, block.uncompressedSize)
                 stored = max(stored, block.storedSize)
                 total += block.uncompressedSize
             }
             // Small blocks cost more in handing them round than they gain.
-            guard largest <= maximumUnitSize, smallUnits || total / blocks.count >= 64 << 10 else { return nil }
+            guard smallUnits || total / blocks.count >= 64 << 10 else { return nil }
             return Shape(plan: .xz(blocks), units: blocks.count, slotCapacity: max(largest, 1), readCapacity: stored + 64, stateSize: 64 << 10)
         case let .zstd(maximumWindowSize, sizeHint):
             guard let frames = ZstdFrameIndex.locate(

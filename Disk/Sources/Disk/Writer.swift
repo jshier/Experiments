@@ -6,21 +6,31 @@ import Synchronization
 /// A scheduled file's destination, given to its source (``ContentSource/write(_:to:)``): write the file's bytes in
 /// order, in one call or several.
 ///
-/// - One write of the whole file (the usual case): written as it is, no copy. Compression runs first, then the file
-///   system calls, inside the limit.
+/// - One write of the whole file (the usual case): written as it is, no copy. Compression runs first, on the writer;
+///   then the file system calls, on a file system lane.
 /// - Several writes of a file up to `ExtractionSettings.stagingCapacity` (1 MiB): gathered in the writer's staging buffer, then
 ///   written as one.
 /// - A bigger file (or one of unknown size): streamed, each write written as it comes (or compressed a 64 KiB chunk at
 ///   a time into the resource fork, a batch of 16 chunks per call).
 ///
-/// The file is finished (its attributes set, and closed) after ``ContentSource/write(_:to:)`` returns, so a source can
-/// still fail it after its last write (a checksum that comes out wrong): throw, and the file is removed. A file written
-/// whole keeps its file system permit from that write until then, so the work after the last write should be short.
+/// A small whole file is prepared instead (compressed, and copied with its path into the writer's prepared files):
+/// the writer makes it later, with others, in one lane's job (``PreparedFiles``).
 ///
-/// It owns the writer's scratch while the source writes (the writer moves it in and out: no allocation).
+/// The file is finished (its attributes set, and closed) after ``ContentSource/write(_:to:)`` returns, so a source can
+/// still fail it after its last write (a checksum that comes out wrong): throw, and the file is removed (a prepared
+/// file is never made).
+///
+/// It uses the writer's scratch while the source writes (the writer's, lent: no allocation).
 public struct FileOutput: ~Copyable {
-    var core: WriterCore
-    let limiter: AsyncLimiter?
+    /// The writer's scratch: its lanes' jobs use it while the writer waits for them.
+    let scratch: WriterScratch
+    /// The scratch's core.
+    var core: WriterCore {
+        _read { yield scratch.core }
+        _modify { yield &scratch.core }
+    }
+
+    let lanes: FileSystemLanes
     let timings: WorkTimings?
     let progress: ExtractionProgress.Slot?
     let directory: Int32
@@ -67,19 +77,29 @@ public struct FileOutput: ~Copyable {
     var partial = 0
     /// Bytes written whole, counted with the entry by `complete()` (one progress add per file).
     var uncountedBytes = 0
-    /// A file written whole: its contents are written and it's still open (`descriptor`), its permit held, until
-    /// `complete()` finishes it (or `abandon()` removes it). Whether it's compressed.
+    /// A file written whole: its contents are written and it's still open (`descriptor`) until `complete()` finishes it
+    /// (or `abandon()` removes it). Whether it's compressed.
     var unfinished: Bool?
+    /// Whether a whole file is prepared (``PreparedFiles``) instead of made: the writer makes it later, with others.
+    let prepares: Bool
+    /// The file is prepared, the last of the core's prepared files: made later, counted then.
+    private(set) var isPrepared = false
+    /// Where the writer offered the files it holds prepared while the source writes (``PreparedOffers``), until they're
+    /// taken back: before this file joins them.
+    var offered: PreparedOffers?
+    /// A wait took the files offered (to make them): this file starts a new batch.
+    private(set) var preparedTaken = false
 
     init(
-        core: consuming WriterCore, limiter: AsyncLimiter?, timings: WorkTimings?, progress: ExtractionProgress.Slot?,
+        scratch: WriterScratch, lanes: FileSystemLanes, timings: WorkTimings?, progress: ExtractionProgress.Slot?,
         directory: Int32, leaf: Int, pathCount: Int, size: Int?, metadata: EntryMetadata, storage: Storage, deferred: Bool,
-        stagingCapacity: Int, writerIndex: Int = 0, identities: FileIdentities? = nil, identity: Int = -1
+        stagingCapacity: Int, writerIndex: Int = 0, identities: FileIdentities? = nil, identity: Int = -1, prepares: Bool = false
     ) {
+        self.prepares = prepares
         self.identities = identity >= 0 ? identities : nil
         self.identity = identity
-        self.core = core
-        self.limiter = limiter
+        self.scratch = scratch
+        self.lanes = lanes
         self.timings = timings
         self.progress = progress
         self.directory = directory
@@ -91,32 +111,52 @@ public struct FileOutput: ~Copyable {
         self.deferred = deferred
         self.stagingCapacity = stagingCapacity
         self.writerIndex = writerIndex
-        finalMode = self.core.destination.finalMode(metadata.mode, default: 0o644)
+        finalMode = scratch.core.destination.finalMode(metadata.mode, default: 0o644)
     }
 
-    consuming func takeCore() -> WriterCore { core }
+    // MARK: Lanes
 
-    // MARK: Admission
-
-    @inline(__always)
-    private func enter() async {
-        guard let limiter else { return }
+    /// Runs `work` on a file system lane and waits for it (timed as the writer's wait for the file system).
+    private func onLane<R: Sendable>(_ work: @escaping @Sendable () throws(DiskError) -> R) async throws(DiskError) -> R {
         let started = timings != nil ? MonotonicClock.now : 0
-        await limiter.acquire()
-        timings?.add(.wait, since: started)
+        defer { timings?.add(.wait, since: started) }
+        return try await lanes.run { _ throws(DiskError) -> R in try work() }
     }
 
-    @inline(__always)
-    private func leave() {
-        limiter?.release()
+    /// Creates the file on a lane, recording its identity (a file the passes reopen by path: ``FileIdentities``).
+    ///
+    /// - Returns: The descriptor, or -1 if skipped.
+    private func create() async throws(DiskError) -> Int32 {
+        let scratch = scratch, directory = directory, leaf = leaf, finalMode = finalMode, identities = identities, identity = identity
+        return try await onLane { () throws(DiskError) -> Int32 in
+            let descriptor = try scratch.core.create(directory: directory, leaf: leaf, mode: finalMode)
+            if descriptor >= 0 { Self.recordIdentity(descriptor, identities, identity) }
+            return descriptor
+        }
     }
 
-    /// Records the file just created (a file the passes reopen by path: ``FileIdentities``).
+    /// Records the file just created, if the passes reopen it.
     @inline(__always)
-    private func recordIdentity(_ descriptor: Int32) {
+    private static func recordIdentity(_ descriptor: Int32, _ identities: FileIdentities?, _ identity: Int) {
         guard let identities else { return }
         var info = stat()
         if Sys.fstat(descriptor, &info) == 0 { identities.record(identity, info) }
+    }
+
+    /// Finishes the open file on a lane (its attributes, then `close`); a failure removes it.
+    private mutating func finishAndClose(compressed: Bool) async throws(DiskError) {
+        guard let open = file.take() else { return }
+        let descriptor = open.release()
+        let scratch = scratch, metadata = metadata, finalMode = finalMode, deferred = deferred, directory = directory, leaf = leaf
+        try await onLane { () throws(DiskError) in
+            do throws(DiskError) {
+                try scratch.core.finish(descriptor, metadata: metadata, mode: finalMode, compressed: compressed, deferred: deferred)
+            } catch {
+                scratch.core.abandon(descriptor, directory: directory, leaf: leaf)
+                throw error
+            }
+            Sys.close(descriptor)
+        }
     }
 
     // MARK: Writing
@@ -194,7 +234,7 @@ public struct FileOutput: ~Copyable {
             // Unsafe: a pointer parameter. Safe: `nil` with a count of 0 (an empty file): nothing is read.
             try await unsafe writeWhole(nil, count: 0)
             mode = .done
-            try finishWhole()
+            try await finishWhole()
         case .staged:
             throw .invalidMetadata("\(bytesWritten) bytes of contents for a file of \(expectedSize ?? 0), \(core.pathRef.string)")
         case .streaming:
@@ -204,8 +244,10 @@ public struct FileOutput: ~Copyable {
             try await finishStream()
             mode = .done
         case .done:
-            try finishWhole()
+            try await finishWhole()
         }
+        // A prepared file is counted when it's made.
+        if isPrepared { return }
         if result != .skipped {
             progress?.add(entries: 1, bytes: uncountedBytes)
         } else {
@@ -215,34 +257,38 @@ public struct FileOutput: ~Copyable {
         uncountedBytes = 0
     }
 
-    /// Closes and removes what a failed file left (and gives back a permit a file written whole still holds).
+    /// Takes back the writer's prepared files, offered while the source wrote (``PreparedOffers``): into the core, before
+    /// this file joins them. If a wait took them they're its to make, and the core's files (none) are this file's batch.
+    mutating func reclaimPrepared() {
+        guard let offers = offered.take() else { return }
+        if let batch = offers.takeBack(writer: writerIndex) {
+            swap(&core.prepared, &batch.files)
+        } else {
+            preparedTaken = true
+        }
+    }
+
+    /// Closes and removes what a failed file left (and forgets a prepared one: it's never made).
     mutating func abandon() {
+        if isPrepared {
+            core.prepared.removeLast()
+            isPrepared = false
+        }
         if let open = file.take() {
             core.abandon(open.release(), directory: directory, leaf: leaf)
         }
-        if unfinished != nil {
-            unfinished = nil
-            leave()
-        }
+        unfinished = nil
     }
 
-    /// Finishes a file written whole, once its source has returned: the one call for its attributes, then `close`,
-    /// inside the permit its write took.
-    private mutating func finishWhole() throws(DiskError) {
+    /// Finishes a file written whole, once its source has returned: the one call for its attributes, then `close`.
+    private mutating func finishWhole() async throws(DiskError) {
         guard let compressed = unfinished else { return }
         unfinished = nil
-        defer { leave() }
-        do throws(DiskError) {
-            try core.finish(descriptor, metadata: metadata, mode: finalMode, compressed: compressed, deferred: deferred)
-            file.take()?.close()
-        } catch {
-            if let open = file.take() { core.abandon(open.release(), directory: directory, leaf: leaf) }
-            throw error
-        }
+        try await finishAndClose(compressed: compressed)
     }
 
-    /// A whole file in memory: compressed outside the limit, then made inside it. It stays open, holding its permit,
-    /// until `complete()` finishes it (``finishWhole()``).
+    /// A whole file in memory: compressed here, then made on a lane (or prepared, to be made later with others). It
+    /// stays open until `complete()` finishes it (``finishWhole()``).
     private mutating func writeWhole(_ data: UnsafeRawPointer?, count: Int) async throws(DiskError) {
         // The caller's contract: `data` is `count` bytes (the source's span, or the staging buffer; `nil` for none) that
         // stay valid and unchanged until this returns, across its waits.
@@ -250,6 +296,19 @@ public struct FileOutput: ~Copyable {
         // Unsafe: `data` to `prepare`. Safe: the caller's `count` bytes, as above; `prepare` only reads them.
         let form = unsafe core.prepare(data, count: count, storage: storage)
         timings?.add(.compress, since: started)
+        if prepares {
+            reclaimPrepared()
+            // Kept, with its path, in the core's prepared files: made later with others. The writer checked the file is
+            // one `prepareFile` takes (one batch at most) and that the arena has room for it.
+            // Unsafe: `data` to `prepareFile`. Safe: the caller's `count` bytes (or `nil`), as above, read during the
+            // call; `form` is what `prepare` made from them, its bytes still in the core's output.
+            unsafe core.prepareFile(
+                form, data: data, count: count, directory: directory, leaf: leaf, pathCount: pathCount, metadata: metadata,
+                finalMode: finalMode, deferred: deferred, identity: identities != nil ? identity : -1
+            )
+            isPrepared = true
+            return
+        }
         // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
         if case let .batches(policy) = form, let data = unsafe data {
             // Unsafe: `data` to `writeBatches`, across its waits. Safe: the caller's `count` bytes, valid until this
@@ -258,30 +317,29 @@ public struct FileOutput: ~Copyable {
             uncountedBytes = count
             return
         }
-        await enter()
-        let descriptor: Int32
-        do throws(DiskError) {
-            descriptor = try core.create(directory: directory, leaf: leaf, mode: finalMode)
-        } catch {
-            leave()
-            throw error
+        let scratch = scratch, directory = directory, leaf = leaf, finalMode = finalMode, identities = identities, identity = identity
+        // Unsafe: `data` lent to the lane's job. Safe: the caller's `count` bytes, valid until this returns, which it
+        // does only after the job (this task waits for it).
+        let lent = unsafe Lent(data)
+        let opened = try await onLane { () throws(DiskError) -> (descriptor: Int32, compressed: Bool)? in
+            let descriptor = try scratch.core.create(directory: directory, leaf: leaf, mode: finalMode)
+            guard descriptor >= 0 else { return nil }
+            Self.recordIdentity(descriptor, identities, identity)
+            do throws(DiskError) {
+                // Unsafe: `data` to `write`. Safe: the caller's `count` bytes (or `nil`), lent above; `form` is what
+                // `prepare` made from them, its bytes still in the core's output (nothing has used it since).
+                return try unsafe (descriptor, scratch.core.write(descriptor, form: form, data: lent.value, count: count))
+            } catch {
+                scratch.core.abandon(descriptor, directory: directory, leaf: leaf)
+                throw error
+            }
         }
-        guard descriptor >= 0 else {
-            leave()
+        guard let opened else {
             result = .skipped
             return
         }
-        recordIdentity(descriptor)
-        do throws(DiskError) {
-            // Unsafe: `data` to `write`. Safe: the caller's `count` bytes (or `nil`), still valid; `form` is what
-            // `prepare` made from them above, its bytes still in the core's output (nothing has used it since).
-            unfinished = try unsafe core.write(descriptor, form: form, data: data, count: count)
-            file = OwnedDescriptor(adopting: descriptor, kind: .fileBeingWritten)
-        } catch {
-            core.abandon(descriptor, directory: directory, leaf: leaf)
-            leave()
-            throw error
-        }
+        file = OwnedDescriptor(adopting: opened.descriptor, kind: .fileBeingWritten)
+        unfinished = opened.compressed
         switch form {
         case .inline: result = .inline
         case .fork: result = .resourceFork
@@ -290,28 +348,20 @@ public struct FileOutput: ~Copyable {
         uncountedBytes = count
     }
 
-    /// A whole file in memory of more than one batch: each batch compressed outside the limit, written inside it.
+    /// A whole file in memory of more than one batch: each batch compressed here, written on a lane.
     private mutating func writeBatches(_ data: UnsafeRawPointer, count: Int, policy: StoragePolicy) async throws(DiskError) {
         // The caller's contract: `data` is the whole file's `count` bytes, valid and unchanged until this returns.
-        await enter()
-        let created: Int32
-        do throws(DiskError) {
-            created = try core.create(directory: directory, leaf: leaf, mode: finalMode)
-        } catch {
-            leave()
-            throw error
-        }
-        leave()
+        let created = try await create()
         guard created >= 0 else {
             result = .skipped
             return
         }
-        recordIdentity(created)
         file = OwnedDescriptor(adopting: created, kind: .fileBeingWritten)
         let chunkCount = (count + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
-        core.reserveTable(chunkCount + 1)
-        var forkOffset = (chunkCount + 1) * 4
+        core.reserveTable(chunks: chunkCount, layout: policy.codec.forkLayout)
+        var forkOffset = policy.codec.forkLayout.dataStart(chunks: chunkCount)
         var chunk = 0
+        let scratch = scratch
         while chunk < chunkCount {
             let end = min(chunkCount, chunk + Decmpfs.batchChunks)
             let started = timings != nil ? MonotonicClock.now : 0
@@ -319,25 +369,25 @@ public struct FileOutput: ~Copyable {
             // its `chunkCount` chunks, and the table was reserved for all of them above.
             let written = unsafe core.compressBatch(data, count: count, chunks: chunk..<end, forkOffset: forkOffset, policy: policy)
             timings?.add(.compress, since: started)
-            await enter()
-            defer { leave() }
-            // Unsafe: the output's base to `setAttribute`. Safe: the `written` bytes `compressBatch` just put there,
-            // in the core's storage, which only this task uses (the wait above included); read during the call.
-            try unsafe core.setAttribute(descriptor, Decmpfs.resourceFork, core.output.base, count: written, position: forkOffset)
+            let position = forkOffset
+            try await onLane { () throws(DiskError) in
+                // Unsafe: the output's base to `setAttribute`. Safe: the `written` bytes `compressBatch` just put
+                // there, in the core's storage, which only this job uses while the writer waits; read during the call.
+                try unsafe scratch.core.setAttribute(created, Decmpfs.resourceFork, scratch.core.output.base, count: written, position: position)
+            }
             forkOffset += written
             chunk = end
         }
-        await enter()
-        let compressed: Bool
-        do throws(DiskError) {
-            // Unsafe: `data` to `finishFork`. Safe: the whole file's `count` bytes, still valid (the contract above);
-            // the table has the `chunkCount + 1` entries reserved above, every chunk's stored by the batches.
-            compressed = try unsafe core.finishFork(descriptor, end: forkOffset, size: count, policy: policy, data: data)
-        } catch {
-            leave()
-            throw error
+        // Unsafe: `data` lent to the lane's job. Safe: the whole file's `count` bytes, valid until this returns, which
+        // it does only after the job.
+        let lent = unsafe Lent(data)
+        let end = forkOffset
+        let compressed = try await onLane { () throws(DiskError) -> Bool in
+            // Unsafe: `data` to `finishFork`. Safe: lent above, read during the call; the table was reserved above,
+            // every chunk's entry stored by the batches.
+            try unsafe scratch.core.finishFork(created, end: end, size: count, policy: policy, data: lent.value)
         }
-        // Finished by `complete()`, in this permit (as `writeWhole`).
+        // Finished by `complete()` (as `writeWhole`).
         unfinished = compressed
         result = compressed ? .resourceFork : .plain
     }
@@ -345,27 +395,18 @@ public struct FileOutput: ~Copyable {
     // MARK: Streaming
 
     private mutating func openStream(first: RawSpan) async throws(DiskError) {
-        await enter()
-        let created: Int32
-        do throws(DiskError) {
-            created = try core.create(directory: directory, leaf: leaf, mode: finalMode)
-        } catch {
-            leave()
-            throw error
-        }
-        leave()
+        let created = try await create()
         if created < 0 {
             result = .skipped
             return
         }
-        recordIdentity(created)
         file = OwnedDescriptor(adopting: created, kind: .fileBeingWritten)
-        if case let .compressed(policy) = storage, let size = expectedSize, Decmpfs.forkFits(size: size), policy.codec.types.fork != 0,
+        if case let .compressed(policy) = storage, let size = expectedSize, Decmpfs.forkFits(size: size, layout: policy.codec.forkLayout), policy.allowsFork,
            !policy.skips(size: size, first: first.extracting(first: min(first.byteCount, 8))) {
             self.policy = policy
             let chunkCount = (size + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
-            core.reserveTable(chunkCount + 1)
-            forkOffset = (chunkCount + 1) * 4
+            core.reserveTable(chunks: chunkCount, layout: policy.codec.forkLayout)
+            forkOffset = policy.codec.forkLayout.dataStart(chunks: chunkCount)
         }
     }
 
@@ -375,12 +416,14 @@ public struct FileOutput: ~Copyable {
         // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
         guard result != .skipped, let data = unsafe data, count > 0 else { return }
         guard let policy else {
-            await enter()
-            defer { leave() }
-            let started = timings != nil ? MonotonicClock.now : 0
-            // Unsafe: `data` to `writeFully`. Safe: the caller's `count` bytes, as above; read during the call.
-            try unsafe FileIO.writeFully(descriptor, data, count: count, at: bytesWritten, path: core.pathRef)
-            timings?.add(.data, since: started)
+            let scratch = scratch, descriptor = descriptor, offset = bytesWritten
+            // Unsafe: `data` lent to the lane's job. Safe: the caller's `count` bytes, valid until this returns, which
+            // it does only after the job.
+            let lent = unsafe Lent(data)
+            try await onLane { () throws(DiskError) in
+                // Unsafe: `data` to `writeFully`. Safe: lent above; read during the call.
+                try unsafe FileIO.writeFully(descriptor, lent.value, count: count, at: offset, path: scratch.core.pathRef)
+            }
             return
         }
         let size = expectedSize! // Compressed streams have a size (`openStream`).
@@ -414,9 +457,9 @@ public struct FileOutput: ~Copyable {
 
     private mutating func compressChunk(_ data: UnsafeRawPointer, count: Int, policy: StoragePolicy) {
         let started = timings != nil ? MonotonicClock.now : 0
-        // Unsafe: stores chunk `chunkIndex`'s entry in the table. Safe: `openStream` reserved an entry for every chunk
-        // of the expected size and one more, and `write` refuses bytes past that size, so `chunkIndex` is one of them.
-        unsafe core.table.base.storeBytes(of: UInt32(forkOffset + batchBytes).littleEndian, toByteOffset: chunkIndex * 4, as: UInt32.self)
+        // Unsafe: stores chunk `chunkIndex`'s entry in the table. Safe: `openStream` reserved the table of the expected
+        // size's chunks, and `write` refuses bytes past that size, so `chunkIndex` is one of them.
+        unsafe policy.codec.forkLayout.storeEntry(core.table.base, index: chunkIndex, offset: forkOffset + batchBytes)
         // Unsafe: the chunk and the output at `batchBytes` to `compress`. Safe: `data` is the caller's `count` bytes,
         // a chunk at most (`stream`); a batch is flushed at 16 chunks, so `batchBytes` is at most 15 chunks of a chunk
         // and one byte, leaving the chunk and one byte `compress` needs within `outputCapacity`.
@@ -427,11 +470,13 @@ public struct FileOutput: ~Copyable {
 
     private mutating func flushBatch() async throws(DiskError) {
         guard batchBytes > 0 else { return }
-        await enter()
-        defer { leave() }
-        // Unsafe: the output's base to `setAttribute`. Safe: the batch's `batchBytes` bytes, written there by
-        // `compressChunk`, in the core's storage, which only this task uses; read during the call.
-        try unsafe core.setAttribute(descriptor, Decmpfs.resourceFork, core.output.base, count: batchBytes, position: forkOffset)
+        let scratch = scratch, descriptor = descriptor, count = batchBytes, position = forkOffset
+        try await onLane { () throws(DiskError) in
+            // Unsafe: the output's base to `setAttribute`. Safe: the batch's `count` bytes, written there by
+            // `compressChunk`, in the core's storage, which only this job uses while the writer waits; read during the
+            // call.
+            try unsafe scratch.core.setAttribute(descriptor, Decmpfs.resourceFork, scratch.core.output.base, count: count, position: position)
+        }
         forkOffset += batchBytes
         batchBytes = 0
         batchStart = chunkIndex
@@ -439,23 +484,52 @@ public struct FileOutput: ~Copyable {
 
     private mutating func finishStream() async throws(DiskError) {
         guard result != .skipped else { return }
-        if let policy {
-            try await flushBatch()
-            await enter()
-            defer { leave() }
-            // Unsafe: `finishFork`, which takes a pointer and writes the table's last entry. Safe: no data in memory
-            // (`nil`: the fork is read back if it doesn't pay); the table has the entries `openStream` reserved for
-            // the expected size, which `bytesWritten` equals here (`complete` checked), every chunk's stored.
-            let compressed = try unsafe core.finishFork(descriptor, end: forkOffset, size: bytesWritten, policy: policy, data: nil)
-            try core.finish(descriptor, metadata: metadata, mode: finalMode, compressed: compressed, deferred: deferred)
-            result = compressed ? .resourceFork : .plain
-        } else {
-            await enter()
-            defer { leave() }
-            try core.finish(descriptor, metadata: metadata, mode: finalMode, compressed: false, deferred: deferred)
+        guard let policy else {
+            try await finishAndClose(compressed: false)
             result = .plain
+            return
         }
-        file.take()?.close()
+        try await flushBatch()
+        let scratch = scratch, descriptor = descriptor, end = forkOffset, size = bytesWritten
+        // The table (`openStream` reserved the expected size's entries, which `bytesWritten` equals here: `complete`
+        // checked; every chunk's stored), then the header, or, if the fork doesn't pay, the file rewritten plain.
+        let pays = try await onLane { () throws(DiskError) -> Bool in
+            try scratch.core.finishStreamedFork(descriptor, end: end, size: size, policy: policy)
+        }
+        if !pays { try await lanes.unpack(descriptor, size: size, codec: policy.codec, scratch: scratch, timings: timings) }
+        try await finishAndClose(compressed: pays)
+        result = pays ? .resourceFork : .plain
+    }
+}
+
+extension FileSystemLanes {
+    /// Rewrites the open file `descriptor` (`size` bytes, its fork of `codec` chunks, the table written) plain, a batch of
+    /// chunks at a time: each read back on a lane, decompressed here (CPU work, outside the lanes), and written on a
+    /// lane; then the fork removed. Errors name the scratch's path.
+    nonisolated(nonsending) func unpack(_ descriptor: Int32, size: Int, codec: DiskCodec, scratch: WriterScratch, timings: WorkTimings?) async throws(DiskError) {
+        let chunkCount = (size + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
+        // Unsafe: the unpacker lent to the lanes' jobs. Safe: the scratch's own, used by this writer and, while it waits
+        // for each job, by that job only.
+        let unpacker = unsafe Lent(scratch.core.forkUnpacker)
+        var first = 0
+        while first < chunkCount {
+            let count = min(ForkUnpacker.batchChunks, chunkCount - first), batch = first
+            let started = timings != nil ? MonotonicClock.now : 0
+            try await run { _ throws(DiskError) in
+                try unsafe unpacker.value.read(descriptor, first: batch, count: count, layout: codec.forkLayout, path: scratch.core.pathRef)
+            }
+            timings?.add(.wait, since: started)
+            let decompressing = timings != nil ? MonotonicClock.now : 0
+            try unsafe unpacker.value.decompress(first: batch, count: count, size: size, codec: codec, path: scratch.core.pathRef)
+            timings?.add(.compress, since: decompressing)
+            let writing = timings != nil ? MonotonicClock.now : 0
+            try await run { _ throws(DiskError) in
+                try unsafe unpacker.value.write(descriptor, first: batch, count: count, size: size, path: scratch.core.pathRef)
+            }
+            timings?.add(.wait, since: writing)
+            first += count
+        }
+        try await run { _ throws(DiskError) in try unsafe unpacker.value.removeFork(descriptor, path: scratch.core.pathRef) }
     }
 }
 
@@ -463,17 +537,19 @@ public struct FileOutput: ~Copyable {
 
 /// A writer (a child task of the extraction): takes jobs from the queue and writes files. Owns its scratch, made on its
 /// first job (a writer that gets none, in an extraction of a few files, allocates nothing) and kept for the rest.
-/// It suspends only where a thread would have blocked: for a job, a file system permit, and a fork's turn.
+/// It suspends only where a thread would have blocked: for a job, a file system lane's work, and a fork's turn.
 @safe
 struct Writer<Source: ContentSource>: ~Copyable {
     let context: ExtractionContext<Source>
-    /// The scratch: `nil` until the first job, and while a `FileOutput` has it.
-    var core: WriterCore?
+    /// The scratch: `nil` until the first job.
+    var scratch: WriterScratch?
     let slot: ExtractionProgress.Slot?
     let index: Int
     /// This writer's part of the extraction's path buffers (``WriterCore/pathCapacity`` bytes): `pop` copies each
     /// job's path here, and the core names files from it.
     let pathBuffer: UnsafeMutableRawPointer
+    /// The prepared files on their way to a lane (``PreparedBatch``): made on first use, and again after a wait took them.
+    var batch: PreparedBatch?
 
     init(_ context: ExtractionContext<Source>, index: Int) {
         self.context = context
@@ -481,33 +557,51 @@ struct Writer<Source: ContentSource>: ~Copyable {
         // the `writers * pathCapacity` there (`index < writers`: `Extraction.run` starts that many); the storage
         // lives as long as the context, which this writer holds.
         unsafe pathBuffer = context.writerPaths.base + index * WriterCore.pathCapacity
-        core = nil
+        scratch = nil
         slot = context.options.progress?.slot(index + 1)
         self.index = index
+        batch = nil
     }
 
     var timings: WorkTimings? { context.options.collectsTimings ? context.timings : nil }
 
-    /// The scratch, made on first use; the caller gives it back (`core = consume …`) when it's done.
-    mutating func takeCore() -> WriterCore {
-        switch core.take() {
-        case let .some(core):
-            core
-        case .none:
-            // Unsafe: the path buffer's pointer to the core's initializer, which keeps it. Safe: `pathCapacity` bytes
-            // within `context.writerPaths` (`init`), which is passed along for the core to keep alive.
-            unsafe WriterCore(context.destination, stagingCapacity: context.options.stagingCapacity, path: pathBuffer, in: context.writerPaths)
-        }
+    /// The scratch, made on first use.
+    mutating func ownScratch() -> WriterScratch {
+        if let scratch { return scratch }
+        // Unsafe: the path buffer's pointer to the core's initializer, which keeps it. Safe: `pathCapacity` bytes within
+        // `context.writerPaths` (`init`), which is passed along for the core to keep alive.
+        let made = unsafe WriterScratch(WriterCore(context.destination, stagingCapacity: context.options.stagingCapacity, path: pathBuffer, in: context.writerPaths))
+        scratch = made
+        return made
+    }
+
+    /// The batch, made on first use.
+    mutating func ownBatch() -> PreparedBatch {
+        if let batch { return batch }
+        let made = PreparedBatch(largestFile: WriterCore.largestPreparedFile(stagingCapacity: context.options.stagingCapacity), slot: slot)
+        batch = made
+        return made
     }
 
     /// Writes jobs until the queue is closed and empty. After a failure (or cancellation) it still takes every job,
     /// skipping the work, so every content reference is released and the planner's pushes land.
+    ///
+    /// Small whole files are prepared (compressed) one after another and made together in one lane's job
+    /// (``PreparedFiles``): when the writer has prepared as many as it keeps, when the queue has no job ready, and before
+    /// any other job (whose waits mustn't depend on files it holds). While a prepared file's source writes, the files
+    /// held are offered to whatever waits for one of them (``PreparedOffers``).
     nonisolated(nonsending) mutating func run() async {
         let source = context.source
-        // Unsafe: the path buffer's pointer to `pop`, which writes a job's path and a NUL there. Safe: this writer's
-        // own `PATH_MAX + 1` bytes (`init`), all `pop` needs; no one else writes them, and the context keeps them
-        // allocated across the wait.
-        while let (job, pathCount) = unsafe await context.queue.pop(pathInto: pathBuffer) {
+        while true {
+            // Unsafe (both): the path buffer's pointer to `tryPop` and `pop`, which write a job's path and a NUL there.
+            // Safe: this writer's own `pathCapacity` bytes (`init`), all they need; no one else writes them, and the
+            // context keeps them allocated across the wait.
+            var next = hasPrepared ? unsafe context.queue.tryPop(pathInto: pathBuffer) : nil
+            if next == nil {
+                await makePrepared()
+                next = unsafe await context.queue.pop(pathInto: pathBuffer)
+            }
+            guard let (job, pathCount) = next else { break }
             var made = false
             if !context.isStopped {
                 switch job.kind {
@@ -517,11 +611,25 @@ struct Writer<Source: ContentSource>: ~Copyable {
                         // goes.
                         slot?.add(entries: 1, bytes: max(0, job.size))
                     } else {
-                        made = await writeFile(job, pathCount: pathCount)
+                        let prepares = preparesFile(job)
+                        // Made first: the arena hasn't room for this one, or this one isn't prepared (it may wait).
+                        if !prepares || !fitsPrepared(job.size) { await makePrepared() }
+                        switch await writeFile(job, pathCount: pathCount, prepares: prepares) {
+                        case .made: made = true
+                        case .notMade: break
+                        case .prepared:
+                            // Its bytes are copied: released now. Its state is finished once it's made.
+                            source.release(job.contents)
+                            if preparedIsFull { await makePrepared() }
+                            continue
+                        }
                     }
-                case .piece: await writePiece(job)
+                case .piece:
+                    await makePrepared()
+                    await writePiece(job)
                 }
             } else if job.kind == .piece {
+                await makePrepared()
                 // Mark the file failed, so later pieces don't wait for this one's turn.
                 context.largeFiles[job.largeFile].failTurns()
                 await pieceDone(job.largeFile)
@@ -535,56 +643,148 @@ struct Writer<Source: ContentSource>: ~Copyable {
         }
     }
 
-    /// Writes a file: `true` if it's there afterwards.
-    private nonisolated(nonsending) mutating func writeFile(_ job: WriteJob<Source.Contents>, pathCount: Int) async -> Bool {
-        if job.after >= 0, await !setAside(job) { return false }
-        var made = false
+    enum FileOutcome { case made, notMade, prepared }
+
+    /// Writes a file, or with `prepares` prepares it (``PreparedFiles``): made later, by `makePrepared()`.
+    private nonisolated(nonsending) mutating func writeFile(_ job: WriteJob<Source.Contents>, pathCount: Int, prepares: Bool) async -> FileOutcome {
+        if job.after >= 0, await !setAside(job) { return .notMade }
+        var outcome = FileOutcome.notMade
+        let scratch = ownScratch()
         var output = FileOutput(
-            core: takeCore(), limiter: context.fileSystem, timings: timings, progress: slot, directory: job.directory,
+            scratch: scratch, lanes: context.lanes, timings: timings, progress: slot, directory: job.directory,
             leaf: job.leaf, pathCount: job.asidePath > 0 ? job.asidePath - 1 : pathCount, size: job.size >= 0 ? job.size : nil, metadata: job.metadata,
             storage: job.storage, deferred: job.deferred, stagingCapacity: context.options.stagingCapacity,
-            writerIndex: index, identities: job.identity >= 0 ? context.identities : nil, identity: job.identity
+            writerIndex: index, identities: job.identity >= 0 ? context.identities : nil, identity: job.identity, prepares: prepares
         )
+        if prepares, await offerPrepared() { output.offered = context.offers }
         do throws(EntryError<Source.Failure>) {
             let started = timings != nil ? MonotonicClock.now : 0
             try await context.source.write(job.contents, to: &output)
+            output.reclaimPrepared()
             timings?.add(.produce, since: started)
             do throws(DiskError) {
                 try await output.complete()
             } catch {
                 throw .disk(error)
             }
-            context.counters.count(output.result, bytes: output.bytesWritten)
-            made = output.result != .skipped
+            if output.isPrepared {
+                outcome = .prepared
+            } else {
+                context.counters.count(output.result, bytes: output.bytesWritten)
+                outcome = output.result != .skipped ? .made : .notMade
+            }
         } catch {
+            output.reclaimPrepared()
             output.abandon()
-            context.fail(error, path: output.core.pathRef.string, tag: job.tag)
+            context.fail(error, path: scratch.core.pathRef.string, tag: job.tag)
         }
-        core = output.takeCore()
-        return made
+        // A wait took the files offered: they're its to make, and the next ones go in a new batch.
+        if output.preparedTaken { batch = nil }
+        if outcome == .prepared { scratch.core.prepared.setLast(sequence: job.sequence, tag: job.tag) }
+        return outcome
     }
 
-    /// A file that replaces an earlier one at the same item (`.keepLast`): waits for the earlier job (outside any
-    /// permit; it was popped before this one, so a writer has it or is done with it), then sets its item aside through
-    /// this file's own spelling: removed, or kept under a hidden name for the links to it. `false` if the extraction
-    /// stopped or the move failed (recorded).
+    // MARK: Prepared files
+
+    /// Whether the writer has prepared files to make.
+    private var hasPrepared: Bool {
+        guard let scratch else { return false }
+        return !scratch.core.prepared.isEmpty
+    }
+
+    /// Whether the writer has prepared as many files as it keeps.
+    private var preparedIsFull: Bool {
+        guard let scratch else { return false }
+        return scratch.core.prepared.isFull
+    }
+
+    private func fitsPrepared(_ size: Int) -> Bool {
+        scratch.map { $0.core.prepared.fits(size: size) } ?? true
+    }
+
+    /// Whether a file is prepared and made later with others: a whole file of known size the core takes
+    /// (`WriterCore.largestPreparedFile`), with no earlier item to set aside first (that waits).
+    private func preparesFile(_ job: WriteJob<Source.Contents>) -> Bool {
+        job.size >= 0 && job.size <= WriterCore.largestPreparedFile(stagingCapacity: context.options.stagingCapacity)
+            && job.after < 0 && job.asidePath == 0
+    }
+
+    /// Makes the prepared files in one lane's job (``FileSystemLanes``), and waits for them.
+    private nonisolated(nonsending) mutating func makePrepared() async {
+        guard hasPrepared, let scratch else { return }
+        let batch = ownBatch()
+        swap(&scratch.core.prepared, &batch.files)
+        let context = context
+        let started = timings != nil ? MonotonicClock.now : 0
+        // The job never throws: each file's failure is recorded as it happens.
+        _ = try? await context.lanes.run { core throws(DiskError) in
+            Self.make(batch, context: context, core: &core)
+        }
+        timings?.add(.wait, since: started)
+    }
+
+    /// Before a prepared file's source writes (which may wait, for anything): offers the files this writer holds
+    /// prepared to whatever may wait for one of them (``PreparedOffers``), or makes them now if something already does.
+    ///
+    /// - Returns: Whether they're offered (``FileOutput/reclaimPrepared()`` takes them back).
+    private nonisolated(nonsending) mutating func offerPrepared() async -> Bool {
+        guard let offers = context.offers, let states = context.jobStates, hasPrepared, let scratch else { return false }
+        let batch = ownBatch()
+        swap(&scratch.core.prepared, &batch.files)
+        if offers.offer(batch, writer: index, isWaited: states.isWaited) { return true }
+        swap(&scratch.core.prepared, &batch.files)
+        await makePrepared()
+        return false
+    }
+
+    /// Makes `batch`'s files with `core` (a lane's); then finishes their states, counts them, and forgets them. After a
+    /// stop, the rest are skipped (not made); a file that fails is removed and its failure recorded with its own path
+    /// and tag, and the others go on as the settings say.
+    fileprivate static func make(_ batch: PreparedBatch, context: ExtractionContext<Source>, core: inout WriterCore) {
+        let slot = batch.slot
+        let count = batch.files.count
+        for index in 0..<count {
+            if context.isStopped { continue }
+            do throws(DiskError) {
+                let stored = try core.makePrepared(batch.files, index, identities: context.identities)
+                batch.files.setStored(index, stored)
+            } catch {
+                context.fail(.disk(error), path: batch.files.path(index), tag: batch.files.items[index].tag)
+            }
+        }
+        for index in 0..<count {
+            let item = batch.files.items[index]
+            if let stored = item.stored {
+                context.counters.count(stored, bytes: item.size)
+                slot?.add(entries: 1, bytes: item.size)
+            }
+            if item.sequence >= 0 { context.jobStates?.finish(item.sequence, made: item.stored.map { $0 != .skipped } ?? false) }
+        }
+        batch.files.removeAll()
+    }
+
+    /// A file that replaces an earlier one at the same item (`.keepLast`): waits for the earlier job (it was popped
+    /// before this one, so a writer has it or is done with it), then sets its item aside through this file's own
+    /// spelling, on a lane: removed, or kept under a hidden name for the links to it. `false` if the extraction stopped
+    /// or the move failed (recorded).
     private nonisolated(nonsending) func setAside(_ job: WriteJob<Source.Contents>) async -> Bool {
-        let outcome = await context.jobStates?.wait(job.after) ?? .made
+        let outcome = await context.waitForJob(job.after)
         if outcome == .stopped || context.isStopped { return false }
         guard outcome == .made else { return true }
         let context = context
-        // Unsafe: the earlier item's path and the job's, C strings in this writer's path buffer. Safe: `pop` wrote the
-        // job's path, a NUL, the earlier path (`job.asidePath` on), and a NUL there; nothing changes the buffer until
-        // the next job.
-        let earlier = unsafe pathBuffer.advanced(by: job.asidePath).assumingMemoryBound(to: CChar.self)
-        let path = unsafe PathRef(cString: pathBuffer.assumingMemoryBound(to: CChar.self))
+        // Unsafe: the earlier item's path and the job's, C strings in this writer's path buffer, lent to the lane's job.
+        // Safe: `pop` wrote the job's path, a NUL, the earlier path (`job.asidePath` on), and a NUL there; nothing
+        // changes the buffer until the next job, and this task waits for the job.
+        let earlier = unsafe Lent(pathBuffer.advanced(by: job.asidePath).assumingMemoryBound(to: CChar.self))
+        let path = unsafe Lent(PathRef(cString: pathBuffer.assumingMemoryBound(to: CChar.self)))
+        let after = job.after, hide = job.hide
         do throws(DiskError) {
-            try await context.fileSystem.withPermit { () throws(DiskError) in
+            try await context.lanes.run { _ throws(DiskError) in
                 // Unsafe: `earlier` and `path` to `setAside`. Safe: as above, read during the call.
-                try unsafe context.destination.setAside(context.destination.root, earlier, sequence: job.after, hidden: job.hide, probe: context.probe, path: path)
+                try unsafe context.destination.setAside(context.destination.root, earlier.value, sequence: after, hidden: hide, probe: context.probe, path: path.value)
             }
         } catch {
-            context.fail(.disk(error), path: path.string, tag: job.tag)
+            context.fail(.disk(error), path: unsafe path.value.string, tag: job.tag)
             return false
         }
         return true
@@ -597,8 +797,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
     /// Plain, a piece is one `pwrite` at its offset, in its turn (pieces in order). Compressed, pieces go into the fork in order (chunk
     /// offsets are cumulative), but they compress in parallel, before their turn: each chunk's output moves back over
     /// the piece's own consumed input (no other job reads those bytes), so a piece needs no memory of its own and its
-    /// turn is only the writes. If output would reach input not yet compressed, the rest is compressed after the turn,
-    /// a batch at a time.
+    /// turn is only the writes: one lane's job, which passes the turn on itself (no wait for the writer to be scheduled
+    /// again). If output would reach input not yet compressed, the rest is compressed after the turn, a batch at a time.
     ///
     /// A chunk may start in earlier pieces (the job's bridge). A piece only overwrites input before its last chunk's
     /// end, so the bridges' bytes are intact. Whether compressing paid is decided on the whole file when the last piece
@@ -608,8 +808,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
         do throws(DiskError) {
             try await writePiece(job, state)
         } catch {
-            state.failTurns()
-            context.fail(.disk(error), path: state.pathRef.string, tag: state.tag)
+            let context = context
+            state.fail(error) { context.fail(.disk($0), path: state.pathRef.string, tag: state.tag) }
         }
         slot?.add(entries: 0, bytes: job.count + job.bridgedBytes)
         await pieceDone(job.largeFile)
@@ -631,40 +831,44 @@ struct Writer<Source: ContentSource>: ~Copyable {
         // Unsafe: the address of the piece's bytes, kept in `data`. Safe: `job.count` bytes (`pieceBase` checked) that
         // the job holds, at that address, until `run` releases its contents after this returns.
         let data = try unsafe Self.pieceBase(context.source, job.contents, count: job.count)
-        if state.progress.failed { throw .invalidMetadata("an earlier piece of the file failed, \(state.pathRef.string)") }
+        // An earlier piece failed (reported as itself): nothing to write or report.
+        if state.progress.failed { return }
         guard let policy = state.policy else {
             // Plain: each piece writes its own range, one at a time in order. APFS serializes one file's writes, and
             // writers taking turns at the lock (and extending the file out of order) cost 40% more than one writer.
             let turnStarted = timings != nil ? MonotonicClock.now : 0
-            guard await state.waitForTurn(job.piece) != nil else {
-                throw .invalidMetadata("an earlier piece of the file failed, \(state.pathRef.string)")
-            }
+            guard await state.waitForTurn(job.piece) != nil else { return } // An earlier piece failed.
+
             timings?.add(.turn, since: turnStarted)
-            defer { state.passTurn(forkOffset: nil) }
-            try await context.fileSystem.withPermit { () throws(DiskError) in
-                // Unsafe: `data` to `writeFully`. Safe: the piece's `job.count` bytes, held by the job (above), across
-                // the wait before this too; read during the call.
-                try unsafe FileIO.writeFully(state.descriptor, data, count: job.count, at: pieceStart, path: state.pathRef)
+            // Unsafe: the piece's bytes lent to the lane's job. Safe: `job.count` bytes the job holds until `run`
+            // releases them, after this returns, which it does only after the job.
+            let lent = unsafe Lent(UnsafeRawPointer(data))
+            let count = job.count
+            try await context.lanes.run { _ throws(DiskError) in
+                // The turn passes on as soon as the write is done; a failure fails the file first, so the next piece sees
+                // that rather than its turn.
+                var written = false
+                defer {
+                    if !written { state.failTurns() }
+                    state.passTurn(forkOffset: nil)
+                }
+                // Unsafe: the piece's bytes to `writeFully`. Safe: lent above; read during the call.
+                try unsafe FileIO.writeFully(state.descriptor, lent.value, count: count, at: pieceStart, path: state.pathRef)
+                written = true
             }
             return
         }
-        var core = takeCore()
-        do throws(DiskError) {
-            // Unsafe: `data` to `writeCompressedPiece`, which reads and overwrites it across its waits. Safe: the
-            // piece's `job.count` bytes, held until `run` releases them after this returns. It overwrites only bytes
-            // before its last chunk's end; a later job that bridges this piece reads only the tail after that.
-            try await unsafe Self.writeCompressedPiece(job, state, data, policy: policy, core: &core, context: context, timings: timings)
-        } catch {
-            self.core = consume core
-            throw error
-        }
-        self.core = consume core
+        let scratch = ownScratch()
+        // Unsafe: `data` to `writeCompressedPiece`, which reads and overwrites it across its waits. Safe: the piece's
+        // `job.count` bytes, held until `run` releases them after this returns. It overwrites only bytes before its last
+        // chunk's end; a later job that bridges this piece reads only the tail after that.
+        try await unsafe Self.writeCompressedPiece(job, state, data, policy: policy, scratch: scratch, context: context, timings: timings)
     }
 
     /// A compressed piece: compressed in place, then written in its turn.
     private nonisolated(nonsending) static func writeCompressedPiece(
         _ job: WriteJob<Source.Contents>, _ state: LargeFile, _ data: UnsafeMutableRawPointer, policy: StoragePolicy,
-        core: inout WriterCore, context: ExtractionContext<Source>, timings: WorkTimings?
+        scratch: WriterScratch, context: ExtractionContext<Source>, timings: WorkTimings?
     ) async throws(DiskError) {
         // The caller's contract: `data` is the piece's `job.count` bytes, file offsets `pieceStart..<pieceEnd`, held by
         // the job until after this returns (across the waits here). The chunks worked on are `firstChunk..<endChunk`:
@@ -675,28 +879,37 @@ struct Writer<Source: ContentSource>: ~Copyable {
         let firstChunk = pieceStart / chunkSize
         let endChunk = pieceEnd == size ? state.chunkCount : pieceEnd / chunkSize
         // Unsafe: the output storage's base pointer, kept for this call. Safe: `outputCapacity` bytes (18 chunks of a
-        // chunk and one byte, and more) that the core owns, and the caller's `inout` core outlives the call.
-        let out = unsafe core.output.base
+        // chunk and one byte, and more) that the core owns, and the writer's scratch outlives the call.
+        let out = unsafe scratch.core.output.base
         var head = 0 // Compressed bytes in `output`, before the in-place ones.
         var sizes = 0 // Chunk sizes recorded in `table`.
         var chunk = firstChunk
-        core.reserveTable(endChunk - firstChunk + 1)
+        // The piece's part of the table: the Apple codecs' 4-byte entries (a size each, made offsets before the write,
+        // and the end after the last piece's), or the Resource Manager's 8-byte pairs (the size in each pair's second
+        // word, the offset stored before the write).
+        let layout = policy.codec.forkLayout
+        let entrySize = layout == .offsets ? 4 : 8, sizeOffset = layout == .offsets ? 0 : 4
+        scratch.core.reserveTable(chunks: endChunk - firstChunk, layout: layout)
+        // Unsafe: the table storage's base pointer, kept for this call. Safe: at least `tableCapacity(chunks:)` of the
+        // piece's chunks (`(chunks + 1) * 4` bytes, or more than `chunks * 8`), just reserved, storage the core owns
+        // (nothing reserves again during the call).
+        let table = unsafe scratch.core.table.base
 
-        func record(_ core: inout WriterCore, _ count: Int) {
+        func record(_ count: Int) {
             // Unsafe: stores a chunk's size in the table. Safe: called once per chunk of `firstChunk..<endChunk`, so
-            // `sizes` is under `endChunk - firstChunk`, within the entries reserved just above (one more than that).
-            unsafe core.table.base.storeBytes(of: UInt32(count), toByteOffset: sizes * 4, as: UInt32.self)
+            // `sizes` is under `endChunk - firstChunk`: its entry is within the room reserved just above.
+            unsafe table.storeBytes(of: UInt32(count).littleEndian, toByteOffset: sizes * entrySize + sizeOffset, as: UInt32.self)
             sizes += 1
         }
         /// Compresses chunk `index`, which starts in this piece, into `destination`.
-        func compress(_ core: inout WriterCore, _ index: Int, into destination: UnsafeMutableRawPointer) -> Int {
+        func compress(_ index: Int, into destination: UnsafeMutableRawPointer) -> Int {
             let start = index * chunkSize
             let end = min(start + chunkSize, size)
             // Unsafe: the chunk within the piece and `destination` to `compress`. Safe: `pieceStart <= start` (only the
             // head chunk, compressed below, starts before) and `end <= pieceEnd`, so its `end - start` bytes (a chunk at
             // most) are within `data`; `destination` has a chunk and one byte of room (each call below says where), in
             // the core's output, apart from `data`.
-            return unsafe core.encoders.compress(data + (start - pieceStart), count: end - start, into: destination, policy: policy)
+            return unsafe scratch.core.encoders.compress(data + (start - pieceStart), count: end - start, into: destination, policy: policy)
         }
 
         let compressStarted = timings != nil ? MonotonicClock.now : 0
@@ -706,6 +919,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
         if chunk < endChunk, chunk * chunkSize < pieceStart {
             let start = chunk * chunkSize
             let end = min(start + chunkSize, size)
+            // Unsafe: the chunk buffer's base pointer. Safe: a chunk of storage the core owns, for this block.
+            let gathered = unsafe scratch.core.chunk.base
             for part in 0..<job.bridge.count {
                 let bridged = job.bridge[part]
                 let low = max(start, bridged.fileOffset), high = min(pieceStart, bridged.fileOffset + bridged.count)
@@ -717,16 +932,16 @@ struct Writer<Source: ContentSource>: ~Copyable {
                 // is within the piece's (`fileOffset..<fileOffset + count`, by `low` and `high`), whose bytes `base`
                 // addresses; in the buffer it's `low - start..<high - start`, within a chunk, since `start <= low` and
                 // `high <= pieceStart < start + chunkSize`.
-                unsafe (core.chunk.base + (low - start)).copyMemory(from: base + (low - bridged.fileOffset), byteCount: high - low)
+                unsafe (gathered + (low - start)).copyMemory(from: base + (low - bridged.fileOffset), byteCount: high - low)
             }
             // Unsafe: copies the chunk's rest, from this piece's start, into the chunk buffer. Safe: `end - pieceStart`
             // bytes, within the piece (`end <= pieceEnd`); they end at `end - start`, at most a chunk.
-            unsafe (core.chunk.base + (pieceStart - start)).copyMemory(from: data, byteCount: end - pieceStart)
+            unsafe (gathered + (pieceStart - start)).copyMemory(from: data, byteCount: end - pieceStart)
             // Unsafe: the chunk buffer and the output's start to `compress`. Safe: the chunk's `end - start` bytes
             // gathered above (the bridge's pieces cover `start..<pieceStart`: the planner's rule); `head` is 0, and the
             // output has far more than the chunk and one byte `compress` may write.
-            let count = unsafe core.encoders.compress(core.chunk.base, count: end - start, into: out + head, policy: policy)
-            record(&core, count)
+            let count = unsafe scratch.core.encoders.compress(gathered, count: end - start, into: out + head, policy: policy)
+            record(count)
             head += count
             chunk += 1
         }
@@ -739,90 +954,138 @@ struct Writer<Source: ContentSource>: ~Copyable {
         while chunk < endChunk {
             // Unsafe: the slot to `compress`. Safe: a chunk and one byte of room (above), apart from the head chunk's
             // bytes and from `data`.
-            let count = unsafe compress(&core, chunk, into: slot)
+            let count = unsafe compress(chunk, into: slot)
             let consumed = min((chunk + 1) * chunkSize, size) - pieceStart
             guard inPlace + count <= consumed else { break } // Would overwrite unread input: the rest after the turn.
             // Unsafe: copies the chunk's output from the slot over the piece's bytes at `inPlace`. Safe: it ends at
             // `inPlace + count <= consumed`, the end of this chunk's input within the piece (at most `job.count`):
             // bytes already compressed, which no later chunk or bridging job reads; `count` is what `compress` wrote.
             unsafe (data + inPlace).copyMemory(from: slot, byteCount: count)
-            record(&core, count)
+            record(count)
             inPlace += count
             chunk += 1
         }
         timings?.add(.compress, since: compressStarted)
 
         let turnStarted = timings != nil ? MonotonicClock.now : 0
-        guard let pieceForkStart = await state.waitForTurn(job.piece) else {
-            throw .invalidMetadata("an earlier piece of the file failed, \(state.pathRef.string)")
-        }
+        guard let pieceForkStart = await state.waitForTurn(job.piece) else { return } // An earlier piece failed.
+
         timings?.add(.turn, since: turnStarted)
-        var written: Int? // The fork's new end, once this piece's writes are done.
-        defer { state.passTurn(forkOffset: written) }
+        // The turn passes on from the lane's job that makes the piece's last writes; until that job is submitted, from
+        // here if this throws, the file failed first (the next piece sees that rather than its turn).
+        var turnPassed = false
+        defer {
+            if !turnPassed {
+                state.failTurns()
+                state.passTurn(forkOffset: nil)
+            }
+        }
+        let lanes = context.lanes
+        let descriptor = state.descriptor
         var forkOffset = pieceForkStart
-        let fileSystem = context.fileSystem
-        if head > 0 {
-            try await fileSystem.withPermit { () throws(DiskError) in
-                // Unsafe: the output's base to `setAttribute`. Safe: the head chunk's `head` bytes, written there above
-                // and not touched since (the slot is beyond them), in the core's storage; read during the call.
-                try unsafe core.setAttribute(state.descriptor, Decmpfs.resourceFork, out, count: head, position: forkOffset)
+        // Unsafe (both): the output and the piece's bytes, lent to the lanes' jobs. Safe: the core's storage and the
+        // piece's held bytes, which this task doesn't touch while it waits for each job.
+        let lentOut = unsafe Lent(UnsafeRawPointer(out)), lentData = unsafe Lent(UnsafeRawPointer(data))
+        if chunk < endChunk, head + inPlace > 0 {
+            // Chunks are left (output caught up with input): the head and in-place bytes first, then the rest a batch at
+            // a time.
+            let position = forkOffset, headCount = head, inPlaceCount = inPlace
+            try await lanes.run { _ throws(DiskError) in
+                // Unsafe (both): the head chunk's bytes (the output's start) and the in-place bytes (the piece's start)
+                // to `setAttribute`. Safe: written above and not touched since (the batches below start after this job);
+                // read during the calls.
+                if headCount > 0 {
+                    try unsafe WriterCore.setAttribute(descriptor, Decmpfs.resourceFork, lentOut.value, count: headCount, position: position, path: state.pathRef)
+                }
+                if inPlaceCount > 0 {
+                    try unsafe WriterCore.setAttribute(descriptor, Decmpfs.resourceFork, lentData.value, count: inPlaceCount, position: position + headCount, path: state.pathRef)
+                }
             }
-            forkOffset += head
+            forkOffset += head + inPlace
+            head = 0
+            inPlace = 0
         }
-        if inPlace > 0 {
-            try await fileSystem.withPermit { () throws(DiskError) in
-                // Unsafe: `data` to `setAttribute`. Safe: the `inPlace` compressed bytes moved to the piece's start
-                // above (`inPlace <= job.count`), still held by the job after the waits; read during the call.
-                try unsafe core.setAttribute(state.descriptor, Decmpfs.resourceFork, data, count: inPlace, position: forkOffset)
-            }
-            forkOffset += inPlace
-        }
-        // Chunks left (output caught up with input): batches into `output`, written as they're made.
+        // The last batch's bytes are written with the table, in the job that passes the turn on.
+        var batch = 0
         while chunk < endChunk {
+            if batch > 0 {
+                let position = forkOffset, count = batch
+                try await lanes.run { _ throws(DiskError) in
+                    // Unsafe: the output's base to `setAttribute`. Safe: the batch's `count` bytes just written there,
+                    // in the core's storage, which only this job reads while the writer waits.
+                    try unsafe WriterCore.setAttribute(descriptor, Decmpfs.resourceFork, lentOut.value, count: count, position: position, path: state.pathRef)
+                }
+                forkOffset += batch
+                batch = 0
+            }
             let batchEnd = min(endChunk, chunk + Decmpfs.batchChunks)
-            var batch = 0
+            let started = timings != nil ? MonotonicClock.now : 0
             while chunk < batchEnd {
                 // Unsafe: the output at `batch` to `compress`. Safe: a batch is at most 16 chunks, so `batch` is at
                 // most 15 chunks of a chunk and one byte, leaving that much room within the output (the head chunk's
                 // bytes there are already written to the fork). These chunks' input wasn't overwritten in place: the
                 // moves stopped before the first of them.
-                let count = unsafe compress(&core, chunk, into: out + batch)
-                record(&core, count)
+                let count = unsafe compress(chunk, into: out + batch)
+                record(count)
                 batch += count
                 chunk += 1
             }
-            try await fileSystem.withPermit { () throws(DiskError) in
-                // Unsafe: the output's base to `setAttribute`. Safe: the batch's `batch` bytes just written there, in
-                // the core's storage, which only this task uses; read during the call.
-                try unsafe core.setAttribute(state.descriptor, Decmpfs.resourceFork, out, count: batch, position: forkOffset)
-            }
-            forkOffset += batch
+            timings?.add(.compress, since: started)
         }
-        // The table entries for this piece's chunks: sizes to offsets, plus the end for the last piece.
+        // What's left to write: the head and in-place bytes (no chunks were left), or the last batch.
+        let written = forkOffset + head + inPlace + batch
+        // The table entries for this piece's chunks: sizes to offsets (the Resource Manager's from 0x104, beside the
+        // sizes), plus the Apple codecs' end for the last piece.
         var offset = pieceForkStart
+        let offsetBase = layout == .offsets ? 0 : ForkLayout.blockTable
         for index in 0..<sizes {
-            // Unsafe (the next two): loads entry `index` of the table (a size) and stores its offset there. Safe:
-            // `index < sizes`, entries `record` stored, within the table; its storage is aligned to 16 bytes
-            // (`RawStorage.small`) and entries are 4 bytes apart, so the load is aligned.
-            let count = Int(unsafe core.table.base.load(fromByteOffset: index * 4, as: UInt32.self))
-            unsafe core.table.base.storeBytes(of: UInt32(offset).littleEndian, toByteOffset: index * 4, as: UInt32.self)
+            // Unsafe (the next two): loads entry `index`'s size and stores its offset in its first word. Safe: `index <
+            // sizes`, entries `record` stored, within the table; its storage is aligned to 16 bytes (`RawStorage.small`)
+            // and entries are 4 or 8 bytes apart, so the load is aligned.
+            let count = Int(UInt32(littleEndian: unsafe table.load(fromByteOffset: index * entrySize + sizeOffset, as: UInt32.self)))
+            unsafe table.storeBytes(of: UInt32(offset - offsetBase).littleEndian, toByteOffset: index * entrySize, as: UInt32.self)
             offset += count
         }
         var entries = sizes
-        if pieceEnd == size {
+        if pieceEnd == size, layout == .offsets {
             // Unsafe: stores the fork's end after the piece's entries. Safe: entry `sizes`, at most `endChunk -
             // firstChunk`, the last of the `endChunk - firstChunk + 1` reserved.
-            unsafe core.table.base.storeBytes(of: UInt32(forkOffset).littleEndian, toByteOffset: entries * 4, as: UInt32.self)
+            unsafe table.storeBytes(of: UInt32(written).littleEndian, toByteOffset: entries * 4, as: UInt32.self)
             entries += 1
         }
-        if entries > 0 {
-            try await fileSystem.withPermit { () throws(DiskError) in
-                // Unsafe: the table's base to `setAttribute`. Safe: its first `entries` entries, all stored above, in
-                // the core's storage; read during the call.
-                try unsafe core.setAttribute(state.descriptor, Decmpfs.resourceFork, core.table.base, count: entries * 4, position: firstChunk * 4)
+        // Unsafe: the table lent to the job. Safe: the core's storage, its first `entries` entries stored above; this
+        // task doesn't touch it while it waits.
+        let lentTable = unsafe Lent(UnsafeRawPointer(table))
+        let position = forkOffset, headCount = head, inPlaceCount = inPlace, batchCount = batch, tableCount = entries * entrySize
+        // Where the piece's first entry goes in the fork's table.
+        let tablePosition = layout == .offsets ? firstChunk * 4 : ForkLayout.blockTable + 4 + firstChunk * 8
+        turnPassed = true
+        try await lanes.run { _ throws(DiskError) in
+            var ended = false
+            // The next piece goes on as soon as this one's writes are done; a failure fails the file first, so the next
+            // piece sees that rather than its turn.
+            defer {
+                if !ended { state.failTurns() }
+                state.passTurn(forkOffset: ended ? written : nil)
             }
+            // Unsafe (each call): bytes lent above to `setAttribute`: the head chunk's (the output's start), the
+            // in-place ones (the piece's start), the last batch (the output's start: no head then), the table. Safe:
+            // each count is what was written there, and nothing changes them while the writer waits; read during the
+            // calls.
+            if headCount > 0 {
+                try unsafe WriterCore.setAttribute(descriptor, Decmpfs.resourceFork, lentOut.value, count: headCount, position: position, path: state.pathRef)
+            }
+            if inPlaceCount > 0 {
+                try unsafe WriterCore.setAttribute(descriptor, Decmpfs.resourceFork, lentData.value, count: inPlaceCount, position: position + headCount, path: state.pathRef)
+            }
+            if batchCount > 0 {
+                try unsafe WriterCore.setAttribute(descriptor, Decmpfs.resourceFork, lentOut.value, count: batchCount, position: position, path: state.pathRef)
+            }
+            if tableCount > 0 {
+                try unsafe WriterCore.setAttribute(descriptor, Decmpfs.resourceFork, lentTable.value, count: tableCount, position: tablePosition, path: state.pathRef)
+            }
+            ended = true
         }
-        written = forkOffset
     }
 
     private nonisolated(nonsending) mutating func pieceDone(_ index: Int) async {
@@ -832,48 +1095,83 @@ struct Writer<Source: ContentSource>: ~Copyable {
         }
     }
 
-    /// The last piece is written (or the file failed): finish it, close it, and free its slot.
+    /// The last piece is written (or the file failed): finish it on a lane (a fork that didn't pay is rewritten plain,
+    /// its decompression here, outside the lanes), close it, and free its slot.
     private nonisolated(nonsending) mutating func finishLargeFile(_ index: Int) async {
         let state = context.largeFiles[index]
         let started = timings != nil ? MonotonicClock.now : 0
-        await context.fileSystem.acquire()
         let (failed, forkOffset) = state.progress
         var ok = !failed && !context.isStopped
         if ok {
-            var core = takeCore()
+            let scratch = ownScratch()
             // The large file's path, for messages from the shared steps.
             // Unsafe: the slot's path storage, as a pointer, to `setPath`. Safe: the `pathCount` bytes the planner
             // copied there (an entry's path, under `PATH_MAX`, as `setPath` needs), in storage the slot owns, which
             // lives as long as the extraction; `setPath` copies them.
-            unsafe core.setPath(unsafe UnsafeRawPointer(state.path.base), count: state.pathCount)
+            unsafe scratch.core.setPath(unsafe UnsafeRawPointer(state.path.base), count: state.pathCount)
+            let descriptor = state.descriptor, size = state.size, policy = state.policy
+            let metadata = state.metadata, mode = state.mode, deferred = state.deferred
             do throws(DiskError) {
-                var compressed = false
-                if let policy = state.policy {
-                    // Unsafe: `finishFork`, which takes a pointer and may write the table. Safe: no data in memory
-                    // (`nil`), and `writesTable` is off (the pieces wrote theirs), so the table isn't touched.
-                    compressed = try unsafe core.finishFork(state.descriptor, end: forkOffset, size: state.size, policy: policy, data: nil, writesTable: false)
+                // The fork's header (the pieces wrote the table) and the file's attributes, in one job; unless the fork
+                // doesn't pay: then the header isn't written, the file is rewritten plain, and finished after.
+                let compressed = try await context.lanes.run { _ throws(DiskError) -> Bool? in
+                    var compressed = false
+                    if let policy {
+                        compressed = try scratch.core.finishStreamedFork(descriptor, end: forkOffset, size: size, policy: policy, writesTable: false)
+                        if !compressed { return nil }
+                    }
+                    try scratch.core.finish(descriptor, metadata: metadata, mode: mode, compressed: compressed, deferred: deferred)
+                    return compressed
                 }
-                try core.finish(state.descriptor, metadata: state.metadata, mode: state.mode, compressed: compressed, deferred: state.deferred)
-                context.counters.count(compressed ? .resourceFork : .plain, bytes: state.size)
+                if compressed == nil, let policy {
+                    try await context.lanes.unpack(descriptor, size: size, codec: policy.codec, scratch: scratch, timings: timings)
+                    try await context.lanes.run { _ throws(DiskError) in
+                        try scratch.core.finish(descriptor, metadata: metadata, mode: mode, compressed: false, deferred: deferred)
+                    }
+                }
+                context.counters.count(compressed == true ? .resourceFork : .plain, bytes: size)
                 slot?.add(entries: 1, bytes: 0)
             } catch {
                 ok = false
                 context.fail(.disk(error), path: state.pathRef.string, tag: state.tag)
             }
-            self.core = consume core
         }
-        state.file.close()
-        if !ok {
-            // A half-written file is removed.
-            // Unsafe: a C string from `leaf` bytes into the slot's path storage, to `unlinkat`. Safe: the planner
-            // copied the path there NUL-terminated, with `leaf` where its last component starts; the slot owns the
-            // storage, and the planner doesn't reuse the slot until its index is released, below.
-            _ = unsafe Sys.unlinkat(state.directory, state.path.base.advanced(by: state.leaf).assumingMemoryBound(to: CChar.self), AT_SYMLINK_NOFOLLOW_ANY)
+        let made = ok
+        // Closed, and a half-written file removed. The job doesn't throw.
+        _ = try? await context.lanes.run { _ throws(DiskError) in
+            state.file.close()
+            if !made {
+                // Unsafe: a C string from `leaf` bytes into the slot's path storage, to `unlinkat`. Safe: the planner
+                // copied the path there NUL-terminated, with `leaf` where its last component starts; the slot owns the
+                // storage, and the planner doesn't reuse the slot until its index is released, below.
+                _ = unsafe Sys.unlinkat(state.directory, state.path.base.advanced(by: state.leaf).assumingMemoryBound(to: CChar.self), AT_SYMLINK_NOFOLLOW_ANY)
+            }
         }
         // A later entry at the same item, waiting for this file, goes on.
         if state.sequence >= 0 { context.jobStates?.finish(state.sequence, made: ok) }
-        context.fileSystem.release()
         timings?.add(.largeFileFinish, since: started)
         context.freeLargeFiles.release(index)
+    }
+}
+
+extension ExtractionContext {
+    /// Waits for job `sequence`: an earlier file a later entry replaces (``DuplicatePolicy/keepLast``), on the planner or
+    /// a writer, never on a lane. A file a writer holds prepared while its source writes is taken from its offer
+    /// (``PreparedOffers``) and made here, on a lane: that source may be waiting for this very waiter.
+    nonisolated(nonsending) func waitForJob(_ sequence: Int) async -> JobStates.Outcome {
+        guard let jobStates else { return .made }
+        while true {
+            var taken: PreparedBatch?
+            let outcome = await jobStates.wait(sequence) { sequence in
+                taken = offers?.take(holding: sequence)
+                return taken != nil
+            }
+            if let outcome { return outcome }
+            guard let batch = taken else { continue }
+            // The job never throws: each file's failure is recorded as it happens. Then the wait finds the job done.
+            _ = try? await lanes.run { core throws(DiskError) in
+                Writer<Source>.make(batch, context: self, core: &core)
+            }
+        }
     }
 }

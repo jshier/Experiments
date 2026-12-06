@@ -8,6 +8,59 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-05, M3 Ultra: a benchmark pass (baselines `m3u-1205-before` → `m3u-1205-after`)
+
+Every build (`-portable`, `-portable-no-c` too); the before tree from a snapshot made before any change; Swift 6.4.4,
+libdeflate 1.27, xz 5.8.5, zstd 1.6.0, brotli 1.2.1. Instructions from the full runs (load 4–27); times only from
+interleaved runs of before and after at load 3–6 (two to three rounds each). Plan and dispositions:
+`Writeups/Perf-Pass-Plan-2026-12-05.md`; lessons: `LESSONS.md`, 2026-12-05.
+
+What changed here: corrupt Zstandard blocks bounded by the block maximum, impossible content sizes refused, a forged
+`.xz` index that trapped the parallel plan refused (`HostileSizeTests`); Brotli streaming's window slides freeing as
+much as it copies (it copied the whole window to free 256 KiB); parallel Brotli's priming capped at the chunk; the
+parallel encoders' slot wait parks instead of spinning on `sched_yield` (one semaphore per worker; a cancelled call can
+no longer leave a chunk taken and undelivered); multi-unit stream decoders copy their own units; parallel inflate's
+segments copied concurrently into uninitialized buffers. From Bytes: the copy bounds fix, CRC-32's inlinable wrappers,
+`@export(implementation)`, BytesCrypto's changes.
+
+| Benchmark | instructions | time (interleaved) |
+|---|---:|---:|
+| Parallel Brotli q1 dickens (256 KB), 24 lanes | −20.0% | −20% |
+| Parallel Brotli q5 dickens (256 KB), 24 lanes | −15.8% | −16% |
+| Parallel Brotli q1 Main.js (3.8 MB), 24 lanes | −12.7% | |
+| Parallel Brotli q1 samba (20.6 MB), 24 lanes | −4.4% | −2% |
+| Parallel Brotli q5 samba (20.6 MB), 24 lanes | −2.8% | 0% |
+| Brotli decode q5 samba (20.6 MB), streaming 64 KB | −11.8% | −14% |
+| Brotli decode q5 dickens (9.7 MB), streaming 64 KB | −4.5% | −6% |
+| Brotli decode q11 xml, dickens, streaming 64 KB | −5.7 to −6.5% | |
+| Stream source zstd 32 MiB, parallel | +2.1% | −21% |
+| Parallel inflate samba (20.6 MB), 32 lanes | 0% | −9% |
+| Parallel inflate, other rows (24 lanes; dickens, Main.js) | 0% | within ±3% |
+| Parallel deflate 1 and 6, every lane count | 0% | within ±1% |
+| CRC-32 64 B (×16 K) | −13.0% | −7.5% |
+| AES-128-GCM seal 64 B (×16 K) / 1,500 B | −14.3% / −6.2% | |
+| ECDSA verify / ECDH P-384 | −17.1% / −14.8% | |
+| Brotli decode q5 xml, one-shot | +2.1% | |
+
+- **System calls** (now recorded on the parallel and stream rows): the parallel encoders' 1,600–1,900 per call at 32
+  lanes, nearly all `sched_yield` (measured on the code before the slot wait changed), are now 35–60. Context switches
+  of parallel deflate at 32 lanes 68–79 → 47–49. The time didn't change: the yields were the cost of waiting, not its
+  cause.
+- **The zstd stream source's copies contend**: 823 syscalls on its 32 MiB row in the full run at load 27 (the change's
+  author measured 130 before and 143 after at lower load: contention grows with load), nearly all
+  `ulock_wait2`/`ulock_wake` on the source's lock from `copyAssigned`, `wrote`, `publish`, and `blockBuffer`
+  (`Tools/syscalls --callers`); 50% more involuntary context switches and 10% more CPU time, for −21% wall time (−5% on
+  another 64-frame fixture). Fewer lock round trips per unit is the next step there.
+- **The one rise**: Brotli's one-shot decode, +0.8–2.1% instructions, is the copy bounds fix's extra compare per copy
+  (`BytesWriter.copy(fromDistance:count:allowingOverrun:)`); every guard form measured cost about the same. Inflate's
+  fast loop doesn't use that function.
+- **Allocation thresholds** all pass. The six `Allocations:Stream_*` rows had been failing on this machine since they
+  were made on a 10-core M1 Max: each decoder's state is mallocs, and the benchmark used one decoder per core (~300
+  against ~136 here). They now use ten decoders on every Mac and pass unchanged.
+- Small rows that looked worse in the full runs (a new LZMA decoder per 64 B stream +48%, zstd L1 encode of 1 KB
+  +4.8%) were equal in interleaved runs: the LZMA row swings 74–160 K instructions on either side with its dictionary's
+  page faults.
+
 ## 2026-11-28, later: allocations and system calls in the parallel sources, ParallelDeflate, and prefixes
 
 A survey (`~/Scratch/compression-alloc-survey.noindex`, its probe package `probes.noindex`: rows `P:*`, run with

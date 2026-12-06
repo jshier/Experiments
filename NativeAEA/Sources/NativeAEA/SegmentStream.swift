@@ -42,14 +42,28 @@ extension AEAArchive {
         _ options: AEAReadOptions, heldBuffers: Int = 0, consumerBuffers: Int = 1, heldUntilActivated: Int? = nil, segments range: Range<Int>? = nil,
         carryCapacity: Int
     ) throws(AEAError) -> SegmentStream {
-        let stage = try AEASegmentStage(archive: self, verifyMACs: options.verifyMACs, verifyChecksums: options.verifyChecksums, input: options.input)
-        // A decoder's read buffer: for positioned reads, and for decrypting (mapped input too).
+        try segmentStream(
+            options, heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, heldUntilActivated: heldUntilActivated, segments: range,
+            carryCapacity: carryCapacity
+        ) { $0 }
+    }
+
+    /// The archive's segments as ``segmentStream(_:heldBuffers:consumerBuffers:heldUntilActivated:segments:carryCapacity:)``
+    /// makes them, through a stage made from the segments' own (``AEASegmentStage``): one that adds work on the decoders'
+    /// tasks (decrypting to a file writes each segment there).
+    func segmentStream<Stage: IndexedBlockStage & BlockReadingStage>(
+        _ options: AEAReadOptions, heldBuffers: Int = 0, consumerBuffers: Int = 1, heldUntilActivated: Int? = nil, segments range: Range<Int>? = nil,
+        carryCapacity: Int, stage makeStage: (AEASegmentStage) -> Stage
+    ) throws(AEAError) -> ParallelBlockDecoder<Stage> {
+        let stage = try makeStage(AEASegmentStage(archive: self, verifyMACs: options.verifyMACs, verifyChecksums: options.verifyChecksums, input: options.input))
+        // A decoder's read buffer: for positioned reads, and for decrypting (mapped input too). Only compressed segments
+        // use it (a stored one is read, and decrypted, in its output buffer).
         let scratch = options.input == .read || isEncrypted ? largestCompressedSegment + 64 : nil
-        return SegmentStream(
+        return ParallelBlockDecoder(
             stage: stage, blocks: range ?? 0..<segments.count, format: DecompressionFormat(aeaSegment: rootHeader.compression),
-            blockCapacity: rootHeader.segmentSize, decoders: options.decodeThreads, extraBuffers: options.extraBuffers,
+            blockCapacity: rootHeader.segmentSize, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: heldBuffers),
             heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, heldUntilActivated: heldUntilActivated, scratchCapacity: scratch,
-            carryCapacity: carryCapacity, budget: options.bufferBudget
+            carryCapacity: carryCapacity, budget: options.resolvedBufferBudget(held: heldBuffers)
         )
     }
 }

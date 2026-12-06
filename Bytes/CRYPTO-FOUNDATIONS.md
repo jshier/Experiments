@@ -36,12 +36,15 @@ In the Markdown each figure has a text version in its place.
 **The machines.** Numbers come from an Apple M1 Max (8 performance and 2 efficiency cores, about 3.23 GHz) or an Apple
 M3 Ultra (24 performance and 8 efficiency cores, about 4.05 GHz), and each number says which. (The M1 Max's
 performance cores measured 3.21 GHz under the AES loops: §8.) CryptoComparison's
-measurements and the records of 2026-11-27 and 2026-11-28 are M1 Max; the older sections of `Bytes/Benchmarks/RESULTS.md`
+measurements through 2026-11-29 and the records of 2026-11-27 and 2026-11-28 are M1 Max, and its 2026-12-05 pass is M3
+Ultra; the older sections of `Bytes/Benchmarks/RESULTS.md`
 and its `RESULTS-ecc.md`, `RESULTS-rsa.md`, and `RESULTS-scrypt-x509.md` are M3 Ultra. The two machines never share a
 table: their clocks and cores differ, so a ratio across them means nothing. Software: macOS 27.2 and release builds;
 CryptoComparison and the listings use Xcode 27.3 with Swift 6.4.4, and the older M3 Ultra log names its own compiler
 (Swift 6.4.2).
-<!-- src: Bytes/FOUNDATIONS.md "The machines"; Bytes/Benchmarks/RESULTS.md lines 10–11 (M3 Ultra except the sections marked M1 Max); CryptoComparison/RESULTS.md header (M1 Max) -->
+The M3 Ultra's instruction and memory measurements (§8) are the hardware probes of 2026-11-29 (macOS 27.2.1, Xcode 27.3,
+Swift 6.4.4; clock 4.05 GHz, median of three calibrations: 4.043–4.052 GHz).
+<!-- src: Bytes/FOUNDATIONS.md "The machines"; Bytes/Benchmarks/RESULTS.md lines 10–11 (M3 Ultra except the sections marked M1 Max); CryptoComparison/RESULTS.md header (M1 Max); Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (macos 27.2.1 (26B131), xcode 27.3, swift 6.4.4) and insn-clock.tsv (median 4.050 GHz) -->
 
 **A note on the listings.** Assembly in this document comes from the release object of BytesCrypto (Xcode 27.3, Swift
 6.4.4, the default build), disassembled with `xcrun objdump -d --no-show-raw-insn --symbolize-operands`, or from small
@@ -847,9 +850,10 @@ CPU's cache or times the cipher: Bernstein recovered AES keys from a server's ti
 AES", 2005, [PDF](https://cr.yp.to/antiforgery/cachetiming-20050414.pdf)). BytesCrypto has no AES tables. On Apple
 silicon the `aese` instruction does SubBytes in hardware ([§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks)). The
 portable builds' cipher is **bitsliced** ([§8.7](#87-what-the-portable-builds-do-instead)), and the arithmetic S-box above
-runs only in the key schedule (`subWord`) and in `encryptPortably`, a `package` reference the tests compare against.
+runs only in the portable builds' key schedule (`subWord`; with the instructions it is an `aese`, [§3.3](#33-aes-round-by-round-fips-197s-example)) and
+in `encryptPortably`, a `package` reference the tests compare against.
 [§9.2](#92-techniques) generalizes the rule.
-<!-- src: Bytes/Sources/BytesCrypto/AES.swift header ("Elsewhere, and in Portable builds, the cipher is bitsliced (AESBitsliced …) … The arithmetic S-box below … runs only in the key schedule and in encryptPortably, the tests' second reference"), subWord, encryptPortably (package) -->
+<!-- src: Bytes/Sources/BytesCrypto/AES.swift header ("Elsewhere, and in Portable builds, the cipher is bitsliced (AESBitsliced …) … The arithmetic S-box below … runs only in the portable builds' key schedule and in encryptPortably, the tests' second reference; with the instructions the key schedule's SubWord is an `aese`"), subWord, encryptPortably (package) -->
 
 ### 3.3 AES round by round: FIPS 197's example
 
@@ -875,7 +879,11 @@ for index in wordCount..<(4 &* (rounds &+ 1)) {
 ```
 
 (With byte 0 in the low bits, FIPS 197's left rotation of the word's bytes is `rotatedRight(by: 8)`.) ARM has no key
-expansion instruction, so this runs in Swift once per key, the S-box by arithmetic.
+expansion instruction, so this runs in Swift once per key. SubWord is the one step the hardware does: with the
+instructions, `subWord` puts the word in all four columns of a register and runs `aese` with a zero round key (SubBytes on
+every byte; ShiftRows moves bytes between columns, which are equal, so it changes nothing), about ten instructions a word
+against about 600 for the arithmetic S-box, which the portable builds use.
+<!-- src: Bytes/Sources/BytesCrypto/AES.swift subWord doc comment ("About ten instructions a word; the arithmetic S-box below took about 600") -->
 
 FIPS 197 Appendix B encrypts the block `3243f6a8885a308d313198a2e0370734` under the key
 `2b7e151628aed2a6abf7158809cf4f3c` (Appendix A.1 expands it: round key 1 is `a0fafe1788542cb123a339392a6c7605`). Here
@@ -2923,6 +2931,12 @@ with a chain of scalar `add`s (1 cycle each) at 3.209–3.221 GHz (the chip's do
 | `add` (the clock calibration) | scalar | 1 | not measured |
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-19, M1 Max experiments…" › "What the cores can do: instruction and memory measurements (one P core)" (M1 Max; Tools/cpu-probe insn re-run 2026-11-21; latency 32-chain, throughput 16 chains (7 scalar), best of 5; clock 3.209–3.221 GHz from a scalar add chain at 1 cycle; table rows as given) -->
 
+The same probe on an M3 Ultra P core (4.05 GHz, the set of 2026-11-29) reads the same table with one difference: `aese`
+alone has 2.67 cycles of latency, not 3, and the fused `aese`+`aesmc` pair 2.70, with 4 a cycle in both (16 chains).
+`aesmc` is 2.0 and 4 a cycle, `pmull`/`pmull2` 3.0 and 4 (8 chains reach only 2.67 a cycle), `eor3` and `bcax` 2.0 and 4
+(about 2.8 a cycle at 24 chains), `sha256h` 4.0 and 0.5, `sha512h` 2.0 and 0.5, `sha1c` 4.0 and 0.25, `mul` 3.0 and 2, and
+`crc32x` 3.0 and 1. The clocks differ, so these are cycle counts, not times.
+<!-- src: Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (aese 2.67/4.00 at 16 chains, aesmc 2.02/4.01, aese+aesmc pair 2.70/4.00, pmull.1q 3.04 and pmull2.1q 3.02 / 4.00 with 8-chain throughput 2.60 and 2.67, eor3 2.03 and bcax 2.01 / 4.00 with 2.85 and 2.81 at 24 chains, sha256h 4.03/0.50, sha512h 2.00/0.50); extra/cpu-probe-insn.tsv (sha1c 4.01/0.25 as cpu-probe insn measures it, mul 3.01/2.01, crc32x 3.01/1.00; its own clock reading 4.028 GHz); same instruction timings within noise as M3-Ultra-2026-11-20 -->
 ### 8.1 What the CPU provides, and how code asks
 
 The instructions come in **architecture extensions**, each a feature flag a CPU has or lacks: **FEAT_AES** (`aese`,
@@ -3034,7 +3048,8 @@ its own physical register and overlaps their chains (FOUNDATIONS [§1.3](FOUNDAT
 no stack traffic (RESULTS.md 2026-11-27).
 
 The key schedule needs no special instruction (ARM has no key-generation instruction for AES): `AES.init(key:)` computes
-SubWord with the arithmetic S-box of section [3.2](#32-gf2-another-field-behind-subbytes-and-mixcolumns).
+SubWord with `aese` (section [3.3](#33-aes-round-by-round-fips-197s-example)); the portable builds use the arithmetic S-box of
+section [3.2](#32-gf2-another-field-behind-subbytes-and-mixcolumns).
 
 ### 8.3 `pmull` and GHASH
 
@@ -3395,6 +3410,15 @@ four-limb borrow chain written with `o1 || o2` instead of `o1 | o2` compiles to 
 conditional branches for four limbs, where the `|` form is `subs`, three `sbcs`, and a `cset`. The short-circuit `||`
 promises not to evaluate its right side, and the compiler kept the promise with branches. The figure runs both. Neither form is a promise: the compiler decides, and only the machine code says what
 it decided (section 9.5).
+
+The same trap appears in a form the probe doesn't show. BytesCrypto's `subtractWithBorrow` is two
+`subtractingReportingOverflow` calls ORed, one `sbcs` a limb where the differences are used. In `Residue.init(canonicalWords:)`,
+which compares a scalar with the curve's order (RFC 6979's nonce candidates, imported private keys: secrets), only the
+borrow out is kept, and LLVM turns that chain into a limb-by-limb comparison with an early `b.lo`, a branch on the value
+compared. So the comparison takes the borrow through bit 64 of a `UInt128`
+(`borrowOut`): bit 127, the same value, still leaves a branch on P-384's order, whose top three limbs are all ones, and bit 64
+leaves one test of the final borrow. `codegen-check` asserts it ([§9.5](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see)).
+<!-- src: Bytes/Sources/BytesCrypto/ECField.swift borrowOut doc comment, Residue.init(canonicalWords:); LESSONS.md "A benchmark pass on the M3 Ultra" (Constant time); CryptoComparison/RESULTS.md "2026-12-05" ("A review found the borrow rewrite had put a secret-dependent `b.lo` into the scalar range check") -->
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift zeroMask ("`value | −value` has its top bit set exactly when value ≠ 0"), Residue.select; P256Field.swift select, reduceOnce; ECCurve.swift JacobianPoint.select; probes/cf-c/select.swift → select.s (selectByMask: bic, and, orr; selectByBranch: mul, cmp, csel) and probes/cf-c/borrow.swift → borrow.s (subtractReporting with ||: nine conditional branches, b.hs, tbnz, b.hs, cbz, tbnz, tbnz, b.lo, tbnz, cbz; subtractReportingOr with |: subs, sbcs ×3, cset), xcrun swiftc -O -parse-as-library -emit-assembly, Swift 6.4.4 -->
 
 **Scanning instead of indexing.** A table read whose index is secret touches a secret-dependent cache line. So
@@ -3437,7 +3461,7 @@ selected by mask rather than branched on (`JacobianPoint.multiply`, `combMultipl
 
 **No secret-indexed tables anywhere.** The symmetric primitives are built to need none: ChaCha20 and Salsa20 are ARX;
 AES runs on `aese` or bitsliced; GHASH on `pmull` or integer products (section 8.7). The arithmetic S-box of section 3.2
-appears only in the key schedule and in a test differential.
+appears only in the portable builds' key schedule and in a test differential.
 
 **Public data may branch.** Verification (ECDSA, RSA), parsing, and the bits of a public exponent are public: branching on
 them leaks nothing secret (section 9.4).
@@ -3583,15 +3607,17 @@ and its inlined copies inside the `open` functions were not inspected one by one
 
 **Codegen as an aid.** `CryptoComparison/codegen.txt` lists what the hot loops' machine code must hold, checked after
 each phase of work: the comb's scan must contain `cmeq.2d`, `and.16b`, `orr.16b` and no calls, and the hot functions must
-call none of `_checkIndex`, `swift_allocObject`, or `swift_once`. It guards against the compiler quietly changing what a
-review approved.
+call none of `_checkIndex`, `swift_allocObject`, or `swift_once`. A `nobranch` line goes further than a required
+instruction: it fails if a function has a conditional branch of the listed kinds, and the scalar range check
+`Residue.init(canonicalWords:)` carries one for `b.lo`, `b.hs`, and their kin. It guards against the compiler quietly
+changing what a review approved.
 
 | Check | What it sees | What it cannot see |
 |---|---|---|
 | `ct-check` (counts) | a secret-dependent loop or path of different length | branches of equal length; addresses; per-instruction timing; anything below its noise |
 | `calls --branches` (static) | every conditional branch, whatever the path lengths | memory addresses; instruction timing; code reached through calls it does not list |
 | `constantTimeEquals` listing | the standalone function's branches | its inlined copies |
-| `codegen.txt` | required instructions present, forbidden calls absent | anything not listed |
+| `codegen.txt` | required instructions present, forbidden calls and branches absent | anything not listed |
 | DIT | operand-dependent instruction timing, for the instructions it covers | branches, addresses, speculation |
 <!-- src: Tools/README.md (ct-check: "The exact check is static (Tools/calls --branches); this one catches a secret-dependent loop or path of different length"); LESSONS.md "Instruction counts from proc_pid_rusage…" ("Counts catch paths of different length; equal-length secret branches need the static list"); CryptoComparison/codegen.txt -->
 

@@ -36,7 +36,7 @@ public protocol ByteAlignedCursorMode: BytesCursorMode {}
 
 public extension ByteAlignedCursorMode {
     /// `false`: whole bytes only.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static var addressesBits: Bool { false }
 }
 

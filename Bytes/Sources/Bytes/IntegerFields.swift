@@ -13,7 +13,7 @@ public extension GenericBytesReader {
     /// - Parameter type: `UInt8.self`.
     /// - Returns: The byte's value.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func peek(_ type: UInt8.Type) throws(BytesError) -> UInt8 {
         try peek(Byte.self).rawValue
     }
@@ -27,7 +27,7 @@ public extension GenericBytesReader {
     /// - Parameter type: `UInt8.self`.
     /// - Returns: The byte's value.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains, consuming nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read(_ type: UInt8.Type) throws(BytesError) -> UInt8 {
         try read(Byte.self).rawValue
@@ -38,7 +38,7 @@ public extension GenericBytesReader {
     /// - Parameter type: `Int8.self`.
     /// - Returns: The byte's value.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains, consuming nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read(_ type: Int8.Type) throws(BytesError) -> Int8 {
         try Int8(bitPattern: read(Byte.self).rawValue)
@@ -50,7 +50,7 @@ public extension GenericBytesWriter {
     ///
     /// - Parameter value: The byte's value.
     /// - Throws: ``BytesError/insufficientCapacity`` if no whole byte remains. Nothing is written.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write(_ value: UInt8) throws(BytesError) {
         try write(Byte(_unchecked: value))
@@ -60,7 +60,7 @@ public extension GenericBytesWriter {
     ///
     /// - Parameter value: The byte's value.
     /// - Throws: ``BytesError/insufficientCapacity`` if no whole byte remains. Nothing is written.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write(_ value: Int8) throws(BytesError) {
         try write(Byte(_unchecked: UInt8(bitPattern: value)))
@@ -84,7 +84,7 @@ public extension BytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain, consuming nothing.
     /// - Precondition: `I` holds every `width`-bit value (checked when the types are known, at no cost).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger, let width: Int>(
         _ type: I.Type, as fieldType: Bits<width>.Type
@@ -106,7 +106,7 @@ public extension BytesWriter {
     ///   - value: The value, 0 through `2^width - 1`.
     ///   - fieldType: The field's width, such as `Bits<5>.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger, let width: Int>(_ value: I, as fieldType: Bits<width>.Type) throws(BytesError) {
         assert(Bits<width>(exactly: value) != nil, "\(value) doesn't fit in \(width) bits")
@@ -127,7 +127,7 @@ public extension BitBuffer {
     ///   - fieldType: The field's width, such as `Bits<5>.self`.
     /// - Returns: The value.
     /// - Precondition: `I` holds every `width`-bit value (checked when the types are known, at no cost).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     mutating func read<I: FixedWidthInteger, let width: Int>(_ type: I.Type, as fieldType: Bits<width>.Type) -> I {
         precondition(I.bitWidth - (I.isSigned ? 1 : 0) >= width, "\(I.self) can't hold every \(width)-bit value")
         return I(truncatingIfNeeded: read(bitCount: width))
@@ -148,7 +148,7 @@ public extension BytesReader {
     ///   - fieldType: The field's width, such as `Nibble.self`.
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain, consuming nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & SignedInteger, let width: Int>(
         _ type: I.Type, asSigned fieldType: Bits<width>.Type
@@ -165,7 +165,7 @@ public extension BitBuffer {
     ///   - type: The signed integer type to read, such as `Int.self`.
     ///   - fieldType: The field's width, such as `Nibble.self`.
     /// - Returns: The value.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     mutating func read<I: FixedWidthInteger & SignedInteger, let width: Int>(
         _ type: I.Type, asSigned fieldType: Bits<width>.Type
     ) -> I {
@@ -188,7 +188,7 @@ public extension GenericBytesWriter {
     ///   - byteOrder: The byte order of the field.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     /// - Precondition: `value` is 0 through the field's maximum.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     // Disfavored: an integer literal (`Int` by default) keeps choosing the group's own integer type.
     @_disfavoredOverload
@@ -214,7 +214,7 @@ public extension GenericBytesWriter {
     ///   - byteOrder: The byte order of the field.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     /// - Precondition: `value` is -2^(8 × `T.byteCount` - 1) through 2^(8 × `T.byteCount` - 1) - 1.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
         _ value: I, asSigned fieldType: T.Type, _ byteOrder: ByteOrder
@@ -238,7 +238,7 @@ public extension BytesWriter {
     ///   - value: The value, -2^(width-1) through 2^(width-1) - 1.
     ///   - fieldType: The field's width, such as `Nibble.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger & SignedInteger, let width: Int>(
         _ value: I, asSigned fieldType: Bits<width>.Type
@@ -260,7 +260,7 @@ public extension GenericBytesReader {
     /// The error for a count that failed a bounds check: a negative count is invalid, a positive one asks for
     /// more than remains. Only called once a check has failed, so the hot path tests the sign once, in the
     /// check itself (a constant count folds it away).
-    @inlinable
+    @export(implementation)
     internal static func _countError(_ count: Int) -> BytesError {
         count < 0 ? .invalidValue : .insufficientData
     }
@@ -269,7 +269,7 @@ public extension GenericBytesReader {
     ///
     /// - Throws: ``BytesError/insufficientData`` if it's beyond `Int`; ``BytesError/invalidValue`` if it's
     ///   negative.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal static func _byteCount(_ count: some BinaryInteger) throws(BytesError) -> Int {
         guard let count = Int(exactly: count) else { throw count < 0 ? .invalidValue : .insufficientData }
         guard count >= 0 else { throw .invalidValue }
@@ -288,7 +288,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if
     ///   `byteCount` is negative. Nothing is consumed either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(byteCount: some BinaryInteger) throws(BytesError) -> RawSpan {
@@ -303,7 +303,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if
     ///   `byteCount` is negative. Nothing is consumed either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func readSection(byteCount: some BinaryInteger) throws(BytesError) -> Self {
@@ -315,7 +315,7 @@ public extension GenericBytesReader {
     /// - Parameter byteCount: The number of bytes to skip.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain; ``BytesError/invalidValue`` if
     ///   `byteCount` is negative. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func skip(byteCount: some BinaryInteger) throws(BytesError) {
         try skip(byteCount: Self._byteCount(byteCount))
@@ -333,7 +333,7 @@ public extension GenericBytesReader {
     ///
     /// With 8 bytes left (and the cursor on a byte boundary), one 8-byte load, shifted: no loop over a width the
     /// compiler doesn't know. Otherwise a byte at a time.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     internal mutating func _readUnsigned(byteCount: Int, _ byteOrder: ByteOrder) throws(BytesError) -> UInt64 {
         guard byteCount >= 1 && byteCount <= 8 else { throw .invalidValue }
@@ -374,7 +374,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if
     ///   `byteCount` isn't 1 through 8 or `I` can't represent the value. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, byteCount: Int, _ byteOrder: ByteOrder) throws(BytesError) -> I {
         let start = position
@@ -395,7 +395,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if
     ///   `byteCount` isn't 1 through 8 or `I` can't represent the value. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & SignedInteger>(
         _ type: I.Type, signedByteCount byteCount: Int, _ byteOrder: ByteOrder
@@ -419,7 +419,7 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     ///   - byteCount: The field's width in bytes, 1 through 8.
     /// - Returns: The value.
     /// - Throws: As ``read(_:byteCount:_:)``.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, byteCount: Int) throws(BytesError) -> I {
         try read(I.self, byteCount: byteCount, Mode.byteOrder)
@@ -433,7 +433,7 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     ///   - byteCount: The field's width in bytes, 1 through 8.
     /// - Returns: The value.
     /// - Throws: As ``read(_:signedByteCount:_:)``.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & SignedInteger>(_ type: I.Type, signedByteCount byteCount: Int) throws(BytesError) -> I {
         try read(I.self, signedByteCount: byteCount, Mode.byteOrder)
@@ -442,7 +442,7 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
 
 public extension GenericBytesWriter {
     /// Writes `bits`' low `byteCount` bytes in `byteOrder`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     internal mutating func _write(lowBytesOf bits: UInt64, byteCount: Int, _ byteOrder: ByteOrder) throws(BytesError) {
         let word = switch byteOrder {
@@ -466,7 +466,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if `value` is negative or doesn't fit in `byteCount` bytes;
     ///   ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written either way.
     /// - Precondition: `byteCount` is 1 through 8, and the writer is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger>(_ value: I, byteCount: Int, _ byteOrder: ByteOrder) throws(BytesError) {
         precondition(byteCount >= 1 && byteCount <= 8, "Byte count must be 1 through 8")
@@ -486,7 +486,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if `value` doesn't fit in `byteCount` bytes;
     ///   ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written either way.
     /// - Precondition: `byteCount` is 1 through 8, and the writer is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger & SignedInteger>(_ value: I, signedByteCount byteCount: Int, _ byteOrder: ByteOrder) throws(BytesError) {
         precondition(byteCount >= 1 && byteCount <= 8, "Byte count must be 1 through 8")
@@ -506,7 +506,7 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - byteCount: The field's width in bytes, 1 through 8.
     /// - Throws: As ``write(_:byteCount:_:)``.
     /// - Precondition: `byteCount` is 1 through 8.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger>(_ value: I, byteCount: Int) throws(BytesError) {
         try write(value, byteCount: byteCount, Mode.byteOrder)
@@ -520,7 +520,7 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - byteCount: The field's width in bytes, 1 through 8.
     /// - Throws: As ``write(_:signedByteCount:_:)``.
     /// - Precondition: `byteCount` is 1 through 8.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger & SignedInteger>(_ value: I, signedByteCount byteCount: Int) throws(BytesError) {
         try write(value, signedByteCount: byteCount, Mode.byteOrder)

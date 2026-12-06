@@ -196,8 +196,8 @@ public struct ASN1ObjectIdentifier: Hashable, Sendable, CustomStringConvertible 
     /// The longest contents held: 63 bytes, nine 7-bit groups per 64-bit arc for seven arcs.
     public static var maximumByteCount: Int { 63 }
 
-    @usableFromInline var storage: InlineArray<63, UInt8>
-    @usableFromInline var count: UInt8
+    @export(implementation) var storage: InlineArray<63, UInt8>
+    @export(implementation) var count: UInt8
 
     /// An identifier from its DER contents (no tag or length).
     ///
@@ -238,7 +238,7 @@ public struct ASN1ObjectIdentifier: Hashable, Sendable, CustomStringConvertible 
     }
 
     /// An identifier from known-good contents (the constants below).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     init<let n: Int>(known bytes: InlineArray<n, UInt8>) {
         storage = InlineArray(repeating: 0)
         count = UInt8(n)

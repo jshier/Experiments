@@ -501,52 +501,58 @@ enum SegmentOutcome: Equatable {
     case failed
 }
 
-/// The segments a parallel decode has copied to the output so far, in stream order: each accepted and every one
-/// before it, so the join starts after them.
-struct InflateDelivery: InOrderDelivery {
-    /// The next segment to deliver: its start is proven.
+/// The segments a parallel decode has accepted so far, in stream order: each decoded from a proven start, given its
+/// place in the output, and counted in the checksum, as is every one before it, so the join starts after them.
+///
+/// Accepting is in order and under the lock; copying isn't. A segment's place is the sum of the sizes of those
+/// accepted before it, known as it's accepted, so the worker that accepts it copies it outside the lock while other
+/// workers accept and copy the segments after it into their own places: the copies run at once, to disjoint ranges.
+/// (One copier at a time left the segments decoded last waiting for it after every decode was done: 90 µs of a
+/// 1.05 ms call at 24 lanes.) The output is read only by the join, after every worker, and so every copy, is done.
+struct InflateDelivery {
+    /// The next segment to accept: its start is proven.
     var next = 0
-    /// Output bytes delivered.
+    /// Output bytes accepted (copied once every worker is done).
     var produced = 0
-    /// The delivered bytes' container checksum.
+    /// The accepted bytes' container checksum.
     var checksum: UInt32
-    /// Segments delivered.
+    /// Segments accepted.
     var accepted = 0
-    /// Where the trailer starts, once the segment with the final block is delivered; -1 before.
+    /// Where the trailer starts, once the segment with the final block is accepted; -1 before.
     var trailer = -1
-    /// Whether a worker is copying a segment.
-    var delivering = false
 
-    /// Copies segments to `target` in order while the next one is decoded and accepted and no other worker is
-    /// copying (``InOrderDelivery``); stops at one that failed (the join decodes its region again) or doesn't fit (the
-    /// join throws).
+    /// Accepts segments in order while the next one is decoded and fits, copying each to `target` at its place;
+    /// stops at one that failed (the join decodes its region again) or doesn't fit (the join throws).
     ///
-    /// Unsafe: segments and target are shared pointers. Safe: a segment is read only after its worker published
-    /// it under the lock, and only by the one worker holding `delivering`, which alone writes the target.
+    /// Unsafe: segments and target are shared pointers. Safe: a segment is read only after its worker published it
+    /// under the lock, and copied only by the worker that accepted it (once: `next` moves past it), into the range
+    /// accepting it reserved, `offset..<offset + produced`, which is within the target (checked) and no other
+    /// segment's (each starts where the one accepted before it ends).
     static func deliverReady(
         _ state: borrowing Mutex<InflateDelivery>, segments: UnsafeLanes<InflateSegment>, count segmentCount: Int,
         format: DeflateFormat, into target: LentMutableBytes
     ) {
-        state.deliverInOrder { state -> (segment: Int, offset: Int)? in
-            let j = state.next
-            guard state.trailer < 0, j < segmentCount, unsafe segments.buffer[j].isDecoded, unsafe segments.buffer[j].outcome != .failed,
-                  unsafe segments.buffer[j].produced <= target.buffer.count &- state.produced else { return nil }
-            return (j, state.produced)
-        } copy: { claimed -> (length: Int, checksum: UInt32, outcome: SegmentOutcome) in
-            // Unsafe: a span over the lent target. Safe: only this worker writes it now, within its bounds.
+        while true {
+            let claimed: (segment: Int, offset: Int)? = state.withLock { state in
+                let j = state.next
+                guard state.trailer < 0, j < segmentCount, unsafe segments.buffer[j].isDecoded else { return nil }
+                let length = unsafe segments.buffer[j].produced
+                guard unsafe segments.buffer[j].outcome != .failed, unsafe length <= target.buffer.count &- state.produced else { return nil }
+                let offset = state.produced
+                state.produced &+= length
+                state.accepted &+= 1
+                state.checksum = unsafe format.combine(state.checksum, segments.buffer[j].checksum, secondLength: length)
+                switch unsafe segments.buffer[j].outcome {
+                case let .boundary(k): state.next = k
+                case let .finished(end): state.trailer = end
+                case .failed: break
+                }
+                return (j, offset)
+            }
+            guard let claimed else { return }
+            // Unsafe: a span over the lent target. Safe: this worker writes only the range it reserved (above).
             var span = unsafe MutableRawSpan(_unsafeBytes: target.buffer)
             unsafe segments.buffer[claimed.segment].copy(into: &span, at: claimed.offset)
-            return unsafe (segments.buffer[claimed.segment].produced, segments.buffer[claimed.segment].checksum, segments.buffer[claimed.segment].outcome)
-        } record: { state, _, copied in
-            state.produced &+= copied.length
-            state.accepted &+= 1
-            state.checksum = format.combine(state.checksum, copied.checksum, secondLength: copied.length)
-            switch copied.outcome {
-            case let .boundary(k): state.next = k
-            case let .finished(end): state.trailer = end
-            case .failed: break
-            }
-            return true
         }
     }
 }
@@ -576,15 +582,16 @@ final class InflateScheduler: Sendable {
         delivery.withLock { $0 = InflateDelivery(checksum: checksum) }
     }
 
-    /// Worker `w`'s loop: take the next segment not yet taken, decode it in lane `w`, publish it, and copy to `target`
-    /// every segment now ready in order (``InflateDelivery/deliverReady(_:segments:count:format:into:)``): by whichever
-    /// worker finishes the segment that makes it ready, while the others go on decoding. Stops when no segment is
-    /// left, or once `stop` is set.
+    /// Worker `w`'s loop: take the next segment not yet taken, decode it in lane `w`, publish it, and accept and copy
+    /// to `target` every segment now ready in order (``InflateDelivery/deliverReady(_:segments:count:format:into:)``),
+    /// one at a time, while other workers decode, or accept and copy the segments after. Stops when no segment is left,
+    /// or once `stop` is set.
     ///
     /// Unsafe: lanes, segments, and the target shared between threads. Safe: lane `w` is only worker `w`'s; each
     /// segment is decoded by one worker (the counter hands each index out once), and read by others only after it's
-    /// published under the lock; the target is written only by the one delivering worker, each segment's bytes at its
-    /// own offset; the caller runs every worker to its end before it reads the segments or the target.
+    /// published under the lock; the target is written by the workers that accept segments, each segment's bytes in
+    /// the range accepting it reserved; the caller runs every worker to its end before it reads the segments or the
+    /// target.
     func work(
         _ w: Int, _ input: RawSpan, points: SplitPoints, format: DeflateFormat, lanes: UnsafeLanes<InflateLane>,
         segments: UnsafeLanes<InflateSegment>, into target: LentMutableBytes, stop: StopFlag?
@@ -675,7 +682,7 @@ struct InflateSegment: ~Copyable {
         // A first guess at the output, from DEFLATE's typical ratios: allocated without copying while empty.
         let estimate = max(Self.minimumCapacity, (end &- start) &* 4)
         if buffer.count < estimate {
-            buffer = UniqueArray(repeating: 0, count: estimate)
+            buffer = Self.uninitialized(count: estimate)
         }
         var position = start &<< 3
         // What this decode has paid from the budget.
@@ -724,9 +731,27 @@ struct InflateSegment: ~Copyable {
     /// Doubles the buffer (by at most `limit` bytes: what's left of the budget), keeping what's decoded.
     private mutating func grow(by limit: Int) {
         let count = buffer.count &+ max(1, min(max(buffer.count, Self.minimumCapacity), limit))
-        var bigger = UniqueArray<UInt8>(repeating: 0, count: count)
+        var bigger = Self.uninitialized(count: count)
         var target = bigger.mutableSpan
         target.copyBytes(from: buffer.span.bytes.extracting(0..<produced), toByteOffset: 0)
         buffer = bigger
+    }
+
+    /// A buffer of `count` bytes not zeroed first (zeroing a segment's buffer cost as much as writing it again; the
+    /// pages are touched only as the decode writes them).
+    ///
+    /// Read only where written: the decode writes from offset `produced` on, and its matches reach back only into what
+    /// it wrote (none reaches before the segment's start: the decode fails there); copies, the checksum, and ``grow(by:)``
+    /// read `0..<produced`.
+    static func uninitialized(count: Int) -> UniqueArray<UInt8> {
+        UniqueArray(capacity: count) { output in
+            // Unsafe: counts the capacity as initialized without writing it. Safe: `UInt8` has no invalid values and
+            // needs no initialization beyond its bytes, the buffer holds `count` (its capacity), and no byte is read
+            // before the decode writes it (above).
+            unsafe output.withUnsafeMutableBufferPointer { buffer, initializedCount in
+                precondition(buffer.count >= count, "a buffer smaller than its capacity")
+                initializedCount = count
+            }
+        }
     }
 }

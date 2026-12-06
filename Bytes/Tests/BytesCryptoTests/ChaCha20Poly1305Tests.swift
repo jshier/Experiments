@@ -74,4 +74,18 @@ func bytesSeal(_ plaintext: [UInt8], key: [UInt8], nonce: [UInt8], aad: [UInt8])
             #expect(message == plaintext, "\(label)")
         }
     }
+
+    /// Sealing and opening in place inside a larger buffer: every partial-block tail (the padded load, XOR, and at
+    /// most four stores) across chunk boundaries, CryptoKit's ciphertext and tag, and no byte written outside.
+    @Test func tailsInPlaceMatchCryptoKit() throws {
+        var rng = SplitMix64(seed: 0xC7A1)
+        let key = rng.bytes(32)
+        let aead = ChaCha20Poly1305(key: key.span.bytes)
+        try checkAEADTailsInPlace(aead, lengths: Array(0...300) + Array(500...530), rng: &rng) { plaintext, nonce, aad in
+            let sealed = try ChaChaPoly.seal(
+                plaintext, using: SymmetricKey(data: key), nonce: ChaChaPoly.Nonce(data: nonce), authenticating: aad
+            )
+            return (Array(sealed.ciphertext), Array(sealed.tag))
+        }
+    }
 }

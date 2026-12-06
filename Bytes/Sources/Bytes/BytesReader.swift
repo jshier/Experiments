@@ -146,19 +146,19 @@ public struct GenericBytesReader<Mode: BytesCursorMode>: ~Copyable, ~Escapable {
     /// The order of bits within each byte: for ``Bits``, ``GenericBytesReader/read(bitCount:)``, and multi-byte reads
     /// that start mid-byte. Unused by ``AlignedBytesReader``.
     public let bitOrder: BitOrder
-    @usableFromInline var _byteOffset: Int
-    @usableFromInline var _bitOffsetStorage: Int
+    @export(implementation) var _byteOffset: Int
+    @export(implementation) var _bitOffsetStorage: Int
 
     /// Bits already consumed from the byte at `_byteOffset`: always 0 through 7, and the constant 0 for a
     /// byte-aligned reader.
-    @inlinable
+    @export(implementation)
     var _bitOffset: Int {
         @inline(__always) get { Mode.addressesBits ? _bitOffsetStorage : 0 }
         @inline(__always) set { if Mode.addressesBits { _bitOffsetStorage = newValue } }
     }
 
     /// Creates a cursor at `byteOffset` and `bitOffset` in `span`, unchecked: callers pass a valid position.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy span)
     init(_ span: RawSpan, byteOffset: Int, bitOffset: Int, bitOrder: BitOrder) {
         self.span = span
@@ -206,7 +206,7 @@ public extension GenericBytesReader where Mode == BitAddressable {
     ///   - bitOrder: The order of bits within each byte for sub-byte reads.
     /// - Throws: ``BytesError/insufficientData`` if `offset` is past the end (or beyond `Int`);
     ///   ``BytesError/invalidValue`` if it's negative, as ``seek(toByteOffset:)`` does.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy span)
     init(_ span: RawSpan, atByteOffset offset: some BinaryInteger, bitOrder: BitOrder = .mostSignificantFirst) throws(BytesError) {
         self.init(span, bitOrder: bitOrder)
@@ -247,7 +247,7 @@ public extension GenericBytesReader where Mode: ByteAlignedCursorMode {
     /// Creates a cursor at the start of `span`.
     ///
     /// - Parameter span: The bytes to read. The cursor borrows them.
-    @inlinable
+    @export(implementation)
     @_lifetime(copy span)
     init(_ span: RawSpan) {
         self.init(span, byteOffset: 0, bitOffset: 0, bitOrder: .mostSignificantFirst)
@@ -256,7 +256,7 @@ public extension GenericBytesReader where Mode: ByteAlignedCursorMode {
     /// Creates a cursor at the start of `span`.
     ///
     /// - Parameter span: The bytes to read. The cursor borrows them.
-    @inlinable
+    @export(implementation)
     @_lifetime(copy span)
     init(_ span: Span<UInt8>) {
         self.init(span.bytes)
@@ -270,7 +270,7 @@ public extension GenericBytesReader where Mode: ByteAlignedCursorMode {
     ///   - offset: The byte offset to start at, 0 through `span.byteCount`.
     /// - Throws: ``BytesError/insufficientData`` if `offset` is past the end (or beyond `Int`);
     ///   ``BytesError/invalidValue`` if it's negative.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy span)
     init(_ span: RawSpan, atByteOffset offset: some BinaryInteger) throws(BytesError) {
         self.init(span)
@@ -283,7 +283,7 @@ public extension GenericBytesReader where Mode: ByteAlignedCursorMode {
     ///
     /// - Parameter reader: The bit-addressable cursor, consumed. It must be at a byte boundary.
     /// - Throws: ``BytesError/misaligned`` if `reader` is partway through a byte.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy reader)
     init(_ reader: consuming BytesReader) throws(BytesError) {
         guard reader._bitOffset == 0 else { throw .misaligned }
@@ -295,44 +295,44 @@ public extension GenericBytesReader where Mode: ByteAlignedCursorMode {
 
 public extension GenericBytesReader {
     /// The offset in ``span`` of the byte the next read starts in.
-    @inlinable
+    @export(implementation)
     var byteOffset: Int { _byteOffset }
 
     /// The number of bits already consumed from the byte at ``byteOffset``, from 0 through 7 (always 0 for an
     /// ``AlignedBytesReader``).
-    @inlinable
+    @export(implementation)
     var bitOffset: Int { _bitOffset }
 
     /// The position of the next bit in ``span``, counted in bits: `8 × byteOffset + bitOffset`. Matches
     /// ``BitBuffer/bitPosition``, so a decoder can store either and resume with ``seek(toBitPosition:)``.
-    @inlinable
+    @export(implementation)
     var bitPosition: Int { _byteOffset &<< 3 | _bitOffset }
 
     /// Whether the next read starts at the beginning of a byte.
-    @inlinable
+    @export(implementation)
     var isByteAligned: Bool { _bitOffset == 0 }
 
     /// Whether every bit has been read.
-    @inlinable
+    @export(implementation)
     var isAtEnd: Bool { _byteOffset == span.byteCount }
 
     /// The number of bits not yet read.
-    @inlinable
+    @export(implementation)
     var remainingBitCount: Int { (span.byteCount &- _byteOffset) &<< 3 &- _bitOffset }
 
     /// The number of whole bytes not yet read. A partly read byte doesn't count.
-    @inlinable
+    @export(implementation)
     var remainingByteCount: Int { span.byteCount &- _byteOffset &- (_bitOffset == 0 ? 0 : 1) }
 
     /// The whole bytes not yet read, borrowing the same memory. A partly read byte isn't included.
-    @inlinable
+    @export(implementation)
     var remainingBytes: RawSpan {
         @_lifetime(copy self)
         get { span.extracting(droppingFirst: span.byteCount &- remainingByteCount) }
     }
 
     /// Moves to the start of the next byte, unless already at the start of one.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func alignToByte() {
         if _bitOffset != 0 {
@@ -349,7 +349,7 @@ public extension GenericBytesReader {
     ///   data come (a `UInt64` from an ELF header needs no conversion).
     /// - Throws: ``BytesError/insufficientData`` if `offset` is past the end; ``BytesError/invalidValue`` if it's
     ///   negative or doesn't fit an `Int`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func seek(toByteOffset offset: some BinaryInteger) throws(BytesError) {
         guard let offset = Int(exactly: offset), offset >= 0 else { throw .invalidValue }
@@ -365,19 +365,19 @@ public extension GenericBytesReader {
         /// The bits already consumed from that byte, from 0 through 7.
         public let bitOffset: Int
 
-        @inlinable
+        @export(implementation)
         init(byteOffset: Int, bitOffset: Int) {
             self.byteOffset = byteOffset
             self.bitOffset = bitOffset
         }
 
         /// The position in bits: `8 × byteOffset + bitOffset`.
-        @inlinable
+        @export(implementation)
         public var bitPosition: Int { byteOffset &<< 3 | bitOffset }
     }
 
     /// Where the next read starts, to come back to with ``rewind(to:)``.
-    @inlinable
+    @export(implementation)
     var position: Position { Position(byteOffset: _byteOffset, bitOffset: _bitOffset) }
 
     /// Moves back to a ``position`` taken from this cursor earlier: undoing reads, such as a message that
@@ -400,7 +400,7 @@ public extension GenericBytesReader {
     ///
     /// - Parameter position: A position from this cursor's ``position``.
     /// - Precondition: `position` is at or before the current position.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func rewind(to position: Position) {
         // Keeps the invariant `_assumeInvariant` states: a position no later than this cursor's is within its
@@ -434,7 +434,7 @@ public extension GenericBytesReader {
     /// - Parameter body: Reads from the copy of the cursor passed to it.
     /// - Returns: What `body` returns.
     /// - Throws: Whatever `body` throws, leaving this cursor where it was.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func atomically<R: ~Copyable, E: Error>(_ body: (inout Self) throws(E) -> R) throws(E) -> R {
         var copy = Self(span, byteOffset: _byteOffset, bitOffset: _bitOffset, bitOrder: bitOrder)
@@ -449,7 +449,7 @@ public extension GenericBytesReader {
     /// - Parameter byteCount: The number of bytes to skip.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain; ``BytesError/invalidValue`` if
     ///   `byteCount` is negative (a length computed from the data). Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func skip(byteCount: Int) throws(BytesError) {
         _assumeInvariant()
@@ -465,14 +465,14 @@ public extension GenericBytesReader {
     /// stops loops of `read` calls from vectorizing (it's the only one that does; 14 against 113 GB/s for
     /// `Byte4`), at the cost of 11% more instructions in field-by-field parsing (263 against 291 K for the
     /// 2,000-entry zip directory; the fixed-size-record style is unchanged).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal func _assumeInvariant() {
         unsafe assume(_byteOffset <= span.byteCount)
         unsafe assume(_bitOffset >= 0)
         unsafe assume(_bitOffset < 8)
     }
 
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     internal mutating func _advance(bitCount: Int) {
         let total = _bitOffset &+ bitCount
@@ -521,7 +521,7 @@ public extension GenericBytesReader {
     /// - Parameter type: The byte group to read, such as `Byte4.self`. Inferred from context when omitted.
     /// - Returns: The group of bytes.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func peek<T: ByteGroup>(_ type: T.Type = T.self) throws(BytesError) -> T {
         _assumeInvariant()
         if likely(_bitOffset == 0) {
@@ -539,7 +539,7 @@ public extension GenericBytesReader {
     /// - Parameter type: The byte group to read, such as `Byte4.self`. Inferred from context when omitted.
     /// - Returns: The group of bytes.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain, consuming nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<T: ByteGroup>(_ type: T.Type = T.self) throws(BytesError) -> T {
         let value = try peek(T.self)
@@ -554,7 +554,7 @@ public extension GenericBytesReader {
     ///   - byteOrder: The byte order of the field.
     /// - Returns: The integer, unsigned.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func peek<T: ByteGroup>(_ type: T.Type, _ byteOrder: ByteOrder) throws(BytesError) -> T.Integer {
         try peek(T.self).integer(byteOrder)
     }
@@ -570,7 +570,7 @@ public extension GenericBytesReader {
     ///   - byteOrder: The byte order of the field.
     /// - Returns: The integer, unsigned.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain, consuming nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<T: ByteGroup>(_ type: T.Type, _ byteOrder: ByteOrder) throws(BytesError) -> T.Integer {
         try read(T.self).integer(byteOrder)
@@ -581,7 +581,7 @@ public extension GenericBytesReader {
     /// - Parameter expected: The bytes that must come next.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain; ``BytesError/mismatch`` if the
     ///   next bytes differ. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func expect<T: ByteGroup>(_ expected: T) throws(BytesError) {
         guard try peek(T.self) == expected else { throw .mismatch }
@@ -600,7 +600,7 @@ public extension GenericBytesReader {
     ///   - mask: The bits to compare.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain; ``BytesError/mismatch`` if the
     ///   selected bits differ. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func expect<T: ByteGroup>(_ expected: T, mask: T) throws(BytesError) {
         guard try peek(T.self).matches(expected, mask: mask) else { throw .mismatch }
@@ -622,7 +622,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain, consuming nothing.
     /// - Precondition: `I` is at least as wide as the field (checked when the types are known, at no cost).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
         _ type: I.Type, asSigned fieldType: T.Type, _ byteOrder: ByteOrder
@@ -651,7 +651,7 @@ public extension GenericBytesReader {
     ///
     /// - Parameter error: The error a read threw.
     /// - Returns: `error` with the cursor's current byte offset.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func located(_ error: BytesError) -> LocatedBytesError {
         LocatedBytesError(error, byteOffset: _byteOffset)
     }
@@ -663,7 +663,7 @@ public extension GenericBytesReader {
     /// - Parameter type: `Byte.self`.
     /// - Returns: The byte.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func peek(_ type: Byte.Type) throws(BytesError) -> Byte {
         _assumeInvariant()
         if likely(_bitOffset == 0) {
@@ -680,7 +680,7 @@ public extension GenericBytesReader {
     /// - Parameter type: `Byte.self`.
     /// - Returns: The byte.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains, consuming nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read(_ type: Byte.Type) throws(BytesError) -> Byte {
         let value = try peek(Byte.self)
@@ -693,7 +693,7 @@ public extension GenericBytesReader {
     /// - Parameter expected: The byte that must come next.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains; ``BytesError/mismatch`` if the next
     ///   byte differs. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func expect(_ expected: Byte) throws(BytesError) {
         guard try peek(Byte.self) == expected else { throw .mismatch }
@@ -707,7 +707,7 @@ public extension GenericBytesReader {
     ///   - mask: The bits to compare.
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains; ``BytesError/mismatch`` if the
     ///   selected bits differ. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func expect(_ expected: Byte, mask: Byte) throws(BytesError) {
         guard try peek(Byte.self).matches(expected, mask: mask) else { throw .mismatch }
@@ -750,7 +750,7 @@ public extension BytesReader {
     /// - Parameter type: The bit field to read, such as `Nibble.self`. Inferred from context when omitted.
     /// - Returns: The bits, as a ``Bits`` value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func peek<let width: Int>(_ type: Bits<width>.Type = Bits<width>.self) throws(BytesError) -> Bits<width> {
         Bits<width>._checkWidth()
         _assumeInvariant()
@@ -768,7 +768,7 @@ public extension BytesReader {
     /// - Parameter type: The bit field to read, such as `Nibble.self`. Inferred from context when omitted.
     /// - Returns: The bits, as a ``Bits`` value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain, consuming nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<let width: Int>(_ type: Bits<width>.Type = Bits<width>.self) throws(BytesError) -> Bits<width> {
         let value = try peek(Bits<width>.self)
@@ -781,7 +781,7 @@ public extension BytesReader {
     /// - Parameter expected: The bits that must come next.
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain; ``BytesError/mismatch`` if
     ///   the next bits differ. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func expect<let width: Int>(_ expected: Bits<width>) throws(BytesError) {
         guard try peek(Bits<width>.self) == expected else { throw .mismatch }
@@ -795,7 +795,7 @@ public extension BytesReader {
     ///   - mask: The bits to compare.
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain; ``BytesError/mismatch`` if
     ///   the selected bits differ. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func expect<let width: Int>(_ expected: Bits<width>, mask: Bits<width>) throws(BytesError) {
         guard try peek(Bits<width>.self).matches(expected, mask: mask) else { throw .mismatch }
@@ -1003,7 +1003,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if
     ///   `byteCount` is negative (a length computed from the data). Nothing is consumed either way.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(byteCount: Int) throws(BytesError) -> RawSpan {
@@ -1028,7 +1028,7 @@ public extension GenericBytesReader {
     ///
     /// - Returns: A span of the remaining bytes, empty at the end.
     /// - Precondition: The cursor is byte-aligned.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func readRemainingBytes() -> RawSpan {
@@ -1060,7 +1060,7 @@ public extension GenericBytesReader {
     ///   - output: Receives the values, filling its free capacity.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole `T`s remain than `output` has room for,
     ///   consuming nothing and appending nothing.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<T: ByteGroup>(
         _ type: T.Type,
@@ -1150,7 +1150,7 @@ public extension GenericBytesReader {
     // Always inlined: if the optimizer outlines a loop that calls a closure, the closure's captured
     // variables live in memory (stored every iteration) and the loop can't vectorize. That happened to
     // `Byte16`, the largest body, under the default heuristics.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func forEach<T: ByteGroup, E: Error>(_ type: T.Type, _ body: (T) throws(E) -> Void) throws(E) {
         try _forEach(T.self, limit: .max, body)
@@ -1171,7 +1171,7 @@ public extension GenericBytesReader {
     ///   - byteOrder: The byte order of the fields.
     ///   - body: Called with each value, in order.
     /// - Throws: Whatever `body` throws; the value it threw on and everything before it are consumed.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func forEach<T: ByteGroup, E: Error>(
         _ type: T.Type, _ byteOrder: ByteOrder, _ body: (T.Integer) throws(E) -> Void
@@ -1187,7 +1187,7 @@ public extension GenericBytesReader {
     ///     vectorize. False when `body` itself only stores each value in a buffer, as iterators' do.
     ///   - body: Called with each value, in order.
     /// - Throws: Whatever `body` throws.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     internal mutating func _forEach<T: ByteGroup, E: Error>(
         _: T.Type, limit: Int, staged: Bool = true, _ body: (T) throws(E) -> Void
@@ -1289,7 +1289,7 @@ public extension BytesReader {
     ///   - type: The bit field to read, such as `Nibble.self`.
     ///   - body: Called with each value, in order.
     /// - Throws: Whatever `body` throws.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func forEach<let width: Int, E: Error>(
         _ type: Bits<width>.Type,
@@ -1305,7 +1305,7 @@ public extension BytesReader {
     ///   - limit: The most values to read.
     ///   - body: Called with each value, in order.
     /// - Throws: Whatever `body` throws.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     internal mutating func _forEach<let width: Int, E: Error>(
         _: Bits<width>.Type,
@@ -1368,7 +1368,7 @@ public extension BytesReader {
     ///   - load: Given a block's byte offset, returns its bits interpreted big-endian and little-endian,
     ///     right-aligned.
     /// - Throws: Whatever `body` throws.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     internal mutating func _forEachBlock<let width: Int, Block: FixedWidthInteger & UnsignedInteger, E: Error>(
         _: Block.Type,
@@ -1426,7 +1426,7 @@ public extension GenericBytesReader {
     ///
     /// - Parameter pattern: The bytes to find.
     /// - Returns: The offset of the first match, or `nil` if there is none. The cursor doesn't move.
-    @inlinable
+    @export(implementation)
     func firstByteOffset<T: ByteGroup>(of pattern: T) -> Int? {
         _assumeInvariant()
         let last = span.byteCount &- T.byteCount // The last offset the pattern fits at.
@@ -1459,7 +1459,7 @@ public extension GenericBytesReader {
     ///
     /// - Parameter pattern: The bytes to find.
     /// - Returns: The offset of the last match, or `nil` if there is none. The cursor doesn't move.
-    @inlinable
+    @export(implementation)
     func lastByteOffset<T: ByteGroup>(of pattern: T) -> Int? {
         _assumeInvariant()
         let first = span.byteCount &- remainingByteCount
@@ -1659,7 +1659,7 @@ public extension RawSpan {
     ///
     /// - Parameter prefix: The bytes to compare with the start of the span.
     /// - Returns: `true` if the span starts with `prefix`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func hasPrefix<T: ByteGroup>(_ prefix: T) -> Bool {
         // Unsafe: an unchecked load. Safe: the span has at least `T.byteCount` bytes (checked first).
         guard byteCount >= T.byteCount else { return false }
@@ -1675,7 +1675,7 @@ public extension RawSpan {
     ///
     /// - Parameter suffix: The bytes to compare with the end of the span.
     /// - Returns: `true` if the span ends with `suffix`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func hasSuffix<T: ByteGroup>(_ suffix: T) -> Bool {
         // Unsafe: an unchecked load. Safe: the span has at least `T.byteCount` bytes (checked first).
         guard byteCount >= T.byteCount else { return false }
@@ -1706,9 +1706,14 @@ public extension RawSpan {
     ///   fit in the span from both offsets.
     @inlinable @inline(__always)
     func commonPrefixLength(at first: Int, and second: Int, from start: Int = 0, maxLength: Int) -> Int {
-        // Every bound non-negative at once: the OR of non-negative numbers is non-negative.
+        // Every bound non-negative at once: the OR of non-negative numbers is non-negative. `byteCount - maxLength`
+        // non-negative keeps `room` from wrapping (it's then at least `-max(first, second)`): without it, an offset
+        // and a length that together pass `byteCount + 2^63` wrapped `room` back to non-negative.
         let room = byteCount &- (first > second ? first : second) &- maxLength
-        precondition(first | second | start | (maxLength &- start) | room >= 0, "Comparing bytes outside a span")
+        precondition(
+            first | second | start | (maxLength &- start) | (byteCount &- maxLength) | room >= 0,
+            "Comparing bytes outside a span"
+        )
         // Unsafe: unchecked loads. Safe: the precondition is the unchecked form's requirement.
         return unsafe unsafeCommonPrefixLength(at: first, and: second, from: start, maxLength: maxLength)
     }
@@ -1753,7 +1758,7 @@ public extension RawSpan {
     ///   - pattern: The bytes to find.
     ///   - start: Where to start looking, 0 through `byteCount`.
     /// - Returns: The offset of the first match, or `nil` if there is none.
-    @inlinable
+    @export(implementation)
     func firstByteOffset<T: ByteGroup>(of pattern: T, from start: Int = 0) -> Int? {
         precondition(start >= 0 && start <= byteCount, "A search starting outside the span")
         var reader = BytesReader(self)
@@ -1780,7 +1785,7 @@ public extension String {
     ///   - body: Writes the UTF-8; the string is as long as what it wrote.
     /// - Throws: Whatever `body` throws, such as ``BytesError/insufficientCapacity`` if it writes more than
     ///   `utf8Capacity` bytes.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     init<E: Error>(utf8Capacity: Int, writing body: (inout AlignedBytesWriter) throws(E) -> Void) throws(E) {
         // Unsafe: the string's uninitialized storage, which only this initializer exposes (no `OutputSpan`
         // initializer is public). Safe: the writer covers exactly the `utf8Capacity` bytes the initializer

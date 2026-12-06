@@ -40,6 +40,9 @@ struct NUnarchive: AsyncParsableCommand {
     @Flag(name: [.customShort("t"), .long], help: "Verify the archive: read and check everything, write nothing.")
     var test = false
 
+    @Flag(name: .long, help: ".aea: check the signature and every segment's MAC without decoding (-t checks everything).")
+    var authenticate = false
+
     @Flag(name: .long, help: "Print the archive's header only.")
     var info = false
 
@@ -98,19 +101,31 @@ struct NUnarchive: AsyncParsableCommand {
     @Option(name: .long, help: "Segments decoded at once, one task each: one per active core.")
     var decodeThreads = ProcessInfo.processInfo.activeProcessorCount
 
-    @Option(name: .long, help: "Writers in file system calls at once: a quarter of the performance cores, 2 to 6.")
+    @Option(name: .long, help: "Writers in file system calls at once: a quarter of the performance cores, 2 to 5.")
     var fileSystemWidth = DiskDefaults.fileSystemWidth
 
     @Option(name: .long, help: "Writers (tasks) compressing and writing files: one per performance core.")
     var writerThreads = DiskDefaults.writers
 
-    @Option(name: .long, help: "Decoded segments held beyond one per decoder and writer.")
-    var extraBuffers = 8
+    @Option(name: .long, help: "Decoded segments held beyond one per decoder and writer: 8 extracting, twice the decode threads verifying, listing, or decrypting.")
+    var extraBuffers: Int?
 
     @Option(name: .long, help: "How segments are read: positioned reads or a mapping.")
     var input = SegmentInput.read
 
-    @Option(name: .long, help: "How files are stored: as the archive asks (APFS-compressed), the same files as LZFSE (as unxip writes), or uncompressed.")
+    @Option(
+        name: .long,
+        help: ArgumentHelp(
+            "How files are stored: as the archive asks, uncompressed, or APFS-compressed with a codec.",
+            discussion: """
+            archived (the default): APFS-compressed as the archive asks, as aa extract and xip --expand write them. \
+            none: uncompressed, the fastest. Or every file compressed where it saves space, from the fastest to the \
+            smallest: lzbitmap, lzfse, zlib (Xcode: 7.4 s and 4.2 GB, 7.6 s and 3.9 GB, 8.5 s and 3.86 GB, against \
+            4.9 s and 10.7 GB uncompressed). Also lzvn, and zlib1 through zlib9 (zlib is zlib6; 9 is slower for no \
+            more space).
+            """
+        )
+    )
     var diskCompression = DiskCompressionMode.archived
 
     func validate() throws {
@@ -118,7 +133,7 @@ struct NUnarchive: AsyncParsableCommand {
         guard decodeThreads >= 1, writerThreads >= 1, fileSystemWidth >= 1 else {
             throw ValidationError("--decode-threads, --writer-threads, and --file-system-width must be at least 1.")
         }
-        guard extraBuffers >= 0 else { throw ValidationError("--extra-buffers can't be negative.") }
+        guard (extraBuffers ?? 0) >= 0 else { throw ValidationError("--extra-buffers can't be negative.") }
         if rangeOffset.map({ $0 < 0 }) == true || rangeSize.map({ $0 < 0 }) == true {
             throw ValidationError("--range-offset and --range-size can't be negative.")
         }
@@ -126,14 +141,19 @@ struct NUnarchive: AsyncParsableCommand {
             throw ValidationError("--range-offset plus --range-size is too large.")
         }
         if output != nil, archives.count > 1 { throw ValidationError("--output takes one archive.") }
-        if [list, test, info, output != nil].filter(\.self).count > 1 { throw ValidationError("Choose one of -l, -t, --info, and -o.") }
+        if [list, test, authenticate, info, output != nil].filter(\.self).count > 1 {
+            throw ValidationError("Choose one of -l, -t, --authenticate, --info, and -o.")
+        }
         // Options that would be ignored, refused instead.
-        if directory != nil, list || test || info || output != nil { throw ValidationError("-d extracts: it doesn't go with -l, -t, --info, or -o.") }
+        if directory != nil, list || test || authenticate || info || output != nil {
+            throw ValidationError("-d extracts: it doesn't go with -l, -t, --authenticate, --info, or -o.")
+        }
+        if authenticate, noVerify { throw ValidationError("--authenticate checks what --no-verify skips.") }
         if output == nil, rangeOffset != nil || rangeSize != nil { throw ValidationError("--range-offset and --range-size go with -o.") }
         if overwrite, directory == nil, output == nil {
             throw ValidationError("--overwrite goes with -d or -o (expanding beside the archive never replaces anything).")
         }
-        if noQuarantine, list || test || info || output != nil { throw ValidationError("--no-quarantine goes with extracting.") }
+        if noQuarantine, list || test || authenticate || info || output != nil { throw ValidationError("--no-quarantine goes with extracting.") }
     }
 
     func run() async throws {
@@ -169,15 +189,19 @@ struct NUnarchive: AsyncParsableCommand {
         let name = path.lastComponent?.string ?? path.string
         do throws(ArchiveError) {
             return try await withArchive(path) { archive async throws(ArchiveError) -> Bool in
-                if directory == nil, !list, !test, !info, output == nil {
+                if directory == nil, !list, !test, !authenticate, !info, output == nil {
                     try await expand(archive)
                     return true
                 }
                 if info || verbose { printInfo(archive) }
                 if info { return true }
                 if let output { return try await decrypt(archive, to: FilePath(output)) }
+                if authenticate { return try await authenticateSegments(archive) }
                 if list {
-                    try await archive.list(options: options) { Console.out($0.path) }
+                    // Gathered into 64 KiB writes, flushed however the listing ends (an error after some entries too).
+                    let lines = Console.Lines()
+                    defer { lines.flush() }
+                    try await archive.list(options: options) { lines.append($0.path) }
                     return true
                 }
                 if test {
@@ -436,6 +460,22 @@ struct NUnarchive: AsyncParsableCommand {
         return true
     }
 
+    /// `--authenticate`: an `.aea`'s signature (checked when it opened) and every segment's MAC, nothing decoded.
+    private func authenticateSegments(_ archive: Archive) async throws(ArchiveError) -> Bool {
+        guard case let .appleEncryptedArchive(aea) = archive.reader else {
+            throw .option("--authenticate checks an Apple Encrypted Archive (.aea), and this is \(archive.format)")
+        }
+        do throws(AEAError) {
+            let statistics = try await aea.authenticate(options: options.read)
+            if verbose {
+                Console.out("\(aea.segments.count) segments authenticated (\(statistics.fileBytes) bytes) in \(Int((statistics.seconds * 1_000).rounded())) ms")
+            }
+        } catch {
+            throw .appleArchive(error)
+        }
+        return true
+    }
+
     /// The most bytes a key or password file is read for (Disk's `InputFile.contents(of:maximumCount:)`): keys and
     /// PEMs are a few hundred bytes.
     private static let keyFileLimit = 64 << 10
@@ -486,4 +526,6 @@ struct NUnarchive: AsyncParsableCommand {
 }
 
 extension SegmentInput: @retroactive ExpressibleByArgument {}
-extension DiskCompressionMode: @retroactive ExpressibleByArgument {}
+extension DiskCompressionMode: @retroactive ExpressibleByArgument {
+    public static var allValueStrings: [String] { allRawValues }
+}

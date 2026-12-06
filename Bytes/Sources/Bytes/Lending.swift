@@ -90,7 +90,7 @@ public extension RawSpan {
     /// - Parameter body: Receives the lent bytes. Work using them must finish before it returns.
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
-    @inlinable
+    @export(implementation)
     func withLentBytes<R: ~Copyable, E: Error>(_ body: (LentBytes) throws(E) -> R) throws(E) -> R {
         // Unsafe: a pointer to the span's memory. Safe: the span is borrowed for this whole call, and `body`
         // must finish with the pointer before returning (the rule `LentBytes` states).
@@ -105,7 +105,7 @@ public extension MutableRawSpan {
     /// - Parameter body: Receives the lent bytes. Work using them must finish before it returns.
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func withLentBytes<R: ~Copyable, E: Error>(_ body: (LentMutableSpan) throws(E) -> R) throws(E) -> R {
         // Unsafe: a pointer to the span's memory. Safe: the span is `inout` for this whole call, so nothing else
@@ -124,7 +124,7 @@ public extension OutputRawSpan {
     /// - Returns: The bytes `body` wrote.
     /// - Throws: What `body` throws; then nothing is counted.
     /// - Precondition: `body` returns at most the free capacity.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func withLentFreeCapacity<E: Error>(_ body: (LentMutableBytes) throws(E) -> Int) throws(E) -> Int {
         // Unsafe: a pointer to the free capacity, and counting bytes as initialized. Safe: the output is

@@ -15,7 +15,7 @@ import Synchronization
 public enum SyscallKind: Int, CaseIterable, Sendable {
     case openat, close, pwrite, mkdirat, fsetxattr, fsetattrlist, setattrlistat, fchflags
     case symlinkat, linkat, unlinkat, mkfifoat, mknodat, fstatat, fstat, fgetxattr, fremovexattr, setxattr, aclSet
-    case renameat, pread, read, fcopyfile, other
+    case renameat, pread, read, fcopyfile, ftruncate, other
 }
 
 #if DISK_SYSCALL_COUNTING
@@ -42,7 +42,7 @@ func enterSyscall(_ kind: SyscallKind) -> Bool {
         if let call = faults.cancelAtCall, faults.calls.add(1, ordering: .relaxed).newValue == call {
             faults.canceller.withLock { $0 }?()
         }
-        if let code = faults.failures[kind] {
+        if let code = faults.failures[kind], faults.fails(kind) {
             faults.failed.add(1, ordering: .relaxed)
             errno = code
             return true
@@ -68,6 +68,8 @@ func enterSyscall(_ kind: SyscallKind) -> Bool {
 public final class SyscallFaults: Sendable {
     /// The calls to fail, with the `errno` each sets.
     public let failures: [SyscallKind: Int32]
+    /// The calls of each kind in ``failures`` that succeed before its failures start (none: every call fails).
+    public let passes: [SyscallKind: Int]
     /// The call (counting from 1, every kind together) at which ``onCancel(_:)``'s closure runs: a cancellation at
     /// every point an extraction makes a call, swept by a test.
     public let cancelAtCall: Int?
@@ -76,6 +78,8 @@ public final class SyscallFaults: Sendable {
     let failed = Atomic<Int>(0)
     let calls = Atomic<Int>(0)
     let canceller = Mutex<(@Sendable () -> Void)?>(nil)
+    /// Calls made so far of each kind that has ``passes``.
+    private let passed = Mutex<[SyscallKind: Int]>([:])
 
     /// Calls failed so far (a test that injects a failure checks the code reached the call).
     public var injected: Int { failed.load(ordering: .relaxed) }
@@ -85,9 +89,19 @@ public final class SyscallFaults: Sendable {
 
     @TaskLocal static var current: SyscallFaults?
 
-    public init(failing failures: [SyscallKind: Int32] = [:], cancelAtCall: Int? = nil) {
+    public init(failing failures: [SyscallKind: Int32] = [:], after passes: [SyscallKind: Int] = [:], cancelAtCall: Int? = nil) {
         self.failures = failures
+        self.passes = passes
         self.cancelAtCall = cancelAtCall
+    }
+
+    /// Whether a call of `kind` (one in ``failures``) fails: past its ``passes``.
+    func fails(_ kind: SyscallKind) -> Bool {
+        guard let passes = passes[kind] else { return true }
+        return passed.withLock { counts in
+            counts[kind, default: 0] += 1
+            return counts[kind]! > passes
+        }
     }
 
     /// What runs at ``cancelAtCall``: the test cancels its extraction's task.
@@ -241,6 +255,14 @@ enum Sys {
     }
 
     @inline(__always)
+    static func setxattr(_ path: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ count: Int, _ options: Int32) -> Int32 {
+        if enterSyscall(.setxattr) { return -1 }
+        // Unsafe: `path`, `name`, and `value` to `setxattr`. Safe: the caller's NUL-terminated strings and `count` readable
+        // bytes (or `nil` with 0), read only during the call.
+        return unsafe Darwin.setxattr(path, name, value, count, 0, options)
+    }
+
+    @inline(__always)
     static func fsetxattr(_ descriptor: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ count: Int, _ position: Int, _ options: Int32 = 0) -> Int32 {
         if enterSyscall(.fsetxattr) { return -1 }
         // The position is 32-bit: one past it fails rather than wrapping onto the fork's start.
@@ -317,6 +339,12 @@ enum Sys {
         // Unsafe: `path` and a pointer to `info` to `fstatat`. Safe: the caller's NUL-terminated string, read during
         // the call, which writes one `stat` into the caller's `inout` one.
         return unsafe Darwin.fstatat(directory, path, &info, flags)
+    }
+
+    @inline(__always)
+    static func ftruncate(_ descriptor: Int32, _ size: Int) -> Int32 {
+        if enterSyscall(.ftruncate) { return -1 }
+        return Darwin.ftruncate(descriptor, off_t(size))
     }
 
     @inline(__always)

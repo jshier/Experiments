@@ -28,23 +28,42 @@ extension AESGCM: AEAD {}
 extension ChaCha20Poly1305: AEAD {}
 
 /// One of the AEADs, keyed, chosen at run time: a TLS suite's, an HPKE context's.
-enum KeyedAEAD: Sendable {
-    case aesGCM(AESGCM)
-    case chaCha20Poly1305(ChaCha20Poly1305)
+///
+/// Two optionals (exactly one set) and `mutating` methods, not an enum: a non-mutating call on a payload of an enum
+/// held in mutable storage (a TLS record protection's, an HPKE context's) copied the whole 560-byte enum out of the
+/// storage, then the payload into another copy, and the call took a third (`memcpy` of 0x230 three times a record).
+/// Optional chaining from `inout self` projects the payload in place; one copy is left, the one any large value takes
+/// from mutable memory into a non-mutating call (`AESGCM.seal`'s own; ChaCha20-Poly1305's key is 32 bytes).
+struct KeyedAEAD: Sendable {
+    private var aesGCMCipher: AESGCM?
+    private var chaCha20Poly1305Cipher: ChaCha20Poly1305?
 
-    @inline(__always)
-    func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
-        switch self {
-        case let .aesGCM(aead): aead.seal(&message, nonce: nonce, authenticating: aad)
-        case let .chaCha20Poly1305(aead): aead.seal(&message, nonce: nonce, authenticating: aad)
-        }
+    /// AES-GCM.
+    static func aesGCM(_ aead: AESGCM) -> KeyedAEAD {
+        KeyedAEAD(aesGCMCipher: aead, chaCha20Poly1305Cipher: nil)
     }
 
+    /// ChaCha20-Poly1305.
+    static func chaCha20Poly1305(_ aead: ChaCha20Poly1305) -> KeyedAEAD {
+        KeyedAEAD(aesGCMCipher: nil, chaCha20Poly1305Cipher: aead)
+    }
+
+    /// `mutating` only so that the cipher is reached in place (see above); nothing changes.
     @inline(__always)
-    func open(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan) throws(BytesError) {
-        switch self {
-        case let .aesGCM(aead): try aead.open(&message, nonce: nonce, authenticating: aad, tag: tag)
-        case let .chaCha20Poly1305(aead): try aead.open(&message, nonce: nonce, authenticating: aad, tag: tag)
+    mutating func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
+        if let tag = aesGCMCipher?.seal(&message, nonce: nonce, authenticating: aad) { return tag }
+        // Exactly one is set: the constructors above are the only ones. (A third cipher needs a branch here and in
+        // `open`, or it traps on this unwrap: the exhaustive switches over suites and HPKE's AEADs name it, not this.)
+        return chaCha20Poly1305Cipher!.seal(&message, nonce: nonce, authenticating: aad)
+    }
+
+    /// `mutating` only so that the cipher is reached in place (see above); nothing changes.
+    @inline(__always)
+    mutating func open(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan) throws(BytesError) {
+        if aesGCMCipher != nil {
+            try aesGCMCipher?.open(&message, nonce: nonce, authenticating: aad, tag: tag)
+        } else {
+            try chaCha20Poly1305Cipher!.open(&message, nonce: nonce, authenticating: aad, tag: tag)
         }
     }
 }

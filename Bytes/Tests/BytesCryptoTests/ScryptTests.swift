@@ -85,6 +85,32 @@ func referenceScrypt(_ cases: [(password: [UInt8], salt: [UInt8], n: Int, r: Int
         }
     }
 
+    /// The key doesn't depend on what the scratch held before (the allocating form leaves its buffer uninitialized):
+    /// scratch of zeros, of ones, and of random bytes, against the allocating form, for random parameters and lanes.
+    @Test func keyIndependentOfScratchContents() throws {
+        var rng = SplitMix64(seed: 0x5C7A)
+        for index in 0..<24 {
+            let n = 1 << Int.random(in: 1...10, using: &rng)
+            let r = Int.random(in: 1...8, using: &rng), p = Int.random(in: 1...4, using: &rng)
+            let lanes = index % 2 == 0 ? 1 : p
+            let password = rng.bytes(Int.random(in: 0...40, using: &rng)), salt = rng.bytes(Int.random(in: 0...40, using: &rng))
+            let length = Int.random(in: 1...80, using: &rng)
+            let expected = try scrypt(password, salt, n: n, r: r, p: p, lanes: lanes, length: length, allocating: true)
+            let scratchCount = try Scrypt.scratchByteCount(cost: n, blockSize: r, parallelism: p, lanes: lanes)
+            for filler in [[UInt8](repeating: 0, count: scratchCount), [UInt8](repeating: 0xFF, count: scratchCount), rng.bytes(scratchCount)] {
+                var scratch = filler
+                var scratchSpan = scratch.mutableSpan
+                var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+                var key = [UInt8](repeating: 0, count: length)
+                var keySpan = key.mutableSpan
+                var keyBytes = MutableRawSpan(mutating: &keySpan)
+                try Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: n, blockSize: r, parallelism: p,
+                                     lanes: lanes, scratch: &scratchBytes, into: &keyBytes)
+                #expect(key == expected, "N \(n), r \(r), p \(p), \(lanes) lanes, scratch of \(filler.prefix(2))")
+            }
+        }
+    }
+
     @Test func rejectsInvalidParameters() throws {
         for (n, r, p) in [(0, 8, 1), (1, 8, 1), (3, 8, 1), (1000, 8, 1), (16, 0, 1), (16, 8, 0), (16, 1 << 15, 1 << 15), (1 << 16, 1, 1)] {
             #expect(throws: BytesError.invalidValue, "N \(n), r \(r), p \(p)") { _ = try Scrypt.scratchByteCount(cost: n, blockSize: r, parallelism: p) }

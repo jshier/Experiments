@@ -7,14 +7,17 @@ import Darwin
 //
 //     "fpmc" (the magic 'cmpf', little-endian) | type u32 | uncompressed size u64 | [inline data]
 //
-// Types come in pairs: the data inline in the attribute (odd), or in the resource fork (even). The fork starts with a
-// table of `chunks + 1` 32-bit offsets (from the fork's start), then the chunks, each 64 KiB of the file compressed
-// on its own. A chunk (or inline data) that doesn't compress is stored as a marker byte and the raw bytes.
+// Types come in pairs: the data inline in the attribute (odd), or in the resource fork (even). The fork holds the
+// chunks, each 64 KiB of the file compressed on its own, behind a table (`ForkLayout`). A chunk (or inline data) that
+// doesn't compress is stored as a marker byte and the raw bytes.
 //
-//     3 zlib (inline)    7, 8 LZVN    11, 12 LZFSE    13, 14 LZBITMAP
+//     3, 4 zlib    7, 8 LZVN    11, 12 LZFSE    13, 14 LZBITMAP
 //
-// zlib's fork form (type 4) is the old Resource Manager layout; a probe of it didn't open (`EINVAL`), so zlib is
-// written inline only (files whose attribute doesn't fit stay plain).
+// The Apple codecs' fork starts with a table of `chunks + 1` 32-bit offsets (from the fork's start), then the chunks.
+// zlib's (type 4) is the old Resource Manager layout, afsctool's: a 256-byte resource header, the resource's length,
+// a chunk count and (offset, size) pairs, the chunks, then a 50-byte resource map (`ForkLayout.resourceManager`). An
+// earlier probe's type-4 fork failed `open` (`EINVAL`, RESULTS.md) with another layout; afsctool's reads back (the
+// tests read every path's forks back through the kernel).
 
 /// The codecs APFS compression uses.
 public enum DiskCodec: Sendable, Hashable, CaseIterable {
@@ -24,7 +27,7 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
     case lzfse
     /// Types 13 and 14: what `aa extract` writes for Xcode's archives (`AFT` 14).
     case lzbitmap
-    /// Type 3, inline only.
+    /// Types 3 and 4 (the fork in the Resource Manager's layout).
     case zlib
 
     /// The byte before a chunk stored raw: `0x06` for LZVN (its end-of-stream opcode, which no compressed chunk starts
@@ -37,14 +40,17 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
         case .lzvn: (7, 8)
         case .lzfse: (11, 12)
         case .lzbitmap: (13, 14)
-        case .zlib: (3, 0)
+        case .zlib: (3, 4)
         }
     }
+
+    /// Where the parts of a resource fork of this codec go.
+    var forkLayout: ForkLayout { self == .zlib ? .resourceManager : .offsets }
 
     /// The codec of a `decmpfs` type (an archive's `AFT` field), or `nil`.
     public init?(decmpfsType type: UInt32) {
         switch type {
-        case 3: self = .zlib
+        case 3, 4: self = .zlib
         case 7, 8: self = .lzvn
         case 11, 12: self = .lzfse
         case 13, 14: self = .lzbitmap
@@ -52,13 +58,13 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
         }
     }
 
-    /// BytesCompression's encoding of a chunk: Compression's bytes for the Apple codecs, zlib at level 6.
-    var compressionFormat: CompressionFormat {
+    /// BytesCompression's encoding of a chunk: Compression's bytes for the Apple codecs, zlib at `level` (1–9).
+    func compressionFormat(level: Int) -> CompressionFormat {
         switch self {
         case .lzvn: .lzvn
         case .lzfse: .lzfse
         case .lzbitmap: .lzbitmap
-        case .zlib: .deflate(.zlib, level: 6)
+        case .zlib: .deflate(.zlib, level: level)
         }
     }
 
@@ -98,21 +104,52 @@ public struct StoragePolicy: Sendable, Hashable {
     public var codec: DiskCodec
     /// Whether a one-chunk file may go inline, in the attribute (at most 3,584 bytes with its header).
     var allowsInline: Bool
+    /// Whether a file may go in a resource fork (``zlibInline``: no).
+    var allowsFork: Bool
     /// Files smaller than this stay plain.
     var minimumSize: Int
     /// PNG files stay plain, however well they compress (`xip --expand`).
     var skipsPNG: Bool
     package var rule: Rule
     public var room: Room
+    /// zlib's level, 1–9 (6 unless chosen: ``compressing(_:level:)``); 6, and unused, for the Apple codecs, which
+    /// have none.
+    public private(set) var level: Int
 
-    init(codec: DiskCodec, allowsInline: Bool, minimumSize: Int = 0, skipsPNG: Bool = false, rule: Rule, room: Room) {
+    init(
+        codec: DiskCodec, allowsInline: Bool, allowsFork: Bool = true, minimumSize: Int = 0, skipsPNG: Bool = false, rule: Rule, room: Room,
+        level: Int = 6
+    ) {
         self.codec = codec
         self.allowsInline = allowsInline && codec != .lzvn
+        self.allowsFork = allowsFork
         self.minimumSize = minimumSize
         self.skipsPNG = skipsPNG
         self.rule = rule
         self.room = room
+        self.level = codec == .zlib ? level : 6
     }
+
+    /// `aa extract`'s rules with `codec`: inline in the attribute when one chunk compresses to fit it (except LZVN,
+    /// which has no inline form here), a resource fork when it's under 93% of the file's bytes, every chunk given 64
+    /// KiB of room. For callers that choose the codec themselves, whatever an archive asks for.
+    ///
+    /// `.compressing(.lzbitmap)` is ``appleArchive`` and `.compressing(.lzfse)` ``appleArchiveLZFSE``. zlib's fork is
+    /// type 4, so zlib compresses files of any size (``zlibInline``, `aa extract`'s rules for an archive's type 3,
+    /// keeps them inline only: `aa`'s type 4 isn't checked).
+    ///
+    /// - Parameters:
+    ///   - codec: The codec of every compressed file.
+    ///   - level: zlib's level, 1 (fastest) to 9 (smallest); `nil` for 6. A level outside 1–9 is a programming error
+    ///     (it traps, rather than storing files at a level the caller didn't ask for), whatever the codec. Unused by
+    ///     the Apple codecs, which have none.
+    public static func compressing(_ codec: DiskCodec, level: Int? = nil) -> StoragePolicy {
+        if let level { precondition((1...9).contains(level), "zlib's levels are 1 to 9") }
+        return StoragePolicy(codec: codec, allowsInline: true, rule: .bytes(percent: 93), room: .wholeChunk, level: level ?? 6)
+    }
+
+    /// BytesCompression's encoding of this policy's chunks.
+    var compressionFormat: CompressionFormat { codec.compressionFormat(level: level) }
 
     /// `aa extract`: LZBITMAP (Xcode's `AFT` 14), inline when the attribute fits, a fork under 93% of the bytes, every
     /// chunk given 64 KiB of room. All 167,542 items of Xcode 27.3 beta 2 match byte for byte.
@@ -134,11 +171,13 @@ public struct StoragePolicy: Sendable, Hashable {
     )
 
     /// zlib (type 3), inline only: small files that compress below 93%.
-    package static let zlibInline = StoragePolicy(codec: .zlib, allowsInline: true, rule: .bytes(percent: 93), room: .wholeChunk)
+    package static let zlibInline = StoragePolicy(codec: .zlib, allowsInline: true, allowsFork: false, rule: .bytes(percent: 93), room: .wholeChunk)
 
-    /// The policy for an archive's `decmpfs` type (`AFT`): `aa extract`'s rules for its codec.
+    /// The policy for an archive's `decmpfs` type (`AFT`): `aa extract`'s rules for its codec. Type 4 (zlib's fork)
+    /// has none: what `aa extract` does with it isn't checked.
     public static func forArchivedType(_ type: UInt32) -> StoragePolicy? {
-        switch DiskCodec(decmpfsType: type) {
+        guard type != 4 else { return nil }
+        return switch DiskCodec(decmpfsType: type) {
         case .lzbitmap: .appleArchive
         case .lzfse: .appleArchiveLZFSE
         case .lzvn: .lzvnForks
@@ -147,7 +186,8 @@ public struct StoragePolicy: Sendable, Hashable {
         }
     }
 
-    /// Whether a fork of `forkCount` bytes is worth it for `rawCount` bytes.
+    /// Whether a fork of `forkCount` bytes (all of it: table, chunks, and zlib's resource map) is worth it for
+    /// `rawCount` bytes.
     @inline(__always)
     public func pays(_ forkCount: Int, _ rawCount: Int) -> Bool {
         switch rule {
@@ -176,15 +216,15 @@ public enum Storage: Sendable, Hashable {
 package enum Decmpfs {
     static let chunkSize = 65_536
 
-    /// Whether a file of `size` bytes can go in a resource fork whatever its chunks compress to: the fork's offsets
-    /// (its table's entries, and `fsetxattr`'s position) are 32-bit, and at worst the fork is a table of `chunks + 1`
-    /// entries and every chunk raw (a marker and the chunk): it ends at `(chunks + 1) * 4 + size + chunks`. The largest
-    /// such file is 65,531 chunks and 15 bytes, about 4 GiB less 320 KiB; a larger one is written plain, on every path
-    /// (whole, streamed, in pieces).
-    package static func forkFits(size: Int) -> Bool {
+    /// Whether a file of `size` bytes can go in a resource fork of `layout` whatever its chunks compress to: the fork's
+    /// offsets (its table's entries, and `fsetxattr`'s position) are 32-bit, and at worst the fork is its table, every
+    /// chunk raw (a marker and the chunk), and what follows (zlib's map). With the Apple codecs' table of `chunks + 1`
+    /// entries it ends at `(chunks + 1) * 4 + size + chunks`: the largest such file is 65,531 chunks and 15 bytes,
+    /// about 4 GiB less 320 KiB. A larger one is written plain, on every path (whole, streamed, in pieces).
+    package static func forkFits(size: Int, layout: ForkLayout = .offsets) -> Bool {
         guard size >= 0, size <= Int(UInt32.max) else { return false }
         let chunks = (size + chunkSize - 1) / chunkSize
-        return (chunks + 1) * 4 + size + chunks <= Int(UInt32.max)
+        return layout.forkCount(end: layout.dataStart(chunks: chunks) + size + chunks) <= Int(UInt32.max)
     }
 
     static let headerSize = 16
@@ -212,6 +252,130 @@ package enum Decmpfs {
     }
 }
 
+/// Where a resource fork's parts go. Writers record each chunk's start in a table (``storeEntry(_:index:offset:)``)
+/// in the layout's own form, as they compress; the chunks follow the table (``dataStart(chunks:)``), back to back in
+/// order; once
+/// the last chunk's end is known the table is completed (``completeTable(_:chunks:end:)``) and written at the fork's
+/// start, and any trailer (``storeTrailer(_:)``) after the chunks.
+package enum ForkLayout: Sendable, Hashable {
+    /// The Apple codecs' (types 8, 12, 14): `chunks + 1` little-endian 32-bit offsets from the fork's start, the last
+    /// where the chunks end; then the chunks.
+    case offsets
+    /// zlib's (type 4), the Resource Manager's, as afsctool writes it. With `end` where the chunks end:
+    ///
+    ///     0x000  big-endian u32s: 0x100 (the data's offset), end (the map's), end − 0x100 (the data's length), 50
+    ///     0x010  zeros to 0x100
+    ///     0x100  big-endian u32: end − 0x104 (the resource's length)
+    ///     0x104  little-endian u32: the chunk count; then per chunk, little-endian u32s: its offset from 0x104, its size
+    ///            the chunks, back to back
+    ///     end    the 50-byte resource map (`storeTrailer`)
+    case resourceManager
+
+    /// The Resource Manager's offsets: the resource (its length), and the chunk table (the count, then the pairs).
+    static let resourceStart = 0x100, blockTable = 0x104
+    /// The resource map's size.
+    static let mapCount = 50
+
+    /// Where the chunks start in a fork of `chunks` chunks: the table's size.
+    @inline(__always)
+    func dataStart(chunks: Int) -> Int {
+        switch self {
+        case .offsets: (chunks + 1) * 4
+        case .resourceManager: Self.blockTable + 4 + chunks * 8
+        }
+    }
+
+    /// The bytes after the chunks.
+    @inline(__always)
+    var trailerCount: Int { self == .resourceManager ? Self.mapCount : 0 }
+
+    /// The fork's size when its chunks end at `end`.
+    @inline(__always)
+    func forkCount(end: Int) -> Int { end + trailerCount }
+
+    /// Room a table of `chunks` chunks needs (``dataStart(chunks:)``); also the room for a piece's part of it, at most
+    /// `chunks` entries.
+    @inline(__always)
+    func tableCapacity(chunks: Int) -> Int { dataStart(chunks: chunks) }
+
+    /// Records that chunk `index` starts at `offset` (from the fork's start) in the table at `table`.
+    @inline(__always)
+    func storeEntry(_ table: UnsafeMutableRawPointer, index: Int, offset: Int) {
+        // The caller's contract: `table` has ``tableCapacity(chunks:)`` bytes for the file's chunks, `index` among them.
+        switch self {
+        case .offsets:
+            // Unsafe: an aligned store of entry `index`. Safe: `(index + 1) * 4` bytes are within the table (above).
+            unsafe table.storeBytes(of: UInt32(offset).littleEndian, toByteOffset: index * 4, as: UInt32.self)
+        case .resourceManager:
+            // Unsafe: stores the pair's offset (its size is `completeTable`'s). Safe: pair `index` ends at
+            // `blockTable + 4 + (index + 1) * 8`, within `dataStart(chunks:)` for a file with chunk `index`.
+            unsafe table.storeBytes(of: UInt32(offset - Self.blockTable).littleEndian, toByteOffset: Self.blockTable + 4 + index * 8, as: UInt32.self)
+        }
+    }
+
+    /// Completes a table whose `chunks` entries are stored, the chunks ending at `end`: the Apple codecs' end entry;
+    /// the Resource Manager's sizes (each chunk's to the next one's start, the last's to `end`), header, resource
+    /// length, and count.
+    ///
+    /// - Returns: The table's size: the bytes to write at the fork's start.
+    func completeTable(_ table: UnsafeMutableRawPointer, chunks: Int, end: Int) -> Int {
+        // The caller's contract: `table` has ``tableCapacity(chunks:)`` bytes, every chunk's entry stored there.
+        switch self {
+        case .offsets:
+            // Unsafe: stores the end entry. Safe: entry `chunks`, the last of the `chunks + 1` the table has room for.
+            unsafe storeEntry(table, index: chunks, offset: end)
+        case .resourceManager:
+            let pairs = Self.blockTable + 4
+            for index in 0..<chunks {
+                // Unsafe: loads pair `index`'s offset and the next pair's. Safe: both within the `chunks` pairs stored
+                // (the next only while there is one), 4-byte aligned in the table (`RawStorage`'s 16-byte alignment,
+                // or the output's).
+                let start = Int(UInt32(littleEndian: unsafe table.load(fromByteOffset: pairs + index * 8, as: UInt32.self))) + Self.blockTable
+                let next = index + 1 < chunks
+                    ? Int(UInt32(littleEndian: unsafe table.load(fromByteOffset: pairs + (index + 1) * 8, as: UInt32.self))) + Self.blockTable
+                    : end
+                // Unsafe: stores pair `index`'s size. Safe: its second word, within the table as above.
+                unsafe table.storeBytes(of: UInt32(next - start).littleEndian, toByteOffset: pairs + index * 8 + 4, as: UInt32.self)
+            }
+            // Unsafe: stores the header part. Safe: its 264 bytes, the table's first, before the pairs.
+            unsafe storeHeader(table, chunks: chunks, end: end)
+        }
+        return dataStart(chunks: chunks)
+    }
+
+    /// Stores the Resource Manager's header, resource length, and chunk count (`blockTable + 4` bytes) at `table`, for
+    /// `chunks` chunks ending at `end`.
+    func storeHeader(_ table: UnsafeMutableRawPointer, chunks: Int, end: Int) {
+        // The caller's contract: `blockTable + 4` (264) writable bytes at `table`.
+        // Unsafe (every store below): bytes of the 264 at `table`. Safe: each offset and size within them (above):
+        // the header's 256 bytes zeroed, its first four words, then the words at 0x100 and 0x104.
+        unsafe table.initializeMemory(as: UInt8.self, repeating: 0, count: Self.resourceStart)
+        unsafe table.storeBytes(of: UInt32(Self.resourceStart).bigEndian, toByteOffset: 0, as: UInt32.self)
+        unsafe table.storeBytes(of: UInt32(end).bigEndian, toByteOffset: 4, as: UInt32.self)
+        unsafe table.storeBytes(of: UInt32(end - Self.resourceStart).bigEndian, toByteOffset: 8, as: UInt32.self)
+        unsafe table.storeBytes(of: UInt32(Self.mapCount).bigEndian, toByteOffset: 12, as: UInt32.self)
+        unsafe table.storeBytes(of: UInt32(end - Self.blockTable).bigEndian, toByteOffset: Self.resourceStart, as: UInt32.self)
+        unsafe table.storeBytes(of: UInt32(chunks).littleEndian, toByteOffset: Self.blockTable, as: UInt32.self)
+    }
+
+    /// Stores the bytes after the chunks (``trailerCount``: the Resource Manager's map) at `destination`.
+    func storeTrailer(_ destination: UnsafeMutableRawPointer) {
+        // The caller's contract: `trailerCount` writable bytes at `destination`.
+        guard self == .resourceManager else { return }
+        // The map: a header (16 bytes, zeros here), a handle, a file reference, attributes (8 bytes of zeros), the type
+        // list's offset (0x1C) and the name list's (0x32: the end, no names); the type list: one type (count − 1 = 0),
+        // 'cmpf', one resource (0), its reference list at 0x0A; the reference: ID 1, no name (0xFFFF), its data at 0.
+        // Unsafe (every store): bytes of the map. Safe: offsets and sizes within its 50 bytes, which the caller has.
+        unsafe destination.initializeMemory(as: UInt8.self, repeating: 0, count: Self.mapCount)
+        unsafe destination.storeBytes(of: UInt16(0x1C).bigEndian, toByteOffset: 24, as: UInt16.self)
+        unsafe destination.storeBytes(of: UInt16(0x32).bigEndian, toByteOffset: 26, as: UInt16.self)
+        unsafe destination.storeBytes(of: UInt32(0x636D_7066).bigEndian, toByteOffset: 30, as: UInt32.self) // "cmpf"
+        unsafe destination.storeBytes(of: UInt16(0x0A).bigEndian, toByteOffset: 36, as: UInt16.self)
+        unsafe destination.storeBytes(of: UInt16(1).bigEndian, toByteOffset: 38, as: UInt16.self)
+        unsafe destination.storeBytes(of: UInt16(0xFFFF).bigEndian, toByteOffset: 40, as: UInt16.self)
+    }
+}
+
 /// A writer's chunk encoders: BytesCompression's `Compressor`, each codec's encoder made on first use and kept (they
 /// allocate their tables at creation, and encoding allocates nothing). Used by one writer at a time.
 ///
@@ -232,7 +396,7 @@ final class ChunkEncoders {
         let room = policy.room == .chunkSize ? count : Decmpfs.chunkSize
         // Unsafe: both pointers to `encode`. Safe: `count` bytes of input and `room` of output, `room` at most a chunk
         // (`count` or 64 KiB), which `output` has; `encode` keeps neither pointer.
-        let written = unsafe encode(input, count: count, into: output, room: room, codec: policy.codec)
+        let written = unsafe encode(input, count: count, into: output, room: room, format: policy.compressionFormat)
         if written > 0, written < count { return written }
         // Unsafe (the next two): stores the raw marker at `output` and copies the chunk after it. Safe: 1 + `count`
         // bytes, within `output`'s chunk and one byte; `input` has `count` bytes. Every caller's output is a writer's
@@ -242,10 +406,10 @@ final class ChunkEncoders {
         return count + 1
     }
 
-    /// Encodes `count` bytes into `output` with `capacity` bytes of room.
+    /// Encodes `count` bytes into `output` with `capacity` bytes of room, in `format` (a policy's).
     ///
     /// - Returns: The encoded size, or 0 if it doesn't fit.
-    func encode(_ input: UnsafeRawPointer, count: Int, into output: UnsafeMutableRawPointer, room capacity: Int, codec: DiskCodec) -> Int {
+    func encode(_ input: UnsafeRawPointer, count: Int, into output: UnsafeMutableRawPointer, room capacity: Int, format: CompressionFormat) -> Int {
         // The caller's contract: `count` readable bytes at `input` and `capacity` writable bytes at `output`, valid
         // during the call.
         // Unsafe: a span over the input, with no lifetime the compiler can check. Safe: the caller's `count` bytes;
@@ -257,9 +421,8 @@ final class ChunkEncoders {
         // is finalized against the same buffer below; the encoders write only through it, so within `capacity`.
         var target = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
         // Every `compressAll` starts a new stream (zlib's encoder resets itself once used); the encoder is chosen again
-        // only when the codec changes.
-        let format = codec.compressionFormat
-        // Disk's codecs are fixed formats with valid parameters: `reset(for:)` can't throw for them.
+        // only when the format (the codec, or zlib's level) changes.
+        // Disk's formats have valid parameters (zlib's level is 1–9: `StoragePolicy`): `reset(for:)` can't throw.
         if compressor.format != format { try? compressor.reset(for: format) }
         let fits = (try? compressor.compressAll(source, into: &target)) != nil
         // Unsafe: ends the output span, taking its count. Safe: `buffer` is the buffer the span was made over.
@@ -268,36 +431,124 @@ final class ChunkEncoders {
     }
 }
 
-/// Rewrites a file whose resource fork didn't pay as a plain file: each chunk read back from the fork, decompressed,
-/// and written to the data fork; then the fork removed. Its buffers and decoders are made once; a writer makes one on
-/// first need (rare: Xcode has one such file).
+/// Rewrites a file whose resource fork didn't pay as a plain file, a batch of chunks at a time: their table entries and
+/// stored bytes read back from the fork (`read`: two calls, on a file system lane), decompressed (`decompress`: CPU
+/// work, on the writer, outside the lanes), and written to the data fork (`write`: one call, on a lane); then the fork
+/// removed. Its buffers and decoders are made once; a writer makes one on first need (rare: Xcode has one such file).
 final class ForkUnpacker {
-    private let stored = RawStorage(byteCount: Decmpfs.chunkSize + 64)
-    private let raw = RawStorage(byteCount: Decmpfs.chunkSize)
+    /// Chunks per batch.
+    static var batchChunks: Int { Decmpfs.batchChunks }
+    /// A batch's table entries and the next (where its last chunk ends), offsets from the fork's start; read as the
+    /// layout stores them (the Resource Manager's: a pair per chunk, 8 bytes), then made entries in place.
+    private let entries = RawStorage(byteCount: Decmpfs.batchChunks * 8, alignment: RawStorage.small)
+    /// A batch's stored chunks, each a chunk and one byte at most.
+    private let stored = RawStorage(byteCount: Decmpfs.batchChunks * (Decmpfs.chunkSize + 1) + 64)
+    /// A batch's decompressed chunks.
+    private let raw = RawStorage(byteCount: Decmpfs.batchChunks * Decmpfs.chunkSize)
     /// BytesCompression's decoder, reset for the fork's codec.
     private var decompressor = Decompressor()
 
-    /// Decompresses one chunk (compressed, or the raw marker and the raw bytes) from `stored` into exactly `rawCount`
-    /// bytes of `raw`.
-    private func decompressChunk(count: Int, rawCount: Int, codec: DiskCodec) -> Bool {
-        // This unpacker's buffers: `stored` holds a chunk and 64 bytes, `raw` a chunk. `unpack`, the only caller, has
-        // checked `count <= chunkSize + 1` and filled `count` bytes of `stored`; `rawCount` is at most a chunk.
+    /// Table entry `index` of the batch read (0...count).
+    private func entry(_ index: Int) -> Int {
+        // Unsafe: an aligned load from the entries. Safe: `read` filled `count + 1` of them (4 bytes each, from the
+        // storage's 16-byte-aligned start), and callers pass `index <= count`.
+        Int(UInt32(littleEndian: unsafe entries.base.load(fromByteOffset: index * 4, as: UInt32.self)))
+    }
+
+    /// Reads chunks `first..<first + count`'s table entries (in `layout`) and stored bytes (contiguous in the fork) back.
+    func read(_ descriptor: Int32, first: Int, count: Int, layout: ForkLayout, path: PathRef) throws(DiskError) {
+        precondition(count > 0 && count <= Self.batchChunks, "a batch of 1 to 16 chunks")
+        switch layout {
+        case .offsets:
+            // Unsafe: the entries' base to `fgetxattr`, which writes `(count + 1) * 4` bytes there. Safe: the storage
+            // holds a batch's 17 entries (and more); the name is a string literal's C string.
+            let got = unsafe Sys.fgetxattr(descriptor, Decmpfs.resourceFork, entries.base, (count + 1) * 4, first * 4)
+            guard got == (count + 1) * 4 else { throw .system("getxattr fork", path: path, code: errno) }
+        case .resourceManager:
+            // Unsafe: the entries' base to `fgetxattr`, which writes the batch's `count` pairs there. Safe: the storage
+            // holds 16 pairs of 8 bytes; the name is a string literal's C string.
+            let pairs = ForkLayout.blockTable + 4
+            let got = unsafe Sys.fgetxattr(descriptor, Decmpfs.resourceFork, entries.base, count * 8, pairs + first * 8)
+            guard got == count * 8 else { throw .system("getxattr fork", path: path, code: errno) }
+            // Pairs (offset from 0x104, size) to offsets from the fork's start, in place: entry `index` (4 bytes at
+            // `index * 4`) overwrites only pairs before `index`, already read; the end, after the last pair is read.
+            var end = 0
+            for index in 0..<count {
+                // Unsafe (the next three): loads pair `index` and stores entry `index`. Safe: pair `index` is within
+                // the `count * 8` bytes read; entry `index` at `index * 4`, within the storage, over pairs read
+                // already (`index * 4 + 4 <= index * 8` from `index` 1; at 0, after pair 0's loads); all aligned.
+                let offset = Int(UInt32(littleEndian: unsafe entries.base.load(fromByteOffset: index * 8, as: UInt32.self))) + ForkLayout.blockTable
+                let size = Int(UInt32(littleEndian: unsafe entries.base.load(fromByteOffset: index * 8 + 4, as: UInt32.self)))
+                // Contiguous, and within 32 bits (checked before the stores, so a corrupt table throws, not traps).
+                guard index == 0 || offset == end, offset + size <= Int(UInt32.max) else {
+                    throw .invalidMetadata("a resource fork's chunk table, \(path.string)")
+                }
+                unsafe entries.base.storeBytes(of: UInt32(offset).littleEndian, toByteOffset: index * 4, as: UInt32.self)
+                end = offset + size
+            }
+            // Unsafe: stores the end entry. Safe: entry `count` at `count * 4`, within the storage, over pairs read.
+            unsafe entries.base.storeBytes(of: UInt32(end).littleEndian, toByteOffset: count * 4, as: UInt32.self)
+        }
+        for index in 0..<count {
+            let start = entry(index), end = entry(index + 1)
+            guard end > start, end - start <= Decmpfs.chunkSize + 1 else { throw .invalidMetadata("a resource fork's chunk table, \(path.string)") }
+        }
+        let start = entry(0), total = entry(count) - start
+        // Unsafe: `stored`'s base to `fgetxattr`, which writes `total` bytes there. Safe: `total` is at most `count`
+        // chunks of a chunk and one byte (each checked above), within `stored`'s 16 such chunks and 64 bytes.
+        let read = unsafe Sys.fgetxattr(descriptor, Decmpfs.resourceFork, stored.base, total, start)
+        guard read == total else { throw .system("getxattr fork", path: path, code: errno) }
+    }
+
+    /// Decompresses the batch `read` read (chunks `first..<first + count` of a file of `size` bytes) into `raw`.
+    func decompress(first: Int, count: Int, size: Int, codec: DiskCodec, path: PathRef) throws(DiskError) {
+        let base = entry(0)
+        for index in 0..<count {
+            let start = entry(index), end = entry(index + 1)
+            let rawStart = (first + index) * Decmpfs.chunkSize
+            let rawCount = min(Decmpfs.chunkSize, size - rawStart)
+            guard rawCount > 0, decompressChunk(at: start - base, count: end - start, into: index * Decmpfs.chunkSize, rawCount: rawCount, codec: codec) else {
+                throw .invalidMetadata("a resource fork's chunk doesn't decompress, \(path.string)")
+            }
+        }
+    }
+
+    /// Writes the batch `decompress` made (chunks `first..<first + count` of a file of `size` bytes): one `pwrite`.
+    func write(_ descriptor: Int32, first: Int, count: Int, size: Int, path: PathRef) throws(DiskError) {
+        let rawStart = first * Decmpfs.chunkSize
+        let rawCount = min(count * Decmpfs.chunkSize, size - rawStart)
+        // Unsafe: `raw`'s base to `writeFully`. Safe: the `rawCount` bytes `decompress` filled (every chunk of the batch,
+        // the last one short at the file's end), in storage `self` owns; read only during the call.
+        try unsafe FileIO.writeFully(descriptor, raw.base, count: rawCount, at: rawStart, path: path)
+    }
+
+    /// Removes the fork, once every chunk is written plain.
+    func removeFork(_ descriptor: Int32, path: PathRef) throws(DiskError) {
+        // Unsafe: a C string to `fremovexattr`. Safe: a string literal's, valid for the call.
+        if unsafe Sys.fremovexattr(descriptor, Decmpfs.resourceFork) != 0 { throw .system("removexattr", path: path, code: errno) }
+    }
+
+    /// Decompresses one chunk (compressed, or the raw marker and the raw bytes), `count` bytes at `offset` in `stored`,
+    /// into exactly `rawCount` bytes at `rawOffset` in `raw`.
+    private func decompressChunk(at offset: Int, count: Int, into rawOffset: Int, rawCount: Int, codec: DiskCodec) -> Bool {
+        // This unpacker's buffers: `stored` holds a batch of chunks of a chunk and one byte, `raw` a batch of chunks.
+        // `decompress`, the only caller, passes a chunk `read` filled and checked (`count <= chunkSize + 1`) and
+        // `rawCount` at most a chunk, at its own place in `raw`.
         guard count > 0 else { return rawCount == 0 }
-        // Unsafe: a load of `stored`'s first byte. Safe: `count > 0` bytes of it were filled by `unpack`.
-        if unsafe stored.base.load(as: UInt8.self) == codec.rawMarker, count - 1 == rawCount {
+        // Unsafe: a load of the chunk's first byte. Safe: `count > 0` bytes at `offset` were filled by `read`.
+        if unsafe stored.base.load(fromByteOffset: offset, as: UInt8.self) == codec.rawMarker, count - 1 == rawCount {
             // Unsafe: copies the raw bytes after the marker from `stored` into `raw`. Safe: `rawCount == count - 1`
-            // bytes from offset 1, within the `count` filled; `raw` holds a chunk, and the two are separate
-            // allocations.
-            unsafe raw.base.copyMemory(from: stored.base + 1, byteCount: rawCount)
+            // bytes from `offset + 1`, within the `count` filled; `rawOffset + rawCount` is within `raw` (the chunk's
+            // place), and the two are separate allocations.
+            unsafe (raw.base + rawOffset).copyMemory(from: stored.base + offset + 1, byteCount: rawCount)
             return true
         }
-        guard codec != .zlib else { return false } // Never in a fork.
         // A local reference: the span borrows it (one borrowed from the property would end with the property's access).
         let stored = stored
-        let input = stored.bytes(0..<count)
-        // Unsafe: writes `raw`'s first `rawCount` bytes. Safe: this unpacker's own buffer, a separate allocation from
-        // `stored`, used by nothing else during the call; `rawCount` is at most the chunk it holds.
-        return unsafe raw.withOutputRawSpan(overwriting: 0..<rawCount) { output in
+        let input = stored.bytes(offset..<offset + count)
+        // Unsafe: writes `rawCount` bytes of `raw` at `rawOffset`. Safe: this unpacker's own buffer, a separate
+        // allocation from `stored`, used by nothing else during the call; the range is the chunk's place in it.
+        return unsafe raw.withOutputRawSpan(overwriting: rawOffset..<rawOffset + rawCount) { output in
             do throws(BytesError) {
                 let format = codec.decompressionFormat
                 if decompressor.format != format { try decompressor.reset(for: format) }
@@ -307,35 +558,6 @@ final class ForkUnpacker {
             }
             return output.byteCount == rawCount
         }
-    }
-
-    /// Rewrites the open file `descriptor` (`size` bytes, `chunkCount` chunks of `codec` in its fork) plain.
-    func unpack(_ descriptor: Int32, size: Int, chunkCount: Int, codec: DiskCodec, path: PathRef) throws(DiskError) {
-        var offsets = InlineArray<2, UInt32>(repeating: 0)
-        for chunk in 0..<chunkCount {
-            let rawStart = chunk * Decmpfs.chunkSize
-            let rawCount = min(Decmpfs.chunkSize, size - rawStart)
-            // The chunk's table entry and the next: where it starts and ends in the fork (8 bytes into 8).
-            var span = offsets.mutableSpan
-            // Unsafe: the span's base pointer to `fgetxattr`, which writes up to 8 bytes there. Safe: `offsets` is two
-            // `UInt32`s, 8 bytes, valid inside `withUnsafeMutableBytes`; the name is a string literal's C string.
-            let read = span.withUnsafeMutableBytes { unsafe Sys.fgetxattr(descriptor, Decmpfs.resourceFork, $0.baseAddress, 8, chunk * 4) }
-            guard read == 8 else { throw .system("getxattr fork", path: path, code: errno) }
-            let start = Int(UInt32(littleEndian: offsets[0])), end = Int(UInt32(littleEndian: offsets[1]))
-            guard end > start, end - start <= Decmpfs.chunkSize + 1 else { throw .invalidMetadata("a resource fork's chunk table, \(path.string)") }
-            // Unsafe: `stored`'s base to `fgetxattr`, which writes up to `end - start` bytes there. Safe: at most a
-            // chunk and one byte (the guard above), within `stored`'s chunk and 64 bytes, which `self` owns.
-            let got = unsafe Sys.fgetxattr(descriptor, Decmpfs.resourceFork, stored.base, end - start, start)
-            guard got == end - start else { throw .system("getxattr fork", path: path, code: errno) }
-            guard decompressChunk(count: end - start, rawCount: rawCount, codec: codec) else {
-                throw .invalidMetadata("a resource fork's chunk doesn't decompress, \(path.string)")
-            }
-            // Unsafe: `raw`'s base to `writeFully`. Safe: the `rawCount` bytes `decompressChunk` just filled (it
-            // returned `true` only for exactly that many), in storage `self` owns; read only during the call.
-            try unsafe FileIO.writeFully(descriptor, raw.base, count: rawCount, at: rawStart, path: path)
-        }
-        // Unsafe: a C string to `fremovexattr`. Safe: a string literal's, valid for the call.
-        if unsafe Sys.fremovexattr(descriptor, Decmpfs.resourceFork) != 0 { throw .system("removexattr", path: path, code: errno) }
     }
 }
 

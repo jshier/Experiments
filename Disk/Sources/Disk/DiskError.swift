@@ -74,10 +74,17 @@ public enum DiskError: Error, Sendable, Equatable, CustomStringConvertible {
 /// a name they can't hold. So on those volumes only, a write's `EINVAL` is a full volume when the free bytes are below
 /// what the call needed, and a create's when the name is valid UTF-8 and less than a cluster is free. No other code, and
 /// no other volume, is changed. Only failures get here.
-enum VolumeSpace {
+package enum VolumeSpace {
     /// `code`, or `ENOSPC` for exFAT's or FAT's `EINVAL` from a write of `needed` bytes the volume hasn't room for.
     static func code(_ code: Int32, descriptor: Int32, needed: Int) -> Int32 {
-        guard code == EINVAL, let space = fatSpace(descriptor) else { return code }
+        guard code == EINVAL else { return code }
+        return Self.code(code, space: fatSpace(descriptor), needed: needed)
+    }
+
+    /// `code`, or `ENOSPC` for an `EINVAL` from a write of `needed` bytes on an exFAT or FAT volume with `space`
+    /// (``fatSpace(type:blocks:available:blockSize:)``).
+    package static func code(_ code: Int32, space: (free: Int, cluster: Int)?, needed: Int) -> Int32 {
+        guard code == EINVAL, let space else { return code }
         return space.free < needed ? ENOSPC : code
     }
 
@@ -96,7 +103,15 @@ enum VolumeSpace {
         guard unsafe fstatfs(descriptor, &info) == 0 else { return nil }
         // Unsafe: the name's bytes, a fixed array of `CChar`. Safe: read inside the closure, up to its NUL.
         let type = withUnsafeBytes(of: info.f_fstypename) { unsafe String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return fatSpace(type: type, blocks: info.f_blocks, available: info.f_bavail, blockSize: Int(info.f_bsize))
+    }
+
+    /// The free bytes and the cluster size of a volume of `type` (`statfs`'s name), if it's exFAT or FAT, from its size
+    /// and available count in blocks of `blockSize` bytes. A count beyond the volume's size is none: an overfilled exFAT
+    /// volume answers `f_bavail` 0xFFFFFFFD (measured on a 256 KB image: its count gone below 0).
+    package static func fatSpace(type: String, blocks: UInt64, available: UInt64, blockSize: Int) -> (free: Int, cluster: Int)? {
         guard type == "exfat" || type == "msdos" else { return nil }
-        return (Int(info.f_bavail) &* Int(info.f_bsize), Int(info.f_bsize))
+        let free = available > blocks ? 0 : Int(available) &* blockSize
+        return (free, blockSize)
     }
 }

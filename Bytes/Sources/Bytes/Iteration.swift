@@ -24,14 +24,14 @@ extension GenericBytesReader: Iterable {
     /// borrows.
     ///
     /// - Returns: An iterator over the whole unread bytes (``remainingBytes``).
-    @inlinable
+    @export(implementation)
     @_lifetime(borrow self)
     public func makeBorrowingIterator() -> Span<UInt8>.BorrowingIterator {
         Span<UInt8>.BorrowingIterator(Span(viewing: remainingBytes))
     }
 
     /// The number of unread bytes, exactly.
-    @inlinable
+    @export(implementation)
     public var underestimatedCount: Int { remainingByteCount }
 }
 
@@ -55,7 +55,7 @@ public extension GenericBytesReader {
     ///   - type: The byte group to view the fields as, such as `Byte3.self`.
     ///   - byteOrder: The byte order of the fields.
     /// - Returns: A view of the values from the cursor's position, borrowing the same memory.
-    @inlinable
+    @export(implementation)
     @_lifetime(copy self)
     func values<T: ByteGroup>(of type: T.Type, _ byteOrder: ByteOrder) -> ByteGroupValues<T> {
         ByteGroupValues(span: span, byteOffset: _byteOffset, bitOffset: _bitOffset, bitOrder: bitOrder, byteOrder: byteOrder)
@@ -75,7 +75,7 @@ public extension BytesReader {
     ///
     /// - Parameter type: The bit field to view the values as, such as `Nibble.self`.
     /// - Returns: A view of the values from the cursor's position, borrowing the same memory.
-    @inlinable
+    @export(implementation)
     @_lifetime(copy self)
     func values<let width: Int>(of type: Bits<width>.Type) -> BitsValues<width> {
         BitsValues(span: span, byteOffset: _byteOffset, bitOffset: _bitOffset, bitOrder: bitOrder)
@@ -87,13 +87,13 @@ public struct ByteGroupValues<T: ByteGroup>: Iterable, ~Escapable {
     /// A group's value, as an integer in the view's byte order.
     public typealias Element = T.Integer
 
-    @usableFromInline let span: RawSpan
-    @usableFromInline let byteOffset: Int
-    @usableFromInline let bitOffset: Int
-    @usableFromInline let bitOrder: BitOrder
-    @usableFromInline let byteOrder: ByteOrder
+    @export(implementation) let span: RawSpan
+    @export(implementation) let byteOffset: Int
+    @export(implementation) let bitOffset: Int
+    @export(implementation) let bitOrder: BitOrder
+    @export(implementation) let byteOrder: ByteOrder
 
-    @inlinable
+    @export(implementation)
     @_lifetime(copy span)
     init(span: RawSpan, byteOffset: Int, bitOffset: Int, bitOrder: BitOrder, byteOrder: ByteOrder) {
         self.span = span
@@ -106,14 +106,14 @@ public struct ByteGroupValues<T: ByteGroup>: Iterable, ~Escapable {
     /// An iterator over the values, from the view's position.
     ///
     /// - Returns: The iterator.
-    @inlinable
+    @export(implementation)
     @_lifetime(borrow self)
     public func makeBorrowingIterator() -> Iterator {
         Iterator(cursor: BytesReader(span, byteOffset: byteOffset, bitOffset: bitOffset, bitOrder: bitOrder), byteOrder: byteOrder)
     }
 
     /// The number of whole groups that remain, exactly.
-    @inlinable
+    @export(implementation)
     public var underestimatedCount: Int {
         BytesReader(span, byteOffset: byteOffset, bitOffset: bitOffset, bitOrder: bitOrder).remainingByteCount / T.byteCount
     }
@@ -123,14 +123,14 @@ public struct ByteGroupValues<T: ByteGroup>: Iterable, ~Escapable {
         /// A group's value, as an integer in the view's byte order.
         public typealias Element = T.Integer
 
-        @usableFromInline var cursor: BytesReader
-        @usableFromInline let byteOrder: ByteOrder
+        @export(implementation) var cursor: BytesReader
+        @export(implementation) let byteOrder: ByteOrder
         /// 1,024 values per span (2–16 KB): enough that per-span overhead is amortized, small enough to
         /// stay in L1 between being decoded and being read by the loop body.
-        @usableFromInline var buffer = InlineArray<1024, T.Integer>(repeating: 0)
-        @inlinable static var capacity: Int { 1024 }
+        @export(implementation) var buffer = InlineArray<1024, T.Integer>(repeating: 0)
+        @export(implementation) static var capacity: Int { 1024 }
 
-        @inlinable
+        @export(implementation)
         @_lifetime(copy cursor)
         init(cursor: consuming BytesReader, byteOrder: ByteOrder) {
             self.cursor = cursor
@@ -141,7 +141,7 @@ public struct ByteGroupValues<T: ByteGroup>: Iterable, ~Escapable {
         ///
         /// - Parameter maxCount: The most values to return; at most 1,024 are, whatever it is.
         /// - Returns: The next values, valid until the next call; empty at the end.
-        @inlinable
+        @export(implementation)
         @_lifetime(&self)
         @_lifetime(self: copy self)
         public mutating func nextSpan(maxCount: Int) -> Span<T.Integer> {
@@ -165,12 +165,12 @@ public struct BitsValues<let width: Int>: Iterable, ~Escapable {
     /// A `width`-bit value.
     public typealias Element = Bits<width>
 
-    @usableFromInline let span: RawSpan
-    @usableFromInline let byteOffset: Int
-    @usableFromInline let bitOffset: Int
-    @usableFromInline let bitOrder: BitOrder
+    @export(implementation) let span: RawSpan
+    @export(implementation) let byteOffset: Int
+    @export(implementation) let bitOffset: Int
+    @export(implementation) let bitOrder: BitOrder
 
-    @inlinable
+    @export(implementation)
     @_lifetime(copy span)
     init(span: RawSpan, byteOffset: Int, bitOffset: Int, bitOrder: BitOrder) {
         self.span = span
@@ -182,14 +182,14 @@ public struct BitsValues<let width: Int>: Iterable, ~Escapable {
     /// An iterator over the values, from the view's position.
     ///
     /// - Returns: The iterator.
-    @inlinable
+    @export(implementation)
     @_lifetime(borrow self)
     public func makeBorrowingIterator() -> Iterator {
         Iterator(cursor: BytesReader(span, byteOffset: byteOffset, bitOffset: bitOffset, bitOrder: bitOrder))
     }
 
     /// The number of whole values that remain, exactly.
-    @inlinable
+    @export(implementation)
     public var underestimatedCount: Int {
         BytesReader(span, byteOffset: byteOffset, bitOffset: bitOffset, bitOrder: bitOrder).remainingBitCount / width
     }
@@ -199,13 +199,13 @@ public struct BitsValues<let width: Int>: Iterable, ~Escapable {
         /// A `width`-bit value.
         public typealias Element = Bits<width>
 
-        @usableFromInline var cursor: BytesReader
+        @export(implementation) var cursor: BytesReader
         /// 4,096 values per span (4 KB, from 512–4,096 bytes of input): a narrow width needs many values
         /// per span to amortize the per-span overhead.
-        @usableFromInline var buffer = InlineArray<4096, Bits<width>>(repeating: .zero)
-        @inlinable static var capacity: Int { 4096 }
+        @export(implementation) var buffer = InlineArray<4096, Bits<width>>(repeating: .zero)
+        @export(implementation) static var capacity: Int { 4096 }
 
-        @inlinable
+        @export(implementation)
         @_lifetime(copy cursor)
         init(cursor: consuming BytesReader) {
             self.cursor = cursor
@@ -215,7 +215,7 @@ public struct BitsValues<let width: Int>: Iterable, ~Escapable {
         ///
         /// - Parameter maxCount: The most values to return; at most 4,096 are, whatever it is.
         /// - Returns: The next values, valid until the next call; empty at the end.
-        @inlinable
+        @export(implementation)
         @_lifetime(&self)
         @_lifetime(self: copy self)
         public mutating func nextSpan(maxCount: Int) -> Span<Bits<width>> {

@@ -17,25 +17,119 @@ internal import CBytesCrypto
 /// The `count` (1…15) bytes at `offset`, zero-padded to 16, as two little-endian words, without reading past them:
 /// two overlapping 8-byte loads for 8 or more, two 4-byte ones for 4 to 7, bytes below that, each shifted into place.
 /// (Inserting the bytes into a vector one at a time was a chain of dependent lane inserts: a 13-byte TLS header cost
-/// more than a block's GHASH.) GCM's and Poly1305's last partial blocks.
+/// more than a block's GHASH.) GCM's and Poly1305's last partial blocks. One bounds check for all the loads (each
+/// checked load cost four instructions).
 @inline(__always)
 func loadPaddedWords(_ bytes: RawSpan, at offset: Int, count: Int) -> (low: UInt64, high: UInt64) {
+    precondition(offset >= 0 && count >= 1 && count <= bytes.byteCount &- offset, "A partial block past the bytes")
     var low: UInt64 = 0, high: UInt64 = 0
+    // Unsafe (each load): unchecked. Safe: every load is within the `count` bytes from `offset`, checked above.
     if count >= 8 {
-        low = UInt64(littleEndian: bytes.load(fromByteOffset: offset, as: UInt64.self))
+        low = UInt64(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self))
         // Bytes count − 8 … count − 1; the first 16 − count of them are low's again, shifted out.
-        let last = UInt64(littleEndian: bytes.load(fromByteOffset: offset &+ count &- 8, as: UInt64.self))
-        high = count == 8 ? 0 : last &>> UInt64(8 &* (16 &- count))
+        let last = UInt64(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ count &- 8, as: UInt64.self))
+        high = count == 8 ? 0 : last &>> UInt64(truncatingIfNeeded: 8 &* (16 &- count))
     } else if count >= 4 {
-        let first = UInt64(UInt32(littleEndian: bytes.load(fromByteOffset: offset, as: UInt32.self)))
-        let last = UInt64(UInt32(littleEndian: bytes.load(fromByteOffset: offset &+ count &- 4, as: UInt32.self)))
-        low = first | last &<< UInt64(8 &* (count &- 4))
+        let first = UInt64(UInt32(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt32.self)))
+        let last = UInt64(UInt32(littleEndian: unsafe bytes.unsafeLoadUnaligned(
+            fromUncheckedByteOffset: offset &+ count &- 4, as: UInt32.self
+        )))
+        low = first | last &<< UInt64(truncatingIfNeeded: 8 &* (count &- 4))
     } else {
-        for index in 0..<count {
-            low |= UInt64(bytes.load(fromByteOffset: offset &+ index, as: UInt8.self)) &<< UInt64(8 &* index)
-        }
+        // 1 to 3 bytes without a loop: the first, middle, and last, ORed into place (they coincide for 1 and 2).
+        let half = count &>> 1
+        let first = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt8.self)
+        let middle = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ half, as: UInt8.self)
+        let last = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ count &- 1, as: UInt8.self)
+        low = UInt64(first) | UInt64(middle) &<< UInt64(truncatingIfNeeded: 8 &* half)
+            | UInt64(last) &<< UInt64(truncatingIfNeeded: 8 &* (count &- 1))
     }
     return (low, high)
+}
+
+/// The low `count` (0…15) bytes of `low` then `high` (little-endian words) stored at `offset`, in at most four stores
+/// (8, 4, 2, 1 bytes by `count`'s bits), writing nothing past them: a partial block's ciphertext from a padded
+/// load's XOR. (Byte by byte, a 15-byte tail took 15 loads, XORs, and stores.)
+@inline(__always)
+func storePartialWords(_ bytes: inout MutableRawSpan, at offset: Int, count: Int, _ low: UInt64, _ high: UInt64) {
+    precondition(offset >= 0 && count >= 0 && count < 16 && count <= bytes.byteCount &- offset, "A partial block past the bytes")
+    var at = offset, word = low
+    // Unsafe (each store): unchecked. Safe: the stores' sizes add up to `count` (under 16), from `offset`: within the
+    // bytes, checked above.
+    if count & 8 != 0 {
+        unsafe bytes.storeBytes(of: low.littleEndian, toUncheckedByteOffset: at, as: UInt64.self)
+        at &+= 8
+        word = high
+    }
+    if count & 4 != 0 {
+        unsafe bytes.storeBytes(of: UInt32(truncatingIfNeeded: word).littleEndian, toUncheckedByteOffset: at, as: UInt32.self)
+        at &+= 4
+        word &>>= 32
+    }
+    if count & 2 != 0 {
+        unsafe bytes.storeBytes(of: UInt16(truncatingIfNeeded: word).littleEndian, toUncheckedByteOffset: at, as: UInt16.self)
+        at &+= 2
+        word &>>= 16
+    }
+    if count & 1 != 0 {
+        unsafe bytes.storeBytes(of: UInt8(truncatingIfNeeded: word), toUncheckedByteOffset: at, as: UInt8.self)
+    }
+}
+
+/// `count` (1…15) bytes of `bytes` from `offset` XORed with a keystream block's first `count` bytes, in place: one
+/// padded load, two XORs, at most four stores. Counter mode's and ChaCha20's partial blocks.
+@inline(__always)
+func xorPartialBlock(_ bytes: inout MutableRawSpan, at offset: Int, count: Int, _ keystream: SIMD16<UInt8>) {
+    let key = bitCast(keystream, to: SIMD2<UInt64>.self)
+    let (low, high) = loadPaddedWords(bytes.bytes, at: offset, count: count)
+    storePartialWords(&bytes, at: offset, count: count, low ^ UInt64(littleEndian: key[0]), high ^ UInt64(littleEndian: key[1]))
+}
+
+/// ``xorPartialBlock(_:at:count:_:)`` between raw buffers (`source` may be `target`): `count` (1…15) bytes from
+/// `source` XORed with `keystream`'s first `count` bytes into `target`.
+@unsafe @inline(__always)
+func xorPartialBlock(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, count: Int, _ keystream: SIMD16<UInt8>) {
+    // Unsafe (each load and store): the caller's `count` bytes at `source` and at `target`. Every access below is
+    // within them: loads as `loadPaddedWords` makes them, stores as `storePartialWords` does; all loads come first,
+    // so `source` may be `target`. (A `count` of 0 would read `source[-1]`: every caller has at least one byte.)
+    assert(count > 0 && count < 16, "A partial block is 1–15 bytes")
+    var low: UInt64 = 0, high: UInt64 = 0
+    if count >= 8 {
+        low = UInt64(littleEndian: unsafe source.loadUnaligned(as: UInt64.self))
+        let last = UInt64(littleEndian: unsafe source.loadUnaligned(fromByteOffset: count &- 8, as: UInt64.self))
+        high = count == 8 ? 0 : last &>> UInt64(truncatingIfNeeded: 8 &* (16 &- count))
+    } else if count >= 4 {
+        let first = UInt64(UInt32(littleEndian: unsafe source.loadUnaligned(as: UInt32.self)))
+        let last = UInt64(UInt32(littleEndian: unsafe source.loadUnaligned(fromByteOffset: count &- 4, as: UInt32.self)))
+        low = first | last &<< UInt64(truncatingIfNeeded: 8 &* (count &- 4))
+    } else {
+        let half = count &>> 1
+        low = UInt64(unsafe source.load(as: UInt8.self))
+            | UInt64(unsafe source.load(fromByteOffset: half, as: UInt8.self)) &<< UInt64(truncatingIfNeeded: 8 &* half)
+            | UInt64(unsafe source.load(fromByteOffset: count &- 1, as: UInt8.self)) &<< UInt64(truncatingIfNeeded: 8 &* (count &- 1))
+    }
+    let key = bitCast(keystream, to: SIMD2<UInt64>.self)
+    low ^= UInt64(littleEndian: key[0])
+    high ^= UInt64(littleEndian: key[1])
+    var at = 0, word = low
+    if count & 8 != 0 {
+        unsafe target.storeBytes(of: low.littleEndian, toByteOffset: at, as: UInt64.self)
+        at &+= 8
+        word = high
+    }
+    if count & 4 != 0 {
+        unsafe target.storeBytes(of: UInt32(truncatingIfNeeded: word).littleEndian, toByteOffset: at, as: UInt32.self)
+        at &+= 4
+        word &>>= 32
+    }
+    if count & 2 != 0 {
+        unsafe target.storeBytes(of: UInt16(truncatingIfNeeded: word).littleEndian, toByteOffset: at, as: UInt16.self)
+        at &+= 2
+        word &>>= 16
+    }
+    if count & 1 != 0 {
+        unsafe target.storeBytes(of: UInt8(truncatingIfNeeded: word), toByteOffset: at, as: UInt8.self)
+    }
 }
 
 /// An element of GCM's field as a 128-bit integer: a block's bytes read big-endian (byte 0 most significant), so
@@ -137,9 +231,9 @@ package struct FieldElement: Sendable, Equatable {
 /// decrypted). Nonces must never repeat under one key (TLS's record nonces don't: they're the sequence number XOR a
 /// per-direction IV). A message is at most 2³⁶ − 32 bytes, SP 800-38D's limit.
 public struct AESGCM: Sendable {
-    @usableFromInline let aes: AES
+    @export(implementation) let aes: AES
     /// The hash key H = E(K, 0¹²⁸).
-    @usableFromInline let hashKey: FieldElement
+    @export(implementation) let hashKey: FieldElement
     #if HardwareCrypto && arch(arm64) && !Portable
     /// H¹…H⁹, for summing up to nine blocks' products before reducing once (eight in the long loops; a short
     /// message's last eight and the lengths block), and each one's halves XORed (Karatsuba's middle factor), in lane 0.
@@ -202,9 +296,12 @@ public struct AESGCM: Sendable {
         }
         let messageByteCount = message.byteCount
         var rest = message._mutatingExtracting(done...)
-        let stream = tailKeystream(blocks: (rest.byteCount &+ 15) &>> 4, counter: &counter, j0: j0)
-        Self.xorTail(&rest, stream)
-        let y = absorbTail(rest.bytes, hash: hash, aadByteCount: aad.byteCount, messageByteCount: messageByteCount)
+        let stream = tailKeystream(blocks: (rest.byteCount &+ 15) &>> 4, counter: counter, j0: j0)
+        // The ciphertext's blocks go to GHASH from registers, not reloaded from where they were just stored.
+        var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
+        let count = Self.sealTail(&rest, stream, into: &blocks)
+        blocks[count] = SIMD2(UInt64(messageByteCount) &<< 3, UInt64(aad.byteCount) &<< 3)
+        let y = absorbAggregated(blocks, count: count &+ 1, hash: SIMD2(hash.low, hash.high))
         return bitCast(bytes_unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
         #else
         let (j0, counter) = Self.counterBlocks(nonce)
@@ -244,7 +341,7 @@ public struct AESGCM: Sendable {
             unsafe openBatches(buffer.baseAddress, count: buffer.count, counter: &counterState, hash: &hash)
         }
         let messageByteCount = message.byteCount
-        let stream = tailKeystream(blocks: (messageByteCount &- done &+ 15) &>> 4, counter: &counterState, j0: j0)
+        let stream = tailKeystream(blocks: (messageByteCount &- done &+ 15) &>> 4, counter: counterState, j0: j0)
         let y = absorbTail(message.bytes.extracting(done...), hash: hash, aadByteCount: aad.byteCount, messageByteCount: messageByteCount)
         let expected = bitCast(bytes_unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
         guard constantTimeEquals(expected.span.bytes, tag) else {
@@ -282,47 +379,52 @@ public struct AESGCM: Sendable {
 
     /// A message's last fewer-than-128 bytes take `blocks` (0…8) keystream blocks: those and E(K, J₀) (element 0)
     /// in one interleaved pass, eight blocks' work taking about the time of one block's latency. The pass's size is
-    /// the smallest of 2, 4, 6, and 9 blocks that fits.
+    /// the smallest of 2, 4, 6, and 9 blocks that fits. `counter` is GCM's (big-endian 32-bit, always): each block is
+    /// a lane add on its words byte-swapped to native, as in the batches, not `AES.Counter.next()`'s layout switch
+    /// and memory round trip (31 instructions a block). Slots past `blocks` encrypt counters that are never used.
     @inline(__always)
-    func tailKeystream(blocks: Int, counter: inout AES.Counter, j0: SIMD2<UInt64>) -> InlineArray<9, SIMD16<UInt8>> {
+    func tailKeystream(blocks: Int, counter: AES.Counter, j0: SIMD2<UInt64>) -> InlineArray<9, SIMD16<UInt8>> {
         var stream = InlineArray<9, SIMD16<UInt8>>(repeating: .zero)
-        stream[0] = bitCast(j0, to: SIMD16<UInt8>.self)
-        for index in 0..<blocks {
-            stream[1 &+ index] = counter.next()
-        }
+        let first = bitCast(j0, to: SIMD16<UInt8>.self)
+        let native = bytes_rev32(bitCast(counter.block, to: SIMD16<UInt8>.self))
         if blocks < 2 {
             var pass = InlineArray<2, SIMD16<UInt8>>(repeating: .zero)
-            pass[0] = stream[0]
-            pass[1] = stream[1]
+            Self.fillCounters(&pass, first, native)
             aes.encryptBlocks(&pass)
             stream[0] = pass[0]
             stream[1] = pass[1]
         } else if blocks < 4 {
             var pass = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
-            for index in 0..<4 {
-                pass[index] = stream[index]
-            }
+            Self.fillCounters(&pass, first, native)
             aes.encryptBlocks(&pass)
             for index in 0..<4 {
                 stream[index] = pass[index]
             }
         } else if blocks < 6 {
             var pass = InlineArray<6, SIMD16<UInt8>>(repeating: .zero)
-            for index in 0..<6 {
-                pass[index] = stream[index]
-            }
+            Self.fillCounters(&pass, first, native)
             aes.encryptBlocks(&pass)
             for index in 0..<6 {
                 stream[index] = pass[index]
             }
         } else {
+            Self.fillCounters(&stream, first, native)
             aes.encryptBlocks(&stream)
         }
         return stream
     }
 
-    /// XORs the keystream's blocks 1… into `rest` (under 128 bytes): whole blocks as vectors, the last part a byte
-    /// at a time.
+    /// `pass[0]` = `first` (J₀), and `pass[i]` the counter block `native` + i − 1 in memory order.
+    @inline(__always)
+    static func fillCounters<let count: Int>(_ pass: inout InlineArray<count, SIMD16<UInt8>>, _ first: SIMD16<UInt8>, _ native: SIMD4<UInt32>) {
+        pass[0] = first
+        for index in 1..<count {
+            pass[index] = bytes_rev32_words(native &+ SIMD4(0, 0, 0, UInt32(truncatingIfNeeded: index &- 1)))
+        }
+    }
+
+    /// XORs the keystream's blocks 1… into `rest` (under 128 bytes): whole blocks as vectors, a last partial one as a
+    /// padded load, XOR, and at most four stores.
     @inline(__always)
     static func xorTail(_ rest: inout MutableRawSpan, _ stream: borrowing InlineArray<9, SIMD16<UInt8>>) {
         let count = rest.byteCount
@@ -333,12 +435,39 @@ public struct AESGCM: Sendable {
             offset &+= 16
         }
         if offset < count {
-            let key = stream[1 &+ offset &>> 4]
-            for index in 0..<(count &- offset) {
-                let byte = rest.bytes.load(fromByteOffset: offset &+ index, as: UInt8.self) ^ key[index]
-                rest.storeBytes(of: byte, toByteOffset: offset &+ index, as: UInt8.self)
-            }
+            xorPartialBlock(&rest, at: offset, count: count &- offset, stream[1 &+ offset &>> 4])
         }
+    }
+
+    /// Sealing's ``xorTail(_:_:)``, which also writes the ciphertext's blocks (the last zero-padded) into `blocks` as
+    /// field elements, for GHASH, from the registers that computed them; returns how many.
+    @inline(__always)
+    static func sealTail(
+        _ rest: inout MutableRawSpan, _ stream: borrowing InlineArray<9, SIMD16<UInt8>>, into blocks: inout InlineArray<9, SIMD2<UInt64>>
+    ) -> Int {
+        let count = rest.byteCount
+        var offset = 0, index = 0
+        while count &- offset >= 16 {
+            let block = rest.bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ stream[1 &+ index]
+            rest.storeBytes(of: block, toByteOffset: offset, as: SIMD16<UInt8>.self)
+            blocks[index] = bytes_reverse16(block)
+            offset &+= 16
+            index &+= 1
+        }
+        if offset < count {
+            let used = count &- offset
+            let key = bitCast(stream[1 &+ index], to: SIMD2<UInt64>.self)
+            let (low, high) = loadPaddedWords(rest.bytes, at: offset, count: used)
+            let c0 = low ^ UInt64(littleEndian: key[0]), c1 = high ^ UInt64(littleEndian: key[1])
+            storePartialWords(&rest, at: offset, count: used, c0, c1)
+            // The padding's keystream masked off (GHASH pads with zeros): the low `used` bytes of (c0, c1) kept.
+            let lowMask = UInt64.max &>> UInt64(truncatingIfNeeded: 64 &- 8 &* min(used, 8))
+            let highMask = used > 8 ? UInt64.max &>> UInt64(truncatingIfNeeded: 128 &- 8 &* used) : 0
+            // As `bytes_reverse16` of the padded block: bytes 8…15 read big-endian in lane 0, bytes 0…7 in lane 1.
+            blocks[index] = SIMD2((c1 & highMask).byteSwapped, (c0 & lowMask).byteSwapped)
+            index &+= 1
+        }
+        return index
     }
 
     /// GHASH's end: `ciphertext` (under 128 bytes, its last block padded with zeros) and the lengths block, with

@@ -98,7 +98,7 @@ public struct RelaxedCounters: Sendable {
         }
     }
 
-    @usableFromInline
+    @export(implementation)
     let storage: Storage
 
     /// Creates `count` counters.
@@ -130,7 +130,7 @@ public struct RelaxedCounters: Sendable {
     ///   - index: The counter, from 0 to ``count`` − 1.
     ///   - body: Receives the atomic.
     /// - Returns: What `body` returns.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     public func withAtomic<R, E: Error>(at index: Int, _ body: (borrowing Atomic<Int>) throws(E) -> R) throws(E) -> R {
         // The subscript's check: one unsigned compare against the count.
         try body(storage.counters[index])

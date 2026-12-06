@@ -878,3 +878,22 @@ import Testing
         }
     }
 }
+
+/// What exFAT's and FAT's free space says about their `EINVAL`.
+@Suite struct VolumeSpaceTests {
+    /// An overfilled exFAT volume answers a free count below 0 (`f_bavail` 0xFFFFFFFD, on a 256 KB image): that's no
+    /// room, so its `EINVAL` is a full volume. It was taken for 16 GB free, and the write's `EINVAL` went unexplained.
+    @Test func aFreeCountBeyondTheVolumeIsNone() {
+        func volume(_ type: String, free: UInt64) -> (free: Int, cluster: Int)? {
+            VolumeSpace.fatSpace(type: type, blocks: 64, available: free, blockSize: 4096)
+        }
+        let overfilled = volume("exfat", free: 0xFFFF_FFFD)
+        #expect(overfilled?.free == 0 && overfilled?.cluster == 4096)
+        #expect(VolumeSpace.code(EINVAL, space: overfilled, needed: 1) == ENOSPC)
+        let roomy = volume("msdos", free: 8)
+        #expect(roomy?.free == 8 * 4096)
+        #expect(VolumeSpace.code(EINVAL, space: roomy, needed: 4096) == EINVAL)
+        #expect(VolumeSpace.code(EINVAL, space: roomy, needed: 9 * 4096) == ENOSPC)
+        #expect(volume("apfs", free: 0xFFFF_FFFD) == nil)
+    }
+}

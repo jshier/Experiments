@@ -48,6 +48,22 @@ while IFS= read -r line || [ -n "$line" ]; do
             failed=1
         fi
         ;;
+    nobranch)
+        pattern=$1 kinds=$2
+        # Functions on secrets whose conditional branches must all test public values: none of KINDS (a regex on the
+        # mnemonic, e.g. the unsigned comparisons a borrow chain turns into) among `calls --branches`' list.
+        branches=$("$tools/calls" --target "$bytes" BytesCrypto "$pattern" --branches 2> /dev/null) || true
+        if [ -z "$branches" ]; then
+            echo "FAIL nobranch $pattern: no function matches"
+            failed=1
+        elif matched=$(printf '%s\n' "$branches" | awk -F'\t' -v kinds="^($kinds) " '$4 ~ kinds') && [ -n "$matched" ]; then
+            echo "FAIL nobranch $pattern branches $kinds:"
+            printf '%s\n' "$matched" | sed 's/^/       /'
+            failed=1
+        else
+            echo "ok   nobranch $pattern $kinds"
+        fi
+        ;;
     *)
         echo "codegen-check: unknown kind '$kind' in: $line" >&2
         exit 2

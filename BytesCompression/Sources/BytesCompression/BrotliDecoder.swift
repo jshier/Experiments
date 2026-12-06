@@ -133,11 +133,18 @@ public struct BrotliDecoder: ~Copyable {
 
     /// Frees room after everything has been delivered: slides the last window's worth of history to the
     /// front, or, while the history the stream may reach doesn't fit, grows the window.
+    ///
+    /// The room freed is as large as the history kept (at least ``area``, at most 16 MiB): each slide then copies
+    /// no more than the output it makes room for, and the window grows geometrically. With a fixed 256 KiB, a 4 MiB
+    /// window (the encoder's default) copied 4 MiB per 256 KiB of output, 17% more instructions on streaming decodes
+    /// than one-shot (review 2026-12-05). The cost: up to twice the window in memory (the window plus 16 MiB past
+    /// 16 MiB windows), touched only as far as the stream writes.
     private mutating func makeRoom() {
         let history = min(windowEnd, stream.windowSize)
-        if history &+ Self.area > window.count {
+        let room = max(Self.area, min(history, 16 << 20))
+        if history &+ room > window.count {
             // Grow, keeping everything (the stream's window doesn't fit yet).
-            var bigger = StagingBuffer(count: history &+ Self.area)
+            var bigger = StagingBuffer(count: history &+ room)
             var target = bigger.mutableSpan
             target.copyBytes(from: window.span.bytes.extracting((windowEnd &- history)..<windowEnd), toByteOffset: 0)
             window = bigger

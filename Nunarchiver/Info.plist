@@ -111,7 +111,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.tar-archive</string>
@@ -126,7 +126,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.apple.macbinary-archive</string>
@@ -141,7 +141,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>org.gnu.gnu-zip-archive</string>
@@ -160,7 +160,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>org.7-zip.7-zip-archive</string>
@@ -172,7 +172,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.zip-archive</string>
@@ -184,7 +184,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.apple.encrypted-archive</string>
@@ -196,7 +196,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.apple.archive</string>
@@ -208,7 +208,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.apple.xip-archive</string>

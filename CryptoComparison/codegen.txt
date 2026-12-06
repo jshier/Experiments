@@ -1,6 +1,7 @@
 # BytesCrypto's hot loops and what their machine code must hold (optimized build), checked by ./codegen-check.
 # Each line: `loops PATTERN [--require OPS] [--forbid OPS]` (Tools/loops: every matching function needs an innermost
-# loop that passes) or `none PATTERN CALLEE` (Tools/calls: no call matching CALLEE from functions matching PATTERN).
+# loop that passes), `none PATTERN CALLEE` (Tools/calls: no call matching CALLEE from functions matching PATTERN), or
+# `nobranch PATTERN KINDS` (Tools/calls --branches: no conditional branch whose mnemonic matches KINDS).
 # Patterns are Perl regexes on demangled names.
 
 # AES: twelve interleaved chains of fused rounds, the counters XORed by `eor3`, no calls.
@@ -28,6 +29,11 @@ loops 'JacobianPoint\.combSelect' --require cmeq.2d,and.16b,orr.16b --forbid bl,
 
 # No bounds checks left as calls, no allocations, no lazy globals in the hot functions. Excluded: table building
 # (`JacobianPoint.multiples`, and arrays' buffers specialized for points and residues, which match by their mangled
-# names), used by CryptoTables and the tests, never by an operation.
+# names), used by CryptoTables and the tests, never by an operation; and `ditIsSetWhileSigning`, the tests' hook
+# reading the DIT flag, which matches by a residue in its closure's name).
 none 'JacobianPoint|P256Field|Residue|AESGCM|ChaCha20|Poly1305|SHA1|SHA256|SHA512|RSAModulus|HMAC|PBKDF2|Scrypt' '_checkIndex'
-none '^(?!.*ArrayBuffer)(?:.*JacobianPoint\.(?!multiples)|.*P256Field\.|.*Residue|.*AESGCM\.(seal|open)|.*ChaCha20\.|.*SHA1\.|.*SHA256\.|.*SHA512Core\.|.*RSAModulus)' 'swift_allocObject|swift_once'
+none '^(?!.*(?:ArrayBuffer|ditIsSetWhileSigning))(?:.*JacobianPoint\.(?!multiples)|.*P256Field\.|.*Residue|.*AESGCM\.(seal|open)|.*ChaCha20\.|.*SHA1\.|.*SHA256\.|.*SHA512Core\.|.*RSAModulus)' 'swift_allocObject|swift_once'
+
+# Comparisons of secrets against a modulus (RFC 6979's nonce candidates, imported private keys): one test of the final
+# borrow, no limb-by-limb `b.lo`/`b.hs` (a borrow chain written with overflow flags became one: review 2026-12-05).
+nobranch 'specialized Residue\.init\(canonicalWords:\)' 'b\.(lo|hs|hi|ls|lt|ge|gt|le)'

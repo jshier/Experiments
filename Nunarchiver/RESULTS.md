@@ -1,0 +1,80 @@
+# Nunarchiver: results
+
+The app's own numbers: expansions through the app, timed from its log line. The libraries' numbers are in their
+packages' records (`Disk/RESULTS.md`, `NativeAEA/RESULTS.md`, `NativeZipArchive/Benchmarks/RESULTS.md`,
+`Native7z/RESULTS.md`, `NativeMacEncodings/RESULTS.md`); earlier app timings of Xcode's archives are in
+`NativeAEA/RESULTS.md` (2026-11-21).
+
+## How it's measured
+
+`mise run bench [--app APP] [--rounds N] [--xcode]` (`mise.toml`): every archive in its list cloned into a directory of
+its own under `~/Scratch/nunarchiver-bench.noindex`, opened with `open -W -n -a APP`, and timed by the app's log line
+(`NAME: expanded to … in S s, N entries, B bytes`: the expansion from its start to the tree published, without the
+launch). "Wall" is
+`open -W` around the whole launch, expansion, and the second the app waits before quitting. Inputs: `sdk-shaped` (one
+SDK tree of 6,649 items, 91 MB, in six formats), `sdk-compressed` (the same tree's tar, plain and as every single-file
+codec; new set), `archive-coverage`, `nativezip-formats`, `native7z-formats`, `mac-encodings`, and with `--xcode` the
+Xcode archives in `~/Scratch`.
+
+## 2026-11-29: baseline, 1.0 (1), the distributed build
+
+M3 Ultra (32 cores), macOS 27.2.1, Xcode 27.3 (27C5035i). The app measured is the exported Developer ID build
+(`~/Scratch/nunarchiver-release.noindex/export-developer-id/Nunarchiver.app`, from commit 331729b). One round, an otherwise
+idle machine. Every archive expanded with no warning. Raw rows:
+`~/Scratch/nunarchiver-bench.noindex/baseline-1.0-1.tsv`.
+
+**One tree, every container and codec** (6,649 items, 90.4–91.1 MB written: tar, aar, and cpgz write the 36 hard-link
+groups once, the ZIPs and 7z store each name separately):
+
+| Archive | Format | Size | App s |
+|---|---|---|---|
+| sdk.aar | Apple Archive, LZFSE | 14.4 MB | 0.195 |
+| sdk-ditto.zip | ZIP (`ditto -c -k`, AppleDouble) | 19.4 MB | 0.235 |
+| sdk-zip-ry.zip | ZIP (Info-ZIP `zip -r -y`) | 19.4 MB | 0.212 |
+| sdk.tar.gz | tar + gzip | 15.3 MB | 0.193 |
+| sdk.cpgz | cpio + gzip | 14.9 MB | 0.209 |
+| sdk.7z | 7z, LZMA2 | 8.8 MB | 0.277 |
+| sdk.tar | tar | 101.7 MB | 0.219 |
+| sdk.tar.bz2 | tar + bzip2 -9 | 11.5 MB | 0.200 |
+| sdk.tar.xz | tar + xz -6 | 9.1 MB | 0.242 |
+| sdk.tar.lzma | tar + LZMA-alone | 8.9 MB | 0.281 |
+| sdk.tar.zst | tar + zstd -19 | 9.1 MB | 0.198 |
+| sdk.tar.lz4 | tar + lz4 -9 | 17.7 MB | 0.185 |
+| sdk.tar.lzfse | tar + LZFSE | 14.5 MB | 0.196 |
+| sdk.tar.Z | tar + compress (LZW) | 27.3 MB | 0.225 |
+
+**Xcode's archives** (`--xcode`):
+
+| Archive | Items | Written | App s | Wall s | Earlier (2026-11-21) |
+|---|---|---|---|---|---|
+| Xcode_27.3_beta.xip | 167,521 | 9.57 GB | 10.09 | 11.75 | 10.3, 10.3 |
+| Xcode_27.3_beta_2.aea | 167,541 | 10.43 GB | 8.99 | 10.38 | 10.0 |
+
+**archive-coverage** (2,171 items, 13.5 MB: modes, flags, ACLs, extended attributes, resource forks, links, 255-byte
+and NFD names): raw, zlib, LZFSE, LZ4, LZMA, LZBITMAP, and LZRAVEN `.aar` and both ZIPs, 0.060–0.069 s each.
+
+**Methods and coders on small inputs** (the app's fixed cost is ~0.045 s):
+
+| Archive | Content | App s |
+|---|---|---|
+| nativezip-formats: bzip2-large, deflate64, lzma, xz, zstd-large .zip | one entry, 0.3–6 MB | 0.044–0.056 |
+| native7z-formats: big.7z | one 4.8 GB file, 54 MB archive | 1.347 |
+| native7z-formats: bench-4000 solid on / off | 4,040 entries, 8.2 MB | 0.117 / 0.110 |
+| native7z-formats: lzma, lzma2-blocks, bzip2, deflate, deflate64, copy | 72 entries, 4.6 MB (lzma2-blocks: 1, 10.6 MB) | 0.049–0.055 |
+| native7z-formats: ppmd.7z | 72 entries, 4.6 MB | 0.298 |
+| native7z-formats: filter-bcj2, filter-arm64, filter-delta4 | 3 entries, 0.8 MB | 0.045–0.047 |
+| mac-encodings: MacBinary III, BinHex, uuencode, base64, AppleSingle | one file, 5.6 KB | 0.047–0.091 |
+
+Observations:
+
+- **Nothing failed and nothing warned**; every count of entries matches the tree on disk (an `.aar`'s and a cpgz's
+  root entry counts once more, and several items in a 7z are put in a folder that adds one).
+- **The 91 MB SDK tree takes 0.19–0.28 s in every format**, the uncompressed tar (0.219 s) in the middle of them.
+  The LZMA family is the slowest: LZMA-alone 0.281 s, 7z's LZMA2 0.277 s, xz 0.242 s.
+- **7z PPMd is the slow coder**: 4.6 MB in 0.30 s against ~0.05 s for every other coder on the same files. Look
+  there first if 7z PPMd matters (not profiled here).
+- **Xcode's `.aea` is 10% faster than on 2026-11-21** (8.99 s against 10.0 s, one run each: a single run on a different
+  day, not a comparison) and the `.xip` 2% faster.
+- `nativezip-formats/ppmd.zip` fails with "'sample.txt' uses unsupported compression method 98 (PPMd)", as it should:
+  the fixture is method 98 patched onto a payload that isn't PPMd, the unsupported-method case of NativeZip's
+  `FormatTests`. ZIP's PPMd (variant I) isn't implemented; the bench task leaves the file out.

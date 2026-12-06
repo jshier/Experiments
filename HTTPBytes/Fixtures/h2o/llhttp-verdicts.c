@@ -1,4 +1,4 @@
-// llhttp-verdicts FILE...: llhttp's verdict on the first request in each file (llhttp v9.4.4 from the llhttp set, strict
+// llhttp-verdicts FILE...: llhttp's verdict on the first request in each file (llhttp's release from the llhttp set, strict
 // settings, no lenient flags), one TSV line per file: name, verdict, offset.
 //   accept   on_message_complete ran: offset is where the message ended
 //   reject   llhttp_execute returned an error first: offset is where (error position)

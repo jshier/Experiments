@@ -288,6 +288,14 @@ public final class OutputFile: Sendable {
             }
         }
     }
+
+    /// Sets the file's size to `size` bytes: what's past it is dropped; a file shorter than that grows, with zeros.
+    ///
+    /// - Throws: ``DiskError/system(_:path:_:)`` with `ftruncate`'s error (`EBADF` after ``close()``, `EINVAL` for a
+    ///   negative size).
+    public func truncate(to size: Int) throws(DiskError) {
+        guard Sys.ftruncate(descriptor, size) == 0 else { throw .system("ftruncate", path: path.string, code: errno) }
+    }
 }
 
 public extension Destination {

@@ -138,13 +138,17 @@ public enum Scrypt {
     ) throws(BytesError) {
         let count = try scratchByteCount(cost: n, blockSize: r, parallelism: p, lanes: lanes)
         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 64)
-        // Unsafe: memory this function allocated, initialized as bytes before the span views it, cleared (by a store
-        // the optimizer keeps) and freed at the end; the span doesn't outlive this scope.
+        // Unsafe: memory this function allocated, cleared (by a store the optimizer keeps) and freed at the end; the span
+        // doesn't outlive this scope. Not zeroed first: every byte is written before it's read (PBKDF2 writes B; ROMix
+        // copies its block into V[0], writes V[1…N − 1] and X by BlockMix, and Y before reading it), and zeroing the
+        // N × 128 × r table cost a pass over it (16 MiB for N = 2¹⁴, r = 8) and its page faults up front. So the span
+        // starts over uninitialized bytes, which a `MutableRawSpan` is meant to view only once initialized: safe here
+        // because nothing loads a byte before a store has written it (`keyIndependentOfScratchContents` derives the
+        // same key from zero, 0xFF, and random scratch).
         defer {
             unsafe secureZero(buffer)
             unsafe buffer.deallocate()
         }
-        unsafe buffer.initializeMemory(as: UInt8.self, repeating: 0)
         var scratch = unsafe MutableRawSpan(_unsafeBytes: buffer)
         try deriveKey(password: password, salt: salt, cost: n, blockSize: r, parallelism: p, lanes: lanes, scratch: &scratch, into: &key)
     }

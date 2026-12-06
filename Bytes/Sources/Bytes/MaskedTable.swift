@@ -21,14 +21,14 @@
 /// (every write is `mutating`).
 @frozen @safe
 public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
-    @usableFromInline let base: UnsafeMutablePointer<Element>
+    @export(implementation) let base: UnsafeMutablePointer<Element>
     /// The number of entries less 1: the bits an index keeps.
     public let mask: Int
 
     /// A table of `count` entries, uninitialized: write each entry before reading it, or fill the table first.
     ///
     /// - Precondition: `count` is a power of two.
-    @inlinable
+    @export(implementation)
     public init(uninitializedCount count: Int) {
         precondition(count > 0 && count & (count &- 1) == 0, "A masked table's count is a power of two")
         mask = count &- 1
@@ -44,7 +44,7 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     /// A table of `count` entries, each `value`.
     ///
     /// - Precondition: `count` is a power of two.
-    @inlinable
+    @export(implementation)
     public init(count: Int, repeating value: Element) {
         self.init(uninitializedCount: count)
         // Unsafe: initializing the fresh allocation. Safe: it holds `count` entries.
@@ -58,13 +58,13 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     }
 
     /// The number of entries: a power of two.
-    @inlinable
+    @export(implementation)
     public var count: Int {
         @inline(__always) get { mask &+ 1 }
     }
 
     /// Entry `index & (count − 1)`.
-    @inlinable
+    @export(implementation)
     public subscript(index: Int) -> Element {
         @inline(__always) get {
             // Unsafe: an unchecked read. Safe: `index & mask` is below `count`, which the allocation holds.
@@ -77,7 +77,7 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     }
 
     /// The entries, for work on the whole table (a rebase, a scan).
-    @inlinable
+    @export(implementation)
     package var span: Span<Element> {
         @_lifetime(borrow self)
         @inline(__always) get {
@@ -89,7 +89,7 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     }
 
     /// The entries, to change.
-    @inlinable
+    @export(implementation)
     public var mutableSpan: MutableSpan<Element> {
         @_lifetime(&self)
         @inline(__always) mutating get {
@@ -100,7 +100,7 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     }
 
     /// Sets every entry to `value`. (A value whose bytes are all the same, as 0 or -1, becomes one `memset`.)
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     public mutating func fill(_ value: Element) {
         // Unsafe: initializing every entry. Safe: the allocation holds `count`.
         unsafe base.initialize(repeating: value, count: count)
@@ -113,7 +113,7 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     ///
     /// - Precondition: `Group`'s stride divides 64 (16, 32, or 64 bytes), and is its lanes' (no padding lane: a
     ///   `SIMD3`'s fourth would be stored over every fourth entry).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     public mutating func fill<Group: SIMD>(_ value: Element, groupedAs _: Group.Type) where Group.Scalar == Element {
         let stride = MemoryLayout<Group>.stride
         precondition(64 % stride == 0, "A group that doesn't divide a 64-byte line")

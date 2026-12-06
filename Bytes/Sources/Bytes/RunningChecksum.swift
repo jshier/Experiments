@@ -52,7 +52,7 @@ public protocol RunningChecksum: Hashable, Sendable {
 
 public extension RunningChecksum {
     /// A checksum of no bytes yet: ``initialValue``.
-    @inlinable
+    @export(implementation)
     init() {
         self.init(continuing: Self.initialValue)
     }
@@ -61,7 +61,7 @@ public extension RunningChecksum {
     ///
     /// - Parameter bytes: The bytes.
     /// - Returns: Their checksum.
-    @inlinable
+    @export(implementation)
     static func checksum(_ bytes: RawSpan) -> Value {
         checksum(bytes, continuing: initialValue)
     }

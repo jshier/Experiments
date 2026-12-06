@@ -1,13 +1,13 @@
 {
-  "originHash" : "0783860feeacf5cbcf3e9d6a2cfdb6bab9ca28d6f4d708ccde0dfde0680bf2ec",
+  "originHash" : "98056e165f3df147163f3c3fe763dd384e6e2e47a748064ec33ba111f096be91",
   "pins" : [
     {
       "identity" : "benchmark",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ordo-one/benchmark",
       "state" : {
-        "revision" : "ca4a9d300fc15d38132853c2e30462337b33c43f",
-        "version" : "1.38.1"
+        "revision" : "6b6018947c6ef2e6df2db789e87db9d9e3020855",
+        "version" : "1.40.0"
       }
     },
     {
@@ -78,8 +78,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-system.git",
       "state" : {
-        "revision" : "869129b7bf4ecc57b97d0193ad29690ca2134750",
-        "version" : "1.8.1"
+        "revision" : "640e5755b5826f4437eaeedd366fd776737db62c",
+        "version" : "1.9.0"
       }
     },
     {

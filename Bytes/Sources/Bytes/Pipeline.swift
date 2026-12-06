@@ -88,11 +88,11 @@ public protocol ByteTransform: ~Copyable {
 
 public extension ByteTransform where Self: ~Copyable {
     /// 1: by default a stage consumes byte by byte, keeping no partial unit back.
-    @inlinable
+    @export(implementation)
     static var maximumUnitByteCount: Int { 1 }
 
     /// 1: by default a stage can write any amount.
-    @inlinable
+    @export(implementation)
     static var minimumOutputCapacity: Int { 1 }
 
     /// Transforms all of `input`, appending the output to `output`, which grows as needed: the drive loop
@@ -116,7 +116,7 @@ public extension ByteTransform where Self: ~Copyable {
     /// - Returns: What was consumed and produced: input a stage keeps back (a partial unit) isn't consumed.
     /// - Throws: The stage's `Failure`. The output appended before it stays.
     /// - Precondition: `growth` is more than 0.
-    @inlinable
+    @export(implementation)
     mutating func transform(
         _ input: RawSpan, appending output: inout [UInt8], flush: TransformFlush, growth: Int = 16 << 10
     ) throws(Failure) -> TransformProgress {
@@ -175,7 +175,7 @@ public extension ByteTransform where Self: ~Copyable {
     ///   - next: The stage that receives this one's output.
     ///   - bufferCapacity: The buffer between the stages, allocated once, now.
     /// - Returns: The pipeline.
-    @inlinable
+    @export(implementation)
     consuming func then<Next: ByteTransform & ~Copyable>(
         _ next: consuming Next, bufferCapacity: Int = 64 << 10
     ) -> Pipeline<Self, Next> where Next.Failure == Failure {
@@ -187,7 +187,7 @@ public extension ByteTransform where Self: ~Copyable {
     ///
     /// - Parameter next: The in-place stage.
     /// - Returns: The fused pipeline.
-    @inlinable
+    @export(implementation)
     consuming func then<Next: InPlaceByteTransform & ~Copyable>(_ next: consuming Next) -> FusedPipeline<Self, Next>
         where Next.Failure == Failure {
         FusedPipeline(self, next)
@@ -197,7 +197,7 @@ public extension ByteTransform where Self: ~Copyable {
     ///
     /// - Parameter failure: The error type to declare, such as `BytesError.self`.
     /// - Returns: The stage, wrapped: it still never throws.
-    @inlinable
+    @export(implementation)
     consuming func promoted<E: Error>(to failure: E.Type) -> PromotedTransform<Self, E> where Failure == Never {
         PromotedTransform(self)
     }
@@ -207,7 +207,7 @@ public extension ByteTransform where Self: ~Copyable {
     /// - Parameter transform: Converts an error; a closure that captures nothing, so storing it allocates
     ///   nothing.
     /// - Returns: The stage, wrapped.
-    @inlinable
+    @export(implementation)
     consuming func mapError<E: Error>(_ transform: @escaping @Sendable (Failure) -> E) -> MappedErrorTransform<Self, E> {
         MappedErrorTransform(self, transform)
     }
@@ -227,9 +227,9 @@ public struct Pipeline<First: ByteTransform & ~Copyable, Second: ByteTransform &
     public var second: Second
     /// The first stage's output not yet taken by the second, as its unread bytes. Compacted when less than a
     /// quarter is free at the end.
-    @usableFromInline var buffer: ByteBuffer
+    @export(implementation) var buffer: ByteBuffer
     /// The first stage's status from its last call.
-    @usableFromInline var firstStatus = TransformStatus.needsInput
+    @export(implementation) var firstStatus = TransformStatus.needsInput
 
     /// Composes `first` and `second` with a buffer of at least `bufferCapacity` bytes between them: more if the
     /// stages need it, room for the first's output unit beside a partial input unit the second keeps
@@ -239,7 +239,7 @@ public struct Pipeline<First: ByteTransform & ~Copyable, Second: ByteTransform &
     ///   - first: The first stage.
     ///   - second: The stage that receives the first's output.
     ///   - bufferCapacity: The buffer between the stages, allocated once, now.
-    @inlinable
+    @export(implementation)
     public init(_ first: consuming First, _ second: consuming Second, bufferCapacity: Int = 64 << 10) {
         self.first = first
         self.second = second
@@ -253,11 +253,11 @@ extension Pipeline: ByteTransform where First: ~Copyable, Second: ~Copyable {
     public typealias Failure = First.Failure
 
     /// The first stage's: the pipeline's input goes to it.
-    @inlinable
+    @export(implementation)
     public static var maximumUnitByteCount: Int { First.maximumUnitByteCount }
 
     /// The second stage's: the pipeline's output comes from it.
-    @inlinable
+    @export(implementation)
     public static var minimumOutputCapacity: Int { Second.minimumOutputCapacity }
 
     /// Runs `input` through both stages into `output`.
@@ -272,7 +272,7 @@ extension Pipeline: ByteTransform where First: ~Copyable, Second: ~Copyable {
     ///   - flush: Whether to finish the output so far (or the whole stream) once `input` is used.
     /// - Returns: What the pipeline consumed and produced, and why it returned.
     /// - Throws: Either stage's `Failure`.
-    @inlinable
+    @export(implementation)
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(Failure) -> TransformProgress {
         var consumed = 0
         var produced = 0
@@ -323,7 +323,7 @@ extension Pipeline: ByteTransform where First: ~Copyable, Second: ~Copyable {
     }
 
     /// Runs the first stage into the buffer's free space.
-    @inlinable
+    @export(implementation)
     mutating func runFirst(_ input: RawSpan, flush: TransformFlush) throws(Failure) -> TransformProgress {
         try buffer.fill { (output: inout OutputRawSpan) throws(Failure) -> TransformProgress in
             try first.transform(input, into: &output, flush: flush)
@@ -333,7 +333,7 @@ extension Pipeline: ByteTransform where First: ~Copyable, Second: ~Copyable {
 
 extension Pipeline: ResettableByteTransform where First: ResettableByteTransform & ~Copyable, Second: ResettableByteTransform & ~Copyable {
     /// Resets both stages and empties the buffer between them.
-    @inlinable
+    @export(implementation)
     public mutating func reset() {
         first.reset()
         second.reset()
@@ -356,7 +356,7 @@ public struct FusedPipeline<First: ByteTransform & ~Copyable, Second: InPlaceByt
     /// - Parameters:
     ///   - first: The first stage.
     ///   - second: The in-place stage, applied to the first's output where it's written.
-    @inlinable
+    @export(implementation)
     public init(_ first: consuming First, _ second: consuming Second) {
         self.first = first
         self.second = second
@@ -368,11 +368,11 @@ extension FusedPipeline: ByteTransform where First: ~Copyable, Second: ~Copyable
     public typealias Failure = First.Failure
 
     /// The first stage's.
-    @inlinable
+    @export(implementation)
     public static var maximumUnitByteCount: Int { First.maximumUnitByteCount }
 
     /// The first stage's: the in-place stage writes nothing of its own.
-    @inlinable
+    @export(implementation)
     public static var minimumOutputCapacity: Int { First.minimumOutputCapacity }
 
     /// Runs `input` through the first stage into `output`, then rewrites what it produced in place; the
@@ -384,7 +384,7 @@ extension FusedPipeline: ByteTransform where First: ~Copyable, Second: ~Copyable
     ///   - flush: Whether to finish the output so far (or the whole stream) once `input` is used.
     /// - Returns: The first stage's progress.
     /// - Throws: Either stage's `Failure`.
-    @inlinable
+    @export(implementation)
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(Failure) -> TransformProgress {
         let before = output.byteCount
         let result = try first.transform(input, into: &output, flush: flush)
@@ -402,7 +402,7 @@ public extension InPlaceByteTransform where Self: ~Copyable {
     ///
     /// - Parameter failure: The error type to declare, such as `BytesError.self`.
     /// - Returns: The stage, wrapped: it still never throws.
-    @inlinable
+    @export(implementation)
     consuming func promoted<E: Error>(to failure: E.Type) -> PromotedInPlaceTransform<Self, E> where Failure == Never {
         PromotedInPlaceTransform(self)
     }
@@ -417,7 +417,7 @@ public struct PromotedInPlaceTransform<Base: InPlaceByteTransform & ~Copyable, F
     /// Wraps `base`.
     ///
     /// - Parameter base: The stage that can't fail.
-    @inlinable
+    @export(implementation)
     public init(_ base: consuming Base) {
         self.base = base
     }
@@ -429,7 +429,7 @@ extension PromotedInPlaceTransform: InPlaceByteTransform where Base: ~Copyable {
     /// - Parameters:
     ///   - bytes: The bytes to rewrite.
     ///   - flush: The flush the bytes came with.
-    @inlinable
+    @export(implementation)
     public mutating func transform(inPlace bytes: inout MutableRawSpan, flush: TransformFlush) throws(Failure) {
         base.transform(inPlace: &bytes, flush: flush)
     }
@@ -444,7 +444,7 @@ public struct PromotedTransform<Base: ByteTransform & ~Copyable, Failure: Error>
     /// Wraps `base`.
     ///
     /// - Parameter base: The stage that can't fail.
-    @inlinable
+    @export(implementation)
     public init(_ base: consuming Base) {
         self.base = base
     }
@@ -452,11 +452,11 @@ public struct PromotedTransform<Base: ByteTransform & ~Copyable, Failure: Error>
 
 extension PromotedTransform: ByteTransform where Base: ~Copyable {
     /// The base stage's.
-    @inlinable
+    @export(implementation)
     public static var maximumUnitByteCount: Int { Base.maximumUnitByteCount }
 
     /// The base stage's.
-    @inlinable
+    @export(implementation)
     public static var minimumOutputCapacity: Int { Base.minimumOutputCapacity }
 
     /// Transforms with the base stage; never throws.
@@ -466,7 +466,7 @@ extension PromotedTransform: ByteTransform where Base: ~Copyable {
     ///   - output: Where to append transformed bytes.
     ///   - flush: Whether to finish the output so far (or the whole stream) once `input` is used.
     /// - Returns: The base stage's progress.
-    @inlinable
+    @export(implementation)
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(Failure) -> TransformProgress {
         base.transform(input, into: &output, flush: flush)
     }
@@ -474,7 +474,7 @@ extension PromotedTransform: ByteTransform where Base: ~Copyable {
 
 extension PromotedTransform: ResettableByteTransform where Base: ResettableByteTransform & ~Copyable {
     /// Resets the base stage.
-    @inlinable
+    @export(implementation)
     public mutating func reset() {
         base.reset()
     }
@@ -485,14 +485,14 @@ extension PromotedTransform: ResettableByteTransform where Base: ResettableByteT
 public struct MappedErrorTransform<Base: ByteTransform & ~Copyable, Failure: Error>: ~Copyable {
     /// The stage whose errors are converted.
     public var base: Base
-    @usableFromInline let map: @Sendable (Base.Failure) -> Failure
+    @export(implementation) let map: @Sendable (Base.Failure) -> Failure
 
     /// Wraps `base`, converting its errors with `map`.
     ///
     /// - Parameters:
     ///   - base: The stage whose errors are converted.
     ///   - map: Converts an error.
-    @inlinable
+    @export(implementation)
     public init(_ base: consuming Base, _ map: @escaping @Sendable (Base.Failure) -> Failure) {
         self.base = base
         self.map = map
@@ -501,11 +501,11 @@ public struct MappedErrorTransform<Base: ByteTransform & ~Copyable, Failure: Err
 
 extension MappedErrorTransform: ByteTransform where Base: ~Copyable {
     /// The base stage's.
-    @inlinable
+    @export(implementation)
     public static var maximumUnitByteCount: Int { Base.maximumUnitByteCount }
 
     /// The base stage's.
-    @inlinable
+    @export(implementation)
     public static var minimumOutputCapacity: Int { Base.minimumOutputCapacity }
 
     /// Transforms with the base stage, throwing its errors converted.
@@ -516,7 +516,7 @@ extension MappedErrorTransform: ByteTransform where Base: ~Copyable {
     ///   - flush: Whether to finish the output so far (or the whole stream) once `input` is used.
     /// - Returns: The base stage's progress.
     /// - Throws: The base stage's error, converted.
-    @inlinable
+    @export(implementation)
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(Failure) -> TransformProgress {
         do throws(Base.Failure) {
             return try base.transform(input, into: &output, flush: flush)
@@ -528,7 +528,7 @@ extension MappedErrorTransform: ByteTransform where Base: ~Copyable {
 
 extension MappedErrorTransform: ResettableByteTransform where Base: ResettableByteTransform & ~Copyable {
     /// Resets the base stage.
-    @inlinable
+    @export(implementation)
     public mutating func reset() {
         base.reset()
     }

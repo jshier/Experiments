@@ -273,9 +273,9 @@ public final class XIPArchive: Sendable {
     private func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> FileBlocks {
         FileBlocks(
             stage: ArchiveFileStage(file: file), pbz: .lzma, blockSize: blockSize, file: contentStart..<(contentStart + contentSize),
-            decoders: options.decodeThreads, extraBuffers: options.extraBuffers, heldBuffers: held,
+            decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held,
             consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize),
-            carryCapacity: AppleArchive.headerCarryCapacity, budget: options.bufferBudget
+            carryCapacity: AppleArchive.headerCarryCapacity, budget: options.resolvedBufferBudget(held: held)
         )
     }
 

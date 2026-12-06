@@ -38,19 +38,20 @@ final class StreamSourceFixture: @unchecked Sendable { // Made by one benchmark'
         self.format = format
     }
 
-    /// The source NativeAEA makes for a compressed file: 1 MiB blocks, 8 extra, the consumer holding two.
-    func source(parallel: Bool) -> any StreamingBlockSource<StreamBenchmarkFailure> {
+    /// The source NativeAEA makes for a compressed file: 1 MiB blocks, 8 extra, the consumer holding two; in parallel,
+    /// `decoders` decoders.
+    func source(parallel: Bool, decoders: Int = allCores) -> any StreamingBlockSource<StreamBenchmarkFailure> {
         let stage = MemoryFileStage(bytes: compressed)
         let file = 0..<compressed.count
         guard parallel else {
             return StreamBlockSource(stage: stage, format: format, file: file, blockSize: 1 << 20, extraBuffers: 8, consumerBuffers: 2)
         }
-        return ParallelStreamSource.make(stage: stage, format: format, file: file, blockSize: 1 << 20, decoders: allCores, extraBuffers: 8, consumerBuffers: 2)
+        return ParallelStreamSource.make(stage: stage, format: format, file: file, blockSize: 1 << 20, decoders: decoders, extraBuffers: 8, consumerBuffers: 2)
     }
 
     /// Takes every block, as a consumer does; returns the bytes handed out (and their sum, folded, when `checked`).
-    func decode(parallel: Bool, checked: Bool = false) async -> (count: Int, matches: Bool) {
-        let source = source(parallel: parallel)
+    func decode(parallel: Bool, decoders: Int = allCores, checked: Bool = false) async -> (count: Int, matches: Bool) {
+        let source = source(parallel: parallel, decoders: decoders)
         return await Self.drain(source, original: checked ? original : nil)
     }
 
@@ -163,10 +164,13 @@ func registerStreamSourceBenchmarks() {
 }
 
 /// The parallel sources' mallocs, flat in the stream's size (nothing per unit or block): thresholds in `Thresholds/`
-/// (the same count at 8 and 32 MiB, within a few for the task runtime).
+/// (the same count at 8 and 32 MiB, within a few for the task runtime). Ten decoders on every Mac, not one per core: each
+/// decoder's buffers and state are mallocs, so the count followed the core count (thresholds made on a 10-core M1 Max
+/// failed on the 32-core M3 Ultra, ~136 against ~300; 2026-12-05).
 ///
 ///     swift package --disable-sandbox benchmark thresholds check --filter 'Allocations:Stream_.*'
 func registerStreamSourceAllocationBenchmarks() {
+    let decoders = 10
     for format in ["xz", "zstd", "bzip2"] {
         for megabytes in [8, 32] {
             let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
@@ -174,11 +178,11 @@ func registerStreamSourceAllocationBenchmarks() {
             Benchmark(name, configuration: StreamSourceFixtures.allocations) { (benchmark: Benchmark) async in
                 let fixture = fixture.value
                 for _ in benchmark.scaledIterations {
-                    await blackHole(fixture.decode(parallel: true))
+                    await blackHole(fixture.decode(parallel: true, decoders: decoders))
                 }
             } setup: {
                 let fixture = fixture.value
-                let (count, matches) = await fixture.decode(parallel: true, checked: true)
+                let (count, matches) = await fixture.decode(parallel: true, decoders: decoders, checked: true)
                 precondition(count == fixture.original.count && matches, "\(name): wrong result")
             }
         }
@@ -186,10 +190,11 @@ func registerStreamSourceAllocationBenchmarks() {
 }
 
 extension StreamSourceFixtures {
-    /// 8 MiB rows take 5–150 ms, 32 MiB ones 20–600 ms: as many samples as fit in a second, at most 20.
+    /// 8 MiB rows take 5–150 ms, 32 MiB ones 20–600 ms: as many samples as fit in a second, at most 20. System calls and
+    /// context switches: every thread's, the reads and the hand-offs between units.
     static func timing(megabytes: Int) -> Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput, .cpuTotal],
+            metrics: [.wallClock, .instructions, .throughput, .cpuTotal, .syscalls, .contextSwitches],
             warmupIterations: 0,
             scalingFactor: .one,
             maxDuration: .seconds(1),

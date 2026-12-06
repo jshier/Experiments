@@ -21,14 +21,14 @@ public import Bytes
 /// many messages at the cost of hashing the messages alone.
 public struct HMAC<H: HashFunction>: Sendable {
     /// The hash with the key's inner pad absorbed, then the message.
-    @usableFromInline var inner: H
+    @export(implementation) var inner: H
     /// The hash with the key's outer pad absorbed: the inner digest goes in last.
-    @usableFromInline var outer: H
+    @export(implementation) var outer: H
 
     /// A MAC keyed with `key`. Keys longer than the hash's block are hashed first, as RFC 2104 specifies.
     ///
     /// - Parameter key: The key, of any length (at least the digest's length is recommended).
-    @inlinable
+    @export(implementation)
     public init(key: RawSpan) {
         var padded = InlineArray<128, UInt8>(repeating: 0) // The largest block: SHA-512's.
         let blockByteCount = H.blockByteCount
@@ -73,7 +73,7 @@ public struct HMAC<H: HashFunction>: Sendable {
     /// Adds `bytes` to the message.
     ///
     /// - Parameter bytes: The next bytes of the message.
-    @inlinable
+    @export(implementation)
     public mutating func update(_ bytes: RawSpan) {
         inner.update(bytes)
     }
@@ -81,7 +81,7 @@ public struct HMAC<H: HashFunction>: Sendable {
     /// Finishes the message and writes its MAC (the hash's digest size) to the start of `mac`.
     ///
     /// - Parameter mac: Room for at least `H.digestByteCount` bytes.
-    @inlinable
+    @export(implementation)
     public mutating func finalize(into mac: inout MutableRawSpan) {
         var digest = InlineArray<64, UInt8>(repeating: 0)
         var span = digest.mutableSpan
@@ -94,7 +94,7 @@ public struct HMAC<H: HashFunction>: Sendable {
     /// Finishes the message and returns its MAC.
     ///
     /// - Returns: The MAC: `H.digestByteCount` bytes.
-    @inlinable
+    @export(implementation)
     public mutating func finalize() -> [UInt8] {
         var mac = [UInt8](repeating: 0, count: H.digestByteCount)
         var span = mac.mutableSpan
@@ -109,11 +109,34 @@ public struct HMAC<H: HashFunction>: Sendable {
     ///   - message: The whole message.
     ///   - key: The key.
     ///   - mac: Room for at least `H.digestByteCount` bytes.
-    @inlinable
+    @export(implementation)
     public static func authenticationCode(for message: RawSpan, key: RawSpan, into mac: inout MutableRawSpan) {
         var hmac = HMAC(key: key)
         hmac.update(message)
         hmac.finalize(into: &mac)
+    }
+}
+
+public extension HMAC where H == SHA256 {
+    /// Adds `firstBytes` to `first`'s message and `secondBytes` to `second`'s, hashing the two together: the same MACs
+    /// as ``update(_:)`` on each, faster where the hardware has SHA instructions (one message leaves their latency idle,
+    /// and the other's blocks run in it: about 1.5x the bytes a second over the blocks the two have in common). The
+    /// messages can be any lengths; the longer one's other blocks are hashed alone.
+    ///
+    /// ```swift
+    /// var first = HMAC<SHA256>(key: firstKey), second = HMAC<SHA256>(key: secondKey)
+    /// HMAC.update(&first, with: firstSegment, &second, with: secondSegment)
+    /// let (firstTag, secondTag) = (first.finalize(), second.finalize())
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - first: A MAC.
+    ///   - firstBytes: The next bytes of `first`'s message.
+    ///   - second: Another MAC.
+    ///   - secondBytes: The next bytes of `second`'s message.
+    @export(implementation)
+    static func update(_ first: inout HMAC<SHA256>, with firstBytes: RawSpan, _ second: inout HMAC<SHA256>, with secondBytes: RawSpan) {
+        SHA256.update(&first.inner, with: firstBytes, &second.inner, with: secondBytes)
     }
 }
 
@@ -136,7 +159,7 @@ public enum PBKDF2 {
     ///   - iterations: The number of HMAC iterations per block, at least 1.
     ///   - key: Where the derived key goes; its length is the key's.
     /// - Precondition: `iterations` is at least 1.
-    @inlinable
+    @export(implementation)
     public static func deriveKey<H: HashFunction>(
         _ hash: H.Type, password: RawSpan, salt: RawSpan, iterations: Int, into key: inout MutableRawSpan
     ) {
@@ -187,7 +210,7 @@ public enum HKDF<H: HashFunction> {
     ///   - salt: The salt (an empty salt is a string of zeros the digest's length, as HMAC pads it).
     ///   - inputKeyMaterial: The secret, such as a Diffie–Hellman shared secret.
     ///   - key: Room for `H.digestByteCount` bytes.
-    @inlinable
+    @export(implementation)
     public static func extract(salt: RawSpan, inputKeyMaterial: RawSpan, into key: inout MutableRawSpan) {
         HMAC<H>.authenticationCode(for: inputKeyMaterial, key: salt, into: &key)
     }
@@ -201,7 +224,7 @@ public enum HKDF<H: HashFunction> {
     ///   - info: Context binding the output to its use (TLS 1.3's `HkdfLabel`).
     ///   - output: Where the keying material goes; at most 255 digests long.
     /// - Precondition: `output` is at most `255 × H.digestByteCount` bytes.
-    @inlinable
+    @export(implementation)
     public static func expand(pseudorandomKey: RawSpan, info: RawSpan, into output: inout MutableRawSpan) {
         Expander(pseudorandomKey: pseudorandomKey).expand(info: info, into: &output)
     }
@@ -218,13 +241,13 @@ public enum HKDF<H: HashFunction> {
     /// ```
     public struct Expander: Sendable {
         /// The HMAC keyed with the pseudorandom key.
-        @usableFromInline let keyed: HMAC<H>
+        @export(implementation) let keyed: HMAC<H>
 
         /// An expander for a pseudorandom key: one from ``HKDF/extract(salt:inputKeyMaterial:into:)``, or a secret
         /// that already is one (TLS 1.3's).
         ///
         /// - Parameter pseudorandomKey: The key.
-        @inlinable
+        @export(implementation)
         public init(pseudorandomKey: RawSpan) {
             keyed = HMAC(key: pseudorandomKey)
         }
@@ -234,7 +257,7 @@ public enum HKDF<H: HashFunction> {
         /// - Parameters:
         ///   - salt: The salt (an empty salt is a string of zeros the digest's length, as HMAC pads it).
         ///   - inputKeyMaterial: The secret, such as a Diffie–Hellman shared secret.
-        @inlinable
+        @export(implementation)
         public init(salt: RawSpan, inputKeyMaterial: RawSpan) {
             var key = InlineArray<64, UInt8>(repeating: 0) // The largest digest: SHA-512's.
             var span = key.mutableSpan
@@ -250,7 +273,7 @@ public enum HKDF<H: HashFunction> {
         ///   - info: Context binding the output to its use (TLS 1.3's `HkdfLabel`).
         ///   - output: Where the keying material goes; at most 255 digests long.
         /// - Precondition: `output` is at most `255 × H.digestByteCount` bytes.
-        @inlinable
+        @export(implementation)
         public func expand(info: RawSpan, into output: inout MutableRawSpan) {
             let digestByteCount = H.digestByteCount
             precondition(output.byteCount <= 255 &* digestByteCount, "HKDF-Expand makes at most 255 digests")

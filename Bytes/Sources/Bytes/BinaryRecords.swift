@@ -108,18 +108,18 @@ public protocol ByteOrderedWritable {
 @frozen
 public struct Padding<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSizeBinary, Hashable, Sendable {
     /// Padding: there's nothing to say about it.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public init() {}
 
     /// The padding's size: `Group.byteCount`.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public static var byteCount: Int { Group.byteCount }
 
     /// Skips the padding.
     ///
     /// - Parameter reader: The cursor, positioned at the padding.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain, consuming nothing.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public init<Mode: BytesCursorMode>(parsing reader: inout GenericBytesReader<Mode>) throws(BytesError) {
         try reader.skip(byteCount: Group.byteCount)
     }
@@ -128,7 +128,7 @@ public struct Padding<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSi
     ///
     /// - Parameter writer: The cursor to write at.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public func write<Mode: BytesCursorMode>(to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
         try writer.write(Group.Integer.zero, as: Group.self, .littleEndian)
     }
@@ -146,11 +146,11 @@ public struct Padding<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSi
 @frozen
 public struct Reserved<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSizeBinary, Hashable, Sendable {
     /// Reserved bytes: there's nothing to say about them.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public init() {}
 
     /// The reserved bytes' size: `Group.byteCount`.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public static var byteCount: Int { Group.byteCount }
 
     /// Reads the reserved bytes, checking that they're zero.
@@ -158,7 +158,7 @@ public struct Reserved<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedS
     /// - Parameter reader: The cursor, positioned at the bytes.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if any
     ///   isn't zero. Nothing is consumed either way.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public init<Mode: BytesCursorMode>(parsing reader: inout GenericBytesReader<Mode>) throws(BytesError) {
         guard try reader.peek(Group.self, .littleEndian) == .zero else { throw .invalidValue }
         try reader.skip(byteCount: Group.byteCount) // Can't throw: the bytes were just read.
@@ -168,7 +168,7 @@ public struct Reserved<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedS
     ///
     /// - Parameter writer: The cursor to write at.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public func write<Mode: BytesCursorMode>(to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
         try writer.write(Group.Integer.zero, as: Group.self, .littleEndian)
     }
@@ -198,7 +198,7 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Parameter type: The type to read.
     /// - Returns: The value.
     /// - Throws: What `T`'s initializer throws.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     @_lifetime(self: copy self)
     mutating func read<T: ByteOrderedParsable>(_ type: T.Type) throws(BytesError) -> T {
         try T(parsing: &self)
@@ -210,7 +210,7 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///
     /// - Parameter value: The value to write.
     /// - Throws: What `value`'s `write(to:)` throws.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     @_lifetime(self: copy self)
     mutating func write<T: ByteOrderedWritable>(_ value: T) throws(BytesError) {
         try value.write(to: &self)
@@ -223,7 +223,7 @@ public extension GenericBytesReader {
     /// - Parameter type: The type to read.
     /// - Returns: The value.
     /// - Throws: What `T`'s initializer throws.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     @_lifetime(self: copy self)
     mutating func read<T: BinaryParsable>(_ type: T.Type) throws(BytesError) -> T {
         try T(parsing: &self)
@@ -235,7 +235,7 @@ public extension GenericBytesWriter {
     ///
     /// - Parameter value: The value to write.
     /// - Throws: What `value`'s `write(to:)` throws.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     @_lifetime(self: copy self)
     mutating func write<T: BinaryWritable>(_ value: T) throws(BytesError) {
         try value.write(to: &self)

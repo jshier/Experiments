@@ -13,7 +13,7 @@
 #
 # The portable builds run only the rows in Benchmarks/portable-subset.txt (one --filter per line: what the
 # builds change; the codecs' and ciphers' rows are BytesCompression's, ../BytesCompression/bench) unless given a --filter of their own; `--filter '.*'` runs every row.
-# Plain `swift package --disable-sandbox benchmark` is the optimized build.
+# Use this rather than plain `swift package --disable-sandbox benchmark`, which also runs CryptoTiming and fails.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -50,5 +50,9 @@ if [ "$build" != optimized ]; then
     fi
 fi
 
+# package-benchmark runs every executable target in Benchmarks/ as a suite: CryptoTiming (ct-check's driver, which
+# needs an operation) and CryptoTables (the curve tables' generator) aren't suites.
+skips=(--skip-target CryptoTiming --skip-target CryptoTables)
+
 # (Bash 3.2 calls an empty array unbound under `set -u`.)
-exec swift package ${options[@]+"${options[@]}"} --disable-sandbox benchmark "$@" ${filters[@]+"${filters[@]}"}
+exec swift package ${options[@]+"${options[@]}"} --disable-sandbox benchmark "$@" "${skips[@]}" ${filters[@]+"${filters[@]}"}

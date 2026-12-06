@@ -45,10 +45,11 @@ private func outputBuffer(_ byteCount: Int) -> UnsafeMutableRawBufferPointer {
 }
 
 /// Parallel codecs' timings vary more than one thread's (thread wake-ups, cores' clocks): up to 1,000 samples in
-/// 300 ms (2–13 ms an operation: 23–150 samples). No malloc counting in timed runs (Fixtures.swift).
+/// 300 ms (2–13 ms an operation: 23–150 samples). No malloc counting in timed runs (Fixtures.swift). System calls and
+/// context switches (every thread's, waits included) are the cost of handing work to other threads.
 private var parallelConfiguration: Benchmark.Configuration {
     .init(
-        metrics: [.wallClock, .instructions, .throughput],
+        metrics: [.wallClock, .instructions, .throughput, .syscalls, .contextSwitches],
         warmupIterations: 1,
         scalingFactor: .one,
         maxDuration: .milliseconds(300),

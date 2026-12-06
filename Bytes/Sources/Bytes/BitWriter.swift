@@ -19,10 +19,10 @@
 /// is the faster form.
 @safe @frozen
 public struct BitWriter: ~Copyable, ~Escapable {
-    @usableFromInline var _span: MutableRawSpan
-    @usableFromInline var _byteOffset: Int
-    @usableFromInline var _bits: UInt64
-    @usableFromInline var _count: Int
+    @export(implementation) var _span: MutableRawSpan
+    @export(implementation) var _byteOffset: Int
+    @export(implementation) var _bits: UInt64
+    @export(implementation) var _count: Int
 
     /// Room needed past the last whole byte written: ``flush()`` stores 8 bytes.
     @inlinable

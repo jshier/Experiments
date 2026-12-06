@@ -298,4 +298,38 @@ func exampleDigest(_ hash: String, _ message: String) -> [UInt8] {
         let ours384 = key384.publicKey.isValidSignature(signature384, for: message.span.bytes)
         #expect(ours384)
     }
+
+    /// A hash this library doesn't define takes the generic path (the library's own hashes dispatch to specialized
+    /// calls): SHA-256 under another type must sign exactly as SHA-256 does, with and without additional data.
+    @Test func otherHashTypesSignAsTheirFunction() throws {
+        var rng = SplitMix64(seed: 0x0DD5)
+        let key256 = try P256.PrivateKey(rawRepresentation: hex(Self.p256Key).span.bytes)
+        let key384 = try P384.PrivateKey(rawRepresentation: hex(Self.p384Key).span.bytes)
+        for extraLength in [0, 32] {
+            let digest = rng.bytes(32), extra = rng.bytes(extraLength)
+            let wrapped256 = key256.signature(digest: digest.span.bytes, hashedWith: WrappedSHA256.self, additionalData: extra.span.bytes)
+            let known256 = key256.signature(digest: digest.span.bytes, hashedWith: BytesCrypto.SHA256.self, additionalData: extra.span.bytes)
+            #expect(wrapped256 == known256, "P-256, \(extraLength) bytes of additional data")
+            let valid256 = key256.publicKey.isValidSignature(wrapped256, digest: digest.span.bytes)
+            #expect(valid256)
+            let wrapped384 = key384.signature(digest: digest.span.bytes, hashedWith: WrappedSHA256.self, additionalData: extra.span.bytes)
+            let known384 = key384.signature(digest: digest.span.bytes, hashedWith: BytesCrypto.SHA256.self, additionalData: extra.span.bytes)
+            #expect(wrapped384 == known384, "P-384, \(extraLength) bytes of additional data")
+            let valid384 = key384.publicKey.isValidSignature(wrapped384, digest: digest.span.bytes)
+            #expect(valid384)
+        }
+    }
+}
+
+/// SHA-256 under a type of the tests' own: a hash the library can't dispatch to a specialized signature.
+struct WrappedSHA256: HashFunction {
+    static var blockByteCount: Int { BytesCrypto.SHA256.blockByteCount }
+    static var digestByteCount: Int { BytesCrypto.SHA256.digestByteCount }
+    var hash = BytesCrypto.SHA256()
+
+    init() {}
+
+    mutating func update(_ bytes: RawSpan) { hash.update(bytes) }
+
+    mutating func finalize(into digest: inout MutableRawSpan) { hash.finalize(into: &digest) }
 }

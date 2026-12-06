@@ -1,0 +1,286 @@
+#!/bin/bash
+# syscalls — which system calls a program made, how long they took, and who made them: Instruments' System Trace
+# template, recorded with xctrace (no sudo). package-benchmark's `.syscalls` metric only counts them.
+#
+# usage: Tools/syscalls [--threads] [--callers N] [--call REGEX] [--all-processes] [--keep DIR] [--time-limit T]
+#                       [--timeout S] -- PROGRAM [ARGS...]
+#        Tools/syscalls [options] --attach PID|NAME [--duration T]
+#        Tools/syscalls [options] --input FILE.trace
+#
+#   --threads          also break the calls down per thread
+#   --callers N        also list, per syscall, the N most frequent callers: the first frame of the backtrace that
+#                      isn't in libsystem_kernel, libsystem_pthread, or libdispatch (the syscall shims), demangled
+#   --call REGEX       only syscalls whose name matches (Perl regex, `write`, `^(read|write)v?$`); exit 1 when none
+#   --all-processes    keep every process's calls (the recording is of the whole system: with --attach's
+#                      --duration, or --time-limit; PROGRAM can't be launched that way: xctrace refuses). Without it,
+#                      only the launched or attached process, the one the recording names
+#   --attach PID|NAME  record a running process for --duration (default 10s) instead of launching PROGRAM
+#   --duration T       with --attach (or --all-processes): how long to record (xctrace's units: 500ms, 5s, 2m)
+#   --input FILE.trace summarize an existing System Trace recording; nothing is recorded
+#   --keep DIR         keep the recording as DIR/syscalls.trace (DIR is made; an earlier recording there is replaced)
+#   --time-limit T     stop recording after T and summarize what was recorded; PROGRAM is ended
+#   --timeout S        without --time-limit, a run longer than S seconds (default 300) is stopped and the tool fails
+#
+# Output, tab-separated: one row per syscall name, most frequent first: syscall, count, total µs, wait µs (blocked,
+# off core), cpu µs (on core), errors (calls that set a non-zero errno); then a `total` row. With --threads or
+# --callers each table is under a "==" header: `== syscalls`, `== threads` (thread, syscall, count, …; a `total`
+# row per thread first, busiest thread first), `== callers` (syscall, count, caller, binary). Thread names
+# carry their id, `NAME (0x1a2b3c)`. A caller with no symbol is its address, with the binary it's in.
+#
+# System Trace needs no get-task-allow (it's a kernel trace, nothing attaches), so PROGRAM runs as it is. It records
+# every call with a backtrace, which costs time per call: read counts, not the timings of a program that makes
+# millions (the numbers are in Tools/README.md). The ring buffer can drop events under extreme load; compare the
+# count with the program's known count when it matters (Tools/tests/syscalls.sh does).
+#
+# xctrace itself stops PROGRAM at the time limit; if xctrace hangs past that (waiting on an authorization prompt),
+# it's interrupted 60 s later, and only the processes it started are stopped.
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+threads='' callers=0 call='' all='' attach='' duration='' input='' keep='' limit='' timeout=300
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --threads) threads=1 ;;
+        --callers) need_value "$@"; need_number "$1" "$2"; callers="$2"; shift ;;
+        --call) need_value "$@"; call="$2"; shift ;;
+        --all-processes) all=1 ;;
+        --attach) need_value "$@"; attach="$2"; shift ;;
+        --duration) need_value "$@"; duration="$2"; shift ;;
+        --input) need_value "$@"; input="$2"; shift ;;
+        --keep) need_value "$@"; keep="$2"; shift ;;
+        --time-limit) need_value "$@"; limit="$2"; shift ;;
+        --timeout) need_value "$@"; need_number "$1" "$2"; timeout="$2"; shift ;;
+        -h|--help) usage ;;
+        --) shift; break ;;
+        *) die "unknown option $1" ;;
+    esac
+    shift
+done
+need_xcode_tools # once here, not in a `demangle` subshell, and before anything is recorded
+if [[ -n "$call" ]]; then
+    # A bad regex is bad usage, not a Perl error halfway through.
+    perl -e 'my $r = shift; eval { qr/$r/ } or exit 1' -- "$call" 2> /dev/null || die "--call '$call' isn't a valid regular expression"
+fi
+
+# xctrace's time in whole seconds (rounded up), for the backstop; dies on anything else: no leading zeros (bash would
+# read 08 as octal), and at most 10,000,000 s, so the arithmetic can't wrap.
+limit_seconds() {
+    local name="$1" number unit seconds
+    [[ "$2" =~ ^([1-9][0-9]{0,9})(ms|s|m|h)?$ ]] ||
+        die "$name takes a whole number from 1, with ms, s, m, or h (5s), not '$2'"
+    number="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[2]}"
+    need_number "$name" "$number"
+    case "$unit" in
+        ms) seconds=$(((number + 999) / 1000)) ;;
+        m) seconds=$((number * 60)) ;;
+        h) seconds=$((number * 3600)) ;;
+        *) seconds="$number" ;;
+    esac
+    (( seconds <= 10000000 )) || die "$name $2 is longer than 10,000,000 s"
+    echo "$seconds"
+}
+
+# --keep: a directory (made if missing) whose syscalls.trace is new or an earlier recording (replaced).
+check_keep() {
+    local target="$1/syscalls.trace"
+    if [[ -e "$target" || -L "$target" ]]; then
+        [[ -d "$target" && ! -L "$target" && -f "$target/form.template" ]] ||
+            die "--keep: $target exists and isn't an Instruments recording: refusing to replace it"
+    fi
+}
+
+# How the recording ended, from its table of contents, for messages about an empty table: " (the recording ended: …)".
+ended() {
+    local reason
+    reason="$(xctrace export --input "$trace" --toc 2> /dev/null | perl -ne 'print $1 if m{<end-reason>(.*?)</end-reason>}' || true)"
+    [[ -z "$reason" ]] || echo " (the recording ended: $reason)"
+}
+
+[[ -z "$input" || -z "$attach" ]] || die "--input and --attach don't go together"
+[[ -z "$duration" || -n "$attach$all" ]] || die "--duration is for --attach or --all-processes (a launched PROGRAM has --time-limit)"
+scratch_dir
+trace=''
+if [[ -n "$input" ]]; then
+    [[ $# -eq 0 ]] || die "--input takes no PROGRAM"
+    [[ -d "$input" && -f "$input/form.template" ]] || die "no recording $input (a .trace made by Instruments or xctrace)"
+    trace="$input"
+else
+    recording="$limit"
+    if [[ -n "$attach" ]]; then
+        [[ $# -eq 0 ]] || die "--attach takes no PROGRAM"
+        [[ -n "$limit" ]] && die "--attach takes --duration, not --time-limit"
+        recording="${duration:-10s}"
+    elif [[ -n "$all" ]]; then
+        [[ $# -eq 0 ]] || die "--all-processes can't launch PROGRAM (xctrace records the whole system only on its own): use --attach, or record, then --input"
+        recording="${duration:-${limit:-10s}}"
+    else
+        [[ $# -ge 1 ]] || usage 2
+        [[ -z "$duration" ]] || die "--duration is for --attach or --all-processes"
+    fi
+    backstop="$timeout"
+    if [[ -n "$recording" ]]; then
+        seconds="$(limit_seconds "${duration:+--duration}${duration:-${limit:+--time-limit}}" "$recording")"
+        [[ "$recording" =~ [a-z]$ ]] || recording="${recording}s"
+        (( seconds > backstop )) && backstop="$seconds"
+    else
+        recording="${timeout}s"
+    fi
+    if [[ -n "$keep" ]]; then
+        check_keep "$keep"
+        mkdir -p "$keep" || die "can't create $keep"
+        trace="$keep/syscalls.trace"
+    else
+        trace="$SCRATCH/run.trace"
+    fi
+    [[ ! -d "$trace" ]] || rm -rf "$trace"
+    if [[ -n "$attach" ]]; then
+        target=(--attach "$attach")
+        note "recording $attach with System Trace for ${recording}…"
+    elif [[ -n "$all" ]]; then
+        target=(--all-processes)
+        note "recording every process with System Trace for ${recording}…"
+    else
+        program="$1"; shift
+        program="$(command -v "$program" 2> /dev/null || echo "$program")"
+        [[ -x "$program" ]] || die "no program $program"
+        target=(--launch -- "$program" "$@")
+        note "recording $(basename "$program") with System Trace…"
+    fi
+    status=0
+    with_timeout $((backstop + 60)) xctrace record --template 'System Trace' --output "$trace" \
+        --time-limit "$recording" "${target[@]}" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
+    [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"
+    [[ -d "$trace" ]] || { tail -5 "$SCRATCH/record.log" >&2; die "xctrace record failed ($AUTH_HINT)"; }
+    if [[ -z "$limit$duration" && -z "$all$attach" ]] && grep -q 'Reached specified time limit' "$SCRATCH/record.log"; then
+        fail "$(basename "$program") didn't finish in ${timeout} s (--timeout) and was stopped${keep:+; the recording is in $trace}"
+    fi
+fi
+
+# The recorded process, from the table of contents: its table already holds only that process's calls (target-pid
+# SINGLE), but a recording of every process holds all, and --all-processes keeps them.
+pid='-'
+if [[ -z "$all" ]]; then
+    toc="$(xctrace export --input "$trace" --toc 2> /dev/null)" || toc=''
+    found="$(printf '%s\n' "$toc" | perl -ne 'if (m{<process\b[^>]*\btype="(?:launched|attached)"[^>]*\bpid="(\d+)"} || m{<process\b[^>]*\bpid="(\d+)"[^>]*\btype="(?:launched|attached)"}) { print $1; exit }')"
+    [[ -z "$found" ]] || pid="$found"
+fi
+
+if ! xctrace export --input "$trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="syscall"]' \
+    > "$SCRATCH/syscall.xml" 2> "$SCRATCH/export.err"; then
+    tail -3 "$SCRATCH/export.err" >&2
+    die "xctrace couldn't export the syscall table from $trace (is it a System Trace recording?)"
+fi
+grep -q '<row>' "$SCRATCH/syscall.xml" ||
+    die "no system calls in $trace$(ended): a failed recording, or not a System Trace"
+
+# The row's columns are positional (a missing value is <sentinel/>); an interned value is written once with an id
+# and later as <tag ref="N"/>, so the whole table is read, in order, with ids kept. The label and note columns are
+# for people and skipped.
+read -r -d '' aggregate <<'PERL' || true
+use strict; use warnings;
+my ($want_pid, $call_re, $callers_n, $by_thread) = @ARGV;
+$call_re = $call_re eq '-' ? undef : qr/$call_re/;
+my %skip = map { $_ => 1 } qw(libsystem_kernel.dylib libsystem_pthread.dylib libdispatch.dylib);
+my %ent = (amp => '&', lt => '<', gt => '>', quot => '"', apos => "'");
+sub unesc { my $s = shift; $s =~ s/&(amp|lt|gt|quot|apos);/$ent{$1}/g; $s }
+my %id;
+# A node is [tag, fmt, text, name, kids]; a ref is the node that has the id.
+sub parse_row {
+    my ($row) = @_;
+    my @stack = (['row', '', '', '', []]);
+    while ($row =~ /<(\/?)([\w-]+)((?:\s+[\w-]+=(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g) {
+        if (defined $5) { $stack[-1][2] .= $5 if @stack > 1; next }
+        my ($close, $tag, $attrs, $self) = ($1, $2, $3, $4);
+        if ($close) { my $n = pop @stack; $n->[2] = unesc($n->[2]) if length $n->[2]; next }
+        my %a;
+        while ($attrs =~ /([\w-]+)=(?:"([^"]*)"|'([^']*)')/g) { $a{$1} = $2 // $3 }
+        my $node;
+        if (defined $a{ref}) { $node = $id{$a{ref}} // [$tag, '', '', '', []] }
+        else {
+            $node = [$tag, defined $a{fmt} ? unesc($a{fmt}) : '', '', defined $a{name} ? unesc($a{name}) : '', []];
+            $id{$a{id}} = $node if defined $a{id};
+        }
+        push @{$stack[-1][4]}, $node;
+        push @stack, $node unless $self || defined $a{ref};
+    }
+    return $stack[0][4];
+}
+my (%call, %thr, %who, %total);
+my ($rows, $kept) = (0, 0);
+sub add { my ($h, $d, $w, $c, $e) = @_; $h->{n}++; $h->{d} += $d; $h->{w} += $w; $h->{c} += $c; $h->{e}++ if $e }
+sub sum { my %s = (n => 0, d => 0, w => 0, c => 0, e => 0); for my $h (@_) { $s{$_} += $h->{$_} for keys %s } \%s }
+$/ = "</row>";
+while (my $chunk = <STDIN>) {
+    my $at = index($chunk, "<row>");
+    next if $at < 0;
+    my $row = substr($chunk, $at + 5);
+    $row =~ s{</row>\s*\z}{};
+    $row =~ s{<formatted-label\b.*?</formatted-label>}{<sentinel/>}s;
+    $row =~ s{<narrative\b.*?</narrative>}{<sentinel/>}s;
+    my $k = parse_row($row);
+    next unless @$k >= 14;
+    $rows++;
+    my $pid = '';
+    for my $c (@{$k->[4][4]}) { $pid = $c->[2] if $c->[0] eq 'pid' }
+    next if $want_pid ne '-' && $pid ne $want_pid;
+    my $name = $k->[2][1];
+    next if $call_re && $name !~ $call_re;
+    $kept++;
+    my $thread = $k->[1][1];
+    $thread =~ s/\s\([^()]*, pid: \d+\)$//;
+    my $d = $k->[3][2] || 0;
+    my $c = $k->[5][0] eq 'sentinel' ? 0 : ($k->[5][2] || 0);
+    my $w = $k->[6][0] eq 'sentinel' ? 0 : ($k->[6][2] || 0);
+    my $e = $k->[12][0] eq 'sentinel' ? 0 : ($k->[12][2] || 0);
+    add($call{$name} //= {}, $d, $w, $c, $e);
+    add(\%total, $d, $w, $c, $e);
+    add($thr{$thread}{$name} //= {}, $d, $w, $c, $e) if $by_thread;
+    if ($callers_n) {
+        my ($sym, $bin) = ('(no frames)', '');
+        for my $f (@{$k->[13][4]}) {
+            my $b = @{$f->[4]} ? $f->[4][0][3] : '';
+            next if $skip{$b};
+            ($sym, $bin) = ($f->[3], $b);
+            last;
+        }
+        $who{$name}{"$sym\t$bin"}++;
+    }
+}
+sub us { sprintf("%.1f", $_[0] / 1000) }
+sub line {
+    my ($label, $h) = @_;
+    join("\t", @$label, $h->{n} // 0, us($h->{d} // 0), us($h->{w} // 0), us($h->{c} // 0), $h->{e} // 0) . "\n";
+}
+my @names = sort { $call{$b}{n} <=> $call{$a}{n} || $a cmp $b } keys %call;
+print "== syscalls\n" if $by_thread || $callers_n;
+print join("\t", 'syscall', 'count', 'total µs', 'wait µs', 'cpu µs', 'errors') . "\n";
+print line([$_], $call{$_}) for @names;
+print line(['total'], \%total);
+if ($by_thread) {
+    print "== threads\n" . join("\t", 'thread', 'syscall', 'count', 'total µs', 'wait µs', 'cpu µs', 'errors') . "\n";
+    my %all = map { $_ => sum(values %{$thr{$_}}) } keys %thr;
+    for my $t (sort { $all{$b}{n} <=> $all{$a}{n} || $a cmp $b } keys %thr) {
+        print line([$t, 'total'], $all{$t});
+        print line([$t, $_], $thr{$t}{$_}) for sort { $thr{$t}{$b}{n} <=> $thr{$t}{$a}{n} || $a cmp $b } keys %{$thr{$t}};
+    }
+}
+if ($callers_n) {
+    print "== callers\n" . join("\t", 'syscall', 'count', 'caller', 'binary') . "\n";
+    for my $s (@names) {
+        my @c = sort { $who{$s}{$b} <=> $who{$s}{$a} || $a cmp $b } keys %{$who{$s}};
+        splice @c, $callers_n if @c > $callers_n;
+        print join("\t", $s, $who{$s}{$_}, $_) . "\n" for @c;
+    }
+}
+print STDERR "$rows\t$kept\n";
+PERL
+status=0
+perl -e "$aggregate" "$pid" "${call:--}" "$callers" "${threads:+1}" < "$SCRATCH/syscall.xml" \
+    > "$SCRATCH/result.txt" 2> "$SCRATCH/stats" || status=$?
+[[ $status == 0 ]] || { cat "$SCRATCH/stats" >&2; die "couldn't read the syscall table from $trace"; }
+IFS=$'\t' read -r rows kept < "$SCRATCH/stats"
+[[ -z "$keep" ]] || note "recording kept in $trace"
+demangle < "$SCRATCH/result.txt"
+if [[ "$kept" == 0 ]]; then
+    note "no system calls of ${pid/#-/any process}${call:+ matching '$call'} among $rows recorded"
+    exit 1
+fi

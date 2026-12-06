@@ -107,12 +107,18 @@ package enum XZBlockIndex {
         guard let count = try? cursor.integer(), count <= UInt64(index.byteCount / 2) else { return nil }
         var records: [(unpadded: Int, uncompressed: Int)] = []
         records.reserveCapacity(Int(count))
+        // The stream's totals, bounded as each record's is: callers sum the sizes (a forged index of five records near
+        // the bound overflowed the parallel source's checked sum, a trap).
+        var unpaddedTotal: UInt64 = 0, uncompressedTotal: UInt64 = 0
         for _ in 0..<count {
             guard let unpadded = try? cursor.integer(), let uncompressed = try? cursor.integer(),
-                  // A block holds at least an 8-byte header and LZMA2's end marker; sizes past `Int`'s half aren't a
-                  // file's.
-                  unpadded >= 9, unpadded <= UInt64(Int.max / 4), uncompressed <= UInt64(Int.max / 4)
+                  // A block holds at least an 8-byte header and LZMA2's end marker; sizes past `Int`'s quarter aren't
+                  // a file's.
+                  unpadded >= 9, unpadded <= UInt64(Int.max / 4) &- unpaddedTotal,
+                  uncompressed <= UInt64(Int.max / 4) &- uncompressedTotal
             else { return nil }
+            unpaddedTotal &+= unpadded
+            uncompressedTotal &+= uncompressed
             records.append((Int(unpadded), Int(uncompressed)))
         }
         while cursor.position & 3 != 0 {

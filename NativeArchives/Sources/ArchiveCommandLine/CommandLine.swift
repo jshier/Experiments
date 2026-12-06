@@ -24,6 +24,35 @@ package enum Console {
         try? FileHandle.standardError.write(contentsOf: Data(text.utf8))
     }
 
+    /// Lines on standard output gathered into writes of about `capacity` bytes, for output of many lines (a listing:
+    /// one write per line was 167,541 `write` calls, and as many `Data`s, for Xcode's `.aea`). Written when full, and
+    /// by ``flush()``, which the owner calls however its work ends (a `defer`); interleaving with ``out(_:terminator:)``
+    /// is the owner's to avoid until then.
+    package final class Lines {
+        private var bytes: [UInt8] = []
+        private let capacity: Int
+
+        package init(capacity: Int = 64 << 10) {
+            self.capacity = capacity
+            bytes.reserveCapacity(capacity + 4_096)
+        }
+
+        package func append(_ line: String) {
+            bytes.append(contentsOf: line.utf8)
+            bytes.append(0x0A)
+            if bytes.count >= capacity { flush() }
+        }
+
+        /// Writes what's gathered (erasing a progress line that shows first).
+        package func flush() {
+            guard !bytes.isEmpty else { return }
+            let erasure = ProgressLine.erasure
+            if !erasure.isEmpty { try? FileHandle.standardOutput.write(contentsOf: Data(erasure.utf8)) }
+            try? FileHandle.standardOutput.write(contentsOf: bytes)
+            bytes.removeAll(keepingCapacity: true)
+        }
+    }
+
     /// Reads a password from the terminal without echoing it. Ctrl-C at the prompt restores the terminal and ends the
     /// process (as the shell expects: status 130): `readpassphrase` handles the signal itself while it reads, so the
     /// interrupt handling is set aside meanwhile. A progress line is erased and not drawn until the answer.

@@ -174,6 +174,18 @@ public enum AEAKeys {
         mac(key, data: data)
     }
 
+    /// The segment MAC in pieces, for a caller feeding the data itself (two segments' together, with BytesCrypto's
+    /// two-message HMAC update): this, the data, then `finishSegmentMAC(_:)`, the same as `segmentMAC(_:data:)`.
+    static func startSegmentMAC(_ key: Key32) -> HMAC<SHA256> {
+        HMAC<SHA256>(key: key.span.bytes)
+    }
+
+    /// The segment MAC of the data `hmac` was given: `mac`'s trailer (the associated data's size, none), then the MAC.
+    static func finishSegmentMAC(_ hmac: inout HMAC<SHA256>) -> Key32 {
+        Byte8(UInt64(0), .littleEndian).withBytes { hmac.update($0) }
+        return finalize(&hmac)
+    }
+
     static func finalize(_ hmac: inout HMAC<SHA256>) -> Key32 {
         var result = Key32(repeating: 0)
         var span = result.mutableSpan

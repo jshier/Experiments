@@ -30,6 +30,11 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     private var lastParentResolved: (directory: Int32, leaf: Bool) = (-1, false)
     /// Whether the last `ensureDirectory` made its directory (`false`: it was there).
     private var madeLastDirectory = false
+    /// Where the directories this planner makes get the quarantine at once (``quarantineMade(_:descriptor:count:)``):
+    /// `/.vol/DEVICE/INODE/` of the destination, the directory by its identity (a rename of it changes nothing).
+    /// `nil` without a quarantine, on a volume without persistent identities, or after an attempt failed: the directory
+    /// pass sets it then, as it does on the directories that were there.
+    private var quarantinePrefix: [UInt8]?
     private let progress: ExtractionProgress.Slot?
 
     /// NUL-terminated paths, link targets, and blobs, appended.
@@ -171,6 +176,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var setsMode = false
         /// A parent the archive didn't list, made on the way to an entry: it gets the quarantine, nothing else.
         var quarantineOnly = false
+        /// It has the quarantine already: the planner set it when it made the directory.
+        var quarantined = false
         /// A later listing of the same directory replaced it (``DuplicatePolicy/keepLast``).
         var struck = false
         /// A directory that was there, lent its owner's permissions (0700) for its contents: its mode is put back, and
@@ -186,6 +193,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         progress = context.options.progress?.slot(0)
         policy = context.options.duplicates
         arena.reserveCapacity(1 << 16)
+        var info = stat()
+        if context.destination.options.quarantine != nil, context.destination.identifiesFiles, Sys.fstat(root, &info) == 0 {
+            quarantinePrefix = Array("/.vol/\(info.st_dev)/\(info.st_ino)/".utf8)
+        }
     }
 
     // MARK: Failures
@@ -424,7 +435,14 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                 lastDirectoryClaim = claims.insert(claim)
             }
         }
-        if made, !listed, destination.options.quarantine != nil {
+        // A directory just made gets the quarantine now: one call while its path is at hand, not three (open, set, close) in
+        // the directory pass.
+        var quarantined = false
+        if made, let quarantine = destination.options.quarantine, quarantinePrefix != nil {
+            quarantined = quarantineMade(quarantine, descriptor: descriptor, count: count)
+            if quarantined { claims[lastDirectoryClaim].flags |= Claim.quarantined }
+        }
+        if made, !listed, destination.options.quarantine != nil, !quarantined {
             fixes.append(DirectoryFix(
                 path: stored >= 0 ? stored : storePath(count), count: count, descriptor: descriptor, metadata: EntryMetadata(), depth: depth(count),
                 deferred: -1, tag: -1, quarantineOnly: true
@@ -442,6 +460,37 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             }
         }
         return descriptor
+    }
+
+    /// Sets the quarantine on the directory this planner just made: the path buffer's first `count` bytes (NUL-terminated
+    /// there), or `descriptor` if directories are opened. By path, it's found from the destination's identity
+    /// (``quarantinePrefix``) following no link (`XATTR_NOFOLLOW_ANY`; entry paths have no `..`), as the directory pass
+    /// would open it from the destination's descriptor.
+    ///
+    /// - Returns: Whether it's set. If not (a failure, or a path too long), the directory pass sets it as before, and
+    ///   reports the failure (or counts the volume's shortfall) then; the planner tries no more.
+    private mutating func quarantineMade(_ quarantine: Quarantine, descriptor: Int32, count: Int) -> Bool {
+        guard let prefix = quarantinePrefix else { return false }
+        var code: Int32?
+        if descriptor >= 0 {
+            code = quarantine.apply(descriptor)
+        } else if prefix.count + count < Int(PATH_MAX) {
+            code = withUnsafeTemporaryAllocation(byteCount: prefix.count + count + 1, alignment: 1) { buffer -> Int32? in
+                // Unsafe: the prefix, the path's `count` bytes, and a NUL into the buffer, then the buffer as a C string. Safe:
+                // the buffer holds exactly those bytes (its size); the path buffer has `count` bytes; read only during
+                // `apply`.
+                let base = buffer.baseAddress!
+                prefix.withUnsafeBytes { unsafe base.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+                unsafe (base + prefix.count).copyMemory(from: path.base, byteCount: count)
+                unsafe base.storeBytes(of: 0, toByteOffset: prefix.count + count, as: UInt8.self)
+                return unsafe quarantine.apply(path: base.assumingMemoryBound(to: CChar.self))
+            }
+        } else {
+            return false
+        }
+        if code == nil { return true }
+        quarantinePrefix = nil
+        return false
     }
 
     /// How deep the directory at the first `count` bytes of the path buffer is: its components.
@@ -750,7 +799,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             rootFix = -1
         }
         let created = destination.createdMode(final | 0o700)
+        // Quarantined already if the planner made it (``quarantineMade(_:descriptor:count:)``).
+        let quarantinedEarly = claimIndex >= 0 && claims[claimIndex].flags & Claim.quarantined != 0
         let quarantined = destination.options.quarantine != nil && (count > 0 || destination.options.quarantinesDestination)
+            && !quarantinedEarly
         let needsFix = !hasItsMode || final != created || !metadata.times.isEmpty || destination.finalFlags(metadata.flags, compressed: false) != 0
             || destination.finalOwner(metadata.owner) != nil || quarantined || attachments
         guard needsFix else { return .none }
@@ -762,7 +814,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         }
         fixes.append(DirectoryFix(
             path: stored, count: count, descriptor: descriptor, metadata: metadata, depth: depth(count), deferred: deferredIndex,
-            tag: tag, setsMode: !hasItsMode
+            tag: tag, setsMode: !hasItsMode, quarantined: quarantinedEarly
         ))
         if claimIndex >= 0 { claims[claimIndex].index = Int32(fixes.count - 1) }
         if count == 0 { rootFix = fixes.count - 1 }
@@ -1284,10 +1336,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                 let aside = try displace(index)
                 replacing = index
                 if aside >= 0 {
-                    // The earlier file is under way: waited for here, outside any permit, then set aside through its
-                    // own spelling.
+                    // The earlier file is under way: waited for here (on the planner, not a file system lane), then set
+                    // aside through its own spelling.
                     let earlier = asides[aside]
-                    switch await context.jobStates?.wait(earlier.after) ?? .made {
+                    switch await context.waitForJob(earlier.after) {
                     case .stopped:
                         try checkStopped()
                         throw .stopped
@@ -1362,11 +1414,13 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         state.policy = nil
         // Fork offsets are 32-bit (`Decmpfs.forkFits`); pieces must be big enough for a chunk's pieces to fit a bridge.
         // (A streamed file's unknown size is past the limit: plain.)
-        if case let .compressed(policy) = storage, destination.compresses, Decmpfs.forkFits(size: size), minimumPieceSize * (Bridge<Source.Contents>.capacity - 1) >= Decmpfs.chunkSize,
-           policy.codec.types.fork != 0, !policy.skips(size: size, first: first.extracting(first: min(8, first.byteCount))) {
+        if case let .compressed(policy) = storage, destination.compresses, Decmpfs.forkFits(size: size, layout: policy.codec.forkLayout),
+           minimumPieceSize * (Bridge<Source.Contents>.capacity - 1) >= Decmpfs.chunkSize, policy.allowsFork,
+           !policy.skips(size: size, first: first.extracting(first: min(8, first.byteCount))) {
             state.policy = policy
         }
-        state.resetTurns(forkOffset: (state.chunkCount + 1) * 4)
+        // A compressed file's chunks start after its table (a plain file's offset is unused).
+        state.resetTurns(forkOffset: (state.policy?.codec.forkLayout ?? .offsets).dataStart(chunks: state.chunkCount))
         state.outstanding.store(1, ordering: .relaxed)
         // Opened here, so no piece's writer waits for the file to exist.
         // Unsafe: a C string from `leaf` bytes into the slot's path. Safe: the path copied above, NUL-terminated;

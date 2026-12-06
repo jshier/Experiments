@@ -16,12 +16,12 @@ All paths below are under `Sources/Disk/`.
 | Paths | `EntryPath` (`EntryPath.swift`) | A checked, canonical relative path: a `~Escapable` view of the caller's bytes |
 | Destination | `Destination`, `DestinationOptions` (`Destination.swift`) | The directory, the policies, and every entry primitive, synchronous |
 | Metadata | `EntryMetadata`, `EntryTimes`, `Owner`, `Quarantine`, `ExtendedAttributeBlob`, `AttributeList` (`Metadata.swift`) | Mode, owner, times, and flags in one call; xattr and ACL blobs |
-| APFS compression | `Storage`, `StoragePolicy`, `DiskCodec`, `ChunkEncoders`, `ForkUnpacker` (`Decmpfs.swift`) | `decmpfs` forms and Apple's storage rules; the chunks' codecs through BytesCompression's `Compressor` and `Decompressor` (`DiskCodec.compressionFormat`, `.decompressionFormat`: BytesCompression/ARCHITECTURE.md §1) |
+| APFS compression | `Storage`, `StoragePolicy`, `DiskCodec`, `ForkLayout`, `ChunkEncoders`, `ForkUnpacker` (`Decmpfs.swift`) | `decmpfs` forms and Apple's storage rules; the forks' layouts; the chunks' codecs through BytesCompression's `Compressor` and `Decompressor` (`StoragePolicy.compressionFormat`, `DiskCodec.decompressionFormat`: BytesCompression/ARCHITECTURE.md §1) |
 | One file | `FileWriter`, `WriterCore` (`FileWriter.swift`) | Compress, then make: the steps every writer runs |
-| The scheduler | `Extraction`, `Planner`, `ContentSource`/`PieceSource`, `FileOutput`, `ExtractionSettings`, `ExtractionReport`, `ExtractionProgress` (`Extraction.swift`, `Planner.swift`, `Writer.swift`, `PostPasses.swift`, `Sources.swift`, `Progress.swift`) | A whole tree, in parallel |
+| The scheduler | `Extraction`, `Planner`, `ContentSource`/`PieceSource`, `FileOutput`, `ExtractionSettings`, `ExtractionReport`, `ExtractionProgress`; `FileSystemLanes`, `PreparedFiles`, `PreparedOffers` (`Extraction.swift`, `Planner.swift`, `Writer.swift`, `Lanes.swift`, `PreparedFiles.swift`, `PostPasses.swift`, `Sources.swift`, `Progress.swift`) | A whole tree, in parallel |
 | Duplicates | `DuplicatePolicy`, `TopLevelNames`, `PlannedItem`, `LinkReservation`; `ClaimTable`, `NameFold`, `ProbeDirectory`, `JobStates` (`Claims.swift`, `JobStates.swift`) | Entries that are one item on the volume (§6) |
 | Single files | `MappedFile`, `OutputFile` (`Files.swift`) | Outside a destination: the archive a client reads, mapped; one file written at the caller's path |
-| Primitives | `JobQueue` (`JobQueue.swift`); BytesAsync's `AsyncLimiter`, `AsyncIndexPool`, `AsyncLatch`, `WaiterQueue`, `Continuation`; Bytes' `RawStorage` | Waits as `Mutex` state plus a continuation; memory made once |
+| Primitives | `JobQueue` (`JobQueue.swift`); BytesAsync's `AsyncIndexPool`, `AsyncLatch`, `WaiterQueue`, `Continuation`; Bytes' `RawStorage` | Waits as `Mutex` state plus a continuation; memory made once |
 | Counting | `Sys`, `SyscallCounter` (`Syscalls.swift`) | Every file system call through one wrapper, counted with the `SyscallCounting` trait |
 
 The waiting primitives and `RawStorage` were Disk's own until 2026-11-21 (and NativeAEA had the same ones): they're in
@@ -50,10 +50,10 @@ descriptor:
   search (a user's read-only folder) is lent them (0700) for the entries that go in it and gets its own mode back at
   the end (`DirectoryOutcome.lent`, `DirectoryFix.restoresMode`; after a failure too, without the directory pass),
   unless the archive lists it (then the listing's mode is set). A parent the archive doesn't list (ZIP archives often list none) is
-  made 0755 less the umask on the way to its first entry and, with a quarantine, gets it at the end like everything
-  else extracted (`DirectoryFix.quarantineOnly`: one `setxattr`, nothing without a quarantine). A directory the
-  archive lists only after something made it, or that was there already, gets the entry's mode at the end whatever
-  it has (`setsMode`); one the entry's own `mkdir` made is touched again only if something differs.
+  made 0755 less the umask on the way to its first entry and, with a quarantine, gets it like everything else extracted:
+  when the planner makes it (below), or at the end (`DirectoryFix.quarantineOnly`: one `setxattr`, nothing without a
+  quarantine). A directory the archive lists only after something made it, or that was there already, gets the
+  entry's mode at the end whatever it has (`setsMode`); one the entry's own `mkdir` made is touched again only if something differs.
 - **Symbolic links, FIFOs, devices** (`symlinkat`, `mkfifoat`, `mknodat` take no flags): in their parent, opened
   `O_NOFOLLOW_ANY | O_RESOLVE_BENEATH`, by name.
 - **Hard links:** one `linkat(root, target, root, path, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)`, and only to a
@@ -71,9 +71,15 @@ descriptor:
   call needed, a create's when the name is valid UTF-8 and less than a cluster is free; a 256 KB exFAT image answers
   `EINVAL` with 32 KiB shown free). Nothing is refused before writing: no reference tool does, and "important usage"
   capacity reads 0 on disk images.
-- **Metadata by path:** `setattrlistat(… FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)` on a link itself. Nothing is set by an
-  absolute path: a directory's quarantine goes through a descriptor opened from the destination's (it went by the
-  path `F_GETPATH` gave when the destination was opened, which a rename of the destination made another directory's).
+- **Metadata by path:** `setattrlistat(… FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)` on a link itself. Nothing is set by a
+  path the destination's own name is part of: a directory the planner makes is quarantined right away by
+  `setxattr("/.vol/DEV/INO/RELATIVE", XATTR_NOFOLLOW_ANY)`, the destination named by its device and inode (taken with
+  `fstat` when the planner starts) and the rest by the entry's checked path, so no link is followed and a rename of
+  the destination changes nothing (`Claim.quarantined`, `DirectoryFix.quarantined`: the directory pass skips it). The
+  first such call that fails (a volume without `/.vol`, a refused attribute) turns it off: that directory and the
+  rest get theirs at the end, through a descriptor opened from the destination's (it went by the path `F_GETPATH`
+  gave when the destination was opened, which a rename of the destination made another directory's). A parent the
+  archive doesn't list costs one `setxattr` instead of an `openat`, `fsetxattr`, and `close` at the end.
 - **What the passes reopen is what was made.** The passes after the writers reopen files by path (deferred metadata,
   attachments by path, a refused hard link's copy). `O_NOFOLLOW_ANY` refuses links but not a hard link to someone
   else's file put at the path by another user who can write the directory, so each such file's device and inode are
@@ -186,9 +192,20 @@ Directories get their mode, times, flags, and attachments last of all, deepest f
 ## 4. APFS compression
 
 `Storage.compressed(StoragePolicy)` stores a file as `decmpfs`: inline in the attribute (one 64 KiB chunk whose
-attribute fits 3,584 bytes) or in the resource fork (a table of `chunks + 1` offsets, then each chunk compressed on its
-own, or a raw marker and the bytes). Codecs: LZBITMAP (13/14), LZFSE (11/12), LZVN (7/8), all BytesCompression's and
-byte for byte Compression's; zlib (3) inline only (its fork form, type 4, didn't open in a probe: RESULTS.md).
+attribute fits 3,584 bytes) or in the resource fork (each chunk compressed on its own, or a raw marker and the bytes,
+behind a table). Codecs: LZBITMAP (13/14), LZFSE (11/12), LZVN (7/8), all BytesCompression's and byte for byte
+Compression's; zlib (3/4), BytesCompression's DEFLATE at the policy's `level` (1–9, 6 by default).
+
+The fork's layout is the codec's (`ForkLayout`): the Apple codecs' is a table of `chunks + 1` little-endian offsets
+from the fork's start, then the chunks; zlib's (type 4) is the Resource Manager's, as afsctool writes it: a 256-byte
+resource header (big-endian: data offset 0x100, map offset M, data length M − 0x100, map length 50), the resource's
+length (M − 0x104) at 0x100, the chunk count and little-endian (offset from 0x104, size) pairs at 0x104, the chunks,
+and a 50-byte resource map at M (the kernel refuses a fork without it: `EINVAL`). Every path records each chunk's
+start in the layout's own table form as it compresses (`storeEntry`), starts the chunks at `dataStart(chunks:)`, and
+completes the table (`completeTable`: the end entry, or the pairs' sizes and the header) once the end is known; pieces
+write their own entries (offsets, or pairs) and the last writer the rest (`finishStreamedFork(writesTable: false)`:
+nothing, or the header and map). `ForkUnpacker` reads either table back. Whether a fork pays counts all of it
+(table, chunks, map).
 
 | Policy | Inline | Pays when | Room per chunk | Skips | Matches |
 |---|---|---|---|---|---|
@@ -196,12 +213,17 @@ byte for byte Compression's; zlib (3) inline only (its fork form, type 4, didn't
 | `.appleArchiveLZFSE` | yes | same | 64 KiB | — | `aa`'s forms and contents |
 | `.xipExpand` | no | fork's 4 KiB blocks ≤ 4/5 of the file's | the chunk's size | ≤ 16 KiB, PNGs | `xip --expand`, byte for byte (NativeAEA) |
 | `.lzvnForks` | no | same | same | PNGs | an archive's own `AFT` 7/8 |
-| `.zlibInline` | yes | < 93% | 64 KiB | — | |
+| `.zlibInline` | yes, never a fork | < 93% | 64 KiB | — | an archive's own `AFT` 3 |
+| `.compressing(codec, level:)` | yes (not LZVN) | < 93% | 64 KiB | — | `aa`'s rules for a codec the caller chooses; zlib forks are type 4 |
+
+`.compressing(.lzbitmap)` and `.compressing(.lzfse)` are `.appleArchive` and `.appleArchiveLZFSE`. An archive's type
+4 has no preset (`forArchivedType(4)` is `nil`): `aa extract`'s handling of it isn't checked.
 
 A fork's offsets (its table's entries, `fsetxattr`'s position) are 32-bit: a file is compressed into one only while
-its fork fits however its chunks compress (`Decmpfs.forkFits`: every chunk raw, a marker and its bytes, behind the
-table, the fork ends at `(chunks + 1) * 4 + size + chunks`; at most 65,531 chunks and 15 bytes, about 4 GiB less 320
-KiB), on every path (whole, streamed, in pieces); a larger one is written plain. The streamed path allowed up to 4 GiB and trapped storing an entry past it; the wrappers' positions
+its fork fits however its chunks compress (`Decmpfs.forkFits(size:layout:)`: every chunk raw, a marker and its bytes,
+behind the table, and zlib's map; with the Apple codecs' table the fork ends at `(chunks + 1) * 4 + size + chunks`, at
+most 65,531 chunks and 15 bytes, about 4 GiB less 320 KiB; zlib's table and map make its limit a little lower), on
+every path (whole, streamed, in pieces); a larger one is written plain. The streamed path allowed up to 4 GiB and trapped storing an entry past it; the wrappers' positions
 fail (`EFBIG`) rather than wrap.
 
 `StoragePolicy.forArchivedType(_:)` maps an archive's `AFT` field. Whether a fork pays is decided on the whole file: a
@@ -217,19 +239,18 @@ sequenceDiagram
     participant Q as JobQueue (jobs + path ring)
     participant W as Writers (N child tasks)
     participant S as Source (client)
-    participant L as AsyncLimiter (width)
+    participant L as File system lanes (width)
     participant K as Kernel
     P->>K: mkdirat (parents first, remembered)
     P->>Q: await push(job, path bytes) — suspends when full
     W->>Q: await pop(path into its buffer)
     W->>S: await source.write(contents, to: &output)
     S->>W: output.write(span) — in place, or gathered, or streamed
-    W->>W: compress (outside the limit)
-    W->>L: await acquire()
-    W->>K: openat, pwrite / fsetxattr
+    W->>W: compress (on the writer)
     S->>W: write returns (or throws: the file is removed)
-    W->>K: fsetattrlist (or fchflags), close
-    W->>L: release()
+    W->>W: a small file: prepared (kept with others, up to 16)
+    W->>L: await run(make the prepared files, or one file)
+    L->>K: openat, pwrite / fsetxattr, fsetattrlist (or fchflags), close
     W->>S: release(contents)
     P->>P: plan ends: close queue, await writers
     P->>K: hard links, special files, symbolic links, deferred metadata, refused links' copies, directories (lanes of width)
@@ -241,8 +262,8 @@ then runs the passes after them. One `withTaskCancellationHandler` around the gr
 cancellation handler.
 
 **The client's side.** A `ContentSource` names a file's contents with a small `Contents` value the queue carries. A
-writer calls `source.write(contents, to: &output)`, outside the file-system limit (decoding is CPU work, like
-compressing), and `release(contents)` exactly once when it's done, whatever happened. The source gives the bytes to
+writer calls `source.write(contents, to: &output)` on its own task, not on a file system lane (decoding is CPU work,
+like compressing), and `release(contents)` exactly once when it's done, whatever happened. The source gives the bytes to
 `FileOutput.write(_:)`:
 - the whole file in one write (the usual case): written from the source's memory, no copy;
 - several writes of a file up to `stagingCapacity` (1 MiB): gathered in the writer's staging buffer, then written as
@@ -251,10 +272,8 @@ compressing), and `release(contents)` exactly once when it's done, whatever happ
   batch of 16 chunks per call.
 
 A file is finished (its attributes, `close`) only after `write(_:to:)` returns, so a source can still fail it after its
-last write (NativeZip checks an entry's CRC-32 after writing it): it throws, and the file is removed. A file written
-whole keeps the permit its write took until then: the same calls in one permit as before, the source's return in
-between (no extra calls or instructions measured; RESULTS.md, 2026-11-20 follow-ups). A source's own error comes back
-as it threw it, in `DiskError.source(any Error)` (`sourceError`).
+last write (NativeZip checks an entry's CRC-32 after writing it): it throws, and the file is removed (a prepared
+file is forgotten: it was never made). A source's own error comes back as it threw it, in `DiskError.source(any Error)` (`sourceError`).
 
 `MemorySource` (an `@unsafe` initializer over a mapped or held buffer) is the source for contents already in memory.
 
@@ -281,7 +300,27 @@ buffer, encoders), made on its first job, each buffer the first time it's needed
 while the source writes; the path buffers are one allocation for all writers (`ExtractionContext.writerPaths`). A writer
 that never gets a job allocates nothing (a one-file extraction with 24 writers makes one scratch), and one writing plain
 files whole makes no buffer at all (about 2.3 MB and 8 allocations a writer when everything is used). A writer suspends only where a thread would
-have blocked: for a job, a permit, and a fork's turn. After a failure or cancellation writers still take every job,
+have blocked: for a job, a file system lane's work, and a fork's turn.
+
+**File system lanes** (`FileSystemLanes`): the writers' file system calls run off the cooperative pool, on global
+dispatch queues' threads (`run`, which the writer awaits). Writers are tasks on the cooperative pool they share with
+the source's decoders, and a writer resumed to make its files (when a permit limited the width) first waited for a
+pool thread, which left the file system idle while the cores decoded. A lane is a drain of the lanes' queue: work
+starts one while fewer than `fileSystemWidth` run, at the quality of service of the task that submits it, and it ends
+when the queue is empty, its `WriterCore` (for paths) kept for the next. Threads of the extraction's own, made as work
+needed them, cost a one-file extraction 40% (dispatch's are reused); the first 4 jobs run on the caller, so a
+one-file extraction costs what it did before the lanes. Lane work never waits for anything but the file system, and
+nothing is submitted once the writers are done (`close`, checked). In debug builds a job carries its submitter's
+injected faults and descriptor audit (task locals, which a lane's thread hasn't).
+
+**Prepared files** (`PreparedFiles`): a whole file of up to one batch of chunks (1 MiB) is compressed on the writer and
+copied, with its path, into the writer's arena; up to 16 files or 512 KiB are made together in one lane job (create,
+write, attributes, close each), so a lane's wake-up serves many small files. A prepared file's job state finishes when
+it's made, and its failure is its own (its path, its tag). The writer makes them when it holds as many as it keeps,
+when the queue has no job ready, and before any job that isn't prepared (which may wait). While a prepared file's
+source writes (which may wait for anything: the planner, a decoder), the files held are offered (`PreparedOffers`,
+`.keepLast` only): a wait for one of them (`ExtractionContext.waitForJob`) takes the batch and makes it on a lane, so a
+replacement never waits for a writer whose source waits for the replacement's planner. After a failure or cancellation writers still take every job,
 skipping the work, so every content is released and the planner's pushes land.
 
 **The queue** (`JobQueue`) is a ring of jobs plus a ring of path bytes: the planner's path is copied in by `push` and
@@ -380,8 +419,11 @@ through a chunk directory allocated once (zeroed pages) and never moved. A write
 compare-and-exchange from queued (superseded: skipped, counted done, `unmade` stored) and ends it with an exchange to
 `made` or `unmade`; if the old value has the waited bit, it takes the lock and resumes the job's waiters. A waiter
 takes the lock, sets the waited bit by compare-and-exchange (returning at once if the job is done), and appends its
-continuation before unlocking: no lost wake-up. Waits are outside any file-system permit; jobs are popped in push
-order, so the job waited for was popped earlier and a writer has it or is done with it. Jobs skipped after a stop
+continuation before unlocking: no lost wake-up. Waits are on the planner or a writer, never on a lane; jobs are popped
+in push order, so the job waited for was popped earlier and a writer has it or is done with it. A writer holding it
+prepared while its source writes another file has offered it: the waiter, having set the bit, takes the batch from
+the offers and makes it; a writer offers only if none of its files has the bit set, under the offers' lock, so one
+of the two sees the other (the writer then makes the batch itself). Jobs skipped after a stop
 store their end too, and a stop (a failure, cancellation) resumes every waiter (`ExtractionContext.fail`), so a
 replacement never outlives its extraction. A file planned while a large file is still open can't replace it (its
 pieces come later): it fails (a link or special file can: it sets the file aside after the writers).
@@ -392,7 +434,8 @@ pieces come later): it fails (a link or special file can: it sets the file aside
 - Waits are `Mutex` state plus a continuation, taken synchronously under the lock when nothing has to wait, checked
   again under the lock inside the continuation's body, removed under the lock, resumed outside it. `UnsafeContinuation`
   in release (a `@safe` wrapper), `CheckedContinuation` in debug: BytesAsync's `Continuation` and `withContinuation`,
-  which the limiter, the slot pool, the latch, this package's queue, and a large file's fork turns all wait with.
+  which the slot pool, the latch, this package's queue, the job states, and a large file's fork turns all wait
+  with (a lane's `run` takes an `UnsafeContinuation` in debug too: its job resumes it exactly once).
 - One cancellation handler per operation.
 - Writer counts and widths from the machine (`DiskDefaults`): writers = performance cores, width = a quarter of them,
   2 to 6. Measured on this M3 Ultra (RESULTS.md); configurable.

@@ -346,8 +346,13 @@ the pool's default is none, since 2026-11-24, fix plan D8): decryption to a file
   and it ensures a decoder can always get a buffer for the block the walk waits for: with 1 in 16 KiB segments, one
   decoder, one writer, and no extra buffers (or a budget that cuts to them) waited forever (2026-11-24). For Xcode
   that's 32 + 8 + 24 + 1 = **65 buffers of 16 MiB**, about 1.1 GB, most of the peak memory footprint: 1.21 GB
-  extracting the xip, 1.37 GB the `.aea` (whose decoders' read buffers can hold 32 large stored segments at once, §4),
-  0.82 and 1.08 GB listing them.
+  extracting the xip, 1.37 GB the `.aea` (whose decoders' read buffers can hold 32 large stored segments at once, §4).
+- **`extraBuffers` by reader:** unless the options set it, 8 when writers hold buffers and twice the decoders when
+  nothing does (`AEAReadOptions.resolvedExtraBuffers(held:)`). Segments are consumed in order and vary about 4x in
+  decoding time, so a slow one keeps every buffer decoded after it; listing or verifying, where nothing else limits
+  decoding, a window of 8 left 11 of 32 cores idle. With 64: verifying took 2.04 s instead of 2.60 (`.aea`), 1.64
+  instead of 2.03 (`.xip`), at 1.93 and 1.67 GB (from 1.06 and 0.82). Extracting, the file system is the limit, and
+  the deeper window changed nothing (RESULTS.md, 2026-12-05).
 - **Budget:** all of that (and the decoders' read buffers, and a `pbz` stream's staging inside segments, which gets
   what the segments leave) within `AEAReadOptions.bufferBudget`, 64 MiB per core and at least 1 GiB by default. Over it (blocks of 64 MiB and up:
   `pbz` and AEA allow 256 MiB), the writers come down first to as many as fit beside one decoder (and the extraction
@@ -508,7 +513,7 @@ bytes. The `nunarchiver --progress` flag draws it twice a second.
 ### The writers (Disk)
 
 Disk's `Writer`s (`Disk/Sources/Disk/Writer.swift`, `FileWriter.swift`) do what NativeAEA's did, with the same scratch
-made once per writer and the same suspension points (a job, a file-system permit, a fork's turn). Per file: compress
+made once per writer and the same suspension points (a job, a file system lane's work, a fork's turn). Per file: compress
 first, outside the limit (inline in `com.apple.decmpfs` when it fits 3,584 bytes and the policy allows it, else a
 resource fork of 64 KiB chunks if the policy says it pays, else plain), then inside it `openat` (`O_EXCL |
 O_NOFOLLOW_ANY | O_RESOLVE_BENEATH`, owner-writable), `pwrite` or the fork and the `decmpfs` header, the quarantine,
@@ -522,8 +527,10 @@ whole-fork decision at the end, a fork that doesn't pay rewritten plain): Disk/A
 
 APFS file creation contends beyond a few threads. Measured on this machine, small-file creation peaks at about 4
 threads and slows beyond 8, and the xip measured best at a width of 6 (4: 11.2 s; 8: 10.45 s; 12: 11.2–11.4 s).
-Compression is CPU work that scales with cores. So 24 writers compress in parallel, and at most 6 are in the kernel
-at once. On Xcode's xip, the writers' summed time was:
+Compression is CPU work that scales with cores. So 24 writers compress in parallel, and at most 6 were in the kernel
+at once (5 since 2026-12-05, on Disk's file system lanes, threads outside the cooperative pool: with them system time
+grows with every lane and 5 measured best; Disk/RESULTS.md). On Xcode's xip, before the lanes, the writers' summed
+time was:
 - 33.8 s waiting for the file system;
 - 14.9 s compressing;
 - 9.2 s in `open`;
@@ -702,6 +709,18 @@ rest of the process's ~2,800 are argument parsing, the runtime's metadata caches
 
 ## 10. Listing and decrypting
 
+Readers that hold no buffers (everything in this section) decode with a deeper window than an extraction:
+`4 × decodeThreads` extra buffers within a budget of `min(memory / 8, 100 MiB a core)`
+(`AEAReadOptions.resolvedExtraBuffers(held:)`, `readerBufferBudget`), about 3 GB at the peak here. The last
+`decoders + extraBuffers` blocks of any stream are claimed largest-stored-first (`ParallelBlockDecoder`'s tail order),
+so the run doesn't end on one long block with the other cores idle.
+
+- **Authenticating** (`AEAArchive.authenticate`, `Authenticate.swift`, `nunarchive --authenticate`): every segment's
+  MAC over the mapping, with no decryption or decoding: a task per decode thread claims segments from an atomic index,
+  two adjacent ones at a time when segments outnumber tasks, and hashes both HMACs together a megabyte at a time
+  (BytesCrypto's two-stream SHA-256, 1.52x one stream). Xcode's `.aea`: 0.05 s, 68 MB. It says the archive is the one
+  that was signed, not that it decodes: the checksums need `verify`.
+
 - **Listing** (`forEachEntry`, `Lister.list`): the same source and walker, with `ListingSink`, in
   `withDecoding`. It creates `AAEntry` values for the callback and ignores contents. With no writers, `held` is 0.
   Every segment is still decoded and checked, so a listing is a full verification: 2.1 s for Xcode's xip, with 22.6
@@ -709,8 +728,11 @@ rest of the process's ~2,800 are argument parsing, the runtime's metadata caches
 - **Verifying** (`verify(options:)`, what `nunarchiver` does without `-l`, `-d`, or `-o`): the same, with no callback,
   so `ListingSink` makes no `AAEntry` and none of its strings (a path, and a link's target).
 - **Decryption** (`AEAArchive.decrypt`, `Decrypt.swift`): a `SegmentStream` restricted to the segments that overlap
-  the requested range, decoded by child tasks. The calling task writes each segment's overlap at its offset in order
-  with `await next(index)` (Disk's `OutputFile.write(_:at:)`: positioned writes to the end), then releases it. The
+  the requested range, decoded by child tasks. Each decoder writes its segment's overlap at its offset once the
+  segment's checks pass (`DecryptStage.verify`; Disk's `OutputFile.write(_:at:)`, positioned writes in any order); the
+  calling task only takes the segments in order, to know how far the file is whole, and a failure truncates the file
+  to that through the open descriptor (`OutputFile.truncate(to:)`). Written in order by one task, the last segments'
+  writes came after all the decoding (2.22 → 2.00 s). The
   package makes no file-system call of its own for output now: trees through Disk's `Extraction`, this file through
   `OutputFile`. Input stays on swift-system's `FileDescriptor` (`AEAArchive.readFully`, one `pread` loop for every
   reader), or Disk's `MappedFile`.

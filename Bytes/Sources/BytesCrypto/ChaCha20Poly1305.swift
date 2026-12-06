@@ -477,7 +477,7 @@ enum ChaCha20 {
     }
 
     /// XORs `count` bytes of `message` from `offset` with the chunks of `blocks` from chunk `first` on (16 bytes
-    /// each; a last partial chunk byte by byte).
+    /// each; a last partial chunk as a padded load, XOR, and at most four stores).
     @inline(__always)
     static func xorChunks(_ message: inout MutableRawSpan, from offset: Int, count: Int,
                           _ blocks: borrowing InlineArray<16, SIMD4<UInt32>>, first: Int) {
@@ -493,11 +493,7 @@ enum ChaCha20 {
             chunk &+= 1
         }
         if done < count {
-            let keystream = bitCast(blocks[chunk].littleEndianBytes, to: SIMD16<UInt8>.self)
-            for index in 0..<(count &- done) {
-                let byte = message.bytes.load(fromByteOffset: offset &+ done &+ index, as: UInt8.self) ^ keystream[index]
-                message.storeBytes(of: byte, toByteOffset: offset &+ done &+ index, as: UInt8.self)
-            }
+            xorPartialBlock(&message, at: offset &+ done, count: count &- done, bitCast(blocks[chunk].littleEndianBytes, to: SIMD16<UInt8>.self))
         }
     }
 

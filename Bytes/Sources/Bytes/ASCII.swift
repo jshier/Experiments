@@ -61,7 +61,7 @@ public extension Bits {
     ///
     /// - Parameter character: An ASCII character.
     /// - Precondition: This is a `Byte` (8 bits), and `character` is ASCII.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     init(ascii character: Unicode.Scalar) {
         precondition(width == 8, "An ASCII character is a Byte")
         precondition(character.isASCII, "Not an ASCII character")
@@ -88,7 +88,7 @@ public extension ByteGroup {
     ///
     /// - Parameter text: Exactly ``byteCount`` ASCII characters; escapes such as `"\u{0}"` give other bytes.
     /// - Precondition: `text` is ``byteCount`` bytes of UTF-8, each below 0x80.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     init(ascii text: StaticString) {
         precondition(text.hasPointerRepresentation && text.utf8CodeUnitCount == Self.byteCount,
                      "An ASCII literal must have exactly as many characters as the group has bytes")
@@ -175,7 +175,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer than `digitCount` bytes remain;
     ///   ``BytesError/invalidValue`` if one isn't a digit, `digitCount` isn't 1 through 19, or `I` can't
     ///   represent the number. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, asciiDigits digitCount: Int) throws(BytesError) -> I {
         let start = position
@@ -188,7 +188,7 @@ public extension GenericBytesReader {
     }
 
     /// The value of the next `digitCount` ASCII digits. Consumes nothing if it throws.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     internal mutating func _readASCIIDigits(_ digitCount: Int) throws(BytesError) -> UInt64 {
         guard digitCount >= 1 && digitCount <= 19 else { throw .invalidValue }
@@ -243,14 +243,14 @@ public extension GenericBytesReader {
     /// Whether every byte of `values` is 0 through 9. Adding 0x76 keeps 0–9 below 0x80 and pushes 10–0x7F to or
     /// above it; ORing the original catches bytes already at 0x80 or above. A carry out of a byte comes only from
     /// a byte that already fails, so it can't hide one that does.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal static func _areASCIIDigitValues(_ values: UInt64) -> Bool {
         ((values &+ 0x7676_7676_7676_7676) | values) & 0x8080_8080_8080_8080 == 0
     }
 
     /// Eight digit values, most significant in the low byte, as a number: pairs, then fours, then all eight, each
     /// one multiply.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal static func _combineASCIIDigits(_ values: UInt64) -> UInt64 {
         let pairs = (values &* (10 &<< 8 &+ 1)) &>> 8 & 0x00FF_00FF_00FF_00FF
         let fours = (pairs &* (100 &<< 16 &+ 1)) &>> 16 & 0x0000_FFFF_0000_FFFF
@@ -275,7 +275,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if no bytes remain; ``BytesError/invalidValue`` if the next byte
     ///   isn't a digit, `maximumDigitCount` isn't 1 through 19, or `I` can't represent the number. Nothing is
     ///   consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, asciiDigitsUpTo maximumDigitCount: Int) throws(BytesError) -> I {
         guard maximumDigitCount >= 1 && maximumDigitCount <= 19 else { throw .invalidValue }
@@ -333,7 +333,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer than `digitCount` bytes remain;
     ///   ``BytesError/invalidValue`` if one isn't an octal digit, `digitCount` isn't 1 through 21, or `I` can't
     ///   represent the number. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, asciiOctalDigits digitCount: Int) throws(BytesError) -> I {
         guard digitCount >= 1 && digitCount <= 21 else { throw .invalidValue }
@@ -398,7 +398,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer than `digitCount` bytes remain;
     ///   ``BytesError/invalidValue`` if one isn't a hexadecimal digit, `digitCount` isn't 1 through 16, or `I` can't
     ///   represent the number. Nothing is consumed either way.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, asciiHexDigits digitCount: Int) throws(BytesError) -> I {
         guard digitCount >= 1 && digitCount <= 16 else { throw .invalidValue }
@@ -463,7 +463,7 @@ public extension GenericBytesReader {
     ///   - byteOrder: The byte order it's stored in.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/mismatch`` if the next
     ///   value differs. Nothing is consumed either way.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func expect<I: FixedWidthInteger & ConvertibleFromBytes>(_ expected: I, _ byteOrder: ByteOrder) throws(BytesError) {
         let raw = try peekLoad(I.self)
@@ -539,7 +539,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if `value` is negative or needs more digits, or `digitCount` isn't 1
     ///   through 19; ``BytesError/insufficientCapacity`` if fewer than `digitCount` bytes are free. Nothing is
     ///   written either way.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func write<I: BinaryInteger>(_ value: I, asciiDigits digitCount: Int) throws(BytesError) {
         guard digitCount >= 1 && digitCount <= 19, value >= 0, let number = UInt64(exactly: value) else { throw .invalidValue }
@@ -564,7 +564,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if `value` is negative or needs more digits, or `digitCount` isn't 1
     ///   through 21; ``BytesError/insufficientCapacity`` if fewer than `digitCount` bytes are free. Nothing is
     ///   written either way.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func write<I: BinaryInteger>(_ value: I, asciiOctalDigits digitCount: Int) throws(BytesError) {
         // 21 digits are 63 bits, so the shift is at most 63.
@@ -591,7 +591,7 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if `value` is negative or needs more digits, or `digitCount` isn't 1
     ///   through 16; ``BytesError/insufficientCapacity`` if fewer than `digitCount` bytes are free. Nothing is
     ///   written either way.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func write<I: BinaryInteger>(_ value: I, asciiHexDigits digitCount: Int, uppercase: Bool = false) throws(BytesError) {
         // 16 digits hold every `UInt64`; a shift of 64 would wrap (`&>>`), so it's checked only below 16.

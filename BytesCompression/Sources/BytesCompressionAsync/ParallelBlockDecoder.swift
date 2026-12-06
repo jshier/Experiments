@@ -17,7 +17,9 @@ public import Synchronization
 ///
 /// Release a block before waiting for another one (a consumer holds the buffers its sizing's `consumerBuffers` count):
 /// `block = try await source.nextBlock()` keeps the old block until the call returns, so set `block = nil` first, or
-/// move it into what keeps it (`previous = consume block`) before the next wait.
+/// move it into what keeps it (`previous = consume block`) before the next wait. Holding more than declared hangs an
+/// indexed stream: its last blocks are claimed out of order, and those published ahead of the one awaited can hold
+/// every buffer decoding has left (in index order it would only have been slower).
 public struct DecodedBlock: ~Copyable, Sendable {
     /// The block's place in the stream: 0, 1, 2, … (an indexed source's own indices).
     public var index: Int
@@ -373,9 +375,11 @@ public struct UpstreamBlocks<Failure: BlockDecodingFailure>: BlockStage {
 /// for always has a buffer), gets it decoded into the buffer (its stage's ``BlockStage/decode(_:into:context:)``), and
 /// publishes it. Blocks come from one of four sources, one per initializer, each asking of its stage what it needs:
 /// - **Indexed** (``IndexedBlockStage``): all described up front (AEA segments); decoders claim the next index with
-///   an atomic add.
-/// - **`pbz` in a file** (``BlockReadingStage``): a producer task reads each block header from the stage's input and
-///   queues the block; decoders read the blocks themselves.
+///   an atomic add, the last few (as many as decoding holds) largest stored first, so the slowest don't end the stream
+///   alone.
+/// - **`pbz` in a file** (``BlockReadingStage``): its block headers read up front, it runs as an indexed stream (up to
+///   a few thousand blocks); otherwise a producer task reads each block header from the stage's input and queues the
+///   block. Decoders read the blocks themselves.
 /// - **`pbz` in an upstream source's blocks** (``UpstreamBlocks``): the producer reads the headers and copies each
 ///   block's stored bytes into a staging pool (blocks cross the upstream's), and decoders decode from staging.
 /// - **Slices** (``BlockReadingStage``): a plain stream, read from the stage's input in slices.
@@ -383,15 +387,16 @@ public struct UpstreamBlocks<Failure: BlockDecodingFailure>: BlockStage {
 /// The consumer takes blocks 0, 1, 2, … and releases each buffer through the pool when it's done with it.
 ///
 /// **Failures come in block order.** A block that fails (to read, prepare, decode, or verify; or its framing) stops
-/// decoding past it, while the blocks before it, all claimed already (claims go in order), are still decoded and handed
-/// out; the consumer then gets the failure. A lower block failing later replaces it, so the error is the lowest failing
+/// decoding past it, while the blocks before it (claimed already, as claims go in order, or still to claim in an indexed
+/// stream's tail) are still decoded and handed out; the consumer then gets the failure. A lower block failing later replaces it, so the error is the lowest failing
 /// block's, the one a sequential decoder would report, whichever task failed first. ``stop(_:)`` instead ends
 /// everything at once.
 public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, @unchecked Sendable {
     public typealias Failure = Stage.Failure
 
     /// An indexed stage's ``IndexedBlockStage/block(_:)``, taken where the stage is known to be one (in the
-    /// initializer, which a client specializes): no generic dispatch per block. It captures nothing.
+    /// initializer, which a client specializes): no generic dispatch per block. It captures nothing, or a `pbz` stream's
+    /// blocks described up front.
     @usableFromInline typealias DescribeBlock = @Sendable (Stage, Int) -> BlockJob
     /// The producer of a `pbz` stream in a reading stage's input (``produceFromFile(index:)``, which calls the stage's
     /// ``BlockReadingStage/read(at:into:)`` directly), taken the same way; called once per run.
@@ -433,9 +438,10 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
 
     @usableFromInline
     struct State: ~Copyable {
-        /// Decoded blocks, block `i` at `i % slots.count`. Every block between the consumer's and a published one holds
-        /// a buffer (decoders take a buffer, then a block, in order), so at most `pool.count` are published at once and
-        /// none overwrites another.
+        /// Decoded blocks, block `i` at `i % slots.count`. Every block claimed and not taken holds a buffer (decoders take
+        /// a buffer, then a block), so with claims in order those in flight span at most `pool.count` indices, and with an
+        /// indexed stream's tail claimed out of order at most `pool.count + tailOrder.count`, the slots' count: none
+        /// overwrites another.
         @usableFromInline var slots: [Slot]
         /// The index past the last block, once known (from the start for an indexed stream; from the producer at the
         /// end of a framed one).
@@ -478,11 +484,22 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     @usableFromInline let state: Mutex<State>
     /// The consumer's position: touched only by the consumer (its task).
     @usableFromInline var consumed: Int
+    /// An indexed stream's first claim taken out of order (`Int.max`: none, as for a framed stream): claim
+    /// `tailStart + i` takes block ``tailOrder``[i].
+    @usableFromInline let tailStart: Int
+    /// The order an indexed stream's last blocks are claimed in: the compressed ones largest stored first (a block's
+    /// time grows with its stored size), then the stored ones (copies). In index order, the slowest of them were claimed
+    /// last, and finished alone while every other decoder idled: 4.5 s of 32 decoders' time on Xcode 27.3 beta 2's
+    /// `.aea` (NativeAEA/RESULTS.md, 2026-12-05).
+    @usableFromInline let tailOrder: [Int]
 
+    /// - Parameter tail: An indexed stream's last blocks to claim largest stored first (at most what decoding can
+    ///   hold: ``BlockPoolSizing/decoders`` plus ``BlockPoolSizing/extraBuffers``, so the block the consumer waits for
+    ///   always finds a buffer); ignored by framed streams, whose end isn't known.
     @usableFromInline
     init(
         stage: Stage, source: Source, kind: BlockKind, format: DecompressionFormat?, decoders: Int, pool: BlockBufferPool,
-        scratchCapacity: Int?, staging: BlockBufferPool?
+        scratchCapacity: Int?, staging: BlockBufferPool?, tail: Int = 0
     ) {
         self.stage = stage
         self.source = source
@@ -493,17 +510,38 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
         self.scratchCapacity = scratchCapacity
         self.staging = staging
         let endIndex: Int?
-        if case let .indexed(range, _) = source {
+        if case let .indexed(range, describe) = source {
             jobs = nil
             nextIndex.store(range.lowerBound, ordering: .relaxed)
             consumed = range.lowerBound
             endIndex = range.upperBound
+            let count = max(0, min(tail, range.count))
+            tailStart = count > 1 ? range.upperBound - count : .max
+            tailOrder = count > 1 ? Self.largestFirst(range.suffix(count), stage: stage, describe: describe) : []
         } else {
             jobs = AsyncQueue(capacity: decoders * 2 + 2, waiters: decoders)
             consumed = 0
             endIndex = nil
+            tailStart = .max
+            tailOrder = []
         }
-        state = Mutex(State(slots: Array(repeating: Slot(), count: pool.count), endIndex: endIndex))
+        // Slots by block index, one per buffer and one per tail block (``State/slots``): before the tail, the blocks in
+        // flight are the claims from the consumer's on, each holding a buffer; once the tail is claimed from, they're
+        // within the consumer's block and the end, at most the buffers plus the tail apart.
+        state = Mutex(State(slots: Array(repeating: Slot(), count: pool.count + tailOrder.count), endIndex: endIndex))
+    }
+
+    /// Blocks `blocks` in the order they're claimed: compressed blocks largest stored first, then stored blocks; by
+    /// index among equals.
+    @inlinable
+    static func largestFirst(_ blocks: Range<Int>, stage: Stage, describe: DescribeBlock) -> [Int] {
+        // A stored block is copied, the cheapest work whatever its size: it sorts as 0.
+        var keyed = blocks.map { index in
+            let job = describe(stage, index)
+            return (index: index, weight: job.isStored ? 0 : job.storedSize)
+        }
+        keyed.sort { $0.weight != $1.weight ? $0.weight > $1.weight : $0.index < $1.index }
+        return keyed.map(\.index)
     }
 
     /// An indexed stream: blocks `blocks` (the stage's ``IndexedBlockStage/block(_:)`` describes each), decoded into a
@@ -516,7 +554,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     ///   - extraBuffers: Decoded blocks held at once beyond one per decoder.
     ///   - heldBuffers: Buffers the consumer's side holds beyond decoding (writers' references).
     ///   - consumerBuffers: Buffers the consumer holds while it waits for its next block (the one it read, and earlier
-    ///     ones it keeps).
+    ///     ones it keeps): at most this many, or decoding can hang in the stream's last blocks (``DecodedBlock``).
     ///   - heldUntilActivated: What it holds, beyond one buffer, until the pool's ``BlockBufferPool/activateAll()``, if
     ///     not `heldBuffers` and `consumerBuffers` from the start.
     ///   - scratchCapacity: Each decoder's read buffer's size, if the stage reads into one.
@@ -534,16 +572,25 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             blockCapacity: blockCapacity, carryCapacity: carryCapacity, decoders: min(decoders, blocks.count), extraBuffers: extraBuffers,
             heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, scratchCapacity: scratchCapacity, budget: budget
         )
+        // The last blocks claimed largest first: as many as decoding can hold (more could leave the block the consumer
+        // waits for without a buffer). Fewer leave the slow ones ending the stream: verifying Xcode's `.aea` on 32
+        // decoders, its decoders' idle time at the end was 4.5–5 s in index order, 1.7 s with 48, 0.5–0.8 s with 64 to 160.
         self.init(
             stage: stage, source: .indexed(blocks, describe: { stage, index in stage.block(index) }), kind: .indexed, format: format,
             decoders: sizing.decoders,
             pool: BlockBufferPool(sizing: sizing, blockCapacity: blockCapacity, heldUntilActivated: heldUntilActivated),
-            scratchCapacity: scratchCapacity, staging: nil
+            scratchCapacity: scratchCapacity, staging: nil, tail: sizing.decoders + sizing.extraBuffers
         )
     }
 
     /// A `pbz` stream in the stage's input, `file` (its 12-byte header first), its blocks of at most `blockSize` raw
     /// bytes compressed with `compression`, decoded into a pool of its own.
+    ///
+    /// Its block headers are read here, up front, when there are at most ``describedBlockLimit`` (a `.xip`'s 620 take
+    /// about a millisecond): the stream then runs as an indexed one, its end known, so its last blocks are claimed
+    /// largest first as an indexed stream's are (about 50 ms of verifying Xcode's `.xip` on 32 cores: its slowest last
+    /// blocks finished alone). A stream with more blocks, or whose framing or reading fails, has a producer read the
+    /// headers as decoders go (and meet the failure in block order).
     ///
     /// - Parameters:
     ///   - decoders: Decoder tasks.
@@ -557,6 +604,20 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
         stage: Stage, pbz compression: AppleArchiveCompression, blockSize: Int, file: Range<Int>, decoders: Int, extraBuffers: Int,
         heldBuffers: Int = 0, consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
     ) where Stage: BlockReadingStage {
+        if let blocks = Self.describedBlocks(stage: stage, file: file, blockSize: blockSize) {
+            // At most a decoder per block, as for an indexed stream.
+            let sizing = BlockBufferPool.sizing(
+                blockCapacity: blockSize, carryCapacity: carryCapacity, decoders: min(decoders, max(1, blocks.count)), extraBuffers: extraBuffers,
+                heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, scratchCapacity: blockSize + 64, budget: budget
+            )
+            self.init(
+                stage: stage, source: .indexed(0..<blocks.count, describe: { _, index in blocks[index] }), kind: .pbz,
+                format: DecompressionFormat(pbzBlock: compression), decoders: sizing.decoders,
+                pool: BlockBufferPool(sizing: sizing, blockCapacity: blockSize), scratchCapacity: blockSize + 64, staging: nil,
+                tail: sizing.decoders + sizing.extraBuffers
+            )
+            return
+        }
         let sizing = BlockBufferPool.sizing(
             blockCapacity: blockSize, carryCapacity: carryCapacity, decoders: decoders, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
             consumerBuffers: consumerBuffers, scratchCapacity: blockSize + 64, budget: budget
@@ -752,8 +813,9 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     }
 
     /// Block `index` failed with `failure`: nothing past it is decoded or handed out, while the blocks before it still
-    /// are (they're all claimed: claims go in order), and the consumer gets `failure` when it reaches `index`, unless a
-    /// lower block fails too (its failure then replaces this one) or the source is stopped first.
+    /// are (claims go in order, but for an indexed stream's tail, whose lower blocks decoders still claim), and the
+    /// consumer gets `failure` when it reaches `index`, unless a lower block fails too (its failure then replaces this
+    /// one) or the source is stopped first.
     @inlinable
     func fail(_ failure: Failure, at index: Int) {
         var lowered = false
@@ -897,8 +959,19 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             // decoders at a lower priority than the consumer, measured no different (NativeAEA/ARCHITECTURE.md §9).
             let job: BlockJob
             if let indexed {
-                // Past a failing block (or stopped): not needed, and neither is any later one (claims go in order).
-                guard let index = nextIndex.claim(below: indexed.end), index < limit.load(ordering: .relaxed) else { return }
+                guard let claim = nextIndex.claim(below: indexed.end) else { return }
+                // The tail's claims take its blocks out of order. Every block in flight holds a buffer, and while the
+                // block the consumer waits for is unclaimed, the tail's others are all there could be: fewer than
+                // decoding's buffers (`tail`'s bound), so one is free for a decoder to claim it.
+                let index = claim < tailStart ? claim : tailOrder[claim - tailStart]
+                let lowest = limit.load(ordering: .relaxed)
+                guard index < lowest else {
+                    // Past a failing block (or stopped): not needed. Before the tail, neither is any later claim (claims
+                    // go in order, and the tail's blocks are later); in it, a later claim can be a lower block, still
+                    // needed for the consumer to reach the failing one.
+                    guard claim >= tailStart, lowest != .min else { return }
+                    continue
+                }
                 job = indexed.describe(stage, index)
             } else {
                 guard let jobs, let next = await jobs.pop() else { return }
@@ -915,7 +988,9 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             } catch {
                 releaseStaging(job)
                 fail(error, at: job.index)
-                return
+                // Later blocks aren't needed, unless this one is in the tail: a later claim there can be a lower block.
+                guard job.index >= tailStart else { return }
+                continue
             }
             releaseStaging(job)
             counters.busy.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
@@ -966,24 +1041,64 @@ extension ParallelBlockDecoder where Stage: BlockReadingStage {
         let header = RawStorage(byteCount: PBZ.blockHeaderSize, alignment: RawStorage.small)
         while offset < end {
             guard index < limit.load(ordering: .relaxed) else { return }
-            guard end - offset >= PBZ.blockHeaderSize else { throw Failure(.framing(.blockHeaderCutShort)) }
-            // The header storage's 16 bytes: safe.
-            try unsafe stage.read(at: offset, into: UnsafeMutableRawBufferPointer(start: header.base, count: PBZ.blockHeaderSize))
-            offset += PBZ.blockHeaderSize
-            let raw: Int, stored: Int
-            do throws(PBZError) {
-                (raw, stored) = try PBZ.blockSizes(
-                    header.bytes(0..<PBZ.blockHeaderSize), index: index, blockSize: blockSize, available: end - offset
-                )
-            } catch {
-                throw Failure(.framing(error))
-            }
-            guard await jobs.push(BlockJob(index: index, rawOffset: rawOffset, rawSize: raw, storedSize: stored, fileOffset: offset)) else { return }
-            offset += stored
-            rawOffset += raw
+            let job = try Self.blockJob(stage: stage, header: header, at: offset, end: end, index: index, rawOffset: rawOffset, blockSize: blockSize)
+            guard await jobs.push(job) else { return }
+            offset = job.fileOffset + job.storedSize
+            rawOffset += job.rawSize
             index += 1
         }
         finishProducing(index)
+    }
+
+    /// The most `pbz` blocks the initializer reads the headers of up front (`init(stage:pbz:blockSize:file:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)`):
+    /// a read each, about 2 µs from the page cache, so a stream of tiny blocks (a hostile one: 17 bytes each) costs at
+    /// most about 10 ms before the producer takes over. Xcode's `.xip` has 620.
+    @inlinable
+    package static var describedBlockLimit: Int { 4_096 }
+
+    /// A `pbz` stream's blocks in the stage's input, `file`, described from their headers, if there are at most
+    /// ``describedBlockLimit`` and they frame the stream to its end; `nil` otherwise (a framing or read failure, which the
+    /// producer then meets in block order).
+    @inlinable
+    static func describedBlocks(stage: Stage, file: Range<Int>, blockSize: Int) -> [BlockJob]? {
+        let end = file.upperBound
+        var offset = file.lowerBound + PBZ.headerSize, rawOffset = 0
+        let header = RawStorage(byteCount: PBZ.blockHeaderSize, alignment: RawStorage.small)
+        var blocks: [BlockJob] = []
+        while offset < end {
+            guard blocks.count < describedBlockLimit else { return nil }
+            do throws(Failure) {
+                let job = try blockJob(stage: stage, header: header, at: offset, end: end, index: blocks.count, rawOffset: rawOffset, blockSize: blockSize)
+                blocks.append(job)
+                offset = job.fileOffset + job.storedSize
+                rawOffset += job.rawSize
+            } catch {
+                return nil
+            }
+        }
+        return blocks
+    }
+
+    /// Block `index` of a `pbz` stream ending at `end` of the stage's input, from its header at `offset` (read into
+    /// `header`'s 16 bytes): its stored bytes follow the header.
+    ///
+    /// - Throws: The read's failure, or the framing's (``BlockDecodingError/framing(_:)``): a header cut short, or sizes
+    ///   out of bounds (a stored size past `end` included).
+    @inlinable
+    static func blockJob(
+        stage: Stage, header: RawStorage, at offset: Int, end: Int, index: Int, rawOffset: Int, blockSize: Int
+    ) throws(Failure) -> BlockJob {
+        guard end - offset >= PBZ.blockHeaderSize else { throw Failure(.framing(.blockHeaderCutShort)) }
+        // The header storage's 16 bytes: safe.
+        try unsafe stage.read(at: offset, into: UnsafeMutableRawBufferPointer(start: header.base, count: PBZ.blockHeaderSize))
+        let start = offset + PBZ.blockHeaderSize
+        let raw: Int, stored: Int
+        do throws(PBZError) {
+            (raw, stored) = try PBZ.blockSizes(header.bytes(0..<PBZ.blockHeaderSize), index: index, blockSize: blockSize, available: end - start)
+        } catch {
+            throw Failure(.framing(error))
+        }
+        return BlockJob(index: index, rawOffset: rawOffset, rawSize: raw, storedSize: stored, fileOffset: start)
     }
 }
 

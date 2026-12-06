@@ -95,7 +95,7 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than `T.RawBytes` takes.
     /// - Precondition: `T.RawBytes` isn't empty.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func peek<T: ByteRepresentable>(_ type: T.Type = T.self) throws(BytesError) -> T {
         _assumeInvariant()
         let size = MemoryLayout<T.RawBytes>.size
@@ -116,7 +116,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than `T.RawBytes` takes,
     ///   consuming nothing.
     /// - Precondition: `T.RawBytes` isn't empty.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<T: ByteRepresentable>(_ type: T.Type = T.self) throws(BytesError) -> T {
         let value = try peek(T.self)
@@ -135,7 +135,7 @@ public extension GenericBytesReader {
     ///   - body: Called with each value, in order.
     /// - Throws: Whatever `body` throws.
     /// - Precondition: `T.RawBytes` isn't empty.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func forEach<T: ByteRepresentable, E: Error>(_ type: T.Type, _ body: (T) throws(E) -> Void) throws(E) {
         _assumeInvariant()
@@ -175,7 +175,7 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer whole `T`s remain than `output` has room for,
     ///   consuming nothing and appending nothing.
     /// - Precondition: `T.RawBytes` isn't empty.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func read<T: ByteRepresentable>(_ type: T.Type, into output: inout OutputSpan<T>) throws(BytesError) {
         _assumeInvariant()
@@ -216,7 +216,7 @@ public extension GenericBytesReader {
     ///   - bit: Bits already consumed from that byte, 1 through 7.
     ///   - bitOrder: The order of bits within each byte.
     /// - Returns: The value.
-    @inlinable @inline(never)
+    @export(implementation) @inline(never)
     internal static func _unalignedRawBytes<R: ConvertibleFromBytes>(
         _: R.Type, in span: RawSpan, atByte byteOffset: Int, bit: Int, bitOrder: BitOrder
     ) -> R {

@@ -230,41 +230,53 @@ import Testing
     /// file the passes reopen is checked against what its writer made (device and inode), and one with more names than
     /// planned is refused too (attachments by path to a file its writer didn't record). A deferred file the writer
     /// skipped (`.skip`, something kept there) isn't the extraction's either: left alone.
+    ///
+    /// A small file is made after its source returns, with the writer's other prepared files (`prepared`): the swap
+    /// then lands before the file is made, so the writer finds something there and fails it (`exists`); attachments by
+    /// path then refuse the victim too (it has two names). Either way, all the failures are the file's.
     @Test func deferredMetadataLandsOnlyOnWhatWasWritten() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         var blob = ExtendedAttributeBlob()
         blob.append(name: "user.planted", value: Array("archive's".utf8).span.bytes)
         for byPath in [false, true] {
-            let original = directory.path("victim-\(byPath).txt").path(percentEncoded: false)
-            FileManager.default.createFile(atPath: original, contents: Data("secret".utf8))
-            #expect(chmod(original, 0o600) == 0)
-            var options = DestinationOptions()
-            options.permissions = .exact
-            let out = directory.filePath("out-\(byPath)")
-            let destination = try Destination(out, options: options)
-            defer { destination.close() }
-            // The swap, as soon as the writer has made the file (it finishes it through its descriptor). A deferred
-            // file's victim keeps one name (its own unlinked too: only the identity tells); attachments by path, whose
-            // file's writer recorded nothing, see the second name.
-            let source = SwappingSource([1, 2, 3], path: out.string + "/f", victim: original, movesVictim: !byPath)
-            let victim = byPath ? original : out.string + "/f"
-            var settings = ExtractionSettings()
-            settings.stopsOnFirstFailure = false
-            let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<SwappingSource>) throws(DiskError) in
-                let token = try await planFile(&planner, "f", index: 0, size: 3, metadata: EntryMetadata(mode: 0o666), attachments: !byPath)
-                if byPath {
-                    try withPath("f") { path throws(DiskError) in
-                        try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
+            for prepared in [false, true] {
+                let original = directory.path("victim-\(byPath)-\(prepared).txt").path(percentEncoded: false)
+                FileManager.default.createFile(atPath: original, contents: Data("secret".utf8))
+                #expect(chmod(original, 0o600) == 0)
+                var options = DestinationOptions()
+                options.permissions = .exact
+                let out = directory.filePath("out-\(byPath)-\(prepared)")
+                let destination = try Destination(out, options: options)
+                defer { destination.close() }
+                // The swap, as soon as the writer has made the file (it finishes it through its descriptor). A deferred
+                // file's victim keeps one name (its own unlinked too: only the identity tells); attachments by path, whose
+                // file's writer recorded nothing, see the second name.
+                let source = SwappingSource([1, 2, 3], path: out.string + "/f", victim: original, movesVictim: !byPath)
+                let victim = byPath ? original : out.string + "/f"
+                var settings = ExtractionSettings()
+                settings.stopsOnFirstFailure = false
+                // A staging buffer smaller than the file: it isn't prepared, so it's made before its source returns.
+                if !prepared { settings.stagingCapacity = 2 }
+                let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<SwappingSource>) throws(DiskError) in
+                    let token = try await planFile(&planner, "f", index: 0, size: 3, metadata: EntryMetadata(mode: 0o666), attachments: !byPath)
+                    if byPath {
+                        try withPath("f") { path throws(DiskError) in
+                            try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
+                        }
+                    } else {
+                        try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
                     }
-                } else {
-                    try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
                 }
+                if prepared {
+                    #expect(!report.failures.isEmpty && report.failures.allSatisfy { $0.path == "f" }, "by path: \(byPath)")
+                } else {
+                    #expect(report.failures.map(\.path) == ["f"], "by path: \(byPath)")
+                }
+                var info = Darwin.stat()
+                #expect(lstat(victim, &info) == 0 && info.st_mode & 0o7777 == 0o600, "by path: \(byPath), prepared: \(prepared)")
+                #expect(extendedAttribute("user.planted", of: victim) == nil, "by path: \(byPath), prepared: \(prepared)")
             }
-            #expect(report.failures.map(\.path) == ["f"], "by path: \(byPath)")
-            var info = Darwin.stat()
-            #expect(lstat(victim, &info) == 0 && info.st_mode & 0o7777 == 0o600, "by path: \(byPath)")
-            #expect(extendedAttribute("user.planted", of: victim) == nil, "by path: \(byPath)")
         }
         // `.skip`: the file there is the user's.
         var options = DestinationOptions()

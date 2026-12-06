@@ -95,6 +95,35 @@ struct HashBuffer<let size: Int>: Sendable {
         }
     }
 
+    /// `absorb`'s first step, for a caller compressing the whole blocks itself: adds `bytes` to the length and
+    /// completes the partial block from them, and returns the rest, which starts on a block boundary (empty when
+    /// `bytes` didn't complete the block). Give what the caller doesn't compress to `keep(_:)`.
+    @inlinable
+    @_lifetime(copy bytes)
+    mutating func startAbsorbing(_ bytes: RawSpan, _ compress: (RawSpan) -> Void) -> RawSpan {
+        length &+= UInt64(bytes.byteCount)
+        guard count > 0 else { return bytes }
+        let take = min(size &- count, bytes.byteCount)
+        var span = block.mutableSpan
+        span.copyBytes(from: bytes.extracting(first: take), toByteOffset: count)
+        count &+= take
+        guard count == size else { return bytes.extracting(droppingFirst: take) }
+        compress(block.span.bytes)
+        count = 0
+        return bytes.extracting(droppingFirst: take)
+    }
+
+    /// `absorb`'s last step: keeps `tail`, less than a block, after `startAbsorbing(_:_:)` returned rest that
+    /// started at a block boundary (an empty `tail` leaves a partial block it filled alone).
+    @inlinable
+    mutating func keep(_ tail: RawSpan) {
+        guard tail.byteCount > 0 else { return }
+        precondition(count == 0 && tail.byteCount < size, "a hash's tail is kept after whole blocks only")
+        var span = block.mutableSpan
+        span.copyBytes(from: tail, toByteOffset: 0)
+        count = tail.byteCount
+    }
+
     /// Appends the padding: 0x80, zeros, and the message length in bits, big-endian, in the last
     /// `lengthByteCount` bytes (8 for SHA-1/SHA-256, 16 for SHA-384/512); compresses the last one or two blocks.
     @inlinable
@@ -136,7 +165,7 @@ enum SHA {
 }
 
 /// Writes `words` big-endian to the start of `digest`, `count` of them.
-@inlinable
+@export(implementation)
 func writeBigEndian<let n: Int>(_ words: InlineArray<n, UInt32>, count: Int, into digest: inout MutableRawSpan) {
     precondition(digest.byteCount >= 4 &* count, "The digest needs \(4 &* count) bytes")
     for index in 0..<count {
@@ -150,8 +179,8 @@ func writeBigEndian<let n: Int>(_ words: InlineArray<n, UInt32>, count: Int, int
 /// formats require them (WinZip AES, TOTP); HMAC doesn't depend on collision resistance.
 public struct SHA1: HashFunction {
     /// The state words H0…H4.
-    @usableFromInline package var state: InlineArray<5, UInt32> = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0]
-    @usableFromInline var buffer = HashBuffer<64>()
+    @export(implementation) package var state: InlineArray<5, UInt32> = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0]
+    @export(implementation) var buffer = HashBuffer<64>()
 
     /// 64.
     @inlinable public static var blockByteCount: Int { 64 }
@@ -315,10 +344,10 @@ public struct SHA1: HashFunction {
 /// SHA-256 (FIPS 180-4): TLS 1.3's hash for its `…_SHA256` suites, and HKDF's.
 public struct SHA256: HashFunction {
     /// The state words H0…H7.
-    @usableFromInline package var state: InlineArray<8, UInt32> = [
+    @export(implementation) package var state: InlineArray<8, UInt32> = [
         0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
     ]
-    @usableFromInline var buffer = HashBuffer<64>()
+    @export(implementation) var buffer = HashBuffer<64>()
 
     /// 64.
     @inlinable public static var blockByteCount: Int { 64 }
@@ -371,6 +400,35 @@ public struct SHA256: HashFunction {
         return hash.finalize()
     }
 
+    /// Adds `firstBytes` to `first`'s message and `secondBytes` to `second`'s: the same states as `update` on each, with
+    /// the whole blocks the two have in common compressed together (`compress(_:blocks:_:blocks:)`) and the longer
+    /// one's other blocks alone. HMAC's two-message update is this on the inner hashes.
+    ///
+    /// - Parameters:
+    ///   - first: A hash.
+    ///   - firstBytes: The next bytes of `first`'s message.
+    ///   - second: Another hash.
+    ///   - secondBytes: The next bytes of `second`'s message, of any length.
+    @usableFromInline
+    package static func update(_ first: inout SHA256, with firstBytes: RawSpan, _ second: inout SHA256, with secondBytes: RawSpan) {
+        // The states in locals, as `update` keeps them: the closures below capture them, not the hashes.
+        var firstState = first.state, secondState = second.state
+        // Each partial block completed alone, so the rest of both starts on a block boundary.
+        let firstRest = first.buffer.startAbsorbing(firstBytes) { SHA256.compress(&firstState, blocks: $0) }
+        let secondRest = second.buffer.startAbsorbing(secondBytes) { SHA256.compress(&secondState, blocks: $0) }
+        let firstWhole = firstRest.byteCount & ~63, secondWhole = secondRest.byteCount & ~63
+        let common = min(firstWhole, secondWhole)
+        if common > 0 {
+            compress(&firstState, blocks: firstRest.extracting(first: common), &secondState, blocks: secondRest.extracting(first: common))
+        }
+        if firstWhole > common { compress(&firstState, blocks: firstRest.extracting(common..<firstWhole)) }
+        if secondWhole > common { compress(&secondState, blocks: secondRest.extracting(common..<secondWhole)) }
+        first.buffer.keep(firstRest.extracting(droppingFirst: firstWhole))
+        second.buffer.keep(secondRest.extracting(droppingFirst: secondWhole))
+        first.state = firstState
+        second.state = secondState
+    }
+
     /// The round constants: the first 32 bits of the fractional parts of the first 64 primes' cube roots.
     static let roundConstants: InlineArray<64, UInt32> = [
         0x428A_2F98, 0x7137_4491, 0xB5C0_FBCF, 0xE9B5_DBA5, 0x3956_C25B, 0x59F1_11F1, 0x923F_82A4, 0xAB1C_5ED5,
@@ -393,7 +451,87 @@ public struct SHA256: HashFunction {
         #endif
     }
 
+    /// Compresses `firstBlocks` into `first` and `secondBlocks` into `second`, the same number of whole blocks each.
+    /// With the SHA instructions, two independent streams in one loop: one stream is bound by the instructions'
+    /// latency, so the second's run in the gaps (1.5x the bytes a second). Elsewhere, the portable function on each.
+    ///
+    /// - Precondition: `firstBlocks` and `secondBlocks` are the same length.
+    @usableFromInline
+    package static func compress(_ first: inout InlineArray<8, UInt32>, blocks firstBlocks: RawSpan, _ second: inout InlineArray<8, UInt32>,
+                                 blocks secondBlocks: RawSpan) {
+        precondition(firstBlocks.byteCount == secondBlocks.byteCount, "SHA-256 streams compressed together are the same length")
+        #if HardwareCrypto && arch(arm64) && !Portable
+        compressWithInstructions(&first, blocks: firstBlocks, &second, blocks: secondBlocks)
+        #else
+        compressPortably(&first, blocks: firstBlocks)
+        compressPortably(&second, blocks: secondBlocks)
+        #endif
+    }
+
     #if HardwareCrypto && arch(arm64) && !Portable
+    /// Two streams in one loop: the one-stream function's rounds for each, interleaved instruction by instruction, so
+    /// each `sha256h`/`sha256h2` has an independent one beside it while it waits for its own last result.
+    @inline(never)
+    static func compressWithInstructions(_ first: inout InlineArray<8, UInt32>, blocks firstBlocks: RawSpan, _ second: inout InlineArray<8, UInt32>,
+                                         blocks secondBlocks: RawSpan) {
+        var abcd = SIMD4(first[0], first[1], first[2], first[3])
+        var efgh = SIMD4(first[4], first[5], first[6], first[7])
+        var otherABCD = SIMD4(second[0], second[1], second[2], second[3])
+        var otherEFGH = SIMD4(second[4], second[5], second[6], second[7])
+        let k = roundConstants
+        @inline(__always) func constants(_ group: Int) -> SIMD4<UInt32> {
+            SIMD4(k[4 &* group], k[4 &* group &+ 1], k[4 &* group &+ 2], k[4 &* group &+ 3])
+        }
+        let c0 = constants(0), c1 = constants(1), c2 = constants(2), c3 = constants(3)
+        let c4 = constants(4), c5 = constants(5), c6 = constants(6), c7 = constants(7)
+        let c8 = constants(8), c9 = constants(9), c10 = constants(10), c11 = constants(11)
+        let c12 = constants(12), c13 = constants(13), c14 = constants(14), c15 = constants(15)
+        let chunks = SHA.wholeBlocks(firstBlocks, of: InlineArray<64, UInt8>.self)
+        let otherChunks = SHA.wholeBlocks(secondBlocks, of: InlineArray<64, UInt8>.self)
+        precondition(chunks.count == otherChunks.count, "SHA-256 streams compressed together are the same length")
+        for index in chunks.indices {
+            let (savedABCD, savedEFGH, savedOtherABCD, savedOtherEFGH) = (abcd, efgh, otherABCD, otherEFGH)
+            let block = ByteBlock(chunks[index]), otherBlock = ByteBlock(otherChunks[index])
+            var w0 = bytes_rev32(block.lanes0.vector), x0 = bytes_rev32(otherBlock.lanes0.vector)
+            var w1 = bytes_rev32(block.lanes1.vector), x1 = bytes_rev32(otherBlock.lanes1.vector)
+            var w2 = bytes_rev32(block.lanes2.vector), x2 = bytes_rev32(otherBlock.lanes2.vector)
+            var w3 = bytes_rev32(block.lanes3.vector), x3 = bytes_rev32(otherBlock.lanes3.vector)
+            // Four rounds of each stream: the first with schedule words `w`, the second with `x`.
+            @inline(__always) func quads(_ w: SIMD4<UInt32>, _ x: SIMD4<UInt32>, _ c: SIMD4<UInt32>) {
+                let wk = w &+ c, xk = x &+ c
+                let previous = abcd, otherPrevious = otherABCD
+                abcd = bytes_sha256h(abcd, efgh, wk)
+                otherABCD = bytes_sha256h(otherABCD, otherEFGH, xk)
+                efgh = bytes_sha256h2(efgh, previous, wk)
+                otherEFGH = bytes_sha256h2(otherEFGH, otherPrevious, xk)
+            }
+            quads(w0, x0, c0); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3); x0 = bytes_sha256su1(bytes_sha256su0(x0, x1), x2, x3)
+            quads(w1, x1, c1); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0); x1 = bytes_sha256su1(bytes_sha256su0(x1, x2), x3, x0)
+            quads(w2, x2, c2); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1); x2 = bytes_sha256su1(bytes_sha256su0(x2, x3), x0, x1)
+            quads(w3, x3, c3); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2); x3 = bytes_sha256su1(bytes_sha256su0(x3, x0), x1, x2)
+            quads(w0, x0, c4); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3); x0 = bytes_sha256su1(bytes_sha256su0(x0, x1), x2, x3)
+            quads(w1, x1, c5); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0); x1 = bytes_sha256su1(bytes_sha256su0(x1, x2), x3, x0)
+            quads(w2, x2, c6); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1); x2 = bytes_sha256su1(bytes_sha256su0(x2, x3), x0, x1)
+            quads(w3, x3, c7); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2); x3 = bytes_sha256su1(bytes_sha256su0(x3, x0), x1, x2)
+            quads(w0, x0, c8); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3); x0 = bytes_sha256su1(bytes_sha256su0(x0, x1), x2, x3)
+            quads(w1, x1, c9); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0); x1 = bytes_sha256su1(bytes_sha256su0(x1, x2), x3, x0)
+            quads(w2, x2, c10); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1); x2 = bytes_sha256su1(bytes_sha256su0(x2, x3), x0, x1)
+            quads(w3, x3, c11); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2); x3 = bytes_sha256su1(bytes_sha256su0(x3, x0), x1, x2)
+            quads(w0, x0, c12)
+            quads(w1, x1, c13)
+            quads(w2, x2, c14)
+            quads(w3, x3, c15)
+            abcd &+= savedABCD
+            efgh &+= savedEFGH
+            otherABCD &+= savedOtherABCD
+            otherEFGH &+= savedOtherEFGH
+        }
+        (first[0], first[1], first[2], first[3]) = (abcd[0], abcd[1], abcd[2], abcd[3])
+        (first[4], first[5], first[6], first[7]) = (efgh[0], efgh[1], efgh[2], efgh[3])
+        (second[0], second[1], second[2], second[3]) = (otherABCD[0], otherABCD[1], otherABCD[2], otherABCD[3])
+        (second[4], second[5], second[6], second[7]) = (otherEFGH[0], otherEFGH[1], otherEFGH[2], otherEFGH[3])
+    }
+
     /// Four rounds per `sha256h`/`sha256h2` pair; `sha256su0`/`sha256su1` extend the schedule four words at a time.
     @inline(never)
     static func compressWithInstructions(_ state: inout InlineArray<8, UInt32>, blocks: RawSpan) {
@@ -513,10 +651,10 @@ public struct SHA256: HashFunction {
 /// deterministic ECDSA lists it among its hashes.
 public struct SHA224: HashFunction {
     /// The state words H0…H7: the second 32 bits of the fractional parts of the 9th through 16th primes' square roots.
-    @usableFromInline package var state: InlineArray<8, UInt32> = [
+    @export(implementation) package var state: InlineArray<8, UInt32> = [
         0xC105_9ED8, 0x367C_D507, 0x3070_DD17, 0xF70E_5939, 0xFFC0_0B31, 0x6858_1511, 0x64F9_8FA7, 0xBEFA_4FA4,
     ]
-    @usableFromInline var buffer = HashBuffer<64>()
+    @export(implementation) var buffer = HashBuffer<64>()
 
     /// 64.
     @inlinable public static var blockByteCount: Int { 64 }
@@ -831,7 +969,7 @@ struct SHA512Window {
 
 /// SHA-512 (FIPS 180-4).
 public struct SHA512: HashFunction {
-    @usableFromInline package var core = SHA512Core(state: [
+    @export(implementation) package var core = SHA512Core(state: [
         0x6A09_E667_F3BC_C908, 0xBB67_AE85_84CA_A73B, 0x3C6E_F372_FE94_F82B, 0xA54F_F53A_5F1D_36F1,
         0x510E_527F_ADE6_82D1, 0x9B05_688C_2B3E_6C1F, 0x1F83_D9AB_FB41_BD6B, 0x5BE0_CD19_137E_2179,
     ])
@@ -858,7 +996,7 @@ public struct SHA512: HashFunction {
 /// SHA-384 (FIPS 180-4): SHA-512 with other initial values, truncated to 48 bytes. TLS 1.3's hash for
 /// `TLS_AES_256_GCM_SHA384`.
 public struct SHA384: HashFunction {
-    @usableFromInline var core = SHA512Core(state: [
+    @export(implementation) var core = SHA512Core(state: [
         0xCBBB_9D5D_C105_9ED8, 0x629A_292A_367C_D507, 0x9159_015A_3070_DD17, 0x152F_ECD8_F70E_5939,
         0x6733_2667_FFC0_0B31, 0x8EB4_4A87_6858_1511, 0xDB0C_2E0D_64F9_8FA7, 0x47B5_481D_BEFA_4FA4,
     ])
@@ -884,10 +1022,10 @@ public struct SHA384: HashFunction {
 
 extension FixedWidthInteger {
     /// The value rotated left by `count` bits.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func rotatedLeft(by count: Int) -> Self { self &<< count | self &>> (Self.bitWidth &- count) }
 
     /// The value rotated right by `count` bits.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func rotatedRight(by count: Int) -> Self { self &>> count | self &<< (Self.bitWidth &- count) }
 }

@@ -43,9 +43,10 @@ LZMA/LZMA2/xz, bzip2, Unix `.Z`, LZ4 frames, and Apple's LZFSE family, with stre
   2.3](FOUNDATIONS.md#23-structure-loads-and-stores-ld1-ld3-ld4-st3-st4)) directly, which reached 23.1 GB/s in that
   earlier run.
   <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): row "Encode 1 MB: Bytes (BytesReader → BytesWriter)", 205,695 ns for 4 MiB, 2,799,615 instructions; Bytes/Benchmarks/RESULTS-base64.md "Encoding" table (M3 Ultra column, d2-final: 21.5 GB/s at 1 MB) and "The ceiling: a C kernel with ld3 and st4" (23.1 GB/s; same-design C 21.8) -->
-- CRC-32 uses ARM's carry-less multiply and CRC instructions: 1 MB in 15.3 µs (69 GB/s; 77 GB/s on 32 MB in the probe)
+- CRC-32 uses ARM's carry-less multiply and CRC instructions: 1 MB in 15.3 µs (69 GB/s in the suite; the probe reads 84–86 GB/s from 256 KB to 32 MB, with the fold at twelve accumulators)
   against zlib's 25.2 µs, and 2.3x zlib at 64 bytes.
-  <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "CRC-32 1 MB: Bytes" 15,295 ns and ": zlib" 25,215 ns, "CRC-32 64 B (×16 K): Bytes" 108,479 ns and ": zlib" 248,959 ns (2.30x); Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (32 MB: 77.0 GB/s) -->
+
+  <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "CRC-32 1 MB: Bytes" 15,295 ns and ": zlib" 25,215 ns, "CRC-32 64 B (×16 K): Bytes" 108,479 ns and ": zlib" 248,959 ns (2.30x); Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (256 KB to 32 MB: 84.3–85.6 GB/s) and 11-20/checksums.tsv (32 MB: 77.0 GB/s) -->
 - The Zstandard decoder is faster than libzstd on every Silesia input and level: 1.13–1.50x for one call, with 8–22%
   fewer instructions.
   <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Zstd decode L1/L3/L19 {dickens, mozilla, samba, x-ray, xml}: Bytes" against ": libzstd" (time 1.127 x-ray L1 to 1.503 x-ray L19; instructions 0.782 x-ray L1 to 0.918) -->
@@ -92,14 +93,14 @@ this code needs and the ones it already gained from. [Part V](#part-v-further-re
 
 **The machines and the measurements.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24
 performance and 8 efficiency cores, about 4.05 GHz maximum performance-core clock, 256 GB of LPDDR5-6400), macOS 27.2.1,
-Xcode 27.3, Swift 6.4.2 and, for the later measurements (all of the 2026-11-20 ones), 6.4.4, release builds. A second
+Xcode 27.3, Swift 6.4.2 and, for the later measurements (all of the 2026-11-20 ones), 6.4.4, release builds. Each performance core has 128 KB of L1 data cache and 192 KB of L1 instruction cache, and six share 16 MB of L2 (an efficiency core: 64 and 128 KB, with 4 MB shared by four); the chip has no SME or SME2. The hardware probes were re-run on 2026-11-29 on the same machine (Mac15,14, macOS 27.2.1 (26B131), Xcode 27.3 (27C5035i), Swift 6.4.4, Apple clang 21.0.0). A second
 machine, an Apple M1 Max (8 performance and 2 efficiency cores, about 3.23 GHz), is used where a section says so: the work
 from 2026-11-22 on (every zip method decoded in Swift, the decoder cleanups, the archive formats and their extraction)
 was measured on it, in interleaved rounds on an otherwise idle machine, and its rows are labeled "M1 Max" and are not
 comparable with the M3 Ultra's. The HTTPBytes case study (Part II, [section 12](#12-case-study-httpbytes)) and the
 Zstandard encoder's comparison with libzstd (Part II, [section 8](#zstandard-encoding)) were measured entirely on the M1
 Max, against references run in the same session.
-<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md header (M1 Max); HTTPBytes/RESULTS.md header (M1 Max, 8 performance and 2 efficiency cores, macOS 27.2, Swift 6.4 / Xcode 27.3); Bytes/Benchmarks/RESULTS.md lines 14-26 (machine table); "2026-11-20, M3 Ultra" (macOS 27.2.1, Xcode 27.3, Swift 6.4.4); Writeups/Archives-Plan-2026-11-27.md (M1 Max, idle) -->
+<!-- src: Bytes/Benchmarks/RESULTS-zstd-encoder.md header (M1 Max); HTTPBytes/RESULTS.md header (M1 Max, 8 performance and 2 efficiency cores, macOS 27.2, Swift 6.4 / Xcode 27.3); Bytes/Benchmarks/RESULTS.md lines 14-26 (machine table); "2026-11-20, M3 Ultra" (macOS 27.2.1, Xcode 27.3, Swift 6.4.4); Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (Mac15,14, macOS 27.2.1 (26B131), Xcode 27.3 (27C5035i), Swift 6.4.4, clang 21.0.0; hw.perflevel0 l1d 131072, l1i 196608, l2 16777216 per 6 cpus; perflevel1 65536, 131072, 4194304 per 4; FEAT_SME 0, FEAT_SME2 0); Writeups/Archives-Plan-2026-11-27.md (M1 Max, idle) -->
 Timings are medians from [package-benchmark](https://github.com/ordo-one/package-benchmark) or means from
 [hyperfine](https://github.com/sharkdp/hyperfine) for whole tools. "GB/s" is bytes processed per second, and "x% faster"
 means x% less time unless it says "throughput". Where a number was taken while other jobs loaded the machine, the text
@@ -889,7 +890,7 @@ rate; with all 32 cores every width but `Bits<5>`–`Bits<7>` gets close to the 
 | `Nibble` | 50 GB/s | 236 GB/s |
 | `Bit` | 11 GB/s (88 billion values/s) | 237 GB/s |
 
-<!-- src: Bytes/Benchmarks/RESULTS.md "Read bandwidth: every width, 1 bit to 16 bytes" Results table and bullets; cells updated from "2026-11-20, M3 Ultra" (baseline m3-final), 512 MiB: BytesBenchmarks rows "Raw SIMD read (reference), memory (512 MB), 1 core" 6,942,719 ns (77.3 GB/s) and "32 cores" 2,263,039 (237), "Byte4, memory, 1 core" 7,139,327 (75.2), "Byte, memory, 32 cores" 2,273,279 (236), "Byte16, memory, 1 core" 9,560,063 (56.2), memory ceiling from Tools/probes/results/M3-Ultra-2026-11-20/mem-threads.tsv (254 GB/s); the other cells and the 228 and 75 ends are from the earlier run -->
+<!-- src: Bytes/Benchmarks/RESULTS.md "Read bandwidth: every width, 1 bit to 16 bytes" Results table and bullets; cells updated from "2026-11-20, M3 Ultra" (baseline m3-final), 512 MiB: BytesBenchmarks rows "Raw SIMD read (reference), memory (512 MB), 1 core" 6,942,719 ns (77.3 GB/s) and "32 cores" 2,263,039 (237), "Byte4, memory, 1 core" 7,139,327 (75.2), "Byte, memory, 32 cores" 2,273,279 (236), "Byte16, memory, 1 core" 9,560,063 (56.2), memory ceiling from Tools/probes/results/M3-Ultra-2026-11-29/mem-threads.tsv (254 GB/s, reached from 16–20 threads); the other cells and the 228 and 75 ends are from the earlier run -->
 
 Rows not in the newest run (`Byte3`, `Nibble`, `Bit` from memory, and the other widths' all-core cells) are the earlier figures.
 
@@ -1061,7 +1062,8 @@ two straight-line paths, whatever `count` is up to 32:
 The room requirement is part of the contract: with fewer than `count + copyOverrun` bytes left, or (for distances under
 16) fewer than 16 bytes of history before the cursor, the call copies exactly, with the byte-accurate out-of-line path
 (`_copyExactly`), so a decoder's tail still works. The `allowingOverrun` fast path is for the output buffer's body, where
-the bytes past the cursor are scratch.
+the bytes past the cursor are scratch. The room test is made in unsigned arithmetic so that a `count` near `Int.max` can't
+wrap it ([Part II, section 2](#a-guard-that-can-wrap)).
 
 #### Why reading and writing are separate types
 
@@ -2289,7 +2291,8 @@ while length &+ 8 <= maxLength {
 
 <!-- src: Bytes/Sources/Bytes/BytesReader.swift unsafeCommonPrefixLength body -->
 
-It checks its bounds once per call (a sign test of the bounds ORed together, about 8 instructions), which is as much as a
+It checks its bounds once per call (a sign test of the bounds ORed together, with the subtractions that keep it from wrapping; about 8 instructions
+in the form these rows measured), which is as much as a
 short match's comparison costs, so a match finder calling it per candidate ran 3–18% more instructions (DEFLATE level 6
 on `dickens`: 1,311 M to 1,401 M; Brotli quality 9: 4,664 M to 5,515 M). `unsafeCommonPrefixLength` omits the check and
 restores every row exactly. The compressors' safety argument ("`maxLength` never passes the data's
@@ -2413,9 +2416,12 @@ public protocol RunningChecksum: Hashable, Sendable {
 <!-- src: Bytes/Sources/Bytes/RunningChecksum.swift (the requirements, doc comments dropped) -->
 
 `CRC32.combine` multiplies the first piece's CRC by `x^(8·length)` modulo the polynomial, from a table of `x^(2^k)`: about
-`log2(length)` multiplications. `Adler32.combine` is zlib's `adler32_combine`. <!-- src: Bytes/Sources/Bytes/CRC32.swift combine doc comment; Adler32.swift combine --> Unlike most of the
-library's public API, `CRC32` and `Adler32` are not `@inlinable`. Each call does enough work that the call itself costs
-nothing measurable, and keeping their code out of clients keeps the C module and the tables out of the clients' builds. <!-- src: Bytes/Sources/Bytes/CRC32.swift comment "Not @inlinable, unlike most public API here"; Adler32.swift comment above the struct -->
+`log2(length)` multiplications. `Adler32.combine` is zlib's `adler32_combine`. <!-- src: Bytes/Sources/Bytes/CRC32.swift combine doc comment; Adler32.swift combine --> `Adler32`, unlike most of the
+library's public API, is not `@inlinable`: each call does enough work that the call itself costs nothing measurable on large inputs (at 64 bytes a call shows, as
+`CRC32`'s did), and keeping its code out of clients keeps the C module and the tables out of the clients' builds. `CRC32`'s thin wrappers
+(`init`, `update`, `checksum`, `value`) are `@inlinable` and call `_update`, which isn't: the call to it is all a client
+keeps, the hardware path is still chosen at Bytes' build time, and the C module and tables stay out of clients. That
+removed 11 instructions a call, which a 64-byte checksum notices (−13% instructions; Part II, [section 5](#exportimplementation-for-generic-code-and-what-cross-module-optimization-already-carries)). <!-- src: Bytes/Sources/Bytes/CRC32.swift comment above the struct (wrappers `@inlinable`, "−11 instructions a call"); Adler32.swift comment above the struct ("Not `@inlinable`"); BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" row "CRC-32 64 B (×16 K)" -13.0% -->
 
 #### Checksums without the API: a table, a byte at a time
 
@@ -2571,6 +2577,7 @@ bytes use `crc32x` 8 bytes at a time instead (a dependency chain, one instructio
 twelve lanes. <!-- src: Bytes/Sources/Bytes/CRC32.swift foldThreshold comment; Bytes/Benchmarks/RESULTS.md "CRC32" "Below 256 bytes" -->
 The numbers below were measured on the M3 Ultra with the earlier eight-accumulator fold: **72 GB/s** over 32 MB (465 µs),
 1.65x zlib's `crc32_z` at 1 MB (15.3 µs against 25.2), and 2.3x at 64 bytes (108 µs against 249 for 16 K inputs). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "CRC-32 checksum(_:), 256 KB" 465,407 ns for 32 MiB (72.1 GB/s); CompressionBenchmarks rows "CRC-32 1 MB: Bytes" 15,295 ns and ": zlib" 25,215 ns, "CRC-32 64 B (×16 K): Bytes" 108,479 ns and ": zlib" 248,959 ns (measured before the 12-accumulator change of 2026-11-27) -->
+The probe's one-thread CRC-32 with the twelve-accumulator fold, re-run on 2026-11-29, reads 84–86 GB/s from 256 KB to 32 MB (73–77 GB/s on 2026-11-20, 1.09–1.17x), at the 86 GB/s bound above. <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (CRC32 256 KB 85.0, 1 MB 85.6, 4 MB 84.4, 8 MB 85.2, 32 MB 84.3 GB/s); Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (73.1, 73.4, 75.1, 75.2, 77.0) -->
 
 The first version was **3.5x slower than zlib**. The nested helper that loaded each 16 bytes was not inlined, and as a call
 per load it spilled the accumulators to the stack every time. `@inline(always)` on it fixed that. <!-- src: Bytes/Benchmarks/RESULTS.md same section ("First version 3.5x slower than zlib") --> Twelve live
@@ -2646,7 +2653,7 @@ time, within 10% of libdeflate's 62 GB/s (probe re-run 2026-11-21). That first l
 iteration, so an iteration couldn't finish in fewer than 3 cycles. The 4 `add.4s` (forming `prefix`, the byte sum before
 each block, which the weighted sum needs) and the 8 `udot`s were 12 vector operations on 4 pipes, also 3 cycles: two bounds
 at 64 bytes per 3 cycles: 68 GB/s at the M1 Max's 3.21 GHz, of which it reached 83%, and 86 GB/s at 4.02 GHz, where it
-measured 76 GB/s at 1 MB on the M3 Ultra. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-19, M1 Max experiments: Adler-32 with UDOT" (and its 2026-11-20 correction); "2026-11-20, Adler-32: past `udot`'s latency" (the two bounds; 76 GB/s before); Tools/probes/results/M3-Ultra-2026-11-20/insn.tsv (udot latency 3.01 cycles, 4 a cycle with 16 chains) -->
+measured 76 GB/s at 1 MB on the M3 Ultra. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-19, M1 Max experiments: Adler-32 with UDOT" (and its 2026-11-20 correction); "2026-11-20, Adler-32: past `udot`'s latency" (the two bounds; 76 GB/s before); Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (udot latency 3.04 cycles, 4 a cycle with 16 chains; 3.01 and 4.00 on 11-20) -->
 
 More accumulators would not have helped. Two blocks a step into 16 accumulators (eight per sum) need eight adds a step to
 form `prefix`: 24 vector operations per 128 bytes, still 3 cycles per 64 bytes, and it measured 3% faster at 1 MB (78.2
@@ -2686,7 +2693,7 @@ The rest of the kernel is the part that wraps `udot`: the public `Adler32.checks
 Measured in one process, old and new kernels interleaved (GB/s): 64 B 10.1 → 13.4, 1 KB 70.4 → 82.9, 16 KB 76.5 → 105.7, 1 MB
 76.0 → 100.9. In the suite (baseline `m3-final`), Adler-32 of 1 MB takes 215 K instructions and 11.0 µs, and 16 K inputs of
 64 bytes 1,264 K instructions and 78 µs (libdeflate: 305 K and 15.0 µs for 1 MB; zlib 527 K and 49.9 µs); a single thread
-measures 101 GB/s at 1 MB and 99 GB/s from 4 MB to 32 MB. <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" (A/B table); "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Adler-32 1 MB: Bytes" 11,047 ns / 215,167 instructions, ": libdeflate" 15,047 / 305,663, ": zlib" 49,887 / 527,359, "Adler-32 64 B (×16 K): Bytes" 78,463 ns / 1,263,615; Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2, 4 MB 99.4, 8 MB 98.7, 32 MB 99.5 GB/s) -->
+measures 101 GB/s at 1 MB and 99 GB/s from 4 MB to 32 MB (the probe, re-run on 2026-11-29: 106 GB/s and 102–103). <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" (A/B table); "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Adler-32 1 MB: Bytes" 11,047 ns / 215,167 instructions, ": libdeflate" 15,047 / 305,663, ": zlib" 49,887 / 527,359, "Adler-32 64 B (×16 K): Bytes" 78,463 ns / 1,263,615; Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (Adler32 1 MB 106.3, 4 MB 102.1, 8 MB 103.3, 32 MB 102.5 GB/s; 11-20: 101.2, 99.4, 98.7, 99.5) -->
 
 The earlier change, `udot` itself, cut the instructions for 1 MB from 555 K to 271 K (−51%) and 16 K 64-byte inputs from
 2,345 K to 1,755 K (−25%) on the M3 Ultra (baselines `speed-after` → `p3-spot`); the step above took those to 215 K (−21%)
@@ -4718,6 +4725,35 @@ parser that reads it is the only place that can bound it. Four rules came out of
 
 <!-- src: LESSONS.md "Input conversions (2026-11-23, stage 3)" bullets 1–3; "Errors that say what failed, `Compressor`'s gaps, … (2026-11-25)" bullet "A limit isn't an allocation size"; "7z extraction (2026-11-27)" bullet "Believe declared sizes only as far as the packed bytes can expand" (26 GB); AGENTS.md "Hostile sizes" -->
 
+#### A guard that can wrap
+
+A check written as a sum in signed arithmetic is itself an overflow. `count + overrun <= room` wraps for a `count` near
+`Int.max`, passes, and lets the unchecked moves after it write past the buffer: that was
+`BytesWriter.copy(fromDistance:count:allowingOverrun:)`. `offset + width <= limit` wraps the same way, in the bit-field
+offsets and in `commonPrefixLength`'s bounds. Compare in unsigned, where the sum of two values below 2^63 can't wrap, or
+subtract on the side that can't go negative (`room - overrun`, with `room` known to be at least 0), and let a negative
+operand fail the guard or the precondition after it. The copy's form is
+
+```swift
+likely(UInt(bitPattern: count) &+ UInt(Self.copyOverrun) <= UInt(bitPattern: _bytes.byteCount &- _byteOffset))
+```
+
+(a very negative `count` is a huge unsigned one and takes the exact path, which traps on its own precondition; one
+within 32 of zero wraps small and traps on the fast path's precondition: both trap). It costs one
+instruction per copy more than the wrapping form: Brotli's one-shot decode runs 0.8–2.1% more instructions, and every
+guard form measured cost about the same (the room less the overrun, compared signed, +1.5%); back-reference and
+span-copy rows cross over within noise. Inflate's fast loop doesn't call this function. That is the price of a public
+API that can't write out of bounds.
+
+Two habits found these. Test the guard with a value that wraps and watch the test fail with
+the fix reverted, and write the test as an exit test for the exact signal: `#expect(processExitsWith: .signal(SIGTRAP))`.
+A bare `.failure` passes on any crash, an out-of-bounds read's SIGBUS included, so a test meant to see a precondition
+passed with the fix reverted. And hostile input reaches the same place from the decoder side: a corrupt Zstandard block
+wrote past its 128 KiB maximum until the output ended (a 37-byte frame filled 4 MiB, and `Decompressor` grew its buffer to
+its limit for it), so each block is bounded by the maximum plus the wild copies' overrun and reaching that bound is
+reported as corrupt; a content size the input can't expand to is input that ended, and a forged `.xz` index that trapped the parallel source is refused.
+<!-- src: LESSONS.md "A benchmark pass on the M3 Ultra …" "Bounds that wrapped" bullets 1, 2, 4; Bytes/Sources/Bytes/BytesWriter.swift `copy(fromDistance:count:allowingOverrun:)` (the guard and its comment; likely(…) line); Bytes/Sources/Bytes/BytesReader.swift `commonPrefixLength` (the `room` and OR-of-bounds precondition); Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra" bullet "The bounds fixes cost nothing measurable here"; BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" bullet "The one rise" (+0.8–2.1%, every guard form about the same; inflate's fast loop doesn't use that function); Writeups/Perf-Pass-Plan-2026-12-05.md "Findings" (A1, A2, A5, D1-1–D1-3) -->
+
 #### The inverse: a wide load that ends past the data
 
 Removing a check by loading a wider value needs the opposite discipline. `read(_:asciiDigits:)`'s two-load path lacked a
@@ -5261,7 +5297,7 @@ Why not 16 accumulators? Two blocks a step with eight accumulators for the byte 
 form `prefix`: 24 vector operations per 128 bytes, still 3 cycles per 64 bytes (+3% measured). Cutting the dependency, not
 adding chains, was the fix. On the M3 Ultra (baseline `m3-final`): 101 GB/s at 1 MB against 76 before, 215 K instructions
 for 1 MB (from 271 K, −21%) and 1,264 K for 16 K 64-byte inputs (from 1,755 K, −28%); the `udot` change itself had taken
-them from 555 K and 2,345 K (−51% and −25%, baselines `speed-after` → `p3-spot`).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" (24 operations, +3%; 272 K → 215 K −21.0%; 1,755 K → 1,264 K −28.0%); Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (101.2 GB/s at 1 MB); "Cleanup and improvements (2026-11-19)"; baselines CompressionBenchmarks speed-after → p3-spot (M3 Ultra), rows "Adler-32 1 MB: Bytes" and "Adler-32 64 B (×16 K): Bytes" -->
+them from 555 K and 2,345 K (−51% and −25%, baselines `speed-after` → `p3-spot`).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" (24 operations, +3%; 272 K → 215 K −21.0%; 1,755 K → 1,264 K −28.0%); Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (106.3 GB/s at 1 MB; 101.2 on 11-20); "Cleanup and improvements (2026-11-19)"; baselines CompressionBenchmarks speed-after → p3-spot (M3 Ultra), rows "Adler-32 1 MB: Bytes" and "Adler-32 64 B (×16 K): Bytes" -->
 
 #### The catch: LLVM merges shuffles into ones it cannot build
 
@@ -5392,7 +5428,8 @@ Swift is compiled twice over ([FOUNDATIONS.md, "The pipeline: SIL, then LLVM"](F
 specialize; then LLVM runs its own inliner and loop passes. A generic function is fast only once it is specialized
 ([FOUNDATIONS.md, "Generics, specialization, and metadata"](FOUNDATIONS.md#43-generics-specialization-and-metadata)); an unspecialized one calls through type metadata and witness tables
 and passes values through memory. `@inlinable` makes a function's body visible to other modules so they *can*
-inline and specialize it; it does not make them do so. Two attributes force inlining, with different strength:<!-- src: FOUNDATIONS.md section 4 definitions; AGENTS.md "@inlinable doesn't mean inlined" -->
+inline and specialize it; it does not make them do so (`@export(implementation)` does the same for generic code, as
+["`@export(implementation)` for generic code"](#exportimplementation-for-generic-code-and-what-cross-module-optimization-already-carries) below says). Two attributes force inlining, with different strength:<!-- src: FOUNDATIONS.md section 4 definitions; AGENTS.md "@inlinable doesn't mean inlined" -->
 
 - `@inline(__always)`: a hint. The SIL inliner declined it for Brotli's match search ("Not profitable to inline ... cost
   = 785" in `Tools/remarks --passes sil-inliner`) once the loop grew, and LLVM then found it too costly: quality 5 ran
@@ -5542,7 +5579,7 @@ call: integer compares and loop steps inlined from the standard library carry th
 
 #### A public generic that is not inlinable runs unspecialized
 
-`@inlinable` matters most on the generic public function, because without it nothing specializes it for the caller's types.
+`@inlinable` (or `@export(implementation)`) matters most on the generic public function, because without one of them nothing specializes it for the caller's types.
 HTTPBytes' `HTTPContentCoding.negotiated` took the codings a server offers as `some Sequence`, and was public without
 `@inlinable`: every call ran the unspecialized function, which boxed the sequence's iterator (6 mallocs a call) and was written to
 parse the `Accept-Encoding` list once per offered coding. Made `@inlinable` and rewritten to read the list in one pass, the
@@ -5554,6 +5591,46 @@ The same mechanism, working in your favor: a shared engine with a per-client hoo
 hook and inlinable. NativeAEA's two parallel decoders became BytesCompressionAsync's `ParallelBlockDecoder<Stage>`
 (`@inlinable`, its state `@usableFromInline`). `Tools/calls` on the client shows only `specialized ParallelBlockDecoder.*`,
 no `swift_getGenericMetadata`, and the stage called as `specialized BlockStage.decode`; instructions were equal.<!-- src: LESSONS.md "One codec layer (2026-11-23, latest)" bullet 1 -->
+
+#### `@export(implementation)` for generic code, and what cross-module optimization already carries
+
+Bytes marks code for other modules two ways, by what the code is.
+
+- **Generic code** (its own generic parameters, or a member of a generic type or protocol extension) of public types is
+  `@export(implementation)` ([SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md);
+  close to `@_alwaysEmitIntoClient`). Clients get the same code as with `@inlinable`, and the library stops emitting an
+  unspecialized generic copy of its own, which survives `-dead_strip` in an executable. 535 declarations in Bytes took
+  331–363 KB off each benchmark binary's `__text`: BytesBenchmarks 2,854,096 to 2,490,884 bytes (−12.7%),
+  Base64Benchmarks 1,769,740 to 1,425,296 (−19.5%), CompressionBenchmarks 3,887,784 to 3,556,300 (−8.5%). Instruction
+  counts were equal except LEB128's read, 8.7% fewer: an `@usableFromInline` helper had been a thunk to a
+  signature-optimized copy that existed only because Bytes emitted the generic caller.
+- **Non-generic code** stays `@inlinable`. Where it isn't inlined, `@export(implementation)` compiles one copy per client
+  module, differently (Base64's 40-byte rows moved ±0.6%).
+- **Internal stored properties of public types** that inlinable code reads are `@export(implementation)`, not
+  `@usableFromInline`: the same client code, and the unused accessors are not linked.
+- **Members of internal and `package` types** keep `@inlinable` and `@usableFromInline`: on a 6.5-development compiler an
+  `@export(implementation)` declaration inside a non-public type crashes SIL verification under `-enable-testing`, which
+  every debug `swift build` and `swift test` passes (swiftlang/swift#90225; fixed upstream, and Xcode's 6.4 is
+  unaffected).
+
+It refuses some code `@inlinable` allows (a function that "cannot partially consume … of non-frozen usableFromInline type",
+four of `AsyncQueue`'s, which stayed `@inlinable`), and on a type it is a silent no-op. `@export(interface)` is for public
+API only: it can't be combined with `@usableFromInline`, an internal or `package` declaration marked with it can't be
+called from `@inlinable` code, and on helpers already out of line it changed nothing.
+
+Most small code needs no mark at all. SwiftPM's release builds are whole-module and use the compiler's default
+cross-module optimization, which carries small public and `@usableFromInline` bodies, small getters, and the synthesized
+`==` of public enums to clients unmarked (`BitOrder`'s, called 14 times in a hot loop). Without it (the driver's
+`-disable-cmo`) the `Bits` rows took +267%. A mark matters for what that doesn't carry: generics and large bodies. The
+other build-level settings were rejected: full LTO (Bytes' rows +50–200%, `__text` +7–9%), one LLVM module per Swift
+module (`-num-threads 0`: LLVM then inlined Brotli's `decodeCommands` and `decodeCommandsFast` into `run`, +8% on Brotli
+decode), and the `-cross-module-optimization` flag (it breaks linking swift-argument-parser's conformance descriptor in
+package-benchmark's tool; on library targets alone it matched the CRC-32 wrappers' gain, 64-byte checksums −14%). A hot callee that must stay out of line says `@inline(never)`; the file it is in is not a
+promise.
+
+`CRC32`'s thin wrappers show the other side: `@inlinable` wrappers over an `@usableFromInline` `_update` gave CRC-32 of
+64 bytes (×16 K) 13.0% fewer instructions (7.5% less time, interleaved), by removing the call.
+<!-- src: LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" "`@export` and cross-module optimization" bullets 1–5; AGENTS.md "Swift style"; Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra" (`__text` sizes; LEB128 rows); Writeups/Perf-Pass-Plan-2026-12-05.md "Progress" phase 6; BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" row "CRC-32 64 B (×16 K)" (−13.0% instructions, −7.5% interleaved time); Bytes/Sources/Bytes/CRC32.swift (the wrappers `@inlinable`, `_update` `@usableFromInline`) -->
 
 #### When not to
 
@@ -6201,6 +6278,10 @@ back into `cset`/`tbnz` branches. Only the candidate that misses is worth fetchi
 for itself (its table misses on large inputs), and fetching the short one ahead too cost 1.5 to 2% instructions for nothing.
 Dickens at level 3 went from +3% to −1% against libzstd.<!-- src: BytesCompression/Benchmarks/RESULTS-zstd-encoder.md "How it got there (each step measured in the harness, frames unchanged)" steps 5 and 6; LESSONS.md "Matching libzstd 1.6.0's encoder cycle for cycle (2026-11-25)" bullets 5 and 13 -->
 
+The same rewriting turns up where a branch on data is not just slow but a leak. In constant-time code, a borrow written
+with overflow flags can become a secret-dependent branch in a loop that keeps only the borrow: the P-384 case is in
+[the elliptic-curve section](#elliptic-curves-p-256-and-p-384).
+
 #### Measure branchy code on varied input
 
 A branch predictor can memorize a small input. Compressing one 4–64 KB body over and over lets the M1's predictor learn
@@ -6417,6 +6498,13 @@ The same rows, with DEFLATE's decode and encode beside them, as bars:
   stored back once, it made decoding 20–42% faster on every input, 1.6 KB streams the most.<!-- src: AGENTS.md "Hot decode loops keep their state in locals" -->
 - **Decoder fast loop.** A fast loop runs while 128 bytes of input remain, split from the careful loop: Brotli's decode got
   10–30% faster ([section 5](#5-inlining-and-specialization)).
+- **A streaming window's slide frees as much as it copies.** The streaming decoder keeps the history it may be asked to
+  copy from in a window and, when the window fills, slides the history to the front. Freeing a fixed 256 KiB each time
+  copied the whole history for it: with the encoder's default 4 MiB window, 4 MiB per 256 KiB of output, 17% more
+  instructions than the one-shot decode. The room freed is as large as the history kept (at least 256 KiB, at most 16
+  MiB), so each slide copies no more than the output it makes room for and the window grows geometrically, at the cost of
+  up to twice the window in memory, touched only as far as the stream writes. Streaming decodes at 64 KB: q5 samba (20.6
+  MB) −11.8% instructions (−14% time, interleaved), q5 dickens −4.5% (−6%), q11 xml and dickens −5.7 to −6.5%.<!-- src: BytesCompression/Sources/BytesCompression/BrotliDecoder.swift (the slide's `room`, its doc comment: 17%, up to twice the window, 16 MiB; `area` read as 256 KiB from the same comment's "fixed 256 KiB"); BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" rows "Brotli decode q5 samba / q5 dickens / q11 xml, dickens, streaming 64 KB" -->
 - **The adaptive tag filter.** Google's newer hashers keep 8 more bits of each bucket entry's hash (a *tag*) and compare 16
   tags at once, loading only entries whose tag matches. On x-ray this is 35% faster. On text it is 17–30% slower: most
   candidates match there, so the tags are one more load and a branchy loop in front of loads the plain scan issues anyway,
@@ -6489,6 +6577,10 @@ Huffman tables chosen by a measured rule. libzstd's own cost model picked double
 they cost 6%; the rule used here (literals compressing below 10/16, at least 8 KB of them) gave dickens −8% and moved
 nothing else by more than 0.1%. Prefetching each match's source (as libzstd does on AArch64) added 0.7% instructions and
 no speed in an interleaved comparison, so it was removed. (The encoder, below, found libzstd's prefetches worth keeping.)<!-- src: Bytes/Benchmarks/RESULTS.md "Zstandard decoding ... How it got there" and "Kept out" tables -->
+
+Corrupt input is bounded too: a one-shot block's output may not pass the 128 KiB block maximum plus the wild copies'
+overrun, and reaching that bound is reported as corrupt (without it a 37-byte frame wrote 4 MiB), and a content size the
+input can't expand to is refused as input that ended ([section 2](#a-guard-that-can-wrap)).<!-- src: LESSONS.md "A benchmark pass on the M3 Ultra …" "Bounds that wrapped" bullet 4; Writeups/Perf-Pass-Plan-2026-12-05.md "Findings" D1-1, D1-3; BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" "What changed here" (`HostileSizeTests`) -->
 
 #### Zstandard encoding
 
@@ -6897,11 +6989,11 @@ The block-format decoders side by side, from the numbers above (M3 Ultra, baseli
 #### Hashes and checksums as codec parts
 
 XXH64's one-shot form (no streaming state) took 16,384 64-byte inputs from 3.79 to 2.44 M instructions (−35.5%).<!-- src: Bytes/Benchmarks/RESULTS.md "Cleanup and improvements" XXH64 row -->
-CRC-32 runs at 72 GB/s with `pmull` folding and 8.7 GB/s braided in software; Adler-32 at 101 GB/s with `udot` (1 MB), 58 GB/s
+CRC-32 runs at 72 GB/s with `pmull` folding (eight accumulators; 85 GB/s with twelve in the 2026-11-29 probe) and 8.7 GB/s braided in software; Adler-32 at 101 GB/s with `udot` (1 MB; 106 in that probe), 58 GB/s
 in the first version on the M1 Max ([section 4](#4-write-simd-by-hand-and-reach-instructions-swift-cannot-name)). CRC-32's fold
 later went from 8 accumulators to 12, folding 192 bytes a step as libdeflate's does: 1 MB from 18.17 to 16.04 and 16.33 µs
 (−11%, level with libdeflate's 16.0–16.3 µs; M1 Max, 2026-11-27), where the earlier estimate had been that more accumulators
-could not help, because eight already ran at 90% of the vector bound. A pipe-bound estimate is not a reason to skip the measurement.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …CRC-32 with 12 lanes (M1 Max)" ("CRC-32's fold has 12 accumulators, folding 192 bytes a step … 1 MB 18.17 → 16.04 and 16.33 µs (−11%, level with libdeflate's 16.0–16.3)"); LESSONS.md "Patterns from registers…" bullet ""More accumulators can't help" was wrong for CRC-32's fold: eight ran at 90% of the vector bound and twelve at about 98% (−11%, libdeflate's count)" --><!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "CRC-32 checksum(_:), 256 KB" 465,407 ns and "CRC-32 tables, 256 KB" 3,846,143 ns, each 32 MiB (72.1 and 8.72 GB/s); Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2 GB/s); OPTIMIZATION-old.md CRC-32; Bytes/Benchmarks/RESULTS.md Adler-32 with UDOT (58 GB/s, M1 Max) -->
+could not help, because eight already ran at 90% of the vector bound. A pipe-bound estimate is not a reason to skip the measurement.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …CRC-32 with 12 lanes (M1 Max)" ("CRC-32's fold has 12 accumulators, folding 192 bytes a step … 1 MB 18.17 → 16.04 and 16.33 µs (−11%, level with libdeflate's 16.0–16.3)"); LESSONS.md "Patterns from registers…" bullet ""More accumulators can't help" was wrong for CRC-32's fold: eight ran at 90% of the vector bound and twelve at about 98% (−11%, libdeflate's count)" --><!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "CRC-32 checksum(_:), 256 KB" 465,407 ns and "CRC-32 tables, 256 KB" 3,846,143 ns, each 32 MiB (72.1 and 8.72 GB/s); Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (CRC32 1 MB 85.6, Adler32 1 MB 106.3 GB/s); OPTIMIZATION-old.md CRC-32; Bytes/Benchmarks/RESULTS.md Adler-32 with UDOT (58 GB/s, M1 Max) -->
 
 #### Matching Apple's bytes exactly
 
@@ -6976,6 +7068,13 @@ flowchart LR
   anything is decrypted. During the call, a forged message's decryption may be in the buffer, which the documentation
   says. Result: AES-128-GCM open of 1 KB × 1,024 went from 4.64 to 4.10 M instructions (−11.7%), 16 KB × 64 from 3.46 to
   3.03 M (−12.5%; CryptoKit 3.67 M), and TLS open of 4 MB from 14 to 12 M (−14%).<!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup" "AES-GCM open in one pass"; AGENTS.md "A stitched decrypt-and-authenticate must restore the buffer on a bad tag" -->
+- **Partial blocks without byte loops.** A message's last 1 to 15 bytes (AES-GCM, AES-CTR, ChaCha20) are one padded load
+  and at most four stores, and GHASH is fed from registers; GCM's tail counters are lane adds. In BytesCompression's
+  rows of 16 K messages, AES-128-GCM seal of 64 bytes (×16 K) runs 14.3% fewer instructions and of 1,500 bytes 6.2% fewer;
+  in CryptoComparison's table, one message per call, 16–64 bytes and a 1,373-byte tail run −4 to −10%, 0 and 1,350 bytes
+  −2 to −4%, and CTR, ChaCha20-Poly1305, hashes within ±0.3%. The padded load's loads overlap and stay within the
+  message, and guard-page tests (`GuardPageTests`) hold them to that at every length (see [the elliptic-curve
+  section](#elliptic-curves-p-256-and-p-384)). The AES key schedule's SubWord is on `aese`.<!-- src: CryptoComparison/RESULTS.md "2026-12-05: the M3 Ultra benchmark pass" ("BytesCrypto's changes" paragraph and the instruction table rows); BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" table row "AES-128-GCM seal 64 B (×16 K) / 1,500 B" -14.3% / -6.2%; Bytes/Sources/BytesCrypto/AESGCM.swift, AES.swift -->
 
 Sealing 1 MB as messages of various sizes (`m3-final`, p50), Bytes' AES-128-GCM against CryptoKit (CryptoKit's hand-written
 assembly keeps 6% for one large message, and its per-call setup and allocation dominate below 16 KB):
@@ -7089,6 +7188,20 @@ What the work taught:<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log
   that every conditional branch tests a loop counter, a public index, or the stack guard. (Since 2026-11-28 the ladder
   uses signed 5-bit windows, five doublings and one addition over 16 entries, and the generator a comb:
   [CRYPTO-OPTIMIZATION.md §4](CRYPTO-OPTIMIZATION.md#4-constant-time-in-practice).)<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Constant time"; Bytes/Sources/BytesCrypto/ECCurve.swift header -->
+- **A rewrite for speed can put a branch on a secret, and only the machine code shows it.** P-384's borrow chain written
+  with two `subtractingReportingOverflow`s became one `sbcs` per limb where the differences are used, and every P-384
+  operation ran 15–17% fewer instructions (verify −17.1%, ECDH −14.8%; squares made from copies, not zeroed arrays, are
+  part of it). But in a loop that keeps only the borrow, `Residue.init(canonicalWords:)`, which sees RFC 6979's nonce
+  candidates and imported keys, LLVM turned the borrow into a limb-by-limb comparison with an early exit on `b.lo`. A
+  borrow taken through a `UInt128`'s bit 127 still left one on P-384's order (its top three limbs are all ones); bit 64
+  (`>> 64 & 1`) left none. `CryptoComparison/codegen-check`'s `nobranch PATTERN KINDS` asserts it. Over-reads are the
+  other thing a test can miss: a padded load that read past the message and masked the extra gave correct results and
+  died only in a test that puts the buffer against a `PROT_NONE` guard page on either side (`GuardPageTests`), which a
+  guard band inside an array can't do. P-384 is the fastest implementation measured, 0.64–0.75 of the best other
+  (CryptoKit or BoringSSL) for key generation, ECDH, signing, and verification.<!-- src: LESSONS.md "A benchmark pass on the M3 Ultra …" "Constant time" paragraph; CryptoComparison/RESULTS.md "2026-12-05: the M3 Ultra benchmark pass" (every P-384 operation −15 to −17%; "Where Bytes stands" 0.64–0.75); Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra" table (ECDSA sign P-384 −16.6%) and BytesCompression/RESULTS.md table rows "ECDSA verify / ECDH P-384 −17.1% / −14.8%"; Writeups/Perf-Pass-Plan-2026-12-05.md "Reviews of the changes" BytesCrypto -->
+- **RFC 6979's nonce generation is specialized per hash**, which took P-256 signing from a SHA-256 digest from 233 K to
+  209 K instructions (−10.3%).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra" table row "ECDSA sign P-256, RFC 6979 from a SHA-256 digest" 233 K → 209 K -->
+
 
 #### RSA verification, X.509, scrypt
 
@@ -7103,7 +7216,9 @@ What the work taught:<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log
 - **scrypt** (RFC 7914): 1.50–1.53x OpenSSL's speed (17.0 ms against 25.6 for N = 2¹⁴, r = 8). Salsa20/8 is scalar
   ([section 7](#7-branches-and-data-dependent-work)). The time per Salsa20/8 grows from 29 ns (N ≤ 2¹⁴) to 35–36 ns at 2¹⁶ and above, because ROMix's second
   loop reads V[j] at a data-dependent j. One DRAM and TLB miss per BlockMix is exposed and cannot be prefetched, since j
-  is known only when the previous BlockMix ends.<!-- src: Bytes/Benchmarks/RESULTS-scrypt-x509.md "Against OpenSSL" -->
+  is known only when the previous BlockMix ends. The table is not zeroed before ROMix fills it (every entry is written
+  before it is read), which left the instruction count within ±0.3%. Bytes' scrypt takes 0.67–0.73 of the best other
+  implementation's time; that is its standing in the comparison, not an effect of leaving the table unzeroed.<!-- src: Bytes/Benchmarks/RESULTS-scrypt-x509.md "Against OpenSSL"; CryptoComparison/RESULTS.md "2026-12-05: the M3 Ultra benchmark pass" ("scrypt's table not zeroed first"; the table row "CTR, ChaCha20-Poly1305, scrypt, RSA, hashes within ±0.3%"; "scrypt 0.67–0.73"); Bytes/Sources/BytesCrypto/Scrypt.swift (the uninitialized table and its comment) -->
 
 | Row | Bytes | Reference |
 |---|---|---|
@@ -7119,13 +7234,17 @@ BytesCrypto implements TLS 1.3's key schedule and record layer (inner type and p
 limits, automatic KeyUpdate before the suite's limit, alerts), tested against RFC 8448's handshake traces and Wycheproof
 vectors. Two rules matter for performance: a sealer's `reset()` must not restart its record sequence (nonce reuse), and
 records are independent once their sequence numbers are fixed (next section).<!-- src: OPTIMIZATION-old.md "AES-GCM and TLS 1.3 in Swift" and "Pipelines"; AGENTS.md "Nonce reuse hides in reset()" -->
+The record protection holds its AEAD as two optionals, exactly one set, reached by optional chaining from `inout self`,
+not as an enum: a non-mutating call on an enum payload held in mutable storage copied the whole 560-byte enum out, then the
+payload into another copy, and the call took a third (`memcpy` of 0x230 three times a record). One copy is left, the one
+any large value takes from mutable memory into a non-mutating call.<!-- src: Bytes/Sources/BytesCrypto/AEAD.swift `KeyedAEAD` doc comment; CryptoComparison/RESULTS.md "2026-12-05: the M3 Ultra benchmark pass" ("TLS record protection's AEAD reached in place (it was copied, 560 bytes, three times a record)") -->
 
 ### 10. Parallelism
 
 #### Chunks pulled from a queue, not rounds
 
 `ParallelDeflateEncoder` and `ParallelBrotliEncoder` cut the input into chunks (256 KB; DEFLATE chunks carry 32 KB of
-history for matches, Brotli's none) and compress them on lanes, each lane a `~Copyable` encoder with its own staging
+history for matches, and each Brotli lane is primed with up to its chunk's size of it, 64 KB at least, 256 KB at most) and compress them on lanes, each lane a `~Copyable` encoder with its own staging
 buffer. The first design ran in rounds: one chunk per lane, a barrier, the round's output copied in order, repeat. A thread
 experiment showed each round's last thread starting 124–722 µs after the first. The cost was waking 24 threads, whose
 cores had dropped their clocks, every round, plus the serial copy between rounds.<!-- src: Bytes/Benchmarks/RESULTS.md "Parallel compression: a chunk scheduler instead of rounds" -->
@@ -7148,6 +7267,27 @@ copy). Whoever finishes the next chunk in order copies it to the output (under a
 checksum combined with `Adler32/CRC32.combine`, failure). A worker more than a slot ring ahead waits, delivering what is
 ready. There are lanes + max(2, lanes / 2) slots. The output does not depend on which worker took which chunk.<!-- src: Bytes/Benchmarks/RESULTS.md same; Bytes/Sources/BytesCompression/ParallelScheduler.swift -->
 
+**Waiting: spin briefly, then park.** A worker that is a slot ring ahead needs the chunk `slotCount` before its own to be
+delivered. Most waits end within a few rounds, so it spins for up to 16 rounds, delivering what is ready and calling
+`sched_yield`; past that it parks on its own semaphore until that chunk is delivered. At 32 lanes a call makes 35–60
+system calls, against 1,600–1,900 from spinning for good, nearly all `sched_yield` (up to 5,758 in one call when a chunk
+on an efficiency core held the rest), and parallel deflate's context switches at 32 lanes are 47–49, against 68–79.
+The time is the same either way: the yields were the cost of waiting, not its cause. Three details cost
+a hang or a regression each:
+
+- **One semaphore per worker, not per slot.** The workers for chunks `i` and `i + slotCount` share a slot, and the later
+  one could take the signal meant for the earlier, which then waited for a delivery only it could cause (seen only with
+  delays injected between registering and waiting). The waiting registry (`waitingFor`) lives under the lock, and each
+  registration is signalled exactly once.
+- **Wake only who waits for the delivered chunk.** Waking every parked worker on each delivery tripled a 24-lane row's
+  system calls (52 → 160).
+- **Check the stop flag before taking a chunk, never after.** A worker that took an index, then saw the flag and
+  dropped the chunk, left the worker `slotCount` later waiting for it forever.
+
+~17,000 stress runs with injected delays, and TSan, were clean afterward. The count of calls comes from
+`Tools/syscalls` (System Trace, no `sudo`), which names the calls behind package-benchmark's `.syscalls` and their
+callers.<!-- src: BytesCompression/Sources/BytesCompression/ParallelScheduler.swift (the wait: `rounds >= 16`, `parkers`, `waitingFor`, `wake`, the stop check and its comments incl. 5,758); BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" bullet "System calls" (1,600–1,900 → 35–60; context switches 68–79 → 47–49; the time didn't change); LESSONS.md "Parking workers" (52 → 160; the lost wake-up; the older hang); Writeups/Perf-Pass-Plan-2026-12-05.md "Reviews of the changes" (~17,000 stress runs, TSan); Tools/README.md `syscalls` -->
+
 Rounds against the scheduler, interleaved in one process (gzip, 24 lanes, same output; times in µs):<!-- src: Bytes/Benchmarks/RESULTS.md same table -->
 
 | Input (chunks on 24 lanes) | L1 rounds | L1 scheduler | L6 rounds | L6 scheduler |
@@ -7169,10 +7309,16 @@ Later the one-shot encoder also began cutting up to four chunks per lane, none u
 two, three, and six): dickens at level 6 on 28 and 32 lanes went from 7.3 and 6.5 ms to 6.2 and 5.5, samba from 7.1 and 6.6 to
 6.6 and 6.25, for 0.03–0.1% more output. A 32 KB floor cost Main.js (3.8 MB, 96 chunks of 40 KB) 28% more instructions at level 1
 and was reverted; the streaming path keeps one chunk per lane. On the M3 Ultra now (`Tools/probe bytes lanes`): dickens
-level 6 takes 119.9 ms on one lane, 17.0 on 8, 6.3 on 24, and 5.9 on 32; mozilla level 1, 175.4, 25.2, 9.2, and 8.5.<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (encoder paragraph); Tools/probes/results/M3-Ultra-2026-11-20/lanes.tsv (dickens 6 encode 1, 8, 24, 32: 119.9, 17.0, 6.3, 5.9; mozilla 1 encode 175.4, 25.2, 9.2, 8.5 ms) -->
+level 6 takes 122.3 ms on one lane, 17.2 on 8, 6.3 on 24, and 5.6 on 32; mozilla level 1, 178.8, 25.1, 8.9, and 7.8 (the 2026-11-20 run read 119.9, 17.0, 6.3, 5.9 and 175.4, 25.2, 9.2, 8.5: the same within noise).<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (encoder paragraph); Tools/probes/results/M3-Ultra-2026-11-29/lanes.tsv (dickens 6 encode 1, 8, 24, 32: 122.3, 17.2, 6.3, 5.6; mozilla 1 encode 178.8, 25.1, 8.9, 7.8 ms) -->
 Details that cost real bugs or time:
 
 - **Whole chunks per lane.** Equal chunks, 39 on 24 lanes, take as long as 48.<!-- src: AGENTS.md "Parallel compression: avoid rounds" -->
+- **Priming costs as much per byte as quality-1 compressing.** A Brotli lane inserts the history before its chunk into its table,
+  at about the cost of quality 1 per byte; 256 KB of it before a 32 KB chunk (a 256 KB input on 8 lanes) took twice the
+  chunk's own work, on the critical path. Capping the priming at the chunk's size made a medium input's chunks compress in
+  22–26% fewer instructions for 1–2% more output, and chunks of the full 256 KB keep the whole history. At 24 lanes:
+  quality 1 on dickens (256 KB) −20.0% instructions and −20% time, quality 5 −15.8% and −16%; quality 1 on Main.js
+  (3.8 MB) −12.7% instructions; quality 1 on samba (20.6 MB) −4.4% and −2%, quality 5 −2.8% and 0%.<!-- src: BytesCompression/Sources/BytesCompression/ParallelBrotli.swift (`historySize` and the Job's doc comment: twice the chunk's own work; 22–26% fewer instructions for 1–2% more output); BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" table rows "Parallel Brotli q1/q5 dickens, q1 Main.js, q1/q5 samba, 24 lanes" -->
 - **State reused across calls must be reset per call.** A slot still naming chunk 0 from the last call looked ready, which
   gave corrupt output or `insufficientCapacity`.<!-- src: Bytes/Benchmarks/RESULTS.md same last bullets -->
 - **Task groups beat `concurrentPerform` by up to 10%** in a harness (0–7% in benchmarks, with more spread).<!-- src: same -->
@@ -7205,8 +7351,13 @@ its own.
   the join decodes its region sequentially into the output after the bytes joined so far, so its matches see the real
   history, until it is between blocks at a later split, and the join goes on from there. A bad split costs its own region.
   Only a failed segment 0 (or no split points at all) decodes the whole stream sequentially.
-- The lanes copy each accepted segment to the output as soon as every segment before it is, while the others are still
-  decoding. (Before, the calling thread copied all 51 MB of mozilla at the end: about 1 ms of a 3.8 ms decode.)
+- Accepting is in order and under the lock; copying is not. A segment's place in the output is the sum of the sizes of
+  those accepted before it, known as it is accepted, so the worker that accepts it copies it outside the lock, at once
+  with other workers accepting and copying the segments after it into their own disjoint ranges, while the rest are still
+  decoding. (A single copier left the segments decoded last waiting for it after every decode was done: 90 µs of a
+  1.05 ms call at 24 lanes.) The segments' buffers are made uninitialized, not zeroed: zeroing one cost as much as
+  writing it again, and the decode writes every byte before anything reads it. On samba (20.6 MB) at 32 lanes the decode
+  takes 9% less time (instructions equal); the other rows are within ±3%.<!-- src: BytesCompression/Sources/BytesCompression/ParallelInflate.swift `InflateDelivery` doc comment (the 90 µs of 1.05 ms at 24 lanes) and `uninitialized(count:)`; BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" rows "Parallel inflate samba (20.6 MB), 32 lanes" (0% instructions, −9% time interleaved) and "Parallel inflate, other rows" (within ±3%) -->
 - gzip's CRC-32 and zlib's Adler-32 are computed per segment and combined.
 
 <!-- viz: opt-tech-b-inflate-speculation -->
@@ -7233,26 +7384,26 @@ The fix came from a cliff. The earlier version discarded the whole speculation w
 mozilla compressed at level 1 (stored blocks of binary data, then Huffman-coded data) one split was: a `00 00 FF FF`
 22,493 output bytes into a chunk, in the middle of a block. At 11, 22, 25, and 28–32 lanes the decode took about 56 ms
 instead of 4, 14 times slower, because at those lane counts it was the first marker after a split target. The sweep now (`Tools/probe
-bytes segments`, mozilla level 1, 1–32 lanes) finds every lane count parallel: 8.0 ms at 8 lanes, 6.1 at 11, 4.2 at 16, 3.4 at
-22, 2.9 at 24, 2.9 at 25, 2.8 at 28, and 2.7 at 32, with about 4 segments per lane. One core takes 52.7 ms, so 32 lanes are
-about 19x one core. In the suite (`m3-final`) parallel inflate is 6.6–7.0x the sequential decoder on 8 lanes, 10–17x on 24, and
+bytes segments`, mozilla level 1, 1–32 lanes) finds every lane count parallel: 7.5 ms at 8 lanes, 5.7 at 11, 4.0 at 16, 3.2 at
+22, 2.8 at 24, 2.8 at 25, 2.6 at 28, and 2.4 at 32, with about 4 segments per lane. One core takes 50.9 ms, so 32 lanes are
+about 21x one core. In the suite (`m3-final`) parallel inflate is 6.6–7.0x the sequential decoder on 8 lanes, 10–17x on 24, and
 9–18x on 32 (dickens 11.2 ms sequential, 1.59 ms on 8 lanes, 0.66 on 24, 0.63 on 32). Four segments per lane cost 1.4–1.6%
 more instructions than one (more fixed costs, but the lanes finish together). Earlier, with one segment per lane, 8 lanes
-were 5.6x faster than sequential decoding on both an M3 Ultra and an M1 Max.<!-- src: Tools/probes/results/M3-Ultra-2026-11-20/segments.tsv (mozilla level 1 lanes 1, 8, 11, 16, 22, 24, 25, 28, 32: 52.8, 8.0, 6.1, 4.2, 3.4, 2.9, 2.9, 2.8, 2.7 ms; 4 segments per lane at 1–24, 98–124 at 25–32) and lanes.tsv (mozilla level 1 decode 1 lane 52.7 ms, 32 lanes 2.6); Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE" (the cliff: 22,493 bytes into chunk 10, 55–60 ms at 11, 22, 25, 28–32 lanes) and "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Parallel inflate {dickens, samba, Main.js}: Bytes, {sequential, 8, 24, 32 lanes}, sync" (dickens 11,165,695 / 1,590,271 / 660,479 / 629,759 ns); the 1.4–1.6% and 5.6x are from RESULTS.md "Cleanup and improvements (2026-11-19)" and Writeups/M1-Max-vs-M3-Ultra.md "Parallel scaling" -->
+were 5.6x faster than sequential decoding on both an M3 Ultra and an M1 Max.<!-- src: Tools/probes/results/M3-Ultra-2026-11-29/segments.tsv (mozilla level 1 lanes 1, 8, 11, 16, 22, 24, 25, 28, 32: 50.9, 7.5, 5.7, 4.0, 3.2, 2.8, 2.8, 2.6, 2.4 ms; 4 segments per lane at 1–24, 98–124 at 25–32; 11-20: 52.8, 8.0, 6.1, 4.2, 3.4, 2.9, 2.9, 2.8, 2.7, the same segment counts; Bytes/Benchmarks/RESULTS.md "2026-11-29, M3 Ultra: probes again": decode times 0.83–0.95 of 11-20's, "5–17% faster, mostly 5–10%", not bisected) and lanes.tsv (mozilla level 1 decode 1 lane 51.0 ms, 32 lanes 2.5; 11-20: 52.7, 2.6); Bytes/Benchmarks/RESULTS.md "2026-11-20, parallel DEFLATE" (the cliff: 22,493 bytes into chunk 10, 55–60 ms at 11, 22, 25, 28–32 lanes) and "2026-11-20, M3 Ultra" (baseline m3-final): CompressionBenchmarks rows "Parallel inflate {dickens, samba, Main.js}: Bytes, {sequential, 8, 24, 32 lanes}, sync" (dickens 11,165,695 / 1,590,271 / 660,479 / 629,759 ns); the 1.4–1.6% and 5.6x are from RESULTS.md "Cleanup and improvements (2026-11-19)" and Writeups/M1-Max-vs-M3-Ultra.md "Parallel scaling" -->
 
 <!-- viz: opt-tech-b-parallel-bars -->
 | Lanes | 1 | 8 | 11 | 16 | 22 | 24 | 25 | 28 | 32 |
 |---|---|---|---|---|---|---|---|---|---|
-| Parallel inflate, mozilla level 1 (ms) | 52.8 | 8.0 | 6.1 | 4.2 | 3.4 | 2.9 | 2.9 | 2.8 | 2.7 |
-| Parallel DEFLATE level 6, dickens (ms) | 119.9 | 17.0 | | | | 6.3 | | | 5.9 |
-| Parallel DEFLATE level 1, mozilla (ms) | 175.4 | 25.2 | | | | 9.2 | | | 8.5 |
+| Parallel inflate, mozilla level 1 (ms) | 50.9 | 7.5 | 5.7 | 4.0 | 3.2 | 2.8 | 2.8 | 2.6 | 2.4 |
+| Parallel DEFLATE level 6, dickens (ms) | 122.3 | 17.2 | | | | 6.3 | | | 5.6 |
+| Parallel DEFLATE level 1, mozilla (ms) | 178.8 | 25.1 | | | | 8.9 | | | 7.8 |
 
 | TLS sealing, 4 MB per call | 1 lane | 4 lanes | 8 lanes |
 |---|---|---|---|
 | AES-128-GCM | 6.4 GB/s | 20.8 GB/s | 35.9 GB/s |
 | ChaCha20-Poly1305 | 2.3 GB/s | 7.8 GB/s | 14.6 GB/s |
 <!-- /viz -->
-<!-- src: Tools/probes/results/M3-Ultra-2026-11-20/segments.tsv (mozilla level 1) and lanes.tsv (dickens level 6 encode 119.9, 17.0, 6.3, 5.9; mozilla level 1 encode 175.4, 25.2, 9.2, 8.5 ms); the TLS rows are the table of the TLS section below (Bytes/Benchmarks/RESULTS.md baseline m3-final) -->
+<!-- src: Tools/probes/results/M3-Ultra-2026-11-29/segments.tsv (mozilla level 1) and lanes.tsv (dickens level 6 encode 122.3, 17.2, 6.3, 5.6; mozilla level 1 encode 178.8, 25.1, 8.9, 7.8 ms); the TLS rows are the table of the TLS section below (Bytes/Benchmarks/RESULTS.md baseline m3-final) -->
 
 #### Static splits and efficiency cores
 
@@ -7280,8 +7431,8 @@ Both have since changed (2026-11-20). The decoder no longer falls back for the w
 split decodes on past it, and a failed region is decoded again in place, so no lane count decodes sequentially (not
 re-measured on the M1 Max). And the rule was measured on the M3 Ultra, where
 both parallel codecs now recommend every core: 32 lanes took up to 23% less time than 24, 8% at the median, over five
-Silesia files at levels 1 and 6 (decode of mozilla level 1: 2.9 ms on 24 lanes, 2.7 on 32; encode of dickens at level 6:
-6.3 and 5.9 ms). `ParallelDeflateEncoder` and `ParallelDeflateDecoder` document `lanes` that way.<!-- src: Bytes/Benchmarks/RESULTS.md same; "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (lanes = every core; 32 lanes up to 23% less than 24, 8% at the median); Tools/probes/results/M3-Ultra-2026-11-20/segments.tsv (mozilla 1: 24 lanes 2.9 ms, 32 lanes 2.7) and lanes.tsv (dickens 6 encode 24: 6.3, 32: 5.9); Writeups/M1-Max-vs-M3-Ultra.md "M1 Max-specific optimizations explored"; Bytes/Sources/BytesCompression/ParallelInflate.swift doc comment -->
+Silesia files at levels 1 and 6 (decode of mozilla level 1: 2.8 ms on 24 lanes, 2.4 on 32; encode of dickens at level 6:
+6.3 and 5.6 ms). `ParallelDeflateEncoder` and `ParallelDeflateDecoder` document `lanes` that way.<!-- src: Bytes/Benchmarks/RESULTS.md same; "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (lanes = every core; 32 lanes up to 23% less than 24, 8% at the median); Tools/probes/results/M3-Ultra-2026-11-29/segments.tsv (mozilla 1: 24 lanes 2.8 ms, 32 lanes 2.4; 11-20: 2.9, 2.7) and lanes.tsv (dickens 6 encode 24: 6.3, 32: 5.6; 11-20: 6.3, 5.9); Writeups/M1-Max-vs-M3-Ultra.md "M1 Max-specific optimizations explored"; Bytes/Sources/BytesCompression/ParallelInflate.swift doc comment -->
 
 #### TLS records sealed in parallel
 
@@ -7338,7 +7489,7 @@ flowchart LR
     C --> D["decode the whole unit into the slot"]
     D --> E["publish in a ring: unit i at i % slots"]
     E --> F["emitter: takes units in order, checks them"]
-    F --> G["copy into pool buffers, queue full ones"]
+    F --> G["copy into pool buffers (xz, Zstandard: the decoders), queue full ones"]
     G --> H["consumer: a writer, a walker"]
 ```
 <!-- /viz -->
@@ -7355,13 +7506,25 @@ How each format's units are found, without decoding them:
 
 The design follows from what the decoders need:
 
-- **Decode a unit whole into a slot, and hand it out in order from one emitter.** LZMA and Zstandard need their window, so a unit
+- **Decode a unit whole into a slot, and hand units out in order.** LZMA and Zstandard need their window, so a unit
   cannot be decoded straight into the consumer's pool buffers, and decoding ahead needs about decoders × unit size of memory
   however it is arranged (`xz -T0` holds as much). A decoder takes a free slot, then the next unit, in that order, as
   NativeAEA's segment decoders take a buffer, then a segment ([section 11](#nativeaea-a-decode-pipeline-against-a-file-system)):
   the unit the emitter waits for always has a slot. The units in flight are consecutive, so a ring indexed by unit % slots
   needs no more checks.
 - **Find independent units without decoding, and fall back for anything irregular.**
+- **Let the decoders copy their own units out.** One emitter copying every unit was the limit for `.xz` and Zstandard
+  (0.65 ms of 1.1 ms for 32 MiB of 512 KiB frames on 32 decoders). A unit's place in the decoded stream is the sum of the
+  sizes of the units before it, so whoever publishes a unit advances a *frontier* over every decoded unit from there,
+  assigning offsets under the lock, and whoever advanced it copies from the assigned queue until it is empty; decoders
+  also take from it before each new unit, so the copies run on as many tasks as are free. The pool buffers are taken
+  strictly in block order (another order could deadlock: later blocks holding every buffer while the earlier one the
+  consumer needs first waits for one), each block counts the bytes it still waits for, and the copier that fills the
+  next one for the consumer queues it, one task at a time, looking again after each push (without that re-check a block
+  filled meanwhile was stranded). The emitter keeps what must happen in order: a failure, a frame it decodes itself, and
+  the end. bzip2's emitter still run-length decodes its blocks itself. Zstandard at 32 decoders came out 21% faster in
+  wall time, not the 40% hoped, because the rest is decode and task start-up (a version copying nothing reached only
+  −30%): measure what a removed stage would save before restructuring for it.<!-- src: BytesCompression/Sources/BytesCompressionAsync/ParallelStreamSource.swift header comment ("Copying in the decoders" — 0.65 of 1.1 ms; offsets, frontier, `assigned`, block order, `remaining`, the token and its re-check); LESSONS.md "Copying out in parallel" (−20%, not −40%; copying nothing −30%; the stranded block); BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" row "Stream source zstd 32 MiB, parallel" (−21% time interleaved) -->
 - **bzip2's false matches are cheap to make on purpose**: the symbol map after a block's header can spell the magic. A match is
   decoded where it is and accepted only where the previous block ended; the bytes of such false matches that decoders may
   decode are budgeted to a quarter of the file, and the rest is decoded in order. The budget counts what a retry read, not
@@ -7388,7 +7551,13 @@ the instruction counts firm):
 <!-- src: BytesCompression/RESULTS.md "2026-11-27: multi-unit streams decoded in parallel" first table (Benchmark (p50) | Instructions in order → parallel | Wall in order → parallel) -->
 
 The instructions are the same (parallelism moves work, it does not remove it), except bzip2's, which pays for the scan and for
-the false matches. End to end on 1 GB files, through `nunarchive -d` on an idle machine (hyperfine means; Disk writing the
+the false matches. With the decoders copying their own units, Zstandard's 32 MiB row runs 2.1% more instructions for 21%
+less wall time (M3 Ultra, interleaved), and the copies contend: 823 system calls in the full run at load 27 (143 at
+lower load, so contention grows with load), nearly all `ulock_wait2` and `ulock_wake` on the
+source's lock from `copyAssigned`, `wrote`, `publish`, and `blockBuffer` (found with `Tools/syscalls --callers`), with
+50% more involuntary context switches and 10% more CPU time. Fewer lock round trips per unit is the next step. The six
+`Allocations:Stream_*` gates use ten decoders on every Mac: each decoder's state is mallocs, and thresholds made with
+one decoder per core on a 10-core machine failed on a 32-core one (about 300 against 136).<!-- src: BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" bullets "The zstd stream source's copies contend" and "Allocation thresholds" (system calls in the full run: 130 before the decoders copied their own units, 143 after at lower load) and the table row "Stream source zstd 32 MiB, parallel" (+2.1% instructions, −21% time) --> End to end on 1 GB files, through `nunarchive -d` on an idle machine (hyperfine means; Disk writing the
 output):
 
 | Input | `nunarchive` | The tool |
@@ -8947,7 +9116,7 @@ From round 2:
   arithmetic; 13 ns, where Foundation takes 457.
 - **Vector scans are for runs of text; the grammar between them stays scalar.** Tokens, quoted strings, entity tags, and hosts moved
   to `firstByteOffset(where:)`, and an entity tag fell 76% in instructions.
-- **A public generic must be `@inlinable`, or it boxes** ([section 5](#a-public-generic-that-is-not-inlinable-runs-unspecialized)):
+- **A public generic must be `@inlinable` (or `@export(implementation)`), or it boxes** ([section 5](#a-public-generic-that-is-not-inlinable-runs-unspecialized)):
   `Accept-Encoding` negotiation went from 24 M instructions and 16,000 mallocs to 3.51 M and none.
 - **A literal that must be lowercase is an API trap**: fold both sides, or assert.
 - **Bound the storage by the answer, not by the order of arrival** (the range sweep), and **do not let one bad element discard
@@ -9027,6 +9196,18 @@ p50, and CryptoKit's ChaCha20 at 64 B from 19 to 18 ms; Bytes' array-builder row
 reads into new arrays −16%. So timed configurations do not count mallocs, and allocation gates are separate benchmarks
 (zero thresholds) run single-threaded, since the interposer traps on thread exit. Use names without spaces: thresholds
 for names with spaces break (ordo-one/package-benchmark#373).<!-- src: Bytes/Benchmarks/RESULTS.md "Benchmark coverage pass" "Other changes"; AGENTS.md "package-benchmark's malloc interposer traps on thread exit" and "Allocations:" -->
+
+#### Thresholds must not depend on the machine, and system calls get their own count
+
+An allocation threshold made on one machine can fail on another if the benchmark scales with the core count. Each
+parallel decoder's state is mallocs, and the six `Allocations:Stream_*` rows use ten decoders on every Mac, where one per core would be about 300
+mallocs on 32 cores against the 136 their thresholds came from on a 10-core machine. The parallel, stream-source, and async rows also record package-benchmark's `.syscalls` and
+`.contextSwitches`, since waiting that doesn't show in instructions shows there: the parallel encoders' `sched_yield`
+spinning makes 1,600–1,900 calls per call at 32 lanes with the time unaffected. `Tools/syscalls` (Instruments' System
+Trace, no `sudo`) names the calls and their callers, which is how the lock contention in the stream source's copies
+showed up (`ulock_wait2` and `ulock_wake` from `copyAssigned`). One more trap: package-benchmark runs every executable
+target under `Benchmarks/`, so a driver there (Bytes' `CryptoTiming`, the constant-time check's) that exits without an
+operation fails the whole run; `--skip-target` names it.<!-- src: BytesCompression/RESULTS.md "2026-12-05, M3 Ultra" bullets "Allocation thresholds" and "System calls"; Writeups/Perf-Pass-Plan-2026-12-05.md "Progress" phases 2, 3, 7; LESSONS.md "A benchmark pass on the M3 Ultra …" "Tools"; Tools/README.md `syscalls` -->
 
 #### Old and new in one run, and the references as controls
 
@@ -9138,7 +9319,7 @@ found), and 1.3 for multi-MB inputs.<!-- src: OPTIMIZATION-old.md "15." -->
 Where the chips differ beyond the clock: raw SIMD stores run at 114 GB/s against 62 on one core (1.85x; reads 78 against
 61); back-references at distances 1–7 are 1.6–1.85x slower at identical instructions (a guess: partial-width loads that
 cannot forward from recent stores; not probed); and latency-bound code keeps up (hashes 1.14–1.21, hardware CRC-32
-1.08–1.15, small-input Zstandard 0.97–1.04).<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "Where the two chips differ beyond the clock"; the M3 store rate from Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "Write: Raw SIMD store (reference), in cache (4 MB)" 36,639 ns, and the 78 GB/s read from Tools/probes/results/M3-Ultra-2026-11-20/mem-threads.tsv (1 thread 78.5) -->
+1.08–1.15, small-input Zstandard 0.97–1.04).<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "Where the two chips differ beyond the clock"; the M3 store rate from Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "Write: Raw SIMD store (reference), in cache (4 MB)" 36,639 ns, and the 78 GB/s read from Tools/probes/results/M3-Ultra-2026-11-29/mem-threads.tsv (1 thread 77.9; 78.5 on 11-20) -->
 
 **Many cores: the core count is the difference.** With the lane count following the chip (24 lanes against 8), the
 parallel codecs are 2.4x apart (geometric mean over 60 pairs), and memory-bound reads on all cores 1.9x (bandwidth ratio
@@ -9164,26 +9345,27 @@ reads 60 GB/s, two 112 GB/s, and all ten only 125 GB/s.<!-- src: Writeups/M1-Max
 
 The same rows beside the M3 Ultra; the M1 Max columns here are the first probe's, which the table above supersedes.
 **What one core of each measured** (probes; the M1 Max's cycles scaled from a calibration that read 2.82 GHz, ±15%; the
-M3 Ultra's read 4.05 GHz, its clock. "Per cycle" from eight independent chains, the M3's also from 16). The M3 Ultra's
+M3 Ultra's read 4.05 GHz, its clock (4.05 again on 2026-11-29; `Tools/cpu-probe freq` reads 3.99–4.03). "Per cycle" from eight independent chains, the M3's also from 16). The M3 Ultra's
 numbers come from `Tools/probe`, which runs the same measurements on any Apple silicon Mac so two machines compare row by
 row; its method point is that a throughput probe needs latency × width independent chains (12 for a 3-cycle instruction on
-four pipes), so it measures 8, 16, and 24:<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "What each core can do"; Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra"; Tools/probes/README.md, Tools/probes/results/M3-Ultra-2026-11-20/insn.tsv and insn-clock.tsv (clock median 4.050 GHz before, 4.056 after) -->
+four pipes), so it measures 8, 16, and 24:<!-- src: Writeups/M1-Max-vs-M3-Ultra.md "What each core can do"; Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra"; Tools/probes/README.md, Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv and insn-clock.tsv (clock median 4.050 GHz before and after; 11-20: 4.050 before, 4.056 after) and extra/cpu-probe-freq.tsv (3.987 GHz); the instruction rows are unchanged within noise except `tbl` with 4 registers and 3 registers, below -->
 
 | Instruction | M1 Max latency (cycles) | M1 Max per cycle | M3 Ultra latency | M3 Ultra per cycle (8 / 16 chains) |
 |---|---|---|---|---|
 | `add`, `eor`, `eor3`, `zip`, `uzp`, `ext`, `tbl` with 1–2 registers | 2 | 4 | 2 | 4 / 4 |
 | `udot`, `pmull`, `aese`, `mul`, `usra` | 3 | 2.7 | 3 | 2.7 / 4 |
-| `tbl` with 3 registers | 4 | 1.9 | 4.0 | 1.6 / 2.0 |
-| `tbl` with 4 registers | 4 | 1.3 | 4.9 | 1.1–1.4 (varies between runs) |
+| `tbl` with 3 registers | 4 | 1.9 | 4.0 | 1.6–2.0 / 2.0 |
+| `tbl` with 4 registers | 4 | 1.3 | 4.6–5.1 | 0.9–1.3 / 1.1–1.3 (bimodal, 1.08–1.39 between runs) |
 | `tbx` with 4 registers (chained through the index) | 8 | 1.0 | 6 | 0.8–1.0 (varies between runs) |
 | `sha256h`, `sha512h` | 5, 3 | 0.5 | 4, 2 | 0.5 / 0.5 |
-<!-- src: Writeups/M1-Max-vs-M3-Ultra.md same table (rows selected, M1 Max columns); Tools/probes/results/M3-Ultra-2026-11-20/insn.tsv (add, zip1, uzp1, ext, tbl 1 and 2 regs: 2 cycles, 4 a cycle; udot.4s, pmull, aese, mul.4s, usra: 3.01, 2.65–2.69 at 8 chains, 4.00 at 16; tbl 3 regs 3.99 cycles, 1.59 / 2.05; tbl 4 regs 4.90, 0.91 / 1.08; "tbx 4 regs via index" 6.05, 0.86 / 0.76; sha256h 4.01, sha512h 2.00, 0.50); the earlier probe in RESULTS.md "2026-11-20, M3 Ultra" read tbl 4 regs 1.35 a cycle and tbx 4 regs 0.85 / 0.95 -->
+<!-- src: Writeups/M1-Max-vs-M3-Ultra.md same table (rows selected, M1 Max columns); Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (add, zip1, uzp1, ext, tbl 1 and 2 regs: 2 cycles, 4 a cycle; udot.4s, pmull, aese, mul.4s, usra: 3.02–3.04, 2.60–2.67 at 8 chains, 3.99–4.00 at 16; tbl 3 regs 4.04 cycles, 1.99 / 1.99; tbl 4 regs 5.06, 1.01 / 1.29; "tbx 4 regs via index" 6.05, 0.87 / 0.94; sha256h 4.03, sha512h 2.00, 0.50) and extra/insn-tbl-rerun1.tsv and insn-tbl-rerun2.tsv (tbl 3 regs 4.03–4.04, 1.70–1.74 / 1.98–2.00; tbl 4 regs 4.63–5.07 cycles, 1.30–1.33 / 1.08–1.29) and insn-tbx-rerun1.tsv (tbx 4 regs via index 6.06, 1.00 / 0.96); 11-20 (insn.tsv): tbl 3 regs 3.99, 1.59 / 2.05; tbl 4 regs 4.90, 0.91 / 1.08, a bimodal row (1.08–1.39 across runs, the low mode on 11-20); "tbx 4 regs via index" 6.05, 0.86 / 0.76; the earlier probe in RESULTS.md "2026-11-20, M3 Ultra" read tbl 4 regs 1.35 a cycle and tbx 4 regs 0.85 / 0.95 -->
 
 The 2.7 per cycle is the eight-chain method's limit for a 3-cycle instruction, not the M1 Max's: with 16 chains the M3
 Ultra issues these at 4. Memory on the M1 Max: L1 3 cycles, L2 17–18 cycles, system-level cache 35–52 ns, DRAM about
-122 ns; one core reads 61 GB/s, two 115 GB/s, and all ten only 126 GB/s. On the M3 Ultra: L1 4 cycles (1.0 ns), L2 18–24
-cycles, system-level cache 25–64 ns (16–64 MB), DRAM about 127 ns; one core reads 78 GB/s from DRAM and stores 118–125, and
-reads level off at about 254 GB/s from 16 threads.<!-- src: Writeups/M1-Max-vs-M3-Ultra.md same section (M1 Max); Tools/probes/results/M3-Ultra-2026-11-20/mem-latency.tsv (L1 0.99–1.00 ns, 3.9–4.0 cycles; L2 4.41–6.03 ns, 17.9–24.4 cycles; 16, 24, 32, 48, 64 MB: 24.6, 30.7, 40.8, 54.2, 64.1 ns; 256 MB 127.0 ns), mem-bandwidth.tsv (reads 78.3 GB/s and stores 118.0 at 256 MB, stores 124.4–125.5 at 32–128 MB), mem-threads.tsv (1 thread 78.5, 16 threads 252.2, 24 254.8, 32 253.3) -->
+122 ns; one core reads 61 GB/s, two 115 GB/s, and all ten only 126 GB/s. On the M3 Ultra (2026-11-29 re-run): L1 4 cycles (1.0 ns), L2 15–36
+cycles (3.7–9.4 ns from 192 KB to 12 MB), system-level cache 23–66 ns (16–64 MB; the rows are noisy, 24 MB reading 46 ns and 32 MB 33), DRAM 121–130 ns; one core reads 130 GB/s from cache, 78 GB/s from DRAM, and stores 120 at 4 MB and 122–124 above that, and
+reads level off at about 254 GB/s from 16–20 threads.<!-- src: Writeups/M1-Max-vs-M3-Ultra.md same section (M1 Max); Tools/probes/results/M3-Ultra-2026-11-29/mem-latency.tsv (L1 1.00 ns, 3.9–4.0 cycles; L2 3.68–9.40 ns, 14.9–36.4 cycles at 192 KB–12 MB; 16, 24, 32, 48, 64 MB: 23.2, 46.3, 32.8, 44.1, 66.5 ns; 128 MB 120.7, 256 MB 127.9, 1 GB 129.5 ns), mem-bandwidth.tsv (reads 130.3 GB/s at 32 KB, 78.4 at 256 MB; stores 119.9–123.9 from 4 MB to 256 MB), mem-threads.tsv (1 thread 77.9, 16 threads 252.9, 20 254.6, 24 254.3, 32 250.6); 11-20: L2 17.9–24.4 cycles, DRAM 127.0 ns, stores 118.0–125.5, 1 thread 78.5, 16 threads 252.2, 24 254.8 -->
+The probe's `extra/` tables add instructions the first runs skipped, each from its own chains: `umaxv`, `addp`, `cmhs`, `shrn`, and `sri` take 3, 2, 2, 3, and 2 cycles and issue 4 a cycle (like `add`); `tbx` with 3 registers takes 4 cycles at 1.2 a cycle; `sha1c` 4 cycles at 0.25 a cycle (half `sha256h`'s rate); a four-register `ld4` of 64 bytes retires 0.5 a cycle against 0.72 for four plain `ld1` loads (1.39 cycles for the 64 bytes, as the `ld4` finding of the HTTP case study above reads). <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/extra/cpu-probe-insn.tsv (umaxv.16b 3.00 / 4.00, addp.16b 2.00 / 4.02, cmhs.16b 2.01 / 4.03, shrn.8b 3.01 / 4.00, sri.16b 2.04 / 3.93, tbx 3 regs 4.01 / 1.22, sha1c 4.01 / 0.25, ld4 (64 B) 2.01 / 0.50, ld1 x4 (64 B) 1.39 / 0.72) -->
 Read as cost per lookup, this core's `tbl` with one or two table registers takes one vector slot, with four about three,
 and a four-register `tbx` four, with 8 cycles of latency ([section 4](#4-write-simd-by-hand-and-reach-instructions-swift-cannot-name)).<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" paragraph after the table; AGENTS.md "Measure a core's instructions rather than assuming" -->
 
@@ -10059,6 +10241,7 @@ for (section 3 has the detail for each).
 | Noncopyable types ([SE-0390](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0390-noncopyable-structs-and-enums.md), [0427](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0427-noncopyable-generics.md)) | Shipped (Swift 5.9, 6.0), in use | Cursors, `ByteBuffer`, buffer leases | [2.2](#22-noncopyable-types-and-leases) |
 | Typed throws ([SE-0413](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0413-typed-throws.md)) | Shipped (Swift 6.0), in use | Errors that stay values | [2.3](#23-typed-throws) |
 | `@inline(always)` ([SE-0496](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0496-inline-always.md)) | Shipped (Swift 6.3), in use | A guarantee in the largest hot loops | [2.4](#24-inlinealways) |
+| `@export(implementation)` ([SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md)) | Shipped (Swift 6.3), in use | Generic code and internal stored properties of public types (535 declarations in Bytes): `__text` −8.5 to −19.5% | [Part II, 5](#exportimplementation-for-generic-code-and-what-cross-module-optimization-already-carries) |
 | `InlineArray` ([SE-0453](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0453-vector.md), [0452](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0452-integer-generic-parameters.md)) | Shipped (Swift 6.2), in use | Block views that vectorize | [2.5](#25-inlinearray) |
 | Strict memory safety ([SE-0458](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0458-strict-memory-safety.md)) | Shipped (Swift 6.2), in use | Every `unsafe` marked and explained; the audit in section 4 | [2.6](#26-strict-memory-safety) |
 | `sending`, `nonisolated(nonsending)`, `@concurrent` ([SE-0430](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0430-transferring-parameters-and-results.md), [0461](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0461-async-function-isolation.md)) | Shipped (Swift 6.0, 6.2), in use | Loops that stay on their thread | [2.7](#27-sending-nonisolatednonsending-and-concurrent) |
@@ -10067,7 +10250,7 @@ for (section 3 has the detail for each).
 | Borrow accessors ([SE-0507](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0507-borrow-accessors.md)) | Shipped (Swift 6.4), not adopted | Would end the `InlineArray` copy trap | [5](#5-available-now-and-not-yet-adopted) |
 | `Iterable` ([SE-0516](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0516-borrowing-sequence.md)), `Ref` and `MutableRef` ([SE-0519](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0519-ref-mutableref-types.md)) | Shipped (Swift 6.4), not adopted | Walkers with `Escapable` elements; cursors without boxes | [5](#5-available-now-and-not-yet-adopted) |
 | Safe `RawSpan` loads ([SE-0525](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0525-rawspan-safe-loading-api.md)), `withTemporaryAllocation` over `OutputSpan` ([SE-0524](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0524-span-temporary-allocation.md)) | Shipped (Swift 6.4), not adopted at scale | Cold header code; 7 scratch-buffer sites | [5](#5-available-now-and-not-yet-adopted) |
-| `@specialized(where:)` ([SE-0460](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md)), `@export(implementation)` ([SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md)), cancellation shields ([SE-0504](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0504-task-cancellation-shields.md)) | Shipped (Swift 6.3, 6.3, 6.4), not adopted | Probed, no sweep advised | [5](#5-available-now-and-not-yet-adopted) |
+| `@specialized(where:)` ([SE-0460](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md)), cancellation shields ([SE-0504](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0504-task-cancellation-shields.md)) | Shipped (Swift 6.3, 6.4), not adopted | Probed, no sweep advised | [5](#5-available-now-and-not-yet-adopted) |
 | Bulk update for `MutableSpan` ([SE-0558](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0558-mutablespan-bulk-updates.md)) | Accepted; implementation (swiftlang/swift#92466) merged into `main` 2026-11-22; `updateAll(copying:)` does not exist in Swift 6.4.4 | The `copyBytes` family | [3.7](#37-bulk-updates-and-searching-spans) |
 | Split continuations ([SE-0564](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0564-split-continuations.md)) | Accepted; implementation (swiftlang/swift#91981) merged into `main` 2026-11-18; in no release | SocketStream's PR toolchain | [3.9](#39-cancellation-safe-waits) |
 | Mutation in a noncopyable `deinit` ([SE-0544](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0544-mutate-or-consume-in-deinit.md)), `Disconnected` ([SE-0538](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0538-disconnected.md)) | Accepted; SE-0544 is not in Swift 6.4.4 (`self` is immutable in a `deinit`), and the survey found SE-0538 on `main` only | A heap holder to wipe secrets | [3.13](#313-smaller-gaps) |
@@ -10742,13 +10925,13 @@ applied, mostly because the survey and the owners advise measuring first.
 | `withTemporaryAllocation(of:capacity:)` over `OutputSpan`, [SE-0524](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0524-span-temporary-allocation.md) | The 7 `withUnsafeTemporaryAllocation` sites | 19–26 instructions against 23–30; no allocation call in either |
 | Safe `RawSpan.load`, `MutableRawSpan.storeBytes`, `OutputRawSpan.append(_:as:)`, [SE-0525](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0525-rawspan-safe-loading-api.md); `Span<T>(viewing: RawSpan)` | Cold header and entry code, guarded loads, typed block loops | Not the cursors (section 3.3); conform `Byte2…Byte16` to `ConvertibleFromBytes` so the stdlib loads accept them |
 | `RawSpan.subscript(unchecked:)`, `byteOffsets(of:)`, `extracting(first:/last:/droppingFirst:/droppingLast:)` | The 8 private `byte(_:)` helpers; recovering offsets of returned slices | Probed |
-| `@specialized(where …)`, [SE-0460](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md); `@export(implementation)`, [SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md) | `@specialized` for helpers on `GenericBytesReader<Mode>` that stay unspecialized across modules; `@export(implementation)` would replace `@inlinable` plus `@usableFromInline` pairs (about 1,977 `@inlinable` and 550 `@usableFromInline` lines) | The surveys advise no sweep |
+| `@specialized(where …)`, [SE-0460](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md) | `@specialized` for helpers on `GenericBytesReader<Mode>` that stay unspecialized across modules | The surveys advise no sweep |
 | `Ref` and `MutableRef`, [SE-0519](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0519-ref-mutableref-types.md) | Cursors with `inout` state without boxes | Probed |
 | `Task.immediate`, task-executor preference, `withDiscardingTaskGroup`, cancellation shields ([SE-0504](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0504-task-cancellation-shields.md)) | `ParallelCodecs` worker 0 (changes the executor: measure); a dedicated writers' executor in Disk | Probed |
 | `Builtin.int_aarch64_*` through `SIMD16<UInt8>._storage._value` | Replace `CBytesCrypto`, `CBytesCRC`, and `CBytesNEON`'s intrinsic wrappers | Experimental `BuiltinModule` is already enabled; verify identical object code per kernel first |
 | `System`: `Stat`, `FileMode`, `FileFlags`, `UserID`, `GroupID`, typed `Errno` (SDK 27.3) | Disk's metadata types and read-only `fstat` paths | Read from the SDK interface only |
 | `UTF8Span` (`isKnownASCII`, `String(copying:)`) | HTTP request targets and `Content-Disposition` filenames | Read from the SDK interface only |
-<!-- src: Writeups/Library-Survey-2026-11-23.md "Available now" table (rows condensed; tags "verified on 6.4.4", "verified (probe)", "interface" as the survey gives them); SE-0507, 0516, 0519, 0524, 0525, 0460, 0497, 0504 statuses read from the proposal headers 2026-11-27; grep for `borrow {` in Bytes and BytesCompression sources finds none; the Units "RelaxedCounters (done)" from Bytes-Survey-2026-11-24.md "Status" -->
+<!-- src: Writeups/Library-Survey-2026-11-23.md "Available now" table (rows condensed; tags "verified on 6.4.4", "verified (probe)", "interface" as the survey gives them); SE-0507, 0516, 0519, 0524, 0525, 0460, 0497, 0504 statuses read from the proposal headers 2026-11-27; grep for `borrow {` in Bytes and BytesCompression sources finds none; the Units "RelaxedCounters (done)" from Bytes-Survey-2026-11-24.md "Status"; `@export(implementation)` row dropped here: adopted (Writeups/Perf-Pass-Plan-2026-12-05.md "Progress" phase 6; AGENTS.md "Swift style") -->
 
 **The watch list, and what each landing retires.** In the order the survey records them:
 
@@ -10834,7 +11017,8 @@ names only what a proposal is about. The repository's own long-form records are 
   how Bytes' optimized, portable, and no-C builds are selected.
 - [SE-0460 Explicit specialization](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0460-specialized.md) and
   [SE-0497 Controlling function definition visibility in clients](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md):
-  `@specialized(where:)` and `@export(implementation)`, available and not yet adopted ([Part IV](#5-available-now-and-not-yet-adopted)).
+  `@specialized(where:)`, available and not yet adopted ([Part IV](#5-available-now-and-not-yet-adopted)), and
+  `@export(implementation)`, adopted for generic code and internal stored properties (Part II, ["Inlining and specialization"](#5-inlining-and-specialization)).
 <!-- src: titles checked against the raw proposal headers (0413 "Typed throws", 0496 "`@inline(always)` attribute", 0450 "Package traits"); also as used in Bytes/OPTIMIZATION.md (old) §14; 0460 "Explicit Specialization" and 0497 "Controlling function definition visibility in clients" read from the raw files' first lines on 2026-11-27 (both Implemented, Swift 6.3) -->
 
 ### 3. Swift Evolution: concurrency
@@ -11080,7 +11264,8 @@ the processor and compiler terms the parts use. Those are explained at length in
   by carry-less folding, or with `crc32x`.
 - **`crc32x`, `crc32b`**: ARM64 instructions that compute the CRC-32 (IEEE) of 8 or 1 bytes.
 - **Critical path**: the longest dependency chain in a loop; sets its minimum time per iteration.
-- **Cross-module optimization**: inlining and specializing code from another module, which `@inlinable` makes possible.
+- **Cross-module optimization**: inlining and specializing code from another module, which `@inlinable`,
+  `@export(implementation)` (for generic code), and the compiler's default cross-module optimization of small bodies make possible.
   Inlining decisions depend on a module's contents, so moving code between modules changed instruction counts even when
   it stayed inlined (Part II, ["Inlining and specialization"](#5-inlining-and-specialization)).
 - **Cursor**: a small value that remembers a position in a span and reads or writes fields in order (`BytesReader`,

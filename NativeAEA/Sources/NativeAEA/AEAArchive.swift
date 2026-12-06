@@ -31,7 +31,8 @@ public final class AEAArchive: Sendable {
     public let isEncrypted: Bool
     /// The archive file, open for reading (Disk's `InputFile`).
     let file: InputFile
-    /// The largest compressed segment, for sizing read buffers.
+    /// The largest compressed segment's stored size (segments stored as they are left out: they're read into their output
+    /// buffers), for sizing read buffers; 0 if every segment is stored.
     public let largestCompressedSegment: Int
 
     /// The profile of the archive at `path`, read from its first bytes without any key: what it will need to open
@@ -179,7 +180,8 @@ public final class AEAArchive: Sendable {
                     checksums.append(copying: checksum)
                     segmentMACs.append(copying: macs.extracting((index * 32)..<(index * 32 + 32)))
                     segmentKeys.append(AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_SK", index: UInt32(index))))
-                    largest = max(largest, compressed)
+                    // Read buffers hold compressed segments only: a stored one (its sizes equal) goes to its output.
+                    if compressed != raw { largest = max(largest, compressed) }
                     offset += compressed
                     rawOffset += raw
                 }

@@ -37,6 +37,13 @@ final class Gate: Sendable {
     }
 }
 
+/// The blocks a ``MemoryStage`` verified, in the order it verified them.
+final class BlockOrder: Sendable {
+    let blocks = Mutex<[Int]>([])
+
+    func record(_ index: Int) { blocks.withLock { $0.append(index) } }
+}
+
 /// A stream held in memory: its blocks described up front (an indexed stream), or read as a file; with the reading
 /// stage's hooks, AEA's shape (its bytes mapped, masked as encryption would, and checked after decoding).
 struct MemoryStage: IndexedBlockStage, BlockReadingStage {
@@ -57,6 +64,8 @@ struct MemoryStage: IndexedBlockStage, BlockReadingStage {
     var mask: UInt8?
     /// What the blocks decode to, checked by `verify`.
     var expected: [UInt8]?
+    /// Where `verify` records each block it sees, in the order it sees them.
+    var order: BlockOrder?
 
     init(bytes: [UInt8], blocks: [BlockJob], failingOffset: Int = -1, mapped: Bool = false, mask: UInt8? = nil, expected: [UInt8]? = nil) {
         let stored = mask.map { mask in bytes.map { $0 ^ mask } } ?? bytes
@@ -103,6 +112,7 @@ struct MemoryStage: IndexedBlockStage, BlockReadingStage {
     }
 
     func verify(_ job: BlockJob, raw: RawSpan) throws(TestFailure) {
+        order?.record(job.index)
         if held.contains(job.index) { gate?.wait() }
         if let delay = failing[job.index] {
             usleep(delay)

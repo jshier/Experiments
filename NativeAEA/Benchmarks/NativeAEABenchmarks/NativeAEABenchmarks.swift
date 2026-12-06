@@ -281,9 +281,10 @@ let benchmarks: @Sendable () -> Void = {
         // them all (2.2 s per synthetic tree, 13 s per Xcode tree), outside the measurement.
         // "progress": the same extraction counting into an `ExtractionProgress` (one relaxed add per entry and per
         // piece), against "archived" without it.
-        for (mode, counted) in DiskCompressionMode.allCases.map({ ($0, false) }) + [(.archived, true)] {
+        let modes: [DiskCompressionMode] = [.archived, .compressed(.lzfse), .none]
+        for (mode, counted) in modes.map({ ($0, false) }) + [(.archived, true)] {
             Benchmark(
-                "Extract: \(name): \(mode)\(counted ? ": progress" : "")",
+                "Extract: \(name): \(mode.rawValue)\(counted ? ": progress" : "")",
                 configuration: .init(
                     metrics: threadedMetrics,
                     warmupIterations: 0,

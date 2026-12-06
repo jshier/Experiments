@@ -227,4 +227,65 @@ import Testing
         let x = FieldElement(low: rng.next(), high: rng.next())
         #expect(AESGCM.multiply(x, one) == x && FieldElement.multiplyPortably(one, x) == x)
     }
+
+    /// Every tail length (0–15 after 0–10 whole blocks, and on around 256), sealed and opened in place inside a larger
+    /// buffer: CryptoKit's ciphertext and tag, and no byte written before or after the message (the partial block's
+    /// padded load and its at most four stores, which must stop at its end). Every key size, AAD of 0, 5, 13, and 17
+    /// bytes. (Over-reads: `GuardPageTests`.)
+    @Test(arguments: [16, 24, 32])
+    func tailsInPlaceMatchCryptoKit(keyLength: Int) throws {
+        var rng = SplitMix64(seed: 0x7A11 &+ UInt64(keyLength))
+        let key = rng.bytes(keyLength)
+        let aead = AESGCM(key: key.span.bytes)
+        try checkAEADTailsInPlace(aead, lengths: Array(0...160) + Array(240...272), rng: &rng) { plaintext, nonce, aad in
+            let sealed = try CryptoKit.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad)
+            return (Array(sealed.ciphertext), Array(sealed.tag))
+        }
+    }
+}
+
+/// Seals each length of message with `aead` in place at offset 16 of a buffer with guard bytes on each side, against
+/// `reference`'s ciphertext and tag, then opens it back in place after a forged tag fails: the guard bytes must be
+/// untouched throughout.
+func checkAEADTailsInPlace<A: AEAD>(
+    _ aead: A, lengths: [Int], rng: inout SplitMix64, reference: ([UInt8], [UInt8], [UInt8]) throws -> ([UInt8], [UInt8])
+) throws {
+    for length in lengths {
+        for aadLength in [0, 5, 13, 17] {
+            let nonce = rng.bytes(12), aad = rng.bytes(aadLength), plaintext = rng.bytes(length)
+            let (ciphertext, tag) = try reference(plaintext, nonce, aad)
+            let guardByte = UInt8(truncatingIfNeeded: length &* 31 &+ 7)
+            var buffer = [UInt8](repeating: guardByte, count: 16) + plaintext + [UInt8](repeating: guardByte, count: 32)
+            let ours: InlineArray<16, UInt8>
+            do {
+                var span = buffer.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                var message = raw._mutatingExtracting(16..<(16 + length))
+                ours = aead.seal(&message, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
+            }
+            #expect(Array(buffer[16..<(16 + length)]) == ciphertext, "\(length) bytes, \(aadLength) of AAD")
+            #expect(ours.array == tag, "\(length) bytes, \(aadLength) of AAD: tag")
+            let unchanged = buffer.prefix(16).allSatisfy { $0 == guardByte } && buffer.suffix(32).allSatisfy { $0 == guardByte }
+            #expect(unchanged, "\(length) bytes, \(aadLength) of AAD: sealing wrote outside the message")
+
+            var forged = tag
+            forged[length % 16] ^= 0x40
+            for (candidate, matches) in [(forged, false), (tag, true)] {
+                var span = buffer.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                var message = raw._mutatingExtracting(16..<(16 + length))
+                let opened: Bool
+                do throws(BytesError) {
+                    try aead.open(&message, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: candidate.span.bytes)
+                    opened = true
+                } catch {
+                    opened = false
+                }
+                #expect(opened == matches, "\(length) bytes, \(aadLength) of AAD")
+            }
+            #expect(Array(buffer[16..<(16 + length)]) == plaintext, "\(length) bytes, \(aadLength) of AAD: opened")
+            let stillUnchanged = buffer.prefix(16).allSatisfy { $0 == guardByte } && buffer.suffix(32).allSatisfy { $0 == guardByte }
+            #expect(stillUnchanged, "\(length) bytes, \(aadLength) of AAD: opening wrote outside the message")
+        }
+    }
 }

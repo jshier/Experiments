@@ -7,6 +7,171 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-05 (later still): choosing how extracted files are stored
+
+`--disk-compression` (and `ArchiveOptions.diskCompression`, the app's Settings picker) now takes a codec as well as
+`archived` and `none`: every file APFS-compressed with it where that saves space (`aa extract`'s rules), whatever the
+archive asks. Every codec `decmpfs` reads is in BytesCompression, in Swift: LZBITMAP, LZFSE, LZVN, and zlib, now also
+in its resource-fork form (type 4, Disk/RESULTS.md: the first probe's layout lacked the resource map), at levels 1–9.
+
+**First, quickly** (10 s): BytesCompression's encoders on a 1/16 sample of Xcode's files (8,000 files, 692 MB), every
+64 KiB chunk alone, `aa extract`'s rules, 4 KiB blocks allocated, CPU summed over 24 threads
+(`~/Scratch/apfs-codecs.noindex/eval`):
+
+| Setting | Saved | Encode CPU | Encode per core | Decode per core |
+|---|---:|---:|---:|---:|
+| LZBITMAP | 67.0% | 1.64 s | 423 MB/s | 4,535 MB/s |
+| zlib 1 | 68.7% | 2.21 s | 314 MB/s | 1,106 MB/s |
+| LZFSE | 70.2% | 3.07 s | 225 MB/s | 1,718 MB/s |
+| zlib 3 | 70.1% | 3.71 s | 186 MB/s | 1,050 MB/s |
+| zlib 5 | 70.9% | 4.31 s | 160 MB/s | 1,084 MB/s |
+| zlib 6 | 71.1% | 4.94 s | 140 MB/s | 1,089 MB/s |
+| zlib 9 | 71.3% | 11.45 s | 60 MB/s | 1,096 MB/s |
+| LZVN | 63.6% | 4.79 s | 144 MB/s | 1,820 MB/s |
+
+LZVN is beaten on both counts (by LZFSE); zlib 2–4 by LZFSE; 7–9 save 0.1–0.2 points more than 6 for 1.2–2.3x its CPU.
+
+**Then Xcode, whole** (interleaved, 2 rounds each, means; space by `du`, then every file read back once through
+`decmpfs`, 24 readers; `e2e.sh`):
+
+| Xcode 27.3 beta 2 `.aea` | Extract | CPU | Space | Read back |
+|---|---:|---:|---:|---:|
+| `none` | 5.03 s | 53.9 + 18.2 s | 10.73 GB | 2.5 s |
+| `lzbitmap` (what `archived` writes for this archive) | 7.39 s | 79.8 + 26.8 s | 4.22 GB | 3.2 s |
+| `zlib1` | 7.33 s | 88.9 + 26.5 s | 4.10 GB | 5.1 s |
+| `lzfse` | 7.60 s | 101.4 + 26.2 s | 3.94 GB | 3.7 s |
+| `zlib` (6) | 8.50 s | 131.6 + 26.0 s | 3.86 GB | 5.2 s |
+| `zlib9` | 11.54 s | 220.3 + 25.7 s | 3.86 GB | 5.1 s |
+| `lzvn` | 8.50 s | 124.3 + 28.6 s | 4.25 GB | 3.8 s |
+
+| Xcode 27.2 RC `.xip` | Extract | CPU | Space | Read back |
+|---|---:|---:|---:|---:|
+| `archived` (`xip --expand`'s LZVN forks over 16 KiB) | 9.57 s | 109.3 + 29.1 s | 4.04 GB | 3.4 s |
+| `none` | 7.36 s | 44.9 + 27.2 s | 9.75 GB | 3.0 s |
+| `lzbitmap` | 9.30 s | 69.5 + 34.0 s | 3.90 GB | 3.5 s |
+| `lzfse` | 9.81 s | 89.5 + 34.2 s | 3.64 GB | 3.8 s |
+| `zlib` (6) | 10.68 s | 117.8 + 34.0 s | 3.59 GB | 4.8 s |
+
+**The choices** (`DiskCompressionMode.choices`, fastest to smallest): `none`, `lzbitmap`, `lzfse`, `zlib`. On 24 cores
+the extraction is bound by the file system, so LZFSE's extra CPU costs 0.2–0.5 s for 0.26–0.28 GB; zlib 6 saves
+another 0.05–0.08 GB for 0.9 s and reads back 40% slower than LZFSE. Left out: zlib 9 (3 s more for nothing), zlib 1
+(LZBITMAP's time, LZFSE's read-back is faster and its files smaller), LZVN (dominated); all still accepted by name. On
+fewer cores the CPU column decides more of the time (zlib 6 takes 1.65x LZBITMAP's). The `.xip` also extracts faster
+and smaller with `lzbitmap` than as the archive asks (9.30 against 9.57 s, 3.90 against 4.04 GB).
+
+The setting covers Apple's archives (`.aea`, `.aar`, `.xip`); ZIP, 7z, and the Mac encodings write plain files.
+
+## 2026-12-05 (later): faster than xaea everywhere; lanes, the tail, MAC-only verification
+
+An adversarial review of the decode and write sides for idle cores, then fixes (Disk/RESULTS.md has the write side's).
+Idle machine, interleaved, order rotated, medians of 5 rounds (extraction rows: the final 3-round run with the file
+system width at 5), CPU as user + system, peak footprint; `~/Scratch/xaea.noindex/bench.sh`. "Before" is the build at
+the start of the pass (the section below).
+
+| Xcode 27.3 beta 2 `.aea` | xaea | Before | Now | Now against xaea |
+|---|---|---|---|---|
+| Extract, APFS-compressed | 9.87 s, 81.9 + 39.9 s, 4.02 GB | 7.97 s, 80.5 + 33.8 s | **7.50 s**, 79.5 + 26.8 s, 1.44 GB | 24% faster |
+| Extract, plain | 5.21 s, 57.2 + 21.6 s, 4.45 GB | 5.30 s, 54.3 + 20.9 s | **5.03 s**, 54.0 + 18.1 s, 1.55 GB | 3% faster |
+| Extract, quarantined (the archive carries `com.apple.quarantine`) | doesn't write it | 9.22 s, 80.5 + 40.8 s | **8.50 s**, 79.4 + 31.9 s | |
+| Verify, MACs and checksums (`inspect --verify`, `-t`) | 2.71 s, 0.78 GB | 2.04 s, 1.94 GB | **1.87 s**, 56.8 s, 2.99 GB | 31% faster |
+| … nothing written (`extract --dry-run`) | 2.10 s, 2.38 GB | | 1.87 s | 11% faster |
+| MACs only (`inspect --verify --no-checksums`, `--authenticate`) | 0.17 s, 4 MB | (no such mode) | **0.05 s**, 0.8 s CPU, 68 MB | 3.4x |
+| List (`-l`) | | 2.04 s | **1.88 s** | |
+| Decrypt to a file (`-o`) | | 2.22 s | **2.00 s** | |
+| `.xip` verify (Xcode 27.2 RC) | can't read it | 1.63 s | **1.59 s** | |
+
+xaea's `cat` (one member to stdout) has no counterpart here. Every extraction's manifest (every attribute, data
+hashes) is byte-identical to the build before the pass: the quarantined `.aea` (167,542 lines) and the `.xip`.
+
+**What changed, decode side**
+
+- **The tail is claimed largest-stored-first.** The last `decoders + extraBuffers` segments (nothing after them can use
+  a freed decoder) decode in order of stored size, longest first, so the run doesn't end on one long segment with 31
+  cores idle. Verify 2.04 → 1.87 s with the next two.
+- **Readers get a deeper window and a budget by memory**: `4 × decodeThreads` extra buffers when nothing holds buffers
+  (verify, list, decrypt), within `min(memory / 8, 100 MiB a core)` (3.1 GiB here; `AEAReadOptions.bufferBudget` is
+  `Int?`, `nil` choosing). Peak 1.94 → 2.99 GB for those modes; extraction keeps 8 extra buffers and 1.4–1.5 GB.
+- **Decrypting decoders write their own segments** (`pwrite` at the segment's offset once its MAC and checksum pass),
+  in any order; the consumer only tracks how far the file is whole, and a failure truncates to that through the open
+  file. In order by one task, the last writes came after all the decoding. 2.22 → 2.00 s.
+- **`--authenticate`** (`AEAArchive.authenticate`): every segment's MAC, no decryption or decoding, a task per core over
+  the mapping, two adjacent segments' HMACs hashed together a megabyte at a time (BytesCrypto's two-stream SHA-256:
+  `sha256h` is latency-bound, two interleaved streams run 1.52x one). 62–65 ms one stream at a time, 46–50 ms paired;
+  pairing only when segments outnumber tasks (4 segments on 4 tasks were slower paired).
+- pbz block headers read up front (at most 4,096 blocks), listings buffered (`Console.Lines`).
+
+**Rejected or not done**: pairing SHA-256 in verify and extract (the MAC there runs beside a decoder that owns the
+core: needs the decoder restructured); a register tie in the two-stream kernel (needs inline assembly; ~0.1 s of CPU);
+a `cat` mode.
+
+## 2026-12-05: against xaea; a decode window chosen by its reader
+
+[xaea](https://github.com/timsutton/xaea) v0.2.2 (Rust; the notarized release binary, universal): Xcode's `.aea`
+with lzma-turbo (a port of 7-Zip's LZMA decoder with its hand-written aarch64 loop), segment MACs and checksums on its
+decoder threads, every file-system call on writer threads (6 plain, 10 compressing), and up to 160 decoded segments
+ahead (1/8 of memory). It writes contents, modes, and APFS compression (LZBITMAP, `aa`'s inline and fork layout); no
+times, extended attributes, flags, or quarantine. `nunarchive --no-quarantine` writes those too (all of `aa extract`'s
+metadata), so it does at least xaea's work. Interleaved, order rotated each round, the output deleted and `sync`ed
+between runs, the machine otherwise idle (the runs themselves load it 5–14); `/usr/bin/time -l`, medians of 5 rounds,
+CPU and peak footprint means. Driver: `~/Scratch/xaea.noindex/bench.sh`.
+
+| Xcode 27.3 beta 2 `.aea` | xaea | nunarchive | |
+|---|---|---|---|
+| Extract, APFS-compressed (xaea's default) | 9.78 s, 81.9 + 40.4 s CPU, 4.01 GB | **8.01 s**, 80.4 + 34.1 s, **1.40 GB** | 18% faster |
+| Extract, plain (`--no-compress`, `--disk-compression none`) | 5.55 s, 57.3 + 21.6 s, 4.31 GB | **5.31 s**, 54.1 + 21.1 s, **1.50 GB** | 4% faster |
+| Decode and verify, nothing written (`--dry-run`, `-t`) | 2.08 s, 58.0 + 0.9 s, 2.44 GB | 2.58 s, 54.4 + 0.6 s, 1.06 GB | 24% slower |
+| … with the window below | | **2.04 s**, 56.4 s, 1.93 GB | 2% faster |
+
+**Why verifying was slower with less CPU**: 21 of 32 cores busy (54 s in 2.58 s) against xaea's 28. Segments decode in
+parallel but are consumed in order, and LZMA's time per byte varies about 4x with content: a slow segment keeps every
+buffer decoded after it, and 8 extra buffers beyond 32 decoders let the rest run only 8 ahead. `--extra-buffers 40`:
+2.18 s; 64: 2.05 s (1.9 GB). The `.xip` (Xcode 27.2 RC) the same: 2.03 → 1.65 s at 64.
+
+**The change**: `AEAReadOptions.extraBuffers` is optional; `nil` (the default, and nunarchive's when the option is
+left out) chooses by the reader (`resolvedExtraBuffers(held:)`): 8 when writers hold buffers (extracting), twice the
+decoders when nothing does (verifying, listing, decrypting to a file). The budget still caps it (64 MiB a core). Old
+against new, 4 interleaved rounds:
+
+| Run | Old | New | Peak |
+|---|---:|---:|---|
+| `.aea` verify (`-t`) | 2.60 s | **2.04 s** (−22%) | 1.06 → 1.93 GB |
+| `.xip` verify | 2.03 s | **1.64 s** (−20%) | 0.82 → 1.67 GB |
+| `.aea` extract, compressed | 8.10 s | 7.98 s | 1.41 → 1.42 GB |
+| `.aea` extract, plain | 5.39 s | 5.36 s | 1.49 → 1.50 GB |
+
+**Tried for extraction and rejected** (3 rounds each, wall times):
+
+| Variant | Compressed | Plain |
+|---|---|---|
+| Default (6 writers in the kernel, 24 writers, 32 decoders, 8 extra) | 7.85–8.26 s | 5.40–5.75 s |
+| 40 or 64 extra buffers (1.9 GB) | 7.85–8.30 s | 5.26–5.52 s (64) |
+| 16 decoders (xaea's half the cores when compressing) | 8.10–8.28 s, 1.09 GB | |
+| File-system width 4 / 8 / 10 | 8.29–8.83 / 8.08–8.36 / 8.51–8.75 s (system time 27 / 41 / 46 s, against 34) | 5.46–5.80 s (8) |
+| 32 writers | 7.96–8.06 s | |
+| The two plain `.pkg`s (483 MB) stored plain from the start | 7.86–8.24 s against 7.74–8.33 s; 1.4 s less CPU | |
+
+The last is the cost of finding that a fork doesn't pay: `CoreTypes.pkg` (313 MB) and `XcodeSystemResources.pkg`
+(170 MB), 83–85% of the way through the stream, are compressed, then read back (17,664 `fgetxattr`s) and written
+plain. A throwaway build skipping files starting `xar!` over 100 MB gave the same tree and no wall time back. xaea gives
+up on a file after 2 MiB saving under 2%, which can't keep `aa`'s bytes (later chunks can make a fork pay).
+
+**System calls** (`Tools/syscalls`, one compressed extraction each):
+
+| | nunarchive | xaea |
+|---|---:|---:|
+| `fsetxattr` | 168,901 | 161,826 |
+| `openat` / `open` | 137,469 | 138,668 (12,452 failed) |
+| `close` | 137,482 | 126,224 |
+| `fchflags` / `fsetattrlist` | 112,922 / 12,968 | 124,913 / 0 |
+| `fstat` / `fchmod` | 0 / 0 | 124,918 / 14,993 |
+| `mkdirat` / `mkdir` | 30,083 | 90,486 (60,404 failed) |
+| `symlinkat` / `symlink` | 11,254 | 11,254 |
+| Thread pool: `workq_kernreturn`, `bsdthread_ctl` | 230,154, 170,554 | (semaphores: 20,240 waits) |
+
+The extra `fsetxattr`s are the archive's own attributes, which xaea drops. The pool's calls are writers' waits for a
+file-system permit resumed: 94,360 wakes from `swift_task_enqueueGlobalImpl`, 130,066 QoS changes from Swift's
+`flagAsRunning`; 9.7 s of CPU on 32 cores, off the critical path (more writers or a wider limit didn't help).
+
 ## 2026-11-28, step 8: record macros, cpio headers by word (baselines `macro-before` → `macro-p2b` … `macro-p6`, M1 Max)
 
 Writeups/Macros-Plan-2026-11-28.md. New rows: "Parse headers: cpio odc 4,000" and "… newc 4,000" (headers alone,

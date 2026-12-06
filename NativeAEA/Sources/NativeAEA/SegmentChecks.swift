@@ -8,9 +8,12 @@ import BytesCrypto
 enum SegmentChecks {
     static func verifyMAC(_ archive: AEAArchive, segment: Int, stored: RawSpan) throws(AEAError) {
         let mac = AEAKeys.segmentMAC(archive.segmentKeys[segment].mac, data: stored)
-        guard archive.macMatches(segment, mac) else {
-            throw .authenticationFailed("segment \(segment)")
-        }
+        guard archive.macMatches(segment, mac) else { throw macFailure(segment) }
+    }
+
+    /// The failure for `segment`'s MAC not matching.
+    static func macFailure(_ segment: Int) -> AEAError {
+        .authenticationFailed("segment \(segment)")
     }
 
     static func verifyChecksum(_ archive: AEAArchive, segment: Int, raw: RawSpan) throws(AEAError) {

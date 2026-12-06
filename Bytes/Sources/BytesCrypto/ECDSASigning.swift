@@ -134,6 +134,19 @@ extension ECPrivateKeyCore {
         return bytes
     }
 
+    /// ``signature(digest:hash:additionalData:)`` with `hash` one of this library's (SHA-1, SHA-224, SHA-256, SHA-384,
+    /// SHA-512), each a concrete call, so specialized, RFC 6979's HMAC included; `nil` for any other hash. For the
+    /// public types' generic-over-`H` form, whose body can't be specialized for its caller's `H`. Not generic itself
+    /// (the hash is matched by its metatype), so a caller with `C` concrete specializes it whatever its `H`.
+    func signature(digest: RawSpan, knownHash hash: any HashFunction.Type, additionalData: RawSpan) -> ECSignatureCore<C>? {
+        if hash == SHA256.self { return signature(digest: digest, hash: SHA256.self, additionalData: additionalData) }
+        if hash == SHA384.self { return signature(digest: digest, hash: SHA384.self, additionalData: additionalData) }
+        if hash == SHA512.self { return signature(digest: digest, hash: SHA512.self, additionalData: additionalData) }
+        if hash == SHA224.self { return signature(digest: digest, hash: SHA224.self, additionalData: additionalData) }
+        if hash == SHA1.self { return signature(digest: digest, hash: SHA1.self, additionalData: additionalData) }
+        return nil
+    }
+
     /// The signature of a digest with RFC 6979's nonce for hash `H` (the digest's hash), and `additionalData` (k')
     /// mixed in: empty for RFC 6979's deterministic signatures.
     ///

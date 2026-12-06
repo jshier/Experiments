@@ -166,9 +166,11 @@ import Testing
 
     /// Every mode at every segment size, but LZBITMAP forks (`.archived`, the slowest to encode in debug builds)
     /// only in 64 KiB segments: the forks of 1 KiB and 1 MiB segments are exercised with LZFSE here, and with
-    /// LZBITMAP in `ExtractionBulkTests`.
+    /// LZBITMAP in `ExtractionBulkTests`. Each codec chosen (zlib in its fork, type 4, at its fastest and smallest
+    /// levels) in 64 KiB segments.
     static let xcodeStyleCases: [(DiskCompressionMode, String)] = [
-        (.archived, "64k"), (.lzfse, "64k"), (.lzfse, "1k"), (.lzfse, "1m"), (.none, "64k"), (.none, "1k"), (.none, "1m"),
+        (.archived, "64k"), (.compressed(.lzfse), "64k"), (.compressed(.lzfse), "1k"), (.compressed(.lzfse), "1m"), (.none, "64k"),
+        (.none, "1k"), (.none, "1m"), (.compressed(.lzvn), "64k"), (.compressed(.zlib, level: 1), "64k"), (.compressed(.zlib, level: 9), "64k"),
     ]
 
     @Test(arguments: Self.xcodeStyleCases)
@@ -197,11 +199,20 @@ import Testing
             switch mode {
             case .none:
                 #expect(entry.isCompressed == false && type == nil, "\(path)")
-            case .archived, .lzfse:
-                // The same decisions; `.lzfse` makes LZFSE (11, 12) of what the archive makes LZBITMAP (13, 14).
-                let (inline, fork): (UInt32, UInt32) = mode == .archived ? (13, 14) : (11, 12)
+            case .archived, .compressed:
+                // The same decisions (every file here is one the archive compresses); a codec chosen makes its own
+                // types of what the archive makes LZBITMAP (13, 14). LZVN has no inline form: a small file is a fork
+                // or plain.
+                let (inline, fork): (UInt32, UInt32) = switch mode {
+                case .compressed(.lzfse, _): (11, 12)
+                case .compressed(.lzvn, _): (0, 8)
+                case .compressed(.zlib, _): (3, 4)
+                default: (13, 14)
+                }
                 if bytes.isEmpty {
                     #expect(entry.isCompressed == false, "\(path)")
+                } else if inline == 0, bytes.count <= 3_000 {
+                    #expect(type == fork || entry.isCompressed == false, "\(path) small, no inline form")
                 } else if bytes.count <= 3_000 || path.contains("filler") && bytes.count <= 3_000 {
                     #expect(type == inline, "\(path) inline")
                 } else if path.contains("random"), bytes.count > 3_600 {

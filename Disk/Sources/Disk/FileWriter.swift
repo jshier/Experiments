@@ -14,9 +14,9 @@ package enum StoredForm: Sendable, Hashable {
     case skipped
 }
 
-/// A writer's scratch and the steps of writing one file, each synchronous: compressing (CPU work, outside any file
-/// system limit) apart from the calls (inside it). ``FileWriter`` runs the steps in turn; the scheduler's writers wait
-/// for a file system permit between them. Everything is allocated once: nothing per file. Each buffer is made the first
+/// A writer's scratch and the steps of writing one file, each synchronous: compressing (CPU work) apart from the calls.
+/// ``FileWriter`` runs the steps in turn; the scheduler's writers compress and hand the calls to a file system lane
+/// (``FileSystemLanes``), which uses the scratch while the writer waits. Everything is allocated once: nothing per file. Each buffer is made the first
 /// time it's needed (a writer of plain files whole never makes its output, table, chunk, or staging buffer), and the
 /// scheduler's writers make the core itself on their first job: a writer that gets none allocates nothing.
 @safe
@@ -24,8 +24,9 @@ struct WriterCore: ~Copyable {
     let destination: Destination
     /// Holds the path buffer: this core's own, or the extraction's, shared by its writers (each its own part).
     private let pathStorage: RawStorage
-    /// The current file's path, NUL-terminated (``pathCapacity`` bytes, in `pathStorage`).
-    let path: UnsafeMutableRawPointer
+    /// The current file's path, NUL-terminated (``pathCapacity`` bytes, in `pathStorage`); while a prepared file is made,
+    /// its copy in the prepared files' arena (`makePrepared`).
+    var path: UnsafeMutableRawPointer
     private var outputStorage: RawStorage?
     private var tableStorage: RawStorage?
     private var stagingStorage: RawStorage?
@@ -33,6 +34,8 @@ struct WriterCore: ~Copyable {
     private let stagingCapacity: Int
     private var encodersStorage: ChunkEncoders?
     private var unpacker: ForkUnpacker?
+    /// Small whole files prepared to be made together (``PreparedFiles``): the scheduler's writers only.
+    var prepared: PreparedFiles
 
     /// The chunk encoders, made on the first compressed file: a writer of plain files never makes them (one malloc per
     /// writer that got a job, before).
@@ -56,7 +59,7 @@ struct WriterCore: ~Copyable {
         }
     }
 
-    /// A streamed or batched file's chunk table (``reserveTable(_:)`` makes room for a file's).
+    /// A streamed or batched file's chunk table (``reserveTable(chunks:layout:)`` makes room for a file's).
     var table: RawStorage {
         mutating get {
             if let tableStorage { return tableStorage }
@@ -107,6 +110,13 @@ struct WriterCore: ~Copyable {
         // which `pathStorage`, set above, keeps allocated as long as the core.
         unsafe self.path = path
         self.stagingCapacity = stagingCapacity
+        prepared = PreparedFiles(largestFile: Self.largestPreparedFile(stagingCapacity: stagingCapacity))
+    }
+
+    /// The largest file prepared to be made with others: one that always ends in one whole write (gathered, at most, in
+    /// the staging buffer) of one batch of chunks (never `Form.batches`).
+    static func largestPreparedFile(stagingCapacity: Int) -> Int {
+        min(stagingCapacity, Decmpfs.batchChunks * Decmpfs.chunkSize)
     }
 
     // Unsafe (the property below): the path buffer as a C string, which `PathRef` measures (`strlen`) and keeps a
@@ -124,10 +134,11 @@ struct WriterCore: ~Copyable {
         unsafe path.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
     }
 
-    /// Room for a table of `entries` 32-bit offsets.
-    mutating func reserveTable(_ entries: Int) {
-        if entries * 4 > (tableStorage?.byteCount ?? 0) {
-            tableStorage = RawStorage(byteCount: max(entries * 4, 64 * 1024), alignment: RawStorage.small)
+    /// Room for the table of a fork of `chunks` chunks in `layout` (``ForkLayout/tableCapacity(chunks:)``).
+    mutating func reserveTable(chunks: Int, layout: ForkLayout) {
+        let count = layout.tableCapacity(chunks: chunks)
+        if count > (tableStorage?.byteCount ?? 0) {
+            tableStorage = RawStorage(byteCount: max(count, 64 * 1024), alignment: RawStorage.small)
         }
     }
 
@@ -146,16 +157,17 @@ struct WriterCore: ~Copyable {
     /// Decides how a whole file in memory is stored, compressing it if it fits one batch.
     mutating func prepare(_ data: UnsafeRawPointer?, count: Int, storage: Storage) -> Form {
         // `data` is `count` bytes the caller keeps valid for the call. The output (`outputCapacity` bytes) holds a table
-        // of up to 18 entries and 18 chunks of a chunk and one byte each, the most `compress` writes, and 64 bytes.
+        // (at most zlib's for 16 chunks: 392 bytes), 16 chunks of a chunk and one byte each (the most `compress`
+        // writes), and zlib's 50-byte map, with room to spare.
         // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
-        guard case let .compressed(policy) = storage, destination.compresses, let data = unsafe data, count > 0, Decmpfs.forkFits(size: count) else {
-            return .plain
-        }
+        guard case let .compressed(policy) = storage, destination.compresses, let data = unsafe data, count > 0 else { return .plain }
+        let layout = policy.codec.forkLayout
+        guard Decmpfs.forkFits(size: count, layout: layout) else { return .plain }
         // Unsafe: a span over the file's first bytes, with no lifetime the compiler can check. Safe: at most `count`
         // of the caller's bytes; `skips` only reads it, during the call.
         if unsafe policy.skips(size: count, first: RawSpan(_unsafeStart: data, byteCount: min(count, 8))) { return .plain }
         let chunkCount = (count + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
-        let tableCount = (chunkCount + 1) * 4
+        let tableCount = layout.dataStart(chunks: chunkCount)
         // Unsafe: the output storage's base pointer. Safe: `outputCapacity` bytes that the core owns (`outputStorage`)
         // for longer than this call, the only user of `out`.
         let out = unsafe output.base
@@ -172,37 +184,42 @@ struct WriterCore: ~Copyable {
                 header.span.withUnsafeBytes { unsafe out.copyMemory(from: $0.baseAddress!, byteCount: Decmpfs.headerSize) }
                 return .inline(Decmpfs.headerSize + compressed)
             }
-            guard types.fork != 0 else { return .plain }
-            // Too big for inline: the same chunk after a two-entry table.
+            guard policy.allowsFork else { return .plain }
+            // Too big for inline: the same chunk after a one-chunk table (8 bytes; zlib's 272).
             let end = tableCount + compressed
-            guard policy.pays(end, count) else { return .plain }
-            // Unsafe: moves the chunk down from offset 16 to offset 8 (`tableCount`), overlapping. Safe: both ranges
-            // are within the output (`compressed` is at most a chunk and one byte), and `copyMemory` allows overlap.
+            guard policy.pays(layout.forkCount(end: end), count) else { return .plain }
+            // Unsafe: moves the chunk from offset 16 to `tableCount`, overlapping. Safe: both ranges are within the
+            // output (`compressed` is at most a chunk and one byte, `tableCount` at most 272), and `copyMemory` allows
+            // overlap.
             unsafe (out + tableCount).copyMemory(from: out + Decmpfs.headerSize, byteCount: compressed) // memmove.
-            // Unsafe (the next two): stores the table's two entries. Safe: the output's first 8 bytes, before the
-            // chunk at offset 8.
-            unsafe out.storeBytes(of: UInt32(tableCount).littleEndian, toByteOffset: 0, as: UInt32.self)
-            unsafe out.storeBytes(of: UInt32(end).littleEndian, toByteOffset: 4, as: UInt32.self)
-            return .fork(end, type: types.fork)
+            // Unsafe (the next three): the table's entry, completed, before the chunk; the trailer after it. Safe: the
+            // table's `tableCount` bytes at the output's start; the trailer's (at most 50) at `end`, within the output.
+            unsafe layout.storeEntry(out, index: 0, offset: tableCount)
+            _ = unsafe layout.completeTable(out, chunks: 1, end: end)
+            unsafe layout.storeTrailer(out + end)
+            return .fork(layout.forkCount(end: end), type: types.fork)
         }
-        guard types.fork != 0 else { return .plain }
+        guard policy.allowsFork else { return .plain }
         guard count <= Decmpfs.batchChunks * Decmpfs.chunkSize else { return .batches(policy) }
-        // One batch: the table and chunks contiguous, written once, unless compressing doesn't pay.
+        // One batch: the table, chunks, and trailer contiguous, written once, unless compressing doesn't pay.
         var offset = tableCount
         for chunk in 0..<chunkCount {
             // Unsafe: stores chunk `chunk`'s table entry. Safe: `chunk < chunkCount <= 16`, so within the table's
             // `tableCount` bytes at the output's start, before the first chunk's bytes.
-            unsafe out.storeBytes(of: UInt32(offset).littleEndian, toByteOffset: chunk * 4, as: UInt32.self)
+            unsafe layout.storeEntry(out, index: chunk, offset: offset)
             let start = chunk * Decmpfs.chunkSize
             // Unsafe: one chunk of the file and the output at `offset` to `compress`. Safe: `start < count`, and the
-            // chunk's length is what's left of `count`, at most 64 KiB; `offset` is at most the table (68 bytes) and
+            // chunk's length is what's left of `count`, at most 64 KiB; `offset` is at most the table (392 bytes) and
             // 15 chunks of a chunk and one byte, leaving the chunk and one byte `compress` needs within the output.
             offset += unsafe encoders.compress(data + start, count: min(Decmpfs.chunkSize, count - start), into: out + offset, policy: policy)
         }
-        // Unsafe: stores the table's last entry (the end). Safe: entry `chunkCount`, the last of the table's
-        // `chunkCount + 1`, at the output's start.
-        unsafe out.storeBytes(of: UInt32(offset).littleEndian, toByteOffset: chunkCount * 4, as: UInt32.self)
-        return policy.pays(offset, count) ? .fork(offset, type: types.fork) : .plain
+        guard policy.pays(layout.forkCount(end: offset), count) else { return .plain }
+        // Unsafe (both): completes the table at the output's start and stores the trailer after the chunks. Safe: the
+        // table's `tableCount` bytes, every entry stored above; the trailer's (at most 50) at `offset`, at most 392 bytes
+        // and 16 chunks of a chunk and one byte into the output, which has two chunks more.
+        _ = unsafe layout.completeTable(out, chunks: chunkCount, end: offset)
+        unsafe layout.storeTrailer(out + offset)
+        return .fork(layout.forkCount(end: offset), type: types.fork)
     }
 
     /// Compresses chunks `first..<end` of `data` (a whole file of `count` bytes) into `output`, recording their offsets
@@ -211,12 +228,13 @@ struct WriterCore: ~Copyable {
     /// - Returns: The bytes written to `output`.
     mutating func compressBatch(_ data: UnsafeRawPointer, count: Int, chunks: Range<Int>, forkOffset: Int, policy: StoragePolicy) -> Int {
         // The caller's contract: `data` is the whole file (`count` bytes, valid for the call), `chunks` are chunks of
-        // it, at most a batch (16), and `reserveTable` has made room for an entry per chunk of the file and one more.
+        // it, at most a batch (16), and `reserveTable` has made room for the file's table in the codec's layout.
         var written = 0
+        let layout = policy.codec.forkLayout
         for index in chunks {
             // Unsafe: stores chunk `index`'s entry in the table. Safe: `index` is a chunk of the file, so within the
-            // entries reserved; the table storage is the core's.
-            unsafe table.base.storeBytes(of: UInt32(forkOffset + written).littleEndian, toByteOffset: index * 4, as: UInt32.self)
+            // table reserved; the table storage is the core's.
+            unsafe layout.storeEntry(table.base, index: index, offset: forkOffset + written)
             let start = index * Decmpfs.chunkSize
             // Unsafe: one chunk of the file and the output at `written` to `compress`. Safe: `start < count` (a chunk
             // of the file), its length what's left of `count`, at most 64 KiB; `written` is at most 15 chunks of a
@@ -296,10 +314,16 @@ struct WriterCore: ~Copyable {
     }
 
     func setAttribute(_ descriptor: Int32, _ name: String, _ bytes: UnsafeRawPointer, count: Int, position: Int) throws(DiskError) {
+        // Unsafe: passes the caller's bytes on. Safe: the caller's contract, as `setAttribute(…path:)` needs.
+        try unsafe Self.setAttribute(descriptor, name, bytes, count: count, position: position, path: pathRef)
+    }
+
+    /// Sets `count` bytes of attribute `name` at `position` (a file whose path is `path`, for messages).
+    static func setAttribute(_ descriptor: Int32, _ name: String, _ bytes: UnsafeRawPointer, count: Int, position: Int, path: PathRef) throws(DiskError) {
         // Unsafe: `name`'s C string and `bytes` to `fsetxattr`. Safe: the string's temporary lasts for the call;
         // `bytes` is the caller's `count` readable bytes, valid for this call (the contract), read only during it.
         if unsafe Sys.fsetxattr(descriptor, name, bytes, count, position) != 0 {
-            throw .system(name == Decmpfs.resourceFork ? "setxattr fork" : "setxattr decmpfs", path: pathRef, code: errno)
+            throw .system(name == Decmpfs.resourceFork ? "setxattr fork" : "setxattr decmpfs", path: path, code: errno)
         }
     }
 
@@ -312,48 +336,80 @@ struct WriterCore: ~Copyable {
         }
     }
 
-    /// Writes a batched file's table (unless `writesTable` is off: pieces wrote theirs) and header after its chunks, or, if the fork doesn't pay, rewrites it plain
-    /// (from `data` if it's still in memory, else from the fork).
+    /// Writes a batched file's table and header after its chunks, or, if the fork doesn't pay, rewrites it plain from
+    /// `data`, the whole file still in memory.
     ///
     /// - Returns: Whether it stayed compressed.
-    mutating func finishFork(_ descriptor: Int32, end: Int, size: Int, policy: StoragePolicy, data: UnsafeRawPointer?, writesTable: Bool = true) throws(DiskError) -> Bool {
-        // The caller's contract: `data`, if any, is the whole file (`size` bytes, valid for the call); with
-        // `writesTable`, `reserveTable` has made room for the file's `chunkCount + 1` entries, the chunks' filled in.
-        let chunkCount = (size + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
-        if !policy.pays(end, size) {
-            // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
-            if let data = unsafe data {
-                // Unsafe: a C string to `fremovexattr`. Safe: a string constant's, valid for the call.
-                if unsafe Sys.fremovexattr(descriptor, Decmpfs.resourceFork) != 0 { throw .system("removexattr", path: pathRef, code: errno) }
-                // Unsafe: `data` to `writeFully`. Safe: the whole file's `size` bytes, the caller's, read during the
-                // call.
-                try unsafe FileIO.writeFully(descriptor, data, count: size, at: 0, path: pathRef)
-            } else {
-                // Streamed: the table is still in memory (pieces wrote theirs into the fork as they went). Writing it lets
-                // the unpacker read every chunk back: a rare path (Xcode has one such file).
-                if writesTable {
-                    // Unsafe: stores the table's last entry (the fork's end). Safe: entry `chunkCount`, the last of
-                    // the `chunkCount + 1` reserved; the table storage is the core's.
-                    unsafe table.base.storeBytes(of: UInt32(end).littleEndian, toByteOffset: chunkCount * 4, as: UInt32.self)
-                    // Unsafe: the table's base to `setAttribute`. Safe: its `chunkCount + 1` entries, all stored by
-                    // now, in the core's storage; read during the call.
-                    try unsafe setAttribute(descriptor, Decmpfs.resourceFork, table.base, count: (chunkCount + 1) * 4, position: 0)
-                }
-                if unpacker == nil { unpacker = ForkUnpacker() }
-                try unpacker!.unpack(descriptor, size: size, chunkCount: chunkCount, codec: policy.codec, path: pathRef)
-            }
+    mutating func finishFork(_ descriptor: Int32, end: Int, size: Int, policy: StoragePolicy, data: UnsafeRawPointer) throws(DiskError) -> Bool {
+        // The caller's contract: `data` is the whole file (`size` bytes, valid for the call); `reserveTable` has made
+        // room for the file's table, every chunk's entry stored.
+        let layout = policy.codec.forkLayout
+        if !policy.pays(layout.forkCount(end: end), size) {
+            // Unsafe: a C string to `fremovexattr`. Safe: a string constant's, valid for the call.
+            if unsafe Sys.fremovexattr(descriptor, Decmpfs.resourceFork) != 0 { throw .system("removexattr", path: pathRef, code: errno) }
+            // Unsafe: `data` to `writeFully`. Safe: the whole file's `size` bytes, the caller's, read during the call.
+            try unsafe FileIO.writeFully(descriptor, data, count: size, at: 0, path: pathRef)
             return false
         }
-        if writesTable {
-            // Unsafe: stores the table's last entry (the fork's end). Safe: entry `chunkCount`, the last of the
-            // `chunkCount + 1` reserved; the table storage is the core's.
-            unsafe table.base.storeBytes(of: UInt32(end).littleEndian, toByteOffset: chunkCount * 4, as: UInt32.self)
-            // Unsafe: the table's base to `setAttribute`. Safe: its `chunkCount + 1` entries, all stored by now, in
-            // the core's storage; read during the call.
-            try unsafe setAttribute(descriptor, Decmpfs.resourceFork, table.base, count: (chunkCount + 1) * 4, position: 0)
-        }
+        try writeTable(descriptor, end: end, size: size, layout: layout, entries: true)
         try setHeader(descriptor, type: policy.codec.types.fork, size: size)
         return true
+    }
+
+    /// Writes a streamed file's table (unless `writesTable` is off: pieces wrote their entries) and header after its
+    /// chunks. If the fork doesn't pay, only the table: the caller rewrites the file plain from the fork
+    /// (``ForkUnpacker``, whose decompression runs outside the file system lanes), then removes it.
+    ///
+    /// - Returns: Whether it stays compressed (`false`: unpack it).
+    mutating func finishStreamedFork(_ descriptor: Int32, end: Int, size: Int, policy: StoragePolicy, writesTable: Bool = true) throws(DiskError) -> Bool {
+        // The caller's contract: with `writesTable`, `reserveTable` has made room for the file's table, every chunk's
+        // entry stored. The table is written either way: the unpacker reads every chunk back by it (a rare path: Xcode
+        // has one such file).
+        let layout = policy.codec.forkLayout
+        try writeTable(descriptor, end: end, size: size, layout: layout, entries: writesTable)
+        guard policy.pays(layout.forkCount(end: end), size) else { return false }
+        try setHeader(descriptor, type: policy.codec.types.fork, size: size)
+        return true
+    }
+
+    /// Completes the table (the chunks ending at `end`) and writes it at the fork's start, then the trailer after the
+    /// chunks. Without `entries` (pieces wrote the entries themselves) only what the entries don't hold: nothing for
+    /// the Apple codecs (the last piece wrote the end entry), the Resource Manager's header, length, and count.
+    private mutating func writeTable(_ descriptor: Int32, end: Int, size: Int, layout: ForkLayout, entries: Bool) throws(DiskError) {
+        let chunkCount = (size + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
+        // Unsafe: the table storage's base. Safe: the core's, at least 64 KiB, and with `entries` the file's table
+        // reserved (the callers' contract); used only during this call.
+        let base = unsafe table.base
+        let count: Int
+        if entries {
+            // Unsafe: completes the table. Safe: every entry stored, in the room reserved for the file's table.
+            count = unsafe layout.completeTable(base, chunks: chunkCount, end: end)
+        } else if layout == .resourceManager {
+            // Unsafe: stores the header part. Safe: its 264 bytes, within the storage's 64 KiB.
+            unsafe layout.storeHeader(base, chunks: chunkCount, end: end)
+            count = ForkLayout.blockTable + 4
+        } else {
+            count = 0
+        }
+        // Unsafe: the table's base to `setAttribute`. Safe: the `count` bytes stored above, in the core's storage; read
+        // during the call.
+        if count > 0 { try unsafe setAttribute(descriptor, Decmpfs.resourceFork, base, count: count, position: 0) }
+        guard layout.trailerCount > 0 else { return }
+        // The table is written: its storage holds the trailer now.
+        // Unsafe (both): stores the trailer at the storage's start and writes it after the chunks. Safe: its 50 bytes,
+        // within the storage; read during the call.
+        unsafe layout.storeTrailer(base)
+        try unsafe setAttribute(descriptor, Decmpfs.resourceFork, base, count: layout.trailerCount, position: end)
+    }
+
+    /// The unpacker that rewrites a fork that didn't pay (``ForkUnpacker``), made on first use.
+    var forkUnpacker: ForkUnpacker {
+        mutating get {
+            if let unpacker { return unpacker }
+            let made = ForkUnpacker()
+            unpacker = made
+            return made
+        }
     }
 
     /// Closes and removes a file that failed partway (its name: the path buffer from `leaf` in `directory`).
@@ -409,8 +465,8 @@ package struct FileWriter: ~Copyable {
                 // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
                 if case let .batches(policy) = form, let data = unsafe data {
                     let chunkCount = (count + Decmpfs.chunkSize - 1) / Decmpfs.chunkSize
-                    core.reserveTable(chunkCount + 1)
-                    var forkOffset = (chunkCount + 1) * 4
+                    core.reserveTable(chunks: chunkCount, layout: policy.codec.forkLayout)
+                    var forkOffset = policy.codec.forkLayout.dataStart(chunks: chunkCount)
                     var chunk = 0
                     while chunk < chunkCount {
                         let end = min(chunkCount, chunk + Decmpfs.batchChunks)
@@ -424,7 +480,7 @@ package struct FileWriter: ~Copyable {
                         chunk = end
                     }
                     // Unsafe: `data` to `finishFork`. Safe: the whole file's `count` bytes, valid in this closure; the
-                    // table has the `chunkCount + 1` entries reserved above, every chunk's stored by the batches.
+                    // table was reserved above, every chunk's entry stored by the batches.
                     compressed = try unsafe core.finishFork(descriptor, end: forkOffset, size: count, policy: policy, data: data)
                     stored = compressed ? .resourceFork : .plain
                 } else {

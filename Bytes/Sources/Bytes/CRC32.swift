@@ -18,31 +18,40 @@ internal import Builtin
 /// On Apple silicon it folds 192 bytes per step with carry-less multiplies (`pmull`), twelve 16-byte
 /// lanes at a time, and finishes with the CPU's CRC32 instructions: faster than zlib's `crc32`. Elsewhere
 /// it uses tables, five interleaved CRCs over 40 bytes per step, as zlib does.
-// Not `@inlinable`, unlike most public API here: each call does enough work (a loop over the bytes, with the
-// hardware path chosen at build time) that a call costs nothing measurable, and keeping it out of clients keeps
-// the C module (`CBytesCRC`, imported `internal`) and the tables out of their builds.
+// The wrappers are `@inlinable` (clients call `_update` directly: −11 instructions a call, CRC-32 of 64 B −14%;
+// 2026-12-05); `_update` and what it calls aren't, which keeps the hardware path chosen at Bytes' build time and the C
+// module (`CBytesCRC`, imported `internal`) and the tables out of clients' builds.
 public struct CRC32: Hashable, Sendable {
     /// The checksum of everything added so far.
-    public private(set) var value: UInt32
+    public var value: UInt32 {
+        @inlinable @inline(__always) get { storedValue }
+    }
+
+    /// `value`'s storage: internal, for the inlinable `update` to set (a `private(set)` can't be).
+    @export(implementation)
+    var storedValue: UInt32
 
     /// Creates a CRC of no bytes yet, or continuing from the checksum of earlier bytes.
     ///
     /// - Parameter value: The checksum of the earlier bytes (`value` of another `CRC32`, or a checksum
     ///   stored with the data); 0 for none.
+    @inlinable @inline(__always)
     public init(continuing value: UInt32 = 0) {
-        self.value = value
+        storedValue = value
     }
 
     /// Adds `bytes` to the checksum.
     ///
     /// - Parameter bytes: The bytes to add.
+    @inlinable @inline(__always)
     public mutating func update(_ bytes: RawSpan) {
-        value = ~Self._update(~value, bytes)
+        storedValue = ~Self._update(~storedValue, bytes)
     }
 
     /// Adds `bytes` to the checksum.
     ///
     /// - Parameter bytes: The bytes to add.
+    @inlinable @inline(__always)
     public mutating func update(_ bytes: Span<UInt8>) {
         update(bytes.bytes)
     }
@@ -51,6 +60,7 @@ public struct CRC32: Hashable, Sendable {
     ///
     /// - Parameter bytes: The bytes to checksum.
     /// - Returns: The CRC-32 of `bytes`.
+    @inlinable @inline(__always)
     public static func checksum(_ bytes: RawSpan) -> UInt32 {
         checksum(bytes, continuing: 0)
     }
@@ -66,6 +76,7 @@ public struct CRC32: Hashable, Sendable {
     ///   - bytes: The bytes that follow the earlier ones.
     ///   - value: The checksum of the earlier bytes.
     /// - Returns: The CRC-32 of the earlier bytes followed by `bytes`.
+    @inlinable @inline(__always)
     public static func checksum(_ bytes: RawSpan, continuing value: UInt32) -> UInt32 {
         ~_update(~value, bytes)
     }
@@ -76,6 +87,7 @@ public struct CRC32: Hashable, Sendable {
     ///   - bytes: The bytes that follow the earlier ones.
     ///   - value: The checksum of the earlier bytes.
     /// - Returns: The CRC-32 of the earlier bytes followed by `bytes`.
+    @inlinable @inline(__always)
     public static func checksum(_ bytes: Span<UInt8>, continuing value: UInt32) -> UInt32 {
         checksum(bytes.bytes, continuing: value)
     }
@@ -155,6 +167,7 @@ public struct CRC32: Hashable, Sendable {
     ///   - state: The register, the complement of a checksum.
     ///   - bytes: The bytes to add.
     /// - Returns: The updated register.
+    @usableFromInline
     static func _update(_ state: UInt32, _ bytes: RawSpan) -> UInt32 {
         #if HardwareCRC && arch(arm64) && !Portable
         _hardwareUpdate(state, bytes)

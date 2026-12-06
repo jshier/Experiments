@@ -187,7 +187,7 @@ public extension RawSpan {
     ///
     /// - Parameter type: The chunk type: `InlineArray<n, UInt8>.self`.
     /// - Returns: The `byteCount / n` whole chunks, in order.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(copy self)
     func chunks<let n: Int>(of type: InlineArray<n, UInt8>.Type) -> Span<InlineArray<n, UInt8>> {
         precondition(n > 0, "chunks of no bytes") // Folds: `n` is known where this is specialized.

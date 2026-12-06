@@ -25,7 +25,7 @@ public final class AsyncLimiter: Sendable {
         }
     }
 
-    @usableFromInline let state: Mutex<State>
+    @export(implementation) let state: Mutex<State>
 
     /// - Parameters:
     ///   - permits: Tasks inside at once (at least 1).
@@ -71,7 +71,7 @@ public final class AsyncLimiter: Sendable {
     ///
     /// - Parameter body: The section. Runs on the caller's isolation.
     /// - Returns: What `body` returns.
-    @inlinable
+    @export(implementation)
     public nonisolated(nonsending) func withPermit<Result: ~Copyable, Failure: Error>(
         _ body: nonisolated(nonsending) () async throws(Failure) -> Result
     ) async throws(Failure) -> Result {
@@ -108,7 +108,7 @@ public final class AsyncIndexPool: Sendable {
 
     /// The indexes: `0..<count`.
     public let count: Int
-    @usableFromInline let state: Mutex<State>
+    @export(implementation) let state: Mutex<State>
 
     /// - Parameters:
     ///   - count: The indexes: `0..<count`, handed out from 0 up at first.
@@ -239,7 +239,7 @@ public final class AsyncLatch: Sendable {
         }
     }
 
-    @usableFromInline let state: Mutex<State>
+    @export(implementation) let state: Mutex<State>
 
     /// - Parameter count: The arrivals ``wait()`` waits for.
     @inlinable

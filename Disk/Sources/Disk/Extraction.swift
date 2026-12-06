@@ -11,8 +11,10 @@ public struct ExtractionSettings: Sendable {
     /// Writer tasks: each takes jobs, compresses (and decodes, in its source's ``ContentSource/write(_:to:)``), then
     /// writes. Default: one per performance core.
     public var writers = DiskDefaults.writers
-    /// Writers in file system calls at once (each blocks its thread in the call). APFS contends beyond a few, so CPU
-    /// work runs outside this limit and the calls inside it. Also the width of the passes after the writers.
+    /// File system calls at once: the extraction's file system lanes, which the writers hand their calls to (each
+    /// blocks a dispatch thread in the call). APFS contends beyond a few, so CPU work stays on the writers and the calls
+    /// go to the lanes.
+    /// Also the width of the passes after the writers.
     public var fileSystemWidth = DiskDefaults.fileSystemWidth
     /// Jobs queued ahead of the writers (back-pressure on the planner): with the source's buffers, it bounds memory.
     package var queueCapacity = 16_384
@@ -193,9 +195,10 @@ public enum ExtractionPhase: Sendable, Hashable, CaseIterable {
 
 /// A kind of writer work, timed in ``ExtractionReport/writerSeconds`` (with ``ExtractionSettings/collectsTimings``).
 public enum WriterWork: Int, Sendable, Hashable, CaseIterable {
-    /// Waiting: for a job, then for a file-system permit.
+    /// Waiting: for a job, and for the file system lanes to make the writer's calls.
     case wait
-    /// Compressing a file's chunks (outside the file-system limit), and producing its bytes from the source.
+    /// Compressing a file's chunks (on the writer, outside the file system lanes), and producing its bytes from the
+    /// source.
     case compress, produce
     /// The file-system calls: `openat`, data `pwrite`s, the resource fork, metadata, `close`.
     case open, data, fork, finish, close
@@ -268,7 +271,8 @@ public enum Extraction {
     ///   at once (so a file's parent exists before it's queued); files are queued for the writers (the planner suspends
     ///   while the queue is full); links, special files, and metadata are recorded.
     /// - ``ExtractionSettings/writers`` writers take files, get their bytes from `source`, compress them, and write them,
-    ///   at most ``ExtractionSettings/fileSystemWidth`` in file system calls at once.
+    ///   their file system calls made by up to ``ExtractionSettings/fileSystemWidth`` file system lanes (on dispatch
+    ///   threads).
     /// - After the writers: hard links, special files, symbolic links (last, so nothing is written through one),
     ///   deferred metadata (extended attributes, ACLs, then mode, times, flags), and directories' metadata, deepest
     ///   first.
@@ -319,6 +323,7 @@ public enum Extraction {
                 context.queue.close()
                 planner.phases[.planning] = MonotonicClock.seconds(since: planStarted)
                 await writersDone.wait()
+                context.lanes.close()
             }
         } onCancel: {
             context.fail(.disk(.cancelled), path: "", tag: -1, stopping: true)
@@ -495,7 +500,6 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     let source: Source
     let options: ExtractionSettings
     let queue: JobQueue<WriteJob<Source.Contents>>
-    let fileSystem: AsyncLimiter
     let counters = WriterCounters()
     let timings = WorkTimings()
     let failures = Mutex<[EntryFailure<Source.Failure>]>([])
@@ -512,6 +516,11 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     let probe = ProbeDirectory()
     /// What the passes after the writers check before applying metadata by path.
     let identities = FileIdentities()
+    /// What makes the writers' file system calls (up to ``ExtractionSettings/fileSystemWidth`` at once), closed once the
+    /// writers are done.
+    let lanes: FileSystemLanes
+    /// Writers' prepared files a wait for one of them may take (``DuplicatePolicy/keepLast``; `nil` otherwise).
+    let offers: PreparedOffers?
     /// Failures recorded without stopping (duplicates under ``DuplicatePolicy/fail``, and kinds that can't replace each
     /// other): the first, thrown at the end with ``ExtractionSettings/stopsOnFirstFailure``.
     private let firstUnstopping = Mutex<EntryError<Source.Failure>?>(nil)
@@ -522,11 +531,17 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         self.options = options
         let writers = max(1, options.writers)
         queue = JobQueue(capacity: max(1, options.queueCapacity), pathBytes: options.queuePathBytes, waiters: writers)
-        fileSystem = AsyncLimiter(max(1, options.fileSystemWidth), waiters: writers + 1)
         largeFiles = LargeFileTable(count: max(1, options.largeFileSlots), writers: writers)
         freeLargeFiles = AsyncIndexPool(count: max(1, options.largeFileSlots))
         writerPaths = RawStorage(byteCount: writers * WriterCore.pathCapacity, alignment: RawStorage.small)
         jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1) : nil
+        offers = jobStates != nil ? PreparedOffers(writers: writers) : nil
+        lanes = FileSystemLanes(count: max(1, options.fileSystemWidth), destination: destination)
+    }
+
+    deinit {
+        // Closed after the writers already; this covers any path that didn't get there.
+        lanes.close()
     }
 
     var stoppingFailure: EntryError<Source.Failure>? { stopping.withLock { $0 } }
@@ -648,6 +663,8 @@ final class LargeFile: @unchecked Sendable {
         var next = 0
         var forkOffset = 0
         var failed = false
+        /// A piece's own failure was reported (``fail(_:report:)``): one per file.
+        var reported = false
         var waiters: WaiterQueue<Waiter>
     }
 
@@ -675,6 +692,7 @@ final class LargeFile: @unchecked Sendable {
             turn.next = 0
             turn.forkOffset = forkOffset
             turn.failed = false
+            turn.reported = false
         }
     }
 
@@ -707,6 +725,18 @@ final class LargeFile: @unchecked Sendable {
             return turn.waiters.removeFirst { $0.piece == piece }
         }
         if let next { next.continuation.resume(returning: true) }
+    }
+
+    /// Fails the file with a piece's own error, reported (`report`) unless an earlier piece's was: one failure per file.
+    /// Pieces waiting for their turn, and later ones, end without writing or reporting anything (a failure of theirs
+    /// that only says an earlier piece failed became the extraction's, in place of the volume's `ENOSPC`).
+    func fail(_ error: DiskError, report: (DiskError) -> Void) {
+        let first = turn.withLock { turn -> Bool in
+            defer { turn.reported = true }
+            return !turn.reported
+        }
+        if first { report(error) }
+        failTurns()
     }
 
     /// Marks the file failed: pieces waiting for their turn, and later ones, don't write.

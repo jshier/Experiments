@@ -107,10 +107,10 @@ func queueFanOut(count: Int, capacity: Int, consumers: Int) async -> Int {
 func registerAsyncBenchmarks() {
     // Mallocs counted only where one task runs (the interposer's rule: AGENTS.md, Benchmarks). The contended rows'
     // instructions depend on scheduling: compare their times within one run, and judge the primitives by the
-    // uncontended row and the handoff.
+    // uncontended row and the handoff. System calls and context switches: what waiting costs the kernel.
     let timed = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions], warmupIterations: 1, scalingFactor: .one, maxDuration: .milliseconds(500),
-        maxIterations: 100
+        metrics: [.wallClock, .instructions, .syscalls, .contextSwitches], warmupIterations: 1, scalingFactor: .one,
+        maxDuration: .milliseconds(500), maxIterations: 100
     )
     var counted = timed
     counted.metrics = [.wallClock, .instructions, .mallocCountTotal]

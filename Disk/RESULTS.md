@@ -13,6 +13,51 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-05: file system lanes, prepared files, quarantine at creation (M3 Ultra, idle)
+
+From the review against xaea (NativeAEA/RESULTS.md, same date): writers are tasks on the cooperative pool, which the
+source's decoders fill; a writer handed a file system permit waited for a pool thread first, and the file system sat
+idle meanwhile. Xcode 27.3 beta 2's `.aea` through `nunarchive`, interleaved, medians of 5 rounds:
+
+| Extraction | Before | Lanes, width 6 | Lanes, width 5 (the default now) |
+|---|---|---|---|
+| APFS-compressed, no quarantine | 7.97 s, 33.8 s system | 7.57 s, 31.1 s | **7.50 s**, 26.8 s |
+| Plain | 5.30 s, 20.9 s | 5.15 s, 21.1 s | **5.03 s**, 18.1 s |
+| Quarantined | 9.22 s, 40.8 s | 8.61 s, 37.5 s | **8.50 s**, 31.9 s |
+
+System calls 1.04 M → 0.68 M (1.30 M → 0.88 M quarantined). Manifests byte-identical.
+
+- **`FileSystemLanes`**: file system work runs as jobs drained on global dispatch queues' threads, at most
+  `fileSystemWidth` at once, each with its own `WriterCore`; the permit limiter is gone. Dedicated threads (blocked on
+  a semaphore) measured 2% faster on the compressed rows (7.44 against 7.60 s, 8.34 against 8.52 s quarantined; plain
+  equal) but cost a one-file extraction 40% (141–145 against 100–104 µs); dispatch lanes with the first 4 jobs run on
+  the caller: 101–107 µs. Kept: dispatch.
+- **Small files in batches**: files of at most 1 MiB are prepared by their writer and made 16 (or 512 KiB) to a lane
+  job (`PreparedFiles`); a large file's piece is one job that passes the turn. A writer whose source is writing offers
+  the batch it holds (`PreparedOffers`): whatever waits for one of its files takes the batch and makes it (the planner
+  waiting for a file its writer held prepared, while that writer's source waited for the planner, was a deadlock the
+  review found: 12 of 12 with one writer).
+- **Directories quarantined at creation**: one `setxattr` on `/.vol/DEVICE/INODE/path` with `XATTR_NOFOLLOW_ANY`
+  for each, not an open, `fsetxattr`, close in the directory pass (which remains the fallback). 4.3 million attempts
+  to redirect it with a concurrent rename landed none elsewhere.
+- **Width**: with lanes, system time grows with every lane and the best width moved down from 6:
+
+| Width | Plain | Compressed | Quarantined |
+|---:|---|---|---|
+| 2 | 6.33 s, 12.6 s system | 9.80 s, 18.3 s | |
+| 3 | 5.37 s, 14.2 s | 8.38 s, 20.8 s | 9.44 s, 24.5 s |
+| 4 | 4.95–5.03 s, 15.8 s | 7.62 s, 23.5 s | 8.31 s, 27.7 s |
+| 5 | 4.99 s, 18.0 s | 7.36–7.41 s, 26.8 s | 8.17 s, 31.5 s |
+| 6 | 5.22 s, 21.1 s | 7.51 s, 31.1 s | 8.16 s, 37.2 s |
+| 8 | 5.52 s, 26.5 s | 7.97 s, 39.1 s | |
+| 10 | 6.04 s, 31.3 s | 8.69 s, 47.1 s | |
+| 12 | 6.52 s, 36.1 s | | |
+
+- **Fixed in passing**: a large file's failing piece is reported as itself, once (the pieces behind it could report
+  "an earlier piece failed" first: a full volume was named in 1 of 150 runs); an overfilled exFAT volume's free count
+  larger than its block count is no space (`VolumeSpace`), which was the occasional `aFullVolumeIsFullOnEveryVolume`
+  failure; `OutputFile.truncate(to:)`.
+
 ## 2026-11-28, allocations and system calls (baselines `da-before` → `da-step1`, M1 Max, under load)
 
 A survey of where an extraction allocates and calls the kernel (`~/Scratch/disk-alloc-survey.noindex`), then the fixes
@@ -927,7 +972,7 @@ progress checks in `writesLargeFilesInPieces`, the source's error in `recordsFai
 | One `fsetattrlist` with `ATTR_CMN_MODTIME \| ATTR_CMN_ACCESSMASK \| ATTR_CMN_FLAGS`, flags `UF_COMPRESSED`? | Works: the file reads back decompressed, the mtime given **sticks** (separately, `fchflags(UF_COMPRESSED)` set it to now) | One call finishes every entry |
 | … with `UF_IMMUTABLE` in the same call? | Works, times set | No separate "locking flags last" call |
 | zlib `decmpfs` type 3 (inline)? | Reads back | `.zlibInline` |
-| zlib type 4 (Resource Manager fork layout)? | `open` fails `EINVAL` with the layout tried (header, cmpf map, LE offset/size pairs) | zlib is inline only; bigger files stay plain |
+| zlib type 4 (Resource Manager fork layout)? | Yes, with afsctool's layout (2026-12-05: big-endian header at 0, the resource's length at 0x100, the LE count and (offset, size) pairs from 0x104, the chunks, the 50-byte map, which the kernel requires: without it `open` fails `EINVAL`, as the first probe's did) | `StoragePolicy.compressing(.zlib, level:)`: inline (3) or a fork (4); `zlibInline` (an archive's `AFT` 3) stays inline only |
 | `O_UNIQUE`/`AT_UNIQUE` (new: fail on a vnode with several links)? | Exists | Not needed: hard links are only to files the plan wrote |
 
 ### Calls per entry (`Disk syscalls`, exact, from the `syscalls` baseline)

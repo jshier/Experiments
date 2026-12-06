@@ -38,7 +38,7 @@ public import Synchronization
 ///   - mutex: The lock and state the wait depends on: the same lock under which a resume finds the stored continuation.
 ///   - decide: Runs once, under `mutex`, before the task suspends.
 /// - Returns: The value the task is resumed with.
-@inlinable
+@export(implementation)
 public nonisolated(nonsending) func wait<Value, State: ~Copyable>(
     in mutex: borrowing Mutex<State>, _ decide: (inout sending State, inout Continuation<Value, Never>?) -> Value?
 ) async -> Value {
@@ -61,23 +61,23 @@ public nonisolated(nonsending) func wait<Value, State: ~Copyable>(
 @frozen
 public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     /// The ring: `head..<head + count`, wrapping, holds the elements; the other slots are `nil`.
-    @usableFromInline var slots: UniqueArray<Element?>
-    @usableFromInline var head = 0
-    @usableFromInline var _count = 0
+    @export(implementation) var slots: UniqueArray<Element?>
+    @export(implementation) var head = 0
+    @export(implementation) var _count = 0
 
     /// A queue with room for `capacity` elements before it grows.
-    @inlinable
+    @export(implementation)
     public init(capacity: Int) {
         slots = Self.emptySlots(max(1, capacity))
     }
 
     /// A queue with no storage: what ``removeAll()`` returns when nothing waits (it allocates nothing).
-    @inlinable
+    @export(implementation)
     init() {
         slots = UniqueArray()
     }
 
-    @inlinable
+    @export(implementation)
     static func emptySlots(_ capacity: Int) -> UniqueArray<Element?> {
         UniqueArray(capacity: capacity) { output in
             for _ in 0..<capacity {
@@ -87,22 +87,22 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     }
 
     /// The elements waiting.
-    @inlinable
+    @export(implementation)
     public var count: Int { _count }
 
     /// Whether nothing waits.
-    @inlinable
+    @export(implementation)
     public var isEmpty: Bool { _count == 0 }
 
     /// The slot `offset` places after the head, wrapped by a compare (no division).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func slot(_ offset: Int) -> Int {
         let index = head &+ offset
         return index >= slots.count ? index &- slots.count : index
     }
 
     /// Adds `element` at the end.
-    @inlinable
+    @export(implementation)
     public mutating func append(_ element: consuming Element) {
         if _count == slots.count { grow() }
         slots[slot(_count)] = consume element
@@ -126,7 +126,7 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     }
 
     /// Removes and returns the oldest element, or `nil` if there's none.
-    @inlinable
+    @export(implementation)
     public mutating func popFirst() -> Element? {
         guard _count > 0 else { return nil }
         let element = slots[head].take()
@@ -137,7 +137,7 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     }
 
     /// Removes and returns the oldest element matching `predicate`, keeping the others in order.
-    @inlinable
+    @export(implementation)
     public mutating func removeFirst(where predicate: (borrowing Element) -> Bool) -> Element? {
         var found = -1
         for offset in 0..<_count {
@@ -162,7 +162,7 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
 
     /// Removes every element matching `predicate`, to resume outside the lock: those in a queue of their own, oldest
     /// first, and the others kept in order. Allocates only when one matches.
-    @inlinable
+    @export(implementation)
     public mutating func removeAll(where predicate: (borrowing Element) -> Bool) -> WaiterQueue<Element> {
         var removed = WaiterQueue()
         var kept = 0
@@ -185,7 +185,7 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
 
     /// Removes everything, to resume outside the lock: the elements in a queue of their own, oldest first, and this
     /// queue empty with the same capacity. Allocates only when something waits (for closing, once).
-    @inlinable
+    @export(implementation)
     public mutating func removeAll() -> WaiterQueue<Element> {
         guard _count > 0 else { return WaiterQueue() }
         var all = WaiterQueue(capacity: slots.count)

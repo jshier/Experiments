@@ -19,6 +19,96 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped
+
+Baselines `m3u-1205-before` (the tree before any change, from a snapshot) → `m3u-1205-after`, each in the three builds
+(`-portable`, `-portable-no-c`); Swift 6.4.4, Xcode 27.3. Other sessions kept the load at 3–28, so instruction counts
+carry the claims; times only from interleaved runs. The plan, findings, and what was deferred:
+`Writeups/Perf-Pass-Plan-2026-12-05.md`; lessons: `LESSONS.md`, 2026-12-05.
+
+What changed: bounds checks that wrapped near `Int.max` (`BytesWriter.copy(fromDistance:count:allowingOverrun:)`,
+`RawSpan.commonPrefixLength`, bit-field offsets), compared without wrapping; BytesCrypto's partial blocks without byte
+loops, GCM tail counters, TLS records without three copies of the AEAD, AES key schedule on `aese`, P-384's borrow
+chain and squares, RFC 6979 specialized per hash, scrypt without a zeroing pass; CRC-32's wrappers `@inlinable`; 535
+generic declarations and internal stored properties of public types `@export(implementation)`.
+
+Instructions, every row of the three builds compared: only these moved more than 3%, all down (the rest within ±0.5%,
+except contended Async rows, which swing 2–40× between runs):
+
+| Benchmark | before | after | change |
+|---|---:|---:|---:|
+| ECDSA sign P-384 | 3.09 M | 2.58 M | −16.6% |
+| ECDSA sign P-256, RFC 6979 from a SHA-256 digest | 233 K | 209 K | −10.3% |
+| LEB128: 1-4 B, read | 2.19 M | 1.99 M | −8.7% |
+| LEB128: 1-4 B, read(requiringMinimal: true) | 2.27 M | 2.08 M | −8.4% |
+
+LEB128's gain is `@export`'s: Bytes no longer emits the generic `read(LEB128.self)`, so `_readLEB128` stopped being a
+thunk to a signature-optimized copy. The crypto rows, with CryptoComparison's (AES-GCM small messages −4 to −10%,
+every P-384 operation −15 to −17%), are in `CryptoComparison/RESULTS.md`.
+
+- **The bounds fixes cost nothing measurable here**: back-reference and span-copy rows, three interleaved rounds of
+  before and after, cross over within noise (separate runs had shown +4–10%, which was load). One extra instruction per
+  copy does show in BytesCompression's Brotli decode (+0.8–2.1% instructions; `BytesCompression/RESULTS.md`).
+- **`@export(implementation)`**: `__text` of BytesBenchmarks 2,854,096 → 2,471,144 B (−13.4%), Base64Benchmarks
+  1,769,740 → 1,411,176 (−20.3%), CompressionBenchmarks 3,887,784 → 3,512,800 (−9.6%): unspecialized generic copies
+  and unused accessors no longer linked (baselines `m3u-1205-preexport` → `m3u-1205-export`: every row equal but
+  LEB128's). That was 613 declarations; 78 of them, members of internal or `package` types, went back to
+  `@inlinable`/`@usableFromInline` (a 6.5-dev compiler crashes on them under `-enable-testing`: `LESSONS.md`), and with
+  the pass's other changes the binaries end at 2,490,884 B (−12.7% from before), 1,425,296 (−19.5%), and 3,556,300
+  (−8.5%). Tests pass on both toolchains.
+
+## 2026-11-29, M3 Ultra: probes again
+
+`Tools/probe all` on the idle M3 Ultra (load 1.98 at the start), Bytes at commit `331729b` (clean tree), saved as
+`Tools/probes/results/M3-Ultra-2026-11-29/` (extra tables in `extra/`: `tbl`/`tbx` reruns and `Tools/cpu-probe`'s
+`freq`, `insn`, and `bandwidth`). Compared with `M3-Ultra-2026-11-20/` (`Tools/probe compare … --min-change 5`).
+
+| | |
+|---|---|
+| Machine | `Mac15,14`, 24 P + 8 E, 256 GB; macOS 27.2.1 (26B131), Xcode 27.3 (27C5035i), Swift 6.4.4, clang 21.0.0 |
+| Caches | P: L1D 128 KB, L1I 192 KB, L2 16 MB per 6 cores; E: 64 / 128 KB, L2 4 MB per 4; SME and SME2 absent |
+| Clock | 4.05 GHz (`insn-clock.tsv`: 4.04–4.05 in three runs; `cpu-probe freq` 3.99, its `insn` header 4.03) |
+
+**What didn't change** (within noise): every instruction row but two, below; memory latency (L1 1.00 ns, L2 3.7–9.4 ns,
+DRAM 121–130 ns); one-thread read 130 GB/s peak (32 KB), 78 GB/s at 256 MB; stores 124 GB/s; multi-thread read about
+254 GB/s from 16–20 threads (250.6 at 32); segment counts (no one-segment rows at any lane count); encoding by lanes.
+Rows that did move are in the 16–96 MB latency range (system-level cache with page walks, ±20–50%) and 2–6-thread read
+bandwidth (0.86–0.92x, about 10% of run-to-run variation here).
+
+| Instruction row | 2026-11-20 | 2026-11-29 |
+|---|---|---|
+| `tbl` 4 registers, per cycle (16 chains / 8 chains) | 1.08 / 0.91 | 1.29 / 1.01; reruns 1.29 / 1.30 and 1.08 / 1.33 |
+| `tbl` 3 registers, per cycle at 8 chains | 1.59 | 1.99; reruns 1.70, 1.74 (2.0 at 16 chains in every run) |
+| `tbx` 4 registers, per cycle at 8 / 16 chains | 0.79 / 0.97 | 1.00 / 0.79; rerun 1.00 / 1.00 |
+
+Neither is a hardware change: `tbl` with 4 registers is **bimodal** (1.08–1.39 a cycle across runs, including 1.33–1.39
+in two other idle runs on 2026-11-20), and 11-20's `tbl` 3 row was taken under load. Read the table in the
+write-up as a range.
+
+**What changed**, from Bytes (not the hardware):
+
+| Row | 2026-11-20 | 2026-11-29 | Ratio |
+|---|---|---|---|
+| CRC-32, 256 KB | 73.1 GB/s | 85.0 | 1.16 |
+| CRC-32, 1 MB | 73.4 | 85.6 | 1.17 |
+| CRC-32, 4 / 8 / 32 MB | 75.1 / 75.2 / 77.0 | 84.4 / 85.2 / 84.3 | 1.12 / 1.13 / 1.09 |
+| CRC-32, 64 B / 1 KB | 16.1 / 67.7 | 15.2 / 63.4 | 0.94 (noise-sized) |
+| Adler-32, 1 MB | 101.2 | 106.3 | 1.05 (noise) |
+| Decoder, dickens level 1, 1 / 8 / 32 lanes | 12.0 / 1.7 / 0.7 ms | 10.7 / 1.6 / 0.6 ms | 0.89 / 0.94 / 0.86 |
+| Decoder, mozilla level 1, 8 / 32 lanes | 8.0 / 2.7 ms | 7.5 / 2.4 ms | 0.94 / 0.89 |
+
+Across the `segments.tsv` rows that moved 5% or more, the decoder's time is 0.83–0.95 of 11-20's (5–17% faster, mostly
+5–10%; a few 0.1 ms rows go the other way, 1.09–1.17, from the table's resolution). Commits since the 11-20 set that may
+explain it: for CRC-32, `7966eda` (2026-11-27: the fold with 12 accumulators, the 2026-11-27 section's
+`crc-old-1` → `crc-new-{1,2}`, 1,000,003 bytes 17.2 → 15.3–15.6 µs on the M1 Max; it also touched `CRC32Tables.swift`) and
+earlier changes to `CRC32.swift` (`e76938e`, `425420e`, `10c3fda`); for the decoder, the compression commits `e76938e`,
+`7966eda`, `331729b`. Not bisected, so only "may". Write-up with the M1 Max comparison: `Writeups/M1-Max-vs-M3-Ultra.md`.
+
+New rows in `extra/cpu-probe-insn.tsv` (4.03 GHz; latency, per cycle): `umaxv.16b` 3, 4; `sri.16b` 2, 3.9; `shrn.8b` 3, 4;
+`addp.16b` 2, 4; `cmhs.16b` 2, 4; `tbx` 3 registers 4, 1.22; `sha1c` 4, 0.25; `ld4` 64 B 0.50; `ld1` ×4 64 B 0.72.
+`cpu-probe bandwidth` by threads: reads 168 GB/s at 1 thread and 3,558 at 24 from 32 KB each; 115 and 2,277 from 1 MB;
+124 at 1 thread, 192 at 24, 241 at 32 from 256 MB; stores from 32 KB 107 and 647 at 24.
+
 ## 2026-11-28, last: phase 3's primitives against swift-crypto 5.2.0 and BoringSSL (M1 Max, idle)
 
 swift-crypto on Darwin re-exports CryptoKit for everything in `Crypto` (no switch builds its BoringSSL backend there in

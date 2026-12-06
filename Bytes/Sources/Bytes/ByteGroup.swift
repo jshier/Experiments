@@ -47,7 +47,7 @@ public extension ByteGroup {
     internal static var _mask: Integer { Integer.max &>> (Integer.bitWidth &- 8 &* byteCount) }
 
     /// The bytes read as a big-endian integer: the first byte is the most significant.
-    @inlinable
+    @export(implementation)
     var bigEndian: Integer {
         littleEndian.byteSwapped &>> (Integer.bitWidth &- 8 &* Self.byteCount)
     }
@@ -55,7 +55,7 @@ public extension ByteGroup {
     /// Creates a value from the low `byteCount` bytes of `value`, most significant byte first.
     ///
     /// - Parameter value: The integer; bytes above `byteCount` are discarded.
-    @inlinable
+    @export(implementation)
     init(bigEndian value: Integer) {
         // Byte-swapping moves the low `byteCount` bytes to the top; shifting brings them back down, reversed.
         self.init(littleEndian: value.byteSwapped &>> (Integer.bitWidth &- 8 &* Self.byteCount))
@@ -65,7 +65,7 @@ public extension ByteGroup {
     ///
     /// - Parameter byteOrder: Which end holds the most significant byte.
     /// - Returns: The integer, with the group's bytes in its low `byteCount` bytes.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func integer(_ byteOrder: ByteOrder) -> Integer {
         switch byteOrder {
         case .littleEndian: littleEndian
@@ -85,7 +85,7 @@ public extension ByteGroup {
     ///   - type: The signed integer type to return; defaults to `Int`.
     /// - Returns: The sign-extended value.
     /// - Precondition: `I` is at least as wide as the group.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func signedInteger<I: FixedWidthInteger & SignedInteger>(_ byteOrder: ByteOrder, as _: I.Type = Int.self) -> I {
         precondition(I.bitWidth >= 8 &* Self.byteCount, "\(I.self) is narrower than \(Self.self)")
         // The group's bits at the top of `I`, then an arithmetic shift back down copies the sign bit.
@@ -98,7 +98,7 @@ public extension ByteGroup {
     /// - Parameters:
     ///   - value: The integer; bytes above `byteCount` are discarded.
     ///   - byteOrder: Which end of the group holds `value`'s most significant byte.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     init(_ value: Integer, _ byteOrder: ByteOrder) {
         switch byteOrder {
         case .littleEndian: self.init(littleEndian: value)
@@ -116,7 +116,7 @@ public extension ByteGroup {
     /// - Parameter body: Receives the bytes. The span is valid only inside it.
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func withBytes<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
         // The integer's little-endian representation is the group's bytes in memory order on any host.
         try withUnsafeBytes(of: littleEndian.littleEndian) { buffer throws(E) in
@@ -131,7 +131,7 @@ public extension ByteGroup {
     ///
     /// - Parameter index: The byte's position, 0 through `byteCount - 1`.
     /// - Precondition: `index` is in range.
-    @inlinable
+    @export(implementation)
     subscript(index: Int) -> UInt8 {
         get {
             precondition(index >= 0 && index < Self.byteCount, "Byte index \(index) out of range")
@@ -158,7 +158,7 @@ public extension ByteGroup {
     /// - Parameters:
     ///   - lhs: The first operand.
     ///   - rhs: The second operand.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func ^(lhs: Self, rhs: Self) -> Self { Self(littleEndian: lhs.littleEndian ^ rhs.littleEndian) }
 
     /// The bitwise AND of each byte.
@@ -166,7 +166,7 @@ public extension ByteGroup {
     /// - Parameters:
     ///   - lhs: The first operand.
     ///   - rhs: The second operand.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func &(lhs: Self, rhs: Self) -> Self { Self(littleEndian: lhs.littleEndian & rhs.littleEndian) }
 
     /// The bitwise OR of each byte.
@@ -174,13 +174,13 @@ public extension ByteGroup {
     /// - Parameters:
     ///   - lhs: The first operand.
     ///   - rhs: The second operand.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func |(lhs: Self, rhs: Self) -> Self { Self(littleEndian: lhs.littleEndian | rhs.littleEndian) }
 
     /// Each byte's bits inverted.
     ///
     /// - Parameter value: The operand.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static prefix func ~(value: Self) -> Self { Self(littleEndian: ~value.littleEndian) }
 
     /// Whether the bits selected by `mask` equal `value`'s: a header's version and must-be-zero bits
@@ -195,29 +195,29 @@ public extension ByteGroup {
     ///   - value: The expected bits, with every bit outside `mask` clear (checked by an assertion).
     ///   - mask: The bits to compare.
     /// - Returns: `true` if `self & mask == value`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func matches(_ value: Self, mask: Self) -> Bool {
         assert(value & ~mask == Self(littleEndian: 0), "The value has bits outside the mask")
         return self & mask == value
     }
 
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func ^=(lhs: inout Self, rhs: Self) { lhs = lhs ^ rhs }
 
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func &=(lhs: inout Self, rhs: Self) { lhs = lhs & rhs }
 
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func |=(lhs: inout Self, rhs: Self) { lhs = lhs | rhs }
 
     /// The first `H.byteCount` bytes, as `H`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal func _lowHalf<H: ByteGroup>(_: H.Type) -> H {
         H(littleEndian: H.Integer(truncatingIfNeeded: littleEndian))
     }
 
     /// The last `H.byteCount` bytes, as `H`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal func _highHalf<H: ByteGroup>(_: H.Type) -> H {
         H(littleEndian: H.Integer(truncatingIfNeeded: littleEndian &>> (8 &* H.byteCount)))
     }
@@ -225,7 +225,7 @@ public extension ByteGroup {
     /// Replaces the first `H.byteCount` bytes.
     ///
     /// - Parameter half: The new first bytes.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal mutating func _setLowHalf<H: ByteGroup>(_ half: H) {
         let mask = Integer(truncatingIfNeeded: H._mask)
         self = Self(littleEndian: littleEndian & ~mask | Integer(truncatingIfNeeded: half.littleEndian))
@@ -234,7 +234,7 @@ public extension ByteGroup {
     /// Replaces the last `H.byteCount` bytes.
     ///
     /// - Parameter half: The new last bytes.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal mutating func _setHighHalf<H: ByteGroup>(_ half: H) {
         let shift = 8 &* H.byteCount
         let mask = Integer(truncatingIfNeeded: H._mask) &<< shift
@@ -416,7 +416,7 @@ public extension ByteGroup {
     ///
     /// - Parameter elements: The bytes.
     /// - Precondition: `elements.count == byteCount`.
-    @inlinable
+    @export(implementation)
     init(arrayLiteral elements: UInt8...) {
         precondition(elements.count == Self.byteCount, "\(Self.self) needs exactly \(Self.byteCount) bytes")
         var value: Integer = 0
@@ -436,7 +436,7 @@ public extension ByteGroup {
     ///
     /// - Parameter value: The literal's value.
     /// - Precondition: `value` fits in `byteCount` bytes.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     init(integerLiteral value: Integer) {
         precondition(value <= Self._mask, "\(Self.self) literals have at most \(Self.byteCount) bytes")
         // The bytes reversed with shifts, not `init(bigEndian:)`'s byte swap: the compiler evaluates a
@@ -464,7 +464,7 @@ public extension ByteGroup where Integer == UInt128 {
     ///
     /// Computed on 64-bit halves rather than with a 128-bit byte swap and shift, so loops over
     /// ``Byte9`` through ``Byte16`` vectorize: LLVM won't vectorize 128-bit arithmetic.
-    @inlinable
+    @export(implementation)
     var bigEndian: UInt128 {
         // Byte-swapping 128 bits swaps the halves and byte-swaps each.
         let top = UInt64(truncatingIfNeeded: littleEndian).byteSwapped

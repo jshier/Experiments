@@ -380,4 +380,62 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
             }
         }
     }
+
+    /// Random keys of each size against CommonCrypto's AES-ECB, the hardware cipher and the portable one: the key
+    /// schedule (SubWord with `aese` on hardware builds, the arithmetic S-box on portable ones) for every key size.
+    @Test func keyScheduleMatchesCommonCrypto() {
+        var rng = SplitMix64(seed: 0x5B0D)
+        for keyLength in [16, 24, 32] {
+            for _ in 0..<100 {
+                let key = rng.bytes(keyLength), block = rng.bytes(16)
+                let aes = AES(key: key.span.bytes)
+                let expected = Self.referenceKeystream(key: key, counterBlocks: [block])
+                let ciphertext = aes.encrypt(SIMD16<UInt8>(block))
+                #expect((0..<16).map { ciphertext[$0] } == expected, "\(keyLength * 8)-bit key")
+                let portable = aes.encryptPortably(SIMD16<UInt8>(block))
+                #expect((0..<16).map { portable[$0] } == expected, "\(keyLength * 8)-bit key, portable")
+            }
+        }
+    }
+
+    /// Two calls whose first leaves every amount of keystream pending (0–15 bytes, after 0–2 whole blocks), and a
+    /// second of every length from 0 to 33 that uses some, all, or more than the pending bytes; then a third with the
+    /// rest. In place and not, both counter layouts, both key sizes; no call writes past its piece.
+    @Test(arguments: [16, 32])
+    func counterModePendingKeystreamAtEveryLength(keyLength: Int) {
+        var rng = SplitMix64(seed: UInt64(keyLength) &+ 0x9E4D)
+        let key = rng.bytes(keyLength)
+        let aes = AES(key: key.span.bytes)
+        let message = rng.bytes(200)
+        let prefix12 = rng.bytes(12)
+        for model in [CounterModel.littleEndian128(3), .bigEndian32(prefix: prefix12, low: UInt32.max - 1)] {
+            let stream = (0..<(message.count / 16 + 1)).flatMap { index in
+                let block = aes.encrypt(SIMD16<UInt8>(model.block(index)))
+                return (0..<16).map { block[$0] }
+            }
+            let expected = (0..<message.count).map { message[$0] ^ stream[$0] }
+            for first in 0...33 {
+                for second in 0...33 {
+                    let pieces = [0..<first, first..<(first + second), (first + second)..<message.count]
+                    for inPlace in [false, true] {
+                        var counter = model.counter()
+                        var output = inPlace ? message : [UInt8](repeating: 0xA5, count: message.count)
+                        for piece in pieces {
+                            let after = Array(output[piece.upperBound...])
+                            var span = output.mutableSpan
+                            var raw = MutableRawSpan(mutating: &span)
+                            var target = raw._mutatingExtracting(piece)
+                            if inPlace {
+                                aes.counterMode(&target, counter: &counter)
+                            } else {
+                                aes.counterMode(message.span.bytes.extracting(piece), into: &target, counter: &counter)
+                            }
+                            #expect(Array(output[piece.upperBound...]) == after, "\(model), pieces \(first), \(second): wrote past \(piece)")
+                        }
+                        #expect(output == expected, "\(model), pieces \(first), \(second)\(inPlace ? ", in place" : "")")
+                    }
+                }
+            }
+        }
+    }
 }

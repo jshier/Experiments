@@ -98,7 +98,7 @@ import Testing
         defer { directory.remove() }
         let (url, keys, files) = try ExtractionTests.xcodeStyleArchive(blockSize: "1k")
         var options = AEAExtractionOptions()
-        options.diskCompression = .lzfse // LZBITMAP's encoder is slow in debug builds.
+        options.diskCompression = .compressed(.lzfse) // LZBITMAP's encoder is slow in debug builds.
         options.read.decodeThreads = decoders
         options.read.extraBuffers = extra
         options.read.bufferBudget = budget
@@ -117,6 +117,54 @@ import Testing
         #expect(ExtractionSink.walkBuffers(held: writers, blockCapacity: 65_536) == 1)
         #expect(ExtractionSink.walkBuffers(held: writers, blockCapacity: 9_363) == 7)
         #expect(ExtractionSink.walkBuffers(held: writers, blockCapacity: 9_362) == 1) // Stored plain: no chunks.
+    }
+
+    /// The window by reader when none is asked for: 8 for an extraction (writers hold buffers), four times the decoders
+    /// for a reader that writes nothing; what was asked for, whenever it was.
+    @Test func extraBuffersByReader() {
+        var options = AEAReadOptions()
+        options.decodeThreads = 6
+        #expect(options.resolvedExtraBuffers(held: 4) == 8)
+        #expect(options.resolvedExtraBuffers(held: 0) == 24)
+        options.extraBuffers = 3
+        #expect(options.resolvedExtraBuffers(held: 4) == 3)
+        #expect(options.resolvedExtraBuffers(held: 0) == 3)
+        options.extraBuffers = 0
+        #expect(options.resolvedExtraBuffers(held: 0) == 0)
+        options.extraBuffers = nil
+        options.decodeThreads = 0
+        #expect(options.resolvedExtraBuffers(held: 0) == 4)
+    }
+
+    /// The budget by reader when none is given: an extraction's stays 64 MiB a core (at least 1 GiB); a reader that
+    /// writes nothing gets room for its window, 100 MiB a core, within an eighth of the memory and never below the
+    /// extraction's; a budget given is the budget for both.
+    @Test func bufferBudgetByReader() {
+        var options = AEAReadOptions()
+        let process = ProcessInfo.processInfo
+        let extraction = max(1 << 30, process.activeProcessorCount * (64 << 20))
+        #expect(options.resolvedBufferBudget(held: 4) == extraction)
+        let reader = options.resolvedBufferBudget(held: 0)
+        #expect(reader == max(extraction, min(Int(process.physicalMemory) / 8, process.activeProcessorCount * (100 << 20))))
+        #expect(reader >= extraction && (reader == extraction || reader <= Int(process.physicalMemory) / 8))
+        options.bufferBudget = 6 << 20
+        #expect(options.resolvedBufferBudget(held: 4) == 6 << 20)
+        #expect(options.resolvedBufferBudget(held: 0) == 6 << 20)
+    }
+
+    /// A `pbz` stream's blocks inside segments get what the segments' buffers leave of the budget; when the reader chose
+    /// the budget, at least half an extraction's however much its window of segments took (16 MiB segments on 10 cores
+    /// left 50 MiB: one decoder); a budget given is kept to.
+    @Test func blocksInsideSegmentsKeepABudget() {
+        var options = AEAReadOptions()
+        let reader = options.resolvedBufferBudget(held: 0), floor = AEAReadOptions.defaultBufferBudget / 2
+        #expect(options.blockBudget(held: 0, beside: 1 << 20) == reader - (1 << 20))
+        #expect(options.blockBudget(held: 0, beside: reader - 1) == floor)
+        #expect(options.blockBudget(held: 0, beside: reader + (1 << 30)) == floor)
+        #expect(options.blockBudget(held: 4, beside: AEAReadOptions.defaultBufferBudget) == floor)
+        options.bufferBudget = 6 << 20
+        #expect(options.blockBudget(held: 0, beside: 4 << 20) == 2 << 20)
+        #expect(options.blockBudget(held: 0, beside: 8 << 20) == -(2 << 20))
     }
 
     // MARK: Metadata blobs (B2)

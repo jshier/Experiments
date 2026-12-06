@@ -3,9 +3,10 @@ import BytesAsync
 import Darwin
 import Synchronization
 
-// Disk's waits (a job, room in the queue, a file system permit, a large-file slot, a fork's turn, the writers' end) are
-// BytesAsync's: `Mutex` state plus a `Continuation`, taken synchronously under the lock when nothing has to wait.
-// `AsyncLimiter`, `AsyncIndexPool`, `AsyncLatch`, and `WaiterQueue` are used as they are; the write queue below is
+// Disk's waits (a job, room in the queue, a large-file slot, a fork's turn, the writers' end) are BytesAsync's: `Mutex`
+// state plus a `Continuation`, taken synchronously under the lock when nothing has to wait (a file system lane's work is
+// a `Continuation` resumed by the lane: `FileSystemLanes.run`). `AsyncIndexPool`, `AsyncLatch`, and `WaiterQueue` are
+// used as they are; the write queue below is
 // Disk's own, for its path ring and low-water mark. Scratch memory is Bytes' `RawStorage`.
 
 /// A path for error messages: NUL-terminated bytes the caller keeps valid while it may throw, made into a string only
@@ -156,14 +157,15 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         case wait
     }
 
-    /// What `push` does, decided under the lock (the same).
-    private enum Offer: ~Copyable {
-        case added(Continuation<Void, Never>?)
-        case full
-        case closed
+    /// What `push` does, decided under the lock. Copyable, the consumer to wake passed apart (`offer`'s `waking`): a
+    /// noncopyable `added(Continuation?)` beside two empty cases was destroyed, in a debug build, as its payload when it
+    /// was `.full` (at the end of each turn of `push`'s loop), and trapped: "Continuation was deinitialized without being
+    /// resumed".
+    private enum Offer {
+        case added, full, closed
     }
 
-    private func offer(_ job: Job, _ address: UInt, _ pathCount: Int, _ state: inout State) -> Offer {
+    private func offer(_ job: Job, _ address: UInt, _ pathCount: Int, _ state: inout State, waking consumer: inout Continuation<Void, Never>?) -> Offer {
         if state.closed { return .closed }
         guard state.count < capacity, let start = reservePath(pathCount, &state) else { return .full }
         let slot = (state.head + state.count) % capacity
@@ -176,7 +178,8 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         state.pathHead = start + pathCount
         state.pathUsed += pathCount
         state.count += 1
-        return .added(state.consumers.popFirst())
+        consumer = state.consumers.popFirst()
+        return .added
     }
 
     /// Adds a job and its path, suspending while the queue is full.
@@ -188,9 +191,10 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         // the caller keeps its bytes valid, until this returns.
         let address = UInt(bitPattern: path.baseAddress), pathCount = path.count
         while true {
-            switch state.withLock({ offer(job, address, pathCount, &$0) }) {
-            case let .added(consumer):
-                consumer?.resume()
+            var consumer: Continuation<Void, Never>?
+            switch state.withLock({ offer(job, address, pathCount, &$0, waking: &consumer) }) {
+            case .added:
+                consumer.take()?.resume()
                 return true
             case .closed:
                 return false
@@ -213,29 +217,8 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     /// and empty.
     nonisolated(nonsending) func pop(pathInto pathBuffer: UnsafeMutableRawPointer) async -> (job: Job, pathCount: Int)? {
         while true {
-            let take: Take = state.withLock { state in
-                guard !state.isEmpty else { return state.closed ? .done : .wait }
-                // Unsafe: moves a slot out. Safe: the oldest queued slot, initialized by `offer`; uninitialized again
-                // after, as the state's new head records.
-                let slot = unsafe (ring + state.head).move()
-                let start = slot.pathStart, count = slot.pathCount
-                // Unsafe: the path's bytes from the ring into the caller's buffer. Safe: written by `offer` under this
-                // lock, two paths under `PATH_MAX` bytes and a NUL at most; the buffer holds those and the NUL (the
-                // caller's contract).
-                unsafe pathBuffer.copyMemory(from: paths.base + start, byteCount: count)
-                // Unsafe: the NUL after them. Safe: within the caller's buffer, as above.
-                unsafe pathBuffer.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
-                let job = slot.job
-                state.head = (state.head + 1) % capacity
-                state.count -= 1
-                state.pathTail = start + count
-                state.pathUsed -= count
-                // A waiting producer is woken at the low-water mark. Some pop reaches it: an empty queue meets it.
-                guard !state.producers.isEmpty, state.count <= capacity / 2, state.pathUsed <= pathCapacity / 2 else {
-                    return .job(job, count, nil)
-                }
-                return .job(job, count, state.producers.popFirst())
-            }
+            // Unsafe: the caller's buffer to `take`. Safe: the caller's contract, as `take` needs.
+            let take: Take = state.withLock { unsafe self.take(pathInto: pathBuffer, &$0) }
             switch consume take {
             case let .job(job, count, producer):
                 producer?.resume()
@@ -250,6 +233,47 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// The oldest job, as ``pop(pathInto:)`` takes it, if one is queued now; `nil` (never suspending) if none is, closed
+    /// or not. A writer holding prepared files takes its next job this way, and writes them before it waits.
+    func tryPop(pathInto pathBuffer: UnsafeMutableRawPointer) -> (job: Job, pathCount: Int)? {
+        // Unsafe: the caller's buffer to `take`. Safe: the caller's contract, as `take` needs.
+        let take: Take = state.withLock { unsafe self.take(pathInto: pathBuffer, &$0) }
+        switch consume take {
+        case let .job(job, count, producer):
+            producer?.resume()
+            return (job, count)
+        case .done:
+            return nil
+        case .wait:
+            return nil
+        }
+    }
+
+    /// Moves the oldest job out under the lock, its path into `pathBuffer` (``WriterCore/pathCapacity`` bytes) with a
+    /// NUL after it, and picks the producer to wake at the low-water mark; or says why there's none.
+    private func take(pathInto pathBuffer: UnsafeMutableRawPointer, _ state: inout State) -> Take {
+        guard !state.isEmpty else { return state.closed ? .done : .wait }
+        // Unsafe: moves a slot out. Safe: the oldest queued slot, initialized by `offer`; uninitialized again after, as
+        // the state's new head records.
+        let slot = unsafe (ring + state.head).move()
+        let start = slot.pathStart, count = slot.pathCount
+        // Unsafe: the path's bytes from the ring into the caller's buffer. Safe: written by `offer` under this lock, two
+        // paths under `PATH_MAX` bytes and a NUL at most; the buffer holds those and the NUL (the caller's contract).
+        unsafe pathBuffer.copyMemory(from: paths.base + start, byteCount: count)
+        // Unsafe: the NUL after them. Safe: within the caller's buffer, as above.
+        unsafe pathBuffer.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
+        let job = slot.job
+        state.head = (state.head + 1) % capacity
+        state.count -= 1
+        state.pathTail = start + count
+        state.pathUsed -= count
+        // A waiting producer is woken at the low-water mark. Some pop reaches it: an empty queue meets it.
+        guard !state.producers.isEmpty, state.count <= capacity / 2, state.pathUsed <= pathCapacity / 2 else {
+            return .job(job, count, nil)
+        }
+        return .job(job, count, state.producers.popFirst())
     }
 
     /// No more jobs: waiting consumers finish once the queue is empty, and waiting producers give up.

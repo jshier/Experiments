@@ -24,7 +24,9 @@ public final class LiveArchiveExpander: ArchiveExpander {
 
     private let running = Mutex<[UUID: Running]>([:])
 
-    private static let log = Logger(subsystem: "com.jonshier.Nunarchiver", category: "expansion")
+    /// The bundle's identifier as the subsystem: `com.jonshier.Nunarchiver`, or `com.jonshier.Nunarchiver.debug` for a
+    /// Debug build.
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.jonshier.Nunarchiver", category: "expansion")
 
     /// The App Nap opt-out held while anything expands, and how many expansions hold it.
     private let activity = Mutex<(holders: Int, token: any NSObjectProtocol?)>((0, nil))
@@ -68,7 +70,9 @@ public final class LiveArchiveExpander: ArchiveExpander {
         // efficiency cores (Xcode's xip: minutes instead of 10 s). A child task keeps the caller's cancellation.
         let outcome = await withPriority(.userInitiated) { () async -> ExpansionOutcome in
             do throws(ArchiveError) {
-                let result = try await ArchiveExpansion.expand(path, credentials: credentials, progress: progress)
+                var options = ArchiveOptions()
+                options.diskCompression = LiveWorkspace.diskCompression
+                let result = try await ArchiveExpansion.expand(path, credentials: credentials, progress: progress, options: options)
                 // Every shortfall in the log (hard links copied and flags dropped too); the user is told only of
                 // what they should act on.
                 let shortfalls = result.summary.shortfalls
@@ -85,7 +89,7 @@ public final class LiveArchiveExpander: ArchiveExpander {
                 if case let .credential(request) = error { return .needsCredential(request) }
                 if Task.isCancelled || error.isCancellation { return .cancelled }
                 // The failure as the package reported it (the call and the path, for file system errors), for
-                // diagnosing from the system log: `log show --predicate 'subsystem == "com.jonshier.Nunarchiver"'`.
+                // diagnosing from the system log: `log show --predicate 'subsystem == "com.jonshier.Nunarchiver"'` (`….debug` for a Debug build).
                 Self.log.error(
                     "\(archive.path, privacy: .public): failed: \(String(describing: error), privacy: .public) [\(String(reflecting: error), privacy: .public)]"
                 )

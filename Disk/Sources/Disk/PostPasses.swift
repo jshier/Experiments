@@ -666,7 +666,7 @@ extension Planner {
             guard descriptor >= 0 else { throw .system("open", path: name, code: errno) }
         }
         defer { if fix.descriptor < 0 { Sys.close(descriptor) } }
-        if let quarantine, let code = quarantine.apply(descriptor) { try destination.quarantineFailed(code, path: name) }
+        if let quarantine, !fix.quarantined, let code = quarantine.apply(descriptor) { try destination.quarantineFailed(code, path: name) }
         if fix.quarantineOnly { return }
         if let attachments {
             if !attachments.extendedAttributes.isEmpty {

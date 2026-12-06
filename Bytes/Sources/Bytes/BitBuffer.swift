@@ -25,15 +25,15 @@
 /// ``BitOrder/mostSignificantFirst`` (JPEG, H.264, FLAC) in bit 63.
 @safe
 public struct BitBuffer: ~Copyable, ~Escapable {
-    @usableFromInline let span: RawSpan
+    @export(implementation) let span: RawSpan
     /// The order of bits within each byte.
     public let bitOrder: BitOrder
     /// The next byte to load; past the end once zeros have been added.
-    @usableFromInline var _nextByte: Int
-    @usableFromInline var _bits: UInt64
+    @export(implementation) var _nextByte: Int
+    @export(implementation) var _bits: UInt64
     /// Valid bits in `_bits`, 0 through 63. Bits beyond them may hold the next bytes' bits, which the next
     /// refill ORs in again at the same positions.
-    @usableFromInline var _count: Int
+    @export(implementation) var _count: Int
 
     /// Bits a refill guarantees: 56, so a decoder can read up to this many before refilling.
     public static var minimumRefill: Int { 56 }
@@ -246,7 +246,7 @@ public struct BitBuffer: ~Copyable, ~Escapable {
     ///
     /// - Parameter type: The ``Bits`` type to read, such as `Nibble.self`.
     /// - Returns: The bits.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public mutating func read<let width: Int>(_: Bits<width>.Type = Bits<width>.self) -> Bits<width> {
         Bits(truncatingIfNeeded: read(bitCount: width))
     }
@@ -284,7 +284,7 @@ public struct BitBuffer: ~Copyable, ~Escapable {
     ///   - bitsType: The field's ``Bits`` type, such as `Crumb.self`.
     /// - Returns: The `R` whose raw value is the field.
     /// - Throws: ``BytesError/invalidValue`` if no `R` has the field as its raw value.
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     public mutating func read<R: RawRepresentable, let width: Int>(
         _: R.Type, as _: Bits<width>.Type
     ) throws(BytesError) -> R where R.RawValue: BinaryInteger {
@@ -324,7 +324,7 @@ public extension BytesReader {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws; ``BytesError/insufficientData`` if `body` consumed more bits than
     ///   remain (the cursor doesn't move).
-    @inlinable @inline(always)
+    @export(implementation) @inline(always)
     @_lifetime(self: copy self)
     mutating func withBitBuffer<R>(_ body: (inout BitBuffer) throws(BytesError) -> R) throws(BytesError) -> R {
         var buffer = BitBuffer(BytesReader(span, byteOffset: _byteOffset, bitOffset: _bitOffset, bitOrder: bitOrder))

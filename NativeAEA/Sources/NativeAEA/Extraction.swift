@@ -7,18 +7,26 @@ import Foundation
 public import System
 
 /// How extracted files are stored.
-public enum DiskCompressionMode: String, Sendable, CaseIterable {
-    /// As the archive asks (`AFT`): APFS-compressed files, as Apple's extractor writes them.
+public enum DiskCompressionMode: Sendable, Hashable {
+    /// As the archive asks (`AFT`): APFS-compressed files, as Apple's extractor writes them (the default).
     case archived
-    /// LZFSE resource forks for the files the archive compresses, whatever its codec (what unxip writes, for
-    /// comparing with it; LZFSE takes about twice LZVN's time to compress, for smaller files).
-    case lzfse
-    /// Uncompressed files.
+    /// Uncompressed files: the fastest to write.
     case none
+    /// Every file APFS-compressed with `codec` where that saves space, whatever the archive asks: `aa extract`'s rules
+    /// (in the attribute when one chunk fits it, except LZVN; a resource fork when under 93% of the file's bytes).
+    /// `level` is zlib's, 1–9 (`nil`: 6); the other codecs have none.
+    case compressed(DiskCodec, level: Int? = nil)
+
+    /// The choices offered, from the fastest to extract to the smallest on disk; each saves more space than the one
+    /// before for more time (Xcode 27.3 beta 2's `.aea`: 4.9 s and 10.7 GB uncompressed, 7.4 s and 4.2 GB LZBITMAP,
+    /// 7.6 s and 3.9 GB LZFSE, 8.5 s and 3.86 GB zlib at 6; NativeAEA/RESULTS.md, 2026-12-05). Not among them: LZVN
+    /// (slower than LZFSE and larger than LZBITMAP), zlib at 9 (3 s more than 6 for no space), zlib at 1 (LZBITMAP's
+    /// time, but larger than LZFSE and slowest to read back, with every zlib level).
+    public static let choices: [DiskCompressionMode] = [.none, .compressed(.lzbitmap), .compressed(.lzfse), .compressed(.zlib)]
 
     /// How a file is stored, for the `decmpfs` type the archive asks for (`AFT`): by `aa extract`'s rules for its
     /// codec (Disk's `StoragePolicy.forArchivedType(_:)`; a `.xip`'s LZVN forks, which its walker asks for only over 16
-    /// KiB, by `xip --expand`'s).
+    /// KiB, by `xip --expand`'s), or by the codec chosen.
     @inline(__always)
     func storage(_ archived: UInt32?) -> Storage {
         switch self {
@@ -26,10 +34,48 @@ public enum DiskCompressionMode: String, Sendable, CaseIterable {
         case .archived:
             guard let archived, let policy = StoragePolicy.forArchivedType(archived) else { return .plain }
             return .compressed(policy)
-        case .lzfse:
-            guard let archived, DiskCodec(decmpfsType: archived) != nil else { return .plain }
-            return .compressed(.appleArchiveLZFSE)
+        case let .compressed(codec, level):
+            return .compressed(.compressing(codec, level: level))
         }
+    }
+}
+
+extension DiskCompressionMode: RawRepresentable {
+    /// `archived`, `none`, a codec's name (`lzbitmap`, `lzfse`, `lzvn`, `zlib`), or zlib with its level (`zlib1` through
+    /// `zlib9`).
+    public init?(rawValue: String) {
+        switch rawValue {
+        case "archived": self = .archived
+        case "none": self = .none
+        case "lzbitmap": self = .compressed(.lzbitmap)
+        case "lzfse": self = .compressed(.lzfse)
+        case "lzvn": self = .compressed(.lzvn)
+        case "zlib": self = .compressed(.zlib)
+        default:
+            guard rawValue.hasPrefix("zlib"), rawValue.utf8.count == 5, let level = Int(rawValue.dropFirst(4)), (1...9).contains(level) else {
+                return nil
+            }
+            self = .compressed(.zlib, level: level)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .archived: "archived"
+        case .none: "none"
+        case let .compressed(codec, level):
+            switch codec {
+            case .lzbitmap: "lzbitmap"
+            case .lzfse: "lzfse"
+            case .lzvn: "lzvn"
+            case .zlib: level.map { "zlib\($0)" } ?? "zlib"
+            }
+        }
+    }
+
+    /// Every name ``init(rawValue:)`` takes.
+    public static var allRawValues: [String] {
+        ["archived", "none", "lzbitmap", "lzfse", "lzvn", "zlib"] + (1...9).map { "zlib\($0)" }
     }
 }
 

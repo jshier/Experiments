@@ -53,7 +53,7 @@ public struct ParallelDeflateEncoder: ~Copyable {
     private var lanes: UniqueArray<DeflateLane>
     /// The one-shot forms' output slots and scheduler (`ChunkScheduler`).
     private var slots: UniqueArray<ChunkSlot>
-    private let scheduler = ChunkScheduler()
+    private let scheduler: ChunkScheduler
 
     // Streaming (``compress(_:into:flush:)``): the window (32 KB of history, then up to one round of input),
     // allocated on first use; where the history ends and the input ends; the lanes of the last round still
@@ -124,6 +124,7 @@ public struct ParallelDeflateEncoder: ~Copyable {
             lanes.append(DeflateLane(level: level))
         }
         self.lanes = lanes
+        scheduler = ChunkScheduler(workers: laneCount)
         let slotCount = Self.slotCount(lanes: laneCount)
         var slots = UniqueArray<ChunkSlot>(capacity: slotCount)
         for _ in 0..<slotCount {

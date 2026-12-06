@@ -12,14 +12,45 @@ public import Synchronization
 //   made), a `.zst` file's by walking its frame and block headers, a `.bz2` file's by scanning for the block magic.
 // - Decoders take a free slot (a buffer the size of the largest unit), then the next unit (in that order, as
 //   `ParallelBlockDecoder`'s take a buffer, then a block: the unit the emitter waits for always has a slot), decode it
-//   into the slot, and publish it in a ring (unit `i` at `i % slots`: the units taken and not yet emitted are
+//   into the slot, and publish it in a ring (unit `i` at `i % slots`: the units taken and not yet copied out are
 //   consecutive and hold a slot each, so no two share a place).
-// - The emitter (`run()`'s own task) takes the units in order, checks what spans them (bzip2's chain of blocks and
-//   streams), copies (or, for bzip2, run-length decodes) each into pool buffers, and queues the full ones for the
-//   consumer, as `StreamBlockSource` does.
+// - `.xz` blocks and Zstandard frames are copied out of their slots by the decoders (below); the emitter (`run()`'s own
+//   task) handles only what must happen in order: a unit's failure, a frame it decodes itself, and the end.
+// - bzip2's emitter takes the units in order, checks what spans them (its chain of blocks and streams), run-length
+//   decodes (or copies) each into pool buffers, and queues the full ones for the consumer, as `StreamBlockSource` does.
+//
+// Copying in the decoders (`.xz`, Zstandard; one emitter copying everything was the limit: 0.65 of 1.1 ms for 32 MiB
+// of 512 KiB frames on 32 decoders). Everything below is under `results`' lock unless it says otherwise.
+// - Offsets: a unit's place in the decoded stream is the sum of the sizes before it. `frontier` is the first unit
+//   without one; whoever publishes a unit advances it over every published, decoded unit from there (`advance`),
+//   moving each from the ring to the `assigned` queue with its offset (its slot goes with it). The frontier stops at a
+//   unit not yet published, a failed one, or one the emitter decodes in order (the emitter's: it takes that one out of
+//   the ring, and advances the frontier past it when it has its size). Nothing waits for an offset: a decoder whose
+//   unit isn't assigned yet moves on to the next.
+// - Copies: `assigned` is first in, first out, in unit order. Whoever advanced the frontier copies from it until it's
+//   empty (`copyAssigned`); decoders also take from it before each new unit, and the emitter before each wait, so
+//   copies run on as many tasks as are free. A copier writes its unit's bytes into the pool buffers of the blocks
+//   `offset / blockCapacity...` in increasing order, then releases the slot.
+// - Pool buffers are taken in block order (`blockBuffer`): `blocks[b % pool.count]` holds block `b`'s buffer once it's
+//   taken and until it's queued for the consumer. Under the lock a copier takes every block up to the one it needs
+//   that the pool has free (`tryAcquire`); when the pool has none, one task (`acquiring`) waits in the pool's
+//   `acquire()` outside the lock for block `acquiredBlocks`, and the others wait in `blockWaiters` until it's done.
+//   Taking buffers in another order could deadlock: later blocks would hold every buffer while an earlier one, which
+//   the consumer needs first, waits for one. In block order it can't: whoever waits for block `n` took its unit from
+//   the front of `assigned`, so every earlier unit is copied or being copied by a task that has the buffers it needs
+//   below `n`; those blocks fill, are queued, and the consumer gives buffers back.
+// - Full blocks: each block counts the bytes it still waits for (`remaining`: the block's size, the last block's
+//   once the emitter knows the end). The copier that brings one to 0 queues it, if it's the next for the consumer; one
+//   task at a time queues (`pushing`, the token), and it looks again under the lock after each block, so a block that
+//   fills while another task holds the token is queued by that task: none is lost, and they're queued in order.
+//   Queueing never waits: the consumer's queue has room for every buffer of the pool.
+// - The emitter waits (one continuation, `wants` saying for what) for the frontier to stop at a unit of its own, the
+//   end, or a stop; and, before reporting a failure or ending, for every block before it to be queued
+//   (`publishedBlocks`). Whoever changes what it waits for wakes it (`takeEmitterIfReady`) under the same lock.
 //
 // Memory: the slots, a read buffer and a decoder per task, and the emitter's streaming decoder for Zstandard frames it
-// decodes in order (at the first), all made once; nothing per unit.
+// decodes in order (at the first), all made once; nothing per unit or block (the queues and the ring are sized up
+// front).
 
 /// A compressed stream decoded in order into a pool's blocks: ``StreamBlockSource`` (one task), or
 /// ``ParallelStreamSource`` (independent units decoded at once). ``ParallelStreamSource/make(stage:format:file:blockSize:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``
@@ -54,9 +85,10 @@ extension StreamBlockSource: StreamingBlockSource {}
 /// A unit's failure is reported when the emitter reaches it, with nothing of the unit handed out (the streaming
 /// decoder hands out what it decoded of a block before its check fails).
 public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBlockSource, @unchecked Sendable {
-    // Unchecked: the constants are `Sendable`; the ring and the waits are under `results`' lock, the rest atomics, a
-    // mutex, and BytesAsync's queues and pools. Slots are written only by the task holding one (a decoder, then the
-    // emitter after it's published).
+    // Unchecked: the constants are `Sendable`; the ring, the offsets, the blocks, and the waits are under `results`'
+    // lock, the rest atomics, a mutex, and BytesAsync's queues and pools. Slots are written only by the task holding
+    // one (a decoder; after it's published, the emitter or a copier reads it); a pool buffer's block bytes only by the
+    // copiers of the units it holds, each its own range, until the block is queued.
     public typealias Failure = Stage.Failure
 
     public let pool: BlockBufferPool
@@ -99,6 +131,8 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     let slotsHeld = Atomic<Int>(0)
     let jobs: AsyncQueue<UnitJob>
     let results: Mutex<Results>
+    /// `.xz` and Zstandard units are copied out of their slots by the decoders; bzip2's by the emitter.
+    let copiesInDecoders: Bool
     /// Full blocks for the consumer, in order.
     let queue: AsyncQueue<Published>
     let failure = Mutex<Failure?>(nil)
@@ -151,22 +185,141 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         var expanded = false
         /// bzip2: the block's length before its run-length coding is undone (what its stream's level limits).
         var blockLength = 0
+
+        /// `.xz`, Zstandard: decoded into its slot, for a copier to copy out (not a failure, nor the emitter's).
+        var isCopyable: Bool { error == nil && readFailure == nil && !job.inline }
     }
 
-    /// The ring of published units and the emitter's wait, under one lock.
+    /// `.xz`, Zstandard: a decoded unit's place in the stream, to copy out of its slot.
+    struct Assigned {
+        var slot: Int
+        var offset: Int
+        var count: Int
+    }
+
+    /// `.xz`, Zstandard: a block's pool buffer, from when it's taken until it's queued for the consumer.
+    struct BlockEntry {
+        var buffer = -1
+        /// The bytes not yet written: 0 once the block is full.
+        var remaining = 0
+    }
+
+    /// What the emitter waits for.
+    enum Wants {
+        case nothing
+        /// bzip2: unit `index` published (or the end).
+        case unit(Int)
+        /// `.xz`, Zstandard: the frontier stopped at a unit of the emitter's, or at the end.
+        case frontier
+        /// `.xz`, Zstandard: this many blocks queued for the consumer.
+        case published(Int)
+    }
+
+    /// The ring of published units, the offsets and blocks of the units copied out in the decoders, and the waits,
+    /// under one lock.
     struct Results: ~Copyable {
         var ring: [UnitResult?]
         /// The units produced, once the producer has finished; and why it stopped early, if it failed.
         var endIndex = Int.max
         var producerFailure: Failure?
-        /// Stopped or finished: publishing releases the slot, and the emitter's wait ends.
+        /// Stopped or finished: publishing releases the slot, and every wait ends.
         var closed = false
         var emitter: Continuation<Void, Never>?
-        var waitingFor = -1
+        var wants = Wants.nothing
 
-        init(count: Int) {
+        // `.xz`, Zstandard (the file's header says who changes what).
+
+        /// The first unit without an offset, and its offset (the bytes of every unit before it).
+        var frontier = 0
+        var frontierOffset = 0
+        /// Units with offsets not yet taken by a copier, in unit order: a ring of `ring.count` (each holds a slot).
+        var assigned: [Assigned]
+        var assignedHead = 0
+        var assignedCount = 0
+        /// Block `b`'s entry at `b % blocks.count` (`pool.count`: no more blocks can be taken and not queued).
+        var blocks: [BlockEntry]
+        /// Blocks with buffers taken (in order), taken for queueing (in order), and queued.
+        var acquiredBlocks = 0
+        var takenBlocks = 0
+        var publishedBlocks = 0
+        /// A task waits in the pool for block `acquiredBlocks`'s buffer; the others wait here until it has it.
+        var acquiring = false
+        var blockWaiters: WaiterQueue<Continuation<Void, Never>>
+        /// A task is queueing blocks for the consumer (the token).
+        var pushing = false
+        /// The decoded stream's size, once the emitter knows it.
+        var end = Int.max
+
+        init(count: Int, blocks: Int, waiters: Int) {
             ring = Array(repeating: nil, count: count)
+            assigned = Array(repeating: Assigned(slot: -1, offset: 0, count: 0), count: count)
+            self.blocks = Array(repeating: BlockEntry(), count: blocks)
+            blockWaiters = WaiterQueue(capacity: waiters)
             emitter = nil
+        }
+
+        /// bzip2: unit `index` is published, or won't be.
+        func isReady(_ index: Int) -> Bool {
+            closed || index >= endIndex || ring[index % ring.count]?.job.index == index
+        }
+
+        /// The frontier is at the end, or at a published unit the emitter handles (a failure, or a frame it decodes).
+        var frontierStopped: Bool {
+            if frontier >= endIndex { return true }
+            guard let result = ring[frontier % ring.count], result.job.index == frontier else { return false }
+            return !result.isCopyable
+        }
+
+        /// Whether what the emitter waits for has happened (or the source is stopped).
+        func satisfies(_ wants: Wants) -> Bool {
+            if closed { return true }
+            return switch wants {
+            case .nothing: false
+            case let .unit(index): isReady(index)
+            case .frontier: frontierStopped
+            case let .published(count): publishedBlocks >= count
+            }
+        }
+
+        /// The emitter, if it waits and what it waits for has happened: to resume outside the lock.
+        mutating func takeEmitterIfReady() -> Continuation<Void, Never>? {
+            guard emitter != nil, satisfies(wants) else { return nil }
+            wants = .nothing
+            return emitter.take()
+        }
+
+        mutating func appendAssigned(_ unit: Assigned) {
+            precondition(assignedCount < assigned.count, "ParallelStreamSource: more units assigned than slots")
+            var position = assignedHead + assignedCount
+            if position >= assigned.count { position -= assigned.count }
+            assigned[position] = unit
+            assignedCount += 1
+        }
+
+        mutating func popAssigned() -> Assigned? {
+            guard assignedCount > 0 else { return nil }
+            let unit = assigned[assignedHead]
+            assignedHead += 1
+            if assignedHead == assigned.count { assignedHead = 0 }
+            assignedCount -= 1
+            return unit
+        }
+
+        /// Block `block`'s size: the block capacity, the last block's the rest of the stream once its end is known.
+        func size(of block: Int, capacity: Int) -> Int {
+            min(capacity, end - block * capacity)
+        }
+
+        /// Takes block `takenBlocks` for queueing if it's full and no task holds the token (taking the token).
+        mutating func takePushable(capacity: Int) -> Published? {
+            guard !pushing, !closed, takenBlocks < acquiredBlocks else { return nil }
+            let position = takenBlocks % blocks.count
+            guard blocks[position].remaining == 0 else { return nil }
+            let block = Published(index: takenBlocks, buffer: blocks[position].buffer, rawOffset: takenBlocks * capacity, rawSize: size(of: takenBlocks, capacity: capacity))
+            blocks[position] = BlockEntry()
+            takenBlocks += 1
+            pushing = true
+            return block
         }
     }
 
@@ -186,7 +339,27 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         var rawSize: Int
     }
 
-    /// The block the emitter is filling.
+    /// `.xz`, Zstandard: where the frontier stopped, for the emitter.
+    enum Stop {
+        /// A unit of the emitter's (a failure, or a frame it decodes), taken out of the ring (its slot the emitter's),
+        /// and its offset.
+        case unit(UnitResult, offset: Int)
+        /// Past the last unit (with the producer's failure, if it failed there), and the stream's decoded size.
+        case end(Failure?, offset: Int)
+        case stopped
+    }
+
+    /// `.xz`, Zstandard: what a copier does for a block's buffer, decided under the lock.
+    enum Lookup {
+        case ready(Int)
+        /// Wait in the pool for block `n`'s buffer (this task holds `acquiring`).
+        case acquire(Int)
+        /// Another task is waiting in the pool.
+        case wait
+        case stopped
+    }
+
+    /// bzip2: the block the emitter is filling.
     struct Cursor {
         var index = 0
         var rawOffset = 0
@@ -209,7 +382,10 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         slotStorage = RawStorage(byteCount: slotCount * slotCapacity)
         freeSlots = AsyncIndexPool(count: slotCount, waiters: decoders)
         jobs = AsyncQueue(capacity: decoders * 2 + 2, waiters: decoders)
-        results = Mutex(Results(count: slotCount))
+        // bzip2's emitter copies its blocks itself: no offsets or block entries.
+        let copies = if case .bzip2 = plan { false } else { true }
+        copiesInDecoders = copies
+        results = Mutex(Results(count: slotCount, blocks: copies ? pool.count : 0, waiters: copies ? decoders + 1 : 1))
         wasteBudget = file.count / 4 + (8 << 20)
     }
 
@@ -230,18 +406,35 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
             }
             await emit()
         }
-        // Units published after the emitter stopped taking them.
-        let left: [Int] = results.withLock { state in
-            var left: [Int] = []
-            for position in state.ring.indices {
-                if let result = state.ring[position] { left.append(result.slot) }
-                state.ring[position] = nil
-            }
-            return left
-        }
-        for slot in left {
+        // Every task has ended. Units published after the emitter stopped taking them, units assigned and not copied
+        // (stopped), and blocks taken and not queued.
+        while let slot = results.withLock({ Self.takeLeftoverSlot(&$0) }) {
             releaseSlot(slot)
         }
+        while let buffer = results.withLock({ Self.takeLeftoverBuffer(&$0) }) {
+            pool.release(buffer)
+        }
+    }
+
+    static func takeLeftoverSlot(_ state: inout Results) -> Int? {
+        for position in state.ring.indices {
+            if let result = state.ring[position] {
+                state.ring[position] = nil
+                return result.slot
+            }
+        }
+        return state.popAssigned()?.slot
+    }
+
+    static func takeLeftoverBuffer(_ state: inout Results) -> Int? {
+        while state.takenBlocks < state.acquiredBlocks {
+            let position = state.takenBlocks % state.blocks.count
+            let buffer = state.blocks[position].buffer
+            state.blocks[position] = BlockEntry()
+            state.takenBlocks += 1
+            if buffer >= 0 { return buffer }
+        }
+        return nil
     }
 
     /// The emitter: hands out the units' bytes in order, then ends the consumer's queue (or stops with the failure).
@@ -249,10 +442,12 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         var cursor = Cursor()
         do throws(Failure) {
             switch plan {
-            case .xz, .zstd: try await emitUnits(&cursor)
-            case .bzip2: try await emitBZip2(&cursor)
+            case .xz, .zstd:
+                try await emitUnits()
+            case .bzip2:
+                try await emitBZip2(&cursor)
+                try await finishOutput(&cursor)
             }
-            try await finishOutput(&cursor)
             // All of it, for progress (indexes, footers, and trailing bytes included), as the source decoding in order
             // counts it.
             consumedInput.store(file.count, ordering: .relaxed)
@@ -299,13 +494,18 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         queue.drain { pool.release($0.buffer) }
     }
 
-    /// Ends the emitter's wait, and makes later publishing release its slot.
+    /// Ends the emitter's wait and the copiers' waits for buffers, and makes later publishing release its slot.
     func closeResults() {
         let emitter: Continuation<Void, Never>? = results.withLock { state in
             state.closed = true
+            state.wants = .nothing
             return state.emitter.take()
         }
         emitter?.resume()
+        // Closed: no copier starts waiting again, so this ends.
+        while let waiter = results.withLock({ $0.blockWaiters.popFirst() }) {
+            waiter.resume()
+        }
     }
 
     func releaseSlot(_ slot: Int) {
@@ -315,7 +515,8 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
 
     // MARK: The ring
 
-    /// Publishes a decoded unit (or its failure) for the emitter.
+    /// Publishes a decoded unit (or its failure) for the emitter; `.xz` and Zstandard: and advances the frontier over it
+    /// and the published units after it, for copiers (``copyAssigned()``, which the caller runs next).
     func publish(_ result: UnitResult) {
         var accepted = true
         let emitter: Continuation<Void, Never>? = results.withLock { state in
@@ -324,9 +525,8 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 return nil
             }
             state.ring[result.job.index % state.ring.count] = result
-            guard state.waitingFor == result.job.index else { return nil }
-            state.waitingFor = -1
-            return state.emitter.take()
+            if copiesInDecoders { advance(&state) }
+            return state.takeEmitterIfReady()
         }
         if !accepted { releaseSlot(result.slot) }
         emitter?.resume()
@@ -337,31 +537,32 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         let emitter: Continuation<Void, Never>? = results.withLock { state in
             state.endIndex = count
             state.producerFailure = failure
-            guard state.waitingFor >= count else { return nil }
-            state.waitingFor = -1
-            return state.emitter.take()
+            return state.takeEmitterIfReady()
         }
         emitter?.resume()
         jobs.close()
     }
 
-    /// Unit `index`, once it's published (taking it out of the ring: its slot is the emitter's to release), or the end.
-    nonisolated(nonsending) func result(for index: Int) async -> Next {
-        while true {
-            if let next = results.withLock({ Self.take(index, &$0) }) { return next }
-            await wait(in: results) { state, continuation in
-                // Checked again under the lock publishing, finishing, and stopping take: no wakeup is lost.
-                if Self.isReady(index, state) { return () }
-                precondition(state.emitter == nil, "ParallelStreamSource: one emitter")
-                state.emitter = continuation.take()
-                state.waitingFor = index
-                return nil
-            }
+    /// Waits (the emitter) until `wants` holds (or the source is stopped), checking it first under the lock: whoever
+    /// changes what it depends on checks it too, under the same lock (``Results/takeEmitterIfReady()``), so no wakeup
+    /// is lost.
+    nonisolated(nonsending) func waitAsEmitter(for wants: Wants) async {
+        await wait(in: results) { state, continuation in
+            if state.satisfies(wants) { return () }
+            precondition(state.emitter == nil, "ParallelStreamSource: one emitter")
+            state.emitter = continuation.take()
+            state.wants = wants
+            return nil
         }
     }
 
-    static func isReady(_ index: Int, _ state: borrowing Results) -> Bool {
-        state.closed || index >= state.endIndex || state.ring[index % state.ring.count]?.job.index == index
+    /// bzip2: unit `index`, once it's published (taking it out of the ring: its slot is the emitter's to release), or
+    /// the end.
+    nonisolated(nonsending) func result(for index: Int) async -> Next {
+        while true {
+            if let next = results.withLock({ Self.take(index, &$0) }) { return next }
+            await waitAsEmitter(for: .unit(index))
+        }
     }
 
     static func take(_ index: Int, _ state: inout Results) -> Next? {
@@ -373,6 +574,205 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         if state.closed { return .stopped }
         if index >= state.endIndex { return .end(state.producerFailure) }
         return nil
+    }
+
+    // MARK: Copying in the decoders (`.xz`, Zstandard)
+
+    /// Moves the frontier over every published, decoded unit from it, giving each its offset and queueing it for a
+    /// copier (its slot goes with it). Under the lock.
+    func advance(_ state: inout Results) {
+        while state.frontier < state.endIndex {
+            let position = state.frontier % state.ring.count
+            guard let result = state.ring[position], result.job.index == state.frontier, result.isCopyable else { return }
+            state.ring[position] = nil
+            state.appendAssigned(Assigned(slot: result.slot, offset: state.frontierOffset, count: result.produced))
+            state.frontierOffset += result.produced
+            state.frontier += 1
+            // Progress in stream order, as the emitter counted it when it copied each unit.
+            consumedInput.store(result.job.offset + result.job.count - file.lowerBound, ordering: .relaxed)
+        }
+    }
+
+    /// Copies assigned units out of their slots, oldest first, until none is left (or the source is stopped: what's
+    /// left is released when `run()` ends).
+    nonisolated(nonsending) func copyAssigned() async {
+        while let unit = results.withLock({ $0.closed ? nil : $0.popAssigned() }) {
+            // Unsafe: the unit's bytes in its slot, this task's (taken from `assigned`) until it releases it, below.
+            _ = await unsafe copyIn(UnsafeRawPointer(slotBase(unit.slot)), count: unit.count, at: unit.offset)
+            releaseSlot(unit.slot)
+        }
+    }
+
+    /// Copies `count` bytes into the blocks from decoded offset `offset`, in block order, queueing each block it fills
+    /// (and those after it that are full); `false` if the source was stopped.
+    nonisolated(nonsending) func copyIn(_ source: UnsafeRawPointer, count: Int, at offset: Int) async -> Bool {
+        let capacity = pool.blockCapacity
+        var copied = 0
+        while copied < count {
+            let position = offset + copied
+            let block = position / capacity
+            let within = position - block * capacity
+            let take = min(capacity - within, count - copied)
+            guard let buffer = await blockBuffer(block) else { return false }
+            // Unsafe: `take` bytes of block `block` from `within` (its block capacity, within its pool buffer), written
+            // by this task alone (no other unit has bytes there: the units' ranges are disjoint), from the source's
+            // `count` (the caller's rule).
+            unsafe (pool.blockBase(buffer) + within).copyMemory(from: source + copied, byteCount: take)
+            copied += take
+            await wrote(take, into: block)
+        }
+        return true
+    }
+
+    /// Block `block`'s pool buffer, taken in block order (the file's header says why and how): `nil` if the source was
+    /// stopped.
+    nonisolated(nonsending) func blockBuffer(_ block: Int) async -> Int? {
+        while true {
+            switch results.withLock({ lookup(block, &$0) }) {
+            case let .ready(buffer):
+                return buffer
+            case .stopped:
+                return nil
+            case let .acquire(target):
+                // This task alone takes buffers now (`acquiring`): block `target`'s, the next in order.
+                var taken = -1
+                if let buffer = await pool.acquire() { taken = buffer.detach() }
+                let waiting = results.withLock { state -> Int in
+                    if taken >= 0 { install(taken, as: target, &state) }
+                    state.acquiring = false
+                    return state.blockWaiters.count
+                }
+                // Those waiting now look again (at most as many as waited: one that comes back to wait isn't woken
+                // twice by this loop).
+                for _ in 0..<waiting {
+                    guard let waiter = results.withLock({ $0.blockWaiters.popFirst() }) else { break }
+                    waiter.resume()
+                }
+                // The pool is closed only by `stop`.
+                if taken < 0 { return nil }
+            case .wait:
+                await wait(in: results) { state, continuation in
+                    // Checked again under the lock the acquiring task (and `closeResults`) takes to wake waiters.
+                    if state.closed || block < state.acquiredBlocks || !state.acquiring { return () }
+                    state.blockWaiters.append(continuation.take()!)
+                    return nil
+                }
+            }
+        }
+    }
+
+    /// What a copier does for block `block`'s buffer: it has one, or the pool's free buffers are taken for the blocks
+    /// up to it now, or this task waits in the pool for the next, or for the task that does. Under the lock.
+    func lookup(_ block: Int, _ state: inout Results) -> Lookup {
+        if state.closed { return .stopped }
+        // Taken, and not queued: this task has bytes still to write there.
+        if block < state.acquiredBlocks { return .ready(state.blocks[block % state.blocks.count].buffer) }
+        if state.acquiring { return .wait }
+        while state.acquiredBlocks <= block, let buffer = pool.tryAcquire() {
+            install(buffer.detach(), as: state.acquiredBlocks, &state)
+        }
+        if block < state.acquiredBlocks { return .ready(state.blocks[block % state.blocks.count].buffer) }
+        state.acquiring = true
+        return .acquire(state.acquiredBlocks)
+    }
+
+    /// Records buffer `buffer` as block `block`'s, the next in order. Under the lock.
+    func install(_ buffer: Int, as block: Int, _ state: inout Results) {
+        precondition(block == state.acquiredBlocks, "ParallelStreamSource: blocks taken out of order")
+        let position = block % state.blocks.count
+        precondition(state.blocks[position].buffer < 0, "ParallelStreamSource: more blocks taken than the pool holds")
+        state.blocks[position] = BlockEntry(buffer: buffer, remaining: state.size(of: block, capacity: pool.blockCapacity))
+        state.acquiredBlocks += 1
+    }
+
+    /// Counts `count` bytes written into block `block`, queueing the blocks that are full and next for the consumer.
+    nonisolated(nonsending) func wrote(_ count: Int, into block: Int) async {
+        let capacity = pool.blockCapacity
+        let first: Published? = results.withLock { state in
+            state.blocks[block % state.blocks.count].remaining -= count
+            return state.takePushable(capacity: capacity)
+        }
+        if let first { await pushInOrder(first) }
+    }
+
+    /// Queues `first` for the consumer, then every block after it that's full, holding the token (taken with `first`)
+    /// until none is: a block that fills meanwhile is queued here, not by its copier, which found the token taken.
+    nonisolated(nonsending) func pushInOrder(_ first: Published) async {
+        let capacity = pool.blockCapacity
+        var next: Published? = first
+        while let block = next {
+            // Never waits: the queue has room for every buffer of the pool.
+            let queued = await queue.push(block)
+            // Stopped: the queue no longer takes blocks.
+            if !queued { pool.release(block.buffer) }
+            var emitter: Continuation<Void, Never>?
+            next = results.withLock { state in
+                state.publishedBlocks += 1
+                state.pushing = false
+                let following = state.takePushable(capacity: capacity)
+                emitter = state.takeEmitterIfReady()
+                return following
+            }
+            emitter?.resume()
+        }
+    }
+
+    /// The emitter: waits for the frontier to stop at a unit of its own (taking it out of the ring), at the end, or for
+    /// the source to stop, copying assigned units meanwhile.
+    nonisolated(nonsending) func frontierStop() async -> Stop {
+        while true {
+            await copyAssigned()
+            if let stop = results.withLock({ Self.takeStop(&$0) }) { return stop }
+            await waitAsEmitter(for: .frontier)
+        }
+    }
+
+    static func takeStop(_ state: inout Results) -> Stop? {
+        if state.closed { return .stopped }
+        if state.frontier >= state.endIndex { return .end(state.producerFailure, offset: state.frontierOffset) }
+        let position = state.frontier % state.ring.count
+        guard let result = state.ring[position], result.job.index == state.frontier, !result.isCopyable else { return nil }
+        state.ring[position] = nil
+        return .unit(result, offset: state.frontierOffset)
+    }
+
+    /// The emitter: waits until the blocks before `count` are queued for the consumer (every unit before them copied,
+    /// helping with the copies), so a failure after them is reported after them.
+    nonisolated(nonsending) func awaitPublished(_ count: Int) async throws(Failure) {
+        while true {
+            await copyAssigned()
+            let done: Bool? = results.withLock { state in state.closed ? nil : state.publishedBlocks >= count }
+            guard let done else { throw Failure(.cancelled) }
+            if done { return }
+            await waitAsEmitter(for: .published(count))
+        }
+    }
+
+    /// The emitter, past the last unit: the stream's size is `end`, so the last block is full with the bytes it has;
+    /// waits for every block to be queued.
+    nonisolated(nonsending) func finishCopies(end: Int) async throws(Failure) {
+        let capacity = pool.blockCapacity
+        let first: Published? = results.withLock { state in
+            state.end = end
+            // The last block, if it's partial and taken, waits for no more bytes than the stream has.
+            let last = end / capacity
+            if end % capacity != 0, last < state.acquiredBlocks {
+                state.blocks[last % state.blocks.count].remaining -= capacity - end % capacity
+            }
+            return state.takePushable(capacity: capacity)
+        }
+        if let first { await pushInOrder(first) }
+        try await awaitPublished((end + capacity - 1) / capacity)
+    }
+
+    /// The emitter, after decoding the frontier's unit itself into `end`: the frontier moves past it, and over the
+    /// units published since.
+    func passInline(end: Int) {
+        results.withLock { state in
+            state.frontierOffset = end
+            state.frontier += 1
+            advance(&state)
+        }
     }
 
     // MARK: Producing
@@ -690,6 +1090,9 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
 
     /// A free slot, then the next unit (`nil` once there are no more, or none are needed).
     nonisolated(nonsending) func nextJob() async -> (slot: Int, job: UnitJob)? {
+        // `.xz`, Zstandard: the units assigned first (those this task's last publish assigned, and any others), before
+        // waiting for a slot they may hold.
+        if copiesInDecoders { await copyAssigned() }
         guard !Task.isCancelled, !finished.load(ordering: .relaxed), let slot = await freeSlots.acquire() else { return nil }
         slotsHeld.add(1, ordering: .relaxed)
         // A closed queue still hands out what it holds: checked after.
@@ -718,45 +1121,56 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
 
     // MARK: Emitting
 
-    /// xz blocks and Zstandard frames: each unit as it is, in order.
-    nonisolated(nonsending) func emitUnits(_ cursor: inout Cursor) async throws(Failure) {
-        var unit = 0
+    /// xz blocks and Zstandard frames: the decoders copy the units out (``copyAssigned()``); the emitter reports a
+    /// unit's failure after every block before it, decodes the frames too large for a slot (and the rest of a stream the
+    /// walk couldn't read) in order, and ends the stream once every block is queued.
+    nonisolated(nonsending) func emitUnits() async throws(Failure) {
+        let capacity = pool.blockCapacity
         // Zstandard frames decoded here, in order: one decoder for all of them, made at the first.
         var inline: ChunkedDecompressor?
         while true {
-            switch await result(for: unit) {
+            switch await frontierStop() {
             case .stopped:
                 throw Failure(.cancelled)
-            case let .end(failure):
-                if let failure { throw failure }
+            case let .end(failure, end):
+                if let failure {
+                    try await awaitPublished(end / capacity)
+                    throw failure
+                }
+                try await finishCopies(end: end)
                 return
-            case let .result(result):
-                do throws(Failure) {
+            case let .unit(result, offset):
+                // Not copied from: the emitter's slot, free now.
+                releaseSlot(result.slot)
+                guard result.job.inline else {
+                    // The blocks before the unit's first are handed out, as decoding in order hands them out.
+                    try await awaitPublished(offset / capacity)
                     if let failure = result.readFailure { throw failure }
-                    if result.job.inline {
-                        if inline == nil {
-                            inline = ChunkedDecompressor()
-                            inlineDecodersMade.add(1, ordering: .relaxed)
-                        }
-                        try await streamInline(result.job, &inline!, &cursor)
-                        unitsDecodedInOrder.add(1, ordering: .relaxed)
-                    } else {
-                        if let error = result.error { throw Failure(.decoding(error, block: cursor.index, kind: .stream)) }
-                        // Unsafe: the slot's decoded bytes, the emitter's until it releases the slot (below).
-                        try await unsafe copyOut(UnsafeRawPointer(slotBase(result.slot)), count: result.produced, &cursor)
-                    }
+                    throw Failure(.decoding(result.error ?? .invalidValue, block: offset / capacity, kind: .stream))
+                }
+                if inline == nil {
+                    inline = ChunkedDecompressor()
+                    inlineDecodersMade.add(1, ordering: .relaxed)
+                }
+                // Every unit before it copied first: the assigned ones taken (their copiers then need no buffer past
+                // the ones this frame takes, so the pool's order holds).
+                await copyAssigned()
+                var position = offset
+                do throws(Failure) {
+                    try await streamInline(result.job, &inline!, &position)
                 } catch {
-                    releaseSlot(result.slot)
+                    // What it decoded before it failed is handed out, as decoding in order does.
+                    try await awaitPublished(position / capacity)
                     throw error
                 }
-                releaseSlot(result.slot)
+                unitsDecodedInOrder.add(1, ordering: .relaxed)
                 consumedInput.store(result.job.offset + result.job.count - file.lowerBound, ordering: .relaxed)
-                unit += 1
+                passInline(end: position)
             }
         }
     }
 
-    /// Copies `count` bytes into pool buffers from `cursor`, publishing each that fills.
+    /// bzip2: copies `count` bytes into pool buffers from `cursor`, publishing each that fills.
     nonisolated(nonsending) func copyOut(_ source: UnsafeRawPointer, count: Int, _ cursor: inout Cursor) async throws(Failure) {
         var copied = 0
         while copied < count {
@@ -812,15 +1226,16 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     }
 
     /// Decodes `job`'s bytes in order with the streaming decoder `chunks` (the emitter's, reused: its buffers and state
-    /// kept), into pool buffers from `cursor`: a Zstandard frame too large for a slot, or the rest of a stream the walk
-    /// couldn't read as frames.
-    nonisolated(nonsending) func streamInline(_ job: UnitJob, _ chunks: inout ChunkedDecompressor, _ cursor: inout Cursor) async throws(Failure) {
+    /// kept), into the blocks from decoded offset `position` (moved past what it writes): a Zstandard frame too large
+    /// for a slot, or the rest of a stream the walk couldn't read as frames. Failures name the block being filled.
+    nonisolated(nonsending) func streamInline(_ job: UnitJob, _ chunks: inout ChunkedDecompressor, _ position: inout Int) async throws(Failure) {
         guard case let .zstd(maximumWindowSize, sizeHint) = plan else { return }
+        let capacity = pool.blockCapacity
         chunks.stageInput()
         do throws(BytesError) {
             try chunks.start(.zstd(maximumWindowSize: maximumWindowSize, sizeHint: sizeHint), decodedSize: nil)
         } catch {
-            throw Failure(.decoding(error, block: cursor.index, kind: .stream))
+            throw Failure(.decoding(error, block: position / capacity, kind: .stream))
         }
         var offset = job.offset
         let end = job.offset + job.count
@@ -834,7 +1249,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 // call into that buffer.
                 unsafe step = try chunks.nextChunk(into: target)
             } catch {
-                throw Failure(.decoding(error, block: cursor.index, kind: .stream))
+                throw Failure(.decoding(error, block: position / capacity, kind: .stream))
             }
             // Unsafe: the step's pointer, read in the `.chunk` case before the next call into buffer `target`.
             switch unsafe step {
@@ -857,13 +1272,16 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                     }
                     offset += added
                 } catch {
-                    throw Failure(.decoding(error, block: cursor.index, kind: .stream))
+                    throw Failure(.decoding(error, block: position / capacity, kind: .stream))
                 }
                 if let readFailure { throw readFailure }
                 consumedInput.store(offset - file.lowerBound, ordering: .relaxed)
             case let .chunk(bytes, finished):
                 // Unsafe: the chunk, valid until the next call into buffer `target`, after this copy.
-                try await unsafe copyOut(bytes.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!, count: bytes.count, &cursor)
+                guard await unsafe copyIn(bytes.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!, count: bytes.count, at: position) else {
+                    throw Failure(.cancelled)
+                }
+                position += bytes.count
                 if finished { return }
                 target ^= 1
             }

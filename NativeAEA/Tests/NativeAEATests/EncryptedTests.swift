@@ -83,6 +83,8 @@ import Testing
             defer { archive.close() }
             #expect(archive.isEncrypted)
             #expect(archive.prologue.profile.rawValue == profile)
+            // Read buffers are sized for the compressed segments only (the incompressible half is stored).
+            #expect(archive.largestCompressedSegment == archive.segments.filter { !$0.isStored }.map(\.compressedSize).max() ?? 0)
             #expect((archive.signer != nil) == [2, 4].contains(profile))
             // The identifier is what `aea id` prints.
             let id = try String(decoding: ExternalTool.output("/usr/bin/aea", ["id", "-i", url.path]), as: UTF8.self)
@@ -127,6 +129,8 @@ import Testing
         #expect(archive.segments.count == 5)
         let allStored = archive.segments.allSatisfy(\.isStored)
         #expect(allStored)
+        // Stored segments are read into their output buffers: none needs a read buffer (it was sized 64 KiB for them).
+        #expect(archive.largestCompressedSegment == 0)
         let output = directory.path("out.bin")
         for input in SegmentInput.allCases {
             var options = AEAReadOptions()
@@ -143,15 +147,194 @@ import Testing
         try bytes.write(to: damagedURL)
         let damaged = try AEAArchive(url: damagedURL, signingKey: signingKey, decryptionKey: key)
         defer { damaged.close() }
+        // Decoders write their segments in any order: a failure leaves the file holding what comes before the failing
+        // segment, as a writer in order would (segments 3 and 4, written meanwhile, cut off), whole or a range of it.
+        let failing = damaged.segments[2].rawOffset
         for input in SegmentInput.allCases {
             var options = AEAReadOptions()
             options.input = input
             await #expect(throws: AEAError.authenticationFailed("segment 2"), "\(input)") {
                 _ = try await damaged.decrypt(to: FilePath(output.path), overwrite: true, options: options)
             }
+            #expect(try Array(Data(contentsOf: output)) == Array(contents[..<failing]), "\(input)")
+            await #expect(throws: AEAError.authenticationFailed("segment 2"), "\(input)") {
+                _ = try await damaged.decrypt(to: FilePath(output.path), range: 70_000..<300_001, overwrite: true, options: options)
+            }
+            #expect(try Array(Data(contentsOf: output)) == Array(contents[70_000..<failing]), "\(input)")
             options.verifyMACs = false
             await #expect(throws: AEAError.checksumMismatch(segment: 2), "\(input)") {
                 _ = try await damaged.decrypt(to: FilePath(output.path), overwrite: true, options: options)
+            }
+            #expect(try Array(Data(contentsOf: output)) == Array(contents[..<failing]), "\(input)")
+        }
+    }
+
+    /// Authenticating without decoding (signed profile 0 and encrypted profile 2): every segment's MAC over its stored
+    /// bytes, read or mapped, with one task or several, two segments a claim hashed together a MiB of each at a time
+    /// (0, two MiB, with 1, under one; 2, under one, with 3, over one) and the last, 4, alone. A tampered segment fails
+    /// as `segment N`, wherever it is in its claim and in its last chunk; with two, always the lower one (as a check in
+    /// order would report), though the higher one, stored in far fewer bytes, is usually found first. A cancelled task
+    /// throws the cancellation.
+    @Test(arguments: [0, 2])
+    func authenticatesWithoutDecoding(_ profile: Int) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let keys = try Keys(in: directory)
+        // Segments of 2 MiB: 0 random, stored; 1 and 2 mostly compressible, compressed to a fraction; 3 random but for
+        // its first 8 KiB, over a MiB stored; 4 compressible, shorter.
+        let contents = testBytes(2_200_000, seed: 9, compressible: false) + testBytes(4_100_000, seed: 8, compressible: true)
+            + testBytes(2_100_000, seed: 7, compressible: false) + testBytes(1_800_001, seed: 6, compressible: true)
+        let input = directory.path("contents.bin")
+        try Data(contents).write(to: input)
+        let url = try encrypt(input, profile: profile, keys: keys, in: directory, blockSize: "2m")
+        let signingKey = try keys.signing.signingKey
+        let key: AEADecryptionKey? = profile == 0 ? nil : try keys.decryptionKey(profile)
+        let archive = try AEAArchive(url: url, signingKey: signingKey, decryptionKey: key)
+        defer { archive.close() }
+        let sizes = archive.segments.map(\.compressedSize)
+        #expect(sizes.count == 5 && archive.segments[0].isStored, "\(sizes)")
+        #expect(sizes.count == 5 && sizes[1] < 1 << 20 && sizes[2] < 1 << 20 && sizes[3] > 1 << 20 && sizes[4] < sizes[0] / 2, "\(sizes)")
+        for input in SegmentInput.allCases {
+            for threads in [1, 2, 4] {
+                var options = AEAReadOptions()
+                options.input = input
+                options.decodeThreads = threads
+                let statistics = try await archive.authenticate(options: options)
+                #expect(statistics.fileBytes == archive.segments.reduce(0) { $0 + $1.compressedSize }, "\(input), \(threads)")
+            }
+        }
+
+        // One segment tampered, in its last byte (3's in the chunk it's hashed alone): the first of a claim, the second,
+        // or the last one alone; two: the lower one reported, in one claim or two, segment 0 (the largest) against a
+        // small one found first.
+        let original = try Data(contentsOf: url)
+        for (tamperedSegments, segment) in [([2], 2), ([3], 3), ([4], 4), ([0, 4], 0), ([2, 3], 2), ([1, 4], 1), ([3, 4], 3)] {
+            var bytes = original
+            for tamperedSegment in tamperedSegments {
+                let stored = archive.segments[tamperedSegment]
+                bytes[stored.fileOffset + stored.compressedSize - 1] ^= 0x01
+            }
+            let path = directory.path("tampered-\(tamperedSegments.map(String.init).joined(separator: "-")).aea")
+            try bytes.write(to: path)
+            let tampered = try AEAArchive(url: path, signingKey: signingKey, decryptionKey: key)
+            defer { tampered.close() }
+            for input in SegmentInput.allCases {
+                for threads in [1, 2, 3, 4] {
+                    var options = AEAReadOptions()
+                    options.input = input
+                    options.decodeThreads = threads
+                    await #expect(throws: AEAError.authenticationFailed("segment \(segment)"), "\(input), \(threads)") {
+                        _ = try await tampered.authenticate(options: options)
+                    }
+                }
+            }
+        }
+
+        let cancelled = await Task { () -> AEAError? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            do throws(AEAError) {
+                _ = try await archive.authenticate()
+                return nil
+            } catch {
+                return error
+            }
+        }.value
+        #expect(cancelled == .cancelled)
+    }
+
+    /// Few segments (three whole chunks of 1 MiB, stored, and a short one), with fewer, as many, and more threads than
+    /// segments (alone on a task each, or in pairs): each segment tampered in its first chunk's bytes, its last byte,
+    /// and two equal ones swapped or one copied over the next (each MAC has its own key: the first of them fails).
+    @Test func authenticatesFewSegments() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let keys = try Keys(in: directory)
+        let input = directory.path("contents.bin")
+        try Data(testBytes((3 << 20) + 777, seed: 21, compressible: false)).write(to: input)
+        let url = try encrypt(input, profile: 0, keys: keys, in: directory, blockSize: "1m")
+        let signingKey = try keys.signing.signingKey
+        let original = try Data(contentsOf: url)
+        let reference = try AEAArchive(url: url, signingKey: signingKey)
+        let segments = reference.segments
+        reference.close()
+        #expect(segments.count == 4 && segments[0].compressedSize == 1 << 20 && segments[1].compressedSize == 1 << 20)
+        func range(_ segment: Int) -> Range<Int> { segments[segment].fileOffset..<(segments[segment].fileOffset + segments[segment].compressedSize) }
+        var cases: [(String, Data, Int?)] = [("clean", original, nil)]
+        for segment in segments.indices {
+            for offset in [0, 9, segments[segment].compressedSize - 1] {
+                var bytes = original
+                bytes[segments[segment].fileOffset + offset] ^= 0x80
+                cases.append(("\(segment)+\(offset)", bytes, segment))
+            }
+        }
+        var swapped = original, copied = original
+        swapped.replaceSubrange(range(0), with: original[range(1)])
+        swapped.replaceSubrange(range(1), with: original[range(0)])
+        copied.replaceSubrange(range(2), with: original[range(1)])
+        cases += [("swapped", swapped, 0), ("copied", copied, 2)]
+        for (name, bytes, failing) in cases {
+            let path = directory.path("few-\(name).aea")
+            try bytes.write(to: path)
+            let archive = try AEAArchive(url: path, signingKey: signingKey)
+            defer { archive.close() }
+            for input in SegmentInput.allCases {
+                for threads in [1, 2, 3, 4, 8] {
+                    var options = AEAReadOptions()
+                    options.input = input
+                    options.decodeThreads = threads
+                    if let failing {
+                        await #expect(throws: AEAError.authenticationFailed("segment \(failing)"), "\(name), \(input), \(threads)") {
+                            _ = try await archive.authenticate(options: options)
+                        }
+                    } else {
+                        #expect(try await archive.authenticate(options: options).fileBytes == segments.reduce(0) { $0 + $1.compressedSize })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads that fail (the file cut short after the archive opened) fail the check, whichever of a claim's two segments
+    /// the cut is in; a tampered segment below the cut is the one reported, and one above it never is.
+    @Test func authenticationReportsReadFailures() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let keys = try Keys(in: directory)
+        let input = directory.path("contents.bin")
+        try Data(testBytes((6 << 20) + 4321, seed: 22, compressible: false)).write(to: input)
+        let url = try encrypt(input, profile: 0, keys: keys, in: directory, blockSize: "1m")
+        let signingKey = try keys.signing.signingKey
+        let original = try Data(contentsOf: url)
+        let reference = try AEAArchive(url: url, signingKey: signingKey)
+        let segments = reference.segments
+        reference.close()
+        #expect(segments.count == 7)
+        let cuts: [(segment: Int, within: Int, tampered: Int?)] = [
+            (3, 500, nil), (3, 500, 2), (2, 500, 3), (2, 500, 1), (5, 0, 1), (6, 10, nil), (6, 10, 5), (1, (1 << 20) - 1, 0), (0, 5, nil), (3, 500, 4),
+        ]
+        for (index, cut) in cuts.enumerated() {
+            for threads in [1, 2, 4, 8] {
+                var bytes = original
+                if let tampered = cut.tampered { bytes[segments[tampered].fileOffset + 9] ^= 1 }
+                let path = directory.path("cut-\(index)-\(threads).aea")
+                try bytes.write(to: path)
+                let archive = try AEAArchive(url: path, signingKey: signingKey)
+                defer { archive.close() }
+                #expect(truncate(path.path, off_t(segments[cut.segment].fileOffset + cut.within)) == 0)
+                var options = AEAReadOptions()
+                options.input = .read
+                options.decodeThreads = threads
+                var failure: AEAError?
+                do throws(AEAError) {
+                    _ = try await archive.authenticate(options: options)
+                } catch {
+                    failure = error
+                }
+                #expect(failure != nil, "\(cut), \(threads)")
+                if let tampered = cut.tampered {
+                    let reported = failure == .authenticationFailed("segment \(tampered)")
+                    #expect(reported == (tampered < cut.segment), "\(cut), \(threads): \(String(describing: failure))")
+                }
             }
         }
     }

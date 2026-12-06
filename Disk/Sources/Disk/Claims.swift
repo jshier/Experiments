@@ -276,6 +276,7 @@ enum ClaimKind: UInt8 {
 struct Claim {
     static var listed: UInt8 { 1 }
     static var linked: UInt8 { 2 }
+    static var quarantined: UInt8 { 4 }
 
     var hash: UInt64
     /// The path in the planner's arena, NUL-terminated.
@@ -285,7 +286,8 @@ struct Claim {
     var nanoseconds = UInt32.max
     var count: UInt16
     var kind: ClaimKind
-    /// ``listed`` (a directory an entry listed, not only a parent), ``linked`` (a file other names link to).
+    /// ``listed`` (a directory an entry listed, not only a parent), ``linked`` (a file other names link to),
+    /// ``quarantined`` (a directory the planner made and quarantined at once: the directory pass doesn't again).
     var flags: UInt8 = 0
     /// A file's job sequence number; a link's, hard link's, or special file's record; a listed directory's fix (or
     /// -1).

@@ -97,7 +97,7 @@ public enum TLSAlert: UInt8, Error, Sendable {
 public struct TLSSecret: Sendable {
     /// The cipher suite whose hash made it.
     public let suite: TLSCipherSuite
-    @usableFromInline var storage: InlineArray<48, UInt8>
+    @export(implementation) var storage: InlineArray<48, UInt8>
 
     /// The secret's bytes.
     public var bytes: RawSpan {
@@ -151,20 +151,23 @@ public struct TLSSecret: Sendable {
         // HkdfLabel: uint16 length, opaque label<7..255> = "tls13 " + label, opaque context<0..255>: 514 bytes at
         // most.
         var info = InlineArray<514, UInt8>(repeating: 0)
-        let fullLabel = "tls13 \(label)"
-        let labelLength = fullLabel.utf8.count
-        precondition(labelLength <= 255 && context.byteCount <= 255 && output.byteCount <= 0xFFFF, "HkdfLabel fields too long")
-        let count: Int
-        do {
+        // "tls13 " and the label's UTF-8 written straight in: a `String` of the two allocated for labels of 10 bytes
+        // or more (past the small-string form).
+        let prefix: InlineArray<6, UInt8> = [0x74, 0x6C, 0x73, 0x31, 0x33, 0x20] // "tls13 "
+        let count = label.withUTF8Buffer { utf8 in
+            let labelLength = prefix.count &+ utf8.count
+            precondition(labelLength <= 255 && context.byteCount <= 255 && output.byteCount <= 0xFFFF, "HkdfLabel fields too long")
             var span = info.mutableSpan
             var writer = AlignedBytesWriter(MutableRawSpan(mutating: &span))
             // Can't throw: 2 + 1 + 255 + 1 + 255 = 514 bytes at most, checked above, in 514.
             try! writer.write(UInt16(output.byteCount), as: Byte2.self, .bigEndian)
             try! writer.write(UInt8(labelLength))
-            try! writer.write(fullLabel.utf8Span.span.bytes)
+            try! writer.write(prefix.span.bytes)
+            // Unsafe: the static string's bytes, read within the closure that lends them.
+            try! writer.write(unsafe RawSpan(_unsafeElements: utf8))
             try! writer.write(UInt8(context.byteCount))
             try! writer.write(context)
-            count = writer.byteOffset
+            return writer.byteOffset
         }
         expander.expand(info: info.span.bytes.extracting(first: count), into: &output)
     }

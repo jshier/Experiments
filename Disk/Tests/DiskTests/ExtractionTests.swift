@@ -394,6 +394,27 @@ func withPathAsync<R>(_ path: String, _ body: (EntryPath) async throws(DiskError
     return try await body(EntryPath(validating: bytes.span.bytes))
 }
 
+extension ExtractionTests {
+    /// A queue of two jobs and one writer: the planner waits for room again and again (`JobQueue.push`'s full path,
+    /// which a debug build trapped on, destroying the `.full` it switched on as a continuation).
+    @Test func plannerWaitsForRoomInTheQueue() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let entries = (0..<200).map { index in ("d\(index % 7)/f\(index)", testBytes(index * 37, seed: UInt64(index), compressible: true)) }
+        var options = ExtractionSettings()
+        options.writers = 1
+        options.queueCapacity = 2
+        options.queuePathBytes = 64
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let (report, source) = try await extract(entries, into: destination, options: options, storage: .compressed(.appleArchive))
+        #expect(report.files == entries.count && source.releaseCount == entries.count)
+        for (path, bytes) in entries {
+            #expect(try readItem(at: directory.path("out/\(path)")).contents == bytes)
+        }
+    }
+}
+
 @Suite(.bulk, .diskLifetimes) struct ExtractionBulkTests {
     /// Thousands of files, every writer and width combination, random sizes and storage: the tree matches, every
     /// content released once.

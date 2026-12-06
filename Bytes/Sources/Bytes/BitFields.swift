@@ -68,9 +68,9 @@ public struct BitField<Value>: Hashable, Sendable {
     ///   - offset: The field's lowest bit.
     ///   - width: The number of bits, 1 through 64 (`offset + width` at most 64).
     /// - Precondition: The field fits in 64 bits.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     public init(offset: Int, width: Int) {
-        precondition(offset >= 0 && width >= 1 && offset &+ width <= 64, "A field must fit in 64 bits")
+        precondition(offset >= 0 && width >= 1 && width <= 64 &- offset, "A field must fit in 64 bits")
         self.offset = offset
         self.width = width
     }
@@ -79,7 +79,7 @@ public struct BitField<Value>: Hashable, Sendable {
     /// the low three.
     ///
     /// - Parameter bits: The field's lowest through highest bit.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     public init(bits: ClosedRange<Int>) {
         self.init(offset: bits.lowerBound, width: bits.count)
     }
@@ -90,13 +90,13 @@ public struct BitField<Value>: Hashable, Sendable {
     /// - Parameters:
     ///   - bits: The field's bits, counting from the most significant (0).
     ///   - width: The width of the value the field is in: 8 for a ``Byte``.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     public init(bitsFromMostSignificant bits: ClosedRange<Int>, of width: Int = 8) {
         self.init(offset: width &- 1 &- bits.upperBound, width: bits.count)
     }
 
     /// The field's bits, right-aligned: `(1 << width) - 1`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     var _mask: UInt64 { UInt64.max &>> UInt64(64 &- width) }
 }
 

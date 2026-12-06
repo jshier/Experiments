@@ -19,9 +19,11 @@ import Synchronization
 ///   list under the lock. No wake-up is lost.
 /// - The planner supersedes a job with a compare-and-exchange from `queued` to `superseded`.
 ///
-/// Waits happen outside any file-system permit. Jobs are popped in push order, so a job waited for was popped before
-/// the waiter's own (a writer has it, or is done with it): no deadlock. A stop (a failure, cancellation) resumes every
-/// waiter with ``Outcome/stopped`` and answers later waits so; skipped jobs store their end too.
+/// Waits happen on the writers and the planner, never on a file system lane. Jobs are popped in push order, so a job
+/// waited for was popped before the waiter's own (a writer has it, or is done with it). A writer holding the job
+/// prepared, its source writing another file (which may wait for the waiter), offers it; the waiter takes and makes it
+/// (``wait(_:unless:)``, ``PreparedOffers``): no deadlock. A stop (a failure, cancellation) resumes every waiter with
+/// ``Outcome/stopped`` and answers later waits so; skipped jobs store their end too.
 @safe
 package final class JobStates: @unchecked Sendable {
     // Unchecked: the directory's slots are written by the planner only, before any job naming them is pushed (the
@@ -53,9 +55,15 @@ package final class JobStates: @unchecked Sendable {
     /// Sequence numbers given out (the planner's alone).
     private var count = 0
 
+    /// How a waiter's wait ends: the job's outcome, or the job taken (``wait(_:unless:)``).
+    private enum End {
+        case outcome(Outcome)
+        case taken
+    }
+
     private struct Waiter: ~Copyable {
         var sequence: Int
-        var continuation: Continuation<Outcome, Never>
+        var continuation: Continuation<End, Never>
     }
 
     private struct Waiters: ~Copyable {
@@ -159,28 +167,49 @@ package final class JobStates: @unchecked Sendable {
     private func wake(_ sequence: Int, _ outcome: Outcome) {
         var woken = waiters.withLock { $0.queue.removeAll { $0.sequence == sequence } }
         while let waiter = woken.popFirst() {
-            waiter.continuation.resume(returning: outcome)
+            waiter.continuation.resume(returning: .outcome(outcome))
         }
     }
 
     /// Suspends until job `sequence` is done (or the extraction stops).
     package nonisolated(nonsending) func wait(_ sequence: Int) async -> Outcome {
+        await wait(sequence, unless: { _ in false })!
+    }
+
+    /// Suspends until job `sequence` is done (or the extraction stops), unless `take` takes the job to finish itself:
+    /// then returns `nil` at once.
+    ///
+    /// `take` runs (under the waiters' lock, once) after the waited bit is set, while the job is under way: a holder
+    /// that offers the job (``ExtractionContext/waitForJob(_:)``) either finds the bit set after its offer, or its
+    /// offer is there for `take`.
+    package nonisolated(nonsending) func wait(_ sequence: Int, unless take: (Int) -> Bool) async -> Outcome? {
         // Unsafe: the state's pointer, kept for the closure. Safe: as in `state(_:)`; the chunk lives as long as `self`.
         let state = unsafe self.state(sequence)
         if let done = unsafe Self.outcome(state.pointee.load(ordering: .acquiring)) { return done }
-        return await BytesAsync.wait(in: waiters) { waiters, continuation in
-            if waiters.stopped { return .stopped }
+        let end = await BytesAsync.wait(in: waiters) { waiters, continuation -> End? in
+            if waiters.stopped { return .outcome(.stopped) }
             // Unsafe (in the loop): the state's pointer. Safe: as above.
             var old = unsafe state.pointee.load(ordering: .acquiring)
             while true {
-                if let done = Self.outcome(old) { return done }
+                if let done = Self.outcome(old) { return .outcome(done) }
                 let (exchanged, now) = unsafe state.pointee.compareExchange(expected: old, desired: old | Self.waited, ordering: .acquiringAndReleasing)
                 if exchanged { break }
                 old = now
             }
+            if old & ~Self.waited == State.started.rawValue, take(sequence) { return .taken }
             waiters.queue.append(Waiter(sequence: sequence, continuation: continuation.take()!))
             return nil
         }
+        switch end {
+        case let .outcome(outcome): return outcome
+        case .taken: return nil
+        }
+    }
+
+    /// Whether something waits for job `sequence` (its waited bit is set).
+    func isWaited(_ sequence: Int) -> Bool {
+        // Unsafe: the state's pointer. Safe: as in `state(_:)`.
+        unsafe state(sequence).pointee.load(ordering: .acquiring) & Self.waited != 0
     }
 
     /// The outcome a state means, or `nil` while the job isn't done.
@@ -200,7 +229,7 @@ package final class JobStates: @unchecked Sendable {
             return waiters.queue.removeAll()
         }
         while let waiter = woken.popFirst() {
-            waiter.continuation.resume(returning: .stopped)
+            waiter.continuation.resume(returning: .outcome(.stopped))
         }
     }
 }

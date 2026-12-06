@@ -1,0 +1,213 @@
+import Bytes
+import BytesCompression
+import BytesCompressionAsync
+import BytesTesting
+import BytesTestSupport
+import Synchronization
+import Testing
+
+// An indexed stream's last blocks are claimed largest stored first (2026-12-05: in index order, the slowest of
+// Xcode's `.aea` segments finished alone, 4.5 s of 32 decoders' time). The hazards: the slots, by index, must hold
+// blocks published out of order; a decoder past a failing block must go on claiming in the tail, where a later claim
+// can be a lower block (or the consumer waits forever for it, and the lowest failing block isn't the one reported);
+// and a stop mid-tail must still release every buffer.
+
+@Suite struct BlockDecoderTailTests {
+    /// 30 blocks of 10,000 bytes, each text then random bytes in its own proportion (so their stored sizes rise and fall
+    /// along the stream, and rise over the last few: any tail's order differs from the index order), two of them all
+    /// random (stored as they are), in an indexed stream.
+    static let data = [6, 2, 9, 4, 7, 1, 8, 3, 5, 10, 9, 2, 6, 4, 8, 1, 7, 3, 5, 8, 2, 10, 6, 1, 4, 3, 5, 7, 8, 9].enumerated().flatMap { index, tenths in
+        let text = 10_000 - tenths * 1_000
+        return SampleBytes.text(text, seed: UInt64(index)) + SampleBytes.random(10_000 - text, seed: UInt64(index))
+    }
+
+    static let stream = Result { try BlockDecoderTests.indexedStream(blockSize: 10_000, of: data) }
+
+    /// The order the engine claims `blocks` in when its tail is `tail` long: in order, then the last `tail` compressed
+    /// blocks largest stored first, then the stored ones, by index among equals.
+    static func claimOrder(_ blocks: [BlockJob], tail: Int) -> [Int] {
+        let count = min(tail, blocks.count)
+        guard count > 1 else { return Array(blocks.indices) }
+        let start = blocks.count - count
+        let last = blocks[start...].sorted { first, second in
+            let (a, b) = (first.isStored ? 0 : first.storedSize, second.isStored ? 0 : second.storedSize)
+            return a != b ? a > b : first.index < second.index
+        }
+        return Array(0..<start) + last.map(\.index)
+    }
+
+    /// One decoder claims, decodes, and verifies each block in turn, so the stage sees the claim order: the last
+    /// `1 + extraBuffers` blocks (all decoding holds) largest first. The data still comes out in order.
+    @Test(arguments: [1, 3, 6])
+    func tailIsClaimedLargestFirst(extraBuffers: Int) async throws {
+        let (plain, raw) = try Self.stream.get()
+        var stage = plain
+        let order = BlockOrder()
+        stage.order = order
+        let source = ParallelBlockDecoder(
+            stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 10_000, decoders: 1,
+            extraBuffers: extraBuffers, scratchCapacity: 10_064
+        )
+        #expect(try await drain(source) == raw)
+        #expect(source.pool.buffersInUse == 0)
+        let expected = Self.claimOrder(stage.blocks, tail: 1 + extraBuffers)
+        #expect(expected != Array(stage.blocks.indices), "the tail's order is the index order: the test proves nothing")
+        #expect(order.blocks.withLock { $0 } == expected)
+    }
+
+    /// A `pbz` file's blocks are described from their headers up front, so its tail is claimed largest first too (one
+    /// decoder: the stage sees the claim order); past ``ParallelBlockDecoder/describedBlockLimit`` blocks, a producer
+    /// reads the headers as decoders go, in order.
+    @Test func pbzTailIsClaimedLargestFirst() async throws {
+        let stream = try pbzStream(Self.data, blockSize: 10_000)
+        var stage = MemoryStage(bytes: stream, blocks: [])
+        let order = BlockOrder()
+        stage.order = order
+        let file = ParallelBlockDecoder(stage: stage, pbz: .zlib, blockSize: 10_000, file: 0..<stream.count, decoders: 1, extraBuffers: 3)
+        #expect(try await drain(file) == Self.data)
+        #expect(file.pool.buffersInUse == 0)
+        // The blocks as an indexed stream describes them (the same zlib blocks, laid end to end).
+        let (indexed, _) = try Self.stream.get()
+        let expected = Self.claimOrder(indexed.blocks, tail: 4)
+        #expect(expected != Array(indexed.blocks.indices))
+        #expect(order.blocks.withLock { $0 } == expected)
+
+        // One block more than are described up front: produced as decoders go, in order, all decoded.
+        let limit = ParallelBlockDecoder<MemoryStage>.describedBlockLimit
+        let many = SampleBytes.text((limit + 1) * 16, seed: 9)
+        let manyStream = try pbzStream(many, blockSize: 16)
+        var manyStage = MemoryStage(bytes: manyStream, blocks: [])
+        let manyOrder = BlockOrder()
+        manyStage.order = manyOrder
+        let produced = ParallelBlockDecoder(stage: manyStage, pbz: .zlib, blockSize: 16, file: 0..<manyStream.count, decoders: 1, extraBuffers: 3)
+        #expect(try await drain(produced) == many)
+        #expect(manyOrder.blocks.withLock { $0 } == Array(0...limit))
+    }
+
+    /// Out-of-order claims with the smallest pools and every decoder count: the stream decodes to the end (a slot
+    /// overwritten, or a block the consumer waits for left without a buffer, would hang or corrupt it), every buffer
+    /// back. The consumer lags, so decoding runs as far ahead as the pool lets it.
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 2, 3, 4, 8], [0, 1, 2])
+    func reorderedTailFinishes(decoders: Int, extraBuffers: Int) async throws {
+        try await Self.decodeToTheEnd(decoders: decoders, extraBuffers: extraBuffers, blockSize: 10_000)
+    }
+
+    static func decodeToTheEnd(decoders: Int, extraBuffers: Int, blockSize: Int) async throws {
+        let (stage, raw) = try BlockDecoderTests.indexedStream(blockSize: blockSize, of: data)
+        let source = ParallelBlockDecoder(
+            stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: blockSize, decoders: decoders,
+            extraBuffers: extraBuffers, scratchCapacity: blockSize + 64
+        )
+        let tailStart = stage.blocks.count - min(stage.blocks.count, min(decoders, stage.blocks.count) + extraBuffers)
+        let pool = source.pool
+        let decoded: Result<[UInt8], TestFailure> = await source.withDecoding { _ in
+            var joined: [UInt8] = []
+            do throws(TestFailure) {
+                while let block = try await source.nextBlock() {
+                    #expect(block.rawOffset == joined.count)
+                    joined.append(copying: pool.bytes(block.buffer.index, at: 0, count: block.rawSize))
+                    let index = block.index
+                    _ = consume block
+                    // Before and in the tail, a lagging consumer: every buffer fills before it takes the next block, so
+                    // the blocks published span as far as they can (a slot per buffer alone is overwritten).
+                    if index >= tailStart - decoders - extraBuffers - 4 { try? await Task.sleep(for: .milliseconds(2)) }
+                }
+            } catch {
+                return .failure(error)
+            }
+            return .success(joined)
+        }
+        #expect(try decoded.get() == raw)
+        #expect(source.pool.buffersInUse == 0)
+    }
+
+    /// A block failing among the reordered tail: the first block claimed there fails at once, a lower one claimed after
+    /// it fails later. The consumer gets every block before the lower one, then its failure (one decoder: it must go on
+    /// past its own failure and past claims above it, or no one decodes the lower blocks and the consumer waits forever).
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 2, 8])
+    func lowestFailingBlockInTheTail(decoders: Int) async throws {
+        let (plain, _) = try Self.stream.get()
+        let tail = Array(Self.claimOrder(plain.blocks, tail: decoders + 3).suffix(decoders + 3))
+        let first = tail[0]
+        let lower = try #require(tail.dropFirst().first { $0 < first }, "no lower block claimed after the first: \(tail)")
+        var stage = plain
+        stage.failing = [first: 0, lower: 20_000]
+        for _ in 0..<3 {
+            let source = ParallelBlockDecoder(
+                stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 10_000, decoders: decoders,
+                extraBuffers: 3, scratchCapacity: 10_064
+            )
+            let (blocks, failure) = await source.withDecoding { _ in await collect(source) }
+            #expect(blocks == Array(0..<lower) && failure == .verify(lower))
+            #expect(source.pool.buffersInUse == 0)
+        }
+
+        // A longer tail, one block failing: claimed after it, a higher block (past the failure: dropped) and then lower
+        // ones, which a decoder giving up at the higher one would leave undecoded.
+        let longTail = Array(Self.claimOrder(plain.blocks, tail: decoders + 10).suffix(decoders + 10))
+        let failing = try #require(longTail.indices.first { position in
+            let after = longTail[(position + 1)...]
+            guard let higher = after.firstIndex(where: { $0 > longTail[position] }) else { return false }
+            return longTail[(higher + 1)...].contains { $0 < longTail[position] }
+        }.map { longTail[$0] }, "no failing block with a higher claim, then a lower one, after it: \(longTail)")
+        var single = plain
+        single.failing = [failing: 0]
+        let source = ParallelBlockDecoder(
+            stage: single, blocks: 0..<single.blocks.count, format: .deflate(.zlib), blockCapacity: 10_000, decoders: decoders,
+            extraBuffers: 10, scratchCapacity: 10_064
+        )
+        let (blocks, failure) = await source.withDecoding { _ in await collect(source) }
+        #expect(blocks == Array(0..<failing) && failure == .verify(failing))
+        #expect(source.pool.buffersInUse == 0)
+    }
+
+    /// Cancelling while the tail's blocks are published out of order (its last-claimed block held back): the consumer
+    /// gets the cancellation failure, and every buffer comes back, the published blocks' included.
+    @Test(.timeLimit(.minutes(1))) func cancellingInTheTailReleasesEveryBuffer() async throws {
+        let (plain, _) = try Self.stream.get()
+        let tailCount = 4 + 4
+        let tailStart = plain.blocks.count - tailCount
+        let order = Self.claimOrder(plain.blocks, tail: tailCount)
+        var stage = plain
+        let gate = Gate()
+        stage.held = [order[order.count - 1]]
+        stage.gate = gate
+        let source = ParallelBlockDecoder(
+            stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 10_000, decoders: 4,
+            extraBuffers: 4, scratchCapacity: 10_064
+        )
+        let failure: TestFailure? = await Task {
+            let result: TestFailure? = await source.withDecoding { _ in
+                do throws(TestFailure) {
+                    for _ in 0..<tailStart {
+                        guard let block = try await source.nextBlock() else { return .consumer }
+                        _ = consume block
+                    }
+                    // The tail's other blocks are published meanwhile.
+                    try? await Task.sleep(for: .milliseconds(100))
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    gate.open()
+                    while let block = try await source.nextBlock() {
+                        _ = consume block
+                    }
+                    return nil
+                } catch {
+                    return error
+                }
+            }
+            return result
+        }.value
+        #expect(failure == .engine(.cancelled))
+        #expect(source.pool.buffersInUse == 0)
+    }
+}
+
+/// Every decoder count and small pool, over blocks small enough for long tails of varied sizes.
+@Suite(.bulk) struct BlockDecoderTailBulkTests {
+    @Test(.timeLimit(.minutes(5)), arguments: 1...8, [700, 3_000])
+    func reorderedTailsFinish(decoders: Int, blockSize: Int) async throws {
+        for extraBuffers in 0...4 {
+            try await BlockDecoderTailTests.decodeToTheEnd(decoders: decoders, extraBuffers: extraBuffers, blockSize: blockSize)
+        }
+    }
+}

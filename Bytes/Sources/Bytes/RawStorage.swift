@@ -90,7 +90,7 @@ public final class RawStorage: @unchecked Sendable {
     /// or another task's call) while `body` writes them. The caller's rule makes the bytes its own for the call.
     ///
     /// - Precondition: `range` is within the storage.
-    @unsafe @inlinable @inline(__always)
+    @unsafe @export(implementation) @inline(__always)
     public func withMutableBytes<R: ~Copyable, E: Error>(
         _ range: Range<Int>, _ body: (inout MutableRawSpan) throws(E) -> R
     ) throws(E) -> R {
@@ -107,7 +107,7 @@ public final class RawStorage: @unchecked Sendable {
     /// Unsafe as ``withMutableBytes(_:_:)``: the caller's rule makes the bytes its own for the call.
     ///
     /// - Precondition: `range` is within the storage, and `body` leaves the output span it was given in place.
-    @unsafe @inlinable @inline(__always)
+    @unsafe @export(implementation) @inline(__always)
     public func withOutputRawSpan<R: ~Copyable, E: Error>(
         overwriting range: Range<Int>, _ body: (inout OutputRawSpan) throws(E) -> R
     ) throws(E) -> R {

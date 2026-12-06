@@ -30,7 +30,7 @@ package struct ParallelBrotliEncoder: ~Copyable {
 
     private var lanes: UniqueArray<BrotliLane>
     private var slots: UniqueArray<ChunkSlot>
-    private let scheduler = ChunkScheduler()
+    private let scheduler: ChunkScheduler
 
     /// The largest chunk: two meta-blocks, which a lane's staging buffer holds even uncompressed.
     static var maximumChunkSize: Int { 512 << 10 }
@@ -62,6 +62,7 @@ package struct ParallelBrotliEncoder: ~Copyable {
             lanes.append(BrotliLane(quality: quality, windowBits: windowBits))
         }
         self.lanes = lanes
+        scheduler = ChunkScheduler(workers: laneCount)
         let slotCount = ParallelDeflateEncoder.slotCount(lanes: laneCount)
         var slots = UniqueArray<ChunkSlot>(capacity: slotCount)
         for _ in 0..<slotCount {
@@ -142,12 +143,20 @@ package struct ParallelBrotliEncoder: ~Copyable {
     }
 
     /// The job for `byteCount` bytes: equal chunks, at most ``chunkSize`` and at least 32 KB, a whole number
-    /// per lane.
+    /// per lane; each primed with at most its own size of history (at least 64 KB, at most ``historySize``).
+    ///
+    /// Priming costs about as much per byte as compressing at quality 1: 256 KB before a 32 KB chunk (a 256 KB
+    /// input on 8 lanes) took twice the chunk's own work, on the critical path. Capped at the chunk, a medium
+    /// input's chunks compress in 22–26% fewer instructions for 1–2% more output (review 2026-12-05); chunks of
+    /// ``chunkSize`` keep the full history.
     package func job(byteCount: Int) -> Job {
         let laneCount = lanes.count
         let rounds = max(1, (byteCount &+ laneCount &* chunkSize &- 1) / (laneCount &* chunkSize))
         let size = max(32 << 10, (byteCount &+ rounds &* laneCount &- 1) / (rounds &* laneCount))
-        return Job(byteCount: byteCount, size: size, chunkCount: max(1, (byteCount &+ size &- 1) / size), historySize: historySize)
+        return Job(
+            byteCount: byteCount, size: size, chunkCount: max(1, (byteCount &+ size &- 1) / size),
+            historySize: min(historySize, max(64 << 10, size))
+        )
     }
 
     /// The lanes' and slots' storage, for the scheduler's workers.

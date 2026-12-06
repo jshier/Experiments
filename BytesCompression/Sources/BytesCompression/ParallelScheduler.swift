@@ -55,19 +55,36 @@ final class ChunkScheduler: Sendable {
         var failed = false
         /// The call's chunks: a stop counts as a cancellation only if it left some undelivered.
         var chunkCount = 0
+        /// The chunk each worker parked on its ``parkers`` semaphore waits to see delivered (its own less `slotCount`),
+        /// or -1; and how many are parked. At most one worker waits for a chunk (each waits for its own less the
+        /// slot count), and a worker registers only just before it waits, so each registration gets exactly one
+        /// signal, on that worker's own semaphore, and every semaphore is back at 0 when the call ends.
+        var waitingFor: [Int]
+        var parked = 0
     }
 
-    let state = Mutex(State())
+    let state: Mutex<State>
     let next = Atomic(0)
+    /// Where each worker parks when its slot stays busy (a semaphore keeps a signal that comes before the wait, so
+    /// registering under the lock and waiting after it loses no wake-up). One per worker, not per slot: workers whose
+    /// chunks share a slot (`index`, `index + slotCount`) shared its semaphore, and the later one could take the
+    /// signal meant for the earlier, which then waited for a delivery only it could cause (review 2026-12-05).
+    let parkers: [DispatchSemaphore]
 
-    init() {}
+    /// A scheduler for up to `workers` workers (an encoder's lanes).
+    init(workers: Int) {
+        state = Mutex(State(waitingFor: [Int](repeating: -1, count: workers)))
+        parkers = (0..<workers).map { _ in DispatchSemaphore(value: 0) }
+    }
 
     /// Prepares for a call: no chunks taken or delivered, every slot empty (a slot still naming a chunk of the last
     /// call would look ready).
     func start(checksum: UInt32, chunkCount: Int, slots: UnsafeLanes<ChunkSlot>) {
         next.store(0, ordering: .relaxed)
         state.withLock { state in
-            state = State(checksum: checksum, chunkCount: chunkCount)
+            // Nobody is parked between calls: every registration was signalled and waited for.
+            assert(state.parked == 0, "A worker still parked")
+            state = State(checksum: checksum, chunkCount: chunkCount, waitingFor: state.waitingFor)
             // Unsafe: writes the slots. Safe: no worker is running.
             for slot in unsafe slots.buffer.indices {
                 unsafe slots.buffer[slot].index = -1
@@ -83,6 +100,7 @@ final class ChunkScheduler: Sendable {
     ) -> ChunkBatch {
         unsafe start(checksum: checksum, chunkCount: chunkCount, slots: slots)
         let workers = min(unsafe lanes.buffer.count, chunkCount)
+        precondition(workers <= parkers.count, "More workers than the scheduler was made for")
         let stop = StopFlag()
         // Unsafe: lane `w` from worker `w`, slots and output as the protocol in `work` allows; the input and
         // output are lent for as long as the batch runs.
@@ -101,6 +119,7 @@ final class ChunkScheduler: Sendable {
     ) -> ChunkDelivery {
         unsafe start(checksum: checksum, chunkCount: chunkCount, slots: slots)
         let workers = min(unsafe lanes.buffer.count, chunkCount)
+        precondition(workers <= parkers.count, "More workers than the scheduler was made for")
         // Unsafe: as in `batch`. Safe: `concurrentPerform` returns only once every worker has.
         DispatchQueue.concurrentPerform(iterations: workers) { w in
             unsafe self.work(w, job, chunkCount: chunkCount, format: format, lanes: lanes, slots: slots, input: input, output: output, stop: nil)
@@ -133,25 +152,44 @@ final class ChunkScheduler: Sendable {
     ) {
         let slotCount = unsafe slots.buffer.count
         let source = unsafe input.span
-        while true {
+        // Stopped: no more chunks. Checked before taking one, never after: a chunk taken and then dropped is never
+        // delivered, and the worker holding the chunk `slotCount` later waited for it forever (review 2026-12-05).
+        // Every chunk taken is compressed and delivered.
+        while stop?.isStopped != true {
             let index = next.wrappingAdd(1, ordering: .relaxed).oldValue
-            // Stopped: no more chunks (those taken are finished and delivered).
-            guard index < chunkCount, stop?.isStopped != true else { break }
+            guard index < chunkCount else { break }
             unsafe lanes.buffer[w].compress(source, index: index, job: job)
             // Wait for the slot: its previous chunk, `index - slotCount`, delivered. Rare with a few spare slots;
-            // meanwhile, deliver what's ready (the chunk this one waits for may be).
+            // meanwhile, deliver what's ready (the chunk this one waits for may be). Most waits end within a few
+            // rounds; past 16 the worker parks (on its own semaphore) until that chunk is delivered (at 24 and 32 lanes a chunk
+            // on an efficiency core held the rest spinning: up to 5,758 `sched_yield` calls per call, review
+            // 2026-12-05). Parked, nothing needs it: every published chunk is delivered by its publisher or the worker
+            // delivering (both under the lock), and the lowest undelivered chunk's worker never waits (its slot's
+            // previous chunk is delivered), so deliveries go on.
+            let slot = index % slotCount
             var failed = false
+            var rounds = 0
             while true {
+                let parks = rounds >= 16
                 let free = state.withLock { state in
                     failed = state.failed
-                    return state.delivered > index &- slotCount
+                    let free = state.delivered > index &- slotCount
+                    if parks && !free && !failed {
+                        state.waitingFor[w] = index &- slotCount
+                        state.parked &+= 1
+                    }
+                    return free
                 }
                 if free || failed { break }
-                unsafe deliverReady(chunkCount: chunkCount, format: format, slots: slots, output: output)
-                sched_yield()
+                if parks {
+                    parkers[w].wait()
+                } else {
+                    unsafe deliverReady(chunkCount: chunkCount, format: format, slots: slots, output: output)
+                    sched_yield()
+                    rounds &+= 1
+                }
             }
             if failed { break }
-            let slot = index % slotCount
             unsafe lanes.buffer[w].handOff(into: &slots.buffer[slot])
             state.withLock { _ in unsafe slots.buffer[slot].index = index }
             unsafe deliverReady(chunkCount: chunkCount, format: format, slots: slots, output: output)
@@ -181,15 +219,30 @@ final class ChunkScheduler: Sendable {
                 }
             }
             return unsafe (fits, range.count, slots.buffer[slot].checksum, slots.buffer[slot].inputLength)
-        } record: { state, _, copied in
+        } record: { state, claimed, copied in
             guard copied.fits else {
                 state.failed = true
+                // Every parked worker sees the failure.
+                self.wake(&state) { _ in true }
                 return false
             }
             state.delivered &+= 1
             state.produced &+= copied.length
             state.checksum = format.combine(state.checksum, copied.checksum, secondLength: copied.inputLength)
+            // The chunk's slot is free: the worker waiting for it (holding the chunk `slotCount` later) goes on.
+            self.wake(&state) { $0 == claimed.index }
             return true
+        }
+    }
+
+    /// Wakes, under the lock, the parked workers whose awaited chunk `matches`.
+    @inline(__always)
+    private func wake(_ state: inout State, where matches: (Int) -> Bool) {
+        guard state.parked > 0 else { return }
+        for worker in state.waitingFor.indices where state.waitingFor[worker] >= 0 && matches(state.waitingFor[worker]) {
+            state.waitingFor[worker] = -1
+            state.parked &-= 1
+            parkers[worker].signal()
         }
     }
 }
@@ -201,10 +254,10 @@ protocol InOrderDelivery: Sendable {
 }
 
 extension Mutex where Value: InOrderDelivery {
-    /// The in-order delivery the synchronous parallel codecs share (the encoders' ``ChunkScheduler``, the decoder's
-    /// segments in `ParallelDeflateDecoder`): pieces (compressed chunks, decoded segments) finish on any worker in any
-    /// order, and each is copied to the output as soon as every piece before it is, by whichever worker makes it ready,
-    /// one worker at a time, while the others go on working. A worker calls this after each piece it finishes: while
+    /// The in-order delivery of the synchronous parallel encoders (``ChunkScheduler``; `ParallelDeflateDecoder` copies
+    /// its segments at once instead, each at the offset accepting it gave): pieces (compressed chunks) finish on any
+    /// worker in any order, and each is copied to the output as soon as every piece before it is, by whichever worker
+    /// makes it ready, one worker at a time, while the others go on working. A worker calls this after each piece it finishes: while
     /// no other worker is copying and the next piece is ready, it claims it under the lock, copies it outside the lock,
     /// and records it under the lock.
     ///

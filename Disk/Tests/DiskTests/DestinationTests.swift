@@ -445,6 +445,66 @@ import Testing
         }
     }
 
+    /// Directories made after the destination was renamed get the quarantine where they are: the planner sets it as it
+    /// makes them, by the destination's identity (`/.vol/DEVICE/INODE/PATH`), never by its old path, where an impostor
+    /// with the same names now is.
+    @Test func quarantinesDirectoriesMadeAfterARename() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let value = Array("0083;673e3000;Safari;".utf8)
+        var options = DestinationOptions()
+        options.quarantine = Quarantine(value: value)
+        let out = directory.filePath("out")
+        let destination = try Destination(out, options: options)
+        defer { destination.close() }
+        let source = ArraySource([[1], [2]])
+        try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try await planFile(&planner, "first", index: 0, size: 1)
+            _ = rename(out.string, directory.filePath("moved").string)
+            for path in ["", "/later", "/later/deeper", "/listed"] {
+                _ = mkdir(out.string + path, 0o755)
+            }
+            _ = try await planFile(&planner, "later/deeper/f", index: 1, size: 1)
+            try withPath("listed") { path throws(DiskError) in _ = try planner.directory(path) }
+        }
+        for path in ["moved/later", "moved/later/deeper", "moved/later/deeper/f", "moved/listed"] {
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == value, "\(path)")
+        }
+        for path in ["out/later", "out/later/deeper", "out/listed"] {
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == nil, "\(path)")
+        }
+    }
+
+    #if DEBUG
+    /// The planner's quarantine of the directories it makes fails partway (its third `setxattr` refused): the ones before
+    /// keep theirs, and that one and every later one get it at the end, as they did before the planner set any; it
+    /// tries no more after the failure, and the extraction doesn't fail.
+    @Test func directoriesAreQuarantinedAtTheEndAfterAnEarlyFailure() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let value = Array("0083;673e3000;Safari;".utf8)
+        var options = DestinationOptions()
+        options.quarantine = Quarantine(value: value)
+        let destination = try Destination(directory.filePath("out"), options: options)
+        defer { destination.close() }
+        let source = ArraySource([[1], [2], [3]])
+        let faults = SyscallFaults(failing: [.setxattr: EIO], after: [.setxattr: 2])
+        let report = try await faults.run {
+            try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                _ = try await planFile(&planner, "a/b/c/one", index: 0, size: 1)
+                _ = try await planFile(&planner, "d/e/two", index: 1, size: 1)
+                try withPath("listed") { path throws(DiskError) in _ = try planner.directory(path) }
+                _ = try await planFile(&planner, "f/three", index: 2, size: 1)
+            }
+        }
+        #expect(faults.injected == 1)
+        #expect(report.failures.isEmpty)
+        for path in ["a", "a/b", "a/b/c", "a/b/c/one", "d", "d/e", "d/e/two", "listed", "f", "f/three"] {
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out/" + path)) == value, "\(path)")
+        }
+    }
+    #endif
+
     /// Parents an archive doesn't list are made on the way to its files: with a quarantine they get it too (files and
     /// listed directories always did), in both directory resolutions; the destination itself only when asked.
     @Test(arguments: [DirectoryResolution.paths, .descriptors])
@@ -699,6 +759,29 @@ import Testing
         }
         #expect(try [UInt8](Data(contentsOf: directory.path("out.bin"))) == [1, 2, 3])
         #expect(throws: DiskError.self) { _ = try OutputFile(directory.filePath("no/such/dir/file"), replacing: true) }
+    }
+
+    /// An output file truncates through its descriptor: shorter drops the tail, longer adds zeros, closed fails.
+    @Test func truncatesOutputFiles() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let path = directory.filePath("cut.bin")
+        let output = try OutputFile(path, replacing: false)
+        try output.write(([1, 2, 3, 4, 5, 6] as [UInt8]).span.bytes, at: 0)
+        try output.truncate(to: 4)
+        #expect(try [UInt8](Data(contentsOf: directory.path("cut.bin"))) == [1, 2, 3, 4])
+        try output.truncate(to: 6)
+        #expect(try [UInt8](Data(contentsOf: directory.path("cut.bin"))) == [1, 2, 3, 4, 0, 0])
+        #expect(throws: DiskError.system("ftruncate", path: path.string, .invalidArgument)) { try output.truncate(to: -1) }
+        #if DEBUG
+        // Through `Sys`: counted, and failed as injected.
+        SyscallFaults(failing: [.ftruncate: EIO]).run {
+            #expect(throws: DiskError.system("ftruncate", path: path.string, .ioError)) { try output.truncate(to: 2) }
+        }
+        #expect(try [UInt8](Data(contentsOf: directory.path("cut.bin"))) == [1, 2, 3, 4, 0, 0])
+        #endif
+        try output.close()
+        #expect(throws: DiskError.system("ftruncate", path: path.string, .badFileDescriptor)) { try output.truncate(to: 0) }
     }
 
     /// The destination reports its volume's case sensitivity as `pathconf` does.

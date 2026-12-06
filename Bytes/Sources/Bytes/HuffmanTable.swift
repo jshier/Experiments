@@ -19,7 +19,7 @@
 // block, and their work (allocating, sorting, filling) dwarfs a call. What runs per symbol, `decode`, and the
 // generic `build` that callers specialize with their own entries, are.
 public struct HuffmanTable: ~Copyable {
-    @usableFromInline var entries: UniqueArray<UInt32>
+    @export(implementation) var entries: UniqueArray<UInt32>
     /// Codes up to this long decode with one lookup.
     public let rootBits: Int
     /// The most symbols a code can have.
@@ -160,7 +160,7 @@ extension HuffmanTable {
     ///   `maximumCodeLength`, a table too small for the code, or an incomplete code not accepted.
     /// - Precondition: `rootBits` is 1 through 16, `maximumCodeLength` is at most 16, and `table` holds at
     ///   least `1 << rootBits` entries.
-    @inlinable
+    @export(implementation)
     public static func build<Entry: BitwiseCopyable>(
         codeLengths lengths: Span<UInt8>,
         bitOrder: BitOrder,
@@ -259,7 +259,7 @@ extension HuffmanTable {
     /// - Returns: The number of entries of `table` used.
     /// - Throws: As the code-length form.
     /// - Precondition: As the code-length form, and the counts add up to `sorted.count`.
-    @inlinable
+    @export(implementation)
     public static func build<Entry: BitwiseCopyable>(
         sortedSymbols sorted: Span<UInt16>,
         counts: InlineArray<17, Int>,
@@ -331,7 +331,7 @@ extension HuffmanTable {
     ///   - makeLink: Makes the entry linking to a subtable.
     /// - Returns: The number of entries of `table` used.
     /// - Throws: ``BytesError/invalidValue`` if `table` is too small for the subtables.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func _sortAndBuild<Entry: BitwiseCopyable>(
         _ lengths: Span<UInt8>, _ sorted: inout MutableSpan<UInt16>, _ counts: InlineArray<17, Int>,
         _ bitOrder: BitOrder, _ rootBits: Int, _ table: inout MutableSpan<Entry>,
@@ -385,7 +385,7 @@ extension HuffmanTable {
     ///   - makeLink: Makes the entry linking to a subtable.
     /// - Returns: The number of entries of `table` used.
     /// - Throws: ``BytesError/invalidValue`` if `table` is too small for the subtables.
-    @inlinable
+    @export(implementation)
     static func _buildReversed<Entry: BitwiseCopyable>(
         _ table: inout MutableSpan<Entry>, _ sorted: Span<UInt16>,
         _ counts: InlineArray<17, Int>, rootBits: Int,
@@ -495,7 +495,7 @@ extension HuffmanTable {
     ///   - makeLink: Makes the entry linking to a subtable.
     /// - Returns: The number of entries of `table` used.
     /// - Throws: ``BytesError/invalidValue`` if `table` is too small for the subtables.
-    @inlinable
+    @export(implementation)
     static func _buildForward<Entry: BitwiseCopyable>(
         _ table: inout MutableSpan<Entry>, _ sorted: Span<UInt16>,
         _ counts: InlineArray<17, Int>, rootBits: Int,

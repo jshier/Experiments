@@ -30,7 +30,7 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `nunarchive` | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `PLAN.md`, `WRITEUP.md` |
-| `Nunarchiver` | macOS app (TCA26, Xcode project) replacing Archive Utility; build with its `build.sh` | — |
+| `Nunarchiver` | macOS app (TCA26, Xcode project) replacing Archive Utility; build, test, archive, measure, and draw its icons with its mise tasks (`Nunarchiver/mise.toml`: `mise run build`, `test`, `archive`, `bench`, `icons`) | `RESULTS.md` |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
 | `NativeISO8601`, `*Benchmark` | Smaller benchmarks | READMEs |
@@ -60,8 +60,13 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   --diagnostics-file /abs/d.json`, and look for "doesn't exist" naming the module's own symbols (links into other
   modules, such as `BytesError` from BytesCompression, never resolve in one module's build; non-public symbols can't be
   linked from public docs: write them in code voice). Link reader/writer members on `GenericBytesReader`/`GenericBytesWriter`.
-- **Swift style**: public API `@inlinable` (measure: it changes codegen), `sending` over `@Sendable` where it fits,
-  every `unsafe` expression with a comment saying why it's safe.
+- **Swift style**: public API `@inlinable` (measure: it changes codegen), but generic code (its own generic
+  parameters, or a member of a generic type or protocol extension) `@export(implementation)`, and internal stored
+  properties inlinable code reads `@export(implementation)`, not `@usableFromInline` (same client code, no
+  unspecialized copies or unused accessors linked: −8–20% `__text`; `LESSONS.md`, 2026-12-05), except inside an
+  internal or `package` type, whose members keep `@inlinable`/`@usableFromInline` (6.5-dev compilers crash on them
+  under `-enable-testing`, every debug build: swiftlang/swift#90225); `sending` over
+  `@Sendable` where it fits, every `unsafe` expression with a comment saying why it's safe.
 - New Xcode projects and targets: set `SWIFT_DEFAULT_ACTOR_ISOLATION` to `nonisolated` (templates say `MainActor`);
   Xcode 27 projects are JSON (`X.xcodeproj/project.xcproj`): check no target still says `MainActor`.
 - Executables with options use swift-argument-parser (`@main struct …: ParsableCommand`, option enums
@@ -75,8 +80,8 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   review-and-fix cycle the user asks for runs until a review comes back clean or the user ends it. (Reviews have found
   defects every test passed.)
 - **SwiftFormat**: `swiftformat .` from the root (options and their reasons in `.swiftformat`) at the end of every
-  change set, after tests pass; then only `swift build --build-tests` per package (and Nunarchiver's `build.sh`), no
-  warnings. Never while another agent edits the tree. Agents format the files they changed before reporting. Known
+  change set, after tests pass; then only `swift build --build-tests` per package (and Nunarchiver's `mise run
+  build`), no warnings. Never while another agent edits the tree. Agents format the files they changed before reporting. Known
   traps: `redundantParens` turns `!(unsafe f())` into unparseable `!unsafe f()` (write `unsafe !f()`); `redundantSelf`
   can drop a TCA26 `@FeatureEnvironment` `self.` (`// swiftformat:disable:next redundantSelf`). Bug reports:
   `~/Scratch/swiftformat-bugs.noindex/`. The `isEmpty` rule is off: write `isEmpty` yourself where it's cheaper than
@@ -159,6 +164,7 @@ One line each; the reference is `Tools/README.md`.
 | `runtime-count` | LLDB breakpoints that count (`swift_task_switch`, `swift_allocObject`, `malloc`); `--who SYM=REG`; perturbs timing |
 | `allocations [--history]` | Instruments' Allocations, live callers; `--history` for freed ones (malloc stack logging) |
 | `tasks` | Swift Concurrency template: real hops per task (moves, not executor checks: pair with `runtime-count`) |
+| `syscalls [--threads] [--callers N] [--call RE] -- PROGRAM` | System Trace (no sudo): every syscall by name with count, time, errors, per thread and by caller; the breakdown behind package-benchmark's `.syscalls` count |
 | `bench-table PKG BASELINE…` | Baselines side by side, units normalized, 3–4 significant digits |
 | `slim-baselines` | Shrinks saved baselines ~9x without changing what they report; run after every `baseline update` |
 | `debuggable PROGRAM` | Prints a `get-task-allow`-signed copy |
@@ -298,7 +304,8 @@ call); lint Tools scripts with `shellcheck`. Script gotchas:
   (3.2) or `#!/bin/zsh` shebang.
 - Bash reads `$var–` (non-ASCII after a name) as part of the name: `${var}`. Functions in `$(…)` don't inherit `set -e`.
 - `cat -vet`, not `cat -A`; `plutil` key paths split on `.` (escape them), `-replace` won't create a key (`-insert`).
-- Strip ANSI codes from Xcode-style build logs before grepping; read `build.sh`'s exit line before using its product.
+- Strip ANSI codes from Xcode-style build logs before grepping; read `mise run build`'s exit line before using its
+  product.
 
 ## Compiler bug reports
 

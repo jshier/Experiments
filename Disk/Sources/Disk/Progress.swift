@@ -262,11 +262,13 @@ public enum DiskDefaults {
     /// Writers: one per performance core (compression is CPU work; queue-fed workers gain from more).
     public static var writers: Int { performanceCores }
 
-    /// Writers in file system calls at once: a quarter of the performance cores, from 2 to 6. Measured on the M3 Ultra
-    /// (24 performance cores): APFS creation peaked at 4 threads in a microbenchmark and an Xcode extraction at 6 (4: 11.2
-    /// s, 6: 9.9 s, 8: 10.5 s, 12: 11.3 s); Disk's sweeps are in Disk/RESULTS.md. Other machines aren't measured: set
+    /// File system lanes (threads in file system calls at once): a quarter of the performance cores, from 2 to 5. Measured
+    /// on the M3 Ultra (24 performance cores) extracting Xcode with the lanes (2026-12-05, Disk/RESULTS.md): system time
+    /// grows with every lane (plain: 15.9 s at 4, 21.1 s at 6, 36.1 s at 12), and 5 is the fastest or equal to it plain,
+    /// compressed, and quarantined (compressed: 4: 7.62 s, 5: 7.36 s, 6: 7.51 s, 8: 7.97 s). Before the lanes, with a
+    /// permit for each call, 6 was (4: 11.2 s, 6: 9.9 s, 8: 10.5 s). Other machines aren't measured: set
     /// ``ExtractionSettings/fileSystemWidth`` to tune.
-    public static var fileSystemWidth: Int { min(6, max(2, performanceCores / 4)) }
+    public static var fileSystemWidth: Int { min(5, max(2, performanceCores / 4)) }
 
     /// Raises the process's soft descriptor limit as far as the system allows (directory descriptors).
     static func raiseDescriptorLimit() {

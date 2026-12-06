@@ -20,30 +20,30 @@
 /// constant indices.
 public struct Bits<let width: Int>: RawRepresentable, BitwiseCopyable, Hashable, Comparable, Sendable {
     /// Storage, so in-module mutation can be inlined into clients (a setter can't be `@usableFromInline`).
-    @usableFromInline var _rawValue: UInt8
+    @export(implementation) var _rawValue: UInt8
 
     /// The bits, right-aligned. Bits above `width` are always zero.
-    @inlinable
+    @export(implementation)
     public var rawValue: UInt8 { _rawValue }
 
     /// Creates a value without checking that `rawValue` fits in `width` bits.
     ///
     /// - Parameter rawValue: The bits, right-aligned; bits above `width` must be zero.
-    @inlinable @_transparent
+    @export(implementation) @_transparent
     init(_unchecked rawValue: UInt8) {
         Self._checkWidth()
         _rawValue = rawValue
     }
 
     /// The number of bits in the value.
-    @inlinable @_transparent
+    @export(implementation) @_transparent
     public static var bitWidth: Int { width }
 
     /// A mask of the low `width` bits.
-    @inlinable @_transparent
+    @export(implementation) @_transparent
     static var mask: UInt8 { UInt8(truncatingIfNeeded: (1 &<< width) &- 1) }
 
-    @inlinable @_transparent
+    @export(implementation) @_transparent
     static func _checkWidth() {
         // Constant-folded away once `width` is known.
         precondition(width >= 1 && width <= 8, "Bits<\(width)> must be 1 through 8 bits wide")
@@ -52,7 +52,7 @@ public struct Bits<let width: Int>: RawRepresentable, BitwiseCopyable, Hashable,
     /// Creates a value from `rawValue`, or `nil` if it doesn't fit in `width` bits.
     ///
     /// - Parameter rawValue: The bits, right-aligned.
-    @inlinable
+    @export(implementation)
     public init?(rawValue: UInt8) {
         guard rawValue & ~Self.mask == 0 else { return nil }
         self.init(_unchecked: rawValue)
@@ -62,7 +62,7 @@ public struct Bits<let width: Int>: RawRepresentable, BitwiseCopyable, Hashable,
     ///
     /// - Parameter source: An integer from 0 through `2^width - 1`.
     /// - Precondition: `source` fits in `width` bits.
-    @inlinable
+    @export(implementation)
     public init(_ source: some BinaryInteger) {
         guard let value = Self(exactly: source) else {
             preconditionFailure("\(source) doesn't fit in \(width) bits")
@@ -73,7 +73,7 @@ public struct Bits<let width: Int>: RawRepresentable, BitwiseCopyable, Hashable,
     /// Creates a value from `source`, or `nil` if it doesn't fit in `width` bits.
     ///
     /// - Parameter source: An integer; negative values and values above `2^width - 1` give `nil`.
-    @inlinable
+    @export(implementation)
     public init?(exactly source: some BinaryInteger) {
         guard source >= 0, source <= Self.mask else { return nil }
         self.init(_unchecked: UInt8(truncatingIfNeeded: source))
@@ -82,7 +82,7 @@ public struct Bits<let width: Int>: RawRepresentable, BitwiseCopyable, Hashable,
     /// Creates a value from the low `width` bits of `source`, discarding the rest.
     ///
     /// - Parameter source: Any integer; its two's-complement low bits are kept.
-    @inlinable
+    @export(implementation)
     public init(truncatingIfNeeded source: some BinaryInteger) {
         self.init(_unchecked: UInt8(truncatingIfNeeded: source) & Self.mask)
     }
@@ -92,7 +92,7 @@ public struct Bits<let width: Int>: RawRepresentable, BitwiseCopyable, Hashable,
     ///
     /// - Parameter other: The value to convert.
     /// - Precondition: `other` fits in `width` bits.
-    @inlinable
+    @export(implementation)
     public init<let otherWidth: Int>(_ other: Bits<otherWidth>) {
         self.init(other.rawValue)
     }
@@ -100,20 +100,20 @@ public struct Bits<let width: Int>: RawRepresentable, BitwiseCopyable, Hashable,
     /// Creates a value from the low `width` bits of a value of another width.
     ///
     /// - Parameter other: The value to convert; its high bits are discarded.
-    @inlinable
+    @export(implementation)
     public init<let otherWidth: Int>(truncatingIfNeeded other: Bits<otherWidth>) {
         self.init(truncatingIfNeeded: other.rawValue)
     }
 
     /// The value with every bit clear.
-    @inlinable
+    @export(implementation)
     public static var zero: Self { Self(_unchecked: 0) }
 
     /// The value with every bit set.
-    @inlinable
+    @export(implementation)
     public static var max: Self { Self(_unchecked: mask) }
 
-    @inlinable
+    @export(implementation)
     public static func <(lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
@@ -133,7 +133,7 @@ extension Bits: ExpressibleByIntegerLiteral {
     ///
     /// - Parameter value: The literal's value.
     /// - Precondition: `value` fits in `width` bits.
-    @inlinable
+    @export(implementation)
     public init(integerLiteral value: UInt8) {
         self.init(value)
     }
@@ -147,7 +147,7 @@ extension Bits: LosslessStringConvertible, ExpressibleByStringLiteral {
     ///
     /// - Parameter description: The binary digits, with an optional `0b` prefix.
     /// - Returns: The value, or `nil` if `description` isn't valid.
-    @inlinable
+    @export(implementation)
     public init?(_ description: String) {
         var utf8 = Substring(description).utf8
         if utf8.starts(with: "0b".utf8) { utf8 = utf8.dropFirst(2) }
@@ -176,7 +176,7 @@ extension Bits: LosslessStringConvertible, ExpressibleByStringLiteral {
     ///
     /// - Parameter value: The binary digits, as ``init(_:)-(String)`` accepts them.
     /// - Precondition: `value` is valid binary digits that fit in `width` bits.
-    @inlinable
+    @export(implementation)
     public init(stringLiteral value: String) {
         guard let bits = Self(value) else {
             preconditionFailure("\"\(value)\" isn't a binary value that fits in \(width) bits")
@@ -201,7 +201,7 @@ public extension BinaryInteger {
     ///
     /// - Parameter bits: The value to convert.
     /// - Precondition: `bits` is representable in this integer type.
-    @inlinable
+    @export(implementation)
     init<let width: Int>(_ bits: Bits<width>) {
         self.init(bits.rawValue)
     }
@@ -210,25 +210,25 @@ public extension BinaryInteger {
 // MARK: - Bitwise operations
 
 public extension Bits {
-    @inlinable
+    @export(implementation)
     static prefix func ~(value: Self) -> Self { Self(_unchecked: ~value.rawValue & mask) }
 
-    @inlinable
+    @export(implementation)
     static func &(lhs: Self, rhs: Self) -> Self { Self(_unchecked: lhs.rawValue & rhs.rawValue) }
 
-    @inlinable
+    @export(implementation)
     static func |(lhs: Self, rhs: Self) -> Self { Self(_unchecked: lhs.rawValue | rhs.rawValue) }
 
-    @inlinable
+    @export(implementation)
     static func ^(lhs: Self, rhs: Self) -> Self { Self(_unchecked: lhs.rawValue ^ rhs.rawValue) }
 
-    @inlinable
+    @export(implementation)
     static func &=(lhs: inout Self, rhs: Self) { lhs._rawValue &= rhs.rawValue }
 
-    @inlinable
+    @export(implementation)
     static func |=(lhs: inout Self, rhs: Self) { lhs._rawValue |= rhs.rawValue }
 
-    @inlinable
+    @export(implementation)
     static func ^=(lhs: inout Self, rhs: Self) { lhs._rawValue ^= rhs.rawValue }
 
     /// Shifts left by `count` bits, dropping the bits shifted past the top.
@@ -236,7 +236,7 @@ public extension Bits {
     /// - Parameters:
     ///   - value: The value to shift.
     ///   - count: The number of bits. A negative count shifts right, as for integers.
-    @inlinable
+    @export(implementation)
     static func <<(value: Self, count: Int) -> Self {
         Self(_unchecked: UInt8(truncatingIfNeeded: Int(value.rawValue) << count) & mask)
     }
@@ -246,15 +246,15 @@ public extension Bits {
     /// - Parameters:
     ///   - value: The value to shift.
     ///   - count: The number of bits. A negative count shifts left, as for integers.
-    @inlinable
+    @export(implementation)
     static func >>(value: Self, count: Int) -> Self {
         Self(_unchecked: UInt8(truncatingIfNeeded: Int(value.rawValue) >> count) & mask)
     }
 
-    @inlinable
+    @export(implementation)
     static func <<=(value: inout Self, count: Int) { value = value << count }
 
-    @inlinable
+    @export(implementation)
     static func >>=(value: inout Self, count: Int) { value = value >> count }
 }
 
@@ -277,14 +277,14 @@ public extension Bits {
     ///   - type: The field's ``Bits`` type, which sets its width.
     ///   - offset: The field's lowest bit, 0 through `width - fieldWidth`.
     /// - Precondition: The field lies within the value's `width` bits.
-    @inlinable
+    @export(implementation)
     subscript<let fieldWidth: Int>(_: Bits<fieldWidth>.Type, at offset: Int) -> Bits<fieldWidth> {
         @inline(__always) get {
-            precondition(offset >= 0 && offset &+ fieldWidth <= width, "Field out of range for \(width) bits")
+            precondition(offset >= 0 && offset <= width &- fieldWidth, "Field out of range for \(width) bits")
             return Bits<fieldWidth>(truncatingIfNeeded: rawValue &>> offset)
         }
         @inline(__always) set {
-            precondition(offset >= 0 && offset &+ fieldWidth <= width, "Field out of range for \(width) bits")
+            precondition(offset >= 0 && offset <= width &- fieldWidth, "Field out of range for \(width) bits")
             let mask = Bits<fieldWidth>.mask &<< offset
             _rawValue = _rawValue & ~mask | newValue.rawValue &<< offset
         }
@@ -301,7 +301,7 @@ public extension FixedWidthInteger {
     ///
     /// - Parameter index: The bit, 0 through `bitWidth - 1`.
     /// - Precondition: `index` is in range.
-    @inlinable
+    @export(implementation)
     subscript(bit index: Int) -> Bool {
         @inline(__always) get {
             precondition(index >= 0 && index < Self.bitWidth, "Bit index \(index) out of range")
@@ -327,14 +327,14 @@ public extension FixedWidthInteger {
     ///   - type: The field's ``Bits`` type, which sets its width.
     ///   - offset: The field's lowest bit, 0 through `bitWidth - width`.
     /// - Precondition: The field lies within the integer's `bitWidth` bits.
-    @inlinable
+    @export(implementation)
     subscript<let width: Int>(_: Bits<width>.Type, at offset: Int) -> Bits<width> {
         @inline(__always) get {
-            precondition(offset >= 0 && offset &+ width <= Self.bitWidth, "Field out of range")
+            precondition(offset >= 0 && offset <= Self.bitWidth &- width, "Field out of range")
             return Bits<width>(truncatingIfNeeded: self &>> offset)
         }
         @inline(__always) set {
-            precondition(offset >= 0 && offset &+ width <= Self.bitWidth, "Field out of range")
+            precondition(offset >= 0 && offset <= Self.bitWidth &- width, "Field out of range")
             let mask = Self(truncatingIfNeeded: Bits<width>.mask) &<< offset
             self = self & ~mask | Self(truncatingIfNeeded: newValue.rawValue) &<< offset
         }
@@ -350,7 +350,7 @@ public extension FixedWidthInteger {
     /// - Parameter range: The bit positions, within 0 through `bitWidth`. Setting stores the low
     ///   `range.count` bits of the new value and leaves the other bits alone.
     /// - Precondition: `range` lies within `bitWidth`.
-    @inlinable
+    @export(implementation)
     subscript(bits range: Range<Int>) -> Self {
         @inline(__always) get {
             precondition(range.lowerBound >= 0 && range.upperBound <= Self.bitWidth, "Bit range out of range")
@@ -379,7 +379,7 @@ public extension FixedWidthInteger {
     ///   - low: The first bit of the field, counting from the least significant bit.
     ///   - high: One past the last bit of the field.
     /// - Returns: The field, shifted down to bit 0.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func bits(from low: Int, upTo high: Int) -> Self {
         (self & ((1 &<< high) &- 1)) &>> low
     }
@@ -399,7 +399,7 @@ public extension FixedWidthInteger {
     ///   - low: The first bit of the field, counting from the least significant bit.
     ///   - count: The field's width in bits.
     /// - Returns: The field, shifted down to bit 0.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func bits(from low: Int, count: Int) -> Self {
         (self &>> low) & ((1 &<< count) &- 1)
     }
@@ -415,7 +415,7 @@ public extension FixedWidthInteger {
     ///
     /// - Parameter count: The number of low bits to keep, from 0 through `bitWidth`.
     /// - Returns: The value with its higher bits cleared.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func keepingLowBits(_ count: Int) -> Self {
         self & Self.lowBitMask(count)
     }
@@ -426,7 +426,7 @@ public extension FixedWidthInteger {
     /// - Parameter count: The number of low bits, from 0 through `bitWidth`. Negative counts trap in debug
     ///   builds and give every bit in release builds.
     /// - Returns: The mask.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     static func lowBitMask(_ count: Int) -> Self {
         assert(count >= 0, "Negative bit count")
         // Unsigned, so a negative count (only in release builds) is taken as a large one: never a trap.
@@ -447,7 +447,7 @@ public extension FixedWidthInteger {
     ///   - type: The signed integer type to return; defaults to `Int`.
     /// - Returns: The sign-extended field.
     /// - Precondition: `range` is within `bitWidth`, isn't empty, and fits in `I`.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func signedBits<I: FixedWidthInteger & SignedInteger>(_ range: Range<Int>, as _: I.Type = Int.self) -> I {
         precondition(range.lowerBound >= 0 && range.upperBound <= Self.bitWidth && !range.isEmpty
             && range.count <= I.bitWidth, "Bit range out of range")
@@ -469,7 +469,7 @@ public extension FixedWidthInteger {
     ///   - mask: The bits to compare.
     /// - Returns: `true` if `self & mask == value`.
     /// - Precondition: `value` has no bits outside `mask` (debug builds check).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func matches(_ value: Self, mask: Self) -> Bool {
         assert(value & ~mask == 0, "The value has bits outside the mask")
         return self & mask == value
@@ -484,7 +484,7 @@ public extension Bits {
     /// ```swift
     /// let delta = Int(try reader.read(Nibble.self).signedValue)   // -8 through 7
     /// ```
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     var signedValue: Int8 {
         let shift = Int8(8 &- width)
         return Int8(bitPattern: rawValue &<< UInt8(shift)) &>> shift
@@ -502,7 +502,7 @@ public extension Bits {
     ///   - mask: The bits to compare.
     /// - Returns: `true` if `self & mask == value`.
     /// - Precondition: `value` has no bits outside `mask` (debug builds check).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     func matches(_ value: Self, mask: Self) -> Bool {
         assert(value & ~mask == .zero, "The value has bits outside the mask")
         return self & mask == value
@@ -520,7 +520,7 @@ public extension Bits {
     ///
     /// - Parameter value: The value whose raw value becomes the field.
     /// - Precondition: `value.rawValue` fits in `width` bits (debug builds check).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     init<R: RawRepresentable>(rawBitsOf value: R) where R.RawValue: BinaryInteger {
         assert(Self(exactly: value.rawValue) != nil, "\(value.rawValue) doesn't fit in \(width) bits")
         self.init(truncatingIfNeeded: value.rawValue)
@@ -530,7 +530,7 @@ public extension Bits {
 // MARK: - Single bits
 
 public extension Bits {
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     internal static func _checkIndex(_ index: Int) {
         precondition(index >= 0 && index < width, "Bit index \(index) out of range for \(width) bits")
     }
@@ -544,7 +544,7 @@ public extension Bits {
     ///
     /// - Parameter index: The bit, 0 through `width - 1`.
     /// - Precondition: `index` is in range.
-    @inlinable
+    @export(implementation)
     subscript(bit index: Int) -> Bool {
         @inline(__always) get {
             Self._checkIndex(index)
@@ -561,14 +561,14 @@ public extension Bits {
     ///
     /// - Parameter index: The bit, 0 through `width - 1`.
     /// - Precondition: `index` is in range.
-    @inlinable
+    @export(implementation)
     mutating func toggleBit(at index: Int) {
         Self._checkIndex(index)
         _rawValue ^= UInt8(1) &<< index
     }
 
     /// The number of set bits.
-    @inlinable
+    @export(implementation)
     var nonzeroBitCount: Int { rawValue.nonzeroBitCount }
 }
 

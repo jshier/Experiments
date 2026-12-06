@@ -441,3 +441,10 @@ So the zip-directory comparison is now 284.6 K (Bytes) against 460.6 K (`ParserS
 the same algorithm as the loop it replaces (tag, length, all of the value or an error), written once: the
 record loop got cheaper because it checks the header once and doesn't go through
 `read(sectionPrefixedBy:)`. The same change could be made to the `ParserSpan` port with its own API.
+
+## 2026-12-05: the M3 Ultra benchmark pass (baselines `m3u-1205-before` → `m3u-1205-after`)
+
+Dependencies at their latest versions (swift-binary-parsing among them), Bytes after its 2026-12-05 pass
+(`../Bytes/Benchmarks/RESULTS.md`). Instructions, every row: only "MQTT PUBLISH stream: Bytes" moved more than 2%
+(3.08 M → 2.98 M, −3.2%); the `ParserSpan` rows didn't move. Not traced: Bytes' readers changed only by
+`@export(implementation)` and the bounds checks, so one of them changed what this client compiles.

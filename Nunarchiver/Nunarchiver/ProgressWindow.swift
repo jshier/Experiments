@@ -1,5 +1,7 @@
 import AppKit
 import ComposableArchitecture
+import Disk
+import NativeAEA
 import NativeArchives
 import SwiftUI
 
@@ -216,13 +218,39 @@ struct CredentialPrompt: View {
 
 struct SettingsView: View {
     @AppStorage(LiveWorkspace.revealsExpandedItemsKey) private var revealsExpandedItems = false
+    @AppStorage(LiveWorkspace.diskCompressionKey) private var diskCompression = DiskCompressionMode.archived.rawValue
 
     var body: some View {
         Form {
             Toggle("Reveal expanded items in the Finder", isOn: $revealsExpandedItems)
+            Picker("Compress expanded files", selection: $diskCompression) {
+                Text("As the archive asks").tag(DiskCompressionMode.archived.rawValue)
+                Divider()
+                ForEach(DiskCompressionMode.choices, id: \.rawValue) { mode in
+                    Text(Self.label(mode)).tag(mode.rawValue)
+                }
+            }
+            Text("""
+            For Apple's archives (.xip, .aea, .aar): APFS compression saves space at the cost of time to expand, \
+            more from top to bottom. "As the archive asks" matches Archive Utility.
+            """)
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(20)
-        .frame(width: 380)
+        .frame(width: 420)
+    }
+
+    /// A choice's name in the picker, from the fastest to the smallest.
+    static func label(_ mode: DiskCompressionMode) -> String {
+        switch mode {
+        case .archived: "As the archive asks"
+        case .none: "Don't compress (fastest)"
+        case .compressed(.lzbitmap, _): "LZBITMAP (fast)"
+        case .compressed(.lzfse, _): "LZFSE (smaller)"
+        case .compressed(.lzvn, _): "LZVN"
+        case let .compressed(.zlib, level): level == nil || level == 6 ? "zlib (smallest)" : "zlib \(level ?? 6)"
+        }
     }
 }
 

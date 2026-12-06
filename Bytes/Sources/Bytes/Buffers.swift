@@ -151,7 +151,7 @@ public extension OutputRawSpan {
     /// - Throws: What `body` throws.
     /// - Precondition: `byteCount` fits the free capacity; `body` reports between 0 and the span's size, and
     ///   leaves the span it was given in place.
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func withFreeCapacity<R: ~Copyable, E: Error>(
         byteCount: Int? = nil, _ body: (inout MutableRawSpan, _ written: inout Int) throws(E) -> R
@@ -194,7 +194,7 @@ public extension MutableRawSpan {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     /// - Precondition: `offset` is within the span, and `body` leaves the output span it was given in place.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func withOutputRawSpan<R, E: Error>(
         overwritingFrom offset: Int = 0, _ body: (inout OutputRawSpan) throws(E) -> R
@@ -221,7 +221,7 @@ public extension MutableSpan where Element == UInt8 {
     ///   - body: Receives the output span.
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
-    @inlinable
+    @export(implementation)
     @_lifetime(self: copy self)
     mutating func withOutputRawSpan<R, E: Error>(
         overwritingFrom offset: Int = 0, _ body: (inout OutputRawSpan) throws(E) -> R
@@ -275,7 +275,7 @@ public extension [UInt8] {
     ///   - byteOrder: The order to append the bytes in.
     /// - Precondition: `value` fits in `T.byteCount` bytes (no check for the groups whose integer is exactly
     ///   their width).
-    @inlinable @inline(__always)
+    @export(implementation) @inline(__always)
     mutating func append<T: ByteGroup>(_ value: T.Integer, as type: T.Type, _ byteOrder: ByteOrder) {
         precondition(value <= T._mask, "\(value) doesn't fit in \(T.byteCount) bytes")
         // The integer's little-endian representation is the group's bytes in memory order on any host.
@@ -307,7 +307,7 @@ public extension [UInt8] {
     ///   - body: Receives the output span.
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
-    @inlinable
+    @export(implementation)
     mutating func withOutputRawSpan<R, E: Error>(
         overwritingFrom offset: Int = 0, _ body: (inout OutputRawSpan) throws(E) -> R
     ) throws(E) -> R {
@@ -336,7 +336,7 @@ public extension [UInt8] {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws; then nothing is appended (the capacity stays reserved).
     /// - Precondition: `byteCount` isn't negative, and `body` leaves the output span it was given in place.
-    @inlinable
+    @export(implementation)
     mutating func append<R, E: Error>(writingUpTo byteCount: Int, _ body: (inout OutputRawSpan) throws(E) -> R) throws(E) -> R {
         precondition(byteCount >= 0, "Appending a negative number of bytes")
         // An exact reserve each round reallocated every round (256 rounds of 16 KiB: 256 reallocations).
@@ -383,14 +383,14 @@ public extension [UInt8] {
 /// `Sendable`: it owns its memory, and being `~Copyable`, only one owner can use it.
 @safe @frozen
 public struct ByteBuffer: ~Copyable, @unchecked Sendable {
-    @usableFromInline package var _storage: UnsafeMutableRawBufferPointer
-    @usableFromInline var _capacity: Int
-    @usableFromInline var _compactionThreshold: Int
+    @export(implementation) package var _storage: UnsafeMutableRawBufferPointer
+    @export(implementation) var _capacity: Int
+    @export(implementation) var _compactionThreshold: Int
     /// The threshold is the default, half the capacity: growing keeps it half.
-    @usableFromInline var _halfThreshold: Bool
+    @export(implementation) var _halfThreshold: Bool
     /// The unread bytes are `_start ..< _end`.
-    @usableFromInline var _start = 0
-    @usableFromInline package var _end = 0
+    @export(implementation) var _start = 0
+    @export(implementation) package var _end = 0
 
     /// Creates an empty buffer.
     ///
@@ -548,7 +548,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     /// - Precondition: `body` leaves the output span it was given in place.
-    @inlinable
+    @export(implementation)
     public mutating func fill<R: ~Copyable, E: Error>(_ body: (inout OutputRawSpan) throws(E) -> R) throws(E) -> R {
         if capacity &- _end < compactionThreshold {
             compact()
@@ -583,7 +583,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     /// - Throws: What `body` throws; then nothing is added.
     /// - Precondition: `byteCount` is at most the free space (after compacting); `written` is at most the span's
     ///   size, and `body` leaves the span it was given in place.
-    @inlinable
+    @export(implementation)
     public mutating func withFreeCapacity<R: ~Copyable, E: Error>(
         byteCount: Int? = nil, _ body: (inout MutableRawSpan, _ written: inout Int) throws(E) -> R
     ) throws(E) -> R {

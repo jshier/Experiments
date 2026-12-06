@@ -267,7 +267,13 @@ public enum P256 {
         ///   - additionalData: Bytes mixed into the nonce (none for RFC 6979's signatures).
         /// - Returns: The signature.
         public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
-            // The curve arithmetic called from here, where the curve is concrete, so it's specialized however `H` is.
+            // This body is generic (a caller in another module can't specialize it), so the nonce's HMAC over `H` ran
+            // unspecialized (+16.5 K instructions, 8%, a signature): this library's hashes go to concrete calls.
+            if let signed = core.signature(digest: digest, knownHash: hash, additionalData: additionalData) {
+                return Signature(core: signed)
+            }
+            // Another hash: the curve arithmetic called from here, where the curve is concrete, so it's specialized
+            // however `H` is.
             let e = ECPublicKeyCore<P256Curve>.digestScalar(digest)
             var nonces = core.nonces(e: e, hash: hash, additionalData: additionalData)
             defer { nonces.wipe() }
@@ -543,7 +549,11 @@ public enum P384 {
         ///   - additionalData: Bytes mixed into the nonce.
         /// - Returns: The signature.
         public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
-            // As P256's: the curve arithmetic called where the curve is concrete.
+            // As P256's: this library's hashes as concrete calls, others with the curve arithmetic called where the curve
+            // is concrete.
+            if let signed = core.signature(digest: digest, knownHash: hash, additionalData: additionalData) {
+                return Signature(core: signed)
+            }
             let e = ECPublicKeyCore<P384Curve>.digestScalar(digest)
             var nonces = core.nonces(e: e, hash: hash, additionalData: additionalData)
             defer { nonces.wipe() }

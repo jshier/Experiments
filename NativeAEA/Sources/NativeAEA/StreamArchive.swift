@@ -91,14 +91,14 @@ public final class StreamArchive: Sendable {
         let carry = AppleArchive.headerCarryCapacity
         guard let compression else {
             return FileBlocks(
-                stage: stage, slices: Self.blockSize, file: 0..<size, decoders: options.decodeThreads, extraBuffers: options.extraBuffers,
-                heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.bufferBudget
+                stage: stage, slices: Self.blockSize, file: 0..<size, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held),
+                heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
             )
         }
         // Independent units (xz blocks, bzip2 blocks, Zstandard frames) decode in parallel; one stream in order.
         return ParallelStreamSource.make(
             stage: stage, format: compression, file: streamStart..<size, blockSize: Self.blockSize, decoders: options.decodeThreads,
-            extraBuffers: options.extraBuffers, heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.bufferBudget
+            extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
         )
     }
 

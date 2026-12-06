@@ -1,0 +1,43 @@
+# clock 4.028 GHz (dependent scalar add = 1 cycle)
+instruction	latency_cycles	per_cycle
+add (scalar)	1.00	5.48
+mul (scalar)	3.01	2.01
+crc32x	3.01	1.00
+add.16b	2.01	4.02
+eor.16b	2.01	3.99
+eor3	2.01	3.97
+bcax	2.00	3.99
+shl.16b	2.00	4.03
+zip1.16b	2.00	4.00
+uzp1.16b	2.00	4.02
+ext.16b	2.00	4.02
+rev32.16b	2.00	4.01
+umaxv.16b	3.00	4.00
+tbl 1 reg	2.00	4.02
+tbl 2 regs	2.00	4.03
+tbl 3 regs	4.02	2.01
+tbl 4 regs	4.23	1.01
+tbx 1 reg	2.00	4.03
+tbx 2 regs	4.00	1.99
+tbx 3 regs	4.01	1.22
+tbx 4 regs	2.02	0.96
+tbx 4 regs (via indices)	6.01	0.90
+usra.2d	3.02	4.00
+mul.4s	3.01	4.02
+umull.2d	3.01	4.00
+udot.4s	3.01	3.89
+fmla.4s	3.66	4.03
+pmull	3.02	3.88
+pmull2	3.06	4.02
+aese	2.67	3.92
+aesmc	2.05	3.83
+aese+aesmc pair	2.67	3.96
+sha256h	4.01	0.50
+sha512h	2.00	0.50
+sha1c	4.01	0.25
+sri.16b	2.04	3.93
+shrn.8b	3.01	4.00
+addp.16b	2.00	4.02
+cmhs.16b	2.01	4.03
+ld4 (64 B, no chain)	2.01	0.50
+ld1 x4 (64 B, no chain)	1.39	0.72

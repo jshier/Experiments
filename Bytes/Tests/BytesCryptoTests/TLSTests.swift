@@ -312,4 +312,42 @@ func openRecord(_ protection: inout TLSRecordProtection, _ record: [UInt8]) thro
             #expect(client.suite == suite && client.key.array != server.key.array)
         }
     }
+
+    /// `expandLabel` against HKDF-Expand over an HkdfLabel built byte by byte: labels of 0, 1, 9, 10 (past a small
+    /// string), 12, and 249 bytes (the longest), contexts of 0 to 255 bytes, outputs of several lengths, both hashes.
+    @Test func expandLabelMatchesHkdfLabel() {
+        let labels: [StaticString] = [
+            "", "k", "traffic u", "traffic up", "c hs traffic",
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0",
+        ]
+        var rng = SplitMix64(seed: 0x7135)
+        for suite in [TLSCipherSuite.aes128GCMSHA256, .aes256GCMSHA384] {
+            let secret = TLSSecret(rng.bytes(suite.hashByteCount).span.bytes, suite: suite)
+            for label in labels {
+                let labelBytes = label.withUTF8Buffer { Array($0) }
+                for contextLength in [0, 32, 48, 255] {
+                    let context = rng.bytes(contextLength)
+                    for outputLength in [0, 12, 32, 48, 300] {
+                        var ours = [UInt8](repeating: 0, count: outputLength)
+                        do {
+                            var span = ours.mutableSpan
+                            var raw = MutableRawSpan(mutating: &span)
+                            secret.expandLabel(label, context: context.span.bytes, into: &raw)
+                        }
+                        let info = [UInt8(outputLength >> 8), UInt8(outputLength & 0xFF), UInt8(6 + labelBytes.count)]
+                            + Array("tls13 ".utf8) + labelBytes + [UInt8(contextLength)] + context
+                        var expected = [UInt8](repeating: 0, count: outputLength)
+                        var span = expected.mutableSpan
+                        var raw = MutableRawSpan(mutating: &span)
+                        if suite == .aes256GCMSHA384 {
+                            HKDF<SHA384>.expand(pseudorandomKey: secret.bytes, info: info.span.bytes, into: &raw)
+                        } else {
+                            HKDF<SHA256>.expand(pseudorandomKey: secret.bytes, info: info.span.bytes, into: &raw)
+                        }
+                        #expect(ours == expected, "\(suite), \(labelBytes.count)-byte label, \(contextLength)-byte context, \(outputLength) bytes")
+                    }
+                }
+            }
+        }
+    }
 }
