@@ -58,6 +58,8 @@ public struct FileOutput: ~Copyable {
     var mode = Mode.initial
     /// How the file ended up, once done.
     var result = StoredForm.plain
+    /// What it takes as stored, once done (``ExtractionProgress/storedBytes``): set with `result`.
+    var stored = StoredSize.plain(0)
     /// The file, while it's open: taken and closed (or abandoned) exactly once, where its writing ends.
     var file: OwnedDescriptor?
     /// The file's descriptor, or -1 when none is open.
@@ -249,7 +251,7 @@ public struct FileOutput: ~Copyable {
         // A prepared file is counted when it's made.
         if isPrepared { return }
         if result != .skipped {
-            progress?.add(entries: 1, bytes: uncountedBytes)
+            progress?.addFile(bytes: uncountedBytes, size: bytesWritten, stored: stored)
         } else {
             // Something kept there (`ExistingItemPolicy.skip`): done all the same, its bytes with it.
             progress?.add(entries: 1, bytes: max(0, (expectedSize ?? bytesWritten) - counted))
@@ -345,6 +347,7 @@ public struct FileOutput: ~Copyable {
         case .fork: result = .resourceFork
         default: result = .plain
         }
+        stored = form.stored(count: count)
         uncountedBytes = count
     }
 
@@ -390,6 +393,7 @@ public struct FileOutput: ~Copyable {
         // Finished by `complete()` (as `writeWhole`).
         unfinished = compressed
         result = compressed ? .resourceFork : .plain
+        stored = compressed ? .fork(policy.codec.forkLayout.forkCount(end: end), policy.codec) : .plain(count)
     }
 
     // MARK: Streaming
@@ -487,6 +491,7 @@ public struct FileOutput: ~Copyable {
         guard let policy else {
             try await finishAndClose(compressed: false)
             result = .plain
+            stored = .plain(bytesWritten)
             return
         }
         try await flushBatch()
@@ -499,6 +504,7 @@ public struct FileOutput: ~Copyable {
         if !pays { try await lanes.unpack(descriptor, size: size, codec: policy.codec, scratch: scratch, timings: timings) }
         try await finishAndClose(compressed: pays)
         result = pays ? .resourceFork : .plain
+        stored = pays ? .fork(policy.codec.forkLayout.forkCount(end: end), policy.codec) : .plain(size)
     }
 }
 
@@ -756,7 +762,12 @@ struct Writer<Source: ContentSource>: ~Copyable {
             let item = batch.files.items[index]
             if let stored = item.stored {
                 context.counters.count(stored, bytes: item.size)
-                slot?.add(entries: 1, bytes: item.size)
+                if stored != .skipped {
+                    slot?.addFile(bytes: item.size, size: item.size, stored: item.storedSize)
+                } else {
+                    // Something kept there: done all the same, its bytes with it; nothing stored.
+                    slot?.add(entries: 1, bytes: item.size)
+                }
             }
             if item.sequence >= 0 { context.jobStates?.finish(item.sequence, made: item.stored.map { $0 != .skipped } ?? false) }
         }
@@ -1130,7 +1141,9 @@ struct Writer<Source: ContentSource>: ~Copyable {
                     }
                 }
                 context.counters.count(compressed == true ? .resourceFork : .plain, bytes: size)
-                slot?.add(entries: 1, bytes: 0)
+                // A fork that pays ends where the pieces' chunks did, plus zlib's map; one that didn't was unpacked.
+                let stored = if compressed == true, let policy { StoredSize.fork(policy.codec.forkLayout.forkCount(end: forkOffset), policy.codec) } else { StoredSize.plain(size) }
+                slot?.addFile(bytes: 0, size: size, stored: stored)
             } catch {
                 ok = false
                 context.fail(.disk(error), path: state.pathRef.string, tag: state.tag)

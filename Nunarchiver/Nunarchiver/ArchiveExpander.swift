@@ -1,4 +1,5 @@
 import ComposableArchitecture
+import Disk
 import Foundation
 import IssueReporting
 
@@ -45,12 +46,29 @@ public struct ExpansionProgress: Equatable, Sendable {
     public var fraction: Double?
     /// The extraction said it's past writing entries (Disk's `finishing` and `publishing` stages).
     public var isPastEntries = false
+    /// Bytes of the files finished so far at their own sizes, and the same files as stored on disk (APFS compression
+    /// makes the second smaller): Disk's `finishedBytes` and `storedBytes`, read with the counters above.
+    public var finishedBytes = 0
+    public var storedBytes = 0
+    /// The codecs of the files stored compressed so far (none for ZIP, 7z, or uncompressed expansions).
+    public var codecs: Set<DiskCodec> = []
 
-    public init(entries: Int = 0, bytes: Int = 0, fraction: Double? = nil, isPastEntries: Bool = false) {
+    public init(
+        entries: Int = 0, bytes: Int = 0, fraction: Double? = nil, isPastEntries: Bool = false, finishedBytes: Int = 0,
+        storedBytes: Int = 0, codecs: Set<DiskCodec> = []
+    ) {
         self.entries = entries
         self.bytes = bytes
         self.fraction = fraction
         self.isPastEntries = isPastEntries
+        self.finishedBytes = finishedBytes
+        self.storedBytes = storedBytes
+        self.codecs = codecs
+    }
+
+    /// The row's saving, `6.5 GB saved (61%, LZBITMAP)`, or `nil` (see ``SpaceSaving``).
+    public var saving: LocalizedStringResource? {
+        SpaceSaving.label(finishedBytes: finishedBytes, storedBytes: storedBytes, codecs: codecs)
     }
 
     /// Everything counted is written and the expansion hasn't ended: what's left is counted by nothing (directories'

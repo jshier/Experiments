@@ -121,6 +121,15 @@ let benchmarks: @Sendable () -> Void = {
         register("Compressed: 2,000 x 1-64 KB: \(name)", tree: Trees.compressible, storage: .compressed(policy))
     }
     register("Compressed: 2,000 x 1-64 KB: plain", tree: Trees.compressible)
+    // With progress: what counting finished and stored bytes and codecs costs per compressed file (against the row
+    // without; the single writer's instruction counts are the steadiest).
+    var compressedProgress = ExtractionSettings()
+    compressedProgress.progress = ExtractionProgress(expectedEntries: 2_000)
+    register("Compressed: 2,000 x 1-64 KB: LZBITMAP (aa), progress", tree: Trees.compressible, options: compressedProgress, storage: .compressed(.appleArchive))
+    var singleCompressed = compressedProgress
+    singleCompressed.writers = 1
+    singleCompressed.fileSystemWidth = 1
+    register("Single writer: 2,000 x 1-64 KB, LZBITMAP, progress", tree: Trees.compressible, iterations: 3, options: singleCompressed, storage: .compressed(.appleArchive))
 
     // MARK: Metadata and links
 
@@ -132,6 +141,9 @@ let benchmarks: @Sendable () -> Void = {
     register("Xcode-like: 5,000 files, LZBITMAP", tree: Trees.xcodeLike, iterations: 2, storage: .compressed(.appleArchive))
     register("Xcode-like: 5,000 files, LZVN", tree: Trees.xcodeLike, iterations: 2, storage: .compressed(.lzvnForks))
     register("Xcode-like: 5,000 files, plain", tree: Trees.xcodeLike, iterations: 2)
+    var xcodeProgress = ExtractionSettings()
+    xcodeProgress.progress = ExtractionProgress(expectedEntries: 5_550)
+    register("Xcode-like: 5,000 files, LZBITMAP, progress", tree: Trees.xcodeLike, iterations: 2, options: xcodeProgress, storage: .compressed(.appleArchive))
 
     // MARK: A large file
 

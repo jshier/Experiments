@@ -16,18 +16,53 @@ import Synchronization
 /// // A timer: progressView.value = progress.fractionCompleted ?? 0
 /// ```
 public final class ExtractionProgress: Sendable {
-    /// One counter pair per worker: two `Atomic<Int>`s padded to 128 bytes (Apple silicon's cache line), so workers
-    /// don't share lines.
+    /// One worker's counters: five `Atomic<Int>`s padded to 256 bytes, so workers don't share lines.
+    ///
+    /// Two of Apple silicon's 128-byte lines, not one: a slot is a heap object (a 16-byte header, then these fields)
+    /// aligned to 16 bytes, not 128, and its 40 bytes of counters can end in the line after the one they start in. In
+    /// a 144-byte object two slots' counters are 104 bytes apart and share a line at 2 of the 8 alignments (two
+    /// counters, 16 bytes, never did); 256 bytes leave more than a line between one slot's counters and the next
+    /// slot's header and counters.
     public final class Slot: Sendable {
         let entries = Atomic<Int>(0)
         let bytes = Atomic<Int>(0)
-        // Padding: 14 words, so two slots' counters never share a line.
-        private let padding: (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        /// The finished files' sizes (``ExtractionProgress/finishedBytes``).
+        let finished = Atomic<Int>(0)
+        /// Their stored bytes less their sizes: 0 for a plain file, so only a compressed one adds to it
+        /// (``ExtractionProgress/storedBytes`` is `finished` plus this).
+        let storedLessFinished = Atomic<Int>(0)
+        /// The codecs of the files stored compressed, a bit each (``DiskCodec/progressBit``).
+        let codecBits = Atomic<Int>(0)
+        // Padding: 27 words, so no line these counters touch holds another slot's counters or header.
+        private let padding = InlineArray<27, Int>(repeating: 0)
 
+        // Wrapping adds: one `stadd` each, where a checked `add` is a compare-and-swap loop with an overflow check (7
+        // instructions). The counts are sums of sizes and entries: they don't come near `Int.max`.
         @inline(__always)
         public func add(entries count: Int, bytes byteCount: Int) {
-            if count != 0 { entries.add(count, ordering: .relaxed) }
-            if byteCount != 0 { bytes.add(byteCount, ordering: .relaxed) }
+            if count != 0 { entries.wrappingAdd(count, ordering: .relaxed) }
+            if byteCount != 0 { bytes.wrappingAdd(byteCount, ordering: .relaxed) }
+        }
+
+        /// A regular file finished, its stored form final: its entry, `byteCount` bytes of contents not counted yet
+        /// (`add(entries:bytes:)`'s), its size, and how it's stored. On the slot's own line: one relaxed add more than
+        /// `add(entries:bytes:)` for a plain file; for a compressed one, another and a load (the codec's bit is set
+        /// only the first time).
+        @inline(__always)
+        func addFile(bytes byteCount: Int, size: Int, stored: StoredSize) {
+            entries.wrappingAdd(1, ordering: .relaxed)
+            if byteCount != 0 { bytes.wrappingAdd(byteCount, ordering: .relaxed) }
+            if size != 0 { finished.wrappingAdd(size, ordering: .relaxed) }
+            let extra = stored.bytes &- size
+            if extra != 0 { storedLessFinished.wrappingAdd(extra, ordering: .relaxed) }
+            if stored.codecBit != 0, codecBits.load(ordering: .relaxed) & stored.codecBit == 0 {
+                codecBits.bitwiseOr(stored.codecBit, ordering: .relaxed)
+            }
+        }
+
+        /// A finished file's stored bytes changed by `delta` (the kernel decompressed it).
+        func addStored(_ delta: Int) {
+            if delta != 0 { storedLessFinished.wrappingAdd(delta, ordering: .relaxed) }
         }
     }
 
@@ -94,6 +129,40 @@ public final class ExtractionProgress: Sendable {
     /// Bytes of file contents written so far (before compression).
     public var bytes: Int { slots.reduce(0) { $0 + $1.bytes.load(ordering: .relaxed) } }
 
+    /// Bytes of the files finished so far, at their own sizes (the files counted in ``storedBytes``).
+    ///
+    /// Each regular file the extraction writes counts once, when its stored form is final: whole, streamed, in pieces,
+    /// or prepared with others. Not counted: files not written (skipped, superseded, dropped, failed), and hard links,
+    /// even those a volume without them gets as copies. A file a later one replaces (``DuplicatePolicy/keepLast``)
+    /// stays counted, as in ``bytes``.
+    public var finishedBytes: Int { slots.reduce(0) { $0 + $1.finished.load(ordering: .relaxed) } }
+
+    /// The same files' bytes as stored: a plain file's size, an APFS-compressed file's `com.apple.decmpfs` attribute
+    /// (header and inline data) plus its resource fork. Not allocation blocks.
+    ///
+    /// A compressed file the kernel decompresses afterwards (a resource fork among its attachments) counts at its size
+    /// from then on. A one-chunk file stored inline can take more bytes than its own (the 16-byte header).
+    public var storedBytes: Int {
+        slots.reduce(0) { $0 + $1.finished.load(ordering: .relaxed) + $1.storedLessFinished.load(ordering: .relaxed) }
+    }
+
+    /// The codecs of the files stored compressed so far (one decompressed afterwards by the kernel leaves its codec here).
+    public var codecs: Set<DiskCodec> { DiskCodec.codecs(bits: slots.reduce(0) { $0 | $1.codecBits.load(ordering: .relaxed) }) }
+
+    /// Every slot's counters summed, in one pass.
+    private func totals() -> (entries: Int, bytes: Int, finished: Int, stored: Int, codecBits: Int) {
+        var totals = (entries: 0, bytes: 0, finished: 0, stored: 0, codecBits: 0)
+        for slot in slots {
+            let finished = slot.finished.load(ordering: .relaxed)
+            totals.entries += slot.entries.load(ordering: .relaxed)
+            totals.bytes += slot.bytes.load(ordering: .relaxed)
+            totals.finished += finished
+            totals.stored += finished + slot.storedLessFinished.load(ordering: .relaxed)
+            totals.codecBits |= slot.codecBits.load(ordering: .relaxed)
+        }
+        return totals
+    }
+
     public var expectedEntries: Int { expected.withLock { $0.entries } }
     public var expectedBytes: Int { expected.withLock { $0.bytes } }
 
@@ -115,10 +184,16 @@ public final class ExtractionProgress: Sendable {
         public var fraction: Double?
         /// What the extraction was doing.
         public var stage: Stage
+        /// Bytes of the files finished so far, at their own sizes (``ExtractionProgress/finishedBytes``).
+        public var finishedBytes: Int
+        /// The same files' bytes as stored (``ExtractionProgress/storedBytes``).
+        public var storedBytes: Int
+        /// The codecs of the files stored compressed so far (``ExtractionProgress/codecs``).
+        public var codecs: Set<DiskCodec>
 
         public init(
             entries: Int = 0, bytes: Int = 0, expectedEntries: Int = 0, expectedBytes: Int = 0, fraction: Double? = nil,
-            stage: Stage = .preparing
+            stage: Stage = .preparing, finishedBytes: Int = 0, storedBytes: Int = 0, codecs: Set<DiskCodec> = []
         ) {
             self.entries = entries
             self.bytes = bytes
@@ -126,6 +201,9 @@ public final class ExtractionProgress: Sendable {
             self.expectedBytes = expectedBytes
             self.fraction = fraction
             self.stage = stage
+            self.finishedBytes = finishedBytes
+            self.storedBytes = storedBytes
+            self.codecs = codecs
         }
     }
 
@@ -206,7 +284,11 @@ public final class ExtractionProgress: Sendable {
         // has the final counts).
         let stage = stage
         let (entryTotal, byteTotal) = expected.withLock { $0 }
-        var reading = Reading(entries: entries, bytes: bytes, expectedEntries: entryTotal, expectedBytes: byteTotal, stage: stage)
+        let totals = totals()
+        var reading = Reading(
+            entries: totals.entries, bytes: totals.bytes, expectedEntries: entryTotal, expectedBytes: byteTotal, stage: stage,
+            finishedBytes: totals.finished, storedBytes: totals.stored, codecs: DiskCodec.codecs(bits: totals.codecBits)
+        )
         if let fraction = Self.fraction(entries: reading.entries, of: entryTotal, bytes: reading.bytes, of: byteTotal, entryWeight: entryWeight) {
             let (_, kept) = furthest.max(fraction.bitPattern, ordering: .relaxed)
             reading.fraction = Double(bitPattern: kept)

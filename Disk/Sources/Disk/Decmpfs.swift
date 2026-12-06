@@ -47,6 +47,22 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
     /// Where the parts of a resource fork of this codec go.
     var forkLayout: ForkLayout { self == .zlib ? .resourceManager : .offsets }
 
+    /// The codec's bit in ``ExtractionProgress``' mask of codecs used.
+    var progressBit: Int {
+        switch self {
+        case .lzvn: 1
+        case .lzfse: 2
+        case .lzbitmap: 4
+        case .zlib: 8
+        }
+    }
+
+    /// The codecs whose ``progressBit``s are set in `bits`.
+    static func codecs(bits: Int) -> Set<DiskCodec> {
+        guard bits != 0 else { return [] }
+        return Set(allCases.filter { bits & $0.progressBit != 0 })
+    }
+
     /// The codec of a `decmpfs` type (an archive's `AFT` field), or `nil`.
     public init?(decmpfsType type: UInt32) {
         switch type {

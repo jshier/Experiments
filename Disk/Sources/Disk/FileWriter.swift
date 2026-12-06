@@ -14,6 +14,28 @@ package enum StoredForm: Sendable, Hashable {
     case skipped
 }
 
+/// What a finished file takes as stored, for the progress (``ExtractionProgress/storedBytes``): the bytes written (a
+/// plain file's size; an inline attribute's bytes; a fork's, table and zlib's map included, and the 16-byte header),
+/// and its codec's bit (0: plain).
+struct StoredSize {
+    var bytes: Int
+    var codecBit = 0
+
+    /// A plain file of `size` bytes.
+    @inline(__always)
+    static func plain(_ size: Int) -> StoredSize { StoredSize(bytes: size) }
+
+    /// The `decmpfs` attribute with the data inline, `count` bytes in all.
+    @inline(__always)
+    static func inline(_ count: Int, _ codec: DiskCodec) -> StoredSize { StoredSize(bytes: count, codecBit: codec.progressBit) }
+
+    /// A resource fork of `forkCount` bytes and the attribute's header.
+    @inline(__always)
+    static func fork(_ forkCount: Int, _ codec: DiskCodec) -> StoredSize {
+        StoredSize(bytes: forkCount + Decmpfs.headerSize, codecBit: codec.progressBit)
+    }
+}
+
 /// A writer's scratch and the steps of writing one file, each synchronous: compressing (CPU work) apart from the calls.
 /// ``FileWriter`` runs the steps in turn; the scheduler's writers compress and hand the calls to a file system lane
 /// (``FileSystemLanes``), which uses the scratch while the writer waits. Everything is allocated once: nothing per file. Each buffer is made the first
@@ -146,12 +168,23 @@ struct WriterCore: ~Copyable {
 
     enum Form {
         case plain
-        /// The `decmpfs` attribute with the data inline: the first `count` bytes of `output`.
-        case inline(Int)
-        /// The resource fork: the first `count` bytes of `output`, table and chunks; its type.
-        case fork(Int, type: UInt32)
+        /// The `decmpfs` attribute with the data inline: the first `count` bytes of `output`; its codec.
+        case inline(Int, DiskCodec)
+        /// The resource fork: the first `count` bytes of `output`, table and chunks; its codec (the header's type).
+        case fork(Int, DiskCodec)
         /// More than one batch of chunks: compressed and written a batch at a time.
         case batches(StoragePolicy)
+
+        /// What a file of `count` bytes stored in this form takes (not `batches`, whose fork's end is known only once
+        /// written).
+        @inline(__always)
+        func stored(count: Int) -> StoredSize {
+            switch self {
+            case let .inline(attributeCount, codec): .inline(attributeCount, codec)
+            case let .fork(forkCount, codec): .fork(forkCount, codec)
+            case .plain, .batches: .plain(count)
+            }
+        }
     }
 
     /// Decides how a whole file in memory is stored, compressing it if it fits one batch.
@@ -171,18 +204,18 @@ struct WriterCore: ~Copyable {
         // Unsafe: the output storage's base pointer. Safe: `outputCapacity` bytes that the core owns (`outputStorage`)
         // for longer than this call, the only user of `out`.
         let out = unsafe output.base
-        let types = policy.codec.types
+        let codec = policy.codec
         if chunkCount == 1 {
             // Header room first, so an inline attribute is one contiguous write.
             // Unsafe: the file and the output after 16 bytes to `compress`. Safe: one chunk's `count` bytes of `data`;
             // a chunk and one byte of room at offset 16, well within the output.
             let compressed = unsafe encoders.compress(data, count: count, into: out + Decmpfs.headerSize, policy: policy)
             if policy.allowsInline, Decmpfs.headerSize + compressed <= Decmpfs.maximumInlineAttribute {
-                let header = Decmpfs.header(type: types.inline, size: count)
+                let header = Decmpfs.header(type: codec.types.inline, size: count)
                 // Unsafe: copies the header from the span's buffer to the output's start. Safe: the header is 16
                 // bytes (`headerSize`), valid inside `withUnsafeBytes`, so non-`nil`; the output's first 16 are free.
                 header.span.withUnsafeBytes { unsafe out.copyMemory(from: $0.baseAddress!, byteCount: Decmpfs.headerSize) }
-                return .inline(Decmpfs.headerSize + compressed)
+                return .inline(Decmpfs.headerSize + compressed, codec)
             }
             guard policy.allowsFork else { return .plain }
             // Too big for inline: the same chunk after a one-chunk table (8 bytes; zlib's 272).
@@ -197,7 +230,7 @@ struct WriterCore: ~Copyable {
             unsafe layout.storeEntry(out, index: 0, offset: tableCount)
             _ = unsafe layout.completeTable(out, chunks: 1, end: end)
             unsafe layout.storeTrailer(out + end)
-            return .fork(layout.forkCount(end: end), type: types.fork)
+            return .fork(layout.forkCount(end: end), codec)
         }
         guard policy.allowsFork else { return .plain }
         guard count <= Decmpfs.batchChunks * Decmpfs.chunkSize else { return .batches(policy) }
@@ -219,7 +252,7 @@ struct WriterCore: ~Copyable {
         // and 16 chunks of a chunk and one byte into the output, which has two chunks more.
         _ = unsafe layout.completeTable(out, chunks: chunkCount, end: offset)
         unsafe layout.storeTrailer(out + offset)
-        return .fork(layout.forkCount(end: offset), type: types.fork)
+        return .fork(layout.forkCount(end: offset), codec)
     }
 
     /// Compresses chunks `first..<end` of `data` (a whole file of `count` bytes) into `output`, recording their offsets
@@ -281,16 +314,16 @@ struct WriterCore: ~Copyable {
             // `count` bytes the caller keeps valid for the call; `writeFully` only reads them, during it.
             if let data = unsafe data, count > 0 { try unsafe FileIO.writeFully(descriptor, data, count: count, at: 0, path: pathRef) }
             return false
-        case let .inline(attributeCount):
+        case let .inline(attributeCount, _):
             // Unsafe: the output's base to `setAttribute`. Safe: `prepare` (which made this form) wrote the header
             // and chunk into the output's first `attributeCount` bytes; the storage is the core's, read during the call.
             try unsafe setAttribute(descriptor, Decmpfs.attribute, output.base, count: attributeCount, position: 0)
             return true
-        case let .fork(forkCount, type):
+        case let .fork(forkCount, codec):
             // Unsafe: the output's base to `setAttribute`. Safe: `prepare` wrote the table and chunks into the
             // output's first `forkCount` bytes; the storage is the core's, read during the call.
             try unsafe setAttribute(descriptor, Decmpfs.resourceFork, output.base, count: forkCount, position: 0)
-            try setHeader(descriptor, type: type, size: count)
+            try setHeader(descriptor, type: codec.types.fork, size: count)
             return true
         case .batches:
             preconditionFailure("batches are written by the caller")

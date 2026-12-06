@@ -13,6 +13,39 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-06: stored bytes and codecs in the progress (baselines `stored-before` → `stored-after-final`; the two intermediate ones removed, M3 Ultra, under load)
+
+`ExtractionProgress.finishedBytes`, `storedBytes`, `codecs` (ARCHITECTURE.md, "Stored bytes"): per file, in the
+writer's own slot with its entry, the size to `finished`, stored less size to `storedLessFinished` (no add for a plain
+file), the codec's bit OR'd in once (a load first). Five benchmarks with progress, `SyscallCounting` build, p0 of each
+run (the `progress` rows are new: the compressed ones were added for this, before the change):
+
+| Benchmark | Metric | before | after (checked adds, 128-byte slots) | wrapping adds | final (256-byte slots) |
+|---|---|---|---|---|---|
+| Single writer: 2,000 small files | Instructions | 2.025 G | 2.018 G | 1.993 G | 2.001 G |
+| | Mallocs / Disk syscalls | 699 / 8,024 | 699 / 8,024 | 699 / 8,024 | 699 / 8,024 |
+| Single writer: 2,000 x 1–64 KB, LZBITMAP | Instructions | 4.918 G | 4.968 G | 4.984 G | 4.986 G |
+| | Mallocs / Disk syscalls | 703 / 9,788 | 703 / 9,788 | 703 / 9,788 | 703 / 9,788 |
+| Small files: 2,000 x 1–8 KB | Instructions | 2.073 G | 2.068 G | 2.097 G | 2.083 G |
+| | Mallocs / Disk syscalls | 967 / 8,024 | 967 / 8,024 | 911 / 8,024 | 956 / 8,024 |
+| Compressed: 2,000 x 1–64 KB: LZBITMAP | Instructions | 5.186 G | 5.074 G | 5.146 G | 5.068 G |
+| | Mallocs / Disk syscalls | 1,009 / 9,788 | 1,009 / 9,788 | 1,014 / 9,788 | 1,012 / 9,788 |
+| Xcode-like: 5,000 files, LZBITMAP | Instructions | 28.0 G | 28.0 G | 28.0 G | 28.0 G |
+| | Mallocs / Disk syscalls | 4,031 / 23,000 | 4,032 / 23,000 | 4,021 / 23,000 | 4,034 / 23,000 |
+
+Disk syscalls identical; mallocs identical single-threaded (the multi-writer rows move by a few either way, run to run).
+Instructions (the kernel's included: ~1 M a file) move ±1–2% between runs, ~10,000–25,000 a file: far above the
+change, so the per-file cost is read from the machine code. Before, `Slot.add` was two checked `Atomic.add`s, each a
+compare-and-swap loop with an overflow check (`ldr`, `adds`, `b.vs`, `add`, `mov`, `cas`, `cmp`, `mov`, `b.ne`).
+Now every slot add is `wrappingAdd`, one `ldadd`. A prepared plain file in `Writer.make` takes 20 instructions to count
+in both, 2 compare-and-swap loops before and 3 `ldadd`s now; a compressed one 6 more (decoding the form, the stored
+add, the codec's load and test); `FileOutput.complete` likewise (17 instructions, 3 `ldadd`s, for a plain file). The
+writers' report counters (`WriterCounters`, 3 checked adds a file) are unchanged.
+
+Slots grew from 128 to 256 bytes: a slot is a heap object aligned to 16 bytes, and five counters (40 bytes) in a
+144-byte object are 104 bytes from the next slot's: at 2 of the 8 alignments they share a 128-byte line with the next
+slot's header and counters (a test checks every alignment, and failed at 128).
+
 ## 2026-12-05: file system lanes, prepared files, quarantine at creation (M3 Ultra, idle)
 
 From the review against xaea (NativeAEA/RESULTS.md, same date): writers are tasks on the cooperative pool, which the

@@ -862,6 +862,45 @@ struct CredentialTests {
         row.isCancelling = true
         #expect(row.caption?.english == "12,345 items")
     }
+
+    @Test func `captions add the space compression saved, while writing and after`() {
+        var row = Expansion.State(id: UUID(1), archive: URL(filePath: "/a/Xcode.aea"))
+        row.progress = ExpansionProgress(entries: 12_345, bytes: 10_000_000_000, fraction: 0.5, finishedBytes: 10_000_000_000, storedBytes: 3_900_000_000, codecs: [.lzbitmap])
+        #expect(row.caption?.english == "12,345 items — 6.1 GB saved (61%, LZBITMAP)")
+        row.byteSamples = [0, 250_000_000]
+        #expect(row.caption?.english == "12,345 items — 1 GB/s — 6.1 GB saved (61%, LZBITMAP)")
+        // Finishing: the rate goes, the saving stays.
+        row.progress.fraction = 1
+        #expect(row.caption?.english == "12,345 items — 6.1 GB saved (61%, LZBITMAP)")
+        // Nothing compressed (a ZIP): no saving, whatever the counts.
+        row.progress = ExpansionProgress(entries: 3, bytes: 300, fraction: 0.5, finishedBytes: 300, storedBytes: 300)
+        #expect(row.caption?.english == "3 items — 1 GB/s")
+    }
+}
+
+@Suite struct SpaceSavingTests {
+    func label(_ finished: Int, _ stored: Int, _ codecs: Set<DiskCodec>, _ locale: Locale = Locale(identifier: "en_US")) -> String? {
+        SpaceSaving.label(finishedBytes: finished, storedBytes: stored, codecs: codecs, locale: locale).map { String(localized: $0) }
+    }
+
+    @Test func `the bytes saved, their percent, and the codecs`() {
+        #expect(label(10_731_000_000, 4_208_000_000, [.lzbitmap]) == "6.52 GB saved (61%, LZBITMAP)")
+        #expect(label(9_754_000_000, 3_588_000_000, [.zlib]) == "6.17 GB saved (63%, zlib)")
+        // Several codecs (a `.xip` with LZVN forks and an archive's other choice), by name, as a list.
+        #expect(label(2_000_000, 1_000_000, [.lzvn, .lzfse]) == "1 MB saved (50%, LZFSE and LZVN)")
+        // Another locale's digits, units, and list (its spaces Foundation's own: built with the same formats).
+        let german = Locale(identifier: "de_DE")
+        let amount = Int64(1_000_000).formatted(.byteCount(style: .file).locale(german))
+        let percent = 0.5.formatted(.percent.precision(.fractionLength(0)).locale(german))
+        #expect(label(2_000_000, 1_000_000, [.lzvn, .lzfse], german) == "\(amount) saved (\(percent), LZFSE und LZVN)")
+    }
+
+    @Test func `no label without compression or a saving`() {
+        #expect(label(1_000, 1_000, []) == nil)
+        #expect(label(0, 0, [.lzfse]) == nil)
+        #expect(label(1_000, 1_000, [.lzfse]) == nil)
+        #expect(label(1_000, 1_200, [.zlib]) == nil)
+    }
 }
 
 /// An expander whose expansions end when the test says, reporting the progress the test sets.

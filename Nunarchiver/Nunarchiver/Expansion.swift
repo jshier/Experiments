@@ -150,18 +150,32 @@ public extension Expansion.State {
         }
     }
 
-    /// Items written, and how fast: bytes written to disk per second (see ``Throughput``), left out while nothing is
-    /// being written. `nil` until anything is counted.
+    /// Items written; how fast, bytes written to disk per second (see ``Throughput``), left out while nothing is being
+    /// written; and the space APFS compression has saved so far (see ``SpaceSaving``), when it has. `nil` until anything
+    /// is counted.
     var caption: LocalizedStringResource? {
         guard progress.entries > 0 else { return nil }
         let items = itemCount
-        guard !progress.isFinishing, !isCancelling, let rate = bytesPerSecond.flatMap({ Throughput.label(bytesPerSecond: $0) }) else {
-            return items
+        let rate = !progress.isFinishing && !isCancelling ? bytesPerSecond.flatMap { Throughput.label(bytesPerSecond: $0) } : nil
+        return switch (rate, progress.saving) {
+        case let (rate?, saving?):
+            LocalizedStringResource(
+                "\(items) — \(rate) — \(saving)",
+                comment: "Row caption: how many items have been written (such as “1,234 items”), the rate they're written at (such as “312 MB/s”), then the space compression saved (such as “6.5 GB saved (61%, LZFSE)”)."
+            )
+        case let (rate?, nil):
+            LocalizedStringResource(
+                "\(items) — \(rate)",
+                comment: "Row caption: how many items have been written (such as “1,234 items”), then the rate they're written at (such as “312 MB/s”)."
+            )
+        case let (nil, saving?):
+            LocalizedStringResource(
+                "\(items) — \(saving)",
+                comment: "Row caption: how many items have been written (such as “1,234 items”), then the space compression saved (such as “6.5 GB saved (61%, LZFSE)”)."
+            )
+        case (nil, nil):
+            items
         }
-        return LocalizedStringResource(
-            "\(items) — \(rate)",
-            comment: "Row caption: how many items have been written (such as “1,234 items”), then the rate they're written at (such as “312 MB/s”)."
-        )
     }
 
     /// "1 item", "1,234 items". Two keys, so English is right with no String Catalog; in one, "%lld items" takes each

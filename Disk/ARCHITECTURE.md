@@ -342,11 +342,34 @@ next call; writers drain the queue without writing. A file being written is remo
 directories made keep their temporary owner-writable mode (documented; a staging destination's `discard()` removes it
 all). Tests check no descriptor is left open under the destination and every content is released once.
 
-**Progress** (`ExtractionProgress`): per-worker slots of two relaxed atomics on their own cache lines; one add per
-entry (files: entries and bytes together; large files: bytes per piece, a bridged piece's with the piece that writes it).
-An entry skipped because something is kept there (`ExistingItemPolicy.skip`) counts done, with its bytes.
+**Progress** (`ExtractionProgress`): per-worker slots of five relaxed atomics padded to 256 bytes (a slot is a heap
+object aligned to 16 bytes, not 128: its 40 bytes of counters can cross into the next line, and with 128 bytes two
+slots' counters would be 104 bytes apart; a test checks the object's size and every alignment); one wrapping add per
+entry (one `ldadd`; a checked `add` is a compare-and-swap loop) (files: entries and bytes together; large files: bytes per piece, a
+bridged piece's with the piece that writes it). An entry skipped because something is kept there
+(`ExistingItemPolicy.skip`) counts done, with its bytes.
 A client polls `entries`, `bytes`, and `fractionCompleted`; nothing is published. Totals are set (`setExpected`) or
 added to as a client learns them (`addExpected`: NativeZip's extractor, an archive at a time).
+
+**Stored bytes** (`finishedBytes`, `storedBytes`, `codecs`): what APFS compression saves, live. A regular file counts
+once, when its stored form is final, in its writer's slot with its entry (`Slot.addFile`): its size to `finished`; its
+stored bytes less its size to `storedLessFinished` (0, and no add, for a plain file); its codec's bit OR'd into
+`codecBits` the first time (a plain load first). Reading sums the slots and builds the `Set`. Each site knows its stored
+size from what it wrote (`StoredSize`): a plain file's size; an inline attribute's count (header and data, from
+`WriterCore.Form.inline`); a fork's count (table, chunks, and zlib's 50-byte map: `ForkLayout.forkCount(end:)`) plus the
+16-byte header. The sites:
+
+| Site | Stored size from |
+|---|---|
+| `FileOutput.complete()`: whole (`writeWhole`), one batch or several (`writeBatches`), streamed (`finishStream`) | `Form.stored(count:)`; the batches' or stream's fork end; plain when the fork didn't pay (rewritten or unpacked) |
+| Prepared files (`Writer.make`, also when a wait makes an offered batch) | `PreparedFiles.Item.storedSize`: the arena copy's count (the attribute, or the fork plus the header) |
+| Large files in pieces (`finishLargeFile`) | the last piece's fork end, plus the map; the size when the fork was unpacked |
+| The deferred pass, when a resource fork among a compressed file's attachments makes the kernel decompress it | two `fgetxattr` size queries before the attachments (that file only), then `st_size − before` on slot 0 |
+
+Not counted: files not written (skipped by `ExistingItemPolicy.skip`, superseded under `keepLast`, dropped, refused,
+failed), hard links (a volume without them gets copies: links, not files of the archive), `FileWriter.writeFile` (no
+progress). A file a later one replaces stays counted (as in `bytes`). A decompressed file's codec stays in `codecs` (a
+mask can't be taken back: it says which codecs were used).
 
 ## 6. Entries that are one item
 

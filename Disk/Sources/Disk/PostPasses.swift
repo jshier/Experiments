@@ -396,6 +396,9 @@ extension Planner {
                 let forkDecompresses = compressedBefore && !entry.extendedAttributes.isEmpty
                     && EntryAttributes.setsResourceFork(arena.span(entry.extendedAttributes))
                 let wasInline = forkDecompresses && Self.isInline(descriptor)
+                // Its stored bytes as the writer counted them, for the progress if the kernel decompresses it: two
+                // calls, for such a file only.
+                let storedBefore = forkDecompresses && context.options.progress != nil ? Self.storedByteCount(descriptor, inline: wasInline) : 0
                 do throws(DiskError) {
                     if !entry.extendedAttributes.isEmpty {
                         // Unsafe: `path` as a `PathRef`, to `applyExtendedAttributes`. Safe: as above; read while it runs.
@@ -418,6 +421,8 @@ extension Planner {
                     if Sys.fstat(descriptor, &after) == 0 { compressed = after.st_flags & UInt32(UF_COMPRESSED) != 0 }
                     if !compressed {
                         context.counters.decompressed(inline: wasInline)
+                        // Stored at its size now (a compressed file's `st_size` is its own).
+                        context.options.progress?.slot(0).addStored(Int(info.st_size) - storedBefore)
                         // The flags put back mustn't claim a compression the file no longer has.
                         if let flags = lent?.flags { lent?.flags = flags & ~UInt32(UF_COMPRESSED) }
                     }
@@ -516,6 +521,16 @@ extension Planner {
             unsafe Sys.fgetxattr(descriptor, Decmpfs.attribute, buffer.baseAddress, buffer.count, 0, XATTR_SHOWCOMPRESSION)
         }
         return whole >= 8 && value[4] & 1 == 1
+    }
+
+    /// A compressed file's stored bytes, as ``ExtractionProgress/storedBytes`` counts them: its `decmpfs` attribute,
+    /// and its resource fork unless the data is `inline`.
+    private static func storedByteCount(_ descriptor: Int32, inline: Bool) -> Int {
+        // Unsafe (both): the attributes' names to `fgetxattr` for their sizes (no buffer; a compressed file shows them
+        // only when asked). Safe: constants' C strings, valid for the calls.
+        let attribute = unsafe Sys.fgetxattr(descriptor, Decmpfs.attribute, nil, 0, 0, XATTR_SHOWCOMPRESSION)
+        let fork = inline ? 0 : unsafe Sys.fgetxattr(descriptor, Decmpfs.resourceFork, nil, 0, 0, XATTR_SHOWCOMPRESSION)
+        return max(0, attribute) + max(0, fork)
     }
 
     /// Makes an open file owner-writable and lifts `UF_IMMUTABLE` and `UF_APPEND`, if it needs that (`info` is its

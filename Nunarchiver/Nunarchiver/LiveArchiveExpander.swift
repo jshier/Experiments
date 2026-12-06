@@ -99,7 +99,7 @@ public final class LiveArchiveExpander: ArchiveExpander {
         // One line per archive (for timing the app against the packages' command-line tools).
         let seconds = (ContinuousClock.now - started) / .seconds(1)
         Self.log.notice(
-            "\(archive.lastPathComponent, privacy: .public): \(Self.summary(outcome), privacy: .public) in \(seconds, format: .fixed(precision: 3), privacy: .public) s, \(progress.entries, privacy: .public) entries, \(progress.bytes, privacy: .public) bytes"
+            "\(archive.lastPathComponent, privacy: .public): \(Self.summary(outcome), privacy: .public) in \(seconds, format: .fixed(precision: 3), privacy: .public) s, \(progress.entries, privacy: .public) entries, \(progress.bytes, privacy: .public) bytes, \(progress.storedBytes, privacy: .public) stored"
         )
         return outcome
     }
@@ -143,7 +143,8 @@ public final class LiveArchiveExpander: ArchiveExpander {
         let counted = expansion.progress.read()
         let reading = ExpansionProgress(
             entries: counted.entries, bytes: counted.bytes, fraction: counted.fraction,
-            isPastEntries: counted.stage == .finishing || counted.stage == .publishing
+            isPastEntries: counted.stage == .finishing || counted.stage == .publishing, finishedBytes: counted.finishedBytes,
+            storedBytes: counted.storedBytes, codecs: counted.codecs
         )
         // Debug level: kept only while someone streams it (`log stream --level debug`), to watch the window's polls.
         Self.log.debug(

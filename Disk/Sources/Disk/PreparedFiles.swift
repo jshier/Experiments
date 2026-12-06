@@ -20,10 +20,10 @@ struct PreparedFiles: ~Copyable {
     /// How a prepared file is stored.
     enum Form {
         case plain
-        /// The `decmpfs` attribute, header and data.
-        case inline
-        /// The resource fork (table and chunks), then a `decmpfs` header of this type.
-        case fork(type: UInt32)
+        /// The `decmpfs` attribute, header and data, of this codec.
+        case inline(DiskCodec)
+        /// The resource fork (table and chunks), then a `decmpfs` header of this codec's type.
+        case fork(DiskCodec)
     }
 
     struct Item {
@@ -47,6 +47,16 @@ struct PreparedFiles: ~Copyable {
         var tag = 0
         /// How it ended up, once made (`nil`: not made: failed, or skipped after a stop).
         var stored: StoredForm?
+
+        /// What it takes as stored, once made: its bytes, its attribute's, or its fork's and the attribute's header.
+        @inline(__always)
+        var storedSize: StoredSize {
+            switch form {
+            case .plain: .plain(size)
+            case let .inline(codec): .inline(byteCount, codec)
+            case let .fork(codec): .fork(byteCount, codec)
+            }
+        }
     }
 
     /// Files prepared at most before they're made.
@@ -148,11 +158,11 @@ extension WriterCore {
         case .plain:
             stored = .plain
             byteCount = count
-        case let .inline(attributeCount):
-            stored = .inline
+        case let .inline(attributeCount, codec):
+            stored = .inline(codec)
             byteCount = attributeCount
-        case let .fork(forkCount, type):
-            stored = .fork(type: type)
+        case let .fork(forkCount, codec):
+            stored = .fork(codec)
             byteCount = forkCount
         case .batches:
             preconditionFailure("only files of one batch are prepared")
@@ -224,10 +234,10 @@ extension WriterCore {
                 try unsafe setAttribute(descriptor, Decmpfs.attribute, bytes, count: item.byteCount, position: 0)
                 compressed = true
                 stored = .inline
-            case let .fork(type):
+            case let .fork(codec):
                 // Unsafe: the fork's bytes to `setAttribute`. Safe: as above, read during the call.
                 try unsafe setAttribute(descriptor, Decmpfs.resourceFork, bytes, count: item.byteCount, position: 0)
-                try setHeader(descriptor, type: type, size: item.size)
+                try setHeader(descriptor, type: codec.types.fork, size: item.size)
                 compressed = true
                 stored = .resourceFork
             }
