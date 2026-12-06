@@ -2158,8 +2158,11 @@ NativeAEA/RESULTS.md, 2026-12-05 (later still). Every `decmpfs` codec is in Byte
   file" and nothing more, while `spctl` accepted them and every check notarization documents passed (Developer ID
   Application, secure timestamp, Hardened Runtime, no `get-task-allow`). Its log shows `SecAssessmentCreate` failing
   with -50 (a parameter error) for our binaries only; an already-notarized third-party app passed. Built by Xcode 27.2
-  or the 27.3 beta, the same. Treat it as a report until a submission's log says otherwise; `syspolicy_check
-  distribution` is the useful check after stapling. (Probe apps signed with Apple Development fail it too, as they
-  should: they say nothing about the SDK.)
+  or the 27.3 beta, the same. **It was wrong**: the notary service accepted 1.0.0 (1) with no issues in about two
+  minutes. Don't gate on it; `syspolicy_check distribution` after stapling passed and is the useful one. (Probe apps
+  signed with Apple Development fail it too, as they should: they say nothing about the SDK.)
+- **The release flow that worked**: archive with a release Xcode, export as Developer ID, `ditto -c -k --keepParent`,
+  `notarytool submit --wait`, `stapler staple`, then re-zip the stapled app. A quarantined copy unzipped from that zip
+  assesses as "source=Notarized Developer ID" (`spctl -a -vv -t exec`).
 - **notarytool's keychain profiles are invisible to `security find-generic-password`** (the data-protection keychain).
   Prove a profile with `xcrun notarytool history --keychain-profile NAME`: it authenticates and uploads nothing.

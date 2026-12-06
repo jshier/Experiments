@@ -219,8 +219,11 @@ struct CredentialPrompt: View {
 struct SettingsView: View {
     @AppStorage(LiveWorkspace.revealsExpandedItemsKey) private var revealsExpandedItems = false
     @AppStorage(LiveWorkspace.diskCompressionKey) private var diskCompression = DiskCompressionMode.archived.rawValue
+    @AppStorage(LiveWorkspace.ignoresQuarantineKey) private var ignoresQuarantine = false
 
     var body: some View {
+        // Space above each setting after the first (the columns form spaces sections no further apart than rows); a
+        // caption stays close to its control.
         Form {
             Toggle("Reveal expanded items in the Finder", isOn: $revealsExpandedItems)
             Picker("Compress expanded files", selection: $diskCompression) {
@@ -230,15 +233,27 @@ struct SettingsView: View {
                     Text(Self.label(mode)).tag(mode.rawValue)
                 }
             }
-            Text("""
-            For Apple's archives (.xip, .aea, .aar): APFS compression saves space at the cost of time to expand, \
-            more from top to bottom. "As the archive asks" matches Archive Utility.
-            """)
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .padding(.top, Self.settingSpacing)
+            Self.caption("Apple's archives only. Smaller takes longer to expand.")
+            Toggle("Don't quarantine expanded items", isOn: $ignoresQuarantine)
+                .padding(.top, Self.settingSpacing)
+            Self.caption("The system won't check apps from downloaded archives.")
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 480)
+        // The window takes the form's height, so no caption is cut short.
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// The extra space between one setting (with its caption) and the next.
+    private static let settingSpacing: CGFloat = 10
+
+    /// A note under a setting: wraps rather than truncating.
+    private static func caption(_ text: LocalizedStringKey) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     /// A choice's name in the picker, from the fastest to the smallest.
@@ -277,4 +292,8 @@ struct SettingsView: View {
             Archiver()
         }
     )
+}
+
+#Preview("Settings") {
+    SettingsView()
 }

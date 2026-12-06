@@ -144,6 +144,38 @@ import Testing
         }
     }
 
+    /// The Settings toggle "Don't quarantine expanded items" (`nunarchive --no-quarantine`): from a quarantined archive,
+    /// neither the folder nor anything in it gets the quarantine; other attributes still come through, and nothing is
+    /// reported as unquarantined (no warning).
+    @Test func `with quarantine ignored, nothing expanded is quarantined`() async throws {
+        try await withTemporaryDirectory { directory in
+            let source = directory.appending(path: "source")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            for name in ["a.txt", "b.txt"] {
+                try Data(name.utf8).write(to: source.appending(path: name))
+            }
+            let note = Array("a note".utf8)
+            // Unsafe (here and for the quarantine below): `setxattr` reads through a pointer. Safe: the array's own
+            // storage, passed for the call with its own count.
+            #expect(setxattr(source.appending(path: "a.txt").path, "com.example.note", note, note.count, 0, 0) == 0)
+            let archive = directory.appending(path: "Archive.zip")
+            try ExternalTool.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", source.path, archive.path])
+            try FileManager.default.removeItem(at: source)
+            let quarantine = Array("0081;673e3000;Safari;11111111-2222-3333-4444-555555555555".utf8)
+            #expect(setxattr(archive.path, "com.apple.quarantine", quarantine, quarantine.count, 0, 0) == 0)
+
+            let expander = LiveArchiveExpander(journal: nil) { ExpansionSettings(ignoresQuarantine: true) }
+            let outcome = await expander.expand(archive, id: UUID(), credentials: ArchiveCredentials())
+            let folder = directory.appending(path: "Archive")
+            #expect(outcome == .expanded(folder))
+            #expect(try readItem(at: folder, including: .attributes).attributes?["com.apple.quarantine"] == nil)
+            let tree = try readTree(folder, including: [.contents, .attributes])
+            #expect(tree.keys.sorted() == ["a.txt", "b.txt"])
+            #expect(tree["a.txt"]?.attributes == ["com.example.note": note])
+            #expect(tree["b.txt"]?.attributes?["com.apple.quarantine"] == nil)
+        }
+    }
+
     /// Traditional encryption checks a password against one byte: about 1 wrong password in 256 passes and decrypts
     /// garbage, which fails the entry's decoding or CRC. That asks for the password again too (it was a flaky 1-in-256
     /// failure of the test below).

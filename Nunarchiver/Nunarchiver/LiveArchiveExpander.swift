@@ -35,12 +35,17 @@ public final class LiveArchiveExpander: ArchiveExpander {
     /// removed (`nil`: none kept, as in tests, which mustn't write the app's own).
     private let journal: SweepJournal?
 
+    /// The settings for an expansion, read as it starts: the Settings window's for the app, fixed ones for tests (which
+    /// mustn't read the app's defaults).
+    private let settings: @Sendable () -> ExpansionSettings
+
     public convenience init() {
-        self.init(journal: .shared)
+        self.init(journal: .shared) { LiveWorkspace.expansionSettings }
     }
 
-    public init(journal: SweepJournal?) {
+    public init(journal: SweepJournal?, settings: @escaping @Sendable () -> ExpansionSettings = { ExpansionSettings() }) {
         self.journal = journal
+        self.settings = settings
     }
 
     /// Whether a removal of a discarded or abandoned staging directory is still running (Disk removes them in the
@@ -68,11 +73,14 @@ public final class LiveArchiveExpander: ArchiveExpander {
         // The work runs in a child task at user-initiated priority, whatever the caller's: a GUI app in the background
         // (no window yet, not frontmost) otherwise ran its writers at background QoS, every thread at priority 4 on the
         // efficiency cores (Xcode's xip: minutes instead of 10 s). A child task keeps the caller's cancellation.
+        let settings = settings()
         let outcome = await withPriority(.userInitiated) { () async -> ExpansionOutcome in
             do throws(ArchiveError) {
                 var options = ArchiveOptions()
-                options.diskCompression = LiveWorkspace.diskCompression
-                let result = try await ArchiveExpansion.expand(path, credentials: credentials, progress: progress, options: options)
+                options.diskCompression = settings.diskCompression
+                let result = try await ArchiveExpansion.expand(
+                    path, credentials: credentials, progress: progress, options: options, copiesQuarantine: !settings.ignoresQuarantine
+                )
                 // Every shortfall in the log (hard links copied and flags dropped too); the user is told only of
                 // what they should act on.
                 let shortfalls = result.summary.shortfalls

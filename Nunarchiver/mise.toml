@@ -185,11 +185,11 @@ notary_profile() {
 # preflight APP: what the notary service and Gatekeeper require of a Developer ID app, checked here (nothing is sent):
 # the Release bundle, a MAJOR.MINOR.PATCH version and a numeric build, no coverage counters, a signature codesign
 # --strict accepts, and every Mach-O signed with a Developer ID Application certificate, a secure timestamp, and the
-# Hardened Runtime, without get-task-allow. Then syspolicy_check's notary-submission checks, reported but not decisive:
-# on macOS 27.2.1 they fail every export spctl accepts, built by Xcode 27.2 or a 27.3 beta, with "Gatekeeper rejected
-# this file" (SecAssessmentCreate returns -50; 2026-12-06), until a submission shows whether they're right.
+# Hardened Runtime, without get-task-allow. Not `syspolicy_check notary-submission`: on macOS 27.2.1 it rejected every
+# export ("Gatekeeper rejected this file"; SecAssessmentCreate returns -50), including 1.0.0 (1), which the notary
+# service accepted with no issues (2026-12-06).
 preflight() {
-  local app=$1 failed=0 plist id version build file info report
+  local app=$1 failed=0 plist id version build file info
   plist="$app/Contents/Info.plist"
   id=$(plutil -extract CFBundleIdentifier raw "$plist" 2> /dev/null)
   version=$(plutil -extract CFBundleShortVersionString raw "$plist" 2> /dev/null)
@@ -212,19 +212,14 @@ preflight() {
       failed=1
     fi
   done < <(find "$app/Contents" -type f -perm -u+x -print0)
-  if report=$(syspolicy_check notary-submission "$app" 2>&1); then
-    echo "preflight: syspolicy_check notary-submission passed"
-  else
-    echo "preflight: syspolicy_check notary-submission failed (reported, not decisive; see mise.toml):"
-    grep -E '^(App has|    (File|Full Error):)' <<< "$report" | sed 's/^ */  /'
-  fi
   [ $failed = 0 ] || { echo "preflight: not ready for notarization"; return 1; }
   echo "preflight: ready for notarization"
 }
 
 # notarize APP PROFILE DRY_RUN: preflight, the upload zip beside APP, and the credentials checked; with DRY_RUN=true
-# stops there, having uploaded nothing. Otherwise submits it (notarytool, waiting up to 2 hours), saves the service's response and log beside APP
-# (notary-submit.json, notary-log.json, which lists any issues even when accepted), and on acceptance staples the
+# stops there, having uploaded nothing. Otherwise submits it (notarytool, waiting up to 2 hours), saves the service's
+# response and log beside APP (notary-submit.json, notary-log.json, which lists any issues even when accepted), and on
+# acceptance staples the
 # ticket, checks that Gatekeeper says "Notarized Developer ID" and syspolicy_check's distribution checks pass, and zips
 # the stapled app as Nunarchiver-VERSION.zip, the file to distribute. An app already stapled is only checked.
 notarize() {
@@ -449,6 +444,8 @@ rc=$?
 rm "$options/ExportOptions.plist" && rmdir "$options"
 echo "export: exit $rc (log: $log)"
 [ $rc = 0 ] || { tail -15 "$log"; exit $rc; }
+# The dSYMs beside the export too: the release folder alone symbolicates its crash reports, without the .xcarchive.
+ditto "$archive/dSYMs" "$export_dir/dSYMs" || { echo "export: couldn't copy the dSYMs" >&2; exit 1; }
 
 app="$export_dir/Nunarchiver.app"
 codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp)=|flags='
