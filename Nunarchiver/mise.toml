@@ -4,7 +4,10 @@
 #
 #   mise run build [--release] [XCODEBUILD_ARG...]   Debug build ("Nunarchiver Debug.app"), or Release ("Nunarchiver.app")
 #   mise run test [--release] [XCODEBUILD_ARG...]    the tests
-#   mise run archive [--output DIR]                  the distributable: Release archive, then Developer ID export
+#   mise run version [--bump PART | --set X.Y.Z] [--build N]   print or change the version and build number
+#   mise run archive [--bump PART] [--notarize] [--profile NAME] [--xcode APP] [--output DIR]   the distributable:
+#                                                    Release archive, Developer ID export, notarization's checks
+#   mise run notarize [--dry-run] [--profile NAME] [APP]   notarize an export, staple it, zip it (uploads to Apple)
 #   mise run bench [--app APP] [--rounds N] [--xcode] [--keep] [ARCHIVE...]   the app's baseline (RESULTS.md)
 #   mise run icons                                   AppIcon and AppIcon-Debug, drawn by Icon/make-icon.swift
 #
@@ -94,6 +97,193 @@ check_app() {
   [ $instrumented = 0 ] || return 1
   echo "no coverage counters in $app"
 }
+
+# The app's version: MARKETING_VERSION (CFBundleShortVersionString, MAJOR.MINOR.PATCH) and CURRENT_PROJECT_VERSION
+# (CFBundleVersion, a build number that only goes up), set on each target in the project file. That file is JSON with
+# trailing commas, which jq and yq refuse, so it's read and written by line, its formatting kept.
+PROJECT=Nunarchiver.xcodeproj/project.xcproj
+
+# project_versions: prints the version and the build number, tab-separated; fails unless every target agrees.
+project_versions() {
+  perl -ne '
+    $m{$1}++ if /^\s*"MARKETING_VERSION": "([^"]*)",\s*$/;
+    $b{$1}++ if /^\s*"CURRENT_PROJECT_VERSION": "([^"]*)",\s*$/;
+    END {
+      my @m = sort keys %m;
+      my @b = sort keys %b;
+      if (@m == 1 && @b == 1) { print "$m[0]\t$b[0]\n" }
+      else { print STDERR "version: the targets disagree: MARKETING_VERSION (@m), CURRENT_PROJECT_VERSION (@b)\n"; $? = 1 }
+    }' "$PROJECT"
+}
+
+# set_versions VERSION BUILD: sets both on every target.
+set_versions() {
+  local tmp
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version: $1 isn't MAJOR.MINOR.PATCH" >&2; return 2; }
+  [[ $2 =~ ^[1-9][0-9]*$ ]] || { echo "version: build $2 isn't a positive integer" >&2; return 2; }
+  tmp=$(mktemp) || return 2
+  if VERSION=$1 BUILD=$2 perl -pe '
+      $n += s/^(\s*"MARKETING_VERSION": ")[^"]*(",\s*)$/$1$ENV{VERSION}$2/;
+      $n += s/^(\s*"CURRENT_PROJECT_VERSION": ")[^"]*(",\s*)$/$1$ENV{BUILD}$2/;
+      END { $? = $n >= 2 ? 0 : 1 }' "$PROJECT" > "$tmp"; then
+    cat "$tmp" > "$PROJECT" # rewritten in place: the file keeps its mode
+    rm -f "$tmp"
+  else
+    rm -f "$tmp"
+    echo "version: no version settings in $PROJECT" >&2
+    return 1
+  fi
+}
+
+# bump_versions PART: the build number up by one and, for patch, minor, or major, that part of the version (the parts
+# after it reset to 0; a two-part version gains its patch). Prints the change.
+bump_versions() {
+  local current version build major minor patch
+  current=$(project_versions) || return 1
+  IFS=$'\t' read -r version build <<< "$current"
+  [[ $build =~ ^[0-9]+$ ]] || { echo "version: build $build isn't a number" >&2; return 1; }
+  IFS=. read -r major minor patch <<< "$version"
+  major=${major:-0} minor=${minor:-0} patch=${patch:-0}
+  case "$1" in
+    build) ;;
+    patch) patch=$((patch + 1)) ;;
+    minor) minor=$((minor + 1)) patch=0 ;;
+    major) major=$((major + 1)) minor=0 patch=0 ;;
+    *) echo "version: bump build, patch, minor, or major, not $1" >&2; return 2 ;;
+  esac
+  set_versions "$major.$minor.$patch" $((build + 1)) || return
+  echo "version: $version ($build) -> $major.$minor.$patch ($((build + 1)))"
+}
+
+# release_xcode: the Developer directory to archive with. The selected one (DEVELOPER_DIR, else xcode-select) unless
+# it's a beta (Contents/Resources/BetaVersion.plist): then the newest release Xcode Spotlight knows, so what's
+# distributed is never built with a beta SDK. Notes on stderr.
+release_xcode() {
+  local selected app version best="" best_version=""
+  selected=${DEVELOPER_DIR:-$(xcode-select -p)}
+  [ -f "$selected/../Resources/BetaVersion.plist" ] || { echo "$selected"; return 0; }
+  while IFS= read -r app; do
+    [ -d "$app/Contents/Developer" ] && [ ! -f "$app/Contents/Resources/BetaVersion.plist" ] || continue
+    version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist" 2> /dev/null) || continue
+    if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best_version" "$version" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$version" ]; then
+      best=$app best_version=$version
+    fi
+  done < <(mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'")
+  [ -n "$best" ] || { echo "archive: $selected is a beta and no release Xcode was found (--xcode APP)" >&2; return 1; }
+  echo "archive: $selected is a beta; archiving with Xcode $best_version ($best)" >&2
+  echo "$best/Contents/Developer"
+}
+
+# The notarytool keychain profile: --profile, else $NUNARCHIVER_NOTARY_PROFILE, else "nunarchiver". Saved once with
+# `xcrun notarytool store-credentials nunarchiver --apple-id APPLE_ID --team-id TEAM` (an app-specific password from
+# account.apple.com) or `--key AuthKey_ID.p8 --key-id ID --issuer UUID` (an App Store Connect API key).
+notary_profile() {
+  local fallback=${NUNARCHIVER_NOTARY_PROFILE:-nunarchiver}
+  echo "${1:-$fallback}"
+}
+
+# preflight APP: what the notary service and Gatekeeper require of a Developer ID app, checked here (nothing is sent):
+# the Release bundle, a MAJOR.MINOR.PATCH version and a numeric build, no coverage counters, a signature codesign
+# --strict accepts, and every Mach-O signed with a Developer ID Application certificate, a secure timestamp, and the
+# Hardened Runtime, without get-task-allow. Then syspolicy_check's notary-submission checks, reported but not decisive:
+# on macOS 27.2.1 they fail every export spctl accepts, built by Xcode 27.2 or a 27.3 beta, with "Gatekeeper rejected
+# this file" (SecAssessmentCreate returns -50; 2026-12-06), until a submission shows whether they're right.
+preflight() {
+  local app=$1 failed=0 plist id version build file info report
+  plist="$app/Contents/Info.plist"
+  id=$(plutil -extract CFBundleIdentifier raw "$plist" 2> /dev/null)
+  version=$(plutil -extract CFBundleShortVersionString raw "$plist" 2> /dev/null)
+  build=$(plutil -extract CFBundleVersion raw "$plist" 2> /dev/null)
+  echo "preflight: $app ($id $version, build $build, minimum macOS $(plutil -extract LSMinimumSystemVersion raw "$plist" 2> /dev/null), Xcode build $(plutil -extract DTXcodeBuild raw "$plist" 2> /dev/null))"
+  [ "$id" = com.jonshier.Nunarchiver ] || { echo "preflight: $id isn't the Release build (com.jonshier.Nunarchiver)"; failed=1; }
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "preflight: version $version isn't MAJOR.MINOR.PATCH (mise run version)"; failed=1; }
+  [[ $build =~ ^[0-9]+$ ]] || { echo "preflight: build $build isn't a number (mise run version)"; failed=1; }
+  check_app "$app" || failed=1
+  codesign --verify --deep --strict "$app" 2>&1 || { echo "preflight: codesign --verify --deep --strict failed"; failed=1; }
+  while IFS= read -r -d '' file; do
+    case "$(file -b "$file")" in *Mach-O*) ;; *) continue ;; esac
+    info=$(codesign -dvv "$file" 2>&1)
+    grep '^Authority=Developer ID Application: ' <<< "$info" > /dev/null || { echo "preflight: not signed with a Developer ID Application certificate: $file"; failed=1; }
+    grep '^Timestamp=' <<< "$info" > /dev/null || { echo "preflight: no secure timestamp: $file"; failed=1; }
+    grep -E 'flags=0x[0-9a-f]+\([^)]*runtime' <<< "$info" > /dev/null || { echo "preflight: no Hardened Runtime: $file"; failed=1; }
+    if codesign -d --entitlements - --xml "$file" 2> /dev/null | plutil -convert json -o - - 2> /dev/null |
+      jq -e '."com.apple.security.get-task-allow" == true' > /dev/null; then
+      echo "preflight: get-task-allow is set: $file"
+      failed=1
+    fi
+  done < <(find "$app/Contents" -type f -perm -u+x -print0)
+  if report=$(syspolicy_check notary-submission "$app" 2>&1); then
+    echo "preflight: syspolicy_check notary-submission passed"
+  else
+    echo "preflight: syspolicy_check notary-submission failed (reported, not decisive; see mise.toml):"
+    grep -E '^(App has|    (File|Full Error):)' <<< "$report" | sed 's/^ */  /'
+  fi
+  [ $failed = 0 ] || { echo "preflight: not ready for notarization"; return 1; }
+  echo "preflight: ready for notarization"
+}
+
+# notarize APP PROFILE DRY_RUN: preflight, the upload zip beside APP, and the credentials checked; with DRY_RUN=true
+# stops there, having uploaded nothing. Otherwise submits it (notarytool, waiting up to 2 hours), saves the service's response and log beside APP
+# (notary-submit.json, notary-log.json, which lists any issues even when accepted), and on acceptance staples the
+# ticket, checks that Gatekeeper says "Notarized Developer ID" and syspolicy_check's distribution checks pass, and zips
+# the stapled app as Nunarchiver-VERSION.zip, the file to distribute. An app already stapled is only checked.
+notarize() {
+  local app=$1 profile=$2 dry_run=$3 dir version build zip history result id state assessment
+  dir=$(cd "$(dirname "$app")" && pwd -P) || return 2
+  app="$dir/$(basename "$app")"
+  if xcrun stapler validate "$app" > /dev/null 2>&1; then
+    echo "notarize: $app already has a ticket stapled"
+    spctl -a -vv -t exec "$app" 2>&1
+    return 0
+  fi
+  preflight "$app" || return 1
+  "$LSREGISTER" -f "$app" > /dev/null 2>&1 # check_app unregistered it; the export is the copy to keep registered
+  version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+  build=$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")
+  zip="$dir/Nunarchiver-$version-$build-upload.zip"
+  rm -f "$zip"
+  ditto -c -k --keepParent "$app" "$zip" || { echo "notarize: couldn't zip $app" >&2; return 1; }
+  # The credentials, proved by asking for the team's submission history (nothing is uploaded): notarytool keeps
+  # profiles in the data-protection keychain, which `security` can't search.
+  if history=$(xcrun notarytool history --keychain-profile "$profile" --output-format json 2>&1); then
+    echo "notarize: keychain profile \"$profile\" works ($(jq '.history | length' <<< "$history" 2> /dev/null) earlier submissions)"
+  else
+    echo "notarize: keychain profile \"$profile\" doesn't work: $history"
+    echo "notarize: save it with xcrun notarytool store-credentials $profile --apple-id APPLE_ID --team-id TEAM"
+    return 1
+  fi
+  if [ "$dry_run" = true ]; then
+    echo "notarize: dry run, nothing sent. Would run: xcrun notarytool submit $zip --keychain-profile $profile --wait"
+    return 0
+  fi
+
+  echo "notarize: submitting $zip ($(du -h "$zip" | cut -f1 | tr -d ' '))"
+  result="$dir/notary-submit.json"
+  xcrun notarytool submit "$zip" --keychain-profile "$profile" --wait --timeout 2h --output-format json > "$result"
+  id=$(jq -r '.id // empty' "$result" 2> /dev/null)
+  state=$(jq -r '.status // empty' "$result" 2> /dev/null)
+  [ -n "$id" ] || { echo "notarize: no submission:"; cat "$result"; return 1; }
+  echo "notarize: submission $id: ${state:-no status}"
+  if xcrun notarytool log "$id" --keychain-profile "$profile" "$dir/notary-log.json" > /dev/null 2>&1; then
+    jq -r '"notarize: \(.status): \(.statusSummary)", (.issues // [] | .[] | "  \(.severity) \(.path // "-"): \(.message)")' "$dir/notary-log.json"
+  else
+    echo "notarize: no log yet: xcrun notarytool log $id --keychain-profile $profile"
+  fi
+  [ "$state" = Accepted ] || return 1
+
+  xcrun stapler staple "$app" || return 1
+  xcrun stapler validate "$app" || return 1
+  assessment=$(spctl -a -vv -t exec "$app" 2>&1)
+  echo "$assessment"
+  grep '^source=Notarized Developer ID$' <<< "$assessment" > /dev/null || { echo "notarize: Gatekeeper doesn't see the ticket"; return 1; }
+  syspolicy_check distribution "$app" || { echo "notarize: syspolicy_check distribution failed"; return 1; }
+  rm -f "$zip"
+  zip="$dir/Nunarchiver-$version.zip"
+  rm -f "$zip"
+  ditto -c -k --keepParent "$app" "$zip" || return 1
+  "$LSREGISTER" -f "$app" > /dev/null 2>&1
+  echo "notarize: distribute $zip (SHA-256 $(shasum -a 256 "$zip" | cut -d' ' -f1))"
+}
 '''
 
 [tasks.build]
@@ -136,30 +326,95 @@ check_app "$(built_app "$config")"
 {% endraw %}
 '''
 
+# The version and build number, which every target sets (lib above: the project file's JSON is read by line). With no
+# option, prints them ("1.0.0 (1)"). --bump raises the build number and, for patch, minor, or major, that part of the
+# version; --set sets the version and raises the build number; --build sets the build number (alone, or with --set).
+# Changes the project file: commit it with the release.
+[tasks.version]
+description = "Print the app's version and build number, or change them (--bump PART, --set X.Y.Z, --build N)"
+quiet = true
+shell = "bash -c"
+usage = '''
+flag "--bump <part>" help="raise the build number, and for patch, minor, or major that part of the version" {
+  choices "build" "patch" "minor" "major"
+}
+flag "--set <version>" help="set the version (MAJOR.MINOR.PATCH); the build number goes up by one unless --build"
+flag "--build <n>" help="set the build number"
+'''
+run = '''
+{{vars.lib}}
+{% raw %}
+current=$(project_versions) || exit 1
+IFS=$'\t' read -r version build <<< "$current"
+new_version=${usage_set:-}
+new_build=${usage_build:-}
+if [ -n "${usage_bump:-}" ]; then
+  [ -z "$new_version$new_build" ] || { echo "version: --bump, or --set and --build, not both" >&2; exit 2; }
+  bump_versions "$usage_bump" || exit
+elif [ -n "$new_version$new_build" ]; then
+  if [ -z "$new_build" ]; then
+    [[ $build =~ ^[0-9]+$ ]] || { echo "version: build $build isn't a number: give --build" >&2; exit 1; }
+    new_build=$((build + 1))
+  fi
+  set_versions "${new_version:-$version}" "$new_build" || exit
+  echo "version: $version ($build) -> ${new_version:-$version} ($new_build)"
+  if [[ $build =~ ^[0-9]+$ ]] && [ "$new_build" -lt "$build" ]; then
+    echo "version: note: build numbers should only go up (macOS and updaters compare them)" >&2
+  fi
+else
+  echo "$version ($build)"
+fi
+{% endraw %}
+'''
+
 # The distributable build: `xcodebuild archive` (Release, -allowProvisioningUpdates), then -exportArchive with method
 # developer-id for the archive's team (Xcode makes the Developer ID Application certificate through the signed-in
-# account), checked with codesign and spctl. Not notarized: notarizing uploads the app to Apple (the user's call). spctl
-# accepts the local export ("source=Developer ID"), but Gatekeeper blocks a downloaded (quarantined) copy until it's
-# notarized. Zip the export with `ditto -c -k --keepParent`.
+# account: cloud-managed, so it's never in the keychain), then notarization's checks on the export (preflight, lib
+# above), which fail the task. Archives with the selected Xcode unless it's a beta: then the newest release Xcode, or
+# --xcode. --bump raises the version first (the version task); --notarize then submits the export (the notarize task):
+# that uploads the app to Apple. Without it, spctl accepts the local export ("source=Developer ID"), but Gatekeeper
+# blocks a downloaded (quarantined) copy until it's notarized. Output: Nunarchiver-VERSION-BUILD-STAMP.xcarchive and
+# …-developer-id/ (Nunarchiver.app, and after notarizing, Nunarchiver-VERSION.zip and the service's log).
 [tasks.archive]
-description = "Archive a Release build and export it with Developer ID signing, for distribution"
+description = "Archive a Release build, export it with Developer ID signing, check it for notarization (--notarize: submit it)"
 quiet = true
 shell = "bash -c"
 usage = '''
 flag "--output <dir>" help="where the .xcarchive and the export go (default: ~/Scratch/nunarchiver-release.noindex)"
+flag "--bump <part>" help="first raise the build number, and for patch, minor, or major that part of the version" {
+  choices "build" "patch" "minor" "major"
+}
+flag "--notarize" help="then notarize the export, staple it, and zip it: uploads the app to Apple"
+flag "--profile <name>" help="notarytool keychain profile for --notarize (default: $NUNARCHIVER_NOTARY_PROFILE, else nunarchiver)"
+flag "--xcode <app>" help="the Xcode to archive with (default: the selected one, or the newest release Xcode if that's a beta)"
 '''
 run = '''
 {{vars.lib}}
 {% raw %}
 set -o pipefail
+if [ -n "${usage_xcode:-}" ]; then
+  developer="${usage_xcode%/}/Contents/Developer"
+  [ -d "$developer" ] || { echo "archive: no Xcode at $usage_xcode" >&2; exit 2; }
+else
+  developer=$(release_xcode) || exit 2
+fi
+export DEVELOPER_DIR=$developer
+xcode_build=$(xcodebuild -version | sed -n 's/^Build version //p')
+if [ -n "${usage_bump:-}" ]; then
+  bump_versions "$usage_bump" || exit
+fi
+current=$(project_versions) || exit 1
+IFS=$'\t' read -r version build <<< "$current"
+echo "archive: Nunarchiver $version ($build) with Xcode build $xcode_build"
 out=${usage_output:-$HOME/Scratch/nunarchiver-release.noindex}
 mkdir -p "$out" "$PWD/.build" || exit 2
 out=$(cd "$out" && pwd -P) || exit 2
 stamp=$(date +%Y%m%d-%H%M)
-archive="$out/Nunarchiver-$stamp.xcarchive"
-export_dir="$out/Nunarchiver-$stamp-developer-id"
+archive="$out/Nunarchiver-$version-$build-$stamp.xcarchive"
+export_dir="$out/Nunarchiver-$version-$build-$stamp-developer-id"
 [ ! -e "$archive" ] && [ ! -e "$export_dir" ] || { echo "archive: $archive or $export_dir exists" >&2; exit 2; }
-dd="$PWD/.build/DerivedData-Archive"
+# Its own DerivedData per Xcode: switching Xcodes rebuilds everything anyway.
+dd="$PWD/.build/DerivedData-Archive-$xcode_build"
 log="$PWD/.build/archive.log"
 xcodebuild -scmProvider system -project Nunarchiver.xcodeproj -scheme Nunarchiver -configuration Release \
   -derivedDataPath "$dd" -destination 'generic/platform=macOS' -archivePath "$archive" -allowProvisioningUpdates \
@@ -196,13 +451,49 @@ echo "export: exit $rc (log: $log)"
 [ $rc = 0 ] || { tail -15 "$log"; exit $rc; }
 
 app="$export_dir/Nunarchiver.app"
-check_app "$app" || exit 1
-codesign --verify --deep --strict "$app" || { echo "export: codesign --verify failed" >&2; exit 1; }
 codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp)=|flags='
 spctl -a -vv -t exec "$app" 2>&1
+rc=0
+if [ "${usage_notarize:-}" = true ]; then
+  notarize "$app" "$(notary_profile "${usage_profile:-}")" false || rc=1
+else
+  preflight "$app" || rc=1
+fi
 # The export is the deliverable: the one copy left registered.
 "$LSREGISTER" -f "$app" > /dev/null 2>&1
-echo "distributable: $app ($(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist"), version $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist") build $(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist"))"
+echo "export: $app ($(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist"), version $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist") build $(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist"))"
+exit $rc
+{% endraw %}
+'''
+
+# Notarizes an export (the archive task's, by default the newest in the output directory): notarization's checks, the
+# upload zip, notarytool's submission (waiting for the verdict), the ticket stapled, Gatekeeper's and syspolicy_check's
+# distribution checks, and Nunarchiver-VERSION.zip beside the app, the file to distribute (lib above: notarize). Uploads
+# the app to Apple; --dry-run does everything before the upload and uploads nothing. The credentials are a notarytool
+# keychain profile (notary_profile above).
+[tasks.notarize]
+description = "Notarize an exported Nunarchiver.app, staple it, and zip it for distribution (uploads; --dry-run doesn't)"
+quiet = true
+shell = "bash -c"
+usage = '''
+flag "--dry-run" help="run the checks, make the upload zip, and check the credentials, but upload nothing"
+flag "--profile <name>" help="notarytool keychain profile (default: $NUNARCHIVER_NOTARY_PROFILE, else nunarchiver)"
+flag "--output <dir>" help="where to look for the newest export (default: ~/Scratch/nunarchiver-release.noindex)"
+arg "[app]" help="the exported Nunarchiver.app, or its folder (default: the newest *-developer-id folder in the output directory)"
+'''
+run = '''
+{{vars.lib}}
+{% raw %}
+set -o pipefail
+app=${usage_app:-}
+if [ -z "$app" ]; then
+  out=${usage_output:-$HOME/Scratch/nunarchiver-release.noindex}
+  app=$(ls -td "$out"/*-developer-id 2> /dev/null | head -1)
+  [ -n "$app" ] || { echo "notarize: no export in $out (mise run archive)" >&2; exit 2; }
+fi
+[ -d "$app/Nunarchiver.app" ] && app="$app/Nunarchiver.app"
+[ -d "$app/Contents" ] || { echo "notarize: no app at $app" >&2; exit 2; }
+notarize "$app" "$(notary_profile "${usage_profile:-}")" "${usage_dry_run:-false}"
 {% endraw %}
 '''
 

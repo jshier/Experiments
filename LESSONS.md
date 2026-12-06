@@ -38,7 +38,8 @@ Where to look:
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
 - The app (TCA26, SwiftUI, AppKit): "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app",
   "Distributing and measuring the app" (Developer ID export, `mise run bench`), "Separate Debug and Release apps"
-  (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments).
+  (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments),
+  "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`).
 - Tooling, Instruments, LLDB, the Edit tool's traps: "Every zip method in Swift", "The second cleanup pass", "The
   survey's bugs", "Masked tables…".
 - Memory footprint, malloc's caching, `mmap`/`madvise`: "Giving memory back, and positions past 2^32".
@@ -2139,3 +2140,26 @@ NativeAEA/RESULTS.md, 2026-12-05 (later still). Every `decmpfs` codec is in Byte
   on a 1/16 sample found the same order and ratios as the 2-minute Xcode runs: sweep small, confirm the finalists.
 - **Read-back speed differs too**: zlib decodes at a quarter of LZBITMAP's speed per core (reading Xcode back: 5.1 s
   against 3.2 s); offer it as the smallest, not the default.
+
+## Versions, a release Xcode, and notarization's checks (2026-12-06)
+
+`Nunarchiver/mise.toml`: the `version` and `notarize` tasks, and `archive`'s `--bump`, `--notarize`, `--xcode`.
+
+- **An Xcode 27 `project.xcproj` is JSON with trailing commas**: jq and yq both refuse it ("Expected another array
+  element", "invalid character ']'"). Change a setting by line (Perl matching `"KEY": "value",`, counting the
+  replacements) to keep the file's formatting; `agvtool` looks only for `project.pbxproj` and finds nothing.
+- **A beta Xcode has `Contents/Resources/BetaVersion.plist`** (and `XcodeBeta.icns`); its build number's letter suffix
+  isn't a test (release Xcodes have had one). `mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'"` lists every
+  Xcode, without hardcoding paths; `DEVELOPER_DIR` switches `xcodebuild` to one for a command.
+- **A deployment target with a patch level the SDK doesn't know** (27.2.1, from the machine that made the project)
+  makes the asset catalog compiler warn with the release Xcode 27.2 ("only knows how to compile for macOS 27.2"), and
+  keeps the app off 27.2.0 for no API: use MAJOR.MINOR.
+- **`syspolicy_check notary-submission` failed every Nunarchiver export on macOS 27.2.1** with "Gatekeeper rejected this
+  file" and nothing more, while `spctl` accepted them and every check notarization documents passed (Developer ID
+  Application, secure timestamp, Hardened Runtime, no `get-task-allow`). Its log shows `SecAssessmentCreate` failing
+  with -50 (a parameter error) for our binaries only; an already-notarized third-party app passed. Built by Xcode 27.2
+  or the 27.3 beta, the same. Treat it as a report until a submission's log says otherwise; `syspolicy_check
+  distribution` is the useful check after stapling. (Probe apps signed with Apple Development fail it too, as they
+  should: they say nothing about the SDK.)
+- **notarytool's keychain profiles are invisible to `security find-generic-password`** (the data-protection keychain).
+  Prove a profile with `xcrun notarytool history --keychain-profile NAME`: it authenticates and uploads nothing.

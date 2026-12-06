@@ -30,7 +30,7 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `nunarchive` | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `PLAN.md`, `WRITEUP.md` |
-| `Nunarchiver` | macOS app (TCA26, Xcode project) replacing Archive Utility; build, test, archive, measure, and draw its icons with its mise tasks (`Nunarchiver/mise.toml`: `mise run build`, `test`, `archive`, `bench`, `icons`) | `RESULTS.md` |
+| `Nunarchiver` | macOS app (TCA26, Xcode project) replacing Archive Utility; build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Nunarchiver/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `bench`, `icons`; notarizing uploads to Apple: the user's call) | `RESULTS.md` |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
 | `NativeISO8601`, `*Benchmark` | Smaller benchmarks | READMEs |
