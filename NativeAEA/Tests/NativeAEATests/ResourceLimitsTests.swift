@@ -260,7 +260,7 @@ import Testing
 
     /// A scanner's events as text, to compare.
     static func events(_ xml: [UInt8]) throws -> [String] {
-        var scanner = XMLScanner(xml)
+        var scanner = XMLScanner(xml.span.bytes)
         var events: [String] = []
         while let event = try scanner.next() {
             switch event {
@@ -338,7 +338,7 @@ import Testing
         #expect(events.contains("text xar/toc/signature/KeyInfo/X509Data/X509Certificate \(lines) -"))
         #expect(events.contains("text xar/toc/file/name Content & more \u{263A} -"))
         // And the TOC reads as it did.
-        let toc = try XAR.parseTableOfContents(xml)
+        let toc = try XAR.parseTableOfContents(xml.span.bytes)
         #expect(toc.checksum?.style == "sha1" && toc.signature?.certificates.count == 2 && toc.files.map(\.name) == ["Content & more \u{263A}", "Metadata"])
         #expect(toc.files.map(\.encoding) == ["application/octet-stream", "application/x-bzip2"])
     }
@@ -367,7 +367,7 @@ import Testing
         for (label, xml) in [("deep", deep), ("wide", wide)] {
             let clock = ContinuousClock()
             let start = clock.now
-            let toc = try XAR.parseTableOfContents(xml)
+            let toc = try XAR.parseTableOfContents(xml.span.bytes)
             let elapsed = clock.now - start
             #expect(toc.checksum == nil && toc.files.isEmpty)
             // Generous for a loaded machine: quadratic scanning takes minutes here (debug), linear well under a second.

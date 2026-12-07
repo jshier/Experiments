@@ -141,7 +141,7 @@ package struct BZip2BlockDecoder: ~Copyable {
             let base = buffer.baseAddress!
             var bits = unsafe BZip2Bits(base, end: buffer.count, at: bit &>> 3)
             bits.skip(bit & 7)
-            guard bits.read(48) == BZip2Stream.blockMagic else { throw bits.failure }
+            guard bits.read(48) == BZip2Stream.blockMagic else { throw bits.valueError }
             let storedCRC = UInt32(truncatingIfNeeded: bits.read(32))
             let randomized = bits.read(1) != 0
             let origin = Int(truncatingIfNeeded: bits.read(24))

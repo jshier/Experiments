@@ -114,14 +114,16 @@ public struct HTTP3SettingsPayload: ~Escapable {
     /// Calls `body` with each setting, in order; throws H3_FRAME_ERROR if a pair is cut short.
     @inlinable
     public func forEach(_ body: (HTTP3SettingID, UInt64) throws(HTTP3Error) -> Void) throws(HTTP3Error) {
-        var offset = 0
-        while offset < bytes.byteCount {
-            guard let (id, idLength) = QUICVariableLengthInteger.read(bytes, at: offset),
-                  let (value, valueLength) = QUICVariableLengthInteger.read(bytes, at: offset &+ idLength) else {
+        var reader = BigEndianBytesReader(bytes)
+        while !reader.isAtEnd {
+            let id: UInt64, value: UInt64
+            do throws(BytesError) {
+                id = try reader.read(.quic)
+                value = try reader.read(.quic)
+            } catch {
                 throw .connection(.frameError)
             }
             try body(HTTP3SettingID(rawValue: id), value)
-            offset &+= idLength &+ valueLength
         }
     }
 
@@ -293,13 +295,17 @@ public struct HTTP3FrameParser: Sendable {
             let part = bytes.extracting(0..<take)
             return streamedType == 0 ? .data(part) : .unknown(type: HTTP3FrameType(rawValue: streamedType), payload: part, remaining: remaining)
         }
-        guard let (typeValue, typeLength) = QUICVariableLengthInteger.read(bytes, at: 0),
-              let (lengthValue, lengthLength) = QUICVariableLengthInteger.read(bytes, at: typeLength) else { return .needsMore }
+        // The type and length, on the stream's own bytes: `nil` until both are here. (`try?`: a QUIC integer is never
+        // invalid, so running out is the only error.)
+        var reader = BigEndianBytesReader(bytes)
+        guard let (typeValue, lengthValue) = try? reader.ifComplete({ reader throws(BytesError) in
+            try (reader.read(.quic), reader.read(.quic))
+        }) else { return .needsMore }
         let type = HTTP3FrameType(rawValue: typeValue)
         // The type is checked before the payload arrives: a frame that can't be here is an error at once. Its effect on
         // the stream's state waits until the frame is handed out.
         let nextMessage = try check(type)
-        let start = typeLength &+ lengthLength
+        let start = reader.byteOffset
         let available = bytes.byteCount &- start
         if type == .data || !type.isKnown {
             // Streamed: whatever of the payload is here now, the rest on later calls. (A length is below 2⁶².)
@@ -314,35 +320,44 @@ public struct HTTP3FrameParser: Sendable {
             return type == .data ? .data(part) : .unknown(type: type, payload: part, remaining: remaining)
         }
         guard lengthValue <= UInt64(maximumFrameSize) else { throw .connection(.excessiveLoad) }
-        let length = Int(lengthValue)
-        guard available >= length else { return .needsMore }
-        let payload = bytes.extracting(start..<start &+ length)
+        // The payload whole, or nothing yet: `try?`, as the length is at most `maximumFrameSize`, never negative.
+        guard var payload = try? reader.readSectionIfComplete(byteCount: Int(lengthValue)) else { return .needsMore }
         let frame: HTTP3Frame
         switch type {
-        case .headers: frame = .headers(payload)
+        case .headers: frame = .headers(payload.readRemainingBytes())
         case .settings:
             sawSettings = true
-            frame = .settings(HTTP3SettingsPayload(bytes: payload))
+            frame = .settings(HTTP3SettingsPayload(bytes: payload.readRemainingBytes()))
         case .cancelPush, .goaway, .maxPushID:
             // One variable-length integer, exactly filling the payload.
-            guard let (value, valueLength) = QUICVariableLengthInteger.read(payload, at: 0), valueLength == length else {
-                throw .connection(.frameError)
-            }
+            let value = try Self.integer(&payload, filling: true)
             frame = type == .cancelPush ? .cancelPush(pushID: value) : type == .goaway ? .goaway(value) : .maxPushID(value)
         case .pushPromise:
-            guard let (pushID, idLength) = QUICVariableLengthInteger.read(payload, at: 0) else { throw .connection(.frameError) }
-            frame = .pushPromise(pushID: pushID, fieldSection: payload.extracting(droppingFirst: idLength))
+            let pushID = try Self.integer(&payload, filling: false)
+            frame = .pushPromise(pushID: pushID, fieldSection: payload.readRemainingBytes())
         case .priorityUpdateRequest, .priorityUpdatePush:
-            guard let (element, elementLength) = QUICVariableLengthInteger.read(payload, at: 0) else { throw .connection(.frameError) }
-            frame = .priorityUpdate(push: type == .priorityUpdatePush, elementID: element,
-                                    priorityFieldValue: payload.extracting(droppingFirst: elementLength))
+            let element = try Self.integer(&payload, filling: false)
+            frame = .priorityUpdate(push: type == .priorityUpdatePush, elementID: element, priorityFieldValue: payload.readRemainingBytes())
         default:
             // Not reached: unknown types are streamed above, HTTP/2's rejected by `check`.
-            frame = .unknown(type: type, payload: payload, remaining: 0)
+            frame = .unknown(type: type, payload: payload.readRemainingBytes(), remaining: 0)
         }
         message = nextMessage
-        consumed = start &+ length
+        consumed = reader.byteOffset
         return frame
+    }
+
+    /// A payload's leading variable-length integer, and if `filling`, nothing after it: H3_FRAME_ERROR otherwise.
+    @inlinable @inline(__always)
+    @_lifetime(payload: copy payload)
+    static func integer(_ payload: inout BigEndianBytesReader, filling: Bool) throws(HTTP3Error) -> UInt64 {
+        do throws(BytesError) {
+            let value = try payload.read(.quic)
+            if filling { try payload.expectEnd() }
+            return value
+        } catch {
+            throw .connection(.frameError)
+        }
     }
 
     /// Whether `type` may come now on this stream (§4.1, §7.2, Appendix A.2): the message state it leads to (unchanged
@@ -401,13 +416,14 @@ extension HTTP3FrameType {
     }
 }
 
-/// HTTP/3 frames to bytes.
+/// HTTP/3 frames to bytes. Integers are QUIC's variable-length integers (Bytes' `.quic`), in their shortest form; a
+/// value above 2⁶² − 1 throws `BytesError.invalidValue`.
 public enum HTTP3FrameWriter {
     /// A frame's type and length.
     @inlinable
     public static func writeHeader(_ type: HTTP3FrameType, length: Int, to writer: inout BigEndianBytesWriter) throws(BytesError) {
-        try QUICVariableLengthInteger.write(type.rawValue, to: &writer)
-        try QUICVariableLengthInteger.write(UInt64(length), to: &writer)
+        try writer.write(type.rawValue, as: .quic)
+        try writer.write(UInt64(length), as: .quic)
     }
 
     /// A frame of `type` with `payload` (DATA, HEADERS).
@@ -422,19 +438,23 @@ public enum HTTP3FrameWriter {
     public static func writeSettings(_ settings: [(HTTP3SettingID, UInt64)], to writer: inout BigEndianBytesWriter) throws(BytesError) {
         var length = 0
         for (id, value) in settings {
-            length &+= QUICVariableLengthInteger.length(of: id.rawValue) &+ QUICVariableLengthInteger.length(of: value)
+            guard let idLength = QUICVarint().byteCount(of: id.rawValue), let valueLength = QUICVarint().byteCount(of: value) else {
+                throw .invalidValue
+            }
+            length &+= idLength &+ valueLength
         }
         try writeHeader(.settings, length: length, to: &writer)
         for (id, value) in settings {
-            try QUICVariableLengthInteger.write(id.rawValue, to: &writer)
-            try QUICVariableLengthInteger.write(value, to: &writer)
+            try writer.write(id.rawValue, as: .quic)
+            try writer.write(value, as: .quic)
         }
     }
 
     /// GOAWAY, CANCEL_PUSH, or MAX_PUSH_ID: one integer.
     @inlinable
     public static func write(_ type: HTTP3FrameType, integer: UInt64, to writer: inout BigEndianBytesWriter) throws(BytesError) {
-        try writeHeader(type, length: QUICVariableLengthInteger.length(of: integer), to: &writer)
-        try QUICVariableLengthInteger.write(integer, to: &writer)
+        guard let length = QUICVarint().byteCount(of: integer) else { throw .invalidValue }
+        try writeHeader(type, length: length, to: &writer)
+        try writer.write(integer, as: .quic)
     }
 }

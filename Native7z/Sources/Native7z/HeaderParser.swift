@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesMacros
 internal import Disk
 
 /// 7z's property IDs (DOC/7zFormat.txt).
@@ -31,50 +32,52 @@ enum PropertyID {
     static let dummy: UInt64 = 0x19
 }
 
-/// The signature header's facts: where the next header is.
+/// The signature header, the archive's first 32 bytes: the signature, the format's version, then the start header
+/// (where the next header is, its size and CRC) and before it the start header's CRC.
+///
+///     '7' 'z' 0xBC 0xAF 0x27 0x1C | major | minor | start header CRC u32 | next header offset u64 | size u64 | CRC u32
+@BinaryRecord(.littleEndian)
 struct SignatureHeader {
-    static let size = 32
-    static let signature: [UInt8] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+    @Magic(bytes: 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C) var signature: Magic
+    @Field(Byte.self) var major: UInt8
+    @Field(Byte.self) var minor: UInt8
+    @Field(Byte4.self) var startHeaderCRC: UInt32
+    /// From the end of this header.
+    @Field(Byte8.self) var nextHeaderOffset: UInt64
+    @Field(Byte8.self) var nextHeaderSize: UInt64
+    @Field(Byte4.self) var nextHeaderCRC: UInt32
 
-    var major: UInt8
-    var minor: UInt8
-    var nextHeaderOffset: UInt64
-    var nextHeaderSize: UInt64
-    var nextHeaderCRC: UInt32
-
-    /// Whether `bytes` start with 7z's signature.
-    static func matches(_ bytes: RawSpan) -> Bool {
-        guard bytes.byteCount >= 6 else { return false }
-        for index in 0..<6 where bytes.load(fromByteOffset: index, as: UInt8.self) != signature[index] {
-            return false
-        }
-        return true
-    }
+    static var size: Int { byteCount }
 
     /// Parses and checks the 32-byte header at the start of `bytes`.
     static func parse(_ bytes: RawSpan) throws(SevenZipError) -> SignatureHeader {
-        guard matches(bytes) else { throw .notA7zArchive }
-        guard bytes.byteCount >= size else { throw .truncated("the signature header") }
-        // 32 bytes are there (checked): the reads below can't fail.
-        var reader = AlignedBytesReader(bytes.extracting(0..<size))
-        let fields: (major: UInt8, minor: UInt8, startCRC: UInt32, offset: UInt64, size: UInt64, crc: UInt32)
+        // The signature first: a short file that isn't a 7z archive isn't a truncated one.
+        guard hasMagic(bytes) else { throw .notA7zArchive }
+        var reader = AlignedBytesReader(bytes)
+        let start = reader.position
+        let header: SignatureHeader
         do throws(BytesError) {
-            try reader.skip(byteCount: 6)
-            fields = try (
-                reader.read(Byte.self).rawValue, reader.read(Byte.self).rawValue, reader.read(Byte4.self, .littleEndian),
-                reader.read(Byte8.self, .littleEndian), reader.read(Byte8.self, .littleEndian), reader.read(Byte4.self, .littleEndian)
-            )
+            header = try reader.read(SignatureHeader.self)
         } catch {
             throw .truncated("the signature header")
         }
-        guard CRC32.checksum(bytes.extracting(12..<32)) == fields.startCRC else {
+        // The start header's CRC comes before the start header's bytes (the last 20 of the record): their own compare,
+        // not `expectChecksum`'s bytes-then-checksum order.
+        guard CRC32.checksum(reader.bytes(since: start).extracting(droppingFirst: 12)) == header.startHeaderCRC else {
             throw .invalidHeader("start header (its CRC doesn't match)")
         }
-        guard fields.major == 0 else { throw .unsupportedVersion(major: fields.major, minor: fields.minor) }
-        return SignatureHeader(
-            major: fields.major, minor: fields.minor, nextHeaderOffset: fields.offset, nextHeaderSize: fields.size, nextHeaderCRC: fields.crc
-        )
+        guard header.major == 0 else { throw .unsupportedVersion(major: header.major, minor: header.minor) }
+        return header
     }
+}
+
+/// A coder's flags in a folder: its method ID's size, whether it has several inputs (a complex coder, BCJ2), and whether
+/// properties follow. Bit 6 is reserved and bit 7 says alternative methods follow (never written): both must be clear.
+@BitFields(Byte.self, reserved: 6...7)
+struct CoderFlags {
+    @Field(bits: 0...3) var idSize: Int
+    @Flag(bit: 4) var isComplex: Bool
+    @Flag(bit: 5) var hasProperties: Bool
 }
 
 /// What a header's streams info describes: pack streams, folders, and the folders' substreams, appended to a
@@ -89,22 +92,37 @@ struct StreamsRanges {
 /// Every count and size is checked against what the header can hold before anything is allocated for it: a count of
 /// items is at most the bytes left (each takes at least one), sums saturate or fail, and pack streams must lie in the
 /// file before the header.
-struct HeaderParser: ~Copyable, ~Escapable {
+package struct HeaderParser: ~Copyable, ~Escapable {
     var reader: AlignedBytesReader
     /// Where packed data starts (the end of the signature header) and ends (the next header's start): pack streams
     /// must lie in between.
     let dataStart: Int
     let dataEnd: Int
+    /// What errors' offsets count from: the archive file, or a decoded header (``isDecoded``).
+    let root: RawSpan
+    let isDecoded: Bool
 
-    @_lifetime(copy bytes)
-    init(_ bytes: RawSpan, dataStart: Int, dataEnd: Int) {
+    /// A parser of `bytes`, part of `root`: the file (the header as stored), or an encoded header's decoded bytes.
+    @_lifetime(copy bytes, copy root)
+    package init(_ bytes: RawSpan, in root: RawSpan, isDecoded: Bool, dataStart: Int, dataEnd: Int) {
         reader = AlignedBytesReader(bytes)
+        self.root = root
+        self.isDecoded = isDecoded
         self.dataStart = dataStart
         self.dataEnd = dataEnd
     }
 
-    /// The header is malformed (it passed its CRC, so this is how it was written, or damage the CRC missed).
-    static var malformed: SevenZipError { .invalidHeader("header") }
+    /// The header is malformed (it passed its CRC, so this is how it was written, or damage the CRC missed): found with
+    /// the cursor at this offset in the file, or in the decoded header.
+    var malformed: SevenZipError {
+        Self.malformed(at: reader.located(.invalidValue, in: root).byteOffset, isDecoded: isDecoded)
+    }
+
+    /// The error ``malformed`` describes. Out of line: the message is made only when the header is malformed.
+    @inline(never)
+    static func malformed(at offset: Int, isDecoded: Bool) -> SevenZipError {
+        .invalidHeader(isDecoded ? "decoded header (at its byte \(offset))" : "header (at byte \(offset) of the file)")
+    }
 
     /// The most a folder's sizes are believed to expand its packed bytes.
     static let maximumExpansion = 1 << 26
@@ -116,7 +134,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
         do throws(BytesError) {
             return try reader.read(Byte.self).rawValue
         } catch {
-            throw Self.malformed
+            throw malformed
         }
     }
 
@@ -125,7 +143,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
         do throws(BytesError) {
             return try reader.read(Byte4.self, .littleEndian)
         } catch {
-            throw Self.malformed
+            throw malformed
         }
     }
 
@@ -134,27 +152,27 @@ struct HeaderParser: ~Copyable, ~Escapable {
         do throws(BytesError) {
             return try reader.read(Byte8.self, .littleEndian)
         } catch {
-            throw Self.malformed
+            throw malformed
         }
     }
 
     /// 7z's variable-length number: the first byte's leading one bits count the bytes that follow (little-endian),
-    /// its remaining bits are the top of the value.
+    /// its remaining bits are the top of the value. One count, then the bytes as one read.
+    @inline(__always)
     @_lifetime(self: copy self)
-    mutating func number() throws(SevenZipError) -> UInt64 {
+    package mutating func number() throws(SevenZipError) -> UInt64 {
         let first = try byte()
         if first & 0x80 == 0 { return UInt64(first) }
-        var value: UInt64 = 0
-        var mask: UInt8 = 0x80
-        for index in 0..<8 {
-            if first & mask == 0 {
-                let high = UInt64(first & (mask &- 1))
-                return value | high << (8 * index)
-            }
-            try value |= UInt64(byte()) << (8 * index)
-            mask >>= 1
+        // 1 through 8 bytes follow; the first byte keeps `7 - count` bits of the value's top (none for 7 or 8).
+        let count = (~first).leadingZeroBitCount
+        let low: UInt64
+        do throws(BytesError) {
+            low = try reader.read(UInt64.self, byteCount: count, .littleEndian)
+        } catch {
+            throw malformed
         }
-        return value
+        guard count < 8 else { return low }
+        return low | UInt64(first & (0x7F &>> UInt8(count))) &<< UInt64(8 &* count)
     }
 
     /// A number used as a count or index: at most `Int32.max` (7-Zip's own limit, `kNumMax`).
@@ -169,7 +187,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
     @_lifetime(self: copy self)
     mutating func boundedCount(bytesEach: Int = 1) throws(SevenZipError) -> Int {
         let value = try count()
-        guard value <= remaining / max(bytesEach, 1) else { throw Self.malformed }
+        guard value <= remaining / max(bytesEach, 1) else { throw malformed }
         return value
     }
 
@@ -177,18 +195,51 @@ struct HeaderParser: ~Copyable, ~Escapable {
     @_lifetime(self: copy self)
     mutating func size() throws(SevenZipError) -> Int {
         let value = try number()
-        guard value <= UInt64(Int.max) else { throw Self.malformed }
+        guard value <= UInt64(Int.max) else { throw malformed }
         return Int(value)
     }
 
-    var remaining: Int { reader.remainingByteCount }
+    package var remaining: Int { reader.remainingByteCount }
 
     @_lifetime(self: copy self)
     mutating func skip(_ count: Int) throws(SevenZipError) {
         do throws(BytesError) {
             try reader.skip(byteCount: count)
         } catch {
-            throw Self.malformed
+            throw malformed
+        }
+    }
+
+    /// The next `count` bytes, borrowed from the header.
+    @_lifetime(copy self)
+    @_lifetime(self: copy self)
+    mutating func bytes(_ count: Int) throws(SevenZipError) -> RawSpan {
+        do throws(BytesError) {
+            return try reader.read(byteCount: count)
+        } catch {
+            throw malformed
+        }
+    }
+
+    /// A coder's flags byte.
+    @_lifetime(self: copy self)
+    mutating func coderFlags() throws(SevenZipError) -> CoderFlags {
+        do throws(BytesError) {
+            return try reader.read(CoderFlags.self)
+        } catch {
+            // Bit 7 says alternative methods follow (7-Zip has never written them), bit 6 is reserved.
+            throw error == .insufficientData ? malformed : .unsupportedFeature("alternative coder methods")
+        }
+    }
+
+    /// A coder's method ID: `byteCount` bytes (0 through 8), big-endian.
+    @_lifetime(self: copy self)
+    mutating func methodID(byteCount: Int) throws(SevenZipError) -> UInt64 {
+        guard byteCount > 0 else { return 0 }
+        do throws(BytesError) {
+            return try reader.read(UInt64.self, byteCount: byteCount, .bigEndian)
+        } catch {
+            throw malformed
         }
     }
 
@@ -204,7 +255,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
         while true {
             let type = try number()
             if type == id { return }
-            if type == PropertyID.end { throw Self.malformed }
+            if type == PropertyID.end { throw malformed }
             try skipData()
         }
     }
@@ -212,7 +263,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
     /// A bit vector of `count` items, most significant bit first.
     @_lifetime(self: copy self)
     mutating func bits(_ count: Int) throws(SevenZipError) -> [Bool] {
-        guard (count + 7) / 8 <= remaining else { throw Self.malformed }
+        guard (count + 7) / 8 <= remaining else { throw malformed }
         var result = [Bool](repeating: false, count: count)
         var current: UInt8 = 0
         for index in 0..<count {
@@ -234,7 +285,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
     @_lifetime(self: copy self)
     mutating func digests(_ count: Int) throws(SevenZipError) -> [UInt32?] {
         let defined = try definedBits(count)
-        guard defined.count(where: \.self) <= remaining / 4 else { throw Self.malformed }
+        guard defined.count(where: \.self) <= remaining / 4 else { throw malformed }
         var result = [UInt32?](repeating: nil, count: count)
         for index in 0..<count where defined[index] {
             result[index] = try uint32()
@@ -279,7 +330,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
                 database.folders[index].substreams = start..<(start + 1)
             }
         }
-        guard type == PropertyID.end else { throw Self.malformed }
+        guard type == PropertyID.end else { throw malformed }
         return StreamsRanges(folders: folders, substreams: firstSubstream..<database.substreamSizes.count)
     }
 
@@ -289,14 +340,14 @@ struct HeaderParser: ~Copyable, ~Escapable {
     mutating func packInfo(into database: inout Database) throws(SevenZipError) -> Int {
         let position = try number()
         let count = try boundedCount()
-        guard position <= UInt64(dataEnd - dataStart), database.packOffsets.isEmpty else { throw Self.malformed }
+        guard position <= UInt64(dataEnd - dataStart), database.packOffsets.isEmpty else { throw malformed }
         try wait(for: PropertyID.size)
         var offset = dataStart + Int(position)
         database.packOffsets.reserveCapacity(count + 1)
         for _ in 0..<count {
             database.packOffsets.append(offset)
             let size = try size()
-            guard size <= dataEnd - offset else { throw Self.malformed }
+            guard size <= dataEnd - offset else { throw malformed }
             offset += size
         }
         database.packOffsets.append(offset)
@@ -325,7 +376,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
         for _ in 0..<folderCount {
             var folder = try folder(into: &database)
             let packed = folder.packedInputs.count
-            guard packed <= packEnd - packIndex else { throw Self.malformed }
+            guard packed <= packEnd - packIndex else { throw malformed }
             folder.firstPackStream = packIndex
             packIndex += packed
             database.folders.append(folder)
@@ -373,16 +424,11 @@ struct HeaderParser: ~Copyable, ~Escapable {
         var inputCount = 0
         var encrypted = false
         for _ in 0..<coderCount {
-            let flags = try byte()
-            guard flags & 0xC0 == 0 else { throw .unsupportedFeature("alternative coder methods") }
-            let idSize = Int(flags & 0x0F)
-            guard idSize <= 8 else { throw .unsupportedFeature("a method ID of \(idSize) bytes") }
-            var method: UInt64 = 0
-            for _ in 0..<idSize {
-                method = try method << 8 | UInt64(byte())
-            }
+            let flags = try coderFlags()
+            guard flags.idSize <= 8 else { throw .unsupportedFeature("a method ID of \(flags.idSize) bytes") }
+            let method = try methodID(byteCount: flags.idSize)
             var inputs = 1
-            if flags & 0x10 != 0 {
+            if flags.isComplex {
                 inputs = try count()
                 // Every coder reads something: a coder of none would leave its folder without a packed stream.
                 guard inputs >= 1 else { throw .invalidHeader("folder's coders (a coder with no inputs)") }
@@ -391,12 +437,8 @@ struct HeaderParser: ~Copyable, ~Escapable {
                 guard outputs == 1 else { throw .unsupportedFeature("a coder with \(outputs) outputs") }
             }
             var properties = database.properties.count..<database.properties.count
-            if flags & 0x20 != 0 {
-                let size = try size()
-                guard size <= remaining else { throw Self.malformed }
-                for _ in 0..<size {
-                    try database.properties.append(byte())
-                }
+            if flags.hasProperties {
+                try database.properties.append(copying: bytes(size()))
                 properties = properties.lowerBound..<database.properties.count
             }
             if method == Coder.Method.aes { encrypted = true }
@@ -471,7 +513,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
         var countsRead = false
         while true {
             if type == PropertyID.numUnpackStream {
-                guard !countsRead else { throw Self.malformed }
+                guard !countsRead else { throw malformed }
                 countsRead = true
                 var total = 0
                 for index in counts.indices {
@@ -480,7 +522,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
                     total += count
                     // Every substream but a folder's last takes a size's byte, and a folder's last its folder: more
                     // than the header can describe is damage.
-                    guard total <= remaining + folders.count else { throw Self.malformed }
+                    guard total <= remaining + folders.count else { throw malformed }
                 }
                 type = try number()
                 continue
@@ -500,14 +542,14 @@ struct HeaderParser: ~Copyable, ~Escapable {
                     var sum = 0
                     for _ in 1..<count {
                         let size = try size()
-                        guard size <= folderSize - sum else { throw Self.malformed }
+                        guard size <= folderSize - sum else { throw malformed }
                         sum += size
                         database.substreamSizes.append(size)
                     }
                     database.substreamSizes.append(folderSize - sum)
                 }
             } else {
-                guard count <= 1 else { throw Self.malformed }
+                guard count <= 1 else { throw malformed }
                 if count == 1 { database.substreamSizes.append(folderSize) }
             }
             database.folders[folderIndex].substreams = start..<database.substreamSizes.count
@@ -522,7 +564,7 @@ struct HeaderParser: ~Copyable, ~Escapable {
         var crcs: [UInt32?]?
         while type != PropertyID.end {
             if type == PropertyID.crc {
-                guard crcs == nil else { throw Self.malformed }
+                guard crcs == nil else { throw malformed }
                 crcs = try digests(listed)
             } else {
                 try skipData()
@@ -572,11 +614,11 @@ extension HeaderParser {
             type = try number()
         } else if !database.substreamSizes.isEmpty {
             // Streams with no files to name them.
-            throw Self.malformed
+            throw malformed
         }
         // 7-Zip only warns about what follows the files (`UnsupportedFeatureWarning`): so does this reader, by ignoring
         // it, once `kEnd` came.
-        guard type == PropertyID.end else { throw Self.malformed }
+        guard type == PropertyID.end else { throw malformed }
         return (database, entries)
     }
 
@@ -586,12 +628,13 @@ extension HeaderParser {
         let fileCount = try count()
         let streams = database.substreamSizes.count
         // Files past the streams are empty-stream ones, each a bit of the empty-stream vector.
-        guard fileCount <= streams || (fileCount - streams) / 8 <= remaining else { throw Self.malformed }
+        guard fileCount <= streams || (fileCount - streams) / 8 <= remaining else { throw malformed }
         var emptyStream: [Bool] = []
         var emptyFile: [Bool] = []
         var anti: [Bool] = []
         var emptyCount = 0
-        var names: [UInt8] = []
+        // The names' UTF-16, borrowed from the header.
+        var names = RawSpan()
         var creationTimes: [UInt64?] = []
         var accessTimes: [UInt64?] = []
         var modificationTimes: [UInt64?] = []
@@ -599,15 +642,8 @@ extension HeaderParser {
         while true {
             let type = try number()
             if type == PropertyID.end { break }
-            let size = try size()
-            guard size <= remaining else { throw Self.malformed }
-            let section: RawSpan
-            do throws(BytesError) {
-                section = try reader.read(byteCount: size)
-            } catch {
-                throw Self.malformed
-            }
-            var property = HeaderParser(section, dataStart: dataStart, dataEnd: dataEnd)
+            let section = try bytes(size())
+            var property = HeaderParser(section, in: root, isDecoded: isDecoded, dataStart: dataStart, dataEnd: dataEnd)
             switch type {
             case PropertyID.emptyStream:
                 emptyStream = try property.bits(fileCount)
@@ -620,7 +656,7 @@ extension HeaderParser {
                 anti = try property.bits(emptyCount)
             case PropertyID.name:
                 try property.notExternal()
-                names = property.restBytes()
+                names = property.reader.readRemainingBytes()
             case PropertyID.creationTime, PropertyID.accessTime, PropertyID.modificationTime:
                 let defined = try property.definedBits(fileCount)
                 try property.notExternal()
@@ -645,7 +681,7 @@ extension HeaderParser {
                 break
             }
         }
-        guard fileCount - emptyCount == streams else { throw Self.malformed }
+        guard fileCount - emptyCount == streams else { throw malformed }
 
         // Each substream's folder and offset in the folder's data.
         var substreamFolder = [Int32](repeating: -1, count: streams)
@@ -661,25 +697,20 @@ extension HeaderParser {
 
         var entries: [SevenZipEntry] = []
         entries.reserveCapacity(fileCount)
-        var namePosition = 0
-        var units: [UInt16] = []
+        var nameReader = AlignedBytesReader(names)
         var substream = 0
         var emptyIndex = 0
         for index in 0..<fileCount {
-            // The name: UTF-16LE up to a NUL (every name ends with one, as 7-Zip requires).
-            units.removeAll(keepingCapacity: true)
-            var terminated = names.isEmpty
-            while namePosition + 1 < names.count {
-                let unit = UInt16(names[namePosition]) | UInt16(names[namePosition + 1]) << 8
-                namePosition += 2
-                if unit == 0 {
-                    terminated = true
-                    break
+            // The name: UTF-16LE up to a NUL (every name ends with one, as 7-Zip requires); without names, every path is
+            // empty.
+            var path = ""
+            if !names.isEmpty {
+                do throws(BytesError) {
+                    path = try nameReader.read(utf16TerminatedBy: 0, .littleEndian)
+                } catch {
+                    throw Self.malformed(at: nameReader.located(error, in: root).byteOffset, isDecoded: isDecoded)
                 }
-                units.append(unit)
             }
-            guard terminated else { throw Self.malformed }
-            var path = String(decoding: units, as: UTF16.self)
             while path.hasSuffix("/") {
                 path.removeLast()
             }
@@ -722,16 +753,6 @@ extension HeaderParser {
             ))
         }
         return entries
-    }
-
-    /// Everything left, copied.
-    @_lifetime(self: copy self)
-    mutating func restBytes() -> [UInt8] {
-        let rest = reader.readRemainingBytes()
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(rest.byteCount)
-        bytes.append(copying: rest)
-        return bytes
     }
 
     /// A Windows FILETIME (100-nanosecond intervals since 1601) as a Unix timestamp.

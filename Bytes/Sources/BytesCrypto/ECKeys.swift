@@ -19,11 +19,11 @@ internal import Bytes
 /// Reads an AlgorithmIdentifier for an EC key on curve `C`: SEQUENCE { id-ecPublicKey, namedCurve }. Explicit curve
 /// parameters (RFC 5480 forbids them) are rejected.
 func readECAlgorithm<C: PrimeCurve>(_ reader: inout AlignedBytesReader, curve: C.Type) throws(BytesError) {
-    var algorithm = try AlignedBytesReader(reader.readASN1Contents(.sequence))
-    guard try ASN1ObjectIdentifier.ecPublicKey.matches(algorithm.readASN1Contents(.objectIdentifier)),
-          try C.objectIdentifier.matches(algorithm.readASN1Contents(.objectIdentifier))
-    else { throw .invalidValue }
-    try algorithm.expectASN1End()
+    try reader.readASN1(.sequence) { algorithm throws(BytesError) in
+        guard try ASN1ObjectIdentifier.ecPublicKey.matches(algorithm.readASN1Contents(.objectIdentifier)),
+              try C.objectIdentifier.matches(algorithm.readASN1Contents(.objectIdentifier))
+        else { throw .invalidValue }
+    }
 }
 
 /// `magnitude` (big-endian, no more than `count` bytes once leading zeros are dropped) left-padded with zeros to
@@ -77,12 +77,10 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable {
 
     /// SubjectPublicKeyInfo (RFC 5480): SEQUENCE { AlgorithmIdentifier, BIT STRING (the X9.63 point) }.
     init(subjectPublicKeyInfo der: RawSpan) throws(BytesError) {
-        var outer = AlignedBytesReader(der)
-        var info = try AlignedBytesReader(outer.readASN1Contents(.sequence))
-        try outer.expectASN1End()
-        try readECAlgorithm(&info, curve: C.self)
-        point = try AffinePoint(x963: info.readASN1BitString())
-        try info.expectASN1End()
+        point = try parseDER(der, .sequence) { info throws(BytesError) in
+            try readECAlgorithm(&info, curve: C.self)
+            return try AffinePoint(x963: info.readASN1BitString())
+        }
     }
 
     init(pem: String) throws(BytesError) {
@@ -102,15 +100,17 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable {
     /// SubjectPublicKeyInfo DER, the point uncompressed (as OpenSSL and CryptoKit write it).
     var subjectPublicKeyInfo: [UInt8] {
         let point = x963
-        var writer = DERWriter()
-        writer.append(.sequence) { info in
-            info.append(.sequence) { algorithm in
-                algorithm.append(.ecPublicKey)
-                algorithm.append(C.objectIdentifier)
+        // Two identifiers and the bit string's header, then the point; reserved lengths for the two sequences.
+        let bound = point.count &+ 1 &+ 2 &* ASN1ObjectIdentifier.maximumByteCount &+ 5 &* DERWriter.headerBound
+        return DERWriter.encode(maximumByteCount: bound) { writer throws(BytesError) in
+            try writer.writeASN1(.sequence) { info throws(BytesError) in
+                try info.writeASN1(.sequence) { algorithm throws(BytesError) in
+                    try algorithm.writeASN1(.ecPublicKey)
+                    try algorithm.writeASN1(C.objectIdentifier)
+                }
+                try info.writeASN1BitString(point.span.bytes)
             }
-            info.appendBitString(point.span.bytes)
         }
-        return writer.bytes
     }
 
     /// Whether `other` is the same point (public values: not constant-time).
@@ -194,18 +194,17 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
     /// An ECDSA-Sig-Value: SEQUENCE { INTEGER r, INTEGER s }, optionally followed by zero bytes.
     init(der: RawSpan, allowingZeroPadding: Bool) throws(BytesError) {
         var outer = AlignedBytesReader(der)
-        var sequence = try AlignedBytesReader(outer.readASN1Contents(.sequence))
+        (r, s) = try outer.readASN1(.sequence) { values throws(BytesError) in
+            try (Self.scalar(values.readASN1UnsignedInteger()), Self.scalar(values.readASN1UnsignedInteger()))
+        }
         if allowingZeroPadding {
             let rest = outer.remainingBytes
             for index in 0..<rest.byteCount where rest.byteOffsetLoad(index) != 0 {
                 throw .trailingData
             }
         } else {
-            try outer.expectASN1End()
+            try outer.expectEnd()
         }
-        r = try Self.scalar(sequence.readASN1UnsignedInteger())
-        s = try Self.scalar(sequence.readASN1UnsignedInteger())
-        try sequence.expectASN1End()
     }
 
     /// r ‖ s, each ``PrimeCurve/byteCount`` bytes (IEEE P1363).
@@ -234,12 +233,14 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
     var der: [UInt8] {
         let values = raw
         let count = C.byteCount
-        var writer = DERWriter()
-        writer.append(.sequence) { sequence in
-            sequence.appendUnsignedInteger(values.span.bytes.extracting(0..<count))
-            sequence.appendUnsignedInteger(values.span.bytes.extracting(count..<(2 &* count)))
+        let r = values.span.bytes.extracting(0..<count), s = values.span.bytes.extracting(count..<(2 &* count))
+        // The sizes are known: the length first, no move.
+        let contents = DERWriter.unsignedIntegerByteCount(r) &+ DERWriter.unsignedIntegerByteCount(s)
+        return DERWriter.encode(maximumByteCount: DERWriter.elementByteCount(contents: contents)) { writer throws(BytesError) in
+            try writer.writeASN1Header(.sequence, length: contents)
+            try writer.writeASN1UnsignedInteger(r)
+            try writer.writeASN1UnsignedInteger(s)
         }
-        return writer.bytes
     }
 
     /// Whether `other` has the same r and s.
@@ -311,13 +312,13 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
     /// [1] BIT STRING publicKey OPTIONAL }.
     init(sec1 der: RawSpan) throws(BytesError) {
         var outer = AlignedBytesReader(der)
-        let contents = try outer.readASN1Contents(.sequence)
-        try outer.expectASN1End()
-        try self.init(ecPrivateKeyContents: contents)
+        var key = try outer.readASN1(.sequence)
+        try outer.expectEnd()
+        try self.init(ecPrivateKey: &key)
     }
 
-    init(ecPrivateKeyContents contents: RawSpan) throws(BytesError) {
-        var key = AlignedBytesReader(contents)
+    /// The fields of an ECPrivateKey, all of them.
+    init(ecPrivateKey key: inout AlignedBytesReader) throws(BytesError) {
         guard try key.readASN1SmallInteger() == 1 else { throw .invalidValue }
         let secret = try key.readASN1Contents(.octetString)
         // SEC 1 pads d to n's length; some writers drop leading zeros.
@@ -331,25 +332,25 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
         try self.init(scalar: padded.span.bytes.extracting(first: C.byteCount))
         let parametersTag = ASN1Tag.contextSpecific(0, constructed: true)
         if key.nextASN1Tag == parametersTag {
-            var parameters = try AlignedBytesReader(key.readASN1Contents(parametersTag))
-            guard try C.objectIdentifier.matches(parameters.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
-            try parameters.expectASN1End()
+            try key.readASN1(parametersTag) { parameters throws(BytesError) in
+                guard try C.objectIdentifier.matches(parameters.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
+            }
         }
         let publicKeyTag = ASN1Tag.contextSpecific(1, constructed: true)
         if key.nextASN1Tag == publicKeyTag {
-            var wrapper = try AlignedBytesReader(key.readASN1Contents(publicKeyTag))
+            var wrapper = try key.readASN1(publicKeyTag)
             try checkPublicKey(wrapper.readASN1BitString())
-            try wrapper.expectASN1End()
+            try wrapper.expectEnd()
         }
-        try key.expectASN1End()
+        try key.expectEnd()
     }
 
     /// PKCS #8 (RFC 5208, 5958): SEQUENCE { INTEGER 0 or 1, AlgorithmIdentifier, OCTET STRING (an ECPrivateKey),
     /// [0] attributes OPTIONAL, [1] publicKey OPTIONAL }.
     init(pkcs8 der: RawSpan) throws(BytesError) {
         var outer = AlignedBytesReader(der)
-        var info = try AlignedBytesReader(outer.readASN1Contents(.sequence))
-        try outer.expectASN1End()
+        var info = try outer.readASN1(.sequence)
+        try outer.expectEnd()
         let version = try info.readASN1SmallInteger()
         guard version == 0 || version == 1 else { throw .invalidValue }
         try readECAlgorithm(&info, curve: C.self)
@@ -359,13 +360,13 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
         // OneAsymmetricKey's publicKey: [1] IMPLICIT BIT STRING, so primitive.
         let publicKeyTag = ASN1Tag.contextSpecific(1, constructed: false)
         if version == 1, info.nextASN1Tag == publicKeyTag { try checkPublicKey(info.readASN1BitString(publicKeyTag)) }
-        try info.expectASN1End()
+        try info.expectEnd()
     }
 
     /// SEC 1 or PKCS #8 DER, told apart by PKCS #8's AlgorithmIdentifier after the version.
     init(der: RawSpan) throws(BytesError) {
         var outer = AlignedBytesReader(der)
-        var probe = try AlignedBytesReader(outer.readASN1Contents(.sequence))
+        var probe = try outer.readASN1(.sequence)
         _ = try probe.readASN1SmallInteger()
         if probe.nextASN1Tag == .sequence {
             try self.init(pkcs8: der)
@@ -397,14 +398,20 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
     /// SEC 1's ECPrivateKey DER, with the named curve and the public key (as `openssl ecparam -genkey` writes it).
     var sec1: [UInt8] {
         let secret = raw, point = publicKey.x963
-        var writer = DERWriter()
-        writer.append(.sequence) { key in
-            key.appendUnsignedInteger([UInt8(1)].span.bytes)
-            key.append(.octetString, contents: secret.span.bytes)
-            key.append(.contextSpecific(0, constructed: true)) { $0.append(C.objectIdentifier) }
-            key.append(.contextSpecific(1, constructed: true)) { $0.appendBitString(point.span.bytes) }
+        // Every length computed first: nothing is moved, so no stray copy of d is left in the array's spare capacity.
+        let curve = DERWriter.elementByteCount(contents: C.objectIdentifier.contents.byteCount)
+        let bitString = DERWriter.elementByteCount(contents: point.count &+ 1)
+        let contents = 3 &+ DERWriter.elementByteCount(contents: secret.count) // INTEGER 1, then d.
+            &+ DERWriter.elementByteCount(contents: curve) &+ DERWriter.elementByteCount(contents: bitString)
+        return DERWriter.encode(maximumByteCount: DERWriter.elementByteCount(contents: contents)) { writer throws(BytesError) in
+            try writer.writeASN1Header(.sequence, length: contents)
+            try writer.writeASN1UnsignedInteger([UInt8(1)].span.bytes)
+            try writer.writeASN1(.octetString, contents: secret.span.bytes)
+            try writer.writeASN1Header(.contextSpecific(0, constructed: true), length: curve)
+            try writer.writeASN1(C.objectIdentifier)
+            try writer.writeASN1Header(.contextSpecific(1, constructed: true), length: bitString)
+            try writer.writeASN1BitString(point.span.bytes)
         }
-        return writer.bytes
     }
 
     /// d, big-endian.

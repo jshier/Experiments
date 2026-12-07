@@ -171,14 +171,16 @@ public struct HTTPHost: ~Escapable {
     @inlinable
     static func isHexDigit(_ byte: UInt8) -> Bool { byte &- 0x30 < 10 || (byte | 0x20) &- 0x61 < 6 }
 
+    /// A registered name's characters: a request target's (``HTTPRequestTarget/uriCharacters``) less `:`, `@`, `/`,
+    /// `?`, `[`, `]`. One set's test instead of the target's and six comparisons.
+    @inlinable @inline(__always)
+    package static var registeredNameCharacters: ASCIISet { ASCIISet(columns: 0xA8_FC_F8_F8_FC_FC_FC_FC_FC_FC_F4_5C_54_5C_D4_70) }
+
     /// `*( unreserved / pct-encoded / sub-delims )`: one 16-byte pass for the characters (a request target's, less
     /// `:`, `@`, `/`, `?`, `[`, `]`), then the escapes' digits only if there's a `%`.
     @inlinable
     static func isRegisteredName(_ name: RawSpan) -> Bool {
-        guard !name.containsByte(where: { lanes in
-            HTTPRequestTarget.nonURIByte(lanes) | lanes.matching(0x3A) | lanes.matching(0x40) | lanes.matching(0x2F)
-                | lanes.matching(0x3F) | lanes.matching(0x5B) | lanes.matching(0x5D)
-        }) else { return false }
+        guard !name.containsByte(where: { $0.notMatching(registeredNameCharacters) }) else { return false }
         guard name.containsByte(where: { $0.matching(0x25) }) else { return true }
         var position = 0
         while position < name.byteCount {

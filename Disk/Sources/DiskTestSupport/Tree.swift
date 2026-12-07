@@ -1,4 +1,6 @@
+import Bytes
 import Darwin
+import Disk
 public import Foundation
 import System
 
@@ -387,10 +389,10 @@ public func accessControlListText(of url: URL) -> String? {
 /// - Returns: The type from its `com.apple.decmpfs` header.
 public func decmpfsType(_ url: URL) -> UInt32? {
     // Room for inline data too: a smaller buffer gets `ERANGE`.
-    guard let header = attributeValue("com.apple.decmpfs", of: url.path(percentEncoded: false), options: XATTR_SHOWCOMPRESSION | XATTR_NOFOLLOW),
-          header.count >= 16
+    guard let value = attributeValue("com.apple.decmpfs", of: url.path(percentEncoded: false), options: XATTR_SHOWCOMPRESSION | XATTR_NOFOLLOW)
     else { return nil }
-    return UInt32(header[4]) | UInt32(header[5]) << 8 | UInt32(header[6]) << 16 | UInt32(header[7]) << 24
+    var reader = AlignedBytesReader(value.span.bytes)
+    return try? reader.read(DecmpfsHeader.self).type
 }
 
 /// A file's stored APFS compression, as written: its `com.apple.decmpfs` attribute, then its resource fork. Empty for

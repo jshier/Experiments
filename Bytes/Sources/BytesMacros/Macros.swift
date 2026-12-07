@@ -24,7 +24,8 @@
 /// ```
 ///
 /// Generates a memberwise initializer, `init(rawValue:) throws(BytesError)` (every field decoded, the
-/// reserved bits checked), `rawValue`, and conformances to `BinaryParsable`, `BinaryWritable`, and
+/// reserved bits checked, then the type's own `validate()` if it declares one, so a parsed value and one built
+/// from a raw value pass the same checks), `rawValue`, and conformances to `BinaryParsable`, `BinaryWritable`, and
 /// `FixedSizeBinary`. Every stored property is a field: `@Flag` for a `Bool`, `@Field` for an integer, a
 /// `Bits` type, or a `RawRepresentable` enum. Positions count from the least significant bit, 0; the
 /// `…FromMostSignificant` forms count from the other end, as specifications that draw bit 0 on the left do.
@@ -68,6 +69,28 @@ public macro BitFields(_ storage: Any.Type, _ byteOrder: ByteOrder, reserved: Cl
 /// A one-bit flag of a `@BitFields` struct, at `bit`, counting from the least significant (0).
 @attached(peer)
 public macro Flag(bit: Int) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A one-bit flag of a `@BitFields` struct that must be `expected`: decoding another value throws
+/// `BytesError.mismatch`, and the memberwise initializer defaults to it.
+@attached(peer)
+public macro Flag(bit: Int, expecting expected: Bool) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A one-bit flag of a `@BitFields` struct, counting from the most significant bit (0), that must be `expected`.
+@attached(peer)
+public macro Flag(bitFromMostSignificant: Int, expecting expected: Bool) =
+    #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A field of a `@BitFields` struct covering `bits` that must hold `expected`: a version number the parser
+/// requires. Decoding another value throws `BytesError.mismatch`; the memberwise initializer defaults to it.
+@attached(peer)
+public macro Field<T>(bits: ClosedRange<Int>, expecting expected: T) =
+    #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A field of a `@BitFields` struct covering `bits`, counting from the most significant bit (0), that must hold
+/// `expected`.
+@attached(peer)
+public macro Field<T>(bitsFromMostSignificant: ClosedRange<Int>, expecting expected: T) =
+    #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
 
 /// A one-bit flag of a `@BitFields` struct, counting from the most significant bit (0).
 @attached(peer)
@@ -115,8 +138,20 @@ public macro Field(bitsFromMostSignificant: ClosedRange<Int>) =
 ///   `FixedSizeBinary`. `Padding<Byte7>` skips bytes and `Reserved<Byte2>` requires them to be zero; both
 ///   store nothing, and default in the initializer.
 ///
+/// - `Float` and `Double`: `@Field(Byte4.self)` and `@Field(Byte8.self)`, by bit pattern.
+/// - Any other type (a type alias, an enum, an option set): through `read(_:asField:_:)`, an integer by its
+///   signedness as above, anything else through its raw value.
+/// - `@Field(Byte4.self, .bigEndian)`: a field in its own byte order, in a record of any order.
+/// - `@Field(Byte4.self, count: 16) var x: InlineArray<16, UInt32>`: a fixed count of fields; `@Field(count: 4)
+///   var partitions: InlineArray<4, Partition>` a fixed count of nested records.
+///
+/// A type's own `validate() throws(BytesError)` is called after the fields are read, inside the region that
+/// rewinds: a value the format rules out consumes nothing (`FixedSizeBinary` declares a default that checks
+/// nothing). When the first field is a `@Magic`, the record also gets `static func hasMagic(_: RawSpan) -> Bool`,
+/// for telling formats apart before parsing one.
+///
 /// - Parameter byteOrder: The byte order of the record's integer fields.
-@attached(member, names: named(init), named(byteCount))
+@attached(member, names: named(init), named(byteCount), named(hasMagic))
 @attached(extension, conformances: BinaryParsable, BinaryWritable, FixedSizeBinary, names: named(init(parsing:)), named(write(to:)))
 public macro BinaryRecord(_ byteOrder: ByteOrder) = #externalMacro(module: "BytesMacrosPlugin", type: "BinaryRecordMacro")
 
@@ -142,7 +177,7 @@ public macro BinaryRecord(_ byteOrder: ByteOrder) = #externalMacro(module: "Byte
 /// (or generic code over ``ByteOrderedCursorMode``), each specialized with its order a constant. Reading it from
 /// any other cursor doesn't compile. Nested records and `@BitFields` types without a byte order are read in
 /// the same order.
-@attached(member, names: named(init), named(byteCount))
+@attached(member, names: named(init), named(byteCount), named(hasMagic))
 @attached(extension, conformances: ByteOrderedParsable, ByteOrderedWritable, FixedSizeBinary, names: named(init(parsing:)), named(write(to:)))
 public macro BinaryRecord() = #externalMacro(module: "BytesMacrosPlugin", type: "BinaryRecordMacro")
 
@@ -151,9 +186,37 @@ public macro BinaryRecord() = #externalMacro(module: "BytesMacrosPlugin", type: 
 public macro Field(_ group: Any.Type) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
 
 /// A field of a `@BinaryRecord` stored as `group` that must hold `expected`: a signature or magic number.
+///
+/// Spell an enum case with its type, `expecting: Kind.positive`: the macro's `T` isn't the property's type, so
+/// `.positive` has nothing to be looked up in.
 @attached(peer)
-public macro Field(_ group: Any.Type, expecting expected: Int) =
+public macro Field<T>(_ group: Any.Type, expecting expected: T) =
     #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A field of a `@BinaryRecord` stored as `group` in `byteOrder`, whatever the record's: a big-endian field in a
+/// little-endian format, or a fixed-order field in a record read in the cursor's order.
+@attached(peer)
+public macro Field(_ group: Any.Type, _ byteOrder: ByteOrder) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// A field of a `@BinaryRecord` stored as `group` in `byteOrder` that must hold `expected`.
+@attached(peer)
+public macro Field<T>(_ group: Any.Type, _ byteOrder: ByteOrder, expecting expected: T) =
+    #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// `count` consecutive fields of a `@BinaryRecord`, each stored as `group`: an `InlineArray<count, Element>`
+/// property of integers, floats, or enums (`@Field(Byte4.self, count: 16) var directories: InlineArray<16, UInt32>`).
+@attached(peer)
+public macro Field(_ group: Any.Type, count: Int) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// `count` consecutive fields of a `@BinaryRecord`, each stored as `group` in `byteOrder`.
+@attached(peer)
+public macro Field(_ group: Any.Type, _ byteOrder: ByteOrder, count: Int) =
+    #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// `count` consecutive nested records of a `@BinaryRecord`: an `InlineArray<count, Record>` property
+/// (`@Field(count: 4) var partitions: InlineArray<4, Partition>`).
+@attached(peer)
+public macro Field(count: Int) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
 
 /// A field of a `@BinaryRecord` written as exactly `digits` ASCII octal digits, most significant first (cpio's odc
 /// headers, tar's): an integer property, read with `read(_:asciiOctalDigits:)` and written with leading zeros. 1 to 21
@@ -191,3 +254,17 @@ public macro Magic(_ group: Any.Type, _ value: Int) = #externalMacro(module: "By
 /// `BytesError.mismatch`.
 @attached(peer)
 public macro Magic(oneOf alternatives: String...) = #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+/// One of several constant numbers stored as `group` in the record's byte order: `@Magic(Byte4.self, oneOf:
+/// 0xFEED_FACE, 0xFEED_FACF)`. Stored as `@Magic(oneOf:)` stores text alternatives; only in a record with a byte
+/// order.
+@attached(peer)
+public macro Magic(_ group: Any.Type, oneOf alternatives: UInt64...) =
+    #externalMacro(module: "BytesMacrosPlugin", type: "FieldMarkerMacro")
+
+// MARK: - ASCII sets
+
+/// An `ASCIISet` of `characters`, written out as its 16-byte table at compile time:
+/// `static let delimiters = #asciiSet("\"(),/:;<=>?@[\\]{}")`. The characters must be ASCII.
+@freestanding(expression)
+public macro asciiSet(_ characters: String) -> ASCIISet = #externalMacro(module: "BytesMacrosPlugin", type: "ASCIISetMacro")

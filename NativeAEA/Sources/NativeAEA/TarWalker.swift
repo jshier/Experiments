@@ -27,13 +27,14 @@ public enum Tar {
     public static func startsAnArchive(_ block: RawSpan) -> Bool {
         guard block.byteCount >= blockSize else { return false }
         let header = block.extracting(0..<blockSize)
-        if header.extracting(257..<262).hasPrefix(Byte5(ascii: "ustar")) { return checksumMatches(header) }
-        return !isZero(header) && checksumMatches(header)
+        guard header.extracting(257..<262).hasPrefix(Byte5(ascii: "ustar")) || !isZero(header) else { return false }
+        // Reading the header checks its checksum.
+        return (try? TarHeader(header)) != nil
     }
 
-    /// The sum of a header's bytes, its checksum field counted as spaces, against the field: unsigned (POSIX), or
-    /// signed (what some old tars wrote).
-    static func checksumMatches(_ header: RawSpan) -> Bool {
+    /// Whether `header`'s 512 bytes sum to `stored`, its checksum field (bytes 148 through 155) counted as eight spaces:
+    /// the unsigned sum (POSIX), or the signed one (what some old tars wrote).
+    static func checksumMatches(_ header: RawSpan, stored: Int) -> Bool {
         // Bytes summed eight at a time into 16-bit lanes (64 words of at most 2 × 255 per lane: no overflow).
         var lanes: UInt64 = 0
         var signedAdjustment = 0
@@ -52,7 +53,6 @@ public enum Tar {
             if byte >= 0x80 { signedAdjustment -= 1 }
         }
         sum += 8 * 0x20
-        guard let stored = try? number(header, at: 148, count: 8) else { return false }
         return stored == sum || stored == sum - 256 * signedAdjustment
     }
 
@@ -64,44 +64,101 @@ public enum Tar {
         return any == 0
     }
 
-    /// A numeric field: octal ASCII (leading spaces, then digits, ended by a space, a NUL, or the field's end), or
-    /// base 256 (GNU's, for values octal can't hold: the first byte's high bit set, then big-endian bytes; two's
-    /// complement with 0xFF first for a negative one, which only a time may be: GNU tar's times before 1970).
-    static func number(_ header: RawSpan, at offset: Int, count: Int, signed: Bool = false) throws(AEAError) -> Int {
-        let first = header.load(fromByteOffset: offset, as: UInt8.self)
-        if first & 0x80 != 0 {
-            // Values past 63 bits are refused, and negative ones (0xFF first) but for times.
-            guard first == 0x80 || (signed && first == 0xFF) else { throw .invalidArchive("a tar number in base 256 that's negative") }
-            var value = first == 0xFF ? -1 : 0
-            for index in (offset + 1)..<(offset + count) {
-                guard value < 1 << 55, value >= -(1 << 55) else { throw .invalidArchive("a tar number past 63 bits") }
-                value = value &<< 8 | Int(header.load(fromByteOffset: index, as: UInt8.self))
-            }
-            return value
+    /// A numeric field's value: octal ASCII (leading spaces, then digits, ended by a space, a NUL, or the field's end;
+    /// Bytes' `read(_:asciiOctalField:)`), or base 256 (GNU's, for values octal can't hold: the first byte's high bit
+    /// set, then big-endian bytes; two's complement with 0xFF first for a negative one, which only a time may be: GNU
+    /// tar's times before 1970).
+    ///
+    /// - Parameters:
+    ///   - field: The field's bytes: at least one.
+    ///   - signed: Whether the field may be negative (a time).
+    /// - Throws: ``AEAError/invalidArchive(_:)`` for a field that isn't either, or a value past 63 bits.
+    package static func number(_ field: RawSpan, signed: Bool = false) throws(AEAError) -> Int {
+        if field.load(fromByteOffset: 0, as: UInt8.self) & 0x80 != 0 { return try base256(field, signed: signed) }
+        var reader = AlignedBytesReader(field)
+        do throws(BytesError) {
+            return try reader.read(Int.self, asciiOctalField: field.byteCount)
+        } catch {
+            throw .invalidArchive("a tar field that isn't an octal number (or one past 63 bits)")
         }
-        var index = offset, value = 0, digits = 0
-        let end = offset + count
-        while index < end, header.load(fromByteOffset: index, as: UInt8.self) == 0x20 {
-            index += 1
-        }
-        while index < end {
-            let byte = header.load(fromByteOffset: index, as: UInt8.self)
-            if byte == 0 || byte == 0x20 { break }
-            guard byte >= 0x30, byte <= 0x37 else { throw .invalidArchive("a tar field that isn't octal") }
-            digits += 1
-            guard digits <= 21 else { throw .invalidArchive("a tar number past 63 bits") }
-            value = value &<< 3 | Int(byte &- 0x30)
-            index += 1
+    }
+
+    /// Whether pax `records` hold a `SCHILY.xattr.` key (after a record's length and its space).
+    package static func containsRawAttribute(_ records: RawSpan) -> Bool {
+        records.firstByteOffset(of: (" SCHILY.xattr." as StaticString).bytes) != nil
+    }
+
+    /// A base-256 field's value (``number(_:signed:)``): rare, out of line.
+    @inline(never)
+    static func base256(_ field: RawSpan, signed: Bool) throws(AEAError) -> Int {
+        let first = field.load(fromByteOffset: 0, as: UInt8.self)
+        // Values past 63 bits are refused, and negative ones (0xFF first) but for times.
+        guard first == 0x80 || (signed && first == 0xFF) else { throw .invalidArchive("a tar number in base 256 that's negative") }
+        var value = first == 0xFF ? -1 : 0
+        for index in 1..<field.byteCount {
+            guard value < 1 << 55, value >= -(1 << 55) else { throw .invalidArchive("a tar number past 63 bits") }
+            value = value &<< 8 | Int(field.load(fromByteOffset: index, as: UInt8.self))
         }
         return value
     }
+}
 
-    /// A NUL-terminated field's length (its width when it fills it).
-    static func stringCount(_ header: RawSpan, at offset: Int, width: Int) -> Int {
-        for index in 0..<width where header.load(fromByteOffset: offset + index, as: UInt8.self) == 0 {
-            return index
+/// A tar header's fields, read in order from its 512 bytes, its checksum checked: names as spans of the header (up to
+/// their NUL), numeric fields as their bytes, decoded by ``Tar/number(_:signed:)`` where they're used (pax records or
+/// GNU long names can make a field unused, and a field that's never used is never refused).
+///
+///     name 100 | mode 8 | uid 8 | gid 8 | size 12 | mtime 12 | checksum 8 | type 1 | link name 100
+///     | magic 6, version 2 (ustar) | user name 32 | group name 32 | device major 8 | minor 8 | prefix 155 | 12
+package struct TarHeader: ~Escapable {
+    package var name: RawSpan
+    package var mode: RawSpan
+    package var uid: RawSpan
+    package var gid: RawSpan
+    package var size: RawSpan
+    package var modificationTime: RawSpan
+    /// The entry's type, an ASCII letter or digit (or 0, v7's regular file).
+    package var type: UInt8
+    package var linkName: RawSpan
+    package var deviceMajor: RawSpan
+    package var deviceMinor: RawSpan
+    /// The prefix joined to the name, in a POSIX header (``isPOSIX``); GNU's other fields otherwise.
+    package var prefix: RawSpan
+    /// The header is POSIX ustar's (`ustar\0`), whose prefix is part of the path; GNU's `ustar ` isn't.
+    package var isPOSIX: Bool
+
+    /// Reads a header.
+    ///
+    /// - Parameter header: The header's 512 bytes.
+    /// - Throws: ``AEAError/invalidArchive(_:)`` if its checksum doesn't match (or it's shorter).
+    @_lifetime(copy header)
+    package init(_ header: RawSpan) throws(AEAError) {
+        var reader = AlignedBytesReader(header)
+        let start = reader.position
+        let checksum: RawSpan
+        do throws(BytesError) {
+            name = try reader.read(bytesPaddedTo: 100)
+            mode = try reader.read(byteCount: 8)
+            uid = try reader.read(byteCount: 8)
+            gid = try reader.read(byteCount: 8)
+            size = try reader.read(byteCount: 12)
+            modificationTime = try reader.read(byteCount: 12)
+            checksum = try reader.read(byteCount: 8)
+            type = try reader.read(Byte.self).rawValue
+            linkName = try reader.read(bytesPaddedTo: 100)
+            isPOSIX = try reader.read(byteCount: 8).hasPrefix(Byte6(ascii: "ustar\0")) // The magic, then the version.
+            try reader.skip(byteCount: 64) // The user and group names (the ids decide).
+            deviceMajor = try reader.read(byteCount: 8)
+            deviceMinor = try reader.read(byteCount: 8)
+            prefix = try reader.read(bytesPaddedTo: 155)
+            try reader.skip(byteCount: 12)
+        } catch {
+            throw .invalidArchive("a tar header of \(header.byteCount) bytes")
         }
-        return width
+        // The sum covers the header with its checksum field as spaces (its own compare: `expectChecksum` can't count it
+        // so, or take a signed sum).
+        guard let stored = try? Tar.number(checksum), Tar.checksumMatches(reader.bytes(since: start), stored: stored) else {
+            throw .invalidArchive("a tar header's checksum doesn't match")
+        }
     }
 }
 
@@ -206,14 +263,14 @@ struct TarWalker: ~Copyable {
                         carry = end - position
                         break
                     }
-                    let header = pool.bytes(buffer, at: headerStart - start, count: Tar.blockSize)
-                    if Tar.isZero(header) {
+                    let block = pool.bytes(buffer, at: headerStart - start, count: Tar.blockSize)
+                    if Tar.isZero(block) {
                         // The end: what follows is the second zero block and padding.
                         position = headerStart + Tar.blockSize
                         ended = true
                         break
                     }
-                    guard Tar.checksumMatches(header) else { throw .invalidArchive("a tar header's checksum doesn't match") }
+                    let header = try TarHeader(block)
                     // The first bytes after the header, as far as this chunk has them (an AppleDouble entry's magic).
                     let bodyStart = headerStart + Tar.blockSize
                     let following = pool.bytes(buffer, at: bodyStart - start, count: min(end - bodyStart, 4))
@@ -293,7 +350,7 @@ struct TarWalker: ~Copyable {
         case .longLink:
             pending.linkPath = Self.withoutNUL(gathered)
         case .appleDouble:
-            let parsed = AppleDouble(gathered, skippingQuarantine: true, keepsResourceFork: true)
+            let parsed = AppleDouble(gathered.span.bytes, skippingQuarantine: true, keepsResourceFork: true)
             if let target = appleDouble?.target {
                 appleDouble = (target, parsed?.attributes.bytes ?? [], parsed?.accessControlList ?? [])
             }
@@ -320,10 +377,10 @@ struct TarWalker: ~Copyable {
     /// - Returns: The size of the body that follows, or `nil` (nothing done) if a `._NAME` entry's first 4 bytes are
     ///   needed and `following` doesn't have them: whether it's AppleDouble.
     mutating func entry<Sink: ArchiveSink & ~Copyable>(
-        _ header: RawSpan, following: RawSpan, buffer: Int, into sink: inout Sink, body: inout Body
+        _ header: TarHeader, following: RawSpan, buffer: Int, into sink: inout Sink, body: inout Body
     ) throws(AEAError) -> Int? {
-        let type = header.load(fromByteOffset: 156, as: UInt8.self)
-        let headerSize = try Tar.number(header, at: 124, count: 12)
+        let type = header.type
+        let headerSize = try Tar.number(header.size)
         guard headerSize <= Self.maximumEntrySize else { throw .invalidArchive("a tar entry of \(headerSize) bytes") }
         gathered.removeAll(keepingCapacity: gathered.capacity <= Self.gatherReservation)
         func gather(_ kind: Body, limit: Int) throws(AEAError) -> Int {
@@ -348,19 +405,17 @@ struct TarWalker: ~Copyable {
         }
         let size = pending.size ?? headerSize
         guard size <= Self.maximumEntrySize else { throw .invalidArchive("a tar entry of \(size) bytes") }
-        let isUstar = header.extracting(257..<263).hasPrefix(Byte6(ascii: "ustar\0"))
 
         // The path: a long name, a pax `path`, or the prefix and the name.
         entryBytes.removeAll(keepingCapacity: true)
         if let path = pending.path {
             entryBytes.append(contentsOf: path)
         } else {
-            let prefixCount = isUstar ? Tar.stringCount(header, at: 345, width: 155) : 0
-            if prefixCount > 0 {
-                entryBytes.append(copying: header.extracting(345..<(345 + prefixCount)))
+            if header.isPOSIX, !header.prefix.isEmpty {
+                entryBytes.append(copying: header.prefix)
                 entryBytes.append(0x2F)
             }
-            entryBytes.append(copying: header.extracting(0..<Tar.stringCount(header, at: 0, width: 100)))
+            entryBytes.append(copying: header.name)
         }
         var (pathOffset, pathCount) = Self.normalized(entryBytes, 0, entryBytes.count)
         let isDirectoryName = entryBytes.last == 0x2F
@@ -370,7 +425,7 @@ struct TarWalker: ~Copyable {
         if let link = pending.linkPath {
             entryBytes.append(contentsOf: link)
         } else {
-            entryBytes.append(copying: header.extracting(157..<(157 + Tar.stringCount(header, at: 157, width: 100))))
+            entryBytes.append(copying: header.linkName)
         }
         let linkCount = entryBytes.count - linkOffset
 
@@ -409,16 +464,16 @@ struct TarWalker: ~Copyable {
         entry.byteCount = Tar.blockSize
         entry.type = entryType
         entry.path = AAHeaderRange(offset: pathOffset, count: pathCount)
-        entry.mode = try UInt16(truncatingIfNeeded: Tar.number(header, at: 100, count: 8) & 0o7777)
+        entry.mode = try UInt16(truncatingIfNeeded: Tar.number(header.mode) & 0o7777)
         // (Not `??`: its autoclosure rethrows untyped.)
-        let uid = if let uid = pending.uid { uid } else { try Tar.number(header, at: 108, count: 8) }
-        let gid = if let gid = pending.gid { gid } else { try Tar.number(header, at: 116, count: 8) }
+        let uid = if let uid = pending.uid { uid } else { try Tar.number(header.uid) }
+        let gid = if let gid = pending.gid { gid } else { try Tar.number(header.gid) }
         entry.uid = UInt32(truncatingIfNeeded: uid)
         entry.gid = UInt32(truncatingIfNeeded: gid)
         if let time = pending.modificationTime {
             entry.modificationTime = time
         } else {
-            entry.modificationTime = try (Int64(Tar.number(header, at: 136, count: 12, signed: true)), 0)
+            entry.modificationTime = try (Int64(Tar.number(header.modificationTime, signed: true)), 0)
         }
         entry.creationTime = pending.creationTime
         switch entryType {
@@ -431,7 +486,7 @@ struct TarWalker: ~Copyable {
         case .symbolicLink:
             entry.linkTarget = AAHeaderRange(offset: linkOffset, count: linkCount)
         case .characterDevice, .blockDevice:
-            let major = try Tar.number(header, at: 329, count: 8), minor = try Tar.number(header, at: 337, count: 8)
+            let major = try Tar.number(header.deviceMajor), minor = try Tar.number(header.deviceMinor)
             entry.device = UInt64(truncatingIfNeeded: (major & 0xFF) << 24 | (minor & 0xFF_FFFF))
         default:
             break
@@ -508,8 +563,8 @@ struct TarWalker: ~Copyable {
         let records = gathered
         // libarchive writes each attribute twice, `LIBARCHIVE.xattr.` (Base64) and `SCHILY.xattr.` (raw): the raw one is
         // read when it's there.
-        // (A byte search: `firstRange(of:)` allocated as it searched, 200 times an entry.)
-        hasRawAttributes = Self.containsRawAttribute(records)
+        // (A substring search on the bytes: `firstRange(of:)` allocated as it searched, 200 times an entry.)
+        hasRawAttributes = Tar.containsRawAttribute(records.span.bytes)
         var index = 0
         while index < records.count {
             // The length: decimal digits, a space; it counts the whole record, itself and the newline included.
@@ -530,23 +585,6 @@ struct TarWalker: ~Copyable {
             if local { try apply(key: records[fieldStart..<equals], value: records[(equals + 1)..<recordEnd]) }
             index += length
         }
-    }
-
-    /// Whether `records` holds a `SCHILY.xattr.` key (its `S` after a record's space).
-    static func containsRawAttribute(_ records: [UInt8]) -> Bool {
-        // 13 bytes: a small string, no allocation.
-        let key = "SCHILY.xattr.".utf8
-        let count = key.count
-        guard records.count > count else { return false }
-        for start in 1..<(records.count - count) where records[start] == 0x53 && records[start - 1] == 0x20 {
-            var matches = true
-            for (offset, byte) in key.enumerated() where records[start + offset] != byte {
-                matches = false
-                break
-            }
-            if matches { return true }
-        }
-        return false
     }
 
     /// One pax record's effect on the next entry.
@@ -613,7 +651,7 @@ struct TarWalker: ~Copyable {
             // that one is missing.
             guard !hasRawAttributes, !key.dropFirst(17).elementsEqual("com.apple.provenance".utf8) else { return }
             guard let name = Self.percentDecoded(key.dropFirst(17)) else { throw .invalidArchive("a pax attribute name that isn't encoded") }
-            guard !Self.contains(pending.attributes.bytes, name: name) else { return }
+            guard !pending.attributes.contains(name: name) else { return }
             let text = Array(value)
             let decoded: [UInt8]
             do throws(LocatedBytesError) {
@@ -650,19 +688,5 @@ struct TarWalker: ~Copyable {
             }
         }
         return String(validating: out, as: UTF8.self)
-    }
-
-    /// Whether Disk's attribute blob has an attribute `name`.
-    static func contains(_ blob: [UInt8], name: String) -> Bool {
-        var index = 0
-        let target = Array(name.utf8)
-        while index + 4 <= blob.count {
-            let size = Int(blob[index]) | Int(blob[index + 1]) << 8 | Int(blob[index + 2]) << 16 | Int(blob[index + 3]) << 24
-            guard size > 4, index + size <= blob.count else { return false }
-            let nameStart = index + 4
-            if let end = blob[nameStart..<(index + size)].firstIndex(of: 0), blob[nameStart..<end].elementsEqual(target) { return true }
-            index += size
-        }
-        return false
     }
 }

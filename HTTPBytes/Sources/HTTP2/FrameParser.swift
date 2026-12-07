@@ -136,127 +136,152 @@ public struct HTTP2FrameParser: Sendable {
     @_lifetime(copy bytes)
     public mutating func next(in bytes: RawSpan, consumed: inout Int) throws(HTTP2Error) -> HTTP2Frame {
         consumed = 0
-        guard bytes.byteCount >= 9 else { return .needsMore }
-        // Length (24), type (8), flags (8) in the first 5 bytes; R and the stream identifier in the next 4.
-        let first = UInt64(bigEndian: bytes.load(fromByteOffset: 0, as: UInt64.self))
-        let length = Int(truncatingIfNeeded: first &>> 40)
-        let type = HTTP2FrameType(rawValue: UInt8(truncatingIfNeeded: first &>> 32))
-        let flags = HTTP2FrameFlags(rawValue: UInt8(truncatingIfNeeded: first &>> 24))
-        let streamValue = UInt32(bigEndian: bytes.load(fromByteOffset: 5, as: UInt32.self)) & 0x7FFF_FFFF
+        // The 9-byte header, on the stream's own bytes: `nil` until it's all here. (`try?`: running out is the only
+        // error its reads have.)
+        var reader = BigEndianBytesReader(bytes)
+        guard let (length, type, flags, streamValue) = try? reader.ifComplete(Self.header) else { return .needsMore }
         let stream = HTTP2StreamID(uncheckedRawValue: streamValue)
         guard length <= maximumFrameSize else { throw .connection(.frameSizeError) }
-        guard bytes.byteCount &- 9 >= length else { return .needsMore }
-        let payload = bytes.extracting(9..<9 &+ length)
+        // The payload whole, or nothing yet. (`try?`: a 24-bit length is never negative.)
+        guard var payload = try? reader.readSectionIfComplete(byteCount: length) else { return .needsMore }
         // Before any check: a stream error leaves the connection going, and its caller must skip the frame.
-        consumed = 9 &+ length
+        consumed = reader.byteOffset
         // Inside a field block, only its CONTINUATION frames (§6.10).
         if continuing != 0, type != .continuation || streamValue != continuing { throw .connection(.protocolError) }
-        let frame: HTTP2Frame
+        // Fixed-size fields are read after their payload's size is checked, through `field`, which can't run out then.
         switch type {
         case .data:
             guard streamValue != 0 else { throw .connection(.protocolError) }
-            let content = try Self.unpadded(payload, flags)
-            frame = .data(stream: stream, payload: content, endStream: flags.contains(.endStream), flowControlledByteCount: length)
+            return try .data(stream: stream, payload: Self.unpadded(&payload, flags), endStream: flags.contains(.endStream),
+                             flowControlledByteCount: length)
         case .headers:
             guard streamValue != 0 else { throw .connection(.protocolError) }
-            var content = try Self.unpadded(payload, flags)
+            var content = try BigEndianBytesReader(Self.unpadded(&payload, flags))
             var priority: HTTP2Priority?
             var rejection: HTTP2Error?
             if flags.contains(.priority) {
-                guard content.byteCount >= 5 else { throw .connection(.frameSizeError) }
+                guard content.remainingByteCount >= 5 else { throw .connection(.frameSizeError) }
                 do throws(HTTP2Error) {
-                    priority = try Self.priority(content, of: stream)
+                    priority = try Self.priority(&content, of: stream)
                 } catch {
-                    // The block is still the HPACK decoder's (§4.3): returned, with the stream's error.
+                    // The block is still the HPACK decoder's (§4.3): returned, with the stream's error. (The
+                    // priority's 5 bytes were read before the check that threw.)
                     rejection = error
                 }
-                content = content.extracting(droppingFirst: 5)
             }
             let endHeaders = flags.contains(.endHeaders)
             if !endHeaders { continuing = streamValue }
+            let fieldBlock = content.readRemainingBytes()
             if let rejection {
-                frame = .rejectedHeaders(stream: stream, fieldBlock: content, endHeaders: endHeaders, error: rejection)
-            } else {
-                frame = .headers(stream: stream, fieldBlock: content, endStream: flags.contains(.endStream), endHeaders: endHeaders,
-                                 priority: priority)
+                return .rejectedHeaders(stream: stream, fieldBlock: fieldBlock, endHeaders: endHeaders, error: rejection)
             }
+            return .headers(stream: stream, fieldBlock: fieldBlock, endStream: flags.contains(.endStream), endHeaders: endHeaders,
+                            priority: priority)
         case .priority:
             guard streamValue != 0 else { throw .connection(.protocolError) }
             guard length == 5 else { throw .stream(stream, .frameSizeError) }
-            frame = try .priority(stream: stream, Self.priority(payload, of: stream))
+            return try .priority(stream: stream, Self.priority(&payload, of: stream))
         case .rstStream:
             guard streamValue != 0 else { throw .connection(.protocolError) }
             guard length == 4 else { throw .connection(.frameSizeError) }
-            frame = .resetStream(stream: stream, HTTP2ErrorCode(rawValue: UInt32(bigEndian: payload.load(fromByteOffset: 0, as: UInt32.self))))
+            return try .resetStream(stream: stream, HTTP2ErrorCode(rawValue: Self.field(&payload)))
         case .settings:
             guard streamValue == 0 else { throw .connection(.protocolError) }
             let ack = flags.contains(.ack)
             guard ack ? length == 0 : length % 6 == 0 else { throw .connection(.frameSizeError) }
-            frame = .settings(HTTP2SettingsPayload(isAcknowledgment: ack, entries: payload))
+            return .settings(HTTP2SettingsPayload(isAcknowledgment: ack, entries: payload.readRemainingBytes()))
         case .pushPromise:
             guard streamValue != 0 else { throw .connection(.protocolError) }
-            let content = try Self.unpadded(payload, flags)
-            guard content.byteCount >= 4 else { throw .connection(.frameSizeError) }
-            let promised = UInt32(bigEndian: content.load(fromByteOffset: 0, as: UInt32.self)) & 0x7FFF_FFFF
+            var content = try BigEndianBytesReader(Self.unpadded(&payload, flags))
+            guard content.remainingByteCount >= 4 else { throw .connection(.frameSizeError) }
+            let promised = try Self.streamID(&content)
             let endHeaders = flags.contains(.endHeaders)
             if !endHeaders { continuing = streamValue }
-            frame = .pushPromise(stream: stream, promisedStream: HTTP2StreamID(uncheckedRawValue: promised),
-                                 fieldBlock: content.extracting(droppingFirst: 4), endHeaders: endHeaders)
+            return .pushPromise(stream: stream, promisedStream: promised, fieldBlock: content.readRemainingBytes(), endHeaders: endHeaders)
         case .ping:
             guard streamValue == 0 else { throw .connection(.protocolError) }
             guard length == 8 else { throw .connection(.frameSizeError) }
-            frame = .ping(ack: flags.contains(.ack), opaqueData: UInt64(bigEndian: payload.load(fromByteOffset: 0, as: UInt64.self)))
+            return try .ping(ack: flags.contains(.ack), opaqueData: Self.field(&payload))
         case .goaway:
             guard streamValue == 0 else { throw .connection(.protocolError) }
             guard length >= 8 else { throw .connection(.frameSizeError) }
-            let last = UInt32(bigEndian: payload.load(fromByteOffset: 0, as: UInt32.self)) & 0x7FFF_FFFF
-            let code = UInt32(bigEndian: payload.load(fromByteOffset: 4, as: UInt32.self))
-            frame = .goaway(lastStream: HTTP2StreamID(uncheckedRawValue: last), HTTP2ErrorCode(rawValue: code),
-                            debugData: payload.extracting(droppingFirst: 8))
+            return try .goaway(lastStream: Self.streamID(&payload), HTTP2ErrorCode(rawValue: Self.field(&payload)),
+                               debugData: payload.readRemainingBytes())
         case .windowUpdate:
             guard length == 4 else { throw .connection(.frameSizeError) }
-            let increment = UInt32(bigEndian: payload.load(fromByteOffset: 0, as: UInt32.self)) & 0x7FFF_FFFF
+            let increment: UInt32 = try Self.field(&payload) & 0x7FFF_FFFF
             guard increment != 0 else { throw streamValue == 0 ? .connection(.protocolError) : .stream(stream, .protocolError) }
-            frame = .windowUpdate(stream: stream, increment: increment)
+            return .windowUpdate(stream: stream, increment: increment)
         case .continuation:
             guard continuing != 0 else { throw .connection(.protocolError) }
             let endHeaders = flags.contains(.endHeaders)
             if endHeaders { continuing = 0 }
-            frame = .continuation(stream: stream, fieldBlock: payload, endHeaders: endHeaders)
+            return .continuation(stream: stream, fieldBlock: payload.readRemainingBytes(), endHeaders: endHeaders)
         case .priorityUpdate:
             guard streamValue == 0 else { throw .connection(.protocolError) }
             guard length >= 4 else { throw .connection(.frameSizeError) }
-            let prioritized = UInt32(bigEndian: payload.load(fromByteOffset: 0, as: UInt32.self)) & 0x7FFF_FFFF
-            guard prioritized != 0 else { throw .connection(.protocolError) }
-            frame = .priorityUpdate(prioritizedStream: HTTP2StreamID(uncheckedRawValue: prioritized),
-                                    priorityFieldValue: payload.extracting(droppingFirst: 4))
+            let prioritized = try Self.streamID(&payload)
+            guard prioritized.rawValue != 0 else { throw .connection(.protocolError) }
+            return .priorityUpdate(prioritizedStream: prioritized, priorityFieldValue: payload.readRemainingBytes())
         default:
-            frame = .unknown(type: type, flags: flags, stream: stream, payload: payload)
+            return .unknown(type: type, flags: flags, stream: stream, payload: payload.readRemainingBytes())
         }
-        return frame
     }
 
-    /// A payload without its padding (§6.1): the pad length byte first, then content, then that many padding bytes.
+    /// A frame header's fields: the payload's length (24 bits), the type, the flags, then R and the 31-bit stream
+    /// identifier.
+    @inlinable @inline(__always)
+    @_lifetime(reader: copy reader)
+    static func header(_ reader: inout BigEndianBytesReader) throws(BytesError) -> (Int, HTTP2FrameType, HTTP2FrameFlags, UInt32) {
+        try (Int(reader.read(UInt32.self, as: Byte3.self)), reader.read(HTTP2FrameType.self, as: Byte.self),
+             reader.read(HTTP2FrameFlags.self, as: Byte.self), reader.read(UInt32.self) & 0x7FFF_FFFF)
+    }
+
+    /// A fixed-size field of a payload whose size was checked: FRAME_SIZE_ERROR if it isn't all there (not reached).
+    @export(implementation) @inline(__always)
+    @_lifetime(reader: copy reader)
+    static func field<I: FixedWidthInteger & ConvertibleFromBytes>(_ reader: inout BigEndianBytesReader) throws(HTTP2Error) -> I {
+        do throws(BytesError) { return try reader.read(I.self) } catch { throw .connection(.frameSizeError) }
+    }
+
+    /// A 31-bit stream identifier after a reserved bit.
+    @inlinable @inline(__always)
+    @_lifetime(reader: copy reader)
+    static func streamID(_ reader: inout BigEndianBytesReader) throws(HTTP2Error) -> HTTP2StreamID {
+        try HTTP2StreamID(uncheckedRawValue: field(&reader) & 0x7FFF_FFFF)
+    }
+
+    /// A payload's content without its padding (§6.1): the pad length byte first, then content, then that many padding
+    /// bytes.
     @inlinable
     @_lifetime(copy payload)
-    static func unpadded(_ payload: RawSpan, _ flags: HTTP2FrameFlags) throws(HTTP2Error) -> RawSpan {
-        guard flags.contains(.padded) else { return payload }
-        guard payload.byteCount >= 1 else { throw .connection(.frameSizeError) }
-        let padding = Int(payload.load(fromByteOffset: 0, as: UInt8.self))
-        // Padding that fills or passes the payload is a connection error (§6.1, §6.2).
-        guard padding < payload.byteCount else { throw .connection(.protocolError) }
-        return payload.extracting(1..<payload.byteCount &- padding)
+    @_lifetime(payload: copy payload)
+    static func unpadded(_ payload: inout BigEndianBytesReader, _ flags: HTTP2FrameFlags) throws(HTTP2Error) -> RawSpan {
+        guard flags.contains(.padded) else { return payload.readRemainingBytes() }
+        let padding = try Int(field(&payload) as UInt8)
+        // Padding that fills or passes the payload (the pad length byte included) is a connection error (§6.1, §6.2).
+        guard padding <= payload.remainingByteCount else { throw .connection(.protocolError) }
+        do throws(BytesError) { return try payload.read(byteCount: payload.remainingByteCount &- padding) } catch {
+            throw .connection(.protocolError) // Not reached: `padding` bytes remain after it.
+        }
     }
 
     /// A priority's 5 bytes: E, the 31-bit dependency, the weight minus 1. A stream can't depend on itself (§5.3.1 of
-    /// RFC 7540: a stream error).
+    /// RFC 7540: a stream error), which is checked after the 5 bytes are read.
     @inlinable
-    static func priority(_ bytes: RawSpan, of stream: HTTP2StreamID) throws(HTTP2Error) -> HTTP2Priority {
-        let word = UInt32(bigEndian: bytes.load(fromByteOffset: 0, as: UInt32.self))
+    @_lifetime(reader: copy reader)
+    static func priority(_ reader: inout BigEndianBytesReader, of stream: HTTP2StreamID) throws(HTTP2Error) -> HTTP2Priority {
+        let word: UInt32, weight: UInt8
+        do throws(BytesError) {
+            word = try reader.read(UInt32.self)
+            weight = try reader.read(UInt8.self)
+        } catch {
+            throw .connection(.frameSizeError)
+        }
         let dependency = word & 0x7FFF_FFFF
         guard dependency != stream.rawValue else { throw .stream(stream, .protocolError) }
         return HTTP2Priority(exclusive: word & 0x8000_0000 != 0, dependency: HTTP2StreamID(uncheckedRawValue: dependency),
-                             weight: Int(bytes.load(fromByteOffset: 4, as: UInt8.self)) &+ 1)
+                             weight: Int(weight) &+ 1)
     }
 }
 

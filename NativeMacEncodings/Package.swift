@@ -33,6 +33,8 @@ let package = Package(
             name: "NativeMacEncodings",
             dependencies: [
                 .product(name: "Bytes", package: "Bytes"),
+                // The records: MacBinary's header, BinHex's fields, Finder info.
+                .product(name: "BytesMacros", package: "Bytes"),
                 // `begin-base64`'s lines: the vectorized decoder.
                 .product(name: "BytesBase64", package: "Bytes"),
                 // The decoded pieces' pool (`AsyncIndexPool`), clocks.

@@ -22,14 +22,27 @@ public final class StreamArchive: Sendable {
     /// The compressed stream's start (after `.lzma`'s header), or 0.
     private let streamStart: Int
 
-    /// The bytes per block a plain archive is read in, and a compressed one decoded into.
-    static let blockSize = 1 << 20
+    /// The bytes per block a plain archive is read in, and a compressed one decoded into, by default.
+    static let defaultBlockSize = 1 << 20
+    /// The bytes per block this archive is read in (or decoded into).
+    let blockSize: Int
 
     /// Opens `path`: a compressed stream (by its magic, or `.lzma`'s extension) or a plain file, holding a tar or cpio
     /// archive (by its first 512 decoded bytes).
     ///
     /// - Throws: ``AEAError/invalidArchive(_:)`` when the file (decoded) is neither.
-    public init(path: FilePath) throws(AEAError) {
+    public convenience init(path: FilePath) throws(AEAError) {
+        try self.init(path: path, blockSize: Self.defaultBlockSize)
+    }
+
+    /// Opens `path`, read in blocks of `blockSize` bytes: for tests that put headers across blocks' ends (the walkers
+    /// carry a header cut by a block's end into the next one), at any place.
+    ///
+    /// - Parameter blockSize: The bytes per block, at least 1 (and with the walkers' carries, at most the carry region's
+    ///   65,536 bytes less than a pool buffer: any size up to the default).
+    package init(path: FilePath, blockSize: Int) throws(AEAError) {
+        precondition(blockSize >= 1 && blockSize <= Self.defaultBlockSize, "A block size from 1 byte to 1 MiB")
+        self.blockSize = blockSize
         // Closed by `close()`, or here if `init` throws.
         let file = try AEAArchive.open(path)
         do throws(AEAError) {
@@ -87,17 +100,17 @@ public final class StreamArchive: Sendable {
     /// The archive's bytes as blocks (not yet running): the file's slices, or its stream decoded.
     func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> any ChunkSource {
         let stage = ArchiveFileStage(file: file)
-        let walk = ExtractionSink.walkBuffers(held: held, blockCapacity: Self.blockSize)
+        let walk = ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize)
         let carry = AppleArchive.headerCarryCapacity
         guard let compression else {
             return FileBlocks(
-                stage: stage, slices: Self.blockSize, file: 0..<size, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held),
+                stage: stage, slices: blockSize, file: 0..<size, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held),
                 heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
             )
         }
         // Independent units (xz blocks, bzip2 blocks, Zstandard frames) decode in parallel; one stream in order.
         return ParallelStreamSource.make(
-            stage: stage, format: compression, file: streamStart..<size, blockSize: Self.blockSize, decoders: options.decodeThreads,
+            stage: stage, format: compression, file: streamStart..<size, blockSize: blockSize, decoders: options.decodeThreads,
             extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
         )
     }

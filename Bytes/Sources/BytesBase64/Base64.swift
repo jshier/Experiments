@@ -11,7 +11,7 @@ public import Bytes
 /// try Base64.encode(&reader, into: &writer)
 /// ```
 ///
-/// Input is read as typed spans of fixed-size blocks (`AlignedBytesReader.read(_:count:)`) and output written the same
+/// Input is read as typed spans of fixed-size blocks (`AlignedBytesReader.read(viewing:count:)`) and output written the same
 /// way (`AlignedBytesWriter.write(_:count:filling:)`), so each kernel is a loop from one span to another, with its
 /// bounds checks folded out of the loop. Two kernels:
 /// - **ARM64** (`ByteLanes.isLookupVectorized`): 48-byte blocks, 29–32 instructions each, with Bytes' NEON
@@ -114,7 +114,7 @@ public enum Base64 {
         // encode; the characters past the end are dropped or replaced with "=".)
         if ByteLanes.isLookupVectorized {
             let table = alphabet.table
-            let blocks = try reader.read(InlineArray<48, UInt8>.self, count: byteCount / 48)
+            let blocks = try reader.read(viewing: InlineArray<48, UInt8>.self, count: byteCount / 48)
             try writer.write(InlineArray<64, UInt8>.self, count: blocks.count, filling: { characters in
                 encodeBlocks(blocks, into: &characters, table: table)
             })
@@ -145,7 +145,7 @@ public enum Base64 {
             return
         }
         // Elsewhere: 3-byte groups with arithmetic, then the last 1 or 2 bytes.
-        let groups = try reader.read(InlineArray<3, UInt8>.self, count: byteCount / 3)
+        let groups = try reader.read(viewing: InlineArray<3, UInt8>.self, count: byteCount / 3)
         try writer.write(InlineArray<4, UInt8>.self, count: groups.count, filling: { characters in
             encode(groups, into: &characters, alphabet: alphabet)
         })

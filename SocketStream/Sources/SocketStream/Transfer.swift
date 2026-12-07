@@ -289,7 +289,7 @@ public enum Transfer {
     ) async throws -> (Int, Int) {
         var connection = connection
         var buffer = ByteBuffer(capacity: workload.receiveCapacity)
-        var checker = PacketChecker(payloadSize: workload.payloadSize)
+        var checker = PacketChecker(payloadSize: workload.payloadSize, maximumPacketSize: workload.receiveCapacity)
         var bytes = 0
         while true {
             let count = try await buffer.read(from: &connection)

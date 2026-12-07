@@ -1,5 +1,7 @@
-import Bytes
+// `DecmpfsHeader` (package) stores Bytes' `Magic`.
+package import Bytes
 import BytesCompression
+import BytesMacros
 import Darwin
 
 // APFS transparent compression (`decmpfs`), as `ditto --hfsCompression`, `aa extract`, and `xip --expand` write it. A
@@ -215,9 +217,7 @@ public struct StoragePolicy: Sendable, Hashable {
     /// Whether the file whose first bytes are `first` (`size` in all) is stored plain whatever it would save.
     func skips(size: Int, first: RawSpan) -> Bool {
         if size < minimumSize { return true }
-        guard skipsPNG, first.byteCount >= 8 else { return false }
-        let magic = UInt64(littleEndian: first.load(fromByteOffset: 0, as: UInt64.self))
-        return magic == Decmpfs.pngMagic
+        return skipsPNG && first.hasPrefix(Byte8(Decmpfs.pngMagic, .littleEndian))
     }
 }
 
@@ -254,18 +254,22 @@ package enum Decmpfs {
 
     static func header(type: UInt32, size: Int) -> InlineArray<16, UInt8> {
         var header = InlineArray<16, UInt8>(repeating: 0)
-        header[0] = 0x66 // "fpmc"
-        header[1] = 0x70
-        header[2] = 0x6D
-        header[3] = 0x63
-        for index in 0..<4 {
-            header[4 + index] = UInt8(truncatingIfNeeded: type >> (8 * UInt32(index)))
-        }
-        for index in 0..<8 {
-            header[8 + index] = UInt8(truncatingIfNeeded: UInt64(size) >> (8 * UInt64(index)))
-        }
+        var output = header.mutableSpan
+        var writer = AlignedBytesWriter(&output)
+        // Can't throw: the record's 16 bytes, into 16.
+        try? writer.write(DecmpfsHeader(type: type, size: UInt64(size)))
         return header
     }
+}
+
+/// The header of a `com.apple.decmpfs` attribute: the magic, the compression type (``DiskCodec/types``), and the
+/// file's size; inline data follows it for the odd types.
+@BinaryRecord(.littleEndian)
+package struct DecmpfsHeader {
+    /// 'cmpf', little-endian.
+    @Magic(ascii: "fpmc") package var magic: Magic
+    @Field(Byte4.self) package var type: UInt32
+    @Field(Byte8.self) package var size: UInt64
 }
 
 /// Where a resource fork's parts go. Writers record each chunk's start in a table (``storeEntry(_:index:offset:)``)

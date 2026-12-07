@@ -1374,3 +1374,46 @@ Two costs found and removed on the way:
 - The non-throwing `withDiscardingTaskGroup` and `withTaskGroup` each cost mallocs the throwing ones don't: verify
   137 → 147 per call (one per worker, 10 cores), a large entry's overlapped decode 105 → 106. Both use the throwing
   groups with `try?` (children return their errors as values; the groups' `any Error` is never made).
+
+## The parsing plan (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `pr-1206-before` → `parsing-1206-after`)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B2's zip part: the `ByteReader` control deleted (its two rows,
+`entriesUsingByteReader(of:)`, `payloadCountUsingByteReader(of:)`; `payloadCount(of:)` is now `package`), signatures
+through the records' `hasMagic`, extra-field IDs as an enum, flags as `BitFlag`s, `readSizedID` through `read(UInt64.self,
+byteCount:)`, AppleDouble detection through Disk's `hasMagic`, entries' errors located at their file offset, and DOS
+times without `Calendar` per entry (`DOSTimes.swift`).
+
+| Row | Instructions | Mallocs |
+|---|---:|---:|
+| Parse central directory (2,000 entries) | 4,280 K → 4,395 K (+2.7%) | 2,290 → 2,290 |
+| Locate 2,000 payloads | 3,269 K → 3,269 K | 0 → 0 |
+
+- The parse's +2.7% is the entry loop's (31 → 34 instructions: the entry's start saved for located errors) and the
+  wrapped-count loop's (37 → 44: `hasMagic` on `remainingBytes` instead of a `peek`).
+- **DOS times** (archives without extended timestamps: Windows', `zip -X`): `Calendar.date(from:)` cost 4,500–6,500
+  instructions a time (a probe; an entry's whole parse is about 2,200). Now days-from-civil minus an offset cached for
+  the stretch between the time zone's transitions, 26 hours in from each end: about 40 K instructions once per parse,
+  then about 115 a time; fields out of range and times near a transition still go to `Calendar`. Same results as
+  `Calendar` across every transition from 2008 to 2025 at 30-minute steps in 10 time zones (and 1980–2107 in the bulk
+  set). The benchmark fixtures carry extended timestamps (`zip -qr`), so no row reaches this path: a `zip -X` fixture
+  would measure it. Also fixed: DOS years were read in `Calendar.current`, wrong under a non-Gregorian system
+  calendar.
+
+## API additions (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `parsing-1206-after` → `api-additions-1206`)
+
+The `zip -X` fixture (`Fixtures.smallFilesDOSTimes`, made on first use from the small files): the same 2,000 entries
+without extra fields, so every time comes from its DOS fields. Rows from one run, beside another package's
+benchmarks: times are rough.
+
+| Row | Instructions | Mallocs | Time |
+|---|---:|---:|---:|
+| Parse central directory (2,000 entries), UT and ux fields | 4,407 K (4,395 K before) | 2,290 | 196 µs |
+| Parse central directory (2,000 entries, DOS times only) | 4,325 K | 2,294 | 208 µs |
+| Locate 2,000 payloads | 3,271 K (3,269 K) | 0 | 200 µs |
+
+- The DOS converter costs no more than parsing the extended-timestamp field it replaces (−2% instructions, with the
+  extra fields' parsing gone too). The 4 extra mallocs per parse (per archive, not per entry) weren't traced; the
+  converter's calendar setup is the likely source (`Tools/allocations` would say).
+- The ZIP64 locator and record are read with `RawSpan.read(_:at:)` (no cursor; errors as `seek`), and the
+  `hasMagic` checks at data-given offsets with `RawSpan.bytes(from:)`, which replaced the private helper. No row
+  reaches ZIP64.

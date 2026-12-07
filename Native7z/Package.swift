@@ -43,6 +43,8 @@ let package = Package(
             dependencies: [
                 "CNative7z",
                 .product(name: "Bytes", package: "Bytes"),
+                // `@BinaryRecord` and `@BitFields` for the fixed records: the signature header, a coder's flags.
+                .product(name: "BytesMacros", package: "Bytes"),
                 // LZMA, LZMA2 (through xz framing), Deflate, Deflate64, bzip2.
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 // SHA-256 for 7zAES's key derivation.

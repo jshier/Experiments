@@ -52,6 +52,9 @@ let package = Package(
             dependencies: [
                 // Spans, `ByteLanes` (path validation), readers for the Apple Archive metadata blobs, `RawStorage`.
                 .product(name: "Bytes", package: "Bytes"),
+                // The records: AppleSingle's and AppleDouble's headers and entries, `copyfile`'s attribute header,
+                // `decmpfs`' header, an ACL blob's entry (swift-syntax: everything downstream builds it already).
+                .product(name: "BytesMacros", package: "Bytes"),
                 // APFS compression's encoders (LZBITMAP, LZFSE, LZVN, zlib) and decoders (rewriting a fork that
                 // didn't pay).
                 .product(name: "BytesCompression", package: "BytesCompression"),
@@ -62,8 +65,8 @@ let package = Package(
         ),
         .target(
             name: "DiskTestSupport",
-            // BytesTestSupport: `ExternalTool` for `hdiutil` (`TestVolume`).
-            dependencies: ["Disk", .product(name: "BytesTestSupport", package: "Bytes")],
+            // BytesTestSupport: `ExternalTool` for `hdiutil` (`TestVolume`); Bytes: reading `decmpfs` headers.
+            dependencies: ["Disk", .product(name: "Bytes", package: "Bytes"), .product(name: "BytesTestSupport", package: "Bytes")],
             swiftSettings: commonSettings + [.strictMemorySafety()]
         ),
         .testTarget(

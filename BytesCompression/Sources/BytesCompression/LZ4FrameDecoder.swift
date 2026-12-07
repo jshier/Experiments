@@ -38,6 +38,26 @@ struct LZ4FrameDecoder: ~Copyable {
     /// A legacy block's compressed size, at most (`LZ4_COMPRESSBOUND(8 MiB)`): a larger size is the next frame's magic.
     static var legacyBlockBound: Int { (8 << 20) &+ (8 << 20) / 255 &+ 16 }
 
+    /// The frame descriptor's FLG byte.
+    private enum Flags {
+        /// The format's version: 01.
+        static var version: BitField<Int> { BitField(bits: 6...7) }
+        static var independentBlocks: BitFlag { BitFlag(bit: 5) }
+        static var blockChecksums: BitFlag { BitFlag(bit: 4) }
+        static var hasContentSize: BitFlag { BitFlag(bit: 3) }
+        static var contentChecksum: BitFlag { BitFlag(bit: 2) }
+        static var reserved: BitFlag { BitFlag(bit: 1) }
+        static var hasDictionaryID: BitFlag { BitFlag(bit: 0) }
+    }
+
+    /// The frame descriptor's BD byte.
+    private enum BlockDescriptor {
+        static var reservedHigh: BitFlag { BitFlag(bit: 7) }
+        /// The largest block's size code: 4 through 7 (64 KiB to 4 MiB).
+        static var sizeCode: BitField<Int> { BitField(bits: 4...6) }
+        static var reservedLow: BitField<Int> { BitField(bits: 0...3) }
+    }
+
     private enum Stage {
         /// Between frames: a magic next.
         case frameStart
@@ -217,7 +237,7 @@ struct LZ4FrameDecoder: ~Copyable {
                     }
                     stage = .blockHeader
                 } else if magic == Self.legacyMagic {
-                    carry.consume(4, position: &position)
+                    carry.consume(position: &position)
                     frames &+= 1
                     stage = .legacyBlock
                 } else if magic & 0xFFFF_FFF0 == Self.skippableMagic {
@@ -225,7 +245,7 @@ struct LZ4FrameDecoder: ~Copyable {
                         return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
                     }
                     let size = Int(UInt32(littleEndian: unsafe unit.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
-                    carry.consume(8, position: &position)
+                    carry.consume(position: &position)
                     stage = .skippable(size)
                 } else {
                     throw .invalidValue
@@ -245,7 +265,7 @@ struct LZ4FrameDecoder: ~Copyable {
                 }
                 let value = UInt32(littleEndian: unsafe head.loadUnaligned(as: UInt32.self))
                 if value == 0 {
-                    carry.consume(4, position: &position)
+                    carry.consume(position: &position)
                     if contentChecksums {
                         stage = .contentChecksum
                     } else {
@@ -256,7 +276,7 @@ struct LZ4FrameDecoder: ~Copyable {
                 let size = Int(value & 0x7FFF_FFFF)
                 guard size <= blockMaximum else { throw .invalidValue }
                 if value & 0x8000_0000 != 0 {
-                    carry.consume(4, position: &position)
+                    carry.consume(position: &position)
                     if blockChecksums { blockHash = XXHash32() }
                     stage = .stored(size)
                     continue
@@ -278,7 +298,7 @@ struct LZ4FrameDecoder: ~Copyable {
                 ) else {
                     return TransformProgress(consumed: position, produced: end &- start, status: .needsOutput)
                 }
-                carry.consume(unitSize, position: &position)
+                carry.consume(position: &position)
             case let .stored(remaining):
                 let copied = min(remaining, min(capacity &- end, count &- position))
                 unsafe LZCopy.exact(buffer + end, input + position, copied)
@@ -298,14 +318,14 @@ struct LZ4FrameDecoder: ~Copyable {
                     return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
                 }
                 guard UInt32(littleEndian: unsafe unit.loadUnaligned(as: UInt32.self)) == blockHash.digest else { throw .checksumMismatch }
-                carry.consume(4, position: &position)
+                carry.consume(position: &position)
                 stage = .blockHeader
             case .contentChecksum:
                 guard let (unit, _) = unsafe carry.unit(4, input: input, count: count, position: &position) else {
                     return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
                 }
                 guard UInt32(littleEndian: unsafe unit.loadUnaligned(as: UInt32.self)) == contentHash.digest else { throw .checksumMismatch }
-                carry.consume(4, position: &position)
+                carry.consume(position: &position)
                 try endFrame()
             case .legacyBlock:
                 if position == count, carry.isEmpty {
@@ -331,7 +351,7 @@ struct LZ4FrameDecoder: ~Copyable {
                 ) else {
                     return TransformProgress(consumed: position, produced: end &- start, status: .needsOutput)
                 }
-                carry.consume(4 &+ size, position: &position)
+                carry.consume(position: &position)
             }
         }
     }
@@ -345,8 +365,8 @@ struct LZ4FrameDecoder: ~Copyable {
         guard let (head, _) = unsafe carry.unit(6, input: input, count: count, position: &position) else { return false }
         let flags = unsafe head.load(fromByteOffset: 4, as: UInt8.self)
         let blockDescriptor = unsafe head.load(fromByteOffset: 5, as: UInt8.self)
-        let hasSize = flags & 0x08 != 0
-        let hasDictionary = flags & 0x01 != 0
+        let hasSize = flags[Flags.hasContentSize]
+        let hasDictionary = flags[Flags.hasDictionaryID]
         let descriptorSize = 3 &+ (hasSize ? 8 : 0) &+ (hasDictionary ? 4 : 0)
         guard let (unit, _) = unsafe carry.unit(4 &+ descriptorSize, input: input, count: count, position: &position) else { return false }
         // The checksum byte first: damage reads as damage, not as a reserved bit.
@@ -354,11 +374,12 @@ struct LZ4FrameDecoder: ~Copyable {
         let checksum = unsafe unit.load(fromByteOffset: 4 &+ descriptorSize &- 1, as: UInt8.self)
         guard UInt8(truncatingIfNeeded: XXHash32.hash(checked) &>> 8) == checksum else { throw .checksumMismatch }
         // Version 01; FLG bit 1 and BD's bits 7 and 0–3 reserved; block sizes 4–7 defined.
-        let sizeCode = Int(blockDescriptor &>> 4) & 7
-        guard flags &>> 6 == 1, flags & 0x02 == 0, blockDescriptor & 0x8F == 0, sizeCode >= 4, !hasDictionary else { throw .unsupported }
-        independent = flags & 0x20 != 0
-        blockChecksums = flags & 0x10 != 0
-        contentChecksums = flags & 0x04 != 0
+        let sizeCode = blockDescriptor[BlockDescriptor.sizeCode]
+        guard flags[Flags.version] == 1, !flags[Flags.reserved], !blockDescriptor[BlockDescriptor.reservedHigh],
+              blockDescriptor[BlockDescriptor.reservedLow] == 0, sizeCode >= 4, !hasDictionary else { throw .unsupported }
+        independent = flags[Flags.independentBlocks]
+        blockChecksums = flags[Flags.blockChecksums]
+        contentChecksums = flags[Flags.contentChecksum]
         blockMaximum = 1 &<< (2 &* sizeCode &+ 8)
         if hasSize {
             let size = UInt64(littleEndian: unsafe unit.loadUnaligned(fromByteOffset: 6, as: UInt64.self))
@@ -368,7 +389,7 @@ struct LZ4FrameDecoder: ~Copyable {
         }
         decodedInFrame = 0
         if contentChecksums { contentHash = XXHash32() }
-        carry.consume(4 &+ descriptorSize, position: &position)
+        carry.consume(position: &position)
         return true
     }
 

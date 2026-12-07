@@ -209,22 +209,28 @@ enum SpanCopy { case write, split, memmove }
 // MARK: LEB128
 
 /// Minimal LEB128 values of 1 to 4 bytes (half 1, a quarter 2, then 3 and 4), MQTT's Variable Byte Integers.
-let leb128Values: [UInt8] = {
+let leb128Values = makeLEB128Values(sizes: [1, 1, 1, 1, 2, 2, 3, 4])
+
+/// Minimal 2-byte LEB128 values only (MQTT's remaining lengths of 128 B to 16 KiB): `decode`'s inline 2-byte path.
+let leb128TwoByteValues = makeLEB128Values(sizes: [2, 2, 2, 2, 2, 2, 2, 2])
+
+/// 64 KiB of minimal LEB128 values, each of a size chosen from the 8 `sizes` by a hash.
+func makeLEB128Values(sizes: [Int]) -> [UInt8] {
     var output = [UInt8](repeating: 0, count: 64 << 10)
     var span = output.mutableSpan
     var writer = BytesWriter(&span)
     var index = 0
     while writer.remainingByteCount >= 4 {
-        let size = [1, 1, 1, 1, 2, 2, 3, 4][Int(hashed(index) >> 29)]
+        let size = sizes[Int(hashed(index) >> 29)]
         let value = UInt64(hashed(index &+ 1)) % LEB128.maxValue(byteCount: size)
-        try! writer.write(max(value, size == 1 ? 0 : LEB128.maxValue(byteCount: size &- 1) &+ 1), as: LEB128.self)
+        try! writer.write(max(value, size == 1 ? 0 : LEB128.maxValue(byteCount: size &- 1) &+ 1), as: .leb128())
         index &+= 1
     }
     let written = writer.byteCount
     _ = consume writer
     _ = consume span
     return Array(output[..<written])
-}()
+}
 
 enum LEB128Read { case plain, minimal, checkedAfter }
 
@@ -235,14 +241,14 @@ func sumLEB128(_ method: LEB128Read, in bytes: RawSpan) -> UInt64 {
     while !reader.isAtEnd {
         switch method {
         case .plain:
-            sum &+= try! reader.read(LEB128.self, maxByteCount: 4)
+            sum &+= try! reader.read(.leb128(maxByteCount: 4))
         case .minimal:
-            sum &+= try! reader.read(LEB128.self, maxByteCount: 4, requiringMinimal: true)
+            sum &+= try! reader.read(.leb128(maxByteCount: 4, requiringMinimal: true))
         case .checkedAfter:
             // MQTT's check before `requiringMinimal`: read, then compare the length with the shortest.
             sum &+= try! reader.atomically { reader throws(BytesError) in
                 let start = reader.byteOffset
-                let value = try reader.read(LEB128.self, maxByteCount: 4)
+                let value = try reader.read(.leb128(maxByteCount: 4))
                 let byteCount = reader.byteOffset &- start
                 guard byteCount == 1 || byteCount == LEB128.byteCount(of: value) else { throw .invalidValue }
                 return value
@@ -266,7 +272,7 @@ struct RunsWorkload {
 /// Each workload. The globals (about 300 KB in all) are made here, while registering, and captured as locals: a
 /// closure reading a global checks its `swift_once` token on every call (see the top of the file).
 func runsAndCopiesWorkloads() -> [RunsWorkload] {
-    let target = runTarget, source = copySource, runs = runLengths, leb128 = leb128Values
+    let target = runTarget, source = copySource, runs = runLengths, leb128 = leb128Values, leb128TwoByte = leb128TwoByteValues
     var workloads: [RunsWorkload] = []
     for width in [3, 4] {
         workloads.append(RunsWorkload(
@@ -306,12 +312,14 @@ func runsAndCopiesWorkloads() -> [RunsWorkload] {
             reference: { source.withUnsafeBytes { copySpans(byteCount: byteCount, method: .memmove, from: RawSpan(_unsafeBytes: $0), into: target) } }
         ))
     }
-    for (label, method) in [("read", LEB128Read.plain), ("read(requiringMinimal: true)", .minimal)] {
-        workloads.append(RunsWorkload(
-            name: "LEB128: 1-4 B, \(label)",
-            run: { leb128.withUnsafeBytes { Int(truncatingIfNeeded: sumLEB128(method, in: RawSpan(_unsafeBytes: $0))) } },
-            reference: { leb128.withUnsafeBytes { Int(truncatingIfNeeded: sumLEB128(.checkedAfter, in: RawSpan(_unsafeBytes: $0))) } }
-        ))
+    for (sizes, values) in [("1-4", leb128), ("2", leb128TwoByte)] {
+        for (label, method) in [("read", LEB128Read.plain), ("read(requiringMinimal: true)", .minimal)] {
+            workloads.append(RunsWorkload(
+                name: "LEB128: \(sizes) B, \(label)",
+                run: { values.withUnsafeBytes { Int(truncatingIfNeeded: sumLEB128(method, in: RawSpan(_unsafeBytes: $0))) } },
+                reference: { values.withUnsafeBytes { Int(truncatingIfNeeded: sumLEB128(.checkedAfter, in: RawSpan(_unsafeBytes: $0))) } }
+            ))
+        }
     }
     return workloads
 }

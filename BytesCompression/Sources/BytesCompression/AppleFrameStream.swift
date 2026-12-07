@@ -18,12 +18,7 @@ internal import Bytes
 /// decoded.
 @safe
 struct AppleFrameStream: ~Copyable {
-    enum Family {
-        /// `bvx` blocks, `.lzfse`.
-        case lzfse
-        /// `bv4` blocks, Compression's `COMPRESSION_LZ4`.
-        case lz4
-    }
+    typealias Family = AppleBlockHeader.Family
 
     /// The largest LZ4 or LZVN block streaming takes, compressed and decoded.
     static var maximumEncodedBlock: Int { 256 << 10 }
@@ -161,28 +156,24 @@ struct AppleFrameStream: ~Copyable {
             guard let (head, _) = unsafe carry.unit(4, input: input, count: count, position: &position) else {
                 return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
             }
-            let magic = UInt32(littleEndian: unsafe head.loadUnaligned(as: UInt32.self))
-            let kind = try Self.kind(magic, family)
+            let kind = try AppleBlockHeader.kind(UInt32(littleEndian: unsafe head.loadUnaligned(as: UInt32.self)), family)
+            // The fixed fields, collected as the magic was if they arrive in pieces.
+            guard let (fixed, _) = unsafe carry.unit(kind.fixedSize, input: input, count: count, position: &position) else {
+                return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
+            }
+            let header = try AppleBlockHeader(unsafe RawSpan(_unsafeStart: fixed, byteCount: kind.fixedSize), kind: kind)
             switch kind {
             case .end:
-                carry.consume(4, position: &position)
+                carry.consume(position: &position)
                 stage = .finished
                 return TransformProgress(consumed: position, produced: end &- start, status: .finished)
             case .stored:
-                guard let (unit, _) = unsafe carry.unit(8, input: input, count: count, position: &position) else {
-                    return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
-                }
-                let size = Int(UInt32(littleEndian: unsafe unit.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
-                carry.consume(8, position: &position)
-                stage = .stored(size)
+                carry.consume(position: &position)
+                stage = .stored(header.decodedSize)
             case .lz4, .lzvn:
-                guard let (unit, _) = unsafe carry.unit(12, input: input, count: count, position: &position) else {
-                    return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
-                }
-                let decoded = Int(UInt32(littleEndian: unsafe unit.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
-                let encoded = Int(UInt32(littleEndian: unsafe unit.loadUnaligned(fromByteOffset: 8, as: UInt32.self)))
-                guard encoded <= Self.maximumEncodedBlock, decoded <= Self.maximumDecodedBlock else { throw .limitExceeded }
-                let size = 12 &+ encoded
+                let decoded = header.decodedSize
+                guard header.payloadSize <= Self.maximumEncodedBlock, decoded <= Self.maximumDecodedBlock else { throw .limitExceeded }
+                let size = header.size
                 guard let (block, limit) = unsafe carry.unit(size, input: input, count: count, position: &position) else {
                     return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
                 }
@@ -209,14 +200,12 @@ struct AppleFrameStream: ~Copyable {
                 } catch {
                     throw .invalidValue // The block disagrees with its header.
                 }
-                carry.consume(size, position: &position)
+                carry.consume(position: &position)
                 if case .direct = placement { end &+= decoded } else { window.decoded(decoded) }
             case .lzfseV1, .lzfseV2:
-                let headerSize = kind == .lzfseV2 ? 32 : 772
-                guard let (head, _) = unsafe carry.unit(headerSize, input: input, count: count, position: &position) else {
-                    return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
-                }
-                let size = try unsafe Self.lzfseBlockSize(head, isV2: kind == .lzfseV2)
+                // No larger than its counts allow (the fields' widths allow more).
+                let size = header.size
+                guard size <= Self.maximumLZFSEBlock else { throw .invalidValue }
                 guard let (block, _) = unsafe carry.unit(size, input: input, count: count, position: &position) else {
                     return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
                 }
@@ -238,7 +227,7 @@ struct AppleFrameStream: ~Copyable {
                 try unsafe LZFSEDecoder.decodeBlock(
                     header, at: block, base: target.base, output: target.output, outputLimit: target.limit, workspace: workspace
                 )
-                carry.consume(size, position: &position)
+                carry.consume(position: &position)
                 if case .direct = placement { end &+= header.decodedSize } else { window.decoded(header.decodedSize) }
             }
         }
@@ -255,58 +244,6 @@ struct AppleFrameStream: ~Copyable {
         let kept = min(historySize, end)
         let window = unsafe window.begin(history: buffer + (end &- kept), historyCount: kept, blockSize: size)
         return unsafe (window.base, window.block, window.limit)
-    }
-
-    private enum Kind: Equatable {
-        case end, stored, lz4, lzvn, lzfseV1, lzfseV2
-    }
-
-    /// The block a magic starts, in `family`'s streams.
-    private static func kind(_ magic: UInt32, _ family: Family) throws(BytesError) -> Kind {
-        switch family {
-        case .lzfse:
-            switch magic {
-            case LZFSEDecoder.Magic.end: .end
-            case LZFSEDecoder.Magic.stored: .stored
-            case LZFSEDecoder.Magic.lzvn: .lzvn
-            case LZFSEDecoder.Magic.lzfseV1: .lzfseV1
-            case LZFSEDecoder.Magic.lzfseV2: .lzfseV2
-            default: throw .invalidValue
-            }
-        case .lz4:
-            switch magic {
-            case LZ4Decoder.Magic.end: .end
-            case LZ4Decoder.Magic.stored: .stored
-            case LZ4Decoder.Magic.compressed: .lz4
-            default: throw .invalidValue
-            }
-        }
-    }
-
-    /// An LZFSE block's whole size (header and payloads), from its fixed header fields (the first 32 bytes of a `bvx2`
-    /// block, or 772 of a `bvx1`).
-    ///
-    /// - Throws: ``BytesError/invalidValue`` for a `bvx2` header shorter than its fixed part, or a block larger than its
-    ///   counts can fill (``maximumLZFSEBlock``).
-    @unsafe
-    private static func lzfseBlockSize(_ head: UnsafeRawPointer, isV2: Bool) throws(BytesError) -> Int {
-        // Unsafe: loads within the header's fixed part, which the caller has.
-        let size: Int
-        if isV2 {
-            let v0 = UInt64(littleEndian: unsafe head.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
-            let v1 = UInt64(littleEndian: unsafe head.loadUnaligned(fromByteOffset: 16, as: UInt64.self))
-            let v2 = UInt64(littleEndian: unsafe head.loadUnaligned(fromByteOffset: 24, as: UInt64.self))
-            let headerSize = Int(truncatingIfNeeded: v2 & 0xFFFF_FFFF)
-            guard headerSize >= 32, headerSize <= 772 else { throw .invalidValue }
-            size = headerSize &+ Int(truncatingIfNeeded: (v0 &>> 20) & 0xF_FFFF) &+ Int(truncatingIfNeeded: (v1 &>> 40) & 0xF_FFFF)
-        } else {
-            let literals = Int(UInt32(littleEndian: unsafe head.loadUnaligned(fromByteOffset: 20, as: UInt32.self)))
-            let lmd = Int(UInt32(littleEndian: unsafe head.loadUnaligned(fromByteOffset: 24, as: UInt32.self)))
-            guard literals <= Self.maximumLZFSEBlock, lmd <= Self.maximumLZFSEBlock else { throw .invalidValue }
-            size = 772 &+ literals &+ lmd
-        }
-        guard size <= Self.maximumLZFSEBlock else { throw .invalidValue }
-        return size
     }
 }
 

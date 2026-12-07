@@ -303,6 +303,24 @@ public struct MQTTSubscriptionOptions: Hashable, Sendable {
 
 // MARK: - Field encodings
 
+/// The Variable Byte Integer (section 1.5.5), the one spelling of it every read and write uses.
+extension IntegerEncoding where Self == LEB128 {
+    /// A Variable Byte Integer: LEB128 of at most 4 bytes, in the fewest bytes [MQTT-1.5.5-1]. Writes of
+    /// values above 268,435,455 throw `BytesError.invalidValue`.
+    @inlinable @inline(__always)
+    static var mqttVariableByteInteger: LEB128 { mqttVariableByteInteger(requiringMinimal: true) }
+
+    /// A Variable Byte Integer of at most 4 bytes, read minimal only when `requiringMinimal`: unchecked
+    /// reads of a list validated before.
+    ///
+    /// - Parameter requiringMinimal: Whether to reject an encoding longer than necessary.
+    /// - Returns: The encoding.
+    @inlinable @inline(__always)
+    static func mqttVariableByteInteger(requiringMinimal: Bool) -> LEB128 {
+        LEB128(maxByteCount: 4, requiringMinimal: requiringMinimal)
+    }
+}
+
 /// MQTT's data representations (section 1.5), on top of `Bytes`.
 extension BigEndianBytesReader {
     /// Reads a UTF-8 Encoded String: a 2-byte big-endian length, then UTF-8 without U+0000 [MQTT-1.5.4-2].
@@ -379,17 +397,6 @@ extension BigEndianBytesReader {
         return identifier
     }
 
-    /// Reads a Byte.
-    ///
-    /// - Parameter detail: The detail for the error.
-    /// - Returns: The byte.
-    /// - Throws: `MQTTError.malformed(_:)` with `detail` if no bytes remain.
-    @inlinable @inline(__always)
-    @_lifetime(self: copy self)
-    mutating func readMQTTByte(_ detail: StaticString) throws(MQTTError) -> Byte {
-        do throws(BytesError) { return try read(Byte.self) } catch { throw .malformed(detail) }
-    }
-
     /// Reads a reason code: a Byte, every value of which is representable (validity depends on the packet).
     ///
     /// - Returns: The reason code.
@@ -408,7 +415,7 @@ extension BigEndianBytesReader {
     @inlinable @inline(__always)
     @_lifetime(self: copy self)
     mutating func readMQTTVariableByteInteger() throws(BytesError) -> UInt64 {
-        try read(LEB128.self, maxByteCount: 4, requiringMinimal: true)
+        try read(.mqttVariableByteInteger)
     }
 
     /// Checks that every byte has been read.

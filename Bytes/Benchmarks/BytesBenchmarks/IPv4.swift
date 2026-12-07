@@ -58,12 +58,12 @@ func customWorkloads<T: ByteGroup, let n: Int>(_: T.Type, _: CustomBytes<n>.Type
     ]
 }
 
-/// Zero-copy typed views of `ConvertibleFromBytes` types (`read(_:count:)`), looped over with `for`-`in`.
+/// Zero-copy typed views of `ConvertibleFromBytes` types (`read(viewing:count:)`), looped over with `for`-`in`.
 func zeroCopyWorkloads() -> [Workload] {
     [
         Workload(name: "Zero-copy: for-in Span<InlineArray<4, UInt8>>", unit: 4, allCores: false) { span in
             var reader = BytesReader(span)
-            let addresses = try! reader.read(InlineArray<4, UInt8>.self, count: span.byteCount / 4)
+            let addresses = try! reader.read(viewing: InlineArray<4, UInt8>.self, count: span.byteCount / 4)
             var sum: UInt32 = 0
             for address in addresses {
                 sum &+= bitCast(address, to: UInt32.self)
@@ -72,7 +72,7 @@ func zeroCopyWorkloads() -> [Workload] {
         },
         Workload(name: "Zero-copy: for-in Span<RawBytes> → IPv4Address", unit: 4, allCores: false) { span in
             var reader = BytesReader(span)
-            let addresses = try! reader.read(IPv4Address.RawBytes.self, count: span.byteCount / 4)
+            let addresses = try! reader.read(viewing: IPv4Address.RawBytes.self, count: span.byteCount / 4)
             var sum: UInt32 = 0
             for rawBytes in addresses {
                 sum &+= IPv4Address(rawBytes: rawBytes).memoryOrderValue
@@ -81,7 +81,7 @@ func zeroCopyWorkloads() -> [Workload] {
         },
         Workload(name: "Zero-copy: for-in Span<UInt32> (aligned)", unit: 4, allCores: false) { span in
             var reader = BytesReader(span)
-            let words = try! reader.read(UInt32.self, count: span.byteCount / 4)
+            let words = try! reader.read(viewing: UInt32.self, count: span.byteCount / 4)
             var sum: UInt32 = 0
             for word in words {
                 sum &+= word
@@ -90,7 +90,7 @@ func zeroCopyWorkloads() -> [Workload] {
         },
         Workload(name: "Zero-copy: for-in Span<InlineArray<6, UInt8>> (MAC bytes)", unit: 6, allCores: false) { span in
             var reader = BytesReader(span)
-            let addresses = try! reader.read(InlineArray<6, UInt8>.self, count: span.byteCount / 6)
+            let addresses = try! reader.read(viewing: InlineArray<6, UInt8>.self, count: span.byteCount / 6)
             var sum: UInt64 = 0
             for address in addresses {
                 sum &+= MACAddress(rawBytes: address).memoryOrderValue
@@ -99,7 +99,7 @@ func zeroCopyWorkloads() -> [Workload] {
         },
         Workload(name: "Zero-copy: for-in Span<InlineArray<16, UInt8>> (IPv6 bytes)", unit: 16, allCores: false) { span in
             var reader = BytesReader(span)
-            let addresses = try! reader.read(InlineArray<16, UInt8>.self, count: span.byteCount / 16)
+            let addresses = try! reader.read(viewing: InlineArray<16, UInt8>.self, count: span.byteCount / 16)
             var sum: UInt64 = 0
             for address in addresses {
                 sum &+= fold(bitCast(address, to: UInt128.self))

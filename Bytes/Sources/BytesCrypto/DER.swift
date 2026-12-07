@@ -6,14 +6,13 @@ internal import BytesBase64
 // text around DER, for keys and certificates alike.
 
 public extension GenericBytesReader where Mode == ByteAligned {
-    /// Reads one DER element, which must have tag `tag`, and returns its contents.
+    /// Reads one DER element, which must have tag `tag`, and returns its contents: a primitive element's value.
     ///
     /// ```swift
-    /// var signature = AlignedBytesReader(der)
-    /// var values = AlignedBytesReader(try signature.readASN1Contents(.sequence))
+    /// let identifier = try algorithm.readASN1Contents(.objectIdentifier)
     /// ```
     ///
-    /// A reader over the contents reads the element's children, at offsets from the contents' start.
+    /// For a constructed element's children, ``readASN1(_:)`` returns a reader over the contents.
     ///
     /// - Parameter tag: The expected tag.
     /// - Returns: The element's contents, borrowing the reader's memory.
@@ -36,9 +35,8 @@ extension GenericBytesReader where Mode == ByteAligned {
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func readASN1UnsignedInteger() throws(BytesError) -> RawSpan {
-        let element = try readASN1Element(.integer)
-        try X509Layout.checkInteger(span, element)
-        let contents = span.extracting(element.contents)
+        let contents = try readASN1Contents(.integer)
+        try X509Layout.checkInteger(contents)
         let first = contents.byteOffsetLoad(0) // `checkInteger` requires a byte.
         guard first & 0x80 == 0 else { throw .invalidValue }
         return first == 0 ? contents.extracting(droppingFirst: 1) : contents
@@ -49,7 +47,7 @@ extension GenericBytesReader where Mode == ByteAligned {
     /// - Throws: ``BytesError/invalidValue`` for a negative, non-minimal, or larger value, and what
     ///   ``readASN1Element(_:)`` throws.
     mutating func readASN1SmallInteger() throws(BytesError) -> Int {
-        let value = try X509Layout.smallInteger(span, readASN1Element(.integer))
+        let value = try X509Layout.smallInteger(readASN1Contents(.integer))
         guard value >= 0 else { throw .invalidValue }
         return value
     }
@@ -61,83 +59,115 @@ extension GenericBytesReader where Mode == ByteAligned {
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func readASN1BitString(_ tag: ASN1Tag = .bitString) throws(BytesError) -> RawSpan {
-        let element = try readASN1Element(tag)
-        return try span.extracting(X509Layout.bitString(span, element, allowingUnusedBits: false))
-    }
-
-    /// Throws unless every element has been read.
-    ///
-    /// - Throws: ``BytesError/trailingData`` if bytes remain.
-    func expectASN1End() throws(BytesError) {
-        guard isAtEnd else { throw .trailingData }
+        try X509Layout.readBitString(&self, tag, allowingUnusedBits: false)
     }
 }
 
-/// Writes DER: what keys and signatures encode (a hundred bytes or so, so into an array).
-struct DERWriter {
-    var bytes: [UInt8] = []
+/// Parses `der`, which must be one element tagged `tag` and nothing after it, with `body` reading all its contents.
+///
+/// - Throws: What ``Bytes/GenericBytesReader/readASN1(_:_:)`` throws; ``BytesError/trailingData`` if bytes follow
+///   the element.
+func parseDER<R: ~Copyable>(
+    _ der: RawSpan, _ tag: ASN1Tag, _ body: (inout AlignedBytesReader) throws(BytesError) -> R
+) throws(BytesError) -> R {
+    var reader = AlignedBytesReader(der)
+    let result = try reader.readASN1(tag, body)
+    try reader.expectEnd()
+    return result
+}
 
-    /// Appends an element with `contents`.
-    mutating func append(_ tag: ASN1Tag, contents: RawSpan) {
-        appendHeader(tag, length: contents.byteCount)
-        for index in 0..<contents.byteCount {
-            bytes.append(contents.byteOffsetLoad(index))
+// MARK: - Writing
+
+/// DER for what keys and signatures encode (a few hundred bytes), written into one array: an element's length comes
+/// before its contents, so a constructed element whose size isn't computed first is written in place after a
+/// reserved length and moved down once its size is known (`write(sectionPrefixedBy: .der)`); elements whose size is
+/// known write it first. Secrets go only into elements whose lengths are computed first, so no copy of one is left
+/// behind by a move.
+enum DERWriter {
+    /// The DER `body` writes, into an array of at most `maximumByteCount` bytes.
+    ///
+    /// - Parameters:
+    ///   - maximumByteCount: A bound on what `body` writes, counting ``headerBound`` for each element whose length
+    ///     isn't computed first (its reserved length).
+    ///   - body: Writes the elements.
+    /// - Precondition: `body` fits in `maximumByteCount` bytes.
+    static func encode(maximumByteCount: Int, _ body: (inout AlignedBytesWriter) throws(BytesError) -> Void) -> [UInt8] {
+        do throws(BytesError) {
+            return try [UInt8](alignedByteCapacity: maximumByteCount, writing: body)
+        } catch {
+            preconditionFailure("DER longer than its bound: \(error)")
         }
     }
 
-    /// Appends a constructed element whose children `body` writes.
-    mutating func append(_ tag: ASN1Tag, _ body: (inout DERWriter) -> Void) {
-        var children = DERWriter()
-        body(&children)
-        let contents = children.bytes
-        append(tag, contents: contents.span.bytes)
+    /// The most an element's identifier and length take: 6 bytes.
+    static var headerBound: Int { 1 &+ DERLength().maximumByteCount }
+
+    /// The size of an element with `count` bytes of contents: identifier, length, contents.
+    static func elementByteCount(contents count: Int) -> Int {
+        // Lengths here are far below 4 GiB.
+        1 &+ DERLength().byteCount(of: UInt64(count))! &+ count
+    }
+}
+
+extension GenericBytesWriter where Mode == ByteAligned {
+    /// Writes an element's identifier and length, for contents whose size is known.
+    mutating func writeASN1Header(_ tag: ASN1Tag, length: Int) throws(BytesError) {
+        try write(tag.rawValue)
+        try write(UInt64(length), as: .der)
     }
 
-    /// Appends an object identifier.
-    mutating func append(_ identifier: ASN1ObjectIdentifier) {
-        append(.objectIdentifier, contents: identifier.contents)
+    /// Writes an element with `contents`.
+    mutating func writeASN1(_ tag: ASN1Tag, contents: RawSpan) throws(BytesError) {
+        try write(tag.rawValue)
+        try write(contents, prefixedBy: .der)
     }
 
-    /// Appends a non-negative `INTEGER` from its big-endian magnitude (leading zeros dropped, one added before a high
+    /// Writes a constructed element whose children `body` writes, in place after a reserved length (moved down
+    /// once their size is known).
+    mutating func writeASN1(_ tag: ASN1Tag, _ body: (inout Self) throws(BytesError) -> Void) throws(BytesError) {
+        try write(tag.rawValue)
+        try write(sectionPrefixedBy: .der, body)
+    }
+
+    /// Writes an object identifier.
+    mutating func writeASN1(_ identifier: ASN1ObjectIdentifier) throws(BytesError) {
+        try writeASN1(.objectIdentifier, contents: identifier.contents)
+    }
+
+    /// Writes a non-negative `INTEGER` from its big-endian magnitude (leading zeros dropped, one added before a high
     /// bit, as DER's shortest form requires).
-    mutating func appendUnsignedInteger(_ magnitude: RawSpan) {
+    mutating func writeASN1UnsignedInteger(_ magnitude: RawSpan) throws(BytesError) {
+        let significant = DERWriter.significantBytes(magnitude)
+        let pad = significant.byteCount == 0 || significant.byteOffsetLoad(0) & 0x80 != 0
+        try writeASN1Header(.integer, length: significant.byteCount &+ (pad ? 1 : 0))
+        if pad { try write(0 as UInt8) }
+        try write(significant)
+    }
+
+    /// Writes a `BIT STRING` of whole bytes.
+    mutating func writeASN1BitString(_ contents: RawSpan, tag: ASN1Tag = .bitString) throws(BytesError) {
+        try writeASN1Header(tag, length: contents.byteCount &+ 1)
+        try write(0 as UInt8) // No unused bits.
+        try write(contents)
+    }
+}
+
+extension DERWriter {
+    /// `magnitude` without its leading zero bytes.
+    @_lifetime(copy magnitude)
+    static func significantBytes(_ magnitude: RawSpan) -> RawSpan {
         var start = 0
         while start < magnitude.byteCount, magnitude.byteOffsetLoad(start) == 0 {
             start &+= 1
         }
-        let significant = magnitude.extracting(droppingFirst: start)
+        return magnitude.extracting(droppingFirst: start)
+    }
+
+    /// The size of the `INTEGER` ``Bytes/GenericBytesWriter/writeASN1UnsignedInteger(_:)`` writes for `magnitude`.
+    static func unsignedIntegerByteCount(_ magnitude: RawSpan) -> Int {
+        let significant = significantBytes(magnitude)
         let pad = significant.byteCount == 0 || significant.byteOffsetLoad(0) & 0x80 != 0
-        appendHeader(.integer, length: significant.byteCount &+ (pad ? 1 : 0))
-        if pad { bytes.append(0) }
-        for index in 0..<significant.byteCount {
-            bytes.append(significant.byteOffsetLoad(index))
-        }
-    }
-
-    /// Appends a `BIT STRING` of whole bytes.
-    mutating func appendBitString(_ contents: RawSpan, tag: ASN1Tag = .bitString) {
-        appendHeader(tag, length: contents.byteCount &+ 1)
-        bytes.append(0) // No unused bits.
-        for index in 0..<contents.byteCount {
-            bytes.append(contents.byteOffsetLoad(index))
-        }
-    }
-
-    /// The identifier and the length in its shortest form.
-    mutating func appendHeader(_ tag: ASN1Tag, length: Int) {
-        bytes.append(tag.rawValue)
-        guard length >= 0x80 else {
-            bytes.append(UInt8(length))
-            return
-        }
-        var lengthByteCount = 1
-        while length >> (8 &* lengthByteCount) != 0 {
-            lengthByteCount &+= 1
-        }
-        bytes.append(0x80 | UInt8(lengthByteCount))
-        for index in (0..<lengthByteCount).reversed() {
-            bytes.append(UInt8(truncatingIfNeeded: length >> (8 &* index)))
-        }
+        return elementByteCount(contents: significant.byteCount &+ (pad ? 1 : 0))
     }
 }
 

@@ -119,7 +119,7 @@ enum SixBit {
         var reader = AlignedBytesReader(text)
         var invalid = SIMD16<UInt8>()
         do throws(BytesError) {
-            let blocks = try reader.read(InlineArray<64, UInt8>.self, count: count &>> 6)
+            let blocks = try reader.read(viewing: InlineArray<64, UInt8>.self, count: count &>> 6)
             invalid = try writer.write(InlineArray<48, UInt8>.self, count: blocks.count, filling: { output in
                 switch alphabet {
                 case .binHex: decodeBinHexBlocks(blocks, into: &output)

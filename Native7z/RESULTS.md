@@ -188,6 +188,24 @@ its samples spread 17). The SDK row's mallocs (about 1.6 an item) are Disk's or 
 here: NativeZip's `zip -ry` row of the same tree has about as many (10 K); not attributed yet (`Tools/allocations
 --history`).
 
+## The parsing plan (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `pr-1206-before` → `parsing-1206-after`)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B2: the signature header as a `@BinaryRecord` (its start-header CRC
+over `bytes(since:)`), `number()` as one leading-ones count plus one `read(UInt64.self, byteCount:)` inlined into its
+callers (34 out-of-line calls → 0), coder flags and 7zAES properties as `@BitFields`, names through
+`read(utf16TerminatedBy:)` borrowed from the header instead of a `[UInt16]` per name, `SevenZipArchive.hasMagic`.
+Differential tests against the old parsers (`HeaderParserDifferentialTests`).
+
+| Row | Instructions | Mallocs |
+|---|---:|---:|
+| Open-1000files | 7.64 M → 3.64 M (−52.4%) | 1,090 → 45 |
+| Open-4000files | 29 M → 14 M (−51.7%) | 4,090 → 45 |
+| Extract-sdk-shaped | 9.76 G → 9.94 G (+1.9%) | 2,947 → 2,964 |
+
+Opening no longer allocates per entry (a name's array was the one per file). The extraction rows moved −0.1% to
++0.6% in instructions and up to +5 mallocs, except the SDK-shaped row's +1.9% (not traced: its extraction is mostly
+Disk's and the codecs', which changed in the same plan). Times weren't compared across runs.
+
 ## Open
 
 - Times on an idle machine, and Archive Utility on the same archives.

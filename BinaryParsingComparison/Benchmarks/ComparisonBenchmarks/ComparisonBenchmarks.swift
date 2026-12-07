@@ -140,6 +140,12 @@ let benchmarks: @Sendable () -> Void = {
             try blackHole(Integers.sum32ParserSpan(integers.span.bytes))
         }
     }, setup: prepareIntegers)
+    Benchmark("UInt32 big-endian, into an array: Bytes (read(_:_:count:))", closure: { benchmark in
+        let integers = integersFixture.value
+        for _ in benchmark.scaledIterations {
+            try blackHole(Integers.array32Bytes(integers.span.bytes))
+        }
+    }, setup: prepareIntegers)
     Benchmark("UInt32 big-endian, into an array: Bytes (forEach)", closure: { benchmark in
         let integers = integersFixture.value
         for _ in benchmark.scaledIterations {

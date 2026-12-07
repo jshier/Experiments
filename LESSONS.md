@@ -16,7 +16,12 @@ Where to look:
   partial specialization" (a generic parameter left free unspecializes the rest), "A benchmark pass on the M3 Ultra…"
   (`@export(implementation)` against `@inlinable`, default CMO, LTO, a stale inlined body in debug test builds). Why
   another library's reads don't inline (non-inlinable error constants, `@usableFromInline` generics, counted append
-  loops): "Bytes against swift-binary-parsing `main`…".
+  loops): "Bytes against swift-binary-parsing `main`…"; sub-spans that lose their constant length, filling arrays in
+  place, clamps in shared inner loops, recording macro snapshots: "Bytes after the comparison…". Typed-throws protocol
+  requirements that aren't devirtualized, restoring a replaced cursor: "The parsing plan's phase A…"; when a library
+  helper loses to a client's loop, a variable `SIMD16` index, a resilient Foundation type stored on a hot path:
+  "The parsing plan's phase B…"; a branchless path beating a loop on varying lengths, what an inline fast path costs
+  the paths before it, bounds for a read at an offset: "Bytes API additions…".
 - Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization"; a borrow
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
@@ -2039,7 +2044,9 @@ every finding's disposition: `Writeups/Perf-Pass-Plan-2026-12-05.md`.
   precondition passed with the fix reverted: `#expect(processExitsWith: .signal(SIGTRAP))`.
 - **SwiftPM's debug builds didn't recompile a test file after an `@inline(always)` body in Bytes changed**: the test
   ran the old body inlined, passed with the fix reverted, and crashed with it in. Touch the test files after changing an
-  inlined body, before believing a before/after test result.
+  inlined body, before believing a before/after test result. Again on 2026-12-06 with an `@export(implementation)
+  @inline(__always)` body (`ifComplete`) under the Swift Build backend (`manifest.pif` in the scratch directory),
+  which also prints no "Compiling" lines, so a log can't tell you whether the client was rebuilt.
 - A corrupt Zstandard block wrote past its 128 KiB maximum until the output ended (a 37-byte frame filled 4 MiB, and
   `Decompressor` grew its buffer to its limit for it): bound each block by the maximum plus the wild copies' overrun,
   and report reaching that bound as corrupt. A content size the input can't expand to is input that ended (a cut
@@ -2198,7 +2205,147 @@ NativeAEA/RESULTS.md, 2026-12-05 (later still). Every `decmpfs` codec is in Byte
 - **Odd widths**: an 8-byte load at the value's start (or ending at its end, near the buffer's end) and a shift
   replaces a byte fold (4,461 K → 2,886 K instructions for 24-bit), but the run-time choice of position keeps the
   loop scalar; a literal width's overlapping loads inside the value (Bytes' `Byte3`) have no branch and vectorize.
-- **Bytes lacks an in-place bulk read into an array**: the patched `Array(parsing:count:)` is 5× faster than Bytes'
-  `forEach` and append (14 µs against 76 µs). Candidate API.
+- **Bytes lacked an in-place bulk read into an array**: the patched `Array(parsing:count:)` was 5× faster than Bytes'
+  `forEach` and append (14 µs against 76 µs). Added the same day (`read(_:_:count:)`, `readArray`): the next section.
 - **Reserving from an untrusted count**: `reserveCapacity(count)` before reading crashed on a claim of 2^53 elements
   (a 14-byte input) and reserved 4 TB on 2^40. Cap reservations at what the input can hold (AGENTS.md's hostile sizes).
+
+## Bytes after the comparison: sub-spans, arrays in place, review fixes (2026-12-06)
+
+`Bytes/Benchmarks/RESULTS.md` and `BinaryParsingComparison/RESULTS.md` (2026-12-06, later), `COMPARISON.md` ("What
+Bytes changed").
+
+- **`RawSpan.extracting(unchecked:)` loses a constant length**: it computes the count as `upper − lower` with an
+  overflow check behind the range's `lower <= upper` precondition, and after it LLVM didn't fold a 46-byte section's
+  field checks against 46. Building the sub-span from `withUnsafeBytes`' base address plus an offset the caller
+  already proved (`RawSpan(_unsafeBytes:)`, then `_overrideLifetime(_:copying: span)`) cut fixed-size records 28% and
+  prefixed sections 24%. Check a sub-span helper by whether the reads after it still compare against the length.
+- **`Array.append(addingCapacity:)` and `Array(capacity:initializingWith:)` aren't inlined**: their closure, and any
+  element closure inside it, become indirect calls. Cheap integers still win (in place, 127 K against 2,365 K
+  instructions for 196,608 `UInt32`s), but 9–56 ELF headers through a closure were 20% slower in time than
+  `reserveCapacity` and `append`. `append(addingCapacity:)` reserves exactly: a `reserveCapacity` before it cost
+  20% more for 8 values.
+- **A closure called from two sites isn't inlined**: `readArray` with an append path and an in-place path calls the
+  element closure from both, and lost 12% to a written-out loop on 56 headers (10,131 against 9,013 instructions).
+  A generic helper taking a closure stays one call site, or loses to the hand loop.
+- **A clamp inside a shared inner loop costs every caller whose limit isn't constant**: `max(0, …)` in `_forEach`
+  added 8.6–8.9% to `for`-`in` over 3-, 5-, 6-, and 7-byte values (through `nextSpan`, whose limit is variable). Clamp
+  where the untrusted value enters (once per chunk in `nextSpan`), and document the inner function's precondition.
+- **A negative count reaching an unchecked loop is a memory-safety bug**, not just a wrong result: `nextSpan(maxCount:
+  -1)` moved the cursor before the span and the unchecked loads read there. Audit every `Int` parameter that becomes a
+  loop bound or an offset for its negative case.
+- **Macros must keep the read contract too**: a generated `write(to:)` that throws mid-record left a partial record,
+  and a generated `init(parsing:)` that validated after reading consumed the bytes. Generate a position save and a
+  `rewind(to:)` in a `do throws(BytesError)` around anything that can throw after the first write or read.
+- **Macro arguments differ between the compiler and the test harness**: `0...11` reaches a macro as a
+  `SequenceExprSyntax` from the compiler and as an `InfixOperatorExprSyntax` in `assertMacro`; handle both, or a check
+  passes in tests and does nothing in builds (or the reverse).
+- **Re-recording MacroTesting snapshots**: the environment variable isn't honored; set `record: .failed` in the
+  suite's `.macros(…)` trait, run, and put `.missing` back.
+- **A test touching the kernel's provenance can fail in an agent's shell** while the tracking probe says untracked
+  (NativeZipArchive's `restoresALinksAttributes`): check the same entry's ordinary attributes before suspecting the
+  parser.
+
+## The parsing plan's phase A: protocol requirements, restored cursors, conformers (2026-12-06)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`; numbers in `Bytes/Benchmarks/RESULTS.md` (the parsing additions).
+
+- **Swift 6.4.4 doesn't devirtualize a `throws(E)` protocol requirement**, even on a concrete type in fully
+  specialized code: `reader.read(.quic)` and `.leb128()` called `IntegerEncoding.decode` through the witness table
+  (`witness_method` and `try_apply` survive in the optimized SIL; a `blr` per integer in the loop), 2.2× the
+  instructions of a hand-written loop. A non-throwing requirement on the same protocol (`byteCount(of:)`) was
+  devirtualized and inlined; the same typed-throws requirement on a protocol local to the client wasn't either (so
+  it's typed throws, not the module boundary; Swift 6.0.3 devirtualized it: report 29 in `~/Scratch/swift-bugs/`). The
+  requirement now returns its failure in the result (a byte count of 0: incomplete, negative: invalid) and the
+  generic reads throw: LEB128 2.01 M → 1.35 M instructions, QUIC 831 K → 500 K (a hand loop: 382 K). Probe:
+  `~/Scratch/bytes-bench-1206.noindex/probe`. Don't put a typed-throws requirement on a hot path; check a new
+  protocol's generic users with `Tools/loops` (`+calls`, `blr`), because `Tools/calls` lists an indirect call as
+  "(indirect)", not under a witness's name, and an agent's "no witness calls" check missed it.
+- **A read that hands `&self` to code it doesn't control must restore the whole cursor on a throw**, not its
+  offsets: the closure or a hand-written `init(parsing:)` can replace the cursor (`r = try r.readSection(…)`), and
+  the old offsets written into a shorter span broke the invariant unchecked loads rely on (the review read 8 bytes
+  past an array). Save `span` and `bitOrder` with the position and rebuild (`_restore`); `rewind(to:)` is safe
+  (it preconditions), the offset stores weren't.
+- **A public protocol's conformer is untrusted input to memory safety**: check a returned byte count against what
+  remains (one unsigned compare: `UInt(n &- 1) < UInt(remaining)`) and precondition a prefix width against the
+  reservation; a conformer's bug then traps instead of reading or writing past the span (+5% instructions on the
+  LEB128 rows).
+- One 8-byte big-endian load shifted by the length code (branch-free) decoded QUIC varints in 10% more instructions
+  than a four-way switch on the length: try the branchy form before assuming branch-free is cheaper.
+
+## The parsing plan's phase B: clients on the new API, and what each move cost (2026-12-06)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`; numbers in each client's RESULTS.md (`parsing-1206-after` against
+`pr-1206-before`). Five agents in four layers (BytesCrypto and MQTT; BytesCompression; Disk with NativeMacEncodings,
+and HTTPBytes with SocketStream; NativeZip, and NativeAEA with Native7z), each replaced parser checked against a copy
+of the old one kept in its tests (cuts at every byte, mutations, walkers at many block sizes).
+
+- **A library helper isn't automatically cheaper than a hand-tuned client loop: measure each adoption.** Kept by hand
+  after measuring: HPACK/QPACK prefix integers (Bytes' LEB128 decode, identical results over 200 K inputs: 41.8 → 49.8
+  instructions at 2 bytes, 49–70 → 94.8 at 3–5, through the out-of-line longer path), HTTPBytes' scalar token test (a
+  two-word map, 11 instructions a byte in `tokenEndNearEnd` against `ASCIISet.contains`'s 19, 12 after the fix below),
+  and the two-member `matching` chains (MQTT's crossover rule: a set wins from about three members). Mixed: chunk sizes
+  through `read(_:asciiHexDigitsUpTo: 8)` cost 117 instructions at 1–6 digits (85–201 before) but 334 at 8, where the
+  second read throws.
+- **Indexing a `SIMD16` by a variable shifts a 128-bit value** (16 instructions for `ASCIISet.contains`): reinterpret
+  the vector as `SIMD2<UInt64>`, bind `.x`/`.y` to locals, and select the word with `byte & 8 != 0 ? high : low`
+  (9 instructions, no branch). A dynamic subscript on the `SIMD2` went through the stack instead; the select on two
+  locals became one `csel`.
+- **A Foundation value type stored in a struct on a hot path costs hundreds of instructions a call**: `Calendar` is
+  resilient, so a struct holding `Calendar?` sized its frame and found its fields at run time on every call (more than
+  the 115-instruction DOS date conversion itself). Box it in a `final class` stored by reference. For scale:
+  `Calendar.date(from:)` costs 4,500–6,500 instructions, `TimeZone.secondsFromGMT(for:)` about 2,300; NativeZip now
+  converts DOS times by days-from-civil minus an offset cached for the stretch between transitions, shrunk 26 hours at
+  each end (the largest offset difference, so a wall time there has exactly one reading), and asks `Calendar` only
+  for out-of-range fields and times near a transition. It also fixed DOS years read in a non-Gregorian
+  `Calendar.current` (Buddhist 2024 is 1481 CE).
+- **`@BinaryRecord` on a `package` struct needs `package import Bytes`** in that module: its generated conformance
+  members are `package` (a witness must be as visible as the type's conformance) and name Bytes' types. Under
+  `internal import Bytes` it fails to compile; the macro can't generate narrower witnesses.
+- **The macros' generic members (`init(parsing:)`, `write(to:)` over any cursor mode) were `@inlinable`** in public
+  types, so every client linked unspecialized copies (38 indirect calls in one record's unused `write<A>`). They are
+  now `@export(implementation)` in public types and stay `@inlinable` in `package` ones (swiftlang/swift#90225).
+- **A test branch that only runs in an untracked process can be wrong for months**: NativeZip's link-attribute test
+  expected `com.apple.provenance` restored, which Disk has deliberately never done; terminals are provenance-tracked,
+  so only agents (untracked) took that branch and failed it. Run such tests with `Tools/untracked` after changing what
+  they check.
+- **A typed-throws closure literal passed to a generic untyped-throws parameter** still crashes Swift 6.4.4 for a
+  `Void` result (IRGen at `-Onone`, `SILCloner` at `-O`): report 25 in `~/Scratch/swift-bugs` (also 6.0.3 and 6.5-dev),
+  related to swiftlang/swift#92312. AGENTS.md's typed-throws rule already forbids the shape; NativeAEA hit it through a
+  helper and moved to a generic typed-throws one.
+- An adversarial review of BytesCompression's move onto `InputCarry` (30,007 mutated, split, and trickled inputs old
+  against new, 25 LZMA2 chunk sequences against liblzma) found nothing; the review that found defects was the
+  smaller-scoped one on cursor restoration (phase A). Reviews pay most where an invariant is implicit.
+
+## Bytes API additions: digits, a third exit, positioned reads (2026-12-06)
+
+`Writeups/Bytes-API-Additions-2026-12-06.md`; numbers in `Bytes/Benchmarks/RESULTS.md` and the clients' RESULTS.md
+(same date).
+
+- **A branchless word path can beat a loop with fewer instructions, when lengths vary.** `Int(asciiDigits:)` for 1–8
+  digits as one word (overlapping loads, SWAR check and combine) runs 8% more instructions than an inlined digit loop
+  over fields of 1–5 digits, and takes two thirds of its time: the loop's exit mispredicts as the length changes. A
+  probe that timed one length per run found the loop ahead at short lengths, because the predictor learned the exit.
+  Benchmark parsers of variable-length fields on mixed lengths. The same holds at 9–16 digits with two words (the
+  leading digits shifted to the top of a load at the start, the last 8 from a load at the end, both checks ORed into
+  one branch): 2.9× the inlined loop's speed.
+- **An inline fast path costs the paths before it a little, even when never taken.** LEB128's 2-byte case inlined:
+  46 → 22 instructions per 2-byte value, but +2–3 per 1-byte value at every call site (MQTT's 1-byte-only rows
+  +0.4–1.1%): a third return merging with the 1-byte one and the call's result costs moves where they meet. Two
+  different forms of the new path (one `UInt16` load, two byte loads) gave identical counts, so look at the merge, not
+  the path. Measure the common case with the new path disabled (`if false &&`) in the same build, not against an
+  older baseline that other changes also moved.
+- **Gate a two-load fast path per load, not on the whole.** Requiring 16 bytes before even the first 8-byte load sent
+  every input with 8–15 bytes left down the byte loop, which the one-word path had covered.
+- **Bounds for a fixed-size read at an arbitrary offset take two compares**: `byteCount >= size && offset <=
+  byteCount - size`. Each single-compare form has a hole: `UInt(offset) <= UInt(byteCount - size)` passes every
+  offset when the span is shorter than `size`; `UInt(offset) + size <= byteCount` wraps for −1. `size` is usually a
+  constant, so the first compare folds.
+- **An incremental build kept a deliberately broken inlined body after the source was fixed**: a test run of Bytes'
+  suite failed on a bound restored minutes earlier, because only the library's file had changed back (the test file,
+  where the generic body is inlined, wasn't recompiled). Touch the test files after reverting a deliberate break, as
+  after any change to inlinable code (as in "A benchmark pass on the M3 Ultra…").
+- **Before adding a protocol for one consumer, count the calls.** The wished-for `MagicNumbered` (for the macro's
+  generated `hasMagic`) had one client with three static calls; it would have meant the macro's conformance lists,
+  snapshot re-records, and a witness nothing dispatches through. A clamped `RawSpan.bytes(from:)` served the same
+  calls and the non-record `hasMagic`s too.

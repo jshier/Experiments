@@ -1,4 +1,6 @@
-import Bytes
+// `ExtendedAttributeBlob`'s reading API throws `BytesError`.
+public import Bytes
+import BytesMacros
 import Darwin
 
 // User and group lookups for ACL qualifiers: an explicit submodule.
@@ -195,6 +197,8 @@ struct AttributeList {
 /// var attributes = ExtendedAttributeBlob()
 /// attributes.append(name: "com.apple.FinderInfo", value: finderInfo.span.bytes)
 /// try planner.addExtendedAttributes(attributes.bytes.span.bytes, to: token)
+///
+/// try ExtendedAttributeBlob.forEach(in: blob) { (name, value) throws(BytesError) in … }
 /// ```
 public struct ExtendedAttributeBlob: Sendable {
     /// The encoded attributes.
@@ -209,6 +213,69 @@ public struct ExtendedAttributeBlob: Sendable {
         bytes.append(contentsOf: name.utf8)
         bytes.append(0)
         bytes.append(copying: value)
+    }
+
+    /// Calls `body` with each attribute's name and value, in order.
+    ///
+    /// - Parameter body: Called with the name's bytes (without its NUL) and the value's.
+    /// - Throws: What `body` throws (``bytes`` is always well formed).
+    @inlinable
+    public func forEach(_ body: (_ name: RawSpan, _ value: RawSpan) throws(BytesError) -> Void) throws(BytesError) {
+        try Self.forEach(in: bytes.span.bytes, body)
+    }
+
+    /// Whether an attribute is named `name`.
+    @inlinable
+    public func contains(name: String) -> Bool {
+        Self.contains(name: name, in: bytes.span.bytes)
+    }
+
+    /// Calls `body` with each attribute of `blob`, an `XAT` blob (an archive's, or ``bytes``), in order.
+    ///
+    /// ```swift
+    /// try ExtendedAttributeBlob.forEach(in: blob) { (name, value) throws(BytesError) in
+    ///     if name.bytesEqual(("com.apple.ResourceFork" as StaticString).bytes) { … }
+    /// }
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - blob: The attributes.
+    ///   - body: Called with each name's bytes (without its NUL) and the value's.
+    /// - Throws: ``BytesError/insufficientData`` for an attribute that isn't all there or a name with no NUL;
+    ///   ``BytesError/invalidValue`` for a size under 4; ``BytesError/trailingData`` for 1–3 bytes after the last;
+    ///   what `body` throws. The attributes before the one that fails have been passed to `body`.
+    @inlinable
+    public static func forEach(in blob: RawSpan, _ body: (_ name: RawSpan, _ value: RawSpan) throws(BytesError) -> Void) throws(BytesError) {
+        var reader = AlignedBytesReader(blob)
+        try reader.forEachRecord(prefixedBy: Byte4.self, .littleEndian, includingPrefix: true) { entry throws(BytesError) in
+            let name = try entry.read(bytesTerminatedBy: 0)
+            try body(name, entry.readRemainingBytes())
+        }
+        try reader.expectEnd()
+    }
+
+    /// Whether `blob`, an `XAT` blob, has an attribute named `name` before anything malformed.
+    ///
+    /// - Parameters:
+    ///   - name: The attribute's name.
+    ///   - blob: The attributes.
+    /// - Returns: `true` if an attribute before any malformed one is named `name`.
+    @inlinable
+    public static func contains(name: String, in blob: RawSpan) -> Bool {
+        var name = name
+        return name.withUTF8 { utf8 in
+            // Unsafe: the name's UTF-8 as a span. Safe: `withUTF8`'s buffer, valid inside this closure, which the
+            // span (used only in it) doesn't outlive.
+            let target = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(utf8))
+            var found = false
+            // The walk stops at a match (a thrown `.mismatch`) or at what's malformed: either way, `found` says.
+            try? forEach(in: blob) { candidate, _ throws(BytesError) in
+                guard candidate.bytesEqual(target) else { return }
+                found = true
+                throw .mismatch
+            }
+            return found
+        }
     }
 }
 
@@ -259,11 +326,10 @@ public struct AccessControlListBlob: Sendable {
                 unsafe uuid_unparse_upper(qualifier.assumingMemoryBound(to: UInt8.self), &uuidText)
                 // Unsafe: frees the qualifier. Safe: `acl_get_qualifier`'s copy, freed once, not used after.
                 unsafe acl_free(qualifier)
-                result.append(UInt32(22 + 36), as: Byte4.self, .littleEndian)
-                result.append(tag == ACL_EXTENDED_ALLOW ? 0x41 : 0x44)
-                result.append(flags, as: Byte8.self, .littleEndian)
-                result.append(UInt64(mask), as: Byte8.self, .littleEndian)
-                result.append(0x49) // "I": a UUID
+                let fixed = AccessControlEntryFields(type: tag == ACL_EXTENDED_ALLOW ? .allow : .deny, flags: flags, permissions: UInt64(mask), qualifierType: .uuid)
+                result.append(UInt32(4 + AccessControlEntryFields.byteCount + 36), as: Byte4.self, .littleEndian)
+                // Can't throw: room for exactly the record.
+                try? result.append(alignedByteCapacity: AccessControlEntryFields.byteCount) { writer throws(BytesError) in try writer.write(fixed) }
                 result.append(contentsOf: uuidText.prefix(36).map { UInt8(bitPattern: $0) })
             }
             return result
@@ -273,6 +339,32 @@ public struct AccessControlListBlob: Sendable {
     }
 }
 
+/// An ACL blob entry's fixed fields, after its 32-bit size (which counts itself, these 18 bytes, and the qualifier
+/// after them, the rest of the entry).
+@BinaryRecord(.littleEndian)
+struct AccessControlEntryFields {
+    /// Allow or deny.
+    enum Kind: UInt8 {
+        case allow = 0x41 // "A"
+        case deny = 0x44 // "D"
+    }
+
+    /// How the qualifier names who the entry is for.
+    enum QualifierKind: UInt8 {
+        case userName = 0x55 // "U"
+        case groupName = 0x47 // "G"
+        case uuid = 0x49 // "I"
+        case sid = 0x53 // "S"
+    }
+
+    @Field(Byte.self) var type: Kind
+    /// `acl_flag_t` bits.
+    @Field(Byte8.self) var flags: UInt64
+    /// `acl_perm_t` bits.
+    @Field(Byte8.self) var permissions: UInt64
+    @Field(Byte.self) var qualifierType: QualifierKind
+}
+
 enum EntryAttributes {
     static let quarantine = "com.apple.quarantine"
 
@@ -280,52 +372,48 @@ enum EntryAttributes {
     /// decompress the file first (its data stays; `UF_COMPRESSED` goes), as AppleDouble from a ZIP, cpio, or tar
     /// carries for a file with a resource fork.
     static func setsResourceFork(_ blob: RawSpan) -> Bool {
-        var reader = AlignedBytesReader(blob)
-        while !reader.isAtEnd {
-            guard let entry = try? reader.read(bytesPrefixedBy: Byte4.self, .littleEndian, includingPrefix: true) else { return false }
-            var fields = AlignedBytesReader(entry)
-            guard let name = try? fields.read(bytesTerminatedBy: 0) else { return false }
-            if name.bytesEqual(resourceForkName.span.bytes) { return true }
-        }
-        return false
+        ExtendedAttributeBlob.contains(name: Decmpfs.resourceFork, in: blob)
     }
-
-    private static let resourceForkName = Array(Decmpfs.resourceFork.utf8)
 
     /// Sets every attribute of an `XAT` blob on an open file, but one with an empty name (bsdtar passes over them too),
     /// and the archive's own quarantine when the extraction sets one: the extraction's wins (the archive's could say a
     /// user approved it).
     static func applyExtendedAttributes(_ descriptor: Int32, _ blob: RawSpan, path: PathRef, skippingQuarantine: Bool) throws(DiskError) {
         var reader = AlignedBytesReader(blob)
-        while !reader.isAtEnd {
-            guard let entry = try? reader.read(bytesPrefixedBy: Byte4.self, .littleEndian, includingPrefix: true) else {
-                throw .invalidMetadata("extended attribute size, \(path.string)")
+        // What stopped the walk when it wasn't an entry's size: a name with no NUL, or `fsetxattr`'s error.
+        var failure: DiskError?
+        do throws(BytesError) {
+            try reader.forEachRecord(prefixedBy: Byte4.self, .littleEndian, includingPrefix: true) { record throws(BytesError) in
+                // The name runs to a NUL inside the entry, the value is the rest.
+                let entry = record.readRemainingBytes()
+                var fields = AlignedBytesReader(entry)
+                guard let nameCount = try? fields.read(bytesTerminatedBy: 0).byteCount else {
+                    failure = .invalidMetadata("extended attribute name, \(path.string)")
+                    throw .invalidValue
+                }
+                if nameCount == 0 { return }
+                // The entry's bytes, used within the call.
+                let result: Int32 = entry.withUnsafeBytes { bytes in
+                    // The entry holds at least the name's NUL, so it has an address.
+                    guard let name = bytes.baseAddress else { return -2 }
+                    // Unsafe: the name's bytes, compared. Safe: `nameCount` bytes before the NUL, within the entry.
+                    if skippingQuarantine, unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(quarantine.utf8) { return 0 }
+                    // Unsafe: a pointer past the NUL. Safe: the NUL is at `nameCount < bytes.count`, so this is within
+                    // the entry or one past its end (then the value is empty, and nothing is read).
+                    let value = unsafe name + nameCount + 1
+                    // Unsafe: the name as a C string and the value's bytes to `fsetxattr`. Safe: the name ends at the
+                    // NUL found above; the value is the `bytes.count - nameCount - 1` bytes after it, the rest of the
+                    // entry; both valid inside this closure, read only during the call.
+                    return unsafe Sys.fsetxattr(descriptor, name.assumingMemoryBound(to: CChar.self), value, bytes.count - nameCount - 1, 0) == 0 ? 0 : errno
+                }
+                guard result != 0 else { return }
+                failure = result == -2 ? .invalidMetadata("extended attribute name, \(path.string)") : .system("setxattr", path: path, code: result)
+                throw .invalidValue
             }
-            // The name runs to a NUL inside the entry, the value is the rest.
-            var fields = AlignedBytesReader(entry)
-            let nameCount: Int
-            do throws(BytesError) {
-                nameCount = try fields.read(bytesTerminatedBy: 0).byteCount
-            } catch {
-                throw .invalidMetadata("extended attribute name, \(path.string)")
-            }
-            if nameCount == 0 { continue }
-            // The entry's bytes, used within the call.
-            let result: Int32 = entry.withUnsafeBytes { bytes in
-                // The entry holds at least the name's NUL, so it has an address.
-                guard let name = bytes.baseAddress else { return -2 }
-                // Unsafe: the name's bytes, compared. Safe: `nameCount` bytes before the NUL, within the entry.
-                if skippingQuarantine, unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(quarantine.utf8) { return 0 }
-                // Unsafe: a pointer past the NUL. Safe: the NUL is at `nameCount < bytes.count`, so this is within the
-                // entry or one past its end (then the value is empty, and nothing is read).
-                let value = unsafe name + nameCount + 1
-                // Unsafe: the name as a C string and the value's bytes to `fsetxattr`. Safe: the name ends at the NUL
-                // found above; the value is the `bytes.count - nameCount - 1` bytes after it, the rest of the entry;
-                // both valid inside this closure, read only during the call.
-                return unsafe Sys.fsetxattr(descriptor, name.assumingMemoryBound(to: CChar.self), value, bytes.count - nameCount - 1, 0) == 0 ? 0 : errno
-            }
-            if result == -2 { throw .invalidMetadata("extended attribute name, \(path.string)") }
-            if result != 0 { throw .system("setxattr", path: path, code: result) }
+            // 1–3 bytes after the last entry: too few for a size.
+            try reader.expectEnd()
+        } catch {
+            throw failure ?? .invalidMetadata("extended attribute size, \(path.string)")
         }
     }
 
@@ -334,14 +422,19 @@ enum EntryAttributes {
     /// (`U` user name, `G` group name, `I` UUID, `S` SID), and the qualifier. The `acl_*` functions allocate: only
     /// entries with an ACL get here.
     static func applyAccessControlList(_ descriptor: Int32, _ blob: RawSpan, path: PathRef) throws(DiskError) {
-        // The first pass counts the entries, checking each one's size: at least the 22 bytes of its fixed fields.
+        // The first pass counts the entries, checking each one's size and fixed fields (their type and qualifier type
+        // known), so the second, which makes the ACL, doesn't fail on the blob's shape.
         var count = 0
-        var entries = LittleEndianBytesReader(blob)
-        while !entries.isAtEnd {
-            guard let entry = try? entries.read(bytesPrefixedBy: Byte4.self, includingPrefix: true), entry.byteCount >= 18 else {
-                throw .invalidMetadata("ACL entry size, \(path.string)")
+        var entries = AlignedBytesReader(blob)
+        do throws(BytesError) {
+            try entries.forEachRecord(prefixedBy: Byte4.self, .littleEndian, includingPrefix: true) { entry throws(BytesError) in
+                _ = try entry.read(AccessControlEntryFields.self)
+                count += 1
             }
-            count += 1
+            try entries.expectEnd()
+        } catch {
+            // A kind outside the record's enums is `invalidValue`; anything else is the entries' sizes.
+            throw .invalidMetadata("ACL entry \(error == .invalidValue ? "type" : "size"), \(path.string)")
         }
         // Unsafe: `acl_init` returns a pointer to a new ACL. Safe: checked for `nil` next; owned here, and freed
         // exactly once, by the `defer` below, on every way out.
@@ -351,15 +444,12 @@ enum EntryAttributes {
         // Unsafe: frees the ACL. Safe: the one made above (or where `acl_create_entry` moved it: it updates
         // `acl`), freed once, after the last use of it and of its entries.
         defer { unsafe acl_free(UnsafeMutableRawPointer(acl)) }
-        entries = LittleEndianBytesReader(blob)
+        entries = AlignedBytesReader(blob)
         while !entries.isAtEnd {
-            // The first pass checked every entry's size, so these reads don't fail.
-            guard var fields = try? entries.read(sectionPrefixedBy: Byte4.self, includingPrefix: true) else {
-                throw .invalidMetadata("ACL entry size, \(path.string)")
-            }
-            guard let type = try? fields.read(UInt8.self), let flags = try? fields.read(UInt64.self),
-                  let permissions = try? fields.read(UInt64.self), let qualifierType = try? fields.read(UInt8.self)
-            else { throw .invalidMetadata("ACL, \(path.string)") }
+            // The first pass checked every entry, so these reads don't fail.
+            guard var fields = try? entries.read(sectionPrefixedBy: Byte4.self, .littleEndian, includingPrefix: true),
+                  let fixed = try? fields.read(AccessControlEntryFields.self)
+            else { throw .invalidMetadata("ACL entry, \(path.string)") }
             let qualifier = fields.readRemainingBytes()
 
             var uuid: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -370,15 +460,15 @@ enum EntryAttributes {
                     // Unsafe: the UUID's raw bytes as `UInt8`s. Safe: `uuid_t` is 16 `UInt8`s (so not `nil`),
                     // exclusively borrowed inside `withUnsafeMutableBytes`, which each call below returns within.
                     let bytes = unsafe raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    switch qualifierType {
+                    switch fixed.qualifierType {
                     // Unsafe (the next two): `name`, its `strlen`, and the UUID's bytes to
                     // `mbr_identifier_to_uuid`. Safe: `name` is NUL-terminated (above), read for that length;
                     // the call writes the 16 bytes of a UUID at `bytes`.
-                    case 0x55: return unsafe mbr_identifier_to_uuid(ID_TYPE_USERNAME, name, strlen(name), bytes) // "U"
-                    case 0x47: return unsafe mbr_identifier_to_uuid(ID_TYPE_GROUPNAME, name, strlen(name), bytes) // "G"
+                    case .userName: return unsafe mbr_identifier_to_uuid(ID_TYPE_USERNAME, name, strlen(name), bytes)
+                    case .groupName: return unsafe mbr_identifier_to_uuid(ID_TYPE_GROUPNAME, name, strlen(name), bytes)
                     // Unsafe: `name` and the UUID's bytes to `uuid_parse`. Safe: NUL-terminated; it writes 16 bytes.
-                    case 0x49: return unsafe uuid_parse(name, bytes) == 0 ? 0 : EINVAL // "I"
-                    case 0x53: // "S"
+                    case .uuid: return unsafe uuid_parse(name, bytes) == 0 ? 0 : EINVAL
+                    case .sid:
                         var sid = nt_sid_t()
                         // Unsafe: `name` and a pointer to `sid` to `mbr_string_to_sid`. Safe: NUL-terminated; it
                         // fills one `nt_sid_t`, a local.
@@ -386,7 +476,6 @@ enum EntryAttributes {
                         // Unsafe: a pointer to `sid` and the UUID's bytes to `mbr_sid_to_uuid`. Safe: it reads the
                         // local `nt_sid_t` just filled and writes the 16 bytes of a UUID.
                         return parsed == 0 ? unsafe mbr_sid_to_uuid(&sid, bytes) : parsed
-                    default: return EINVAL
                     }
                 }
             }
@@ -396,12 +485,7 @@ enum EntryAttributes {
             // live ACL (the call may move it, and updates `acl`); `entry`, when it succeeds, is an entry of it,
             // valid while the ACL lives (to the end of this closure), and used only in this iteration.
             guard unsafe acl_create_entry(&acl, &entry) == 0, let entry = unsafe entry else { throw .system("acl_create_entry", path: path, code: errno) }
-            let tag: acl_tag_t
-            switch type {
-            case 0x41: tag = ACL_EXTENDED_ALLOW // "A"
-            case 0x44: tag = ACL_EXTENDED_DENY // "D"
-            default: throw .invalidMetadata("ACL entry type \(type), \(path.string)")
-            }
+            let tag = fixed.type == .allow ? ACL_EXTENDED_ALLOW : ACL_EXTENDED_DENY
             // Unsafe (both): `entry` to `acl_set_tag_type` and, with a pointer to `uuid`, to `acl_set_qualifier`.
             // Safe: an entry of the live ACL; the qualifier call copies the 16 bytes of the local `uuid`.
             guard unsafe acl_set_tag_type(entry, tag) == 0, unsafe acl_set_qualifier(entry, &uuid) == 0 else {
@@ -413,7 +497,7 @@ enum EntryAttributes {
             guard unsafe acl_get_permset(entry, &permissionSet) == 0, let permissionSet = unsafe permissionSet else { throw .system("acl_get_permset", path: path, code: errno) }
             // Unsafe: `acl_clear_perms` on the set. Safe: the live entry's permission set, just fetched.
             unsafe acl_clear_perms(permissionSet)
-            var bits = permissions
+            var bits = fixed.permissions
             while bits != 0 {
                 let bit = bits & (~bits &+ 1)
                 bits &= bits - 1
@@ -434,7 +518,7 @@ enum EntryAttributes {
             }
             // Unsafe: `acl_clear_flags_np` on the set. Safe: the live entry's flag set, just fetched.
             unsafe acl_clear_flags_np(flagSet)
-            bits = flags
+            bits = fixed.flags
             while bits != 0 {
                 let bit = bits & (~bits &+ 1)
                 bits &= bits - 1

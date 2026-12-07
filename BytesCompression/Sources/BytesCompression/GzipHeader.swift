@@ -108,31 +108,25 @@ public struct GzipHeader: Hashable, Sendable {
     ///   don't start a gzip member (`1F 8B 08`); ``BytesError/unsupported`` for reserved flags (RFC 1952: they may mean
     ///   a field a later version adds); ``BytesError/checksumMismatch`` for a header CRC that doesn't match.
     public static func parse(_ bytes: RawSpan) throws(BytesError) -> (header: GzipHeader, byteCount: Int) {
-        var reader = AlignedBytesReader(bytes)
-        let magic = try reader.read(byteCount: 3)
-        guard magic.load(fromByteOffset: 0, as: UInt8.self) == 0x1F, magic.load(fromByteOffset: 1, as: UInt8.self) == 0x8B,
-              magic.load(fromByteOffset: 2, as: UInt8.self) == 8 else { throw .invalidValue }
-        let flags = try Byte(reader.read(UInt8.self))
-        guard flags.isZero(GzipFlags.reserved) else { throw .unsupported }
-        let time = try reader.read(Byte4.self, .littleEndian)
-        _ = try reader.read(UInt8.self) // XFL: the encoder's, not kept.
-        let system = try reader.read(UInt8.self)
-        var header = GzipHeader(modificationTime: time, operatingSystem: system, isText: flags[GzipFlags.text])
-        if flags[GzipFlags.extra] {
-            let length = try Int(reader.read(Byte2.self, .littleEndian))
-            header.extraField = try Array(copying: reader.read(byteCount: length))
+        var reader = LittleEndianBytesReader(bytes)
+        let start = reader.position
+        // The fixed fields, as the streaming decoder reads them (XFL, the encoder's, isn't kept).
+        guard let fixed = try GzipFixedHeader.readIfComplete(&reader) else { throw .insufficientData }
+        var header = GzipHeader(modificationTime: fixed.modificationTime, operatingSystem: fixed.operatingSystem, isText: fixed.isText)
+        if fixed.hasExtraField {
+            header.extraField = try Array(copying: reader.read(bytesPrefixedBy: Byte2.self))
         }
-        for isName in [true, false] where flags[isName ? GzipFlags.name : GzipFlags.comment] {
-            let rest = reader.remainingBytes
-            guard let zero = rest.firstByteOffset(where: { $0.matching(0) }) else { throw .insufficientData }
-            let field = try Array(copying: reader.read(byteCount: zero))
-            _ = try reader.read(UInt8.self) // The zero.
-            if isName { header.name = field } else { header.comment = field }
+        if fixed.hasName {
+            header.name = try Array(copying: reader.read(bytesTerminatedBy: 0))
         }
-        if flags[GzipFlags.headerCRC] {
+        if fixed.hasComment {
+            header.comment = try Array(copying: reader.read(bytesTerminatedBy: 0))
+        }
+        if fixed.hasHeaderCRC {
             header.hasHeaderCRC = true
-            let crc = CRC32.checksum(bytes.extracting(0..<reader.byteOffset))
-            guard try reader.read(Byte2.self, .littleEndian) == UInt16(truncatingIfNeeded: crc) else { throw .checksumMismatch }
+            // The low 16 bits of the CRC-32 of everything before it: compared by hand (it isn't the whole CRC).
+            let crc = CRC32.checksum(reader.bytes(since: start))
+            guard try reader.read(UInt16.self) == UInt16(truncatingIfNeeded: crc) else { throw .checksumMismatch }
         }
         return (header, reader.byteOffset)
     }

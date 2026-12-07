@@ -189,11 +189,7 @@ extension BZip2Stream {
                         break decoding
                     }
                 } else {
-                    for index in 0..<min(count &- start, 3) {
-                        let expected = UInt8(truncatingIfNeeded: 0x42_5A_68 &>> (16 &- index &* 8))
-                        guard unsafe input.load(fromByteOffset: start &+ index, as: UInt8.self) == expected else { throw .invalidValue }
-                    }
-                    guard count &- start >= 4 else {
+                    guard try unsafe startsStreamIfComplete(input, count: count, at: start) else {
                         status = .needsInput
                         break decoding
                     }

@@ -213,14 +213,18 @@ enum CpioWalker {
             // Stream positions from `start - carry` to `end` are at `p - start` in the buffer.
             while true {
                 if inHeader {
+                    // The rest of this chunk from `position`. newc aligns to offsets in the stream, whose start is at
+                    // `-position` in it.
+                    var reader = AlignedBytesReader(pool.bytes(buffer, at: position - start, count: end - position))
+                    let streamStart = -position
                     // newc's headers start on a multiple of 4 (after its data's padding), odc's anywhere.
-                    let headerStart = padded ? (position + 3) & ~3 : position
-                    let available = end - headerStart
-                    if available <= 0 {
+                    if padded, (try? reader.skip(toMultipleOf: 4, relativeTo: streamStart)) == nil {
                         // Only padding is left here: carried, with what follows it.
                         carry = end - position
                         break
                     }
+                    let headerStart = position + reader.byteOffset
+                    let available = end - headerStart
                     if available < 6 {
                         carry = end - position
                         break
@@ -240,7 +244,17 @@ enum CpioWalker {
                     let isLink = type == .symbolicLink
                     if isLink, header.fileSize > Int(PATH_MAX) { throw .invalidArchive("a cpio link target of \(header.fileSize) bytes") }
                     let nameEnd = size + header.nameSize
-                    let dataOffset = header.isNewc ? (headerStart + nameEnd + 3) & ~3 - headerStart : nameEnd
+                    var dataOffset = nameEnd
+                    if header.isNewc {
+                        // The name padded so that the data starts on a multiple of 4 in the stream.
+                        let headerOffset = reader.byteOffset
+                        guard (try? reader.skip(byteCount: nameEnd)) != nil, (try? reader.skip(toMultipleOf: 4, relativeTo: streamStart)) != nil else {
+                            // (Under the carry's limit: a name and a link target are at most `PATH_MAX` bytes each.)
+                            carry = end - position
+                            break
+                        }
+                        dataOffset = reader.byteOffset - headerOffset
+                    }
                     let count = dataOffset + (isLink ? header.fileSize : 0)
                     if available < count {
                         guard count <= maximumHeaderAndName else { throw .invalidArchive("a cpio header of \(count) bytes") }
@@ -323,7 +337,7 @@ enum CpioWalker {
                 if let gathered = appleDouble {
                     // Its attributes and ACL for the entry it belongs to, wherever that came (before, or after).
                     appleDouble = nil
-                    if let parsed = AppleDouble(gathered.bytes, skippingQuarantine: true, keepsResourceFork: true), !parsed.isEmpty {
+                    if let parsed = AppleDouble(gathered.bytes.span.bytes, skippingQuarantine: true, keepsResourceFork: true), !parsed.isEmpty {
                         let attributes = parsed.attributes.bytes, accessControlList = parsed.accessControlList
                         try sink.attachments(
                             attributes: attributes.span.bytes, accessControlList: accessControlList.span.bytes, toPath: gathered.target.span.bytes

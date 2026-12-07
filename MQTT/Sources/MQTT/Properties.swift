@@ -47,7 +47,7 @@ public enum MQTTProperty: ~Escapable {
     @_lifetime(copy reader)
     @_lifetime(reader: copy reader)
     static func read(from reader: inout BigEndianBytesReader, checked: Bool) throws(BytesError) -> MQTTProperty {
-        let identifier = try reader.read(LEB128.self, maxByteCount: 4, requiringMinimal: checked)
+        let identifier = try reader.read(.mqttVariableByteInteger(requiringMinimal: checked))
         return try read(identifier, from: &reader, checked: checked)
     }
 
@@ -71,7 +71,7 @@ public enum MQTTProperty: ~Escapable {
         case 0x08: try .responseTopic(reader.readMQTTText(checked: checked))
         case 0x09: try .correlationData(reader.read(bytesPrefixedBy: Byte2.self))
         case 0x0B:
-            try .subscriptionIdentifier(UInt32(reader.read(LEB128.self, maxByteCount: 4, requiringMinimal: checked)))
+            try .subscriptionIdentifier(UInt32(reader.read(.mqttVariableByteInteger(requiringMinimal: checked))))
         case 0x11: try .sessionExpiryInterval(reader.read(UInt32.self))
         case 0x12: try .assignedClientIdentifier(reader.readMQTTText(checked: checked))
         case 0x13: try .serverKeepAlive(reader.read(UInt16.self))
@@ -173,8 +173,8 @@ extension BigEndianBytesWriter {
     /// Values aren't checked here; the list is, when viewed.
     ///
     /// - Parameter property: The property.
-    /// - Throws: `BytesError.invalidValue` if a string or binary value is longer than 65,535 bytes;
-    ///   `BytesError.insufficientCapacity` if there's no room.
+    /// - Throws: `BytesError.invalidValue` if a string or binary value is longer than 65,535 bytes, or a
+    ///   Subscription Identifier above 268,435,455; `BytesError.insufficientCapacity` if there's no room.
     @inlinable
     @_lifetime(self: copy self)
     public mutating func write(_ property: borrowing MQTTProperty) throws(BytesError) {
@@ -185,8 +185,8 @@ extension BigEndianBytesWriter {
         case let .responseTopic(value): try writeProperty(0x08, string: value)
         case let .correlationData(value): try writeProperty(0x09, binary: value)
         case let .subscriptionIdentifier(value):
-            try write(UInt64(0x0B), as: LEB128.self)
-            try write(UInt64(value), as: LEB128.self)
+            try write(UInt64(0x0B), as: .mqttVariableByteInteger)
+            try write(UInt64(value), as: .mqttVariableByteInteger)
         case let .sessionExpiryInterval(value): try writeProperty(0x11, four: value)
         case let .assignedClientIdentifier(value): try writeProperty(0x12, string: value)
         case let .serverKeepAlive(value): try writeProperty(0x13, two: value)
@@ -392,7 +392,7 @@ public struct MQTTProperties: ~Escapable {
     @_lifetime(reader: copy reader)
     static func readList(_ reader: inout BigEndianBytesReader) throws(MQTTError) -> RawSpan {
         do throws(BytesError) {
-            return try reader.read(bytesPrefixedBy: LEB128.self, maxByteCount: 4, requiringMinimal: true)
+            return try reader.read(bytesPrefixedBy: .mqttVariableByteInteger)
         } catch {
             throw .malformed("property length")
         }
@@ -433,10 +433,11 @@ public extension BigEndianBytesWriter {
     /// Writes a property list: its length, then the properties.
     ///
     /// - Parameter properties: The list.
-    /// - Throws: `BytesError.insufficientCapacity` if there's no room.
+    /// - Throws: `BytesError.invalidValue` if it's longer than a Variable Byte Integer can describe
+    ///   (268,435,455 bytes); `BytesError.insufficientCapacity` if there's no room.
     @inlinable
     @_lifetime(self: copy self)
     mutating func write(_ properties: borrowing MQTTProperties) throws(BytesError) {
-        try write(properties.bytes, prefixedBy: LEB128.self)
+        try write(properties.bytes, prefixedBy: .mqttVariableByteInteger)
     }
 }

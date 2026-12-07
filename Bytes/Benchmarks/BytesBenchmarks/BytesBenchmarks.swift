@@ -54,6 +54,7 @@ let benchmarks: @Sendable () -> Void = {
     registerBuildersAndSectionsBenchmarks()
     registerASCIIBenchmarks()
     registerScanBenchmarks()
+    registerParsingAdditionsBenchmarks()
     registerTypedCursorBenchmarks()
     registerCoreAdditionsBenchmarks()
     registerAsyncBenchmarks()

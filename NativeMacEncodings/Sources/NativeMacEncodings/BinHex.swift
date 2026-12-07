@@ -1,4 +1,5 @@
 import Bytes
+import BytesMacros
 
 /// BinHex 4.0 (`.hqx`): a banner line, `(This file must be converted with BinHex 4.0)`, then text between two colons in
 /// a 64-character alphabet (line breaks and spaces anywhere), 6 bits a character. The bytes are run-length encoded
@@ -12,36 +13,15 @@ import Bytes
 enum BinHex {
     /// The banner, as Apple's `binhex` and unar look for it (case and spacing exact; anywhere in the file: both found
     /// it after 100 KB of mail headers).
-    static let banner = "(This file must be converted with BinHex"
+    static let banner: StaticString = "(This file must be converted with BinHex"
 
     /// Where the encoded text starts: after the `:` that follows the banner.
     ///
     /// - Returns: The offset of the first character after that colon, or `nil` if there's no banner or no colon.
     static func textStart(in input: RawSpan) -> Int? {
-        guard let banner = firstOffset(of: banner, in: input) else { return nil }
+        guard let found = input.firstByteOffset(of: banner.bytes) else { return nil }
         // The banner's line ends; the text starts at the next line beginning with ":" (after blank lines, if any).
-        var offset = banner &+ Self.banner.utf8.count
-        while offset < input.byteCount {
-            let byte = input.load(fromByteOffset: offset, as: UInt8.self)
-            if byte == 0x3A { return offset &+ 1 }
-            offset &+= 1
-        }
-        return nil
-    }
-
-    /// The offset of `text`'s first occurrence in `input`.
-    static func firstOffset(of text: String, in input: RawSpan) -> Int? {
-        let pattern = Array(text.utf8)
-        let first = pattern[0]
-        var start = 0
-        while start &+ pattern.count <= input.byteCount {
-            guard let found = input.extracting(droppingFirst: start).firstByteOffset(where: { $0.matching(first) }) else { return nil }
-            let candidate = start &+ found
-            guard candidate &+ pattern.count <= input.byteCount else { return nil }
-            if input.extracting(candidate..<(candidate &+ pattern.count)).bytesEqual(pattern.span.bytes) { return candidate }
-            start = candidate &+ 1
-        }
-        return nil
+        return input.firstByteOffset(where: { $0.matching(0x3A) }, from: found &+ banner.utf8CodeUnitCount).map { $0 &+ 1 }
     }
 
     /// A decoded header.
@@ -50,6 +30,18 @@ enum BinHex {
         var finderInfo: FinderInfo
         var dataLength: Int
         var resourceLength: Int
+    }
+
+    /// The header's fields after the name, before its CRC-16 (which covers them, the name, and its length).
+    @BinaryRecord(.bigEndian)
+    struct Fields {
+        /// The format's version, 0; not checked.
+        @Field(Byte.self) var version: UInt8
+        @Field(Byte4.self) var type: FourCharacterCode
+        @Field(Byte4.self) var creator: FourCharacterCode
+        @Field(Byte2.self) var flags: UInt16
+        @Field(Byte4.self) var dataLength: Int
+        @Field(Byte4.self) var resourceLength: Int
     }
 }
 
@@ -248,11 +240,10 @@ struct BinHexStream: ~Copyable {
 /// piece at a time (its CRC kept as it goes), its CRC, the resource fork, its CRC.
 struct BinHexDecoder: ~Copyable {
     private var stream: BinHexStream
-    private let crc = CRC16()
     let header: BinHex.Header
     /// Data fork bytes not yet read.
     private(set) var dataRemaining: Int
-    private var dataCRC: UInt16 = 0
+    private var dataCRC = CRC16()
 
     /// Reads and checks the header.
     ///
@@ -276,32 +267,34 @@ struct BinHexDecoder: ~Copyable {
         try bytes.withOutputRawSpan(overwritingFrom: 1) { output throws(MacEncodingError) in
             guard try stream.read(into: &output, count: rest) == rest else { throw .truncated("BinHex header") }
         }
-        let span = bytes.span.bytes
-        let checked = 1 + nameLength + 19
-        let expected = UInt16(span.load(fromByteOffset: checked, as: UInt8.self)) << 8 | UInt16(span.load(fromByteOffset: checked + 1, as: UInt8.self))
-        let actual = CRC16.checksum(span.extracting(0..<checked))
-        guard expected == actual else { throw .checksumMismatch("BinHex header", expected: expected, actual: actual) }
-        // After the name: version, type, creator, flags, data and resource lengths.
-        var fields = AlignedBytesReader(span.extracting((1 + nameLength + 1)..<checked))
-        var finderInfo = FinderInfo()
-        let dataLength: UInt32, resourceLength: UInt32
+        // The name's length, the name, the fields; the CRC of all three after them.
+        var reader = AlignedBytesReader(bytes.span.bytes)
+        let start = reader.position
+        let fields: BinHex.Fields, expected: UInt16
         do throws(BytesError) {
-            for index in 0..<8 {
-                finderInfo.bytes[index] = try fields.read(UInt8.self)
-            }
-            finderInfo.flags = try fields.read(Byte2.self, .bigEndian) & FinderInfo.keptFlags
-            dataLength = try fields.read(Byte4.self, .bigEndian)
-            resourceLength = try fields.read(Byte4.self, .bigEndian)
+            try reader.skip(byteCount: 1 + nameLength)
+            fields = try reader.read(BinHex.Fields.self)
+            expected = try reader.peek(Byte2.self, .bigEndian)
         } catch {
-            // 18 bytes read from 18: can't happen.
+            // 1 + 63 + 19 + 2 bytes, read from as many: can't happen.
             throw .invalid("BinHex header")
         }
+        // The CRC follows the bytes it covers: checked where it starts.
+        guard (try? reader.expectChecksum(CRC16.self, since: start, equals: expected)) != nil else {
+            throw .checksumMismatch("BinHex header", expected: expected, actual: CRC16.checksum(reader.bytes(since: start)))
+        }
+        var finderInfo = FinderInfo()
+        finderInfo.type = fields.type
+        finderInfo.creator = fields.creator
+        finderInfo.flags = fields.flags & FinderInfo.keptFlags
         // A claim is believed only as far as the text can expand: a 0x90 run turns 3 bytes (4 characters) into 255.
-        guard Int(dataLength) + Int(resourceLength) <= stream.mostRemaining else { throw .truncated("BinHex data (the forks it claims can't fit in what's left)") }
+        guard fields.dataLength + fields.resourceLength <= stream.mostRemaining else {
+            throw .truncated("BinHex data (the forks it claims can't fit in what's left)")
+        }
         header = BinHex.Header(
-            name: Array(bytes[1..<(1 + nameLength)]), finderInfo: finderInfo, dataLength: Int(dataLength), resourceLength: Int(resourceLength)
+            name: Array(bytes[1..<(1 + nameLength)]), finderInfo: finderInfo, dataLength: fields.dataLength, resourceLength: fields.resourceLength
         )
-        dataRemaining = Int(dataLength)
+        dataRemaining = fields.dataLength
         self.stream = stream
     }
 
@@ -315,7 +308,7 @@ struct BinHexDecoder: ~Copyable {
         let start = output.byteCount
         let read = try stream.read(into: &output, count: wanted)
         guard read == wanted else { throw .truncated("BinHex data fork") }
-        dataCRC = crc.update(dataCRC, output.bytes.extracting(start..<(start + read)))
+        dataCRC.update(output.bytes.extracting(start..<(start + read)))
         dataRemaining -= read
         return read
     }
@@ -324,7 +317,7 @@ struct BinHexDecoder: ~Copyable {
     mutating func finishData() throws(MacEncodingError) {
         precondition(dataRemaining == 0, "the data fork isn't read")
         let expected = try readCRC("data fork")
-        guard expected == dataCRC else { throw .checksumMismatch("BinHex data fork", expected: expected, actual: dataCRC) }
+        guard expected == dataCRC.value else { throw .checksumMismatch("BinHex data fork", expected: expected, actual: dataCRC.value) }
     }
 
     /// After the data fork's CRC: the resource fork, its CRC checked.
@@ -338,18 +331,16 @@ struct BinHexDecoder: ~Copyable {
         // Grown as it's decoded: the length is a claim (a reserve from it is capped).
         fork.reserveCapacity(min(length, 1 << 20))
         var remaining = length
-        var resourceCRC: UInt16 = 0
         while remaining > 0 {
             let piece = min(remaining, 1 << 20)
-            let start = fork.count
             let read = try fork.append(writingUpTo: piece) { output throws(MacEncodingError) -> Int in
                 try stream.read(into: &output, count: piece)
             }
             guard read == piece else { throw .truncated("BinHex resource fork") }
-            resourceCRC = crc.update(resourceCRC, fork.span.bytes.extracting(start..<fork.count))
             remaining -= read
         }
         let expected = try readCRC("resource fork")
+        let resourceCRC = CRC16.checksum(fork.span.bytes)
         guard expected == resourceCRC else { throw .checksumMismatch("BinHex resource fork", expected: expected, actual: resourceCRC) }
         return fork
     }

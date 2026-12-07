@@ -875,3 +875,44 @@ coding-then-chunking pipeline and `HTTPBodyDecoder`.
   chunked bodies +5–6%); nothing else moved more than 3%. HTTPBytes' lead over llhttp grew by as much.
 - **This pass's Bytes and BytesCompression** (`before` → `after`): no HTTPBytes row moved more than 2% (only
   NIOHPACK's decode, −3.9%, not ours). Bytes' bounds fixes and `@export(implementation)` left HTTPBytes' code as it was.
+
+## 2026-12-06: the parsing plan (baselines `pr-1206-before` → `parsing-1206-after`, M3 Ultra, Swift 6.4.4)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B4: QUIC varints from Bytes (`QUICVariableLengthInteger` deleted),
+HTTP/2 and HTTP/3 framing through `ifComplete` then `readSectionIfComplete(byteCount:)` (240,000 differential cases
+against the old parsers, no mismatch), `firstByteOffset(where:from:)` at 14 scan sites, the token and URI classes as
+`ASCIISet`s (the six-way `matching` chains: `authorityForm`'s loops 17 → 11 instructions, `isRegisteredName` 25 →
+11), chunk sizes through `read(_:asciiHexDigitsUpTo:)` and `write(_:asciiHexDigits:)`, `HTTPToken.decimal` through
+`Int(asciiDigits:)`. Instructions, our rows that moved more than 1% (no allocation row moved):
+
+| Rows | Change |
+|---|---|
+| HTTP/1 request heads (1,000 × 20 fields, every size) | −2.7% to −3.3%; with known names −2.1% to −2.5% |
+| HTTP/1 request heads, top-1k (3,533 requests) | −2.3%; with known names 12.0 M → 11.0 M (−8.3%) |
+| HTTP/1 response heads (383 and 2,054 responses) | −1.5% to −2.2% |
+| Field values: Host | 1,246 K → 1,146 K (−8.0%) |
+| Field values: Accept, Content-Type, Accept-Language, Cache-Control, Accept-Encoding | −2.0% to −3.7% |
+| Field values: ETag | +1.1% |
+| Chunked bodies (1 MB in 4 KB / 64 KB chunks) | +1.6% / −1.5% |
+
+Kept by hand after measuring (`../LESSONS.md`, the phase B section): HPACK/QPACK prefix integers (Bytes' LEB128:
+41.8 → 49.8 instructions at 2 bytes, 49–70 → 94.8 at 3–5), the scalar token test (`isTokenCharacter`'s two-word map,
+11 instructions a byte in `tokenEndNearEnd` against `ASCIISet.contains`'s 12 after its fix, 19 before), the
+two-member `matching` chains, and HeadScanner's `firstMatch` (not timed on an idle machine yet). Chunk sizes per size
+line: 85–201 → 117 instructions at 1–6 digits, 327 → 205 at 15, 197 → 334 at 8 (the second read throws; chunks of
+256 MiB and up).
+
+## 2026-12-06: Bytes API additions (baselines `parsing-1206-after` → `api-additions-1206`, `api-firstmatch-{a,b}`, M3 Ultra, Swift 6.4.4)
+
+- **Chunk sizes**: one `read(_:asciiHexDigitsUpTo: 15)` (Bytes reads up to 16 digits with two loads now); a 16th
+  digit is left unread and fails the line at the extensions' `;` check. Chunked bodies −3.2% instructions (4 KB
+  chunks), −1.5% (64 KB); Bytes' own row of 20,000 sizes, 1,787 K → 1,185 K (`../Bytes/Benchmarks/RESULTS.md`).
+- **`HTTPCharacters.outside`** is Bytes' `ByteLanes.notMatching(_:)` now (the same code): token, URI, structured-field
+  token, and registered-name scans.
+- **`firstMatch`** removed: `targetEnd` calls Bytes' `firstByteOffset(where:from:)`. On the 12 request-head rows, the
+  same instructions (the tiny-request row +0.3%): heads take `targetScan`, which shares its loaded block with the line
+  scan and stays; `targetEnd` is the resumed path's. Times between the two runs differed by a uniform ~10% (the first
+  ran beside test builds): drift, not a result.
+- **Content-Length** (`HTTPToken.decimal`) gets `Int(asciiDigits:)`'s inline word path: Bytes' 1–5-digit row is two
+  thirds of a loop's time. The head rows don't parse Content-Length; field-value rows unchanged.
+- Every other row within ±1.5% in instructions (183 compared).

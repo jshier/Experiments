@@ -123,22 +123,6 @@ func blockMask(_ bytes: RawSpan, at block: Int, _ test: (ByteLanes) -> ByteMatch
     return bytes.byteBlock(at: block, padding: 0).mask(test)
 }
 
-/// The offset of the first byte at or after `start` that passes `test`, scanning 64-byte block masks, or
-/// `bytes.byteCount` if there's none before the end. `start` must be less than `bytes.byteCount`.
-@inlinable @inline(__always)
-func firstMatch(_ bytes: RawSpan, from start: Int, _ test: (ByteLanes) -> ByteMatches) -> Int {
-    let count = bytes.byteCount
-    var block = start & ~63
-    var bits = blockMask(bytes, at: block, test) &>> UInt64(start & 63)
-    while bits == 0 {
-        block &+= 64
-        if block >= count { return count }
-        bits = blockMask(bytes, at: block, test)
-        if bits != 0 { return Swift.min(block &+ bits.trailingZeroBitCount, count) }
-    }
-    return Swift.min(start &+ bits.trailingZeroBitCount, count)
-}
-
 /// The offset of the first byte at or after `start` that isn't a token character, or `bytes.byteCount` if there's none
 /// before the end: 16-byte nibble masks (a name's end is usually in the first), the last one overlapping the end.
 @inlinable @inline(always)
@@ -175,9 +159,11 @@ func tokenEndNearEnd(_ bytes: RawSpan, from start: Int) -> Int {
     return position
 }
 
-/// Whether `byte` is a token character (`tchar`, RFC 9110 §5.6.2), from a 128-bit map: for scalar paths.
+/// Whether `byte` is a token character (`HTTPCharacters.token`, RFC 9110 §5.6.2), from a 128-bit map: for scalar
+/// paths. The set's own `contains(_:)` takes 12 instructions a byte in `tokenEndNearEnd`'s loop against 11 for this
+/// (2026-12-06; 19 before its word select); the tests check the two agree.
 @inlinable @inline(__always)
-func isTokenCharacter(_ byte: UInt8) -> Bool {
+package func isTokenCharacter(_ byte: UInt8) -> Bool {
     // Bit b of the pair is set when byte b is a tchar: `!#$%&'*+-.` and digits below 64; letters, `^_\``, `|`, `~`.
     let word: UInt64 = byte < 64 ? 0x03FF_6CFA_0000_0000 : byte < 128 ? 0x57FF_FFFF_C7FF_FFFE : 0
     return (word &>> UInt64(byte & 63)) & 1 != 0
@@ -242,10 +228,8 @@ func exactFieldLine(_ whole: RawSpan, at start: Int, checked: Int, mark: Int, al
     }
     // The value's stop, from where an earlier call left off (whitespace before the value isn't a stop, so the scan can
     // start at the colon).
-    guard scanFrom < count,
-          let stopOffset = bytes.extracting(droppingFirst: scanFrom).firstByteOffset(where: HTTPCharacters.fieldValueStop)
+    guard scanFrom < count, let stop = bytes.firstByteOffset(where: HTTPCharacters.fieldValueStop, from: scanFrom)
     else { return .needsMore(checked: Swift.max(scanFrom, count), mark: colon) }
-    let stop = scanFrom &+ stopOffset
     guard let next = try lineEnd(bytes, at: stop, allowsBareLineFeed: allowsBareLineFeed, otherwise: .invalidFieldValue)
     else { return .needsMore(checked: stop, mark: colon) }
     var valueStart = colon &+ 1
@@ -414,11 +398,13 @@ extension HeadScanner {
 }
 
 /// The end of a request target at `start` (`start < bytes.byteCount`): the first byte that can't be in one, or
-/// `bytes.byteCount`. Out of line: once per head, and inlined, its block-mask loop and partial-block cases made the
-/// parse loop large enough that the inliner stopped inlining small functions into it (`RawSpan.byteCount` stayed a call).
+/// `bytes.byteCount`. Out of line: once per head, and inlined, a scan loop and its partial-block cases made the parse
+/// loop large enough that the inliner stopped inlining small functions into it (`RawSpan.byteCount` stayed a call).
+/// Bytes' scan, not a 64-byte block loop of its own: the same instructions on every request-head row (2026-12-06;
+/// heads take `targetScan` instead).
 @usableFromInline
 func targetEnd(_ bytes: RawSpan, from start: Int) -> Int {
-    firstMatch(bytes, from: start, HTTPCharacters.targetStop)
+    bytes.firstByteOffset(where: HTTPCharacters.targetStop, from: start) ?? bytes.byteCount
 }
 
 /// `targetEnd`, and the line-stop mask of the block the target ends in, from the same loaded block: the walk starts with

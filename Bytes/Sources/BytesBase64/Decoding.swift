@@ -398,7 +398,7 @@ extension Base64 {
         var unusedBits: UInt8 = 0
         do throws(BytesError) {
             var reader = AlignedBytesReader(text)
-            let blocks = try reader.read(InlineArray<64, UInt8>.self, count: (dataCount &- 1) &>> 6)
+            let blocks = try reader.read(viewing: InlineArray<64, UInt8>.self, count: (dataCount &- 1) &>> 6)
             invalid = try writer.write(InlineArray<48, UInt8>.self, count: blocks.count, filling: { bytes in
                 decodeBlocks(blocks, into: &bytes, table: table)
             })
@@ -497,7 +497,7 @@ extension Base64 {
         let valid: Bool
         do throws(BytesError) {
             var body = AlignedBytesReader(text.extracting(first: bodyCount))
-            let groups = try body.read(InlineArray<4, UInt8>.self, count: bodyCount &>> 2)
+            let groups = try body.read(viewing: InlineArray<4, UInt8>.self, count: bodyCount &>> 2)
             valid = try writer.write(InlineArray<3, UInt8>.self, count: groups.count, filling: { bytes in
                 decode(groups, into: &bytes, alphabet: alphabet)
             })

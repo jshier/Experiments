@@ -121,7 +121,7 @@ public extension DecompressionFormat {
         guard count >= 2 else { return nil }
         let first = bytes.load(fromByteOffset: 0, as: UInt8.self)
         let second = bytes.load(fromByteOffset: 1, as: UInt8.self)
-        if count >= 3, first == 0x1F, second == 0x8B, bytes.load(fromByteOffset: 2, as: UInt8.self) == 8 {
+        if Self.starts(bytes, with: GzipFixedHeader.magic) {
             self = .deflate(.gzip)
             return
         }
@@ -165,8 +165,7 @@ public extension DecompressionFormat {
                 break
             }
         }
-        if count >= 6, bytes.load(fromByteOffset: 0, as: UInt32.self) == UInt32(littleEndian: 0x587A_37FD),
-           bytes.load(fromByteOffset: 4, as: UInt16.self) == UInt16(littleEndian: 0x005A) {
+        if Self.starts(bytes, with: XZ.headerMagic) {
             self = .xz()
             return
         }
@@ -175,6 +174,12 @@ public extension DecompressionFormat {
             return
         }
         return nil
+    }
+
+    /// Whether `bytes` starts with `magic`, all of it.
+    private static func starts<T: ByteGroup>(_ bytes: RawSpan, with magic: T) -> Bool {
+        var reader = LittleEndianBytesReader(bytes)
+        return (try? reader.expect(magic)) != nil
     }
 
     /// The format of a stream that starts with a skippable frame: the LZ4 frame format if the first frame past the

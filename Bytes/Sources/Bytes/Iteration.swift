@@ -148,10 +148,11 @@ public struct ByteGroupValues<T: ByteGroup>: Iterable, ~Escapable {
             var output = buffer.mutableSpan
             var count = 0
             let byteOrder = byteOrder
+            // The limit is clamped at 0: a negative one moved the cursor before the span (`_forEach` trusts it).
             // Unsafe: unchecked stores. Safe: `_forEach` calls this at most `limit` times, which is at most
             // the buffer's capacity. Checked, the store is the only check left in `_forEach`'s loop, and it
             // stops the loop from vectorizing.
-            cursor._forEach(T.self, limit: Swift.min(maxCount, Self.capacity), staged: false) { group in
+            cursor._forEach(T.self, limit: Swift.min(Swift.max(maxCount, 0), Self.capacity), staged: false) { group in
                 unsafe output[unchecked: count] = group.integer(byteOrder)
                 count &+= 1
             }
@@ -223,7 +224,7 @@ public struct BitsValues<let width: Int>: Iterable, ~Escapable {
             var count = 0
             // 4,096 is a multiple of 8, so a view that starts byte-aligned ends each span on a byte boundary,
             // and the next span starts vectorized. Unchecked stores, for the reason above.
-            cursor._forEach(Bits<width>.self, limit: Swift.min(maxCount, Self.capacity)) { value in
+            cursor._forEach(Bits<width>.self, limit: Swift.min(Swift.max(maxCount, 0), Self.capacity)) { value in
                 unsafe output[unchecked: count] = value
                 count &+= 1
             }

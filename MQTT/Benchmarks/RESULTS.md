@@ -551,3 +551,40 @@ encoder refused it, and the fixture now uses a Session Expiry Interval instead.
 The all-core encoders first ran at 1 GB/s, slower than one core: every core read the same global topic
 strings, and `utf8Span` retained them, so the reference counts bounced between cores. Each copy now has its
 own inputs.
+
+## The parsing plan (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `pr-1206-before` → `parsing-1206-after`)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B4: MQTT's packets on Bytes' new reads (variable-length integers
+through the `IntegerEncoding` protocol, `ifComplete` for the fixed header, `ASCIISet`s where they're fewer operations
+than `matching` chains; a set wins from about three members). Instructions, every row that moved more than 1%:
+
+| Row | Before | After | Change |
+|---|---:|---:|---:|
+| Parse PUBLISH: frames, `MQTTPublish(parsing:)` | 8,274 K | 8,421 K | +1.8% |
+| Parse PUBLISH: Bytes views | 9,232 K | 9,388 K | +1.7% |
+| Parse PUBLISH: frames, properties visited while parsing | 6,865 K | 6,984 K | +1.7% |
+| Parse mixed stream: Bytes views | 4,489 K | 4,551 K | +1.4% |
+
+The 32-core forms move with them (+1.2–1.8%); the encoders +1.0%. Every allocation row stays at 0. Not traced
+further: `Tools/calls` shows no indirect calls in the frame read (the one in `forEach` is its visitor closure), so
+the growth is probably the variable-length integer's conformer check in Bytes (3 instructions an integer,
+`../../Bytes/Benchmarks/RESULTS.md`, same date) and the restored-cursor saves, neither measured alone. Times weren't compared across runs.
+
+## LEB128's inline 2-byte path (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `api-leb128-off` → `api-leb128-2byte`, `api-leb128-pair`)
+
+Bytes' `LEB128.decode` reads 2-byte values inline now (46 → 22 instructions per value in Bytes' 2-byte row). This
+fixture's varints are all 1 byte (64-byte payloads: remaining lengths of 123–124), so these rows measure what the
+third exit costs the 1-byte path: about 6 instructions a packet, 2–3 a varint.
+
+| Row | Path disabled | Path inline |
+|---|---:|---:|
+| Parse PUBLISH: Bytes views | 9,388 K | 9,445 K (+0.6%) |
+| Parse PUBLISH: properties not iterated | 7,512 K | 7,574 K (+0.8%) |
+| Parse PUBLISH: frames, `MQTTPublish(parsing:)` | 8,421 K | 8,487 K (+0.8%) |
+| Parse PUBLISH: properties visited while parsing | 6,984 K | 7,062 K (+1.1%) |
+| Parse mixed stream: Bytes views | 4,551 K | 4,567 K (+0.4%) |
+
+With the path disabled the counts equal `parsing-1206-after`'s exactly. Kept: it pays once about 5% of varints are 2
+bytes, and every packet of 128 B or more has a 2-byte remaining length. A single `UInt16` load in place of two byte
+loads gives the same counts; the inline code grows each read site by 12–50 instructions (`forEach` +22,
+`MQTTProperty.read` +24).

@@ -67,19 +67,18 @@ enum UUEncode {
 
     /// The `begin` line at `offset`, if it is one.
     static func parseBegin(_ input: RawSpan, at offset: Int) -> (isBase64: Bool, mode: UInt16, name: [UInt8], bodyStart: Int)? {
-        let lineEnd = input.extracting(droppingFirst: offset).firstByteOffset(where: { $0.matching(0x0A) | $0.matching(0x0D) })
-            .map { offset &+ $0 } ?? input.byteCount
+        let lineEnd = input.firstByteOffset(where: { Self.isLineBreak($0) }, from: offset) ?? input.byteCount
         let line = input.extracting(offset..<lineEnd)
-        let plain = Array("begin ".utf8), base64 = Array("begin-base64 ".utf8)
+        let plain = ("begin " as StaticString).bytes, base64 = ("begin-base64 " as StaticString).bytes
         let isBase64: Bool
-        if line.byteCount > base64.count, line.extracting(first: base64.count).bytesEqual(base64.span.bytes) {
+        if line.byteCount > base64.byteCount, line.extracting(first: base64.byteCount).bytesEqual(base64) {
             isBase64 = true
-        } else if line.byteCount > plain.count, line.extracting(first: plain.count).bytesEqual(plain.span.bytes) {
+        } else if line.byteCount > plain.byteCount, line.extracting(first: plain.byteCount).bytesEqual(plain) {
             isBase64 = false
         } else {
             return nil
         }
-        var position = isBase64 ? base64.count : plain.count
+        var position = isBase64 ? base64.byteCount : plain.byteCount
         var mode: UInt16 = 0
         var digits = 0
         while position < line.byteCount {

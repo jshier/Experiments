@@ -1,54 +1,81 @@
+import Bytes
+import BytesMacros
 import Darwin
 import Disk
 
 /// A file's Finder information as the `com.apple.FinderInfo` extended attribute holds it: 32 bytes, the classic `FInfo`
 /// (type, creator, flags, location, folder) then `FXInfo` (icon, script, extended flags, comment, put-away folder),
 /// big-endian.
+///
+/// The `FXInfo` half is kept as stored (``extendedInfo``): the formats and Apple's tools agree on its bytes, not on
+/// its fields' names.
+@BinaryRecord(.bigEndian)
 public struct FinderInfo: Sendable, Hashable {
-    /// The 32 bytes.
-    public var bytes: InlineArray<32, UInt8>
+    /// The file type (`TEXT`, `APPL`): bytes 0–3.
+    @Field(Byte4.self) public var type: FourCharacterCode
+    /// The creator (`ttxt`, `MSWD`): bytes 4–7.
+    @Field(Byte4.self) public var creator: FourCharacterCode
+    /// The Finder flags (`kIsInvisible` 0x4000, `kHasCustomIcon` 0x0400, …): bytes 8–9.
+    @Field(Byte2.self) public var flags: UInt16
+    /// The icon's place in its window, vertical then horizontal, and the window's (folder's) ID: bytes 10–15.
+    @Field(Byte2.self) public var vertical: UInt16
+    @Field(Byte2.self) public var horizontal: UInt16
+    @Field(Byte2.self) public var folder: UInt16
+    /// `FXInfo`, bytes 16–31: byte 8 of it (24 of the whole) the extended flags MacBinary III stores, 9 the script.
+    @Field(Byte.self, count: 16) public var extendedInfo: InlineArray<16, UInt8>
 
     /// All zeros: no type, creator, or flags.
     public init() {
-        bytes = InlineArray(repeating: 0)
+        self.init(
+            type: FourCharacterCode(rawValue: 0), creator: FourCharacterCode(rawValue: 0), flags: 0, vertical: 0, horizontal: 0, folder: 0,
+            extendedInfo: InlineArray(repeating: 0)
+        )
     }
 
     /// The first 32 bytes of `stored` (zeros past its end).
     init(_ stored: RawSpan) {
-        self.init()
+        var bytes = InlineArray<32, UInt8>(repeating: 0)
         for index in 0..<min(32, stored.byteCount) {
             bytes[index] = stored.load(fromByteOffset: index, as: UInt8.self)
         }
+        var reader = AlignedBytesReader(bytes.span.bytes)
+        // Can't fail: 32 bytes, and every field takes any value.
+        self = (try? reader.read(FinderInfo.self)) ?? FinderInfo()
     }
 
-    /// The file type (`TEXT`, `APPL`): bytes 0–3.
-    public var type: FourCharacterCode { FourCharacterCode(bytes, at: 0) }
-    /// The creator (`ttxt`, `MSWD`): bytes 4–7.
-    public var creator: FourCharacterCode { FourCharacterCode(bytes, at: 4) }
-    /// The Finder flags (`kIsInvisible` 0x4000, `kHasCustomIcon` 0x0400, …): bytes 8–9.
-    public var flags: UInt16 {
-        get { UInt16(bytes[8]) << 8 | UInt16(bytes[9]) }
-        set {
-            bytes[8] = UInt8(truncatingIfNeeded: newValue >> 8)
-            bytes[9] = UInt8(truncatingIfNeeded: newValue)
-        }
+    /// The 32 bytes.
+    public var bytes: InlineArray<32, UInt8> {
+        var bytes = InlineArray<32, UInt8>(repeating: 0)
+        var output = bytes.mutableSpan
+        var writer = AlignedBytesWriter(&output)
+        // Can't fail: the record's 32 bytes, into 32.
+        try? writer.write(self)
+        return bytes
     }
 
     public static func ==(lhs: FinderInfo, rhs: FinderInfo) -> Bool {
-        lhs.bytes.span.bytes.bytesEqual(rhs.bytes.span.bytes)
+        lhs.type == rhs.type && lhs.creator == rhs.creator && lhs.flags == rhs.flags && lhs.vertical == rhs.vertical
+            && lhs.horizontal == rhs.horizontal && lhs.folder == rhs.folder
+            && lhs.extendedInfo.span.bytes.bytesEqual(rhs.extendedInfo.span.bytes)
     }
 
     public func hash(into hasher: inout Hasher) {
-        for index in 0..<32 {
-            hasher.combine(bytes[index])
+        hasher.combine(type)
+        hasher.combine(creator)
+        hasher.combine(flags)
+        hasher.combine(vertical)
+        hasher.combine(horizontal)
+        hasher.combine(folder)
+        for index in 0..<16 {
+            hasher.combine(extendedInfo[index])
         }
     }
 
     /// Whether every byte is 0 (then no attribute is written).
     public var isZero: Bool {
-        var any: UInt8 = 0
-        for index in 0..<32 {
-            any |= bytes[index]
+        var any = UInt32(flags | vertical | horizontal | folder) | type.rawValue | creator.rawValue
+        for index in 0..<16 {
+            any |= UInt32(extendedInfo[index])
         }
         return any == 0
     }
@@ -68,23 +95,19 @@ public struct FinderInfo: Sendable, Hashable {
     /// masked, `FXInfo`'s extended flags masked and its comment ID cleared, the rest as stored.
     mutating func maskForAppleSingle() {
         flags &= Self.keptFlags
-        bytes[24] &= Self.keptExtendedFlags
-        bytes[28] = 0
-        bytes[29] = 0
+        extendedInfo[8] &= Self.keptExtendedFlags
+        extendedInfo[12] = 0
+        extendedInfo[13] = 0
     }
 }
 
 /// A classic Mac OS four-character code (`OSType`): a file type or creator.
-public struct FourCharacterCode: Sendable, Hashable, CustomStringConvertible {
+public struct FourCharacterCode: RawRepresentable, Sendable, Hashable, CustomStringConvertible {
     /// The code, big-endian (`TEXT` is 0x5445_5854).
     public var rawValue: UInt32
 
     public init(rawValue: UInt32) {
         self.rawValue = rawValue
-    }
-
-    init(_ bytes: InlineArray<32, UInt8>, at offset: Int) {
-        rawValue = UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16 | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
     }
 
     /// The four characters (Mac Roman; printable ASCII as it is, others as `\u{…}` escapes of their byte).

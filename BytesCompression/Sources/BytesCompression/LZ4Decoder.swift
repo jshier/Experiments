@@ -75,29 +75,13 @@ package struct LZ4Decoder: Sendable {
         let count = input.byteCount
         var position = 0
         var total = 0
-        while count &- position >= 4 {
-            let magic = UInt32(littleEndian: input.load(fromByteOffset: position, as: UInt32.self))
-            let decoded: Int
-            let skip: Int
-            switch magic {
-            case Magic.end:
-                return total
-            case Magic.compressed:
-                guard count &- position >= 12 else { return nil }
-                decoded = Int(UInt32(littleEndian: input.load(fromByteOffset: position &+ 4, as: UInt32.self)))
-                skip = 12 &+ Int(UInt32(littleEndian: input.load(fromByteOffset: position &+ 8, as: UInt32.self)))
-            case Magic.stored:
-                guard count &- position >= 8 else { return nil }
-                decoded = Int(UInt32(littleEndian: input.load(fromByteOffset: position &+ 4, as: UInt32.self)))
-                skip = 8 &+ decoded
-            default:
-                return nil
-            }
-            guard skip <= count &- position else { return nil }
-            position &+= skip
-            total = total > Int.max &- decoded ? Int.max : total &+ decoded
+        while true {
+            guard let header = try? AppleBlockHeader(input.extracting(droppingFirst: position), family: .lz4) else { return nil }
+            if header.kind == .end { return total }
+            guard header.size <= count &- position else { return nil }
+            position &+= header.size
+            total = total > Int.max &- header.decodedSize ? Int.max : total &+ header.decodedSize
         }
-        return nil
     }
 
     /// Block magics, as little-endian integers.
@@ -115,17 +99,16 @@ package struct LZ4Decoder: Sendable {
     ) throws(BytesError) -> (Int, Int) {
         var position = 0
         var end = 0
-        // Unsafe: header loads, a copy, and pointers into the buffers. Safe: each is preceded by a check that the
-        // input holds the bytes read and the output has room for the bytes written.
+        // Unsafe: a span over the input, a copy, and pointers into the buffers. Safe: the span is the input after
+        // `position <= count`; the copy and each pointer are preceded by a check that the input holds the bytes read and
+        // the output has room for the bytes written.
         while true {
-            guard count &- position >= 4 else { throw .insufficientData }
-            let magic = UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position, as: UInt32.self))
-            if magic == Magic.end {
+            let header = try AppleBlockHeader(unsafe RawSpan(_unsafeStart: input + position, byteCount: count &- position), family: .lz4)
+            if header.kind == .end {
                 return (position &+ 4, end)
-            } else if magic == Magic.compressed {
-                guard count &- position >= 12 else { throw .insufficientData }
-                let decoded = Int(UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position &+ 4, as: UInt32.self)))
-                let encoded = Int(UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position &+ 8, as: UInt32.self)))
+            } else if header.kind == .lz4 {
+                let decoded = header.decodedSize
+                let encoded = header.payloadSize
                 position &+= 12
                 guard encoded <= count &- position else { throw .insufficientData }
                 guard decoded <= capacity &- end else { throw .insufficientCapacity }
@@ -141,17 +124,14 @@ package struct LZ4Decoder: Sendable {
                 }
                 position &+= encoded
                 end &+= decoded
-            } else if magic == Magic.stored {
-                guard count &- position >= 8 else { throw .insufficientData }
-                let size = Int(UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position &+ 4, as: UInt32.self)))
+            } else { // Stored.
+                let size = header.decodedSize
                 position &+= 8
                 guard size <= count &- position else { throw .insufficientData }
                 guard size <= capacity &- end else { throw .insufficientCapacity }
                 unsafe LZCopy.exact(output + end, input + position, size)
                 position &+= size
                 end &+= size
-            } else {
-                throw .invalidValue
             }
         }
     }

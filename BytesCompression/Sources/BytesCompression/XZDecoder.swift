@@ -48,7 +48,7 @@ package struct XZDecoder: ~Copyable {
     private var failure: BytesError?
 
     // The stream.
-    private var checkType = 0
+    private var check = XZCheck.none
     private var blocks = XZIndexSummary()
     // The block.
     private var block = Block()
@@ -177,7 +177,7 @@ package struct XZDecoder: ~Copyable {
                     try XZ.checkHeaderPrefix(bytes)
                     return needsInput
                 }
-                checkType = try XZ.streamHeader(bytes)
+                check = try XZ.streamHeader(bytes)
                 position &+= XZ.headerSize
                 blocks = XZIndexSummary()
                 stage = .blockStart
@@ -215,7 +215,7 @@ package struct XZDecoder: ~Copyable {
                 stage = .chunk
 
             case .chunk:
-                let control = Int(bytes.load(fromByteOffset: 0, as: UInt8.self))
+                let control = Byte(bytes.load(fromByteOffset: 0, as: UInt8.self))
                 if control == 0 {
                     position &+= 1
                     block.compressed &+= 1
@@ -224,44 +224,31 @@ package struct XZDecoder: ~Copyable {
                     stage = .blockEnd
                     continue
                 }
-                let resetsDictionary = control >= 0xE0 || control == 1
-                if !resetsDictionary && block.needsDictionaryReset { throw .invalidValue }
-                let needsProperties = resetsDictionary || block.needsProperties
-                let headerSize: Int
-                let packed: Int
-                let unpacked: Int
-                if control >= 0x80 {
-                    if control < 0xC0 && needsProperties { throw .invalidValue }
-                    headerSize = control >= 0xC0 ? 6 : 5
-                    guard available >= headerSize else { return needsInput }
-                    unpacked = ((control & 0x1F) &<< 16 | Int(UInt16(bigEndian: bytes.load(fromByteOffset: 1, as: UInt16.self)))) &+ 1
-                    packed = Int(UInt16(bigEndian: bytes.load(fromByteOffset: 3, as: UInt16.self))) &+ 1
-                } else {
-                    guard control <= 2 else { throw .invalidValue }
-                    headerSize = 3
-                    guard available >= headerSize else { return needsInput }
-                    unpacked = Int(UInt16(bigEndian: bytes.load(fromByteOffset: 1, as: UInt16.self))) &+ 1
-                    packed = unpacked
-                }
+                // The control byte is checked as soon as it's here; the rest once the whole chunk is.
+                let headerSize = try LZMA2ChunkHeader.headerSize(
+                    control: control, needsDictionaryReset: block.needsDictionaryReset, needsProperties: block.needsProperties
+                )
+                guard available >= headerSize else { return needsInput }
+                let chunk = try LZMA2ChunkHeader(bytes)
+                let packed = chunk.packed
+                let unpacked = chunk.unpacked
                 guard packed <= available &- headerSize else { return needsInput }
                 if let size = block.compressedSize, headerSize &+ packed > size &- block.compressed { throw .mismatch }
                 if let size = block.uncompressedSize, unpacked > size &- block.uncompressed { throw .mismatch }
 
                 // The whole chunk is here: apply its resets, then decode it.
-                if resetsDictionary {
+                if chunk.resetsDictionary {
                     block.needsDictionaryReset = false
                     block.needsProperties = true
                     registers.position = 0
                     window.restart()
                 }
-                if control >= 0xC0 {
-                    let properties = try LZMAProperties(byte: bytes.load(fromByteOffset: 5, as: UInt8.self), dictionarySize: block.dictionarySize)
-                    guard properties.literalContextBits &+ properties.literalPositionBits <= 4 else { throw .invalidValue }
-                    model = LZMAModel(properties: properties)
+                if chunk.setsProperties {
+                    model = try LZMAModel(properties: chunk.properties(dictionarySize: block.dictionarySize))
                     block.needsProperties = false
                     // The workspace holds the probabilities for lc + lp <= 4.
                     LZMALoop.resetState(&registers, model, workspace: workspace)
-                } else if control >= 0xA0 {
+                } else if chunk.resetsState {
                     LZMALoop.resetState(&registers, model, workspace: workspace)
                 }
                 try window.makeRoom(
@@ -270,7 +257,7 @@ package struct XZDecoder: ~Copyable {
                 )
                 let start = registers.position
                 let data = bytes.extracting(headerSize..<(headerSize &+ packed))
-                if control >= 0x80 {
+                if chunk.isLZMA {
                     // Unsafe and safe as `LZMALoop.decodeChunk`: the input holds `packed` bytes after the header (the
                     // span's base address, as it isn't empty), and the window `unpacked` after the position
                     // (`makeRoom`).
@@ -290,10 +277,10 @@ package struct XZDecoder: ~Copyable {
                     }
                     registers.position &+= unpacked
                 }
-                switch checkType {
-                case 1: block.crc32.update(window.bytes(from: start, to: registers.position))
-                case 4: block.crc64.update(window.bytes(from: start, to: registers.position))
-                default: break
+                switch check {
+                case .crc32: block.crc32.update(window.bytes(from: start, to: registers.position))
+                case .crc64: block.crc64.update(window.bytes(from: start, to: registers.position))
+                case .none, .sha256: break
                 }
                 block.compressed &+= headerSize &+ packed
                 block.uncompressed &+= unpacked
@@ -301,37 +288,31 @@ package struct XZDecoder: ~Copyable {
 
             case .blockEnd:
                 let padding = (0 &- (block.headerSize &+ block.compressed)) & 3
-                let checkSize = XZ.checkSize(checkType)
-                guard available >= padding &+ checkSize else { return needsInput }
-                for index in 0..<padding where bytes.load(fromByteOffset: index, as: UInt8.self) != 0 {
-                    throw .invalidValue
+                guard available >= padding &+ check.size else { return needsInput }
+                var reader = LittleEndianBytesReader(bytes)
+                try reader.readXZPadding(byteCount: padding)
+                switch check {
+                case .crc32:
+                    guard try block.crc32.value == reader.read(UInt32.self) else { throw .checksumMismatch }
+                case .crc64:
+                    guard try block.crc64.value == reader.read(UInt64.self) else { throw .checksumMismatch }
+                case .none, .sha256:
+                    break // Not verified.
                 }
-                switch checkType {
-                case 1:
-                    let expected = UInt32(littleEndian: bytes.load(fromByteOffset: padding, as: UInt32.self))
-                    guard block.crc32.value == expected else { throw .checksumMismatch }
-                case 4:
-                    let expected = UInt64(littleEndian: bytes.load(fromByteOffset: padding, as: UInt64.self))
-                    guard block.crc64.value == expected else { throw .checksumMismatch }
-                default:
-                    break // None, or SHA-256: not verified.
-                }
-                blocks.add(
-                    unpadded: UInt64(block.headerSize &+ block.compressed &+ checkSize), uncompressed: UInt64(block.uncompressed)
-                )
-                position &+= padding &+ checkSize
+                blocks.add(XZIndexRecord(
+                    unpadded: UInt64(block.headerSize &+ block.compressed &+ check.size), uncompressed: UInt64(block.uncompressed)
+                ))
+                position &+= padding &+ check.size
                 stage = .blockStart
 
             case .indexCount:
-                var cursor = XZCursor(bytes)
-                let records: UInt64
-                do throws(BytesError) {
-                    records = try cursor.integer()
-                } catch .insufficientData {
+                var reader = LittleEndianBytesReader(bytes)
+                let start = reader.position
+                guard let records = try reader.ifComplete({ reader throws(BytesError) in try reader.readXZInteger() }) else {
                     return needsInput
                 }
                 guard records == UInt64(blocks.count) else { throw .mismatch }
-                consumeIndex(bytes.extracting(first: cursor.position), at: &position)
+                consumeIndex(reader.bytes(since: start), at: &position)
                 listed = XZIndexSummary()
                 indexRemaining = blocks.count
                 stage = .indexRecords
@@ -342,36 +323,29 @@ package struct XZDecoder: ~Copyable {
                     stage = .indexEnd
                     continue
                 }
-                var cursor = XZCursor(bytes)
-                let unpadded: UInt64
-                let uncompressed: UInt64
-                do throws(BytesError) {
-                    unpadded = try cursor.integer()
-                    uncompressed = try cursor.integer()
-                } catch .insufficientData {
+                var reader = LittleEndianBytesReader(bytes)
+                let start = reader.position
+                guard let record = try reader.ifComplete({ reader throws(BytesError) in try reader.readXZIndexRecord() }) else {
                     return needsInput
                 }
-                listed.add(unpadded: unpadded, uncompressed: uncompressed)
-                consumeIndex(bytes.extracting(first: cursor.position), at: &position)
+                listed.add(record)
+                consumeIndex(reader.bytes(since: start), at: &position)
                 indexRemaining &-= 1
 
             case .indexEnd:
                 let padding = (0 &- indexSize) & 3
                 guard available >= padding &+ 4 else { return needsInput }
-                for index in 0..<padding where bytes.load(fromByteOffset: index, as: UInt8.self) != 0 {
-                    throw .invalidValue
-                }
+                var reader = LittleEndianBytesReader(bytes)
+                try reader.readXZPadding(byteCount: padding)
                 indexCRC.update(bytes.extracting(first: padding))
-                guard indexCRC.value == UInt32(littleEndian: bytes.load(fromByteOffset: padding, as: UInt32.self)) else {
-                    throw .checksumMismatch
-                }
+                guard try indexCRC.value == reader.read(UInt32.self) else { throw .checksumMismatch }
                 indexSize &+= padding &+ 4
                 position &+= padding &+ 4
                 stage = .footer
 
             case .footer:
                 guard available >= XZ.headerSize else { return needsInput }
-                try XZ.checkFooter(bytes, indexSize: indexSize, checkType: checkType)
+                try XZ.checkFooter(bytes, indexSize: indexSize, check: check)
                 position &+= XZ.headerSize
                 stage = .streamPadding
 

@@ -72,7 +72,7 @@ uuencode: a `begin` or `begin-base64` line with 1–4 octal digits and a name.
 | `SixBit.decodeUUBlocks` (uuencode: arithmetic values) | `vector128` | 45 per 64 characters (48 bytes) |
 | `SixBit.decodeBinHexBlocks` (BinHex: 96-byte window, `tbl` + 2 `tbx`) | `vector128` | 59 per 64 characters |
 | BytesBase64's block kernel (Base64) | `vector128` | (Bytes' RESULTS-base64.md) |
-| `CRC16.update` (slicing by 8) | scalar | 30 per 8 bytes |
+| `CRC16.Tables.update` (slicing by 8; `CRC16.update` before 2026-12-06) | scalar | 30 per 8 bytes |
 
 ### Benchmarks (package-benchmark, `macenc-initial`)
 

@@ -185,8 +185,8 @@ public struct MQTTConnect: ~Escapable {
         do throws(BytesError) { try body.expect(Self.protocolName) } catch {
             throw error == .mismatch ? MQTTError(.unsupportedProtocolVersion, "protocol name") : .malformed("protocol name")
         }
-        guard try body.readMQTTByte("protocol version") == Self.protocolVersion else {
-            throw MQTTError(.unsupportedProtocolVersion, "protocol version")
+        do throws(BytesError) { try body.expect(Self.protocolVersion) } catch {
+            throw error == .mismatch ? MQTTError(.unsupportedProtocolVersion, "protocol version") : .malformed("protocol version")
         }
         // The connect flags (`ConnectFlags`), then the keep-alive.
         let connectFlags: Byte
@@ -344,7 +344,7 @@ public struct MQTTConnectAcknowledgement: ~Escapable {
 
     @inlinable
     func writeBody(to writer: inout BigEndianBytesWriter) throws(BytesError) {
-        try writer.write(Byte(Bit(sessionPresent))) // 7 reserved bits, then Session Present
+        try writer.write(Byte { $0[ConnectAcknowledgeFlags.sessionPresent] = sessionPresent }) // the rest reserved
         try writer.write(reasonCode, as: Byte.self)
         try writer.write(properties)
     }

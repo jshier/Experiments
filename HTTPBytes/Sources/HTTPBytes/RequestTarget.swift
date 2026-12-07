@@ -30,16 +30,25 @@ public enum HTTPRequestTargetError: Error, Sendable, Hashable {
 /// for OPTIONS, absolute-form with a valid scheme.
 public enum HTTPRequestTarget {
     /// The bytes RFC 3986 allows in a request target: unreserved, sub-delims, `:`, `@`, `/`, `?`, `%`, and `[`/`]` (for an
-    /// IP literal). Two one-register table lookups on the nibbles, as ``HTTPCharacters/nonToken(_:)`` does; a lane
-    /// matches when its byte is *not* allowed.
+    /// IP literal).
+    @inlinable @inline(__always)
+    public static var uriCharacters: ASCIISet { ASCIISet(columns: 0xB8_FC_F8_F8_FC_FC_FC_FC_FC_FC_FC_7C_54_7C_D4_7C) }
+
+    /// Lanes whose bytes aren't ``uriCharacters``: two one-register table lookups on the nibbles, as
+    /// ``HTTPCharacters/nonToken(_:)`` does.
     @inlinable @inline(__always)
     public static func nonURIByte(_ lanes: ByteLanes) -> ByteMatches {
-        let columns = SIMD16<UInt8>(0x2E, 0x3F, 0x3E, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x1F, 0x15, 0x1F, 0x35, 0x1F)
-        let rows = SIMD16<UInt8>(0, 0, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0, 0, 0, 0, 0, 0, 0, 0)
-        let column = ByteLanes(lanes.vector & SIMD16(repeating: 0x0F)).lookup(in: columns)
-        let row = ByteLanes(lanes.vector &>> SIMD16(repeating: 4)).lookup(in: rows)
-        return ByteMatches((column & row) .== SIMD16(repeating: 0))
+        lanes.notMatching(uriCharacters)
     }
+
+    /// The delimiters an IP literal's inside can't hold: `[`, `]`, `/`, `?`, `@`, `%`. A set's six operations instead
+    /// of eleven for six comparisons.
+    @inlinable @inline(__always)
+    package static var ipLiteralStop: ASCIISet { ASCIISet(columns: 0x10_00_00_00_00_04_00_00_00_00_00_20_00_20_00_0C) }
+
+    /// The delimiters a registered name can't hold: `/`, `?`, `@`, `[`, `]`, `:`.
+    @inlinable @inline(__always)
+    package static var registeredNameStop: ASCIISet { ASCIISet(columns: 0x10_00_00_00_00_00_00_00_00_00_08_20_00_20_00_0C) }
 
     /// Checks `target` for `method` (when known; otherwise its form decides), returning its form.
     @inlinable
@@ -67,8 +76,7 @@ public enum HTTPRequestTarget {
     static func checkPercentEncoding(_ target: RawSpan) throws(HTTPRequestTargetError) {
         var position = 0
         let count = target.byteCount
-        while position < count, let offset = target.extracting(droppingFirst: position).firstByteOffset(where: { $0.matching(0x25) }) {
-            let percent = position &+ offset
+        while position < count, let percent = target.firstByteOffset(where: { $0.matching(0x25) }, from: position) {
             guard percent &+ 2 < count, target.load(fromByteOffset: percent &+ 1, as: UInt8.self).isASCIIHexDigit,
                   target.load(fromByteOffset: percent &+ 2, as: UInt8.self).isASCIIHexDigit else { throw .invalidPercentEncoding }
             position = percent &+ 3
@@ -94,12 +102,12 @@ public enum HTTPRequestTarget {
             guard host.load(fromByteOffset: colon &- 1, as: UInt8.self) == 0x5D, colon > 2 else { throw .invalidForm }
             // Inside the brackets: hexadecimal digits, colons, and dots (IPv6), or IPvFuture's `v` and unreserved.
             let inside = host.extracting(1..<colon &- 1)
-            guard !inside.containsByte(where: { $0.matching(0x5B) | $0.matching(0x5D) | $0.matching(0x2F) | $0.matching(0x3F) | $0.matching(0x40) | $0.matching(0x25) }) else {
+            guard !inside.containsByte(where: { $0.matching(ipLiteralStop) }) else {
                 throw .invalidForm
             }
         } else {
             // reg-name: unreserved, %-escapes, sub-delims; no `/`, `?`, `@`, `[`, `]`, or another `:`.
-            guard !host.containsByte(where: { $0.matching(0x2F) | $0.matching(0x3F) | $0.matching(0x40) | $0.matching(0x5B) | $0.matching(0x5D) | $0.matching(0x3A) }) else {
+            guard !host.containsByte(where: { $0.matching(registeredNameStop) }) else {
                 throw .invalidForm
             }
         }

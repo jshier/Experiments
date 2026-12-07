@@ -42,8 +42,8 @@ public enum HTTPPercentEncoding {
     public static func decodedByteCount(_ bytes: RawSpan) throws(HTTPFieldValueError) -> Int {
         var position = 0, escapes = 0
         while position < bytes.byteCount {
-            guard let found = bytes.extracting(droppingFirst: position).firstByteOffset(where: { $0.matching(0x25) }) else { break }
-            position &+= found
+            guard let found = bytes.firstByteOffset(where: { $0.matching(0x25) }, from: position) else { break }
+            position = found
             guard position &+ 2 < bytes.byteCount, hexValue(FieldGrammar.byte(bytes, position &+ 1)) < 16,
                   hexValue(FieldGrammar.byte(bytes, position &+ 2)) < 16 else { throw .invalidPercentEncoding }
             escapes &+= 1

@@ -190,7 +190,7 @@ public final class AppleArchiveFile: Sendable {
                 compression = header.compression
                 blockSize = header.blockSize
             } else {
-                let isArchive = AppleArchive.startsAnArchive(head.span.bytes)
+                let isArchive = AppleArchive.hasMagic(head.span.bytes)
                 guard size == 0 || isArchive else {
                     throw AEAError.invalidArchive("not an Apple Archive (no AA01 or pbz magic)")
                 }

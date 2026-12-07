@@ -210,7 +210,7 @@ extension MacEncodedFile {
                 guard mapped.count <= options.maximumResourceForkSize + (1 << 20) else {
                     throw .tooLarge("AppleDouble file", limit: options.maximumResourceForkSize + (1 << 20))
                 }
-                if let double = AppleDouble([UInt8](copying: mapped.bytes), skippingQuarantine: true, keepsResourceFork: true) {
+                if let double = AppleDouble(mapped.bytes, skippingQuarantine: true, keepsResourceFork: true) {
                     attributes = Attributes(blob: double.attributes.bytes, accessControlList: double.accessControlList)
                 }
             }

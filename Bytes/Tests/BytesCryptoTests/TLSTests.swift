@@ -304,6 +304,109 @@ func openRecord(_ protection: inout TLSRecordProtection, _ record: [UInt8]) thro
         _ = try tolerant.transform(ccs.span.bytes, appending: &ignored, flush: .finish)
     }
 
+    /// Post-handshake messages split across records (RFC 8446, 5.1): kept until the rest arrives, whatever the split,
+    /// and whether the input arrives at once or a byte at a time; nothing else may come between the parts.
+    @Test func handshakeMessagesAcrossRecords() throws {
+        let secret = TLSSecret([UInt8](repeating: 7, count: 32).span.bytes, suite: .aes128GCMSHA256)
+        let ticket: [UInt8] = [4, 0, 0, 37] + (0..<37).map { UInt8($0) } // NewSessionTicket, any body.
+        let keyUpdate: [UInt8] = [24, 0, 0, 1, 1] // update_requested.
+        let message: [UInt8] = Array("after".utf8)
+
+        /// Opens `wire`, all at once or a byte more each call: the application data, the alert, and whether the peer
+        /// asked for a key update.
+        func open(_ wire: [UInt8], trickled: Bool = false, flush: TransformFlush = .finish) -> (data: [UInt8], alert: TLSAlert?, keyUpdateRequested: Bool) {
+            var opener = TLSRecordOpener(secret: secret)
+            var data: [UInt8] = []
+            do {
+                if trickled {
+                    var consumed = 0
+                    for end in 1...wire.count {
+                        let progress = try opener.transform(wire.span.bytes.extracting(consumed..<end), appending: &data, flush: end == wire.count ? flush : .none)
+                        consumed += progress.consumed
+                    }
+                } else {
+                    _ = try opener.transform(wire.span.bytes, appending: &data, flush: flush)
+                }
+            } catch {
+                return (data, opener.alert, opener.peerRequestedKeyUpdate)
+            }
+            return (data, nil, opener.peerRequestedKeyUpdate)
+        }
+        /// Records of `parts` (handshake unless given), then application data, all under `secret`'s keys.
+        func records(_ parts: [[UInt8]], then type: TLSContentType = .applicationData, updatingAfterLast: Bool = false) throws -> [UInt8] {
+            var protection = TLSRecordProtection(secret: secret)
+            var wire: [UInt8] = []
+            for part in parts {
+                wire += try sealRecord(&protection, part, type: .handshake)
+            }
+            if updatingAfterLast { protection.update() }
+            wire += try sealRecord(&protection, type == .alert ? [1, 0] : message, type: type)
+            return wire
+        }
+
+        // A NewSessionTicket split at every byte, in two records and in three; at once and trickled.
+        for cut in 1..<ticket.count {
+            let wire = try records([Array(ticket[..<cut]), Array(ticket[cut...])])
+            #expect(open(wire).data == message, "cut at \(cut)")
+            #expect(open(wire, trickled: true).data == message, "cut at \(cut), trickled")
+            if cut + 1 < ticket.count {
+                let three = try records([Array(ticket[..<cut]), Array(ticket[cut..<(cut + 1)]), Array(ticket[(cut + 1)...]) + ticket])
+                #expect(open(three).data == message, "cut at \(cut) and \(cut + 1)")
+            }
+        }
+        // A KeyUpdate split at every byte (it ends its record, so the keys change after it), after a whole ticket too.
+        for cut in 1..<keyUpdate.count {
+            let wire = try records([ticket + Array(keyUpdate[..<cut]), Array(keyUpdate[cut...])], updatingAfterLast: true)
+            let result = open(wire)
+            #expect(result.data == message && result.alert == nil && result.keyUpdateRequested, "cut at \(cut)")
+            // A message after the KeyUpdate in its record would span the key change: unexpected_message (RFC 8446, 5.1).
+            let after = try records([Array(keyUpdate[..<cut]), Array(keyUpdate[cut...]) + ticket], updatingAfterLast: true)
+            #expect(open(after).alert == .unexpectedMessage, "cut at \(cut), then a ticket")
+        }
+        // A type nothing accepts is refused from its first byte: a certificate_request (13) whose header claims the
+        // carry's whole cap, in a record of its own, isn't buffered first.
+        try #expect(open(records([[13]])).alert == .unexpectedMessage)
+        // Beyond the cap too: the type is refused before the length is (decode_error when it was buffered first).
+        try #expect(open(records([[13, 0x04, 0x00, 0x00]])).alert == .unexpectedMessage)
+        // A KeyUpdate of any length but 1: decode_error from its header.
+        try #expect(open(records([[24, 0, 0, 2]])).alert == .decodeError)
+        // A split message followed by anything but its rest: unexpected_message (application data, an alert).
+        for cut in [1, 4, 20] {
+            try #expect(open(records([Array(ticket[..<cut])])).alert == .unexpectedMessage)
+            try #expect(open(records([Array(ticket[..<cut])], then: .alert)).alert == .unexpectedMessage)
+            // The stream ending inside it: decode_error.
+            var protection = TLSRecordProtection(secret: secret)
+            let unfinished = try sealRecord(&protection, Array(ticket[..<cut]), type: .handshake)
+            #expect(open(unfinished).alert == .decodeError)
+            #expect(open(unfinished, flush: .none).alert == nil)
+            // A change_cipher_spec record while one is unfinished: decode_error, even where they're tolerated.
+            var tolerant = TLSRecordOpener(secret: secret)
+            tolerant.allowsChangeCipherSpec = true
+            var ignored: [UInt8] = []
+            let withCCS = unfinished + [20, 3, 3, 0, 1, 1]
+            #expect(throws: BytesError.self) { _ = try tolerant.transform(withCCS.span.bytes, appending: &ignored, flush: .none) }
+            #expect(tolerant.alert == .decodeError)
+            // Reset drops it.
+            var reset = TLSRecordOpener(secret: secret)
+            _ = try reset.transform(unfinished.span.bytes, appending: &ignored, flush: .none)
+            reset.reset()
+            _ = try reset.transform(RawSpan(), appending: &ignored, flush: .finish)
+        }
+
+        // The largest message kept, 2^18 bytes with its header, in 17 records; one byte longer is refused.
+        let limit = TLSRecordOpener.maximumHandshakeMessageByteCount
+        func largeTicket(_ total: Int) -> [UInt8] {
+            let length = total - 4
+            return [4, UInt8(length >> 16), UInt8(truncatingIfNeeded: length >> 8), UInt8(truncatingIfNeeded: length)]
+                + [UInt8](repeating: 0x5A, count: length)
+        }
+        func chunks(_ bytes: [UInt8]) -> [[UInt8]] {
+            stride(from: 0, to: bytes.count, by: TLSRecord.maximumPlaintext).map { Array(bytes[$0..<min($0 + TLSRecord.maximumPlaintext, bytes.count)]) }
+        }
+        try #expect(open(records(chunks(largeTicket(limit)))).data == message)
+        try #expect(open(records(chunks(largeTicket(limit + 1)))).alert == .decodeError)
+    }
+
     /// The keys without a handshake, as the benchmarks and SocketStream use them, are the empty transcript's.
     @Test func applicationKeysWithoutAHandshake() {
         let shared = [UInt8](repeating: 3, count: 32)

@@ -77,13 +77,17 @@ Beyond the types below, `Bytes` extends the standard library (DocC can't link th
 `withBytesWriter`, `withAlignedBytesWriter`, and `withBytesWriter(mode:_:)` on `OutputSpan` and `OutputRawSpan`;
 `withLentBytes(_:)` on `RawSpan` and `MutableRawSpan`, and `withLentFreeCapacity(_:)` on `OutputRawSpan` (see ``LentBytes``); `append(copying:)` and
 `withFreeCapacity(byteCount:_:)` on `OutputRawSpan`; `copyBytes(from:toByteOffset:)` and
-`copyBytes(within:toByteOffset:)` on `MutableRawSpan` and `MutableSpan<UInt8>`; `hasPrefix`, `hasSuffix`,
-`bytesEqual`, `containsByte(where:)`, `firstByteOffset(where:)`, `firstByteOffset(of:from:)`, `commonPrefixLength(at:and:from:maxLength:)`,
+`copyBytes(within:toByteOffset:)` on `MutableRawSpan` and `MutableSpan<UInt8>`; one value at an offset without a
+cursor, `read(_:_:at:)` (a byte group, or a record in a byte order) and `read(_:at:)` (a record), and `bytes(from:)`
+(empty past the end) on `RawSpan`; `hasPrefix`, `hasSuffix`,
+`bytesEqual`, `containsByte(where:)`, `firstByteOffset(where:)`, `firstByteOffset(where:from:)`,
+`firstByteOffset(of:from:)` (a byte group or a span of any length), `commonPrefixLength(at:and:from:maxLength:)`,
 and its unchecked form `unsafeCommonPrefixLength` on `RawSpan`; `byteBlock(at:)` and `byteBlock(at:padding:)` on `RawSpan`
 (see ``ByteBlock``); `chunks(of:)` on `RawSpan`, its whole fixed-size chunks as a typed view (`InlineArray<n, UInt8>`
 elements, which ``ByteBlock/init(_:)`` takes for 64); `UTF8Span(validating:excluding:)`; and bit
 helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bits(from:upTo:)`,
-`bits(from:count:)`, `keepingLowBits(_:)`, `lowBitMask(_:)`, `signedBits(_:as:)`, and `matches(_:mask:)`.
+`bits(from:count:)`, `keepingLowBits(_:)`, `lowBitMask(_:)`, `signedBits(_:as:)`, and `matches(_:mask:)`, and
+`init(asciiDigits:)` for a number already delimited.
 
 ## Topics
 
@@ -103,7 +107,17 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``LocatedBytesError``
 - ``CancellableError``
 - ``GenericBytesReader/located(_:)``
+- ``GenericBytesReader/located(_:in:)``
 - ``GenericBytesReader/atomically(_:)``
+
+### Streams, regions, and alignment
+
+- ``GenericBytesReader/ifComplete(_:)``
+- ``GenericBytesReader/readSectionIfComplete(byteCount:)``
+- ``GenericBytesReader/expectIfComplete(_:mask:)``
+- ``GenericBytesReader/bytes(since:)``
+- ``GenericBytesReader/expectChecksum(_:since:equals:)``
+- ``GenericBytesReader/skip(toMultipleOf:relativeTo:)``
 
 ### Field types
 
@@ -145,15 +159,25 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``ByteOrderedWritable``
 - ``Padding``
 - ``Reserved``
+- ``GenericBytesReader/readArray(of:count:)-1nu7h``
+- ``GenericBytesReader/readArray(of:count:)-1epnw``
+- ``GenericBytesReader/read(_:asField:_:)-(I.Type,_,_)``
+- ``GenericBytesReader/read(_:asField:_:)-(R.Type,_,_)``
 
 ### Variable-size data
 
+- ``IntegerEncoding``
 - ``LEB128``
+- ``QUICVarint``
 - ``GenericBytesReader/read(sectionPrefixedBy:_:includingPrefix:)``
 - ``GenericBytesReader/read(utf8PrefixedBy:_:)``
-- ``GenericBytesReader/read(bytesTerminatedBy:)``
-- ``GenericBytesReader/read(utf8TerminatedBy:)``
+- ``GenericBytesReader/read(bytesTerminatedBy:maxByteCount:)``
+- ``GenericBytesReader/read(utf8TerminatedBy:maxByteCount:)``
+- ``GenericBytesReader/read(bytesPaddedTo:padding:)``
+- ``GenericBytesReader/read(utf8PaddedTo:padding:)``
+- ``GenericBytesReader/read(utf16TerminatedBy:_:)``
 - ``GenericBytesReader/forEachRecord(tag:length:_:paddedTo:_:)``
+- ``GenericBytesReader/forEachRecord(prefixedBy:_:includingPrefix:_:)``
 - ``GenericBytesReader/read(_:byteCount:_:)``
 - ``GenericBytesReader/read(_:signedByteCount:_:)``
 - ``GenericBytesWriter/write(sectionPrefixedBy:_:_:)``
@@ -168,8 +192,13 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``GenericBytesReader/read(_:asciiDigits:)``
 - ``GenericBytesReader/read(_:asciiDigitsUpTo:)``
 - ``GenericBytesReader/read(_:asciiOctalDigits:)``
+- ``GenericBytesReader/read(_:asciiOctalField:)``
+- ``GenericBytesReader/read(_:asciiHexDigitsUpTo:)``
 - ``GenericBytesWriter/write(_:asciiDigits:)``
 - ``Bits/init(ascii:)``
+- ``ASCIISet``
+- ``ByteLanes/matching(_:)-(ASCIISet)``
+- ``ByteLanes/notMatching(_:)``
 
 ### Hexadecimal text
 

@@ -16,17 +16,17 @@ func sectionsRoundTrip(into buffer: UnsafeMutableRawBufferPointer, count: Int) -
     var writer = BytesWriter(MutableRawSpan(_unsafeBytes: buffer))
     let text = "sensors/building-1/floor-2"
     for index in 0..<count {
-        try! writer.write(sectionPrefixedBy: LEB128.self, maxByteCount: 2) { (section: inout BytesWriter) throws(BytesError) in
+        try! writer.write(sectionPrefixedBy: .leb128(maxByteCount: 2)) { (section: inout BytesWriter) throws(BytesError) in
             try section.write(text.utf8Span, prefixedBy: Byte2.self, .bigEndian)
-            try section.write(UInt64(index), as: LEB128.self)
+            try section.write(UInt64(index), as: .leb128())
         }
     }
     var reader = BytesReader(RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[..<writer.byteCount])))
     var sum: UInt64 = 0
     while !reader.isAtEnd {
-        var section = try! reader.read(sectionPrefixedBy: LEB128.self, maxByteCount: 2)
+        var section = try! reader.read(sectionPrefixedBy: .leb128(maxByteCount: 2))
         sum &+= UInt64(try! section.read(utf8PrefixedBy: Byte2.self, .bigEndian).count)
-        sum &+= try! section.read(LEB128.self)
+        sum &+= try! section.read(.leb128())
         try! section.expectEnd()
     }
     return sum

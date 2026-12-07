@@ -150,7 +150,7 @@ public struct HTTPFieldStore: Sendable {
         let names = knownNames.span.bytes
         guard start < names.byteCount else { return nil }
         let target = name.index
-        return names.extracting(droppingFirst: start).firstByteOffset { $0.matching(target) }.map { $0 &+ start }
+        return names.firstByteOffset(where: { $0.matching(target) }, from: start)
     }
 
     /// The value of the first field named `name`, or `nil`.

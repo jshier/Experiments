@@ -150,6 +150,20 @@ func elfFile(_ name: String) throws -> [UInt8] {
         #expect(structure(parsed) == structure(expected))
     }
 
+    /// A 13-byte custom block before the packets, so every packet after it starts at an offset that isn't a multiple
+    /// of 4: their padding counts from their blocks' starts, as in the example, not from the file's.
+    @Test func pcapngPaddingCountsFromTheBlock() throws {
+        var data = makePCAPNG(packetCount: 20)
+        // After the section header and the interface block, each with its length 4 bytes in.
+        func length(at offset: Int) -> Int { Int(data[offset + 4]) | Int(data[offset + 5]) << 8 | Int(data[offset + 6]) << 16 }
+        let firstPacket = length(at: 0) + length(at: length(at: 0))
+        data.insert(contentsOf: [0x99, 0, 0, 0, 13, 0, 0, 0, 0xAB, 13, 0, 0, 0], at: firstPacket)
+        let expected = try ExamplePCAPNG(parsing: data)
+        let parsed = try PCAPNG.parseWithBytes(data.span.bytes)
+        #expect(parsed.blocks.count == 22)
+        #expect(structure(parsed) == structure(expected))
+    }
+
     @Test func bplist() throws {
         let data = try dataFile("sample.plist")
         let expected = try ExampleBPList(parsing: data)

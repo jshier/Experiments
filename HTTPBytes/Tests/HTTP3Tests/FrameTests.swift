@@ -5,7 +5,7 @@ import Testing
 
 func varint(_ value: UInt64) -> [UInt8] {
     (try? [UInt8](byteCapacity: 8, mode: BigEndianBytes.self) { (writer) throws(BytesError) in
-        try QUICVariableLengthInteger.write(value, to: &writer)
+        try writer.write(value, as: .quic)
     }) ?? []
 }
 
@@ -66,25 +66,29 @@ func merged(_ frames: [String]) -> [String] {
 }
 
 @Suite struct HTTP3FrameTests {
-    @Test func variableLengthIntegers() {
-        // RFC 9000 Appendix A.1's examples.
+    /// The variable-length integers frames use, Bytes' `.quic`: RFC 9000 Appendix A.1's examples, and round trips.
+    @Test func variableLengthIntegers() throws {
         let examples: [([UInt8], UInt64)] = [
             ([0xC2, 0x19, 0x7C, 0x5E, 0xFF, 0x14, 0xE8, 0x8C], 151_288_809_941_952_652),
             ([0x9D, 0x7F, 0x3E, 0x7D], 494_878_333), ([0x7B, 0xBD], 15_293), ([0x25], 37), ([0x40, 0x25], 37),
         ]
         for (bytes, value) in examples {
             for padding in [0, 10] {
-                let read = QUICVariableLengthInteger.read((bytes + [UInt8](repeating: 0xFF, count: padding)).span.bytes, at: 0)
-                #expect(read?.value == value && read?.length == bytes.count)
+                let padded = bytes + [UInt8](repeating: 0xFF, count: padding)
+                var reader = BigEndianBytesReader(padded.span.bytes)
+                #expect(try reader.read(.quic) == value && reader.byteOffset == bytes.count)
             }
-            #expect(QUICVariableLengthInteger.read(Array(bytes.dropLast()).span.bytes, at: 0) == nil)
+            let truncated = Array(bytes.dropLast())
+            var reader = BigEndianBytesReader(truncated.span.bytes)
+            #expect(throws: BytesError.insufficientData) { _ = try reader.read(.quic) }
         }
         var generator = SplitMix64(seed: 5)
         for _ in 0..<10_000 {
-            let value = generator.next() >> (generator.next() % 64) & QUICVariableLengthInteger.maximum
+            let value = generator.next() >> (generator.next() % 64) & QUICVarint.maxValue
             let encoded = varint(value)
-            #expect(encoded.count == QUICVariableLengthInteger.length(of: value))
-            #expect(QUICVariableLengthInteger.read(encoded.span.bytes, at: 0)?.value == value)
+            #expect(encoded.count == QUICVarint().byteCount(of: value))
+            var reader = BigEndianBytesReader(encoded.span.bytes)
+            #expect(try reader.read(.quic) == value)
         }
     }
 

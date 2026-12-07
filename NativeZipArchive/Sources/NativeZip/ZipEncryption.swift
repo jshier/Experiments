@@ -27,6 +27,12 @@ struct TraditionalCipher {
     /// The length of the encryption header before the data.
     static var headerSize: Int { 12 }
 
+    /// What the decrypted header's last byte must be for `entry`: the CRC-32's high byte, or with a data descriptor (the
+    /// CRC wasn't known when the header was made) the MS-DOS time's.
+    static func checkByte(for entry: ZipEntry) -> UInt8 {
+        entry.flags[ZipFlags.dataDescriptor] ? UInt8(truncatingIfNeeded: entry.dosTime >> 8) : UInt8(truncatingIfNeeded: entry.crc32 >> 24)
+    }
+
     init(password: RawSpan) {
         for offset in 0..<password.byteCount {
             update(password.load(fromByteOffset: offset, as: UInt8.self))

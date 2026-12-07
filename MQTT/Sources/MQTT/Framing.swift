@@ -63,17 +63,19 @@ public struct MQTTFrame: ~Copyable, ~Escapable {
     @_lifetime(reader: copy reader)
     public static func read(from reader: inout BigEndianBytesReader, maximumPacketSize: Int = .max) throws(MQTTError) -> MQTTFrame? {
         let start = reader.position
-        // Type and flags (the high and low nibbles of a byte), then the remaining length.
-        let header: Byte
-        let remainingLength: Int
+        // Type and flags (the high and low nibbles of a byte), then the remaining length: `nil`, consuming
+        // nothing, until both are there. Only these reads are on the stream's own cursor, where running out
+        // means waiting; the body's are on its section, where it means malformed.
+        let fixedHeader: (byte: Byte, remainingLength: UInt64)?
         do throws(BytesError) {
-            header = try reader.read(Byte.self)
-            remainingLength = try Int(reader.readMQTTVariableByteInteger())
+            fixedHeader = try reader.ifComplete { reader throws(BytesError) in
+                try (reader.read(Byte.self), reader.readMQTTVariableByteInteger())
+            }
         } catch {
-            reader.rewind(to: start)
-            if error == .insufficientData { return nil }
             throw .malformed("remaining length")
         }
+        guard let (header, length) = fixedHeader else { return nil }
+        let remainingLength = Int(truncatingIfNeeded: length) // At most 268,435,455: 4 bytes of 7 bits.
         do throws(MQTTError) {
             let flags = header.lowHalf
             guard let type = MQTTPacketType(rawBits: header.highHalf) else { throw .malformed("reserved packet type") }
@@ -82,7 +84,8 @@ public struct MQTTFrame: ~Copyable, ~Escapable {
             guard reader.byteOffset &- start.byteOffset &+ remainingLength <= maximumPacketSize else {
                 throw MQTTError(.packetTooLarge, "packet larger than the maximum packet size")
             }
-            guard let body = try? reader.readSection(byteCount: remainingLength) else {
+            // `try?`: it throws only for a negative count, which a remaining length can't be.
+            guard let body = try? reader.readSectionIfComplete(byteCount: remainingLength) else {
                 reader.rewind(to: start)
                 return nil
             }
@@ -139,7 +142,7 @@ extension BigEndianBytesWriter {
         guard bodyByteCount <= MQTTPacket.maximumRemainingLength else { throw .invalidValue }
         guard remainingByteCount >= 1 &+ Size.lengthPrefixed(bodyByteCount) else { throw .insufficientCapacity }
         try write(Byte(highHalf: Nibble(rawBitsOf: type), lowHalf: flags))
-        try write(UInt64(bodyByteCount), as: LEB128.self)
+        try write(UInt64(bodyByteCount), as: .mqttVariableByteInteger)
         try body(&self)
     }
 }

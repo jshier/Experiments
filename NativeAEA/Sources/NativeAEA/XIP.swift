@@ -36,7 +36,7 @@ public struct XIPMetadata: Sendable {
     /// Reads the keys from the property list's XML (top-level `dict` entries only).
     init(_ propertyList: [UInt8]) throws(AEAError) {
         self.propertyList = propertyList
-        var scanner = XMLScanner(propertyList)
+        var scanner = XMLScanner(propertyList.span.bytes)
         var key: String?
         while let event = try scanner.next() {
             switch event {
@@ -112,7 +112,7 @@ public final class XIPArchive: Sendable {
             } catch {
                 throw AEAError.invalidArchive("the XAR TOC doesn't decompress (\(error))")
             }
-            let toc = try XAR.parseTableOfContents(xml)
+            let toc = try XAR.parseTableOfContents(xml.span.bytes)
             self.toc = toc
             heapStart = header.headerSize + header.tocCompressedSize
 

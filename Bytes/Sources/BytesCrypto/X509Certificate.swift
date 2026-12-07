@@ -25,17 +25,37 @@ public import Bytes
 public struct X509Certificate: ~Escapable {
     /// The certificate's DER encoding, exactly.
     public let der: RawSpan
-    /// Where the fields are in ``der``.
+    /// The fields, as views of ``der``.
     let layout: X509Layout
 
     /// Parses the DER encoding of one certificate.
     ///
     /// - Parameter der: The certificate's bytes, and nothing after them.
     /// - Throws: ``BytesError/insufficientData`` if it's cut short; ``BytesError/trailingData`` if bytes follow it;
-    ///   ``BytesError/mismatch`` if an element has the wrong tag; ``BytesError/invalidValue`` for any other
-    ///   violation of DER or RFC 5280's structure (see ``X509Certificate``).
+    ///   ``BytesError/mismatch`` if an element has the wrong tag; ``BytesError/invalidValue`` for any other violation
+    ///   of DER or RFC 5280's structure (see ``X509Certificate``).
     @_lifetime(copy der)
     public init(derEncoded der: RawSpan) throws(BytesError) {
+        do throws(LocatedBytesError) {
+            try self.init(locating: der)
+        } catch {
+            throw error.error
+        }
+    }
+
+    /// Parses the DER encoding of one certificate, a failure located: the offset in `der` of the part that failed
+    /// (the field of the `TBSCertificate`, the extension, or the relative name) with what
+    /// `init(derEncoded:)` throws.
+    ///
+    /// ```swift
+    /// do throws(LocatedBytesError) {
+    ///     let certificate = try X509Certificate(locating: der)
+    /// } catch {
+    ///     print("\(error.error) at byte \(error.byteOffset)")
+    /// }
+    /// ```
+    @_lifetime(copy der)
+    public init(locating der: RawSpan) throws(LocatedBytesError) {
         self.der = der
         layout = try X509Layout(parsing: der)
     }
@@ -45,40 +65,37 @@ public struct X509Certificate: ~Escapable {
 
     /// The `TBSCertificate` element, tag and length included: the bytes the issuer signed.
     public var tbsCertificate: RawSpan {
-        @_lifetime(copy self) get { der.extracting(layout.tbsCertificate) }
+        @_lifetime(copy self) get { layout.tbsCertificate }
     }
 
     /// The serial number's contents: a big-endian two's-complement integer in its shortest form.
     public var serialNumber: RawSpan {
-        @_lifetime(copy self) get { der.extracting(layout.serialNumber) }
+        @_lifetime(copy self) get { layout.serialNumber }
     }
 
     /// The signature algorithm, such as ``ASN1ObjectIdentifier/ecdsaWithSHA256``.
-    public var signatureAlgorithm: ASN1ObjectIdentifier { layout.identifier(layout.signatureAlgorithm, in: der) }
+    public var signatureAlgorithm: ASN1ObjectIdentifier { ASN1ObjectIdentifier(validated: layout.signatureAlgorithm.identifier) }
 
     /// The signature algorithm's parameters element (tag and length included), or nil when absent, as for ECDSA.
     /// RSA's PKCS #1 algorithms have a `NULL` here.
     public var signatureAlgorithmParameters: RawSpan? {
-        @_lifetime(copy self) get {
-            guard let range = layout.signatureParameters else { return nil }
-            return der.extracting(range)
-        }
+        @_lifetime(copy self) get { layout.signatureAlgorithm.parameters }
     }
 
     /// The signature: the `signatureValue` bit string's bytes. For ECDSA, a DER `Ecdsa-Sig-Value` (a sequence of the
     /// integers r and s).
     public var signature: RawSpan {
-        @_lifetime(copy self) get { der.extracting(layout.signature) }
+        @_lifetime(copy self) get { layout.signature }
     }
 
     /// The issuer's distinguished name.
     public var issuer: X509Name {
-        @_lifetime(copy self) get { X509Name(der: der.extracting(layout.issuer)) }
+        @_lifetime(copy self) get { X509Name(der: layout.issuer) }
     }
 
     /// The subject's distinguished name.
     public var subject: X509Name {
-        @_lifetime(copy self) get { X509Name(der: der.extracting(layout.subject)) }
+        @_lifetime(copy self) get { X509Name(der: layout.subject) }
     }
 
     /// The start of the validity period.
@@ -89,32 +106,29 @@ public struct X509Certificate: ~Escapable {
 
     /// The `SubjectPublicKeyInfo` element, tag and length included (what key pins hash).
     public var subjectPublicKeyInfo: RawSpan {
-        @_lifetime(copy self) get { der.extracting(layout.subjectPublicKeyInfo) }
+        @_lifetime(copy self) get { layout.subjectPublicKeyInfo }
     }
 
     /// The public key's algorithm, such as ``ASN1ObjectIdentifier/ecPublicKey`` or
     /// ``ASN1ObjectIdentifier/rsaEncryption``.
-    public var publicKeyAlgorithm: ASN1ObjectIdentifier { layout.identifier(layout.publicKeyAlgorithm, in: der) }
+    public var publicKeyAlgorithm: ASN1ObjectIdentifier { ASN1ObjectIdentifier(validated: layout.publicKeyAlgorithm.identifier) }
 
     /// The public key algorithm's parameters element (tag and length included), or nil when absent.
     public var publicKeyParameters: RawSpan? {
-        @_lifetime(copy self) get {
-            guard let range = layout.publicKeyParameters else { return nil }
-            return der.extracting(range)
-        }
+        @_lifetime(copy self) get { layout.publicKeyAlgorithm.parameters }
     }
 
     /// The curve of an elliptic-curve key (``ASN1ObjectIdentifier/prime256v1``, ``ASN1ObjectIdentifier/secp384r1``,
     /// …): the parameters when they're an object identifier, otherwise nil.
     public var namedCurve: ASN1ObjectIdentifier? {
-        guard let range = layout.namedCurve else { return nil }
-        return layout.identifier(range, in: der)
+        guard let contents = layout.namedCurve else { return nil }
+        return ASN1ObjectIdentifier(validated: contents)
     }
 
     /// The public key: the `subjectPublicKey` bit string's bytes. For an elliptic-curve key, the X9.63 point (`04`,
     /// then x and y); for RSA, a DER `RSAPublicKey`.
     public var publicKey: RawSpan {
-        @_lifetime(copy self) get { der.extracting(layout.publicKey) }
+        @_lifetime(copy self) get { layout.publicKey }
     }
 
     /// The basic constraints extension, or nil if there's none.
@@ -126,8 +140,8 @@ public struct X509Certificate: ~Escapable {
     /// The extended key usage extension's purposes, or nil if there's none.
     public var extendedKeyUsage: X509ObjectIdentifiers? {
         @_lifetime(copy self) get {
-            guard let range = layout.extendedKeyUsage else { return nil }
-            return X509ObjectIdentifiers(der, range)
+            guard let contents = layout.extendedKeyUsage else { return nil }
+            return X509ObjectIdentifiers(contents)
         }
     }
 
@@ -138,7 +152,10 @@ public struct X509Certificate: ~Escapable {
     /// while let item = extensions.next() { print(item.identifier, item.isCritical, item.value.byteCount) }
     /// ```
     public var extensions: X509Extensions {
-        @_lifetime(copy self) get { X509Extensions(der, layout.extensions ?? 0..<0) }
+        @_lifetime(copy self) get {
+            guard let list = layout.extensions else { return X509Extensions(der.extracting(0..<0)) }
+            return X509Extensions(list)
+        }
     }
 
     /// The extension with identifier `identifier`, or nil.
@@ -155,7 +172,7 @@ public struct X509Certificate: ~Escapable {
     }
 
     /// Whether the issuer and subject names are the same bytes (a root, or a self-issued intermediate).
-    public var isSelfIssued: Bool { layout.issuer.count == layout.subject.count && issuer.der.bytesEqual(subject.der) }
+    public var isSelfIssued: Bool { layout.issuer.byteCount == layout.subject.byteCount && issuer.der.bytesEqual(subject.der) }
 }
 
 /// The basic constraints extension (RFC 5280, 4.2.1.9).
@@ -233,16 +250,15 @@ public struct X509Extension: ~Escapable {
 public struct X509Extensions: ~Escapable {
     var elements: X509Elements
 
-    @_lifetime(copy der)
-    init(_ der: RawSpan, _ contents: Range<Int>) { elements = X509Elements(der, contents) }
+    @_lifetime(copy contents)
+    init(_ contents: RawSpan) { elements = X509Elements(contents) }
 
     /// The next extension, or nil after the last.
     @_lifetime(copy self)
     public mutating func next() -> X509Extension? {
         // Each was parsed when the certificate was, so these reads succeed; nil otherwise, never a trap.
-        guard let element = elements.next(), let parts = try? X509Layout.extensionParts(elements.der, element) else { return nil }
-        return X509Extension(identifierContents: elements.der.extracting(parts.identifier), isCritical: parts.isCritical,
-                             value: elements.der.extracting(parts.value))
+        guard let element = elements.next() else { return nil }
+        return try? X509Layout.extensionParts(elements.der.extracting(element.contents))
     }
 }
 
@@ -250,8 +266,8 @@ public struct X509Extensions: ~Escapable {
 public struct X509ObjectIdentifiers: ~Escapable {
     var elements: X509Elements
 
-    @_lifetime(copy der)
-    init(_ der: RawSpan, _ contents: Range<Int>) { elements = X509Elements(der, contents) }
+    @_lifetime(copy contents)
+    init(_ contents: RawSpan) { elements = X509Elements(contents) }
 
     /// The next identifier, or nil after the last.
     public mutating func next() -> ASN1ObjectIdentifier? {
@@ -272,21 +288,19 @@ public struct X509ObjectIdentifiers: ~Escapable {
     }
 }
 
-/// The elements in a range of DER that has already been checked, one at a time.
+/// The elements of DER contents that have already been checked, one at a time. (Copyable, unlike a reader, so a
+/// search can start over from a copy.)
 struct X509Elements: ~Escapable {
+    /// The contents: the elements' offsets are in these bytes.
     let der: RawSpan
-    var offset: Int
-    let end: Int
+    var offset = 0
 
-    @_lifetime(copy der)
-    init(_ der: RawSpan, _ contents: Range<Int>) {
-        self.der = der
-        offset = contents.lowerBound
-        end = contents.upperBound
-    }
+    @_lifetime(copy contents)
+    init(_ contents: RawSpan) { der = contents }
 
+    /// The next element, or nil after the last (or at one that's malformed, which a checked certificate hasn't).
     mutating func next() -> ASN1Element? {
-        guard offset < end, let element = try? ASN1Element.parseHeader(der.extracting(0..<end), at: offset) else { return nil }
+        guard offset < der.byteCount, let element = try? ASN1Element.parseHeader(der, at: offset) else { return nil }
         offset = element.range.upperBound
         return element
     }
@@ -366,11 +380,8 @@ public struct X509NameAttribute: ~Escapable {
             }
             return String(scalars)
         case .bmpString:
-            guard value.byteCount % 2 == 0 else { return nil }
-            var units: [UInt16] = []
-            for index in stride(from: 0, to: value.byteCount, by: 2) {
-                units.append(UInt16(value.byteOffsetLoad(index)) << 8 | UInt16(value.byteOffsetLoad(index + 1)))
-            }
+            var reader = BigEndianBytesReader(value)
+            guard value.byteCount % 2 == 0, let units = try? reader.read(UInt16.self, count: value.byteCount / 2) else { return nil }
             var scalars = String.UnicodeScalarView()
             for result in UTF16.decode(units) {
                 guard let scalar = result else { return nil }
@@ -378,13 +389,10 @@ public struct X509NameAttribute: ~Escapable {
             }
             return String(scalars)
         case .universalString:
-            guard value.byteCount % 4 == 0 else { return nil }
+            var reader = BigEndianBytesReader(value)
+            guard value.byteCount % 4 == 0, let codes = try? reader.read(UInt32.self, count: value.byteCount / 4) else { return nil }
             var scalars = String.UnicodeScalarView()
-            for index in stride(from: 0, to: value.byteCount, by: 4) {
-                var code: UInt32 = 0
-                for byte in 0..<4 {
-                    code = code << 8 | UInt32(value.byteOffsetLoad(index + byte))
-                }
+            for code in codes {
                 guard let scalar = Unicode.Scalar(code) else { return nil }
                 scalars.append(scalar)
             }
@@ -424,9 +432,9 @@ public struct X509NameAttributes: ~Escapable {
     init(_ der: RawSpan) {
         self.der = der
         // The name was checked when the certificate was parsed: a sequence of sets of sequences.
-        let name = (try? ASN1Element.parseHeader(der, at: 0)) ?? ASN1Element(tag: .sequence, range: 0..<0, contents: 0..<0)
-        names = X509Elements(der, name.contents)
-        attributes = X509Elements(der, 0..<0)
+        let name = (try? ASN1Element.parseHeader(der, at: 0))?.contents ?? 0..<0
+        names = X509Elements(der.extracting(name))
+        attributes = X509Elements(der.extracting(0..<0))
     }
 
     /// The next attribute, or nil after the last.
@@ -434,215 +442,274 @@ public struct X509NameAttributes: ~Escapable {
     public mutating func next() -> X509NameAttribute? {
         while true {
             if let attribute = attributes.next() {
-                var pair = X509Elements(der, attribute.contents)
+                var pair = X509Elements(attributes.der.extracting(attribute.contents))
                 guard let type = pair.next(), let value = pair.next() else { return nil }
-                return X509NameAttribute(typeContents: der.extracting(type.contents), valueTag: value.tag, value: der.extracting(value.contents))
+                return X509NameAttribute(typeContents: pair.der.extracting(type.contents), valueTag: value.tag,
+                                         value: pair.der.extracting(value.contents))
             }
             guard let set = names.next() else { return nil }
-            attributes = X509Elements(der, set.contents)
+            attributes = X509Elements(names.der.extracting(set.contents))
         }
     }
 }
 
 // MARK: - Parsing
 
-/// Where a certificate's fields are in its DER, and the fields decoded from it: what parsing produces.
-struct X509Layout: Sendable {
-    var version = 1
-    var tbsCertificate = 0..<0
-    var serialNumber = 0..<0
-    var signatureAlgorithm = 0..<0
-    var signatureParameters: Range<Int>?
-    var signature = 0..<0
-    var issuer = 0..<0
-    var subject = 0..<0
-    var notBefore = X509Time(year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0)
-    var notAfter = X509Time(year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0)
-    var subjectPublicKeyInfo = 0..<0
-    var publicKeyAlgorithm = 0..<0
-    var publicKeyParameters: Range<Int>?
-    var namedCurve: Range<Int>?
-    var publicKey = 0..<0
-    var extensions: Range<Int>?
+/// An `AlgorithmIdentifier`'s parts: the identifier's contents, and the parameters element (tag and length
+/// included) if there is one.
+struct X509Algorithm: ~Escapable {
+    let identifier: RawSpan
+    let parameters: RawSpan?
+
+    @_lifetime(copy identifier, copy parameters)
+    init(identifier: RawSpan, parameters: RawSpan?) {
+        self.identifier = identifier
+        self.parameters = parameters
+    }
+}
+
+/// A certificate's fields as views of its DER, and the fields decoded from it: what parsing produces.
+///
+/// Read with section readers (offsets from each element's contents), the whole-element views (the `TBSCertificate`,
+/// names, key info, parameters) with `bytes(since:)` from the position before them in the reader that holds them.
+struct X509Layout: ~Escapable {
+    var version: Int
+    var tbsCertificate: RawSpan
+    var serialNumber: RawSpan
+    var signatureAlgorithm: X509Algorithm
+    var signature: RawSpan
+    var issuer: RawSpan
+    var subject: RawSpan
+    var notBefore: X509Time
+    var notAfter: X509Time
+    var subjectPublicKeyInfo: RawSpan
+    var publicKeyAlgorithm: X509Algorithm
+    var namedCurve: RawSpan?
+    var publicKey: RawSpan
+    /// The extension list's contents.
+    var extensions: RawSpan?
     var basicConstraints: X509BasicConstraints?
     var keyUsage: X509KeyUsage?
-    var extendedKeyUsage: Range<Int>?
-
-    /// The identifier whose contents are at `range` (checked when parsed).
-    func identifier(_ range: Range<Int>, in der: RawSpan) -> ASN1ObjectIdentifier {
-        ASN1ObjectIdentifier(validated: der.extracting(range))
-    }
-
-    /// A reader over the children of `element`: the input up to the element's end, from its contents.
-    @_lifetime(copy der)
-    static func children(_ der: RawSpan, _ element: ASN1Element) throws(BytesError) -> AlignedBytesReader {
-        try AlignedBytesReader(der.extracting(0..<element.contents.upperBound), atByteOffset: element.contents.lowerBound)
-    }
+    var extendedKeyUsage: RawSpan?
 
     /// The most elements nested in one another that a certificate may have (X.509 needs about 8).
     static var maximumDepth: Int { 32 }
 
-    /// Checks that every constructed element in `range` is made of whole elements, to `depth` levels.
-    static func checkStructure(_ der: RawSpan, _ range: Range<Int>, depth: Int) throws(BytesError) {
+    /// Checks that every constructed element in `contents` is made of whole elements, to `depth` levels.
+    static func checkStructure(_ contents: RawSpan, depth: Int) throws(BytesError) {
         guard depth < maximumDepth else { throw .invalidValue }
-        var reader = try AlignedBytesReader(der.extracting(0..<range.upperBound), atByteOffset: range.lowerBound)
+        var reader = AlignedBytesReader(contents)
         while !reader.isAtEnd {
             let element = try reader.readASN1Element()
-            if element.tag.isConstructed { try checkStructure(der, element.contents, depth: depth &+ 1) }
+            if element.tag.isConstructed { try checkStructure(reader.span.extracting(element.contents), depth: depth &+ 1) }
         }
     }
 
-    init(parsing der: RawSpan) throws(BytesError) {
-        var outer = AlignedBytesReader(der)
-        let certificate = try outer.readASN1Element(.sequence)
-        guard outer.isAtEnd else { throw .trailingData }
+    /// Parses a certificate, locating an error at the start of the part that failed: the extension or relative name
+    /// where one did, otherwise the `TBSCertificate`'s field or the certificate's element.
+    @_lifetime(copy der)
+    init(parsing der: RawSpan) throws(LocatedBytesError) {
         // Every constructed element is read below except algorithm parameters and name attribute values, which
         // `checkStructure` walks where they're constructed. (A walk of the whole certificate first, and a
         // duplicate check that parsed each earlier extension again, made parsing 1.7–2.3x the instructions: 14 K against 8.1 K
         // for Apple Root CA - G3, 28 K against 12 K for ACCVRAIZ1, with 9 extensions.)
+        // Each level's reader, and the position of the element being read in it: an error is located there.
+        var outer = AlignedBytesReader(der)
+        // (Readers are noncopyable: initialized on every path, so empty until read.)
+        var fields = AlignedBytesReader(der.extracting(0..<0))
+        var tbs = AlignedBytesReader(der.extracting(0..<0))
+        var fieldStart = fields.position
+        // Where an extension or a relative name located its own error.
+        var failure: LocatedBytesError?
+        let outerAlgorithm: RawSpan
 
-        var fields = try Self.children(der, certificate)
-        let tbs = try fields.readASN1Element(.sequence)
-        tbsCertificate = tbs.range
-        let outerAlgorithm = try fields.readASN1Element(.sequence)
-        let signatureBits = try fields.readASN1Element(.bitString)
-        guard fields.isAtEnd else { throw .trailingData }
-        signature = try Self.bitString(der, signatureBits, allowingUnusedBits: false)
-        (signatureAlgorithm, signatureParameters) = try Self.algorithm(der, outerAlgorithm)
+        do throws(BytesError) {
+            fields = try outer.readASN1(.sequence)
+            try outer.expectEnd()
+        } catch {
+            throw outer.located(error, in: der)
+        }
+        // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }.
+        do throws(BytesError) {
+            fieldStart = fields.position
+            tbs = try fields.readASN1(.sequence)
+            tbsCertificate = fields.bytes(since: fieldStart)
+            fieldStart = fields.position
+            signatureAlgorithm = try Self.algorithm(&fields)
+            outerAlgorithm = fields.bytes(since: fieldStart)
+            fieldStart = fields.position
+            signature = try Self.readBitString(&fields, .bitString, allowingUnusedBits: false)
+            fieldStart = fields.position
+            try fields.expectEnd()
+        } catch {
+            fields.rewind(to: fieldStart)
+            throw fields.located(error, in: der)
+        }
 
-        var reader = try Self.children(der, tbs)
-        // version [0] EXPLICIT INTEGER DEFAULT v1.
-        if reader.nextASN1Tag == .contextSpecific(0, constructed: true) {
-            let wrapper = try reader.readASN1Element()
-            var inner = try Self.children(der, wrapper)
-            let value = try Self.smallInteger(der, inner.readASN1Element(.integer))
-            guard inner.isAtEnd else { throw .trailingData }
-            guard value >= 1, value <= 2 else { throw .invalidValue } // v1 is the default: omitted in DER.
-            version = value &+ 1
+        do throws(BytesError) {
+            // version [0] EXPLICIT INTEGER DEFAULT v1.
+            fieldStart = tbs.position
+            version = 1
+            let versionTag = ASN1Tag.contextSpecific(0, constructed: true)
+            if tbs.nextASN1Tag == versionTag {
+                let value = try tbs.readASN1(versionTag) { wrapper throws(BytesError) in try wrapper.readASN1SmallInteger() }
+                guard value >= 1, value <= 2 else { throw .invalidValue } // v1 is the default: omitted in DER.
+                version = value &+ 1
+            }
+            fieldStart = tbs.position
+            serialNumber = try tbs.readASN1Contents(.integer)
+            try Self.checkInteger(serialNumber)
+            // The inner signature algorithm must be the outer one (RFC 5280, 4.1.1.2).
+            fieldStart = tbs.position
+            _ = try tbs.readASN1Element(.sequence)
+            guard tbs.bytes(since: fieldStart).bytesEqual(outerAlgorithm) else { throw .invalidValue }
+            fieldStart = tbs.position
+            var issuerName = try tbs.readASN1(.sequence)
+            try Self.checkName(&issuerName, in: der, failure: &failure)
+            issuer = tbs.bytes(since: fieldStart)
+            fieldStart = tbs.position
+            var times = try tbs.readASN1(.sequence)
+            notBefore = try Self.readTime(&times)
+            notAfter = try Self.readTime(&times)
+            try times.expectEnd()
+            fieldStart = tbs.position
+            var subjectName = try tbs.readASN1(.sequence)
+            try Self.checkName(&subjectName, in: der, failure: &failure)
+            subject = tbs.bytes(since: fieldStart)
+            fieldStart = tbs.position
+            var keyFields = try tbs.readASN1(.sequence)
+            publicKeyAlgorithm = try Self.algorithm(&keyFields)
+            publicKey = try Self.readBitString(&keyFields, .bitString, allowingUnusedBits: false)
+            try keyFields.expectEnd()
+            subjectPublicKeyInfo = tbs.bytes(since: fieldStart)
+            namedCurve = nil
+            if let parameters = publicKeyAlgorithm.parameters, parameters.byteOffsetLoad(0) == ASN1Tag.objectIdentifier.rawValue {
+                // The whole element was read as the parameters: its contents are the identifier.
+                var element = AlignedBytesReader(parameters)
+                let curve = try element.readASN1Contents(.objectIdentifier)
+                try ASN1ObjectIdentifier.validate(curve)
+                namedCurve = curve
+            }
+            // issuerUniqueID [1] and subjectUniqueID [2] (v2 and v3), then extensions [3] (v3).
+            for number: UInt8 in 1...2 where tbs.nextASN1Tag == .contextSpecific(number, constructed: false) {
+                fieldStart = tbs.position
+                guard version >= 2 else { throw .invalidValue }
+                _ = try Self.readBitString(&tbs, .contextSpecific(number, constructed: false), allowingUnusedBits: true)
+            }
+            extensions = nil
+            basicConstraints = nil
+            keyUsage = nil
+            extendedKeyUsage = nil
+            let extensionsTag = ASN1Tag.contextSpecific(3, constructed: true)
+            if tbs.nextASN1Tag == extensionsTag {
+                fieldStart = tbs.position
+                guard version == 3 else { throw .invalidValue }
+                var wrapper = try tbs.readASN1(extensionsTag)
+                var list = try wrapper.readASN1(.sequence)
+                try wrapper.expectEnd()
+                guard !list.isAtEnd else { throw .invalidValue } // SIZE (1..MAX).
+                extensions = list.span
+                extendedKeyUsage = try Self.parseExtensions(
+                    &list, in: der, failure: &failure, basicConstraints: &basicConstraints, keyUsage: &keyUsage
+                )
+            }
+            fieldStart = tbs.position
+            try tbs.expectEnd()
+        } catch {
+            if let failure { throw failure }
+            tbs.rewind(to: fieldStart)
+            throw tbs.located(error, in: der)
         }
-        let serial = try reader.readASN1Element(.integer)
-        try Self.checkInteger(der, serial)
-        serialNumber = serial.contents
-        // The inner signature algorithm must be the outer one (RFC 5280, 4.1.1.2).
-        let innerAlgorithm = try reader.readASN1Element(.sequence)
-        guard der.extracting(innerAlgorithm.range).bytesEqual(der.extracting(outerAlgorithm.range)) else { throw .invalidValue }
-        let issuerName = try reader.readASN1Element(.sequence)
-        try Self.checkName(der, issuerName)
-        issuer = issuerName.range
-        let validity = try reader.readASN1Element(.sequence)
-        var times = try Self.children(der, validity)
-        notBefore = try Self.time(der, times.readASN1Element())
-        notAfter = try Self.time(der, times.readASN1Element())
-        guard times.isAtEnd else { throw .trailingData }
-        let subjectName = try reader.readASN1Element(.sequence)
-        try Self.checkName(der, subjectName)
-        subject = subjectName.range
-        let keyInfo = try reader.readASN1Element(.sequence)
-        subjectPublicKeyInfo = keyInfo.range
-        var keyFields = try Self.children(der, keyInfo)
-        (publicKeyAlgorithm, publicKeyParameters) = try Self.algorithm(der, keyFields.readASN1Element(.sequence))
-        publicKey = try Self.bitString(der, keyFields.readASN1Element(.bitString), allowingUnusedBits: false)
-        guard keyFields.isAtEnd else { throw .trailingData }
-        if let parameters = publicKeyParameters, der.byteOffsetLoad(parameters.lowerBound) == ASN1Tag.objectIdentifier.rawValue {
-            let element = try ASN1Element.parseHeader(der, at: parameters.lowerBound)
-            try ASN1ObjectIdentifier.validate(der.extracting(element.contents))
-            namedCurve = element.contents
-        }
-        // issuerUniqueID [1] and subjectUniqueID [2] (v2 and v3), then extensions [3] (v3).
-        for number: UInt8 in 1...2 where reader.nextASN1Tag == .contextSpecific(number, constructed: false) {
-            guard version >= 2 else { throw .invalidValue }
-            _ = try Self.bitString(der, reader.readASN1Element(), allowingUnusedBits: true)
-        }
-        if reader.nextASN1Tag == .contextSpecific(3, constructed: true) {
-            guard version == 3 else { throw .invalidValue }
-            let wrapper = try reader.readASN1Element()
-            var inner = try Self.children(der, wrapper)
-            let list = try inner.readASN1Element(.sequence)
-            guard inner.isAtEnd else { throw .trailingData }
-            guard !list.contents.isEmpty else { throw .invalidValue } // SIZE (1..MAX).
-            try parseExtensions(der, list)
-            extensions = list.contents
-        }
-        guard reader.isAtEnd else { throw .trailingData }
     }
 
     /// The most extensions a certificate may have: more is refused (``BytesError/invalidValue``).
     static var maximumExtensionCount: Int { 64 }
 
-    /// Checks each extension, rejects duplicates, and decodes the ones this type knows.
-    mutating func parseExtensions(_ der: RawSpan, _ list: ASN1Element) throws(BytesError) {
-        var reader = try Self.children(der, list)
-        // Every identifier so far, to refuse a second of any (RFC 5280, 4.2). At most `maximumExtensionCount`: real
-        // certificates have fewer than 30, and past 16 the check re-read every earlier extension, so 16,000 of them (a
-        // 192 KB certificate, parsed before its signature is checked) took 2.6 s.
+    /// Checks each extension in `list` (the extension list's contents), rejects duplicates, and decodes the ones this
+    /// type knows: the extended key usage is returned, the others set. An extension's error is located at its start
+    /// in `failure`.
+    @_lifetime(copy list)
+    static func parseExtensions(
+        _ list: inout AlignedBytesReader, in der: RawSpan, failure: inout LocatedBytesError?,
+        basicConstraints: inout X509BasicConstraints?, keyUsage: inout X509KeyUsage?
+    ) throws(BytesError) -> RawSpan? {
+        // Every identifier element so far (offsets in `list`), to refuse a second of any (RFC 5280, 4.2). At most
+        // `maximumExtensionCount`: real certificates have fewer than 30, and past 16 the check re-read every earlier
+        // extension, so 16,000 of them (a 192 KB certificate, parsed before its signature is checked) took 2.6 s.
         var seen = InlineArray<64, Range<Int>>(repeating: 0..<0)
         var count = 0
-        while !reader.isAtEnd {
-            guard count < Self.maximumExtensionCount else { throw .invalidValue }
-            let element = try reader.readASN1Element(.sequence)
-            let parts = try Self.extensionParts(der, element)
-            let identifier = der.extracting(parts.identifier)
-            for index in 0..<count {
-                guard !der.extracting(seen[index]).bytesEqual(identifier) else { throw .invalidValue }
-            }
-            seen[count] = parts.identifier
-            count &+= 1
-            let value = parts.value
-            if ASN1ObjectIdentifier.basicConstraints.matches(identifier) {
-                basicConstraints = try Self.parseBasicConstraints(der, value)
-            } else if ASN1ObjectIdentifier.keyUsage.matches(identifier) {
-                keyUsage = try Self.parseKeyUsage(der, value)
-            } else if ASN1ObjectIdentifier.extendedKeyUsage.matches(identifier) {
-                extendedKeyUsage = try Self.parseObjectIdentifierSequence(der, value)
+        var extendedKeyUsage: RawSpan?
+        while !list.isAtEnd {
+            let start = list.position
+            do throws(BytesError) {
+                guard count < Self.maximumExtensionCount else { throw .invalidValue }
+                let element = try list.readASN1Element(.sequence)
+                let parts = try Self.extensionParts(list.span.extracting(element.contents))
+                // The identifier is the extension's first element, in the short form (at most 63 bytes of contents):
+                // comparing whole elements compares the contents.
+                let identifierStart = element.contents.lowerBound
+                let identifier = identifierStart..<(identifierStart &+ 2 &+ parts.identifierContents.byteCount)
+                for index in 0..<count {
+                    guard !list.span.extracting(seen[index]).bytesEqual(list.span.extracting(identifier)) else { throw .invalidValue }
+                }
+                seen[count] = identifier
+                count &+= 1
+                if ASN1ObjectIdentifier.basicConstraints.matches(parts.identifierContents) {
+                    basicConstraints = try Self.parseBasicConstraints(parts.value)
+                } else if ASN1ObjectIdentifier.keyUsage.matches(parts.identifierContents) {
+                    keyUsage = try Self.parseKeyUsage(parts.value)
+                } else if ASN1ObjectIdentifier.extendedKeyUsage.matches(parts.identifierContents) {
+                    extendedKeyUsage = try Self.parseObjectIdentifierSequence(parts.value)
+                }
+            } catch {
+                list.rewind(to: start)
+                failure = failure ?? list.located(error, in: der)
+                throw error
             }
         }
+        return extendedKeyUsage
     }
 
-    /// An extension's identifier contents, criticality, and value contents.
-    static func extensionParts(_ der: RawSpan, _ element: ASN1Element) throws(BytesError) -> (identifier: Range<Int>, isCritical: Bool, value: Range<Int>) {
-        var fields = try children(der, element)
-        let identifier = try fields.readASN1Element(.objectIdentifier)
-        try ASN1ObjectIdentifier.validate(der.extracting(identifier.contents))
+    /// An extension from its `SEQUENCE`'s contents: identifier, criticality, and value contents.
+    @_lifetime(copy contents)
+    static func extensionParts(_ contents: RawSpan) throws(BytesError) -> X509Extension {
+        var fields = AlignedBytesReader(contents)
+        let identifier = try fields.readASN1Contents(.objectIdentifier)
+        try ASN1ObjectIdentifier.validate(identifier)
         var isCritical = false
         if fields.nextASN1Tag == .boolean {
-            isCritical = try boolean(der, fields.readASN1Element())
+            isCritical = try boolean(fields.readASN1Contents(.boolean))
             guard isCritical else { throw .invalidValue } // FALSE is the default: omitted in DER.
         }
-        let value = try fields.readASN1Element(.octetString)
-        guard fields.isAtEnd else { throw .trailingData }
-        return (identifier.contents, isCritical, value.contents)
+        let value = try fields.readASN1Contents(.octetString)
+        try fields.expectEnd()
+        return X509Extension(identifierContents: identifier, isCritical: isCritical, value: value)
     }
 
     /// `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER (0..MAX) OPTIONAL }`.
-    static func parseBasicConstraints(_ der: RawSpan, _ value: Range<Int>) throws(BytesError) -> X509BasicConstraints {
-        var outer = try AlignedBytesReader(der.extracting(0..<value.upperBound), atByteOffset: value.lowerBound)
-        let sequence = try outer.readASN1Element(.sequence)
-        guard outer.isAtEnd else { throw .trailingData }
-        var fields = try children(der, sequence)
-        var constraints = X509BasicConstraints(isCertificateAuthority: false, pathLengthConstraint: nil)
-        if fields.nextASN1Tag == .boolean {
-            constraints.isCertificateAuthority = try boolean(der, fields.readASN1Element())
-            guard constraints.isCertificateAuthority else { throw .invalidValue } // FALSE is the default: omitted in DER.
+    static func parseBasicConstraints(_ value: RawSpan) throws(BytesError) -> X509BasicConstraints {
+        try parseDER(value, .sequence) { fields throws(BytesError) in
+            var constraints = X509BasicConstraints(isCertificateAuthority: false, pathLengthConstraint: nil)
+            if fields.nextASN1Tag == .boolean {
+                constraints.isCertificateAuthority = try boolean(fields.readASN1Contents(.boolean))
+                guard constraints.isCertificateAuthority else { throw .invalidValue } // FALSE is the default: omitted in DER.
+            }
+            if fields.nextASN1Tag == .integer {
+                constraints.pathLengthConstraint = try fields.readASN1SmallInteger() // Negative ones throw.
+            }
+            return constraints
         }
-        if fields.nextASN1Tag == .integer {
-            let length = try smallInteger(der, fields.readASN1Element())
-            guard length >= 0 else { throw .invalidValue }
-            constraints.pathLengthConstraint = length
-        }
-        guard fields.isAtEnd else { throw .trailingData }
-        return constraints
     }
 
     /// `KeyUsage ::= BIT STRING`, bits 0 through 8.
-    static func parseKeyUsage(_ der: RawSpan, _ value: Range<Int>) throws(BytesError) -> X509KeyUsage {
-        var outer = try AlignedBytesReader(der.extracting(0..<value.upperBound), atByteOffset: value.lowerBound)
-        let element = try outer.readASN1Element(.bitString)
-        guard outer.isAtEnd else { throw .trailingData }
-        let bits = try bitString(der, element, allowingUnusedBits: true)
-        guard bits.count <= 2 else { throw .invalidValue }
+    static func parseKeyUsage(_ value: RawSpan) throws(BytesError) -> X509KeyUsage {
+        var outer = AlignedBytesReader(value)
+        let bits = try readBitString(&outer, .bitString, allowingUnusedBits: true)
+        try outer.expectEnd()
+        guard bits.byteCount <= 2 else { throw .invalidValue }
         var usage: UInt16 = 0
-        for index in 0..<bits.count {
-            let byte = der.byteOffsetLoad(bits.lowerBound &+ index)
+        for index in 0..<bits.byteCount {
+            let byte = bits.byteOffsetLoad(index)
             // Bit string bit 8 × index + k is the byte's bit 7 − k.
             for k in 0..<8 where byte & (0x80 >> k) != 0 {
                 let bit = 8 &* index &+ k
@@ -654,108 +721,121 @@ struct X509Layout: Sendable {
     }
 
     /// A `SEQUENCE SIZE (1..MAX) OF OBJECT IDENTIFIER` (extended key usage): its contents.
-    static func parseObjectIdentifierSequence(_ der: RawSpan, _ value: Range<Int>) throws(BytesError) -> Range<Int> {
-        var outer = try AlignedBytesReader(der.extracting(0..<value.upperBound), atByteOffset: value.lowerBound)
-        let sequence = try outer.readASN1Element(.sequence)
-        guard outer.isAtEnd else { throw .trailingData }
-        guard !sequence.contents.isEmpty else { throw .invalidValue }
-        var fields = try children(der, sequence)
-        while !fields.isAtEnd {
-            let identifier = try fields.readASN1Element(.objectIdentifier)
-            try ASN1ObjectIdentifier.validate(der.extracting(identifier.contents))
+    @_lifetime(copy value)
+    static func parseObjectIdentifierSequence(_ value: RawSpan) throws(BytesError) -> RawSpan {
+        var outer = AlignedBytesReader(value)
+        var sequence = try outer.readASN1(.sequence)
+        try outer.expectEnd()
+        guard !sequence.isAtEnd else { throw .invalidValue }
+        while !sequence.isAtEnd {
+            try ASN1ObjectIdentifier.validate(sequence.readASN1Contents(.objectIdentifier))
         }
-        return sequence.contents
+        return sequence.span
     }
 
-    /// `AlgorithmIdentifier ::= SEQUENCE { algorithm OBJECT IDENTIFIER, parameters ANY OPTIONAL }`: the identifier's
-    /// contents, and the parameters element if present.
-    static func algorithm(_ der: RawSpan, _ element: ASN1Element) throws(BytesError) -> (Range<Int>, Range<Int>?) {
-        var fields = try children(der, element)
-        let identifier = try fields.readASN1Element(.objectIdentifier)
-        try ASN1ObjectIdentifier.validate(der.extracting(identifier.contents))
-        var parameters: Range<Int>?
-        if !fields.isAtEnd {
-            let element = try fields.readASN1Element()
-            if element.tag.isConstructed { try checkStructure(der, element.contents, depth: 1) }
-            parameters = element.range
-        }
-        guard fields.isAtEnd else { throw .trailingData }
-        return (identifier.contents, parameters)
+    /// Reads `AlgorithmIdentifier ::= SEQUENCE { algorithm OBJECT IDENTIFIER, parameters ANY OPTIONAL }`.
+    @_lifetime(copy fields)
+    static func algorithm(_ fields: inout AlignedBytesReader) throws(BytesError) -> X509Algorithm {
+        var algorithm = try fields.readASN1(.sequence)
+        let identifier = try algorithm.readASN1Contents(.objectIdentifier)
+        try ASN1ObjectIdentifier.validate(identifier)
+        guard !algorithm.isAtEnd else { return X509Algorithm(identifier: identifier, parameters: nil) }
+        let start = algorithm.position
+        let element = try algorithm.readASN1Element()
+        if element.tag.isConstructed { try checkStructure(algorithm.span.extracting(element.contents), depth: 1) }
+        let parameters = algorithm.bytes(since: start)
+        try algorithm.expectEnd()
+        return X509Algorithm(identifier: identifier, parameters: parameters)
     }
 
-    /// `Name ::= SEQUENCE OF SET SIZE (1..MAX) OF SEQUENCE { type OBJECT IDENTIFIER, value ANY }`.
-    static func checkName(_ der: RawSpan, _ name: ASN1Element) throws(BytesError) {
-        var names = try children(der, name)
+    /// Checks a `Name ::= SEQUENCE OF SET SIZE (1..MAX) OF SEQUENCE { type OBJECT IDENTIFIER, value ANY }`, given its
+    /// contents. A relative name's error is located at its start in `failure`.
+    static func checkName(_ names: inout AlignedBytesReader, in der: RawSpan, failure: inout LocatedBytesError?) throws(BytesError) {
         while !names.isAtEnd {
-            let set = try names.readASN1Element(.set)
-            guard !set.contents.isEmpty else { throw .invalidValue }
-            var attributes = try children(der, set)
-            while !attributes.isAtEnd {
-                var pair = try children(der, attributes.readASN1Element(.sequence))
-                let type = try pair.readASN1Element(.objectIdentifier)
-                try ASN1ObjectIdentifier.validate(der.extracting(type.contents))
-                let value = try pair.readASN1Element()
-                if value.tag.isConstructed { try checkStructure(der, value.contents, depth: 1) }
-                guard pair.isAtEnd else { throw .trailingData }
+            let start = names.position
+            do throws(BytesError) {
+                var attributes = try names.readASN1(.set)
+                guard !attributes.isAtEnd else { throw .invalidValue }
+                while !attributes.isAtEnd {
+                    try attributes.readASN1(.sequence) { pair throws(BytesError) in
+                        try ASN1ObjectIdentifier.validate(pair.readASN1Contents(.objectIdentifier))
+                        let value = try pair.readASN1Element()
+                        if value.tag.isConstructed { try checkStructure(pair.span.extracting(value.contents), depth: 1) }
+                    }
+                }
+            } catch {
+                names.rewind(to: start)
+                failure = failure ?? names.located(error, in: der)
+                throw error
             }
         }
     }
 
-    /// A `BIT STRING`'s bytes after the unused-bits count. DER: the unused bits (0–7, none in an empty string) are
-    /// zero; `allowingUnusedBits` false requires a whole number of bytes.
-    static func bitString(_ der: RawSpan, _ element: ASN1Element, allowingUnusedBits: Bool) throws(BytesError) -> Range<Int> {
-        guard element.tag == .bitString || element.tag.rawValue & 0xE0 == 0x80 else { throw .mismatch }
-        let contents = element.contents
-        guard !contents.isEmpty else { throw .invalidValue }
-        let unused = der.byteOffsetLoad(contents.lowerBound)
+    /// Reads a `BIT STRING` tagged `tag` and returns its bytes after the unused-bits count (``bitString(_:_:allowingUnusedBits:)``).
+    @_lifetime(copy reader)
+    static func readBitString(_ reader: inout AlignedBytesReader, _ tag: ASN1Tag, allowingUnusedBits: Bool) throws(BytesError) -> RawSpan {
+        let element = try reader.readASN1Element(tag)
+        return try bitString(tag, reader.span.extracting(element.contents), allowingUnusedBits: allowingUnusedBits)
+    }
+
+    /// A `BIT STRING`'s bytes after the unused-bits count, from its tag (``ASN1Tag/bitString`` or an implicit
+    /// context-specific one) and contents. DER: the unused bits (0–7, none in an empty string) are zero;
+    /// `allowingUnusedBits` false requires a whole number of bytes.
+    @_lifetime(copy contents)
+    static func bitString(_ tag: ASN1Tag, _ contents: RawSpan, allowingUnusedBits: Bool) throws(BytesError) -> RawSpan {
+        guard tag == .bitString || tag.isContextSpecificPrimitive else { throw .mismatch }
+        guard contents.byteCount > 0 else { throw .invalidValue }
+        let unused = contents.byteOffsetLoad(0)
         guard unused <= 7 else { throw .invalidValue }
         if unused != 0 {
-            guard allowingUnusedBits, contents.count >= 2 else { throw .invalidValue }
-            let last = der.byteOffsetLoad(contents.upperBound &- 1)
+            guard allowingUnusedBits, contents.byteCount >= 2 else { throw .invalidValue }
+            let last = contents.byteOffsetLoad(contents.byteCount &- 1)
             guard last & (UInt8(1) << unused &- 1) == 0 else { throw .invalidValue }
         }
-        return (contents.lowerBound &+ 1)..<contents.upperBound
+        return contents.extracting(droppingFirst: 1)
     }
 
     /// Checks an `INTEGER`'s contents: at least one byte, in the shortest form.
-    static func checkInteger(_ der: RawSpan, _ element: ASN1Element) throws(BytesError) {
-        let contents = element.contents
-        guard !contents.isEmpty else { throw .invalidValue }
-        if contents.count >= 2 {
-            let first = der.byteOffsetLoad(contents.lowerBound), second = der.byteOffsetLoad(contents.lowerBound &+ 1)
+    static func checkInteger(_ contents: RawSpan) throws(BytesError) {
+        guard contents.byteCount > 0 else { throw .invalidValue }
+        if contents.byteCount >= 2 {
+            let first = contents.byteOffsetLoad(0), second = contents.byteOffsetLoad(1)
             guard !(first == 0x00 && second < 0x80), !(first == 0xFF && second >= 0x80) else { throw .invalidValue }
         }
     }
 
-    /// An `INTEGER` that fits in 62 bits.
-    static func smallInteger(_ der: RawSpan, _ element: ASN1Element) throws(BytesError) -> Int {
-        guard element.tag == .integer else { throw .mismatch }
-        try checkInteger(der, element)
-        let contents = element.contents
-        guard contents.count <= 7 else { throw .invalidValue }
-        var value = Int(Int8(bitPattern: der.byteOffsetLoad(contents.lowerBound)))
-        for offset in contents.dropFirst() {
-            value = value &<< 8 | Int(der.byteOffsetLoad(offset))
+    /// An `INTEGER`'s contents that fit in 62 bits, as a value.
+    static func smallInteger(_ contents: RawSpan) throws(BytesError) -> Int {
+        try checkInteger(contents)
+        guard contents.byteCount <= 7 else { throw .invalidValue }
+        var value = Int(Int8(bitPattern: contents.byteOffsetLoad(0)))
+        for offset in 1..<contents.byteCount {
+            value = value &<< 8 | Int(contents.byteOffsetLoad(offset))
         }
         return value
     }
 
-    /// A `BOOLEAN`: one byte, `00` or `FF`.
-    static func boolean(_ der: RawSpan, _ element: ASN1Element) throws(BytesError) -> Bool {
-        guard element.tag == .boolean else { throw .mismatch }
-        guard element.contents.count == 1 else { throw .invalidValue }
-        switch der.byteOffsetLoad(element.contents.lowerBound) {
+    /// A `BOOLEAN`'s contents: one byte, `00` or `FF`.
+    static func boolean(_ contents: RawSpan) throws(BytesError) -> Bool {
+        guard contents.byteCount == 1 else { throw .invalidValue }
+        switch contents.byteOffsetLoad(0) {
         case 0x00: return false
         case 0xFF: return true
         default: throw .invalidValue
         }
     }
 
-    /// A `Time ::= CHOICE { utcTime UTCTime, generalTime GeneralizedTime }`.
-    static func time(_ der: RawSpan, _ element: ASN1Element) throws(BytesError) -> X509Time {
+    /// Reads a `Time ::= CHOICE { utcTime UTCTime, generalTime GeneralizedTime }`.
+    static func readTime(_ reader: inout AlignedBytesReader) throws(BytesError) -> X509Time {
+        let element = try reader.readASN1Element()
         guard element.tag == .utcTime || element.tag == .generalizedTime else { throw .mismatch }
-        return try X509Time(contents: der.extracting(element.contents), tag: element.tag)
+        return try X509Time(contents: reader.span.extracting(element.contents), tag: element.tag)
     }
+}
+
+extension ASN1Tag {
+    /// Whether the tag is context-specific and primitive: an implicitly tagged primitive type.
+    var isContextSpecificPrimitive: Bool { rawValue & 0xE0 == 0x80 }
 }
 
 // MARK: - PEM
@@ -791,7 +871,7 @@ extension X509Certificate {
     static func pssParameters(_ element: RawSpan) throws(BytesError) -> RSA.PSSParameters {
         var reader = AlignedBytesReader(element)
         let contents = try reader.readASN1Contents(.sequence)
-        try reader.expectASN1End()
+        try reader.expectEnd()
         return try RSA.PSSParameters(der: contents)
     }
 }

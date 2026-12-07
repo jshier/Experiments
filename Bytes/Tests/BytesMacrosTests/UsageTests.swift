@@ -407,4 +407,32 @@ struct OrderedEverything: Equatable {
         var short = AlignedBytesReader(bytes.span.bytes.extracting(0..<10))
         #expect(throws: BytesError.insufficientData) { _ = try short.read(Header.self) }
     }
+
+    /// A record's write checks its capacity once, before any field, and one that throws partway (a one-of index
+    /// with no alternative) leaves the writer where it was.
+    @Test func recordWritesLeaveTheWriterWhereItWasWhenTheyThrow() throws {
+        let header = Header(version: 20, method: .deflate, date: DOSDate(yearsSince1980: 1, month: 2, day: 3), offset: 0, length: 0)
+        var short = [UInt8](repeating: 0, count: Header.byteCount - 1)
+        var span = short.mutableSpan
+        var writer = AlignedBytesWriter(&span)
+        #expect(throws: BytesError.insufficientCapacity) { try writer.write(header) }
+        #expect(writer.byteCount == 0)
+
+        var room = [UInt8](repeating: 0, count: 64)
+        var roomSpan = room.mutableSpan
+        var alternatives = AlignedBytesWriter(&roomSpan)
+        try alternatives.write(UInt8(1))
+        #expect(throws: BytesError.invalidValue) { try alternatives.write(Alternatives(any: Magic(), variant: .crc, index: 5)) }
+        #expect(alternatives.byteCount == 1)
+    }
+
+    /// Bit fields read on their own consume nothing when a reserved bit is set or a field has no case.
+    @Test func bitFieldsConsumeNothingWhenTheyThrow() {
+        for byte: UInt8 in [0b0000_0001, 0b0001_1000] { // Reserved bit 0; QoS 3.
+            let bytes = [byte]
+            var reader = AlignedBytesReader(bytes.span)
+            #expect(throws: BytesError.invalidValue) { _ = try reader.read(ConnectFlags.self) }
+            #expect(reader.byteOffset == 0, "\(byte)")
+        }
+    }
 }

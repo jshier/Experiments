@@ -196,7 +196,7 @@ import Testing
         #expect(try reader.read(byteCount: UInt64(2)).byteCount == 2)
         var section = try reader.readSection(byteCount: UInt32(2))
         #expect(try section.read(UInt8.self) == 4)
-        #expect(throws: BytesError.insufficientData) { _ = try reader.read(byteCount: UInt64.max) }
+        #expect(throws: BytesError.invalidValue) { _ = try reader.read(byteCount: UInt64.max) } // Beyond Int: never.
         #expect(throws: BytesError.invalidValue) { _ = try reader.read(byteCount: Int32(-1)) }
         #expect(throws: BytesError.insufficientData) { try reader.skip(byteCount: UInt8(2)) }
         #expect(reader.remainingByteCount == 1)

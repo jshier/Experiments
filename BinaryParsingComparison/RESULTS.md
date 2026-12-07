@@ -15,6 +15,48 @@ Medians from `swift package --disable-sandbox benchmark`, M3 Ultra, macOS 27.2.1
 name their own versions). The 2026-11-19 section repeats every benchmark on an M1 Max; the others are M3 Ultra.
 `COMPARISON.md` is the write-up for swift-binary-parsing's authors: results, causes in the machine code, and a patch.
 
+## 2026-12-06, later: Bytes after the comparison's fixes (baselines `bpc-1206-final`, `bpc-1206-final-tuned`, `bpc-1206-final-elf`)
+
+Bytes took the two causes the first comparison found on its side, then fixes from an adversarial review of its
+primitives and macros (`COMPARISON.md`, "What Bytes changed after the first comparison"; `Bytes/Benchmarks/RESULTS.md`,
+same date). Same machine and compilers. New benchmark: "UInt32 big-endian, into an array: Bytes
+(read(_:_:count:))".
+
+**Bytes' rows, `bpc-1206-main` → `bpc-1206-final`** (instructions, time):
+
+| Row | Before | After |
+|---|---|---|
+| Zip, sub-cursors | 199 K, 7.4 µs | 143 K, 6.4 µs (−28%) |
+| Zip, macro records | 200 K, 7.4 µs | 143 K, 6.9 µs (−28%) |
+| Zip, field by field | 285 K, 9.9 µs | 263 K, 8.6 µs (−7.7%) |
+| `UInt32` into an array | 2,365 K, 76 µs (`forEach`) | 127 K, 14 µs (`read(_:_:count:)`) |
+| MQTT PUBLISH stream | 2,978 K, 165 µs | 2,900 K, 151 µs |
+| BPList sample / 1,000 records | 95 K / 25 M | 80 K / 22 M (−16% / −11%; 22–29% fewer mallocs) |
+| LZ4 exact literal copies | 49 M / 162 K | 45 M / 147 K (−8 to −9%) |
+| LZ4 overrun literal copies | 46.0 M / 153 K | 46.7 M / 155 K (+1.5%, time −3%; not traced) |
+| ELF `swift-help` / `helloworld` (`bpc-1206-final-elf`) | 9,463 / 4,983 | 9,013 / 4,877 |
+
+**Against `ParserSpan`** (`bpc-1206-final`; × = `ParserSpan` over Bytes, time):
+
+| Row | `main` | patched |
+|---|---:|---:|
+| Zip, field by field | 1.97 | 1.08 |
+| Zip, sub-cursors | 1.87 | 1.00 |
+| Zip, checked once | 2.18 | 0.96 |
+| `UInt32` into an array | 25 | 1.00 |
+| 24-bit per value | 3.07 | 1.73 |
+| MQTT | 1.63 | 1.14 |
+| LZ4 same algorithm | 1.07–1.14 | 1.07–1.17 |
+| QOI same algorithm | 0.96–1.01 | 0.95–1.00 |
+| Examples as published (ELF, PNG, PCAPNG, BPList) | 1.05–2.23 | 0.89–1.55 |
+
+The patched library no longer passes Bytes anywhere beyond noise (it had in the zip records, by 8–15%, and arrays, 5×).
+
+**Port changes:** `Integers.array32Bytes` (`read(Byte4.self, .bigEndian, count:)`); BPList's offset table, arrays,
+and UTF-16 strings through `readArray` and `read(_:_:count:)`. ELF tried `readArray` (`bpc-1206-final`: 10,131
+instructions for `swift-help`) and went back to `reserveCapacity` and `append` (9,013): `readArray`'s element closure,
+called from two paths, isn't inlined, and in place for all counts was 20% slower in time on its 56 headers.
+
 ## 2026-12-06: Bytes at 3426f29 against `main`, 0.0.4, and a patched `main` (baselines `bpc-1206-v004`, `bpc-1206-main`, `bpc-1206-tuned3`)
 
 Every benchmark against three versions of swift-binary-parsing, on the M3 Ultra (macOS 27.2.1, Swift 6.4.4, Xcode
@@ -496,3 +538,16 @@ Dependencies at their latest versions (swift-binary-parsing among them), Bytes a
 (`../Bytes/Benchmarks/RESULTS.md`). Instructions, every row: only "MQTT PUBLISH stream: Bytes" moved more than 2%
 (3.08 M → 2.98 M, −3.2%); the `ParserSpan` rows didn't move. Not traced: Bytes' readers changed only by
 `@export(implementation)` and the bounds checks, so one of them changed what this client compiles.
+
+## 2026-12-06: the parsing plan's adopters (baselines `bpc-1206-final`, `bpc-1206-final-elf` → `parsing-1206-after`)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`: the ELF port switches byte order by converting the identification's
+cursor (`LittleEndianBytesReader(reader)`, the new mode conversion) instead of a second reader at offset 16; the
+PCAPNG port pads packets with `skip(toMultipleOf: 4, relativeTo: blockStart)` (a new test puts a 13-byte block before
+the packets, so padding counted from the file's start fails it; it did, with the origin removed). `readArray(of:)`
+wasn't adopted for ELF's tables: the port builds the example's types, so it would need a second array.
+
+Instructions: ELF `swift-help` 10,000 → 8,975 against `bpc-1206-final` (9,013 in the ELF-only run COMPARISON.md
+quotes, so −0.4% there); ELF `helloworld` 4,951 → 4,911; section names 23 K → 22 K; MQTT PUBLISH stream 2,902 K →
+2,857 K (−1.6%); PCAPNG within 0.1%. Every other row within ±1% (the examples' own rows too, apart from PNG
+`tricolor.png`'s 33 K → 32 K, rounding). COMPARISON.md's tables stand.

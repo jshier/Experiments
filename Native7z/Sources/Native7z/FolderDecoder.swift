@@ -159,19 +159,17 @@ final class FolderDecoder {
     /// folder like the last) and output size.
     private func configure(_ object: CoderObject, method: UInt64, properties: ArraySlice<UInt8>, size: Int) throws(SevenZipError) {
         @inline(__always) func byte(_ index: Int) -> UInt8 { properties[properties.startIndex + index] }
-        @inline(__always) func little32(at index: Int) -> UInt32 {
-            UInt32(byte(index)) | UInt32(byte(index + 1)) << 8 | UInt32(byte(index + 2)) << 16 | UInt32(byte(index + 3)) << 24
-        }
         switch object {
         case let .copy(stream):
             stream.reset(size: size)
         case let .decoder(stream):
             switch method {
             case Coder.Method.lzma:
-                guard properties.count >= 5 else { throw .unsupportedFeature("LZMA properties") }
+                // The properties byte (lc, lp, pb), then the dictionary's size (32 bits, little-endian).
                 let lzma: LZMAProperties
                 do throws(BytesError) {
-                    lzma = try LZMAProperties(byte: byte(0), dictionarySize: Int(little32(at: 1)))
+                    var reader = AlignedBytesReader(properties.span.bytes)
+                    lzma = try LZMAProperties(byte: reader.read(Byte.self).rawValue, dictionarySize: Int(reader.read(Byte4.self, .littleEndian)))
                 } catch {
                     throw .unsupportedFeature("LZMA properties")
                 }
@@ -210,8 +208,10 @@ final class FolderDecoder {
         }
         var start: UInt32 = 0
         if !properties.isEmpty {
+            // The start offset: 32 bits, little-endian, and nothing else.
             guard properties.count == 4 else { throw .unsupportedFeature("\(Coder.name(of: method) ?? "filter") properties") }
-            start = UInt32(byte(0)) | UInt32(byte(1)) << 8 | UInt32(byte(2)) << 16 | UInt32(byte(3)) << 24
+            var reader = AlignedBytesReader(properties.span.bytes)
+            start = try! reader.read(Byte4.self, .littleEndian) // Can't fail: 4 bytes (checked).
         }
         let kind: Filter.Kind = switch method {
         case Coder.Method.x86: .x86

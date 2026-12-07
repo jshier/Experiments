@@ -58,8 +58,7 @@ public enum BPList {
     }
 
     static func readTrailer(_ data: RawSpan) throws(BytesError) -> ExampleBPList.Trailer {
-        var reader = try BigEndianBytesReader(data, atByteOffset: data.byteCount &- 32)
-        let fields = try reader.read(BPListTrailer.self)
+        let fields = try data.read(BPListTrailer.self, at: data.byteCount &- 32)
         let (offsetSize, objectReferenceSize) = (fields.offsetSize, fields.objectReferenceSize)
         let (topObjectIndex, offsetTableStart) = (fields.topObjectIndex, fields.offsetTableStart)
 
@@ -67,10 +66,10 @@ public enum BPList {
         guard !overflow else { throw .invalidValue }
         var table = try BigEndianBytesReader(data, atByteOffset: offsetTableStart)
         var entries = try table.readSection(byteCount: tableSize)
-        var offsetTable: [Int] = []
-        while !entries.isAtEnd {
+        // In place, a count known up front (none when entries are empty, as the example's loop to the end reads).
+        let offsetTable = try entries.readArray(count: offsetSize == 0 ? 0 : fields.objectCount, minimumElementByteCount: max(offsetSize, 1)) { entries throws(BytesError) in
             guard let offset = try Int(exactly: readUnsigned(&entries, byteCount: offsetSize)) else { throw .invalidValue }
-            offsetTable.append(offset)
+            return offset
         }
         return ExampleBPList.Trailer(
             topObjectIndex: topObjectIndex, objectReferenceSize: objectReferenceSize, offsetTable: offsetTable
@@ -105,19 +104,17 @@ public enum BPList {
             var units = try reader.readSection(byteCount: byteCount)
             // The code units in the machine's order first: one more allocation than the example's in-place
             // decoding, which can only decode the machine's order.
-            var codeUnits: [UInt16] = []
-            codeUnits.reserveCapacity(count)
-            while !units.isAtEnd {
-                try codeUnits.append(units.read(UInt16.self))
-            }
+            let codeUnits = try units.read(Byte2.self, .bigEndian, count: count)
             return .string(String(decoding: codeUnits, as: UTF16.self))
         case let (0x8, size): // A UID: read as data, as in the example.
             return try .data([UInt8](copying: reader.read(byteCount: size &+ 1)))
         case let (0xA, marker):
-            var references = try readReferences(&reader, count: readCount(&reader, marker), trailer)
-            var array: [ExampleBPList.Object] = []
-            while !references.isAtEnd {
-                try array.append(readObject(index: readReference(&references, trailer), data, trailer))
+            let count = try readCount(&reader, marker)
+            var references = try readReferences(&reader, count: count, trailer)
+            let array = try references.readArray(
+                count: trailer.objectReferenceSize == 0 ? 0 : count, minimumElementByteCount: max(trailer.objectReferenceSize, 1)
+            ) {
+                references throws(BytesError) in try readObject(index: readReference(&references, trailer), data, trailer)
             }
             return .array(array)
         case let (0xD, marker):

@@ -544,10 +544,14 @@ public struct ZipExtractor: ~Copyable {
             // What the directory claims, up to 64 KiB (AppleDouble files are attributes: kilobytes); a resource fork
             // larger than that grows the array as it's read, never on the size's word alone.
             bytes.reserveCapacity(Int(min(entry.uncompressedSize, 64 << 10)))
-            // One that can't be read is planned as a file, where its error is reported.
-            guard (try? job.archive.contents(of: entry, using: &linkDecoder!, password: options.password) { bytes.append(copying: $0) }) != nil,
+            // One that can't be read is planned as a file, where its error is reported. One whose first 4 bytes aren't
+            // AppleDouble's magic stops there (the thrown error only ends the decoding): it's a file named `._NAME`.
+            guard (try? job.archive.contents(of: entry, using: &linkDecoder!, password: options.password) { chunk throws(ZipError) in
+                bytes.append(copying: chunk)
+                if bytes.count >= 4, bytes.count - chunk.byteCount < 4, !AppleDouble.hasMagic(bytes.span.bytes) { throw .cancelled }
+            }) != nil,
                   let appleDouble = AppleDouble(
-                      bytes, skippingQuarantine: destination.options.quarantine != nil, keepsResourceFork: selected[item].kind == .file
+                      bytes.span.bytes, skippingQuarantine: destination.options.quarantine != nil, keepsResourceFork: selected[item].kind == .file
                   )
             else { continue }
             merged.insert(index)

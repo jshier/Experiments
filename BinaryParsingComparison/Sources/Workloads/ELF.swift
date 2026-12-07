@@ -8,8 +8,9 @@ import BytesMacros
 // - The 16 identification bytes, the same in every ELF file, are a `@BinaryRecord` of single bytes: class, byte
 //   order, version, and OS ABI by name, each enum checked as it's read, then 7 bytes of padding.
 // - Everything after them is in the byte order the identification names. That's decided once: the parser is
-//   generic over the cursor's byte order (`LittleEndianBytesReader` or `BigEndianBytesReader`), so each order
-//   compiles to its own code, with no test per field. (The example passes an `Endianness` value to every read.)
+//   generic over the cursor's byte order (the identification's cursor converted to a `LittleEndianBytesReader` or
+//   `BigEndianBytesReader`, continuing where it is), so each order compiles to its own code, with no test per
+//   field. (The example passes an `Endianness` value to every read.)
 //   The headers are `@BinaryRecord`s without a byte order, which read in the cursor's.
 // - Each header (or the part of one that doesn't depend on the class) is a fixed-size record, so its fields'
 //   bounds checks fold to one per record.
@@ -166,16 +167,17 @@ public enum ELF {
         var reader = AlignedBytesReader(data)
         let identification = try reader.read(ELFIdentification.self)
         return switch identification.byteOrder {
-        case .little: try parse(data, identification, LittleEndianBytes.self)
-        case .big: try parse(data, identification, BigEndianBytes.self)
+        case .little: try parse(LittleEndianBytesReader(reader), identification)
+        case .big: try parse(BigEndianBytesReader(reader), identification)
         }
     }
 
-    /// The parser after the identification, in one byte order: specialized for each.
+    /// The parser after the identification, in one byte order: specialized for each. `reader` continues from the
+    /// identification's cursor, converted to the order it names.
     static func parse<Mode: ByteOrderedCursorMode>(
-        _ data: RawSpan, _ identification: ELFIdentification, _: Mode.Type
+        _ reader: consuming GenericBytesReader<Mode>, _ identification: ELFIdentification
     ) throws(BytesError) -> ExampleELF {
-        var reader = try GenericBytesReader<Mode>(data, atByteOffset: ELFIdentification.byteCount)
+        var reader = reader
         let fileClass = identification.fileClass
         let is64 = fileClass == .class64Bit
         // The example checks the identification's version only for 32-bit files.

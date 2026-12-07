@@ -64,17 +64,17 @@ package struct LZFSEDecoder: ~Copyable {
     ) throws(BytesError) -> (Int, Int) {
         var position = 0
         var end = 0
-        // Unsafe: header loads, copies, and pointers into the buffers. Safe: each is preceded by a check that the
-        // input holds the bytes read and the output has room for the bytes written.
+        // Unsafe: a span over the input, copies, and pointers into the buffers. Safe: the span is the input after
+        // `position <= count`; each copy and pointer is preceded by a check that the input holds the bytes read and the
+        // output has room for the bytes written.
         while true {
-            guard count &- position >= 4 else { throw .insufficientData }
-            let magic = UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position, as: UInt32.self))
-            switch magic {
-            case Magic.end:
+            let header = try AppleBlockHeader(unsafe RawSpan(_unsafeStart: input + position, byteCount: count &- position), family: .lzfse)
+            switch header.kind {
+            case .end:
                 return (position &+ 4, end)
-            case Magic.lzfseV2, Magic.lzfseV1:
+            case .lzfseV2, .lzfseV1:
                 let header = try unsafe LZFSEBlockHeader(
-                    input + position, available: count &- position, isV2: magic == Magic.lzfseV2,
+                    input + position, available: count &- position, isV2: header.kind == .lzfseV2,
                     frequencies: workspace + LZFSEWorkspace.frequencies
                 )
                 guard header.decodedSize <= capacity &- end else { throw .insufficientCapacity }
@@ -84,10 +84,9 @@ package struct LZFSEDecoder: ~Copyable {
                 )
                 position &+= header.size
                 end &+= header.decodedSize
-            case Magic.lzvn:
-                guard count &- position >= 12 else { throw .insufficientData }
-                let decoded = Int(UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position &+ 4, as: UInt32.self)))
-                let encoded = Int(UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position &+ 8, as: UInt32.self)))
+            case .lzvn:
+                let decoded = header.decodedSize
+                let encoded = header.payloadSize
                 position &+= 12
                 guard encoded <= count &- position else { throw .insufficientData }
                 guard decoded <= capacity &- end else { throw .insufficientCapacity }
@@ -104,17 +103,16 @@ package struct LZFSEDecoder: ~Copyable {
                 }
                 position &+= encoded
                 end &+= decoded
-            case Magic.stored:
-                guard count &- position >= 8 else { throw .insufficientData }
-                let size = Int(UInt32(littleEndian: unsafe input.loadUnaligned(fromByteOffset: position &+ 4, as: UInt32.self)))
+            case .stored:
+                let size = header.decodedSize
                 position &+= 8
                 guard size <= count &- position else { throw .insufficientData }
                 guard size <= capacity &- end else { throw .insufficientCapacity }
                 unsafe LZCopy.exact(output + end, input + position, size)
                 position &+= size
                 end &+= size
-            default:
-                throw .invalidValue
+            case .lz4:
+                preconditionFailure("Not an LZFSE block")
             }
         }
     }
@@ -297,55 +295,51 @@ struct LZFSEBlockHeader {
     ///   for a header out of range.
     init(_ block: UnsafeRawPointer, available: Int, isV2: Bool, frequencies: UnsafeMutableRawPointer) throws(BytesError) {
         let table = unsafe frequencies.assumingMemoryBound(to: UInt16.self)
-        // Unsafe: header loads, and stores to the frequency table. Safe: each load is checked to be within
-        // `available` bytes; the table holds 360 entries.
+        // Unsafe: a span over the input's `available` bytes at `block`, and stores to the frequency table, which holds
+        // 360 entries.
+        let bytes = unsafe RawSpan(_unsafeStart: block, byteCount: available)
+        var reader = LittleEndianBytesReader(bytes)
         if isV2 {
             guard available >= 32 else { throw .insufficientData }
-            decodedSize = Int(UInt32(littleEndian: unsafe block.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
-            let v0 = UInt64(littleEndian: unsafe block.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
-            let v1 = UInt64(littleEndian: unsafe block.loadUnaligned(fromByteOffset: 16, as: UInt64.self))
-            let v2 = UInt64(littleEndian: unsafe block.loadUnaligned(fromByteOffset: 24, as: UInt64.self))
-            func field(_ value: UInt64, _ offset: UInt64, _ width: UInt64) -> Int {
-                Int(truncatingIfNeeded: value &>> offset & (1 &<< width &- 1))
-            }
-            literalCount = field(v0, 0, 20)
-            literalPayloadSize = field(v0, 20, 20)
-            matchCount = field(v0, 40, 20)
-            literalBits = 7 &- field(v0, 60, 3)
-            literalStates = (field(v1, 0, 10), field(v1, 10, 10), field(v1, 20, 10), field(v1, 30, 10))
-            lmdPayloadSize = field(v1, 40, 20)
-            lmdBits = 7 &- field(v1, 60, 3)
-            headerSize = field(v2, 0, 32)
-            lState = field(v2, 32, 10)
-            mState = field(v2, 42, 10)
-            dState = field(v2, 52, 10)
+            try reader.skip(byteCount: 4) // The magic.
+            decodedSize = try Int(reader.read(UInt32.self))
+            let v0 = try reader.read(UInt64.self)
+            let v1 = try reader.read(UInt64.self)
+            let v2 = try reader.read(UInt64.self)
+            typealias V2 = AppleBlockHeader.V2
+            literalCount = v0[V2.literalCount]
+            literalPayloadSize = v0[V2.literalPayloadSize]
+            matchCount = v0[V2.matchCount]
+            literalBits = 7 &- v0[V2.literalBits]
+            literalStates = (v1[V2.literalState(0)], v1[V2.literalState(1)], v1[V2.literalState(2)], v1[V2.literalState(3)])
+            lmdPayloadSize = v1[V2.lmdPayloadSize]
+            lmdBits = 7 &- v1[V2.lmdBits]
+            headerSize = v2[V2.headerSize]
+            lState = v2[V2.lState]
+            mState = v2[V2.mState]
+            dState = v2[V2.dState]
             guard headerSize >= 32 else { throw .invalidValue }
             guard headerSize <= available else { throw .insufficientData }
-            try unsafe Self.decodeFrequencies(block + 32, count: headerSize &- 32, into: table)
+            try unsafe Self.decodeFrequencies(bytes.extracting(32..<headerSize), into: table)
         } else {
             headerSize = 772
             guard available >= headerSize else { throw .insufficientData }
-            func load32(_ offset: Int) -> Int {
-                // Unsafe: a load within the 772-byte header, checked above.
-                Int(UInt32(littleEndian: unsafe block.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
-            }
-            func load16(_ offset: Int) -> Int {
-                // Unsafe: a load within the 772-byte header, checked above.
-                Int(UInt16(littleEndian: unsafe block.loadUnaligned(fromByteOffset: offset, as: UInt16.self)))
-            }
-            decodedSize = load32(4)
-            literalCount = load32(12)
-            matchCount = load32(16)
-            literalPayloadSize = load32(20)
-            lmdPayloadSize = load32(24)
-            literalBits = -Int(Int32(truncatingIfNeeded: load32(28)))
-            literalStates = (load16(32), load16(34), load16(36), load16(38))
-            lmdBits = -Int(Int32(truncatingIfNeeded: load32(40)))
-            lState = load16(44)
-            mState = load16(46)
-            dState = load16(48)
+            // Reads within the 772 bytes just checked: none throws.
+            try reader.skip(byteCount: 4) // The magic.
+            decodedSize = try Int(reader.read(UInt32.self))
+            try reader.skip(byteCount: 4) // Unused.
+            literalCount = try Int(reader.read(UInt32.self))
+            matchCount = try Int(reader.read(UInt32.self))
+            literalPayloadSize = try Int(reader.read(UInt32.self))
+            lmdPayloadSize = try Int(reader.read(UInt32.self))
+            literalBits = try -Int(reader.read(Int32.self))
+            literalStates = try (Int(reader.read(UInt16.self)), Int(reader.read(UInt16.self)), Int(reader.read(UInt16.self)), Int(reader.read(UInt16.self)))
+            lmdBits = try -Int(reader.read(Int32.self))
+            lState = try Int(reader.read(UInt16.self))
+            mState = try Int(reader.read(UInt16.self))
+            dState = try Int(reader.read(UInt16.self))
             for index in 0..<360 {
-                unsafe table[index] = UInt16(load16(50 &+ 2 &* index))
+                unsafe table[index] = try reader.read(UInt16.self)
             }
         }
         guard literalCount <= 40_000, matchCount <= 10_000,
@@ -374,43 +368,39 @@ struct LZFSEBlockHeader {
 
     /// Decodes `bvx2`'s frequency tables: 360 values in a fixed prefix code read from the low bits up, which
     /// must end in the header's last byte. An empty table section means all zeros.
-    private static func decodeFrequencies(_ bytes: UnsafeRawPointer, count: Int, into table: UnsafeMutablePointer<UInt16>) throws(BytesError) {
-        if count == 0 {
+    private static func decodeFrequencies(_ bytes: RawSpan, into table: UnsafeMutablePointer<UInt16>) throws(BytesError) {
+        if bytes.byteCount == 0 {
             // Unsafe: filling the 360-entry table.
             unsafe table.update(repeating: 0, count: 360)
             return
         }
-        var accumulator: UInt32 = 0
-        var accumulated = 0
-        var position = 0
-        // Unsafe: byte loads below `count`, and stores within the 360-entry table.
+        var bits = try BitBuffer(bytes, atBitPosition: 0, bitOrder: .leastSignificantFirst)
         for index in 0..<360 {
-            while position < count && accumulated &+ 8 <= 32 {
-                accumulator |= UInt32(unsafe bytes.load(fromByteOffset: position, as: UInt8.self)) &<< UInt32(accumulated)
-                accumulated &+= 8
-                position &+= 1
-            }
+            bits.refill()
             // Codes, low bit first: x0 (value x), x01 (2 + x), xx011 (4 + xx), xxxx0111 (8 + xxxx), and
             // xxxxxxxxxx1111 (24 + xxxxxxxxxx).
+            let next = bits.peek(bitCount: 14)
             let length: Int
-            let value: UInt32
-            if accumulator & 1 == 0 {
-                (length, value) = (2, accumulator &>> 1 & 1)
-            } else if accumulator & 2 == 0 {
-                (length, value) = (3, 2 &+ (accumulator &>> 2 & 1))
-            } else if accumulator & 4 == 0 {
-                (length, value) = (5, 4 &+ (accumulator &>> 3 & 3))
-            } else if accumulator & 8 == 0 {
-                (length, value) = (8, 8 &+ (accumulator &>> 4 & 0xF))
+            let value: UInt64
+            if next & 1 == 0 {
+                (length, value) = (2, next &>> 1 & 1)
+            } else if next & 2 == 0 {
+                (length, value) = (3, 2 &+ (next &>> 2 & 1))
+            } else if next & 4 == 0 {
+                (length, value) = (5, 4 &+ (next &>> 3 & 3))
+            } else if next & 8 == 0 {
+                (length, value) = (8, 8 &+ (next &>> 4 & 0xF))
             } else {
-                (length, value) = (14, 24 &+ (accumulator &>> 4 & 0x3FF))
+                (length, value) = (14, 24 &+ (next &>> 4 & 0x3FF))
             }
-            guard length <= accumulated else { throw .invalidValue }
-            unsafe table[index] = UInt16(value)
-            accumulator &>>= UInt32(length)
-            accumulated &-= length
+            bits.consume(bitCount: length)
+            // A code running past the tables' bytes.
+            guard !bits.isOverrun else { throw .invalidValue }
+            // Unsafe: a store within the 360-entry table.
+            unsafe table[index] = UInt16(truncatingIfNeeded: value)
         }
-        guard accumulated < 8, position == count else { throw .invalidValue }
+        // The codes end in the last byte.
+        guard bytes.byteCount &* 8 &- bits.bitPosition < 8 else { throw .invalidValue }
     }
 }
 

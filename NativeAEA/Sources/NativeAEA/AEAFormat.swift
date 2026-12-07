@@ -172,26 +172,54 @@ public struct AEAPrologue: Sendable {
     /// The fixed part: magic, profile word, auth data size.
     static var fixedByteCount: Int { 12 }
 
-    /// Parses a prologue from the start of a file.
-    ///
-    /// - Parameter bytes: The file's first bytes: at least ``byteCount(parsing:)`` of them.
-    init(parsing bytes: RawSpan) throws(AEAError) {
-        var reader = AlignedBytesReader(bytes)
-        let head: PrologueHead
-        do throws(BytesError) {
-            head = try reader.read(PrologueHead.self)
-        } catch {
-            throw .notAnAEAFile
+    /// The prologue's fixed part, decoded once: the profile, and from it and the auth data's size, the whole prologue's
+    /// size (what to read before ``init(_:parsing:)``).
+    struct Head {
+        var profile: AEAProfile
+        /// The profile and the scrypt strength, as the main key's derivation uses them.
+        var profileWord: UInt32
+        var authDataCount: Int
+        /// The whole prologue's size: where the first cluster starts.
+        var prologueByteCount: Int
+
+        /// Decodes the fixed part.
+        ///
+        /// - Parameter bytes: At least the file's first ``AEAPrologue/fixedByteCount`` bytes.
+        /// - Throws: ``AEAError/notAnAEAFile`` for another magic or fewer bytes; ``AEAError/unsupportedProfile(_:)``.
+        init(parsing bytes: RawSpan) throws(AEAError) {
+            let head: PrologueHead
+            do throws(BytesError) {
+                var reader = AlignedBytesReader(bytes)
+                head = try reader.read(PrologueHead.self)
+            } catch {
+                throw .notAnAEAFile
+            }
+            let profileValue = Int(head.profileWord & 0xFF_FFFF)
+            guard let profile = AEAProfile(rawValue: profileValue) else { throw .unsupportedProfile(profileValue) }
+            self.profile = profile
+            profileWord = head.profileWord
+            authDataCount = head.authDataCount
+            // The auth data's size is at most 2^32 - 1: the sum can't overflow.
+            prologueByteCount = AEAPrologue.fixedByteCount + head.authDataCount + profile.signatureByteCount + profile.keyMaterialByteCount
+                + 32 + 32 + AEARootHeader.byteCount + 32
         }
+    }
+
+    /// Parses a prologue whose fixed part `head` has decoded.
+    ///
+    /// - Parameters:
+    ///   - head: The prologue's fixed part, decoded from the start of `bytes`.
+    ///   - bytes: The file's first bytes: at least `head.prologueByteCount` of them.
+    init(_ head: Head, parsing bytes: RawSpan) throws(AEAError) {
+        profile = head.profile
         profileWord = head.profileWord
-        let profileValue = Int(profileWord & 0xFF_FFFF)
-        guard let profile = AEAProfile(rawValue: profileValue) else { throw .unsupportedProfile(profileValue) }
-        self.profile = profile
-        scryptStrength = Int(profileWord >> 24)
+        scryptStrength = Int(head.profileWord >> 24)
         // N = 2^(14 + 2 × strength): 0 through 3 (16 MiB to 1 GiB of scratch), what `aea` accepts ("Invalid hardness
         // parameter" above). A larger one from a hostile file would allocate 4 GiB to 1 TiB before any key check.
         if profile == .scrypt, scryptStrength > 3 { throw .invalidHeader("scrypt strength \(scryptStrength)") }
+        var reader = AlignedBytesReader(bytes)
         do throws(BytesError) {
+            try reader.skip(byteCount: Self.fixedByteCount)
             authData = try Self.bytes(&reader, head.authDataCount)
             signatureOffset = reader.byteOffset
             signature = try Self.bytes(&reader, profile.signatureByteCount)
@@ -204,42 +232,6 @@ public struct AEAPrologue: Sendable {
         } catch {
             throw .truncated
         }
-    }
-
-    /// The prologue's size, from its fixed part.
-    ///
-    /// - Parameter bytes: At least the first 12 bytes of the file.
-    /// - Returns: The bytes to read before parsing.
-    static func byteCount(parsing bytes: RawSpan) throws(AEAError) -> Int {
-        let head: PrologueHead
-        do throws(BytesError) {
-            var reader = AlignedBytesReader(bytes)
-            head = try reader.read(PrologueHead.self)
-        } catch {
-            throw .notAnAEAFile
-        }
-        guard let profile = AEAProfile(rawValue: Int(head.profileWord & 0xFF_FFFF)) else {
-            throw .unsupportedProfile(Int(head.profileWord & 0xFF_FFFF))
-        }
-        return fixedByteCount + head.authDataCount + profile.signatureByteCount + profile.keyMaterialByteCount + 32 + 32
-            + AEARootHeader.byteCount + 32
-    }
-
-    /// The profile in the prologue's first bytes.
-    ///
-    /// - Parameter bytes: At least the first 12 bytes of the file.
-    static func profile(parsing bytes: RawSpan) throws(AEAError) -> AEAProfile {
-        let head: PrologueHead
-        do throws(BytesError) {
-            var reader = AlignedBytesReader(bytes)
-            head = try reader.read(PrologueHead.self)
-        } catch {
-            throw .notAnAEAFile
-        }
-        guard let profile = AEAProfile(rawValue: Int(head.profileWord & 0xFF_FFFF)) else {
-            throw .unsupportedProfile(Int(head.profileWord & 0xFF_FFFF))
-        }
-        return profile
     }
 
     private static func bytes(_ reader: inout AlignedBytesReader, _ count: Int) throws(BytesError) -> [UInt8] {

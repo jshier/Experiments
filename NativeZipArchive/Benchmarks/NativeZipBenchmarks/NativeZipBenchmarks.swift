@@ -55,14 +55,17 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
-    // The `Bytes` parser above against the original `ByteReader` one, which must agree on every entry: checked once,
-    // before this benchmark runs.
-    Benchmark("Parse central directory: original ByteReader") { benchmark in
+    // `zip -X`: no extra fields, so every time comes from the DOS fields (the converter's cost) and no extra field is
+    // parsed.
+    Benchmark("Parse central directory (2,000 entries, DOS times only)") { benchmark in
         for _ in benchmark.scaledIterations {
-            try blackHole(ZipArchive.entriesUsingByteReader(of: Fixtures.smallFiles))
+            try blackHole(ZipArchive(url: Fixtures.smallFilesDOSTimes))
         }
     } setup: {
-        try Fixtures.checkParsersAgree()
+        try Fixtures.prepareDOSTimesOnly()
+        let entryCount = try ZipArchive(url: Fixtures.smallFilesDOSTimes).entries.count
+        let expected = try ZipArchive(url: Fixtures.smallFiles).entries.count
+        precondition(entryCount == expected, "DOS-times fixture: \(entryCount) entries, not \(expected)")
     }
 
     Benchmark("Locate 2,000 payloads") { benchmark in
@@ -71,16 +74,6 @@ let benchmarks: @Sendable () -> Void = {
         for _ in benchmark.scaledIterations {
             for entry in archive.entries {
                 try blackHole(archive.payloadCount(of: entry))
-            }
-        }
-    }
-
-    Benchmark("Locate 2,000 payloads: original ByteReader") { benchmark in
-        let archive = try ZipArchive(url: Fixtures.smallFiles)
-        benchmark.startMeasurement()
-        for _ in benchmark.scaledIterations {
-            for entry in archive.entries {
-                try blackHole(archive.payloadCountUsingByteReader(of: entry))
             }
         }
     }

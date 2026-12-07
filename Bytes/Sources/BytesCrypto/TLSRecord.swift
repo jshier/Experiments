@@ -387,8 +387,15 @@ extension TLSRecordSealer: ResettableByteTransform {
 /// KeyUpdate updates the keys (the opener must have the traffic secret), and asks for one in return if the peer
 /// requested it (``peerRequestedKeyUpdate``); NewSessionTicket messages are skipped. Any failure throws
 /// ``BytesError/invalidValue`` or ``BytesError/mismatch`` with the alert to send (or the one received) in ``alert``.
+///
+/// A handshake message may span records (RFC 8446, 5.1): its first part is kept until the rest arrives, in a buffer
+/// allocated only then and capped at ``maximumHandshakeMessageByteCount`` (a local limit, not the protocol's). Until it
+/// completes, only handshake records may follow: anything else, the end of the input included, is an error. A KeyUpdate
+/// must end its record, so no message spans a key change.
 public struct TLSRecordOpener: ~Copyable {
     var protection: TLSRecordProtection
+    /// The start of a handshake message whose rest is in later records; empty (no storage) otherwise.
+    var handshakeCarry: [UInt8] = []
     /// The alert for the last failure: to send, or ``receivedAlert`` when the peer sent it.
     public private(set) var alert: TLSAlert?
     /// Whether ``alert`` came from the peer.
@@ -425,26 +432,82 @@ public struct TLSRecordOpener: ~Copyable {
         return peerRequestedKeyUpdate
     }
 
-    /// Handles a handshake record's messages: KeyUpdate (which must end the record) and NewSessionTicket; any other
-    /// handshake message after the handshake is unexpected.
-    mutating func handleHandshake(_ messages: RawSpan) throws(TLSAlert) {
+    /// The longest handshake message kept while its records arrive, header included: 2¹⁸ bytes. A local limit (the
+    /// protocol allows 2²⁴); the largest NewSessionTicket TLS 1.3 allows is about 131 KB. A longer one is a
+    /// decode_error.
+    public static var maximumHandshakeMessageByteCount: Int { 1 << 18 }
+
+    /// The post-handshake messages a peer may send.
+    enum HandshakeType: UInt8 {
+        /// For resumption, which this layer doesn't do: skipped.
+        case newSessionTicket = 4
+        /// New keys: the last message of its record.
+        case keyUpdate = 24
+    }
+
+    /// Handles a handshake record's messages, after the start of one an earlier record left: KeyUpdate (which must
+    /// end the record) and NewSessionTicket; any other handshake message after the handshake is unexpected. A
+    /// message the record leaves unfinished is kept for the next.
+    mutating func handleHandshake(_ record: RawSpan) throws(TLSAlert) {
+        guard !handshakeCarry.isEmpty else {
+            let used = try handleHandshakeMessages(record)
+            // A split message: its start, copied (the only allocation, and only for a split message).
+            if used < record.byteCount { handshakeCarry.append(copying: record.extracting(droppingFirst: used)) }
+            return
+        }
+        // Taken out while its messages are handled (they change the opener), and put back with what's left.
+        var carry: [UInt8] = []
+        swap(&carry, &handshakeCarry)
+        carry.append(copying: record)
+        let used = try handleHandshakeMessages(carry.span.bytes)
+        carry.removeSubrange(0..<used)
+        swap(&carry, &handshakeCarry)
+    }
+
+    /// Handles the whole messages at the start of `messages`, whose end is a record's end, and returns their length:
+    /// less than `messages.byteCount` when the last is unfinished.
+    mutating func handleHandshakeMessages(_ messages: RawSpan) throws(TLSAlert) -> Int {
         var reader = BigEndianBytesReader(messages)
         while !reader.isAtEnd {
-            // Each message whole: a type, a 3-byte length, the body. A message cut short is malformed.
-            guard let type = try? reader.read(UInt8.self), var body = try? reader.read(sectionPrefixedBy: Byte3.self) else {
-                throw .decodeError
-            }
-            switch type {
-            case 4: // NewSessionTicket: for resumption, which this layer doesn't do.
-                break
-            case 24: // KeyUpdate: the last message of its record, with keys to update.
-                guard let request = try? body.read(UInt8.self), body.isAtEnd, request <= 1, reader.isAtEnd else { throw .decodeError }
-                guard protection.secret != nil else { throw .unexpectedMessage }
-                protection.update()
-                if request == 1 { peerRequestedKeyUpdate = true }
-            default:
+            let start = reader.position
+            // A type nothing here accepts is refused from its first byte, not buffered (up to the carry's cap) first.
+            guard let first = try? reader.peek(Byte.self), HandshakeType(rawValue: first.rawValue) != nil else {
                 throw .unexpectedMessage
             }
+            // A type and a 3-byte length; then the body, all of it. (Neither read can fail otherwise.)
+            guard let (type, length) = (try? reader.ifComplete({ header throws(BytesError) in
+                try (header.read(UInt8.self), Int(header.read(UInt32.self, as: Byte3.self)))
+            })) ?? nil else {
+                return start.byteOffset
+            }
+            guard length <= Self.maximumHandshakeMessageByteCount &- 4 else { throw .decodeError }
+            // A KeyUpdate is one byte long: any other length is refused before its body is buffered.
+            guard type != HandshakeType.keyUpdate.rawValue || length == 1 else { throw .decodeError }
+            guard var body = try Self.section(&reader, byteCount: length) else { return start.byteOffset }
+            switch HandshakeType(rawValue: type) {
+            case .newSessionTicket:
+                break
+            case .keyUpdate:
+                // `update_not_requested` (0) or `update_requested` (1), ending the record: no message spans the key change.
+                guard let request = try? body.read(UInt8.self), body.isAtEnd, request <= 1 else { throw .decodeError }
+                // A message after it in the same record would span the key change (RFC 8446, 5.1: unexpected_message).
+                guard reader.isAtEnd, protection.secret != nil else { throw .unexpectedMessage }
+                protection.update()
+                if request == 1 { peerRequestedKeyUpdate = true }
+            case nil:
+                throw .unexpectedMessage
+            }
+        }
+        return messages.byteCount
+    }
+
+    /// The next `byteCount` bytes as a section if they've all arrived (`readSectionIfComplete`), else nil.
+    @_lifetime(copy reader)
+    static func section(_ reader: inout BigEndianBytesReader, byteCount: Int) throws(TLSAlert) -> BigEndianBytesReader? {
+        do throws(BytesError) {
+            return try reader.readSectionIfComplete(byteCount: byteCount)
+        } catch {
+            throw .decodeError // Only for a negative count, which a length read from the data isn't.
         }
     }
 }
@@ -460,9 +523,12 @@ extension TLSRecordOpener: ResettableByteTransform {
     /// A record's body, opened straight into the output: up to 16,624 bytes.
     public static var minimumOutputCapacity: Int { TLSRecord.maximumEncrypted &- TLSRecord.tagSize }
 
-    /// Nothing to discard: records are opened whole. The record sequence continues, in step with a sealer's
-    /// (``TLSRecordSealer/reset()``); ``reset(sequence:)`` sets it.
-    public mutating func reset() {}
+    /// Discards the start of a handshake message split across records, if any: records themselves are opened whole.
+    /// The record sequence continues, in step with a sealer's (``TLSRecordSealer/reset()``); ``reset(sequence:)``
+    /// sets it.
+    public mutating func reset() {
+        handshakeCarry.removeAll()
+    }
 
     /// Expects the next record to have sequence number `sequence`: to open records again (a replay, in a
     /// benchmark or a test). TLS itself rejects replays by never going back.
@@ -479,27 +545,37 @@ extension TLSRecordOpener: ResettableByteTransform {
     /// - Returns: What was consumed and produced; `.finished` after a close_notify, or at `.finish` with every
     ///   record opened.
     /// - Throws: ``BytesError/mismatch`` for a record that fails authentication; ``BytesError/invalidValue`` for one
-    ///   that's malformed or unexpected, or an alert from the peer; ``BytesError/insufficientData`` at `.finish`
-    ///   with a partial record left. ``alert`` says which.
+    ///   that's malformed or unexpected (a record other than handshake while a handshake message is split across
+    ///   records, or a split message longer than ``maximumHandshakeMessageByteCount``), or an alert from the peer;
+    ///   ``BytesError/insufficientData`` at `.finish` with a partial record or a split handshake message left.
+    ///   ``alert`` says which.
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         var consumed = 0
         var produced = 0
+        var reader = BigEndianBytesReader(input)
         do throws(TLSAlert) {
             while !isClosed {
-                let available = input.byteCount &- consumed
-                guard available >= TLSRecord.headerSize else { break }
-                let headerBytes = input.extracting(consumed..<(consumed &+ TLSRecord.headerSize))
-                let type = headerBytes.load(fromByteOffset: 0, as: UInt8.self)
-                // The legacy version is ignored, as RFC 8446 requires.
-                let length = Int(UInt16(bigEndian: headerBytes.load(fromByteOffset: 3, as: UInt16.self)))
+                let start = reader.position // At `consumed`.
+                // The header: type, legacy version (ignored, as RFC 8446 requires), length. Nothing else can fail.
+                guard let (type, length) = (try? reader.ifComplete({ header throws(BytesError) in
+                    let type = try header.read(UInt8.self)
+                    try header.skip(byteCount: 2)
+                    return try (type, Int(header.read(UInt16.self)))
+                })) ?? nil else { break }
+                let headerBytes = reader.bytes(since: start)
                 guard length <= TLSRecord.maximumEncrypted else { throw TLSAlert.recordOverflow }
-                guard available >= TLSRecord.headerSize &+ length else { break }
-                let body = input.extracting((consumed &+ TLSRecord.headerSize)..<(consumed &+ TLSRecord.headerSize &+ length))
-                switch type {
-                case TLSContentType.applicationData.rawValue:
+                guard let bodyReader = try Self.section(&reader, byteCount: length) else {
+                    reader.rewind(to: start)
                     break
-                case TLSContentType.changeCipherSpec.rawValue where allowsChangeCipherSpec && length == 1 && body.load(fromByteOffset: 0, as: UInt8.self) == 1:
-                    consumed &+= TLSRecord.headerSize &+ length
+                }
+                let body = bodyReader.span
+                switch TLSContentType(rawValue: type) {
+                case .applicationData:
+                    break
+                case .changeCipherSpec where allowsChangeCipherSpec && length == 1 && body.load(fromByteOffset: 0, as: UInt8.self) == 1:
+                    // Not inside a handshake message split across records.
+                    guard handshakeCarry.isEmpty else { throw TLSAlert.decodeError }
+                    consumed = reader.byteOffset
                     continue
                 default:
                     throw TLSAlert.unexpectedMessage
@@ -512,6 +588,8 @@ extension TLSRecordOpener: ResettableByteTransform {
                 // Opened in the output's free capacity; only authenticated application data is kept.
                 let (contentType, count) = try output.withFreeCapacity(byteCount: encryptedLength) { span, written throws(TLSAlert) in
                     let opened = try protection.open(header: headerBytes, body: body, into: &span)
+                    // A handshake message split across records continues in the next record, before anything else.
+                    guard opened.type == .handshake || handshakeCarry.isEmpty else { throw TLSAlert.unexpectedMessage }
                     written = opened.type == .applicationData ? opened.count : 0
                     if opened.type == .alert {
                         // An alert: exactly a level and a description.
@@ -527,7 +605,7 @@ extension TLSRecordOpener: ResettableByteTransform {
                     }
                     return opened
                 }
-                consumed &+= TLSRecord.headerSize &+ length
+                consumed = reader.byteOffset
                 produced &+= contentType == .applicationData ? count : 0
                 if contentType == .alert, let received = alert {
                     if received == .closeNotify {
@@ -547,7 +625,8 @@ extension TLSRecordOpener: ResettableByteTransform {
         }
         if isClosed { return TransformProgress(consumed: consumed, produced: produced, status: .finished) }
         guard flush == .finish else { return TransformProgress(consumed: consumed, produced: produced, status: .needsInput) }
-        guard consumed == input.byteCount else {
+        // A partial record, or a handshake message whose rest never came.
+        guard consumed == input.byteCount, handshakeCarry.isEmpty else {
             alert = .decodeError
             throw .insufficientData
         }

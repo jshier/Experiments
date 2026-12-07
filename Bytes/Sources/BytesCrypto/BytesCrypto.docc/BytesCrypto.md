@@ -69,5 +69,6 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``X509Time``
 - ``ASN1Element``
 - ``ASN1Tag``
+- ``DERLength``
 - ``ASN1ObjectIdentifier``
 - ``PEM``

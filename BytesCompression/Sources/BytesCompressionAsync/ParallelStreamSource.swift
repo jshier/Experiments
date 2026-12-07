@@ -159,9 +159,9 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         var bit = 0
         /// xz: its uncompressed size; zstd: the most its frame decodes to.
         var rawSize = 0
-        /// xz: its index record's unpadded size, and its stream's check type.
+        /// xz: its index record's unpadded size, and its stream's check.
         var unpadded = 0
-        var checkType = 0
+        var check = XZCheck.none
         /// bzip2: the bytes read end at the next match, and can be read to the largest block's size if decoding needs
         /// more (the match was false).
         var extendable = false
@@ -784,7 +784,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 guard !finished.load(ordering: .relaxed) else { return }
                 let job = UnitJob(
                     index: index, offset: file.lowerBound + block.offset, count: block.storedSize, rawSize: block.uncompressedSize,
-                    unpadded: block.unpaddedSize, checkType: block.checkType
+                    unpadded: block.unpaddedSize, check: block.check
                 )
                 guard await jobs.push(job) else { return }
             }
@@ -994,7 +994,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                     // until it's published; the input, valid for the call (read above, or mapped).
                     let output = unsafe UnsafeMutableRawBufferPointer(start: slotBase(slot), count: job.rawSize)
                     do throws(BytesError) {
-                        try unsafe decoder.decodeXZBlock(RawSpan(_unsafeBytes: input), unpaddedSize: job.unpadded, checkType: job.checkType, into: output)
+                        try unsafe decoder.decodeXZBlock(RawSpan(_unsafeBytes: input), unpaddedSize: job.unpadded, check: job.check, into: output)
                         result.produced = job.rawSize
                     } catch {
                         result.error = error

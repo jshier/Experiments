@@ -1,3 +1,108 @@
+public import Bytes
+import BytesMacros
+
+// MARK: - AppleSingle's and AppleDouble's records
+
+/// The header AppleSingle (magic 0x00051600) and AppleDouble (0x00051607) files start with, versions 1 (A/UX, 1987)
+/// and 2 (1990); its entry table (``AppleSingleEntry``) follows.
+///
+///     magic | version (0x00010000, 0x00020000) | 16 bytes (version 1: the home file system's name) | entry count
+///
+/// ```swift
+/// var reader = AlignedBytesReader(file)
+/// let header = try reader.read(AppleSingleHeader.self)        // throws for another magic or version
+/// for _ in 0..<header.entryCount {
+///     let entry = try reader.read(AppleSingleEntry.self)
+///     …
+/// }
+/// ```
+///
+/// ``hasMagic(_:)`` tells either format from others by its first four bytes.
+@BinaryRecord(.bigEndian)
+public struct AppleSingleHeader: Sendable, Hashable {
+    /// AppleSingle (the file and its forks) or AppleDouble (the attributes of a file stored beside it).
+    public enum Kind: Int, Sendable, Hashable {
+        case single
+        case double
+    }
+
+    /// The format's version.
+    public enum Version: UInt32, Sendable, Hashable {
+        case one = 0x0001_0000
+        case two = 0x0002_0000
+    }
+
+    /// Which format: its magic number.
+    @Magic(Byte4.self, oneOf: 0x0005_1600, 0x0005_1607) public var kind: Kind
+    /// Its version: another throws `BytesError.invalidValue`.
+    @Field(Byte4.self) public var version: Version
+    /// Version 1's home file system's name; version 2's zeros. Ignored, as Apple's tools ignore it.
+    public var filler: Padding<Byte16>
+    /// The entries in the table after the header.
+    @Field(Byte2.self) public var entryCount: Int
+}
+
+/// An entry of an AppleSingle or AppleDouble file's table: what it holds and where (from the file's start).
+///
+///     ID | offset | length (32 bits each, big-endian)
+@BinaryRecord(.bigEndian)
+public struct AppleSingleEntry: Sendable, Hashable {
+    /// What the entry holds: ``dataFork``, ``resourceFork``, ``finderInfo``, …; others are skipped.
+    @Field(Byte4.self) public var id: UInt32
+    /// Where it starts, from the file's start.
+    @Field(Byte4.self) public var offset: Int
+    /// Its length in bytes.
+    @Field(Byte4.self) public var length: Int
+
+    /// The data fork (AppleSingle).
+    public static let dataFork: UInt32 = 1
+    /// The resource fork.
+    public static let resourceFork: UInt32 = 2
+    /// The file's name (Mac Roman).
+    public static let realName: UInt32 = 3
+    /// Version 1's file info: created, modified, backed up (seconds since 1904, local time), …
+    public static let fileInfo: UInt32 = 7
+    /// Version 2's dates: created, modified, backed up, accessed (signed seconds since 2000-01-01 UTC).
+    public static let fileDates: UInt32 = 8
+    /// The Finder info: 32 bytes (`copyfile`'s AppleDouble goes on with the extended attributes).
+    public static let finderInfo: UInt32 = 9
+
+    /// The entry's range in its file, if it lies within `byteCount` bytes.
+    @inlinable
+    public func range(within byteCount: Int) -> Range<Int>? {
+        guard offset <= byteCount, length <= byteCount - offset else { return nil }
+        return offset..<(offset + length)
+    }
+}
+
+/// The header of the extended attributes `copyfile` writes after an AppleDouble file's Finder info.
+///
+///     "ATTR" | debug tag | total size | data start | data length | 12 reserved bytes | flags (16) | count (16)
+@BinaryRecord(.bigEndian)
+struct AppleDoubleAttributeHeader {
+    @Magic(ascii: "ATTR") var magic: Magic
+    @Field(Byte4.self) var debugTag: UInt32
+    @Field(Byte4.self) var totalSize: UInt32
+    @Field(Byte4.self) var dataStart: UInt32
+    @Field(Byte4.self) var dataLength: UInt32
+    var reserved: Padding<Byte12>
+    @Field(Byte2.self) var flags: UInt16
+    @Field(Byte2.self) var count: Int
+}
+
+/// One attribute's entry after ``AppleDoubleAttributeHeader``, its name after it.
+///
+///     value offset (32, from the file's start) | value length | flags (16) | name length (8, the NUL included)
+@BinaryRecord(.bigEndian)
+struct AppleDoubleAttributeEntry {
+    @Field(Byte4.self) var offset: Int
+    @Field(Byte4.self) var length: Int
+    @Field(Byte2.self) var flags: UInt16
+    @Field(Byte.self) var nameLength: Int
+}
+
+// MARK: - Merging AppleDouble files
+
 /// What an AppleDouble file (`._NAME`, or `__MACOSX/…/._NAME`) carries for the file or directory `NAME`: extended
 /// attributes, Finder info, a resource fork, and an ACL, in the forms the ``Planner`` attaches to an entry.
 ///
@@ -6,10 +111,9 @@
 /// `ditto -x`, and macOS's `unzip` merge them back instead of extracting them as files; so do NativeZip and the
 /// streaming formats' walkers (in Disk so they share it).
 ///
-/// The layout (big-endian), as `copyfile` writes it:
+/// The layout (big-endian), as `copyfile` writes it: ``AppleSingleHeader`` (version 2), its ``AppleSingleEntry``
+/// table (9: Finder info, 2: resource fork), then in the Finder info entry:
 ///
-///     magic 0x00051607 | version 0x00020000 | 16 bytes of filler | entry count (16 bits)
-///     per entry: id (32 bits) | offset | length          9: Finder info, 2: resource fork
 ///     Finder info: 32 bytes | 2 bytes of padding | then, when the entry is longer, the attribute header:
 ///         "ATTR" | debug tag | total size | data start | data length | 12 reserved bytes | flags (16) | count (16)
 ///         per attribute: value offset (32, from the file's start) | value length | flags (16) | name length (8) |
@@ -22,93 +126,83 @@ public struct AppleDouble: Sendable {
     public var accessControlList: [UInt8] = []
 
     public static let magic: UInt32 = 0x0005_1607
-    /// The first four bytes of every AppleDouble file.
-    public static var magicBytes: [UInt8] { [0x00, 0x05, 0x16, 0x07] }
 
     public var isEmpty: Bool { attributes.bytes.isEmpty && accessControlList.isEmpty }
 
     /// Whether `bytes` start with the magic: an AppleDouble file's, which a walker gathers rather than writing as a file
-    /// (`false` for fewer than 4 bytes).
+    /// (`false` for fewer than 4 bytes). ``AppleSingleHeader/hasMagic(_:)`` takes AppleSingle's too.
+    @inlinable
     public static func hasMagic(_ bytes: RawSpan) -> Bool {
-        guard bytes.byteCount >= 4 else { return false }
-        // Unsafe: an unaligned `UInt32` load from the start. Safe: at least 4 bytes (checked); any bits are a `UInt32`.
-        return UInt32(bigEndian: unsafe bytes.unsafeLoadUnaligned(as: UInt32.self)) == magic
+        bytes.hasPrefix(Byte4(magic, .bigEndian))
     }
 
     /// Parses an AppleDouble file's bytes; `nil` if they aren't one (then it's extracted as the file it is).
     ///
     /// - Parameters:
+    ///   - bytes: The whole file.
     ///   - skippingQuarantine: Leave a `com.apple.quarantine` attribute out (the extraction sets its own).
     ///   - keepsResourceFork: The item is a file, which can have a resource fork. For a directory or a symbolic link the
     ///     fork is left out (a directory can't have one: setting it fails with `EPERM`; `ditto` warns and goes on,
     ///     Archive Utility refuses the archive).
-    public init?(_ bytes: [UInt8], skippingQuarantine: Bool, keepsResourceFork: Bool) {
-        func word(_ offset: Int) -> Int? {
-            guard offset >= 0, offset + 4 <= bytes.count else { return nil }
-            return Int(bytes[offset]) << 24 | Int(bytes[offset + 1]) << 16 | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
-        }
-        func half(_ offset: Int) -> Int? {
-            guard offset >= 0, offset + 2 <= bytes.count else { return nil }
-            return Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
-        }
-        guard word(0) == Int(Self.magic), word(4) == 0x0002_0000, let count = half(24) else { return nil }
-        for index in 0..<count {
-            let record = 26 + index * 12
-            guard let id = word(record), let offset = word(record + 4), let length = word(record + 8) else { return nil }
+    public init?(_ bytes: RawSpan, skippingQuarantine: Bool, keepsResourceFork: Bool) {
+        var reader = AlignedBytesReader(bytes)
+        guard let header = try? reader.read(AppleSingleHeader.self), header.kind == .double, header.version == .two else { return nil }
+        for _ in 0..<header.entryCount {
             // An entry reaching past the file's end: not an AppleDouble file this can merge.
-            guard offset <= bytes.count, length <= bytes.count - offset else { return nil }
-            switch id {
-            case 9:
-                guard length >= 32 else { continue }
-                if bytes[offset..<offset + 32].contains(where: { $0 != 0 }) {
-                    attributes.append(name: "com.apple.FinderInfo", value: bytes.span.bytes.extracting(offset..<offset + 32))
-                }
-                guard !readAttributes(bytes, header: offset + 34, skippingQuarantine: skippingQuarantine) else { continue }
+            guard let entry = try? reader.read(AppleSingleEntry.self), let range = entry.range(within: bytes.byteCount) else { return nil }
+            switch entry.id {
+            case AppleSingleEntry.finderInfo:
+                guard range.count >= 32 else { continue }
+                let finderInfo = bytes.extracting(range.lowerBound..<(range.lowerBound + 32))
+                if !Self.isZero(finderInfo) { attributes.append(name: "com.apple.FinderInfo", value: finderInfo) }
+                guard !readAttributes(bytes, header: range.lowerBound + 34, skippingQuarantine: skippingQuarantine) else { continue }
                 return nil
-            case 2:
-                if length > 0, keepsResourceFork {
-                    attributes.append(name: "com.apple.ResourceFork", value: bytes.span.bytes.extracting(offset..<offset + length))
-                }
+            case AppleSingleEntry.resourceFork:
+                if !range.isEmpty, keepsResourceFork { attributes.append(name: "com.apple.ResourceFork", value: bytes.extracting(range)) }
             default:
                 continue
             }
         }
     }
 
-    /// Reads the attribute header at `header`, if there is one.
+    /// Whether every byte of `bytes` is 0.
+    private static func isZero(_ bytes: RawSpan) -> Bool {
+        for index in 0..<bytes.byteCount where bytes.load(fromByteOffset: index, as: UInt8.self) != 0 {
+            return false
+        }
+        return true
+    }
+
+    /// Reads the attribute header at `header` (from the file's start), if there is one.
     ///
     /// - Returns: `false` for a header whose attributes don't fit in the file.
-    private mutating func readAttributes(_ bytes: [UInt8], header: Int, skippingQuarantine: Bool) -> Bool {
+    private mutating func readAttributes(_ bytes: RawSpan, header: Int, skippingQuarantine: Bool) -> Bool {
         // No header (a Finder info entry of just 32 bytes, or other data after it): nothing more.
-        guard header + 36 <= bytes.count, bytes[header..<header + 4].elementsEqual("ATTR".utf8) else { return true }
-        let count = Int(bytes[header + 34]) << 8 | Int(bytes[header + 35])
-        var entry = header + 36
-        for _ in 0..<count {
-            guard entry + 11 <= bytes.count else { return false }
-            let offset = Int(bytes[entry]) << 24 | Int(bytes[entry + 1]) << 16 | Int(bytes[entry + 2]) << 8 | Int(bytes[entry + 3])
-            let length = Int(bytes[entry + 4]) << 24 | Int(bytes[entry + 5]) << 16 | Int(bytes[entry + 6]) << 8 | Int(bytes[entry + 7])
-            let nameLength = Int(bytes[entry + 10])
-            guard nameLength > 0, entry + 11 + nameLength <= bytes.count, offset <= bytes.count, length <= bytes.count - offset else { return false }
-            // The name's length counts its NUL. (Its range narrowed, not the slice mutated: that copied it.)
-            let nameEnd = bytes[entry + 11 + nameLength - 1] == 0 ? entry + 11 + nameLength - 1 : entry + 11 + nameLength
-            let nameBytes = bytes[entry + 11..<nameEnd]
+        guard header <= bytes.byteCount else { return true }
+        var reader = AlignedBytesReader(bytes.extracting(droppingFirst: header))
+        guard let attributeHeader = try? reader.read(AppleDoubleAttributeHeader.self) else { return true }
+        for index in 0..<attributeHeader.count {
+            // Each entry starts on a multiple of 4 from the file's start (the padding past the last one may be missing).
+            if index > 0 { guard (try? reader.skip(toMultipleOf: 4, relativeTo: -header)) != nil else { return false } }
+            guard let entry = try? reader.read(AppleDoubleAttributeEntry.self), entry.nameLength > 0,
+                  let stored = try? reader.read(byteCount: entry.nameLength), let range = entry.range(within: bytes.byteCount)
+            else { return false }
+            // The name's length counts its NUL.
+            let name = stored.load(fromByteOffset: stored.byteCount - 1, as: UInt8.self) == 0 ? stored.extracting(droppingLast: 1) : stored
             // Provenance is the system's (it names the app that made the file here), never restored; the quarantine
-            // is the extraction's when it sets one. Compared as bytes: no string for what's left out (macOS `tar`
-            // writes provenance for every item).
-            if nameBytes.elementsEqual("com.apple.provenance".utf8) || (skippingQuarantine && nameBytes.elementsEqual("com.apple.quarantine".utf8)) {
-                entry = (entry + 11 + nameLength + 3) & ~3
-                continue
-            }
-            let name = String(decoding: nameBytes, as: UTF8.self)
-            let value = bytes.span.bytes.extracting(offset..<offset + length)
-            if name == "com.apple.acl.text" {
+            // is the extraction's when it sets one. Compared as bytes: no string for what's left out (macOS `tar` writes
+            // provenance for every item).
+            if name.bytesEqual(("com.apple.provenance" as StaticString).bytes)
+                || (skippingQuarantine && name.bytesEqual(("com.apple.quarantine" as StaticString).bytes)) { continue }
+            let value = bytes.extracting(range)
+            let nameString = String(decoding: name, as: UTF8.self)
+            if nameString == "com.apple.acl.text" {
                 // Without its trailing NUL.
-                let text = length > 0 && bytes[offset + length - 1] == 0 ? value.extracting(0..<length - 1) : value
+                let text = !value.isEmpty && value.load(fromByteOffset: value.byteCount - 1, as: UInt8.self) == 0 ? value.extracting(droppingLast: 1) : value
                 if let blob = AccessControlListBlob(text: text) { accessControlList = blob.bytes }
             } else {
-                attributes.append(name: name, value: value)
+                attributes.append(name: nameString, value: value)
             }
-            entry = (entry + 11 + nameLength + 3) & ~3
         }
         return true
     }
@@ -134,5 +228,13 @@ public struct AppleDouble: Sendable {
     /// Whether `path` is the `__MACOSX` directory or one beneath it.
     public static func isSequesterDirectory(_ path: String) -> Bool {
         path == "__MACOSX/" || path == "__MACOSX" || path.hasPrefix("__MACOSX/")
+    }
+}
+
+extension AppleDoubleAttributeEntry {
+    /// The value's range in the file, if it lies within `byteCount` bytes.
+    func range(within byteCount: Int) -> Range<Int>? {
+        guard offset <= byteCount, length <= byteCount - offset else { return nil }
+        return offset..<(offset + length)
     }
 }

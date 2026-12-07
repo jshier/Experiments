@@ -116,12 +116,7 @@ enum BZip2Stream {
         _ input: UnsafeRawPointer, count: Int, output: UnsafeMutablePointer<UInt8>, capacity: Int,
         overrun: BytesError, workspace: UnsafeMutableRawPointer
     ) throws(BytesError) -> (consumed: Int, produced: Int) {
-        // Unsafe: header byte loads. Safe: each is below `count`. (The bytes there must start "BZh".)
-        for index in 0..<min(count, 3) {
-            let expected = UInt8(truncatingIfNeeded: 0x42_5A_68 &>> (16 &- index &* 8))
-            guard unsafe input.load(fromByteOffset: index, as: UInt8.self) == expected else { throw .invalidValue }
-        }
-        guard count >= 4 else { throw .insufficientData }
+        guard try unsafe startsStreamIfComplete(input, count: count, at: 0) else { throw .insufficientData }
         var position = 0
         var produced = 0
         repeat {
@@ -131,6 +126,25 @@ enum BZip2Stream {
             )
         } while unsafe startsStream(input, count: count, at: position)
         return (position, produced)
+    }
+
+    /// A stream header's magic, before its level digit.
+    static var streamMagic: Byte3 { 0x42_5A_68 } // "BZh"
+
+    /// Checks that the bytes at `start` begin a stream's header (`BZh`), as far as the input goes.
+    ///
+    /// - Returns: Whether the magic and the level byte after it are all there.
+    /// - Throws: ``BytesError/invalidValue`` if a byte present differs from the magic's.
+    @unsafe
+    static func startsStreamIfComplete(_ input: UnsafeRawPointer, count: Int, at start: Int) throws(BytesError) -> Bool {
+        // Unsafe: a span over the input after `start`. Safe: `count` bytes at `input`, `start` at most `count`.
+        var reader = unsafe LittleEndianBytesReader(RawSpan(_unsafeStart: input + start, byteCount: count &- start))
+        do throws(BytesError) {
+            guard try reader.expectIfComplete(streamMagic) else { return false }
+        } catch {
+            throw .invalidValue // Not bzip2.
+        }
+        return reader.remainingByteCount >= 1
     }
 
     /// Whether a stream header (`BZh1` through `BZh9`) is at `position`.
@@ -165,7 +179,7 @@ enum BZip2Stream {
                 guard stored == combinedCRC else { throw .checksumMismatch }
                 return ((bits.bitPosition &+ 7) &>> 3, produced)
             }
-            guard magic == blockMagic else { throw bits.failure }
+            guard magic == blockMagic else { throw bits.valueError }
             let storedCRC = UInt32(truncatingIfNeeded: bits.read(32))
             let randomized = bits.read(1) != 0
             let origin = Int(truncatingIfNeeded: bits.read(24))
@@ -232,11 +246,11 @@ enum BZip2Stream {
                 symbolCount &+= 1
             }
         }
-        guard symbolCount > 0 else { throw bits.failure }
+        guard symbolCount > 0 else { throw bits.valueError }
         let groupCount = Int(truncatingIfNeeded: bits.read(3))
-        guard groupCount >= 2 && groupCount <= 6 else { throw bits.failure }
+        guard groupCount >= 2 && groupCount <= 6 else { throw bits.valueError }
         let selectorCount = Int(truncatingIfNeeded: bits.read(15))
-        guard selectorCount >= 1 else { throw bits.failure }
+        guard selectorCount >= 1 else { throw bits.valueError }
         return BZip2TableProgress(alphabetSize: symbolCount &+ 2, groupCount: groupCount, storedSelectorCount: selectorCount)
     }
 
@@ -344,7 +358,7 @@ enum BZip2Stream {
         let groups = unsafe workspace + BZip2Workspace.groups
         var group = 0
         while true {
-            guard group < header.selectorCount else { throw state.bits.failure }
+            guard group < header.selectorCount else { throw state.bits.valueError }
             let table = unsafe UnsafeRawPointer(groups + Int(selectors[group]) &* BZip2Tables.stride)
             group &+= 1
             var ended = false
@@ -365,7 +379,7 @@ enum BZip2Stream {
                 (state, ended) = try unsafe decodeGroupCarefully(state, table: table)
             }
             if ended {
-                guard state.length <= blockLimit else { throw state.bits.failure }
+                guard state.length <= blockLimit else { throw state.bits.valueError }
                 return (state.bits, state.length, state.runCount)
             }
         }
@@ -823,7 +837,7 @@ struct BZip2SymbolState {
             // A long code, an invalid one, or the end of the block (which the primary table leaves out, so that
             // this one test covers it).
             entry = unsafe BZip2Tables.decodeSlowly(bits.bits, table: table, alphabetSize: alphabetSize)
-            guard entry >= 0 else { throw bits.failure }
+            guard entry >= 0 else { throw bits.valueError }
             if entry & 0x1FF == endOfBlock {
                 bits.consume(entry &>> 9)
                 unsafe runs[runCount] = UInt32(truncatingIfNeeded: runLength) &<< 8 | runByte
@@ -838,7 +852,7 @@ struct BZip2SymbolState {
         // add 1 or 2 times 2^shift more of the run's byte (bijective base 2) and move index 0 (no change); an
         // index (2 and up, less 1) ends the run, stored where it's always stored, and starts one of the byte it
         // moves to the front.
-        guard likely(shift < 21) else { throw bits.failure }
+        guard likely(shift < 21) else { throw bits.valueError }
         let isRun = symbol < 2
         let added = isRun ? (symbol &+ 1) &<< shift : 1
         unsafe runs[runCount] = UInt32(truncatingIfNeeded: runLength) &<< 8 | runByte
@@ -1153,8 +1167,9 @@ struct BZip2Bits {
     /// The input's bits not yet read (negative once zeros past its end have been).
     var remainingBits: Int { end &<< 3 &- bitPosition }
 
-    /// The error for a value that isn't valid: ``BytesError/insufficientData`` if it came from past the end.
-    var failure: BytesError { isOverrun ? .insufficientData : .invalidValue }
+    /// The error for a value that isn't valid: ``BytesError/insufficientData`` if it came from past the end (as
+    /// `BitBuffer.valueError`).
+    var valueError: BytesError { isOverrun ? .insufficientData : .invalidValue }
 }
 
 // MARK: - Huffman tables

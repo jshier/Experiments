@@ -85,6 +85,22 @@ enum Fixtures {
         try FileManager.default.moveItem(at: partial, to: archive)
     }
 
+    /// `small.zip`'s 2,000 files zipped with `zip -X`: no extra fields (no UT timestamps, no ux owners), so each
+    /// entry's time comes from its DOS fields (made by ``prepareDOSTimesOnly()``, on first use).
+    static var smallFilesDOSTimes: URL { root.appending(path: "small-dos-times.zip") }
+
+    /// Makes ``smallFilesDOSTimes`` if it isn't there yet (under a second; then cached), from the small files
+    /// ``prepare()`` left in `source/small`.
+    static func prepareDOSTimesOnly() throws {
+        try prepare()
+        let archive = smallFilesDOSTimes
+        if FileManager.default.fileExists(atPath: archive.path) { return }
+        let partial = root.appending(path: "partial-small-dos-times.zip")
+        try? FileManager.default.removeItem(at: partial)
+        try ExternalTool.run("/usr/bin/zip", ["-qrX", partial.path, "small"], in: root.appending(path: "source"))
+        try FileManager.default.moveItem(at: partial, to: archive)
+    }
+
     /// 20,000 text files of 1–8 KB in 200 directories: RESULTS.md's step15 small-file job.
     static var smallFiles20k: URL { root.appending(path: "small-20k.zip") }
     /// Eight archives of one 64 MB text file each (`text0.txt` … `text7.txt`): step15's several-archives job.
@@ -123,26 +139,6 @@ enum Fixtures {
     static func randomBytes(count: Int) -> [UInt8] {
         var rng = SplitMix64(seed: UInt64(count))
         return rng.packedBytes(count)
-    }
-
-    /// Checks the `Bytes` central-directory parser against the original `ByteReader` one: the same entries and payload
-    /// ranges in every fixture archive.
-    static func checkParsersAgree() throws {
-        for url in [smallFiles, largeText, largeRandom] {
-            let archive = try ZipArchive(url: url)
-            let original = try ZipArchive.entriesUsingByteReader(of: url)
-            precondition(archive.entries.count == original.count)
-            for (new, old) in Swift.zip(archive.entries, original) {
-                let sameHeader = new.path == old.path && new.kind == old.kind && new.method == old.method && new.flags == old.flags
-                let sameSizes = new.crc32 == old.crc32 && new.compressedSize == old.compressedSize
-                    && new.uncompressedSize == old.uncompressedSize && new.localHeaderOffset == old.localHeaderOffset
-                let sameAttributes = new.posixPermissions == old.posixPermissions && new.modificationDate == old.modificationDate
-                precondition(sameHeader && sameSizes && sameAttributes, "Parsers disagree on \(new.path)")
-                let payload = try archive.payloadCount(of: new)
-                let originalPayload = try archive.payloadCountUsingByteReader(of: old)
-                precondition(payload == originalPayload, "Payloads disagree on \(new.path)")
-            }
-        }
     }
 
     /// Makes the fixture archives if they aren't there yet (about 20 s; then cached in `root`), and the output

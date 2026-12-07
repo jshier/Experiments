@@ -26,6 +26,20 @@ public struct SevenZipArchive: Sendable {
     public let path: FilePath
     let storage: ArchiveStorage
 
+    /// Whether `bytes` start with 7z's signature (`7z` 0xBC 0xAF 0x27 0x1C): `false` for fewer than 6 bytes.
+    public static func hasMagic(_ bytes: RawSpan) -> Bool {
+        SignatureHeader.hasMagic(bytes)
+    }
+
+    /// The signature header's fields, parsed and checked as opening the archive does: for tests (the record itself
+    /// can't be `package`: its generated members use Bytes' types, imported `internal`).
+    package static func signatureFields(
+        _ bytes: RawSpan
+    ) throws(SevenZipError) -> (major: UInt8, minor: UInt8, nextHeaderOffset: UInt64, nextHeaderSize: UInt64, nextHeaderCRC: UInt32) {
+        let header = try SignatureHeader.parse(bytes)
+        return (header.major, header.minor, header.nextHeaderOffset, header.nextHeaderSize, header.nextHeaderCRC)
+    }
+
     /// Opens the archive at `path`: maps it and reads its header (decrypting it with `password` if it's encrypted).
     ///
     /// - Parameters:
@@ -276,22 +290,22 @@ final class ArchiveStorage: Sendable {
         let header = bytes.extracting(start..<end)
         guard CRC32.checksum(header) == signature.nextHeaderCRC else { throw .invalidHeader("header (its CRC doesn't match)") }
 
-        var parser = HeaderParser(header, dataStart: SignatureHeader.size, dataEnd: start)
+        var parser = HeaderParser(header, in: bytes, isDecoded: false, dataStart: SignatureHeader.size, dataEnd: start)
         let type = try parser.number()
         if type == PropertyID.header {
             let (database, entries) = try parser.header()
             return ArchiveStorage(file: file, database: database, entries: entries, password: password, keys: keys, headerEncrypted: false)
         }
-        guard type == PropertyID.encodedHeader else { throw HeaderParser.malformed }
+        guard type == PropertyID.encodedHeader else { throw parser.malformed }
         var encoded = Database()
         let ranges = try parser.streamsInfo(into: &encoded)
-        guard ranges.folders.count <= 1 else { throw HeaderParser.malformed }
+        guard ranges.folders.count <= 1 else { throw parser.malformed }
         guard let folder = encoded.folders.first else {
             return ArchiveStorage(file: file, database: Database(), entries: [], password: password, keys: keys, headerEncrypted: false)
         }
         let decoded = try decodeHeader(folder, encoded: encoded, file: file, password: password, keys: keys)
-        var inner = HeaderParser(decoded.span.bytes, dataStart: SignatureHeader.size, dataEnd: start)
-        guard try inner.number() == PropertyID.header else { throw HeaderParser.malformed }
+        var inner = HeaderParser(decoded.span.bytes, in: decoded.span.bytes, isDecoded: true, dataStart: SignatureHeader.size, dataEnd: start)
+        guard try inner.number() == PropertyID.header else { throw inner.malformed }
         let (database, entries) = try inner.header()
         // An encrypted header that decoded and matched its CRC proves the password (7-Zip uses one for everything).
         return ArchiveStorage(

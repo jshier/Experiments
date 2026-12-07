@@ -59,8 +59,7 @@ public enum PCAPNG {
     ///   length, or a block too short for its fields; `BytesError.insufficientData` if a block is cut short.
     public static func parseWithBytes(_ data: RawSpan) throws(BytesError) -> ExamplePCAPNG {
         // The byte-order magic follows the preamble and the block length, which is in the order it names.
-        var magic = try AlignedBytesReader(data, atByteOffset: 8)
-        return switch try magic.read(Byte4.self, .littleEndian) {
+        switch try data.read(Byte4.self, .littleEndian, at: 8) {
         case 0x1A2B_3C4D: try parse(data, LittleEndianBytes.self)
         case 0x4D3C_2B1A: try parse(data, BigEndianBytes.self)
         default: throw .invalidValue
@@ -170,6 +169,7 @@ public enum PCAPNG {
     static func readEnhancedPacket<Mode: ByteOrderedCursorMode>(
         _ reader: inout GenericBytesReader<Mode>
     ) throws(BytesError) -> ExampleEnhancedPacket {
+        let blockStart = reader.byteOffset &- 4 // Before the block type.
         var fields = try reader.readSection(byteCount: 24)
         let blockLength = try fields.read(UInt32.self)
         let interfaceID = try fields.read(UInt32.self)
@@ -180,7 +180,7 @@ public enum PCAPNG {
 
         let paddedLength = capturedLength.roundedUpToMultipleOf4
         var packet = try reader.readSection(byteCount: capturedLength)
-        try reader.skip(byteCount: paddedLength &- capturedLength)
+        try reader.skip(toMultipleOf: 4, relativeTo: blockStart) // As the example: padded within the block.
         let packetData = try readPacket(&packet)
 
         // A negative length (a block too short for its packet) is `invalidValue`.

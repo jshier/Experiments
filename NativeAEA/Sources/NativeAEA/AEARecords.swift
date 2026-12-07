@@ -58,4 +58,13 @@ struct OdcHeader {
     @Field(octal: 11) var fileSize: Int
 }
 
+/// An `.lzma` (LZMA_Alone) file's 13-byte header: the properties byte (lc, lp, pb), the dictionary's size, and the
+/// decoded size (all ones: unknown, the stream ending with its marker).
+@BinaryRecord(.littleEndian)
+struct LZMAAloneHeader {
+    @Field(Byte.self) var properties: UInt8
+    @Field(Byte4.self) var dictionarySize: UInt32
+    @Field(Byte8.self) var decodedSize: UInt64
+}
+
 // (`pbz` framing, the streams' and blocks' headers, is BytesCompression's `PBZ`.)

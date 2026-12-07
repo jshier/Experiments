@@ -174,21 +174,19 @@ public struct HTTP1ChunkedDecoder: Sendable {
     @inlinable
     func sizeLine(_ bytes: RawSpan, at start: Int) throws(HTTP1Error) -> (Int, Int)? {
         let count = bytes.byteCount
-        var position = start
-        var size = 0
-        while position < count {
-            let byte = bytes.byte(position)
-            let digit: UInt8
-            if byte &- 0x30 < 10 { digit = byte &- 0x30 }
-            else if (byte | 0x20) &- 0x61 < 6 { digit = (byte | 0x20) &- 0x61 &+ 10 }
-            else { break }
-            // 15 hexadecimal digits at most: no overflow, and no chunk anyone can send is larger.
-            guard position &- start < 15 else { throw .invalidChunkSize }
-            size = size &<< 4 | Int(digit)
-            position &+= 1
+        // 15 hexadecimal digits at most: no overflow, and no chunk anyone can send is larger. A 16th is left unread and
+        // fails below as an extension that doesn't start with `;`.
+        var digits = BigEndianBytesReader(bytes.extracting(droppingFirst: start))
+        let size: Int
+        do throws(BytesError) {
+            size = try digits.read(Int.self, asciiHexDigitsUpTo: 15)
+        } catch {
+            if error == .insufficientData { return nil }
+            throw .invalidChunkSize
         }
+        // The digits run to the end (more may follow) or stop at a byte that isn't one.
+        var position = start &+ digits.byteOffset
         guard position < count else { return nil }
-        guard position > start else { throw .invalidChunkSize }
         // Extensions or the line end.
         let first = bytes.byte(position)
         if first != .cr && first != .lf {
@@ -284,11 +282,7 @@ public struct HTTP1ChunkedDecoder: Sendable {
     /// Whether `byte` is a token character (RFC 9110 §5.6.2).
     @inlinable @inline(__always)
     static func isTokenByte(_ byte: UInt8) -> Bool {
-        switch byte {
-        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A: true
-        case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E: true
-        default: false
-        }
+        isTokenCharacter(byte)
     }
 }
 
@@ -299,13 +293,7 @@ public enum HTTP1ChunkedEncoder {
     @inlinable
     public static func writeSizeLine(_ byteCount: Int, to writer: inout AlignedBytesWriter) throws(BytesError) {
         precondition(byteCount > 0, "a chunk's size; the last chunk is `writeLastChunk`")
-        let digits = (Int.bitWidth &- byteCount.leadingZeroBitCount &+ 3) / 4
-        var shift = (digits &- 1) &* 4
-        while shift >= 0 {
-            let nibble = UInt8(truncatingIfNeeded: byteCount &>> shift) & 0xF
-            try writer.write(nibble < 10 ? 0x30 &+ nibble : 0x61 &+ nibble &- 10)
-            shift &-= 4
-        }
+        try writer.write(byteCount, asciiHexDigits: (Int.bitWidth &- byteCount.leadingZeroBitCount &+ 3) / 4)
         try writer.write(0x0A0D as UInt16, as: Byte2.self, .littleEndian)
     }
 

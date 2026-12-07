@@ -84,6 +84,10 @@ struct SensorHeader {
     @Field(Byte2.self, expecting: 0x5352) var signature: UInt16   // a magic number: must match
     var flags: SensorFlags                                        // a @BitFields type, or another record
     @Field(Byte2.self) var sampleCount: Int
+
+    func validate() throws(BytesError) {                          // called after the fields are read
+        guard flags.version == 1 else { throw .invalidValue }
+    }
 }
 ```
 
@@ -92,6 +96,12 @@ a unit with no case, and each field compiles to the shift and mask you'd write b
 its 5 bytes with one bounds check, then each field from a cursor whose length the optimizer knows, and
 consumes nothing if any of them throws. Both are ``BinaryParsable``, ``BinaryWritable``, and
 ``FixedSizeBinary``: `reader.read(SensorHeader.self)` and `writer.write(header)`.
+
+A check the format's rules need beyond the fields' own, such as the version this parser knows, goes in the
+record's `validate()`: the generated reader calls it inside the region that rewinds, so a header with another
+version consumes nothing, as a malformed field doesn't. Checked by the caller after the read, the cursor would
+already be past the header, and a streaming parser retrying from where it stopped would skip it.
+(`@Field(bits: 4...7, expecting: 1)` says the same for one field, throwing ``BytesError/mismatch``.)
 
 A record's fields can be single bytes (`@Field(Byte.self) var bitDepth: UInt8`), bytes it skips
 (`var unused: Padding<Byte2>`), or bytes that must be zero (`var reserved: Reserved<Byte3>`); the last two
@@ -143,17 +153,11 @@ func parseReading(_ data: RawSpan) throws(ReadingError) -> Reading {
     do throws(BytesError) {
         var reader = BigEndianBytesReader(data)
 
-        let header = try reader.read(SensorHeader.self)
-        guard header.flags.version == 1 else { throw .invalidValue }
+        let header = try reader.read(SensorHeader.self)               // its version checked by `validate()`
         let timestamp = header.flags.hasTimestamp ? try reader.read(UInt64.self) : nil
 
-        // A run of values: one bounds check, then a vectorized loop.
-        var samples: [Int32] = []
-        samples.reserveCapacity(header.sampleCount)
-        var run = try reader.readSection(byteCount: header.sampleCount &* 3)
-        run.forEach(Byte3.self) { sample in
-            samples.append(sample.signedInteger(.bigEndian, as: Int32.self)) // 24-bit, sign-extended
-        }
+        // A run of 24-bit values, sign-extended: one bounds check, then a vectorized loop.
+        let samples = try reader.read(Int32.self, asSigned: Byte3.self, count: header.sampleCount)
 
         let sensor = try reader.read(SensorID.self)
         return Reading(unit: header.flags.unit, timestamp: timestamp, samples: samples, sensor: sensor)
@@ -263,19 +267,29 @@ Many formats prefix a part with its length: a string, a list, a nested message. 
 section, a cursor of its own that every read inside is bounded to, and check it was fully consumed:
 
 ```swift
-var message = try reader.read(sectionPrefixedBy: LEB128.self, maxByteCount: 4)
+var message = try reader.read(sectionPrefixedBy: .leb128(maxByteCount: 4))
 let topic = try message.read(utf8PrefixedBy: Byte2.self)     // a validated UTF8Span
 let retained = try message.read(UInt8.self)
 try message.expectEnd()                                       // .trailingData otherwise
 ```
 
 (On a byte-ordered cursor the length types need no order; on an aligned one, pass it: `Byte2.self,
-.bigEndian`.) These reads are atomic too: if the section isn't all there, nothing is consumed, not even its
-length. To write one, compute its size first and write the length directly, or let a section writer fill it
-in:
+.bigEndian`.) A variable-length count is an ``IntegerEncoding`` value: `.leb128(…)`, `.quic` (QUIC and HTTP/3),
+or a format's own (BytesCrypto's DER lengths). These reads are atomic too: if the section isn't all there, nothing
+is consumed, not even its length. When the section must be read to its end, pass the parsing as a closure, which
+checks the end for you and consumes nothing if anything in it throws:
 
 ```swift
-try writer.write(UInt64(size), as: LEB128.self)
+let retained = try reader.read(sectionPrefixedBy: .leb128(maxByteCount: 4)) { (message) throws(BytesError) in
+    _ = try message.read(utf8PrefixedBy: Byte2.self)
+    return try message.read(UInt8.self)
+}
+```
+
+To write one, compute its size first and write the length directly, or let a section writer fill it in:
+
+```swift
+try writer.write(UInt64(size), as: .leb128())
 try writer.write(sectionPrefixedBy: Byte2.self) { (section) throws(BytesError) in
     try section.write(topic, prefixedBy: Byte2.self)
 }
@@ -403,6 +417,13 @@ func gzip(_ message: [UInt8]) async throws(BytesError) -> [UInt8] {
 - **Loop over runs with `forEach`, generating writes, or bulk reads/writes**, not field by field with
   calls the compiler can't see through. Plain loops of single reads and writes also vectorize when the
   cursor is local.
+- **Read counted tables into arrays with one call**: `reader.read(Byte4.self, .bigEndian, count: n)` for
+  integers, `reader.readArray(count: n, minimumElementByteCount: Entry.byteCount) { … }` for records. An
+  `append` in a counted loop around a throwing read reloads the array's count from memory every element
+  (about 7 cycles each); these write in place (5.9x faster for `UInt32`s), and check the count against the
+  bytes left before allocating anything. (`readArray` writes in place from 256 elements; below that it
+  appends, and a `reserveCapacity` and `append` loop written out is about 10% faster for a few dozen cheap
+  records, because the closure isn't inlined.)
 - **Bits one at a time are inherently sequential.** For runs of bit fields, use `forEach(Nibble.self)` or
   `write(Nibble.self, count:)`, which work a byte or block at a time.
 - **Fields that fill a byte: read the `Byte`, then take it apart by name.** Each sub-byte read
@@ -416,6 +437,6 @@ func gzip(_ message: [UInt8]) async throws(BytesError) -> [UInt8] {
   with `var`, and bind a view to a constant before looping), but typed views decode into a buffer first.
   For power-of-two widths `forEach` is about 2.5x faster; for 3-, 5-, 6-, and 7-byte groups `for`-`in` is
   as fast, or faster (3 bytes). For bytes, or 4-byte custom types, iterate zero-copy spans: `for byte in
-  reader`, or `reader.read(InlineArray<4, UInt8>.self, count:)`.
+  reader`, or `reader.read(viewing: InlineArray<4, UInt8>.self, count:)`.
 - **Measure.** `Benchmarks/BytesBenchmarks` shows how to benchmark against hand-written code and record
   bandwidth, and `Benchmarks/RESULTS.md` records what each choice in this library cost or saved.

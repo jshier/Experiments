@@ -126,7 +126,7 @@ func reference(_ bytes: [UInt8], alphabet: Base64.Alphabet = .standard, padding:
             var output = [UInt8](repeating: 0, count: groupCount * 4)
             var span = output.mutableSpan
             var reader = AlignedBytesReader(bytes.span)
-            let groups = try reader.read(InlineArray<3, UInt8>.self, count: groupCount)
+            let groups = try reader.read(viewing: InlineArray<3, UInt8>.self, count: groupCount)
             var writer = AlignedBytesWriter(&span)
             try writer.write(InlineArray<4, UInt8>.self, count: groupCount, filling: { characters in
                 Base64.encode(groups, into: &characters, alphabet: alphabet)

@@ -267,12 +267,11 @@ public extension GenericBytesReader {
 
     /// The count as an `Int`.
     ///
-    /// - Throws: ``BytesError/insufficientData`` if it's beyond `Int`; ``BytesError/invalidValue`` if it's
-    ///   negative.
+    /// - Throws: ``BytesError/invalidValue`` if it's negative or beyond `Int`: no span holds that many bytes, so
+    ///   a streaming caller mustn't wait for more data.
     @export(implementation) @inline(__always)
     internal static func _byteCount(_ count: some BinaryInteger) throws(BytesError) -> Int {
-        guard let count = Int(exactly: count) else { throw count < 0 ? .invalidValue : .insufficientData }
-        guard count >= 0 else { throw .invalidValue }
+        guard let count = Int(exactly: count), count >= 0 else { throw .invalidValue }
         return count
     }
 
@@ -286,7 +285,7 @@ public extension GenericBytesReader {
     /// - Parameter byteCount: The number of bytes to read.
     /// - Returns: A span of the bytes.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if
-    ///   `byteCount` is negative. Nothing is consumed either way.
+    ///   `byteCount` is negative or beyond `Int`. Nothing is consumed either way.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)

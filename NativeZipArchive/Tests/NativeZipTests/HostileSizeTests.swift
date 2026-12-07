@@ -28,6 +28,15 @@ import zlib
         /// MS-DOS time and date fields (1980-01-01 00:00 by default).
         var dosTime = 0
         var dosDate = 0x21
+        /// More extra fields for the central directory, after ZIP64's.
+        var extra: [UInt8] = []
+    }
+
+    /// How errors name a damaged central directory entry: its number and where it starts in the file.
+    static func entryName(_ entry: Int, in url: URL) throws -> String {
+        let bytes = try [UInt8](Data(contentsOf: url))
+        let starts = (0..<(bytes.count - 3)).filter { bytes[$0..<$0 + 4].elementsEqual([0x50, 0x4B, 0x01, 0x02]) }
+        return "central directory entry \(entry) at byte \(starts[entry])"
     }
 
     static func le16(_ value: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: value), UInt8(truncatingIfNeeded: value >> 8)] }
@@ -54,6 +63,7 @@ import zlib
                 if let value { extra += le64(value) }
             }
             if !extra.isEmpty { extra = le16(1) + le16(extra.count) + extra }
+            extra += entry.extra
             central += le32(0x0201_4B50) + le16(0x031E) + le16(45) + le16(entry.flags) + le16(entry.method) + le16(entry.dosTime) + le16(entry.dosDate)
                 + le32(crc) + le32(entry.compressedSize == nil ? storedCount : 0xFFFF_FFFF) + le32(entry.uncompressedSize == nil ? count : 0xFFFF_FFFF)
                 + le16(name.count) + le16(extra.count) + le16(0) + le16(0) + le16(0) + le32(UInt64(entry.mode) << 16)
@@ -78,7 +88,7 @@ import zlib
             Entry(name: "x", data: Array("hello".utf8)),
             Entry(name: "._x", data: [0x41, 0x42], uncompressedSize: 1 << 63),
         ], in: temporary.url)
-        #expect(throws: ZipError.invalidRecord(.invalidValue, "central directory entry 1")) { _ = try ZipArchive(url: url) }
+        try #expect(throws: ZipError.invalidRecord(.invalidValue, Self.entryName(1, in: url))) { _ = try ZipArchive(url: url) }
     }
 
     /// Each ZIP64 field at 2^62 (the first refused) and 2^62 − 1 (the last accepted, read as given).
@@ -96,7 +106,7 @@ import zlib
             return entry
         }
         let refused = try Self.archive([Entry(name: "a", data: [0]), entry(Self.bound)], in: temporary.url)
-        #expect(throws: ZipError.invalidRecord(.invalidValue, "central directory entry 1")) { _ = try ZipArchive(url: refused) }
+        try #expect(throws: ZipError.invalidRecord(.invalidValue, Self.entryName(1, in: refused))) { _ = try ZipArchive(url: refused) }
         let accepted = try ZipArchive(url: Self.archive([entry(Self.bound - 1)], in: temporary.url))
         let read = try #require(accepted.entries.first)
         #expect([read.uncompressedSize, read.compressedSize, read.localHeaderOffset][field] == Self.bound - 1)
@@ -111,7 +121,7 @@ import zlib
             Entry(name: "a", data: [0]),
             Entry(name: "b", data: [1], localHeaderOffset: .max),
         ], leading: 16, in: temporary.url)
-        #expect(throws: ZipError.invalidRecord(.invalidValue, "central directory entry 1")) { _ = try ZipArchive(url: url) }
+        try #expect(throws: ZipError.invalidRecord(.invalidValue, Self.entryName(1, in: url))) { _ = try ZipArchive(url: url) }
     }
 
     /// Four entries claiming 2^62 − 1 bytes each (accepted: each is a size a file could have) and one real one: the

@@ -61,6 +61,17 @@ public enum Integers {
         return values
     }
 
+    /// The big-endian `UInt32`s of `span` as an array, with the bulk `read(_:_:count:)` (in place, vectorized); a
+    /// partial last value is ignored.
+    ///
+    /// - Parameter span: The bytes.
+    /// - Returns: The values.
+    /// - Throws: Never in practice: the count is of values known to remain.
+    public static func array32Bytes(_ span: RawSpan) throws(BytesError) -> [UInt32] {
+        var reader = AlignedBytesReader(span)
+        return try reader.read(Byte4.self, .bigEndian, count: span.byteCount / 4)
+    }
+
     /// The big-endian `UInt32`s of `span` as an array, with `Array(parsing:count:parser:)`; a partial last value is
     /// ignored.
     ///

@@ -52,9 +52,14 @@ public struct XARFile: Sendable {
 public enum XAR {
     static let fixedHeaderSize = 28
 
+    /// Whether `bytes` start with a XAR archive's magic (`xar!`): `false` for fewer than 4 bytes.
+    public static func hasMagic(_ bytes: RawSpan) -> Bool {
+        XARHeaderRecord.hasMagic(bytes)
+    }
+
     /// The TOC from its XML: the elements this reader uses, by their paths. Strict about the XML it reads (balanced
     /// tags, known entities) and silent about elements it doesn't use.
-    public static func parseTableOfContents(_ xml: [UInt8]) throws(AEAError) -> XARTableOfContents {
+    package static func parseTableOfContents(_ xml: RawSpan) throws(AEAError) -> XARTableOfContents {
         var toc = XARTableOfContents()
         var file: XARFile?
         var checksum: (offset: Int, size: Int, style: String) = (0, 0, "")
@@ -160,8 +165,12 @@ public enum XAR {
 /// closes, and made into a `String` only while it's at most ``maximumPathByteCount`` bytes (longer ones are reported as
 /// `""`, which no reader matches): each event costs its own bytes and at most that much more. Built from the stack on
 /// every event, a 511-byte TOC 40,000 elements deep took 42.8 s (review 2026-11-23 §1.8).
-public struct XMLScanner {
-    public enum Event {
+///
+/// It reads a span of the XML, borrowed: tags and text are scanned 16 bytes at a time (`firstByteOffset`), markup's
+/// ends found by substring search, and nothing is copied but the path and what an event returns (text is unescaped
+/// into a copy only when it has an `&`).
+package struct XMLScanner: ~Escapable {
+    package enum Event {
         /// An element opened: its path, and its `style` attribute.
         case start(String, style: String?)
         /// An element's text (whitespace-only text between elements isn't reported), with its element's `style`.
@@ -171,8 +180,10 @@ public struct XMLScanner {
 
     /// The longest path reported: the readers' deepest is 51 bytes (`xar/toc/signature/KeyInfo/X509Data/X509Certificate`).
     static var maximumPathByteCount: Int { 128 }
+    /// XML's whitespace: space, tab, line feed, carriage return.
+    static let whitespace = #asciiSet(" \t\n\r")
 
-    private let bytes: [UInt8]
+    private let bytes: RawSpan
     private var offset = 0
     /// The open elements' path, slash-separated.
     private var pathBytes: [UInt8] = []
@@ -181,7 +192,9 @@ public struct XMLScanner {
     private var stack: [(nameStart: Int, style: String?)] = []
     private var pendingEnd = false
 
-    public init(_ bytes: [UInt8]) {
+    /// A scanner over `bytes`, the XML.
+    @_lifetime(copy bytes)
+    package init(_ bytes: RawSpan) {
         self.bytes = bytes
     }
 
@@ -190,7 +203,21 @@ public struct XMLScanner {
         pathBytes.count <= Self.maximumPathByteCount ? String(decoding: pathBytes, as: UTF8.self) : ""
     }
 
-    private func byte(_ index: Int) -> UInt8 { bytes[index] }
+    /// The byte at `index` in `bytes`.
+    private static func byte(_ bytes: RawSpan, _ index: Int) -> UInt8 { bytes.load(fromByteOffset: index, as: UInt8.self) }
+
+    /// The offset of the first whitespace byte in `bytes`.
+    private static func firstSpace(in bytes: RawSpan) -> Int? {
+        bytes.firstByteOffset(where: { $0.matching(whitespace) })
+    }
+
+    /// Whether `bytes` are all whitespace (or empty).
+    private static func isAllSpace(_ bytes: RawSpan) -> Bool {
+        for index in 0..<bytes.byteCount where !whitespace.contains(byte(bytes, index)) {
+            return false
+        }
+        return true
+    }
 
     /// Closes the innermost element: its path, then the path cut back to its parent's.
     private mutating func close() -> Event {
@@ -200,135 +227,120 @@ public struct XMLScanner {
         return .end(ended)
     }
 
-    public mutating func next() throws(AEAError) -> Event? {
+    package mutating func next() throws(AEAError) -> Event? {
         if pendingEnd {
             pendingEnd = false
             return close()
         }
-        while offset < bytes.count {
-            if byte(offset) != 0x3C { // Text up to the next tag.
+        let bytes = bytes
+        let count = bytes.byteCount
+        while offset < count {
+            if Self.byte(bytes, offset) != 0x3C { // Text up to the next tag.
                 let start = offset
-                while offset < bytes.count, byte(offset) != 0x3C {
-                    offset += 1
-                }
-                let raw = bytes[start..<offset]
-                guard raw.contains(where: { !Self.isSpace($0) }) else { continue }
+                offset = bytes.firstByteOffset(where: { $0.matching(0x3C) }, from: start) ?? count
+                let raw = bytes.extracting(start..<offset)
+                guard !Self.isAllSpace(raw) else { continue }
                 guard let top = stack.last else { throw .invalidArchive("XML text outside the root") }
                 return try .text(path, Self.unescape(raw), style: top.style)
             }
             // A tag.
-            guard offset + 1 < bytes.count else { throw .invalidArchive("XML ends inside a tag") }
-            let kind = byte(offset + 1)
+            guard offset + 1 < count else { throw .invalidArchive("XML ends inside a tag") }
+            let kind = Self.byte(bytes, offset + 1)
             if kind == 0x3F { // <?…?>
-                try skip(past: [0x3F, 0x3E])
+                try skip(past: "?>")
                 continue
             }
             if kind == 0x21 { // <!-- … -->, <!DOCTYPE …>, <![CDATA[ (rejected)
-                if offset + 3 < bytes.count, byte(offset + 2) == 0x2D, byte(offset + 3) == 0x2D {
-                    try skip(past: [0x2D, 0x2D, 0x3E])
-                } else if offset + 2 < bytes.count, byte(offset + 2) == 0x5B {
+                if offset + 3 < count, Self.byte(bytes, offset + 2) == 0x2D, Self.byte(bytes, offset + 3) == 0x2D {
+                    try skip(past: "-->")
+                } else if offset + 2 < count, Self.byte(bytes, offset + 2) == 0x5B {
                     throw .invalidArchive("XML CDATA")
                 } else {
-                    try skip(past: [0x3E])
+                    try skip(past: ">")
                 }
                 continue
             }
             let start = offset
-            try skip(past: [0x3E])
-            let tag = Array(bytes[(start + 1)..<(offset - 1)]) // Without < and >.
-            return try element(tag)
+            try skip(past: ">")
+            return try element(bytes.extracting((start + 1)..<(offset - 1))) // Without < and >.
         }
         guard stack.isEmpty else { throw .invalidArchive("XML ends inside an element") }
         return nil
     }
 
-    private mutating func element(_ tag: [UInt8]) throws(AEAError) -> Event {
-        var bytes = tag
-        if bytes.first == 0x2F { // </name>
-            let name = bytes.dropFirst().prefix { !Self.isSpace($0) }
-            guard let top = stack.last, pathBytes[top.nameStart...].elementsEqual(name) else {
+    private mutating func element(_ tag: RawSpan) throws(AEAError) -> Event {
+        var tag = tag
+        if tag.byteCount > 0, Self.byte(tag, 0) == 0x2F { // </name>
+            let rest = tag.extracting(droppingFirst: 1)
+            let name = rest.extracting(first: Self.firstSpace(in: rest) ?? rest.byteCount)
+            guard let top = stack.last, pathBytes.span.bytes.extracting(droppingFirst: top.nameStart).bytesEqual(name) else {
                 // A name too long to be one the readers know is cut short in the message.
-                throw .invalidArchive("XML end tag \(String(decoding: name.prefix(Self.maximumPathByteCount), as: UTF8.self)) doesn't match")
+                let shown = name.extracting(first: min(name.byteCount, Self.maximumPathByteCount))
+                throw .invalidArchive("XML end tag \(String(decoding: shown, as: UTF8.self)) doesn't match")
             }
             return close()
         }
-        let selfClosing = bytes.last == 0x2F
-        if selfClosing { bytes.removeLast() }
-        let nameEnd = bytes.firstIndex(where: Self.isSpace) ?? bytes.count
+        let selfClosing = tag.byteCount > 0 && Self.byte(tag, tag.byteCount - 1) == 0x2F
+        if selfClosing { tag = tag.extracting(droppingLast: 1) }
+        let nameEnd = Self.firstSpace(in: tag) ?? tag.byteCount
         guard nameEnd > 0 else { throw .invalidArchive("an XML element without a name") }
-        let style = try Self.attribute("style", in: bytes[nameEnd...])
+        let style = try Self.attribute("style", in: tag.extracting(droppingFirst: nameEnd))
         if !stack.isEmpty { pathBytes.append(0x2F) }
         stack.append((pathBytes.count, style))
-        pathBytes.append(contentsOf: bytes[..<nameEnd])
+        pathBytes.append(copying: tag.extracting(first: nameEnd))
         pendingEnd = selfClosing
         return .start(path, style: style)
     }
 
-    private static func isSpace(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09 }
-
     /// The value of attribute `name`, unescaped, if the tag has it.
-    private static func attribute(_ name: String, in bytes: ArraySlice<UInt8>) throws(AEAError) -> String? {
-        var index = bytes.startIndex
-        let wanted = Array(name.utf8)
-        while index < bytes.endIndex {
-            while index < bytes.endIndex, isSpace(bytes[index]) {
+    private static func attribute(_ name: StaticString, in bytes: RawSpan) throws(AEAError) -> String? {
+        let count = bytes.byteCount
+        var index = 0
+        while index < count {
+            while index < count, whitespace.contains(byte(bytes, index)) {
                 index += 1
             }
             let nameStart = index
-            while index < bytes.endIndex, bytes[index] != 0x3D, !isSpace(bytes[index]) {
+            while index < count, byte(bytes, index) != 0x3D, !whitespace.contains(byte(bytes, index)) {
                 index += 1
             }
-            let attributeName = bytes[nameStart..<index]
-            while index < bytes.endIndex, isSpace(bytes[index]) || bytes[index] == 0x3D {
+            let attributeName = bytes.extracting(nameStart..<index)
+            while index < count, whitespace.contains(byte(bytes, index)) || byte(bytes, index) == 0x3D {
                 index += 1
             }
-            guard index < bytes.endIndex else { break }
-            let quote = bytes[index]
+            guard index < count else { break }
+            let quote = byte(bytes, index)
             guard quote == 0x22 || quote == 0x27 else { throw .invalidArchive("an XML attribute without quotes") }
             index += 1
-            let valueStart = index
-            while index < bytes.endIndex, bytes[index] != quote {
-                index += 1
+            guard let valueEnd = bytes.firstByteOffset(where: { $0.matching(quote) }, from: index) else {
+                throw .invalidArchive("an XML attribute without its closing quote")
             }
-            guard index < bytes.endIndex else { throw .invalidArchive("an XML attribute without its closing quote") }
-            let value = bytes[valueStart..<index]
-            index += 1
-            if attributeName.elementsEqual(wanted) { return try unescape(value) }
+            let value = bytes.extracting(index..<valueEnd)
+            index = valueEnd + 1
+            if attributeName.bytesEqual(name.bytes) { return try unescape(value) }
         }
         return nil
     }
 
-    private mutating func skip(past terminator: [UInt8]) throws(AEAError) {
-        while offset + terminator.count <= bytes.count {
-            var match = true
-            for (index, expected) in terminator.enumerated() where byte(offset + index) != expected {
-                match = false
-                break
-            }
-            if match {
-                offset += terminator.count
-                return
-            }
-            offset += 1
-        }
-        throw .invalidArchive("XML ends inside markup")
+    /// Moves past the next `terminator` (the end of markup the scanner skips).
+    private mutating func skip(past terminator: StaticString) throws(AEAError) {
+        let needle = terminator.bytes
+        guard let found = bytes.firstByteOffset(of: needle, from: offset) else { throw .invalidArchive("XML ends inside markup") }
+        offset = found + needle.byteCount
     }
 
-    /// Text with entity and character references replaced.
-    private static func unescape(_ raw: ArraySlice<UInt8>) throws(AEAError) -> String {
-        let bytes = Array(raw)
-        guard bytes.contains(0x26) else { return String(decoding: bytes, as: UTF8.self) }
+    /// Text with entity and character references replaced: copied only when it has an `&`.
+    private static func unescape(_ raw: RawSpan) throws(AEAError) -> String {
+        guard var reference = raw.firstByteOffset(where: { $0.matching(0x26) }) else { return String(decoding: raw, as: UTF8.self) }
         var output: [UInt8] = []
-        output.reserveCapacity(bytes.count)
+        output.reserveCapacity(raw.byteCount)
         var index = 0
-        while index < bytes.count {
-            guard bytes[index] == 0x26 else {
-                output.append(bytes[index])
-                index += 1
-                continue
+        while true {
+            output.append(copying: raw.extracting(index..<reference))
+            guard let end = raw.firstByteOffset(where: { $0.matching(0x3B) }, from: reference) else {
+                throw .invalidArchive("an XML reference without ;")
             }
-            guard let end = bytes[index...].firstIndex(of: 0x3B) else { throw .invalidArchive("an XML reference without ;") }
-            let entity = String(decoding: bytes[(index + 1)..<end], as: UTF8.self)
+            let entity = String(decoding: raw.extracting((reference + 1)..<end), as: UTF8.self)
             switch entity {
             case "amp": output.append(0x26)
             case "lt": output.append(0x3C)
@@ -339,10 +351,13 @@ public struct XMLScanner {
                 let scalarValue: UInt32? = if entity.hasPrefix("#x") { UInt32(entity.dropFirst(2), radix: 16) }
                 else if entity.hasPrefix("#") { UInt32(entity.dropFirst(), radix: 10) } else { nil }
                 guard let scalarValue, let scalar = Unicode.Scalar(scalarValue) else { throw .invalidArchive("an XML reference &\(entity);") }
-                output.append(contentsOf: Array(String(Character(scalar)).utf8))
+                output.append(contentsOf: String(Character(scalar)).utf8)
             }
             index = end + 1
+            guard let next = raw.firstByteOffset(where: { $0.matching(0x26) }, from: index) else { break }
+            reference = next
         }
+        output.append(copying: raw.extracting(droppingFirst: index))
         return String(decoding: output, as: UTF8.self)
     }
 }

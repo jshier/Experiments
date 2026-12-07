@@ -200,9 +200,9 @@ public struct HTTPStructuredString: ~Escapable {
         var count = bytes.byteCount
         var position = 0
         while position < bytes.byteCount,
-              let found = bytes.extracting(droppingFirst: position).firstByteOffset(where: { $0.matching(0x5C) }) {
+              let found = bytes.firstByteOffset(where: { $0.matching(0x5C) }, from: position) {
             count &-= 1
-            position &+= found &+ 2
+            position = found &+ 2
         }
         return count
     }
@@ -356,9 +356,9 @@ public struct HTTPStructuredDisplayString: ~Escapable {
         var count = bytes.byteCount
         var position = 0
         while position < bytes.byteCount,
-              let found = bytes.extracting(droppingFirst: position).firstByteOffset(where: { $0.matching(0x25) }) {
+              let found = bytes.firstByteOffset(where: { $0.matching(0x25) }, from: position) {
             count &-= 2
-            position &+= found &+ 3
+            position = found &+ 3
         }
         return count
     }

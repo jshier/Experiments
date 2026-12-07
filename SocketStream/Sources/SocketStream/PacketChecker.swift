@@ -10,6 +10,9 @@ import MQTT
 public struct PacketChecker {
     /// The payload size, in bytes, every packet must have.
     public let payloadSize: Int
+    /// The largest packet accepted, in bytes: the receive buffer's capacity, so a packet that could never fit
+    /// it is an error rather than a wait for bytes that can't arrive.
+    public let maximumPacketSize: Int
     /// The packets checked so far.
     public private(set) var packets = 0
 
@@ -21,9 +24,13 @@ public struct PacketChecker {
 
     /// A checker expecting packet 0 next. Takes references to the fixtures' topic table: no allocation.
     ///
-    /// - Parameter payloadSize: The payload size, in bytes, every packet must have.
-    public init(payloadSize: Int) {
+    /// - Parameters:
+    ///   - payloadSize: The payload size, in bytes, every packet must have.
+    ///   - maximumPacketSize: The largest packet to accept, in bytes: the capacity of the buffer the packets
+    ///     are received into (unlimited when they're all in memory already).
+    public init(payloadSize: Int, maximumPacketSize: Int = .max) {
         self.payloadSize = payloadSize
+        self.maximumPacketSize = maximumPacketSize
         (topicBytes, topicEnds) = Fixtures.topicTable
     }
 
@@ -32,14 +39,15 @@ public struct PacketChecker {
     ///
     /// - Parameter bytes: The received bytes not yet consumed.
     /// - Returns: The bytes the complete packets took, for the caller to consume.
-    /// - Throws: `TransferError` if a packet is malformed or isn't the one expected.
+    /// - Throws: `TransferError` if a packet is malformed, larger than `maximumPacketSize`, or isn't the one
+    ///   expected.
     public mutating func check(_ bytes: RawSpan) throws(TransferError) -> Int {
         var reader = BigEndianBytesReader(bytes)
         var isExpected = true
         do throws(MQTTError) {
             // Frames, not `MQTTPacket.read(from:)`: dispatching on the type and parsing the PUBLISH directly
             // skips building `MQTTPacket`, a 153-byte enum, and testing its case.
-            while let frame = try MQTTFrame.read(from: &reader) {
+            while let frame = try MQTTFrame.read(from: &reader, maximumPacketSize: maximumPacketSize) {
                 guard frame.type == .publish, try isNext(MQTTPublish(parsing: frame)) else {
                     isExpected = false
                     break

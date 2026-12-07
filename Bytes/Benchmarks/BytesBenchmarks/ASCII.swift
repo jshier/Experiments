@@ -208,7 +208,139 @@ func sumHexFieldsByDigit(_ bytes: RawSpan) throws(BytesError) -> Int {
     return sum
 }
 
+/// HTTP/1.1 chunk-size lines: `count` hexadecimal sizes, mixed case, each followed by "\r\n"; 1 to 4 digits three
+/// quarters of the time, then 8 and 12.
+func makeChunkSizeLines(count: Int) -> [UInt8] {
+    var random = SplitMix64(seed: 0x6368_756E_6B)
+    let alphabet = Array("0123456789abcdefABCDEF".utf8)
+    var bytes: [UInt8] = []
+    for _ in 0..<count {
+        for _ in 0..<[1, 2, 3, 3, 4, 4, 8, 12][Int(random.next() % 8)] {
+            bytes.append(alphabet[Int(random.next() % UInt64(alphabet.count))])
+        }
+        bytes += [0x0D, 0x0A]
+    }
+    return bytes
+}
+
+/// The sizes' sum through one `read(_:asciiHexDigitsUpTo: 15)` each.
+@inline(never)
+func sumChunkSizes(_ bytes: RawSpan) throws(BytesError) -> Int {
+    var reader = AlignedBytesReader(bytes)
+    var sum = 0
+    while !reader.isAtEnd {
+        sum &+= try reader.read(Int.self, asciiHexDigitsUpTo: 15)
+        try reader.skip(byteCount: 2)
+    }
+    return sum
+}
+
+/// The same as HTTPBytes' chunk decoder read them before: up to 8 digits, then, after 8, up to 8 more.
+@inline(never)
+func sumChunkSizesEightThenEight(_ bytes: RawSpan) throws(BytesError) -> Int {
+    var reader = AlignedBytesReader(bytes)
+    var sum = 0
+    while !reader.isAtEnd {
+        let start = reader.byteOffset
+        var size = try reader.read(Int.self, asciiHexDigitsUpTo: 8)
+        if reader.byteOffset &- start == 8, let low = try? reader.read(Int.self, asciiHexDigitsUpTo: 8) {
+            size = size &<< (4 &* (reader.byteOffset &- start &- 8)) | low
+        }
+        sum &+= size
+        try reader.skip(byteCount: 2)
+    }
+    return sum
+}
+
+/// Decimal fields such as Content-Length values: `count` numbers whose digit counts are drawn from `lengths`, each
+/// followed by a space, and the digit counts (the parser is given each field's span, as a header parser is).
+func makeDecimalFields(count: Int, lengths: [Int]) -> (bytes: [UInt8], lengths: [UInt8]) {
+    var random = SplitMix64(seed: 0x6465_6369_6D61_6C)
+    var bytes: [UInt8] = [], counts: [UInt8] = []
+    for _ in 0..<count {
+        let length = lengths[Int(random.next() % UInt64(lengths.count))]
+        for _ in 0..<length {
+            bytes.append(0x30 + UInt8(random.next() % 10))
+        }
+        bytes.append(0x20)
+        counts.append(UInt8(length))
+    }
+    return (bytes, counts)
+}
+
+/// Each field through `parse`, summed: one body for every variant, so they differ only in the parser.
+@inline(__always)
+func sumDecimalFields(
+    _ bytes: RawSpan, _ lengths: Span<UInt8>, _ parse: (RawSpan) throws(BytesError) -> Int
+) throws(BytesError) -> Int {
+    var offset = 0, sum = 0
+    for index in lengths.indices {
+        let length = Int(lengths[index])
+        sum &+= try parse(bytes.extracting(offset..<(offset &+ length)))
+        offset &+= length &+ 1
+    }
+    return sum
+}
+
+/// `init(asciiDigits:)`'s loop before 2026-12-06: a digit at a time, the unsigned-compare check.
+@inline(__always)
+func decimalByDigit(_ digits: RawSpan) throws(BytesError) -> Int {
+    guard digits.byteCount > 0 && digits.byteCount <= 18 else { throw .invalidValue }
+    var value = 0
+    for index in 0..<digits.byteCount {
+        let digit = digits.load(fromByteOffset: index, as: UInt8.self) &- 0x30
+        guard digit < 10 else { throw .invalidValue }
+        value = value &* 10 &+ Int(digit)
+    }
+    return value
+}
+
+@inline(never)
+func decimalByDigitOutOfLine(_ digits: RawSpan) throws(BytesError) -> Int {
+    try decimalByDigit(digits)
+}
+
+@inline(never)
+func sumDecimalFieldsByInit(_ bytes: RawSpan, _ lengths: Span<UInt8>) throws(BytesError) -> Int {
+    try sumDecimalFields(bytes, lengths) { digits throws(BytesError) in try Int(asciiDigits: digits) }
+}
+
+@inline(never)
+func sumDecimalFieldsByInlineLoop(_ bytes: RawSpan, _ lengths: Span<UInt8>) throws(BytesError) -> Int {
+    try sumDecimalFields(bytes, lengths) { digits throws(BytesError) in try decimalByDigit(digits) }
+}
+
+@inline(never)
+func sumDecimalFieldsByCall(_ bytes: RawSpan, _ lengths: Span<UInt8>) throws(BytesError) -> Int {
+    try sumDecimalFields(bytes, lengths) { digits throws(BytesError) in try decimalByDigitOutOfLine(digits) }
+}
+
 func registerASCIIBenchmarks() {
+    let sizes = Lazy { makeChunkSizeLines(count: 20_000) }
+    register("ASCII: 20,000 chunk sizes, read(_:asciiHexDigitsUpTo: 15)", sizes,
+             check: { $1 == (try! sumChunkSizesEightThenEight($0.span.bytes)) }) { sizes in
+        try sumChunkSizes(sizes.span.bytes)
+    }
+    register("ASCII: 20,000 chunk sizes, up to 8 digits then 8 more", sizes) { sizes in
+        try sumChunkSizesEightThenEight(sizes.span.bytes)
+    }
+    let groups = [("1-5", [1, 2, 2, 3, 3, 4, 4, 5]), ("6-8", [6, 7, 8]), ("9-16", [9, 11, 13, 16]), ("9-18", [9, 12, 15, 18])]
+    for (label, lengths) in groups {
+        let fields = Lazy { makeDecimalFields(count: 20_000, lengths: lengths) }
+        let check: ((bytes: [UInt8], lengths: [UInt8]), Int) -> Bool = { fields, sum in
+            sum == (try! sumDecimalFieldsByCall(fields.bytes.span.bytes, fields.lengths.span))
+        }
+        register("ASCII: 20,000 decimal fields of \(label) digits, Int(asciiDigits:)", fields, check: check) { f in
+            try sumDecimalFieldsByInit(f.bytes.span.bytes, f.lengths.span)
+        }
+        register("ASCII: 20,000 decimal fields of \(label) digits, inlined loop", fields, check: check) { f in
+            try sumDecimalFieldsByInlineLoop(f.bytes.span.bytes, f.lengths.span)
+        }
+        register("ASCII: 20,000 decimal fields of \(label) digits, out-of-line loop", fields) { f in
+            try sumDecimalFieldsByCall(f.bytes.span.bytes, f.lengths.span)
+        }
+    }
+
     let hex = Lazy { makeHexFields(count: 20_000) }
     register("ASCII: 260,000 hex fields, read(_:asciiHexDigits:)", hex, check: { $1 == (try! sumHexFieldsByDigit($0.span.bytes)) }) { hex in
         try sumHexFields(hex.span.bytes)

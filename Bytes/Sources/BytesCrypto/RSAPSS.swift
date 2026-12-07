@@ -34,48 +34,48 @@ public extension RSA {
             var parameters = PSSParameters(digestAlgorithm: .sha1, saltByteCount: 20)
             let hashTag = ASN1Tag.contextSpecific(0, constructed: true)
             if reader.nextASN1Tag == hashTag {
-                var wrapper = try AlignedBytesReader(reader.readASN1Contents(hashTag))
-                parameters.digestAlgorithm = try Self.hashAlgorithm(&wrapper)
-                try wrapper.expectASN1End()
+                parameters.digestAlgorithm = try reader.readASN1(hashTag) { wrapper throws(BytesError) in
+                    try Self.hashAlgorithm(&wrapper)
+                }
             }
             let maskTag = ASN1Tag.contextSpecific(1, constructed: true)
             if reader.nextASN1Tag == maskTag {
-                var wrapper = try AlignedBytesReader(reader.readASN1Contents(maskTag))
-                var mask = try AlignedBytesReader(wrapper.readASN1Contents(.sequence))
-                guard try ASN1ObjectIdentifier.mgf1.matches(mask.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
-                parameters.maskDigestAlgorithm = try Self.hashAlgorithm(&mask)
-                try mask.expectASN1End()
-                try wrapper.expectASN1End()
+                parameters.maskDigestAlgorithm = try reader.readASN1(maskTag) { wrapper throws(BytesError) in
+                    try wrapper.readASN1(.sequence) { mask throws(BytesError) in
+                        guard try ASN1ObjectIdentifier.mgf1.matches(mask.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
+                        return try Self.hashAlgorithm(&mask)
+                    }
+                }
             }
             let saltTag = ASN1Tag.contextSpecific(2, constructed: true)
             if reader.nextASN1Tag == saltTag {
-                var wrapper = try AlignedBytesReader(reader.readASN1Contents(saltTag))
-                let salt = try wrapper.readASN1SmallInteger()
-                // A salt longer than the largest modulus can hold is a malformed parameter, not a mere mismatch.
-                guard salt >= 0, salt <= 512 else { throw .invalidValue }
-                parameters.saltByteCount = salt
-                try wrapper.expectASN1End()
+                parameters.saltByteCount = try reader.readASN1(saltTag) { wrapper throws(BytesError) in
+                    let salt = try wrapper.readASN1SmallInteger()
+                    // A salt longer than the largest modulus can hold is a malformed parameter, not a mere mismatch.
+                    guard salt >= 0, salt <= 512 else { throw .invalidValue }
+                    return salt
+                }
             }
             let trailerTag = ASN1Tag.contextSpecific(3, constructed: true)
             if reader.nextASN1Tag == trailerTag {
-                var wrapper = try AlignedBytesReader(reader.readASN1Contents(trailerTag))
-                guard try wrapper.readASN1SmallInteger() == 1 else { throw .invalidValue }
-                try wrapper.expectASN1End()
+                try reader.readASN1(trailerTag) { wrapper throws(BytesError) in
+                    guard try wrapper.readASN1SmallInteger() == 1 else { throw .invalidValue }
+                }
             }
-            try reader.expectASN1End()
+            try reader.expectEnd()
             self = parameters
         }
 
         /// A HashAlgorithm: SEQUENCE { hash identifier, NULL or nothing (RFC 4055, 2.1) }.
         static func hashAlgorithm(_ reader: inout AlignedBytesReader) throws(BytesError) -> DigestAlgorithm {
-            var identifier = try AlignedBytesReader(reader.readASN1Contents(.sequence))
-            let oid = try ASN1ObjectIdentifier(contents: identifier.readASN1Contents(.objectIdentifier))
-            guard let algorithm = DigestAlgorithm(hashIdentifier: oid) else { throw .invalidValue }
-            if identifier.remainingByteCount > 0 {
-                guard try identifier.readASN1Contents(.null).byteCount == 0 else { throw .invalidValue }
+            try reader.readASN1(.sequence) { identifier throws(BytesError) in
+                let oid = try ASN1ObjectIdentifier(contents: identifier.readASN1Contents(.objectIdentifier))
+                guard let algorithm = DigestAlgorithm(hashIdentifier: oid) else { throw .invalidValue }
+                if !identifier.isAtEnd {
+                    guard try identifier.readASN1Contents(.null).byteCount == 0 else { throw .invalidValue }
+                }
+                return algorithm
             }
-            try identifier.expectASN1End()
-            return algorithm
         }
     }
 }

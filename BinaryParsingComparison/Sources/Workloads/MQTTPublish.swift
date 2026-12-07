@@ -60,20 +60,20 @@ public enum MQTTPublish {
             fields.add(flags.qualityOfService.rawValue)
             fields.add(flags.duplicate ? 1 : 0 as UInt8)
             fields.add(flags.retain ? 1 : 0 as UInt8)
-            var packet = try reader.read(sectionPrefixedBy: LEB128.self, maxByteCount: 4)
+            var packet = try reader.read(sectionPrefixedBy: .leb128(maxByteCount: 4))
             try fields.add(packet.read(utf8PrefixedBy: Byte2.self).count) // The topic.
             if flags.qualityOfService != .atMostOnce {
                 try fields.add(packet.read(UInt16.self)) // The packet identifier.
             }
-            var properties = try packet.read(sectionPrefixedBy: LEB128.self, maxByteCount: 4)
+            var properties = try packet.read(sectionPrefixedBy: .leb128(maxByteCount: 4))
             while !properties.isAtEnd {
-                switch try properties.read(LEB128.self, maxByteCount: 4) {
+                switch try properties.read(.leb128(maxByteCount: 4)) {
                 case 0x01: try fields.add(properties.read(UInt8.self)) // Payload format indicator.
                 case 0x02: try fields.add(properties.read(UInt32.self)) // Message expiry interval.
                 case 0x23: try fields.add(properties.read(UInt16.self)) // Topic alias.
                 case 0x03, 0x08: try fields.add(properties.read(utf8PrefixedBy: Byte2.self).count) // Content type, response topic.
                 case 0x09: try fields.add(properties.read(bytesPrefixedBy: Byte2.self).byteCount) // Correlation data.
-                case 0x0B: try fields.add(properties.read(LEB128.self, maxByteCount: 4)) // Subscription identifier.
+                case 0x0B: try fields.add(properties.read(.leb128(maxByteCount: 4))) // Subscription identifier.
                 case 0x26: // User property: a name and a value.
                     try fields.add(properties.read(utf8PrefixedBy: Byte2.self).count)
                     try fields.add(properties.read(utf8PrefixedBy: Byte2.self).count)

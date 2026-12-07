@@ -155,6 +155,56 @@ import Testing
         #expect(throws: error) { _ = try Self.decode(Array(text.utf8) + Array("0\r\n\r\n".utf8), step: 100) }
     }
 
+    /// The scalar token test (chunk extensions, names near the end of the bytes) is `HTTPCharacters.token`.
+    @Test func tokenMapIsTheTokenSet() {
+        for byte in UInt8.min...UInt8.max {
+            #expect(isTokenCharacter(byte) == HTTPCharacters.token.contains(byte), "\(byte)")
+        }
+    }
+
+    /// The encoder's size lines for every digit count: lowercase, no leading zeros.
+    @Test func sizeLinesOfEveryLength() throws {
+        let sizes: [Int] = (0..<62).flatMap { (bits: Int) -> [Int] in [1 << bits, (1 << (bits + 1)) - 1, (1 << bits) | 0xA] }
+        for size in sizes + [1 << 62, Int.max] {
+            var line = [UInt8]()
+            try line.append(alignedByteCapacity: 32) { writer throws(BytesError) in try HTTP1ChunkedEncoder.writeSizeLine(size, to: &writer) }
+            #expect(line == Array((String(size, radix: 16) + "\r\n").utf8))
+        }
+    }
+
+    /// Size lines of every length: up to 15 digits (leading zeros included, either case, split anywhere), the value
+    /// spread across the first 8 digits and the rest; 16 or more digits are refused.
+    @Test func chunkSizesOfEveryLength() throws {
+        var generator = SplitMix64(seed: 15)
+        for digits in 1...17 {
+            for _ in 0..<8 {
+                let size = Int(generator.next() % UInt64(min(4_096, 1 << (4 * min(digits, 3))) - 1)) + 1
+                var hex = String(size, radix: 16)
+                guard hex.count <= digits else { continue }
+                hex = String(repeating: "0", count: digits - hex.count) + hex
+                hex = String(hex.map { generator.next() % 2 == 0 ? Character($0.uppercased()) : $0 })
+                let data = (0..<size).map { _ in UInt8(truncatingIfNeeded: generator.next()) }
+                let coded = Array((hex + "\r\n").utf8) + data + Array("\r\n0\r\n\r\n".utf8)
+                for step in [1, 7, 9, 100] {
+                    if digits <= 15 {
+                        #expect(try Self.decode(coded, step: step).body == data, "\(hex)")
+                    } else {
+                        #expect(throws: HTTP1Error.invalidChunkSize, "\(hex)") { _ = try Self.decode(coded, step: step) }
+                    }
+                }
+            }
+        }
+        // The largest size, every digit significant: its data starts.
+        var decoder = HTTP1ChunkedDecoder()
+        var consumed = 0
+        let bytes = Array("fFfFfFfFfFfFfF7\r\nab".utf8)
+        guard case let .data(data) = try decoder.next(in: bytes.span.bytes, consumed: &consumed) else {
+            Issue.record("expected data")
+            return
+        }
+        #expect(data.byteCount == 2)
+    }
+
     @Test func extensionsHaveALimit() {
         var decoder = HTTP1ChunkedDecoder(maximumExtensionByteCount: 8)
         var consumed = 0

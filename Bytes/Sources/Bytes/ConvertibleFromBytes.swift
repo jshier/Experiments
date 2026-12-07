@@ -218,8 +218,8 @@ public extension GenericBytesReader {
     /// Returns the next `T`, from its `MemoryLayout<T>.size` bytes in native byte order (little-endian on
     /// Apple platforms), without consuming them.
     ///
-    /// For data in a specific byte order, read integers with ``read(_:_:)`` instead (`Byte4` and so on), and
-    /// floating-point values from their bits: `Float(bitPattern: try reader.read(Byte4.self, .bigEndian))`.
+    /// For data in a specific byte order, read integers with ``read(_:_:)->T.Integer`` instead (`Byte4` and so on), and
+    /// floating-point values with ``read(_:_:)-(Float.Type,_)``: `try reader.read(Float.self, .bigEndian)`.
     ///
     /// - Parameter type: The type to load, such as `Float.self`. Inferred from context when omitted.
     /// - Returns: The value.
@@ -265,7 +265,7 @@ public extension GenericBytesReader {
     /// over the input, as fast as reading raw bytes.
     ///
     /// ```swift
-    /// let addresses = try reader.read(InlineArray<4, UInt8>.self, count: 1_000)
+    /// let addresses = try reader.read(viewing: InlineArray<4, UInt8>.self, count: 1_000)
     /// for address in addresses { … }
     /// ```
     ///
@@ -282,13 +282,14 @@ public extension GenericBytesReader {
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
-    mutating func read<T: ConvertibleFromBytes>(_ type: T.Type, count: Int) throws(BytesError) -> Span<T> {
+    mutating func read<T: ConvertibleFromBytes>(viewing type: T.Type, count: Int) throws(BytesError) -> Span<T> {
         precondition(_bitOffset == 0, "Reading a span requires byte alignment: call alignToByte() first")
         _assumeInvariant()
         guard count >= 0 else { throw .invalidValue }
         let (byteCount, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<T>.stride)
         guard !overflow, likely(span.byteCount &- _byteOffset >= byteCount) else { throw .insufficientData }
-        let bytes = span.extracting(_byteOffset..<(_byteOffset &+ byteCount))
+        // Unsafe: an unchecked sub-span. Safe: the guard proved the range is within the span.
+        let bytes = unsafe _bytes(from: _byteOffset, byteCount: byteCount)
         // An empty view can't be misaligned, but `Span(viewing:)` checks alignment even when empty.
         guard byteCount > 0 else { return Span() }
         if MemoryLayout<T>.alignment > 1 {

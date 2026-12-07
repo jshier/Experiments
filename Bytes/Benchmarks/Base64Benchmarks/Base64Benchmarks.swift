@@ -163,7 +163,7 @@ func decodeWithGroups(_ fixture: Fixture) {
         var span = unsafe MutableSpan(_unsafeElements: fixture.decoded)
         var writer = AlignedBytesWriter(&span)
         var reader = AlignedBytesReader(fixture.text.span)
-        let groups = try! reader.read(InlineArray<4, UInt8>.self, count: fixture.count / 3)
+        let groups = try! reader.read(viewing: InlineArray<4, UInt8>.self, count: fixture.count / 3)
         let valid = try! writer.write(InlineArray<3, UInt8>.self, count: groups.count, filling: { bytes in
             Base64.decode(groups, into: &bytes, alphabet: alphabet)
         })

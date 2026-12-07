@@ -185,13 +185,13 @@ public enum CertificateChain {
         .basicConstraints, .keyUsage, .extendedKeyUsage, .subjectAlternativeName, .certificatePolicies,
     ]
 
-    /// Parses a certificate, a failure naming `what`.
+    /// Parses a certificate, a failure naming `what` and the offset in it of the part that failed.
     @_lifetime(copy der)
     static func parse(_ der: RawSpan, _ what: @autoclosure () -> String) throws(AEAError) -> X509Certificate {
-        do throws(BytesError) {
-            return try X509Certificate(derEncoded: der)
+        do throws(LocatedBytesError) {
+            return try X509Certificate(locating: der)
         } catch {
-            throw .untrustedSigningKey("\(what()) doesn't parse (\(error))")
+            throw .untrustedSigningKey("\(what()) doesn't parse (\(error.error) at its byte \(error.byteOffset))")
         }
     }
 

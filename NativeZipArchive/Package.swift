@@ -5,7 +5,7 @@ import PackageDescription
 let strictSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6),
     .strictMemorySafety(),
-    // `@_lifetime` lets non-escapable types (Span, RawSpan, ByteReader) be returned and stored.
+    // `@_lifetime` lets non-escapable types (Span, RawSpan, Bytes' readers) be returned and stored.
     .enableExperimentalFeature("Lifetimes"),
     // Async functions run on the caller's executor unless marked `@concurrent` (every one here is annotated).
     .enableUpcomingFeature("NonisolatedNonsendingByDefault"),

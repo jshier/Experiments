@@ -73,6 +73,50 @@ func text(_ span: RawSpan) -> String {
     }
 }
 
+/// The character classes' literal tables, checked against the characters they're written from.
+@Suite struct CharacterClassTests {
+    static let tchar = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    static let uri = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?%[]"
+
+    @Test func literalsMatchTheirMembers() {
+        #expect(HTTPCharacters.token == ASCIISet(members: Self.tchar.utf8))
+        #expect(StructuredFieldScan.tokenCharacters == ASCIISet(members: (Self.tchar + ":/").utf8))
+        #expect(HTTPRequestTarget.uriCharacters == ASCIISet(members: Self.uri.utf8))
+        #expect(HTTPRequestTarget.ipLiteralStop == ASCIISet(members: "[]/?@%".utf8))
+        #expect(HTTPRequestTarget.registeredNameStop == ASCIISet(members: "/?@[]:".utf8))
+        #expect(HTTPHost.registeredNameCharacters == ASCIISet(members: Self.uri.utf8.filter { !":@/?[]".utf8.contains($0) }))
+    }
+
+    /// The lane tests match exactly the bytes outside their sets, every byte from 0 to 255 included.
+    @Test func laneTestsAreComplements() {
+        for block in 0..<16 {
+            let lanes = ByteLanes((0..<16).reduce(into: SIMD16<UInt8>()) { $0[$1] = UInt8(block * 16 + $1) })
+            let nonToken = HTTPCharacters.nonToken(lanes).highBits, nonURI = HTTPRequestTarget.nonURIByte(lanes).highBits
+            for lane in 0..<16 {
+                let byte = UInt8(block * 16 + lane)
+                #expect((nonToken[lane] & 0x80 != 0) == !Self.tchar.utf8.contains(byte), "\(byte)")
+                #expect((nonURI[lane] & 0x80 != 0) == !Self.uri.utf8.contains(byte), "\(byte)")
+            }
+        }
+    }
+
+    /// `HTTPToken.decimal` against the loop it replaced: 1 through 18 digits, nothing else.
+    @Test func decimals() {
+        func reference(_ text: String) -> Int? {
+            guard !text.isEmpty, text.utf8.count <= 18, text.utf8.allSatisfy({ $0 &- 0x30 < 10 }) else { return nil }
+            return text.utf8.reduce(0) { $0 * 10 + Int($1 - 0x30) }
+        }
+        var generator = SplitMix64(seed: 18)
+        var cases = ["", "0", "00", "007", "123456789012345678", "999999999999999999", "1234567890123456789", "12a", "-1", "+1", " 1", "1 "]
+        for length in 1...20 {
+            cases.append(String((0..<length).map { _ in Character(UnicodeScalar(0x30 + UInt8(generator.next() % 10))) }))
+        }
+        for text in cases {
+            #expect(HTTPToken.decimal(bytes(text).span.bytes) == reference(text), "\(text)")
+        }
+    }
+}
+
 @Suite struct FieldStoreTests {
     @Test func appendFindAndReuse() throws {
         var store = HTTPFieldStore()

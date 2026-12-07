@@ -220,38 +220,34 @@ public enum RSA {
         /// - Throws: ``BytesError`` for malformed or non-minimal DER, another algorithm, or what
         ///   ``init(modulus:publicExponent:)`` throws.
         public init(derRepresentation: RawSpan) throws(BytesError) {
-            var outer = AlignedBytesReader(derRepresentation)
-            var sequence = try AlignedBytesReader(outer.readASN1Contents(.sequence))
-            try outer.expectASN1End()
-            if sequence.nextASN1Tag == .integer {
-                let n = try sequence.readASN1UnsignedInteger()
-                let e = try sequence.readASN1UnsignedInteger()
-                try sequence.expectASN1End()
-                try self.init(modulus: n, publicExponent: e)
-                return
+            self = try parseDER(derRepresentation, .sequence) { sequence throws(BytesError) in
+                if sequence.nextASN1Tag == .integer { return try Self(integers: &sequence) }
+                var parameters: PSSParameters?
+                let isPSS = try sequence.readASN1(.sequence) { algorithm throws(BytesError) in
+                    let identifier = try algorithm.readASN1Contents(.objectIdentifier)
+                    if ASN1ObjectIdentifier.rsassaPSS.matches(identifier) {
+                        // RFC 4055, 3.1: parameters absent (any PSS parameters), or RSASSA-PSS-params (only those).
+                        if !algorithm.isAtEnd { parameters = try PSSParameters(der: algorithm.readASN1Contents(.sequence)) }
+                        return true
+                    }
+                    guard ASN1ObjectIdentifier.rsaEncryption.matches(identifier),
+                          try algorithm.readASN1Contents(.null).byteCount == 0 else { throw .invalidValue }
+                    return false
+                }
+                var key = try parseDER(sequence.readASN1BitString(), .sequence) { values throws(BytesError) in
+                    try Self(integers: &values)
+                }
+                key.isPSSOnly = isPSS
+                key.pssParameters = parameters
+                return key
             }
-            var algorithm = try AlignedBytesReader(sequence.readASN1Contents(.sequence))
-            let identifier = try algorithm.readASN1Contents(.objectIdentifier)
-            var parameters: PSSParameters?
-            let isPSS = ASN1ObjectIdentifier.rsassaPSS.matches(identifier)
-            if isPSS {
-                // RFC 4055, 3.1: parameters absent (any PSS parameters), or RSASSA-PSS-params (only those).
-                if algorithm.remainingByteCount > 0 { parameters = try PSSParameters(der: algorithm.readASN1Contents(.sequence)) }
-            } else {
-                guard ASN1ObjectIdentifier.rsaEncryption.matches(identifier),
-                      try algorithm.readASN1Contents(.null).byteCount == 0 else { throw .invalidValue }
-            }
-            try algorithm.expectASN1End()
-            var key = try AlignedBytesReader(sequence.readASN1BitString())
-            try sequence.expectASN1End()
-            var values = try AlignedBytesReader(key.readASN1Contents(.sequence))
-            try key.expectASN1End()
+        }
+
+        /// A key from the contents of an RSAPublicKey: INTEGER n, INTEGER e.
+        init(integers values: inout AlignedBytesReader) throws(BytesError) {
             let n = try values.readASN1UnsignedInteger()
             let e = try values.readASN1UnsignedInteger()
-            try values.expectASN1End()
             try self.init(modulus: n, publicExponent: e)
-            isPSSOnly = isPSS
-            pssParameters = parameters
         }
 
         /// A key from PEM: a "PUBLIC KEY" block (SubjectPublicKeyInfo, as `openssl rsa -pubout` writes) or an "RSA
@@ -299,26 +295,30 @@ public enum RSA {
             for index in 0..<8 {
                 e[index] = UInt8(truncatingIfNeeded: publicExponent &>> UInt64(56 &- 8 &* index))
             }
-            var writer = DERWriter()
-            writer.append(.sequence) { values in
-                values.appendUnsignedInteger(n.span.bytes)
-                values.appendUnsignedInteger(e.span.bytes)
+            // The sizes are known: the length first, no move.
+            let contents = DERWriter.unsignedIntegerByteCount(n.span.bytes) &+ DERWriter.unsignedIntegerByteCount(e.span.bytes)
+            return DERWriter.encode(maximumByteCount: DERWriter.elementByteCount(contents: contents)) { writer throws(BytesError) in
+                try writer.writeASN1Header(.sequence, length: contents)
+                try writer.writeASN1UnsignedInteger(n.span.bytes)
+                try writer.writeASN1UnsignedInteger(e.span.bytes)
             }
-            return writer.bytes
         }
 
         /// SubjectPublicKeyInfo DER (`rsaEncryption`, `NULL` parameters): what ``init(derRepresentation:)`` reads.
         public var derRepresentation: [UInt8] {
             let key = pkcs1DERRepresentation
-            var writer = DERWriter()
-            writer.append(.sequence) { info in
-                info.append(.sequence) { algorithm in
-                    algorithm.append(.rsaEncryption)
-                    algorithm.append(.null, contents: [UInt8]().span.bytes)
+            // The algorithm (an identifier and NULL) and the bit string's header, then the key; reserved lengths for
+            // the two sequences.
+            let bound = key.count &+ 1 &+ ASN1ObjectIdentifier.maximumByteCount &+ 5 &* DERWriter.headerBound
+            return DERWriter.encode(maximumByteCount: bound) { writer throws(BytesError) in
+                try writer.writeASN1(.sequence) { info throws(BytesError) in
+                    try info.writeASN1(.sequence) { algorithm throws(BytesError) in
+                        try algorithm.writeASN1(.rsaEncryption)
+                        try algorithm.writeASN1Header(.null, length: 0)
+                    }
+                    try info.writeASN1BitString(key.span.bytes)
                 }
-                info.appendBitString(key.span.bytes)
             }
-            return writer.bytes
         }
 
         /// A "PUBLIC KEY" PEM block of ``derRepresentation``.

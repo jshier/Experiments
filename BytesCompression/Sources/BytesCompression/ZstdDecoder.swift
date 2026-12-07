@@ -19,7 +19,7 @@ public import Bytes
 /// works and nothing is allocated for it. ``decompress(_:into:)`` keeps a window of its own, up to
 /// ``maximumWindowSize`` (frames needing more are rejected before anything is allocated), and copies out;
 /// input and output can be split anywhere. Allocations are made once: the tables and literal buffer at
-/// creation, the window and an input stash when streaming first needs them, growing only for a larger window.
+/// creation, the window and a carry for split input when streaming first needs them, growing only for a larger window.
 ///
 /// The decode loops are libzstd's: four Huffman streams decoded together (with double-symbol tables for
 /// well-compressed literals), sequences decoded and executed one at a time with 16- and 32-byte wild copies
@@ -40,9 +40,8 @@ public struct ZstdDecoder: ~Copyable {
 
     // Streaming state.
     private var window = GrowableWorkspace()
-    private var stash = GrowableWorkspace()
-    /// Bytes of the current unit (header, block, checksum) kept from earlier calls.
-    private var stashCount = 0
+    /// The current unit (header, block, checksum) when it arrives in pieces, collected across calls.
+    private var carry = InputCarry()
     private var stage = Stage.frameHeader
     private var frame = FrameState()
     private var history = ZstdHistory(prefixStart: 0)
@@ -80,7 +79,7 @@ public struct ZstdDecoder: ~Copyable {
     public mutating func reset() {
         sizeHint = nil
         stage = .frameHeader
-        stashCount = 0
+        carry.reset()
         windowEnd = 0
         windowDelivered = 0
         hasFinishedFrame = false
@@ -105,7 +104,7 @@ public struct ZstdDecoder: ~Copyable {
     /// frame may follow.
     public var isFinished: Bool {
         guard case .frameHeader = stage else { return false }
-        return hasFinishedFrame && stashCount == 0 && windowDelivered == windowEnd
+        return hasFinishedFrame && carry.isEmpty && windowDelivered == windowEnd
     }
 
     // MARK: - One call
@@ -304,9 +303,10 @@ public struct ZstdDecoder: ~Copyable {
     private mutating func step(
         _ input: UnsafeRawPointer?, count: Int, into output: inout OutputRawSpan
     ) throws(BytesError) -> TransformProgress {
-        // Unsafe: each unit (a header, a block, a checksum) is read through a pointer `unit` returns only when
-        // all its bytes are there, in the input (`position + size <= count`) or in the stash, which holds a
-        // block of the largest size and every header; blocks decode into the window as `decodeBlock` describes.
+        // Unsafe: the input as a span (`count` bytes at `input`, none if `nil`), and blocks read through a pointer
+        // `carry.unit` returns only when all their bytes are there, in the input or in the carry (reserved for a
+        // block of the largest size); blocks decode into the window as `decodeBlock` describes.
+        let span = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(start: input, count: count))
         var position = 0
         var produced = 0
         while true {
@@ -316,21 +316,27 @@ public struct ZstdDecoder: ~Copyable {
             }
             switch stage {
             case .frameHeader:
-                if stashCount == 0 && position == count {
+                if carry.isEmpty && position == count {
                     let status: TransformStatus = hasFinishedFrame ? .finished : .needsInput
                     return TransformProgress(consumed: position, produced: produced, status: status)
                 }
-                guard let prefix = unsafe unit(5, input, count: count, at: &position) else {
+                // A header that may arrive in pieces: the carry's one allocation, made before it collects any.
+                if count &- position < 18 { carry.reserve(Zstd.blockSizeMaximum &+ 64) }
+                let size = try carry.withUnit(5, input: span, position: &position) { prefix throws(BytesError) in
+                    try ZstdFrameHeader.size(prefix)!
+                }
+                guard let size else {
                     // Fewer than 5 bytes: they might still be a skippable frame's (8-byte) header, or garbage.
-                    try checkStashedPrefix()
+                    _ = try carry.withCollected { prefix throws(BytesError) in try ZstdFrameHeader.size(prefix) }
                     return TransformProgress(consumed: position, produced: produced, status: .needsInput)
                 }
-                let size = try unsafe ZstdFrameHeader.size(RawSpan(_unsafeBytes: UnsafeRawBufferPointer(start: prefix, count: 5)))!
-                guard let bytes = unsafe unit(size, input, count: count, at: &position) else {
+                let header = try carry.withUnit(size, input: span, position: &position) { bytes throws(BytesError) in
+                    try ZstdFrameHeader.parse(bytes)!
+                }
+                guard let header else {
                     return TransformProgress(consumed: position, produced: produced, status: .needsInput)
                 }
-                let header = try unsafe ZstdFrameHeader.parse(RawSpan(_unsafeBytes: UnsafeRawBufferPointer(start: bytes, count: size)))!
-                unsafe finishUnit(size, bytes, input, at: &position)
+                carry.consume(position: &position)
                 try startFrame(header)
             case let .skip(remaining):
                 let count = min(remaining, count &- position)
@@ -342,33 +348,37 @@ public struct ZstdDecoder: ~Copyable {
                 hasFinishedFrame = true
                 stage = .frameHeader
             case .blockHeader:
-                guard let bytes = unsafe unit(3, input, count: count, at: &position) else {
+                let blockHeader = try carry.withUnit(3, input: span, position: &position) { bytes throws(BytesError) in
+                    var reader = LittleEndianBytesReader(bytes)
+                    return try ZstdBlockHeader(rawValue: Int(reader.read(Byte3.self, .littleEndian)))
+                }
+                guard let blockHeader else {
                     return TransformProgress(consumed: position, produced: produced, status: .needsInput)
                 }
-                // Unsafe: loads from the 3-byte unit `unit` returned.
-                let blockHeader = ZstdBlockHeader(rawValue: Int(unsafe bytes.load(as: UInt8.self))
-                    | Int(unsafe bytes.load(fromByteOffset: 1, as: UInt8.self)) &<< 8
-                    | Int(unsafe bytes.load(fromByteOffset: 2, as: UInt8.self)) &<< 16)
-                unsafe finishUnit(3, bytes, input, at: &position)
+                carry.consume(position: &position)
                 guard blockHeader.type != 3, blockHeader.size <= frame.blockSizeMaximum else { throw .invalidValue }
                 stage = .block(type: blockHeader.type, size: blockHeader.size, isLast: blockHeader.isLast)
             case let .block(type, size, isLast):
                 let unitSize = type == 1 ? 1 : size
-                guard let bytes = unsafe unit(unitSize, input, count: count, at: &position) else {
+                // Through a pointer, not `withUnit`: decoding reaches the decoder, which holds the carry.
+                guard let (bytes, _) = unsafe carry.unit(unitSize, input: input, count: count, position: &position) else {
                     return TransformProgress(consumed: position, produced: produced, status: .needsInput)
                 }
                 try unsafe decodeBlock(type: type, size: size, bytes)
-                unsafe finishUnit(unitSize, bytes, input, at: &position)
+                carry.consume(position: &position)
                 stage = isLast ? .checksum : .blockHeader
             case .checksum:
                 if let contentSize = frame.contentSize, frame.produced != contentSize { throw .mismatch }
                 if let hasher = frame.hasher {
-                    guard let bytes = unsafe unit(4, input, count: count, at: &position) else {
+                    let expected = try carry.withUnit(4, input: span, position: &position) { bytes throws(BytesError) in
+                        var reader = LittleEndianBytesReader(bytes)
+                        return try reader.read(UInt32.self)
+                    }
+                    guard let expected else {
                         return TransformProgress(consumed: position, produced: produced, status: .needsInput)
                     }
-                    let expected = UInt32(littleEndian: unsafe bytes.loadUnaligned(as: UInt32.self))
                     guard UInt32(truncatingIfNeeded: hasher.digest) == expected else { throw .checksumMismatch }
-                    unsafe finishUnit(4, bytes, input, at: &position)
+                    carry.consume(position: &position)
                 }
                 hasFinishedFrame = true
                 stage = .frameHeader
@@ -396,7 +406,8 @@ public struct ZstdDecoder: ~Copyable {
         // frame reads only window bytes it has written (offsets are checked against its history), and the window is
         // reused across frames unzeroed anyway; zeroing touched every page of a window a 6-byte header asked for.
         window.reserve(Int(windowSize) &+ blockSizeMaximum &+ 2 &* Zstd.wildCopyOverrun, zeroed: false)
-        stash.reserve(Zstd.blockSizeMaximum &+ 64)
+        // Every unit fits (a block is the largest), so collecting one never allocates.
+        carry.reserve(Zstd.blockSizeMaximum &+ 64)
         blocks.startFrame()
         frame = FrameState(
             contentSize: header.contentSize, blockSizeMaximum: blockSizeMaximum, hasher: header.hasChecksum ? XXHash64() : nil
@@ -466,58 +477,6 @@ public struct ZstdDecoder: ~Copyable {
         output.append(copying: bytes)
         windowDelivered &+= count
         return count
-    }
-
-    // MARK: Input units
-
-    /// Throws if the bytes kept from earlier calls already show they don't start a frame.
-    private func checkStashedPrefix() throws(BytesError) {
-        guard stashCount > 0 else { return }
-        // Unsafe: a span over the stash's first `stashCount` bytes, which it holds.
-        _ = try ZstdFrameHeader.size(unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(start: stash.base!, count: stashCount)))
-    }
-
-    /// The next `size` bytes of the stream, in the input or the stash; `nil` (having stashed what's there,
-    /// and consumed it) if they aren't all here yet. Doesn't consume them: ``finishUnit(_:_:_:at:)`` does.
-    private mutating func unit(_ size: Int, _ input: UnsafeRawPointer?, count: Int, at position: inout Int) -> UnsafeRawPointer? {
-        let available = count &- position
-        // Unsafe: pointers into the input (`position <= count`) and stash (sized for any unit), copies of
-        // `available` bytes or fewer.
-        if stashCount == 0 {
-            if available >= size {
-                if let start = unsafe input { return unsafe start + position }
-                return unsafe UnsafeRawPointer(stash.base!) // An empty unit, with no input.
-            }
-            stash.reserve(Zstd.blockSizeMaximum &+ 64)
-            if available > 0 {
-                unsafe stash.base!.copyMemory(from: input! + position, byteCount: available)
-            }
-            stashCount = available
-            position = count
-            return nil
-        }
-        let needed = size &- stashCount
-        if needed > 0 {
-            let copied = min(needed, available)
-            if copied > 0 {
-                unsafe (stash.base! + stashCount).copyMemory(from: input! + position, byteCount: copied)
-            }
-            stashCount &+= copied
-            position &+= copied
-            if copied < needed { return nil }
-        }
-        return unsafe UnsafeRawPointer(stash.base!)
-    }
-
-    /// Consumes the unit of `size` bytes ``unit(_:_:count:at:)`` returned at `bytes`.
-    private mutating func finishUnit(_ size: Int, _ bytes: UnsafeRawPointer, _ input: UnsafeRawPointer?, at position: inout Int) {
-        // Unsafe: comparing pointers only.
-        if stashCount > 0, unsafe bytes == UnsafeRawPointer(stash.base!) {
-            stashCount &-= size
-            precondition(stashCount == 0, "A unit left bytes in the stash")
-        } else {
-            position &+= size
-        }
     }
 }
 

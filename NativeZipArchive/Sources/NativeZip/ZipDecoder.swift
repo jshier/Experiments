@@ -117,7 +117,7 @@ public struct ZipDecoder: ~Copyable {
                 }
                 return
             }
-            try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags & 0x2 != 0, path: entry.path)
+            try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], path: entry.path)
             try run(path: entry.path, body)
         }
     }
@@ -167,7 +167,7 @@ public struct ZipDecoder: ~Copyable {
             return
         }
         decryptsStored = false
-        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags & 0x2 != 0, path: entry.path)
+        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], path: entry.path)
     }
 
     /// The entry's next chunk of output, decoded (or decrypted) into buffer `index` (0 or 1), and whether it's the last.
@@ -216,9 +216,7 @@ public struct ZipDecoder: ~Copyable {
             let header = TraditionalCipher.headerSize
             guard source.byteCount >= header else { throw .truncated("encryption header for '\(entry.path)'") }
             var cipher = key.withUTF8 { unsafe TraditionalCipher(password: RawSpan(_unsafeBytes: UnsafeRawBufferPointer($0))) }
-            // With a data descriptor the CRC wasn't known when the header was made: it checks the time instead.
-            let expected = entry.flags & 0x8 != 0 ? UInt8(truncatingIfNeeded: entry.dosTime >> 8) : UInt8(truncatingIfNeeded: entry.crc32 >> 24)
-            guard cipher.checkByte(source.extracting(0..<header)) == expected else { throw .incorrectPassword(entry.path) }
+            guard cipher.checkByte(source.extracting(0..<header)) == TraditionalCipher.checkByte(for: entry) else { throw .incorrectPassword(entry.path) }
             decryptor = PayloadDecryptor(cipher: .traditional(cipher), ciphertext: header..<source.byteCount, position: header)
         case let .aes(bits, _):
             do throws(WinZipAES.Failure) {

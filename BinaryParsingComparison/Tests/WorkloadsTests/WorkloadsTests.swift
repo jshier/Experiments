@@ -68,6 +68,7 @@ struct MissingTestFile: Error, CustomStringConvertible {
         #expect(array32.count == 3_000)
         #expect(array32.reduce(0) { $0 &+ UInt64($1) } == sum32)
         #expect(try Integers.array32ParserSpan(span) == array32)
+        #expect(try Integers.array32Bytes(span) == array32)
         let sum24 = try Integers.sum24Bytes(span)
         #expect(Integers.sum24BytesForEach(span) == sum24)
         #expect(try Integers.sum24ParserSpan(span) == sum24)

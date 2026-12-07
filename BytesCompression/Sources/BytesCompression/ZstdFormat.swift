@@ -176,22 +176,20 @@ package struct ZstdFrameHeader: Hashable, Sendable {
 
     /// The header's size from its first five bytes (magic number and descriptor), or `nil` if fewer are there.
     static func size(_ bytes: RawSpan) throws(BytesError) -> Int? {
+        var reader = LittleEndianBytesReader(bytes)
         guard bytes.byteCount >= 4 else {
-            // Reject a wrong magic number as early as its first bytes show it.
-            for index in 0..<bytes.byteCount {
-                let byte = bytes.load(fromByteOffset: index, as: UInt8.self)
-                let frame = UInt8(truncatingIfNeeded: Zstd.magic &>> UInt32(8 &* index))
-                let skippable = UInt8(truncatingIfNeeded: Zstd.skippableMagic &>> UInt32(8 &* index))
-                let isSkippable = index == 0 ? byte & 0xF0 == skippable : byte == skippable
-                if byte != frame && !isSkippable { throw .invalidValue }
-            }
+            // Reject a wrong magic number as early as its first bytes show it: either magic's prefix (the skippable
+            // one with any low nibble, its first byte), each checked from the start.
+            let isFrame = (try? reader.expectIfComplete(0x28_B5_2F_FD as Byte4)) != nil
+            let isSkippable = (try? reader.expectIfComplete(0x50_2A_4D_18 as Byte4, mask: 0xF0_FF_FF_FF)) != nil
+            guard isFrame || isSkippable else { throw .invalidValue }
             return nil
         }
-        let magic = UInt32(littleEndian: bytes.load(fromByteOffset: 0, as: UInt32.self))
+        let magic = try reader.read(UInt32.self)
         if magic & 0xFFFF_FFF0 == Zstd.skippableMagic { return 8 }
         guard magic == Zstd.magic else { throw .invalidValue }
-        guard bytes.byteCount >= 5 else { return nil }
-        let descriptor = bytes.load(fromByteOffset: 4, as: UInt8.self)
+        guard reader.remainingByteCount >= 1 else { return nil }
+        let descriptor = try reader.read(UInt8.self)
         let singleSegment = descriptor[ZstdDescriptor.singleSegment]
         let dictionaryIDSize = dictionaryIDFieldSize(descriptor)
         let contentSizeCode = descriptor[ZstdDescriptor.contentSizeCode]
@@ -202,23 +200,23 @@ package struct ZstdFrameHeader: Hashable, Sendable {
     /// Parses a header, or returns `nil` if `bytes` doesn't hold all of it.
     static func parse(_ bytes: RawSpan) throws(BytesError) -> ZstdFrameHeader? {
         guard let size = try size(bytes), bytes.byteCount >= size else { return nil }
-        let magic = UInt32(littleEndian: bytes.load(fromByteOffset: 0, as: UInt32.self))
+        // Over the header only: `size` counted its fields from the descriptor, so no read below runs out.
+        var reader = LittleEndianBytesReader(bytes.extracting(first: size))
+        let magic = try reader.read(UInt32.self)
         if magic != Zstd.magic {
-            let length = UInt32(littleEndian: bytes.load(fromByteOffset: 4, as: UInt32.self))
+            let length = try reader.read(UInt32.self)
             return ZstdFrameHeader(
                 isSkippable: true, headerSize: 8, contentSize: UInt64(length), windowSize: 0,
                 dictionaryID: magic & 0xF, hasChecksum: false, isSingleSegment: false
             )
         }
-        let descriptor = bytes.load(fromByteOffset: 4, as: UInt8.self)
+        let descriptor = try reader.read(UInt8.self)
         // RFC 8878: the bit may signal a future feature needed to decode the frame.
         guard !descriptor[ZstdDescriptor.reserved] else { throw .unsupported }
         let singleSegment = descriptor[ZstdDescriptor.singleSegment]
-        var position = 5
         var windowSize: UInt64 = 0
         if !singleSegment {
-            let window = bytes.load(fromByteOffset: position, as: UInt8.self)
-            position &+= 1
+            let window = try reader.read(UInt8.self)
             let windowLog = 10 &+ window[ZstdDescriptor.windowExponent]
             // Valid up to 2^41 (RFC 8878 lets a decoder refuse large windows), but past what this decoder (and libzstd)
             // can address: a resource limit, as a window over `maximumWindowSize` is.
@@ -226,14 +224,17 @@ package struct ZstdFrameHeader: Hashable, Sendable {
             let base = UInt64(1) &<< UInt64(windowLog)
             windowSize = base &+ (base &>> 3) &* UInt64(window[ZstdDescriptor.windowMantissa])
         }
-        let dictionaryIDSize = dictionaryIDFieldSize(descriptor)
-        let dictionaryID = UInt32(truncatingIfNeeded: field(bytes, at: position, count: dictionaryIDSize))
-        position &+= dictionaryIDSize
+        let dictionaryID: UInt32 = switch descriptor[ZstdDescriptor.dictionaryIDCode] {
+        case 0: 0
+        case 1: try UInt32(reader.read(UInt8.self))
+        case 2: try UInt32(reader.read(UInt16.self))
+        default: try reader.read(UInt32.self)
+        }
         let contentSize: UInt64? = switch descriptor[ZstdDescriptor.contentSizeCode] {
-        case 0: singleSegment ? field(bytes, at: position, count: 1) : nil
-        case 1: field(bytes, at: position, count: 2) &+ 256
-        case 2: field(bytes, at: position, count: 4)
-        default: field(bytes, at: position, count: 8)
+        case 0: singleSegment ? try UInt64(reader.read(UInt8.self)) : nil
+        case 1: try UInt64(reader.read(UInt16.self)) &+ 256
+        case 2: try UInt64(reader.read(UInt32.self))
+        default: try reader.read(UInt64.self)
         }
         if singleSegment { windowSize = contentSize ?? 0 }
         return ZstdFrameHeader(
@@ -246,14 +247,5 @@ package struct ZstdFrameHeader: Hashable, Sendable {
     private static func dictionaryIDFieldSize(_ descriptor: UInt8) -> Int {
         let code = descriptor[ZstdDescriptor.dictionaryIDCode]
         return code == 3 ? 4 : code
-    }
-
-    /// `count` bytes at `position` in `bytes`, little-endian.
-    private static func field(_ bytes: RawSpan, at position: Int, count: Int) -> UInt64 {
-        var value: UInt64 = 0
-        for index in 0..<count {
-            value |= UInt64(bytes.load(fromByteOffset: position &+ index, as: UInt8.self)) &<< UInt64(8 &* index)
-        }
-        return value
     }
 }

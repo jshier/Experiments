@@ -35,6 +35,11 @@ public final class AEAArchive: Sendable {
     /// buffers), for sizing read buffers; 0 if every segment is stored.
     public let largestCompressedSegment: Int
 
+    /// Whether `bytes` start with an Apple Encrypted Archive's magic (`AEA1`): `false` for fewer than 4 bytes.
+    public static func hasMagic(_ bytes: RawSpan) -> Bool {
+        PrologueHead.hasMagic(bytes)
+    }
+
     /// The profile of the archive at `path`, read from its first bytes without any key: what it will need to open
     /// (a symmetric key, a password, a recipient's key, a signer), for an app to ask before it opens the archive.
     public static func profile(at path: FilePath) throws(AEAError) -> AEAProfile {
@@ -42,7 +47,7 @@ public final class AEAArchive: Sendable {
         defer { file.close() }
         guard file.count >= AEAPrologue.fixedByteCount else { throw .notAnAEAFile }
         let fixed = try read(file, at: 0, count: AEAPrologue.fixedByteCount)
-        return try AEAPrologue.profile(parsing: fixed.span.bytes)
+        return try AEAPrologue.Head(parsing: fixed.span.bytes).profile
     }
 
     /// Opens and verifies an archive.
@@ -62,11 +67,11 @@ public final class AEAArchive: Sendable {
             let fileSize = file.count
             guard fileSize >= AEAPrologue.fixedByteCount else { throw AEAError.notAnAEAFile }
             let fixed = try Self.read(file, at: 0, count: AEAPrologue.fixedByteCount)
-            let prologueCount = try AEAPrologue.byteCount(parsing: fixed.span.bytes)
+            let head = try AEAPrologue.Head(parsing: fixed.span.bytes)
             // The auth data's size is a u32 from the file: no allocation past what the file holds.
-            guard prologueCount <= fileSize else { throw AEAError.truncated }
-            let prologueBytes = try Self.read(file, at: 0, count: prologueCount)
-            let prologue = try AEAPrologue(parsing: prologueBytes.span.bytes)
+            guard head.prologueByteCount <= fileSize else { throw AEAError.truncated }
+            let prologueBytes = try Self.read(file, at: 0, count: head.prologueByteCount)
+            let prologue = try AEAPrologue(head, parsing: prologueBytes.span.bytes)
             self.prologue = prologue
             identifier = [UInt8](copying: SHA256.hash(prologueBytes.span.bytes).span.bytes)
             let encrypted = prologue.profile != .signed

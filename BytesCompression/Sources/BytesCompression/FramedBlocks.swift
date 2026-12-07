@@ -11,28 +11,52 @@ internal import Bytes
 // goes through `HistoryBuffer`, which plays the history buffer's part.
 
 /// A unit of input (a header, a whole compressed block) that arrived in pieces, collected until it's whole.
+///
+/// Decoders here meet input split anywhere in one of three ways, by what their units look like:
+///
+/// - **Collect the unit** (this carry): for units decoded at once whose size is known before they start, a header or
+///   a whole compressed block. The unit is read in place when the input holds all of it and copied together only when
+///   it doesn't; so most units are never copied. `ZstdDecoder`, `LZ4FrameDecoder`, and `AppleFrameStream` do this
+///   (Zstd's blocks are at most 128 KiB; the LZ4 frame's and Apple's blocks up to 4 MiB, grown as bytes arrive).
+/// - **Wait for the whole field**: for small fields in a stream otherwise consumed as it comes, re-read from the
+///   field's start next time (`GenericBytesReader.ifComplete`, `readSectionIfComplete`, `expectIfComplete`): the
+///   gzip fixed header in `DeflateDecoder`, and xz's headers, LZMA2 chunks, and index records in `XZDecoder`. Nothing
+///   is copied, and the decoder declares a unit (`ByteTransform.maximumUnitByteCount`) at least as large as such a
+///   field, so a pipeline hands it all of it.
+/// - **Suspend mid-symbol**: for bit streams decoded as they come, which keep their bit buffer and state between
+///   calls (Deflate's, Brotli's, bzip2's, and LZMA's streaming decoders), refilling from each new input.
 @safe
 struct InputCarry: ~Copyable {
     private var memory = GrowableWorkspace()
     /// The bytes of the current unit collected so far: 0 while the unit is read from the input itself.
     private(set) var count = 0
+    /// The size of the unit last returned whole: what ``consume(position:)`` ends.
+    private var unitSize = 0
 
     /// Whether nothing is collected.
     var isEmpty: Bool { count == 0 }
+
+    /// Makes room for units of `byteCount` bytes up front, so collecting them never allocates (for decoders whose
+    /// units have a small maximum, and whose allocations are made once).
+    mutating func reserve(_ byteCount: Int) {
+        memory.grow(to: byteCount, preserving: count, zeroed: false)
+    }
 
     /// `byteCount` contiguous bytes of the current unit, which starts at the input's `position` (or in the carry, if
     /// collecting began): where they are, and where the readable bytes end (for decoders' wide loads). `nil` when the
     /// input ran out first: what it had was collected (and `position` moved past it).
     ///
-    /// Call ``consume(_:position:)`` once the unit is used; until then, calls for a longer prefix of the same unit
-    /// continue it.
+    /// Call ``consume(position:)`` once the unit is used; until then, calls for a longer prefix of the same unit
+    /// continue it. `input` may be `nil` only for an empty input (`available` 0); an empty unit is then in the carry,
+    /// which must have memory (``reserve(_:)``).
     @unsafe
     mutating func unit(
-        _ byteCount: Int, input: UnsafeRawPointer, count available: Int, position: inout Int
+        _ byteCount: Int, input: UnsafeRawPointer?, count available: Int, position: inout Int
     ) -> (start: UnsafeRawPointer, limit: UnsafeRawPointer)? {
-        // Unsafe: pointers into the input and the carry. Safe: the input holds `available` bytes; the carry, `count`
-        // collected bytes in an allocation of at least `byteCount`.
-        if count == 0, available &- position >= byteCount {
+        // Unsafe: pointers into the input and the carry. Safe: the input holds `available` bytes (none if `nil`); the
+        // carry, `count` collected bytes in an allocation of at least `byteCount`.
+        if count == 0, available &- position >= byteCount, let input = unsafe input {
+            unitSize = byteCount
             return unsafe (input + position, input + available)
         }
         let copied = min(byteCount &- count, available &- position)
@@ -43,21 +67,53 @@ struct InputCarry: ~Copyable {
                 // Pairwise: `max` of three arguments is variadic, an array per call.
                 memory.grow(to: min(byteCount, max(needed, max(memory.byteCount &* 2, 4096))), preserving: count, zeroed: false)
             }
-            unsafe LZCopy.exact(memory.base! + count, input + position, copied)
+            unsafe LZCopy.exact(memory.base! + count, input! + position, copied)
             position &+= copied
             count &+= copied
         }
-        // Units are at least 4 bytes, so a whole one in the carry means it was allocated.
+        // A whole unit in the carry was copied there (so it was allocated), or is empty, with no input: then the
+        // memory reserved ahead stands in.
         guard count >= byteCount, let base = unsafe memory.base else { return nil }
+        unitSize = byteCount
         return unsafe (UnsafeRawPointer(base), UnsafeRawPointer(base + byteCount))
     }
 
-    /// Ends the current unit, `byteCount` bytes long: the input moves past it (or the carry empties).
-    mutating func consume(_ byteCount: Int, position: inout Int) {
+    /// Calls `body` with the current unit's `byteCount` bytes, as ``unit(_:input:count:position:)`` finds them: in
+    /// `input`, or collected in the carry. `nil` (without calling `body`) when the input ran out first.
+    ///
+    /// `body` mustn't reach the decoder holding the carry (an overlapping access): for headers and checksums,
+    /// parsed into values. Units decoded into the decoder's own state use ``unit(_:input:count:position:)``.
+    @inline(__always)
+    mutating func withUnit<Result, E: Error>(
+        _ byteCount: Int, input: RawSpan, position: inout Int, _ body: (RawSpan) throws(E) -> Result
+    ) throws(E) -> Result? {
+        if count == 0, input.byteCount &- position >= byteCount {
+            unitSize = byteCount
+            return try body(input.extracting(position..<(position &+ byteCount)))
+        }
+        let isWhole = input.withUnsafeBytes { buffer in
+            // Unsafe: collecting from the buffer, which holds `buffer.count` bytes.
+            unsafe unit(byteCount, input: buffer.baseAddress, count: buffer.count, position: &position) != nil
+        }
+        guard isWhole else { return nil }
+        // Unsafe: a span over the unit collected in the carry: `byteCount` bytes, which it holds.
+        return try body(unsafe RawSpan(_unsafeStart: memory.base!, byteCount: byteCount))
+    }
+
+    /// Calls `body` with the bytes collected so far, or returns `nil` if there are none (to check a partial unit's
+    /// start, such as a magic number, before more arrives).
+    func withCollected<Result, E: Error>(_ body: (RawSpan) throws(E) -> Result) throws(E) -> Result? {
+        guard count > 0 else { return nil }
+        // Unsafe: a span over the `count` collected bytes, which the carry holds.
+        return try body(unsafe RawSpan(_unsafeStart: memory.base!, byteCount: count))
+    }
+
+    /// Ends the current unit, the last one returned whole: the input moves past it (or the carry empties).
+    mutating func consume(position: inout Int) {
         if count > 0 {
             count = 0
         } else {
-            position &+= byteCount
+            position &+= unitSize
         }
     }
 

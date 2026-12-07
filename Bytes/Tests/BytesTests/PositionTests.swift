@@ -51,7 +51,7 @@ import Testing
         let atEnd = end.isAtEnd
         #expect(atEnd)
         #expect(throws: BytesError.insufficientData) { _ = try BytesReader(data.span.bytes, atByteOffset: 33) }
-        #expect(throws: BytesError.insufficientData) { _ = try BytesReader(data.span.bytes, atByteOffset: UInt64.max) }
+        #expect(throws: BytesError.invalidValue) { _ = try BytesReader(data.span.bytes, atByteOffset: UInt64.max) }
         #expect(throws: BytesError.invalidValue) { _ = try BytesReader(data.span.bytes, atByteOffset: -1) }
         #expect(throws: BytesError.invalidValue) { _ = try BytesReader(data.span.bytes, atByteOffset: Int8(-1)) }
         _ = try end.read(byteCount: 0)

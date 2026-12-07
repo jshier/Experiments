@@ -47,6 +47,106 @@ public struct LZMAProperties: Hashable, Sendable {
 
     /// The properties byte, `(pb * 5 + lp) * 9 + lc`.
     public var byte: UInt8 { UInt8((positionBits * 5 + literalPositionBits) * 9 + literalContextBits) }
+
+    /// Creates properties from an LZMA2 chunk's properties byte: as ``init(byte:dictionarySize:)``, with lc + lp at
+    /// most 4, as LZMA2 requires.
+    ///
+    /// - Throws: ``BytesError/invalidValue`` for a byte of 225 or more, or lc + lp above 4.
+    init(lzma2Byte byte: UInt8, dictionarySize: Int) throws(BytesError) {
+        try self.init(byte: byte, dictionarySize: dictionarySize)
+        guard literalContextBits &+ literalPositionBits <= 4 else { throw .invalidValue }
+    }
+}
+
+/// An LZMA2 chunk's header: its control byte, then the sizes (and properties) the control byte says follow. Raw
+/// LZMA2 streams and `.xz` blocks (whole and streamed) read chunks through it.
+///
+/// The control byte: 0 ends the stream; 1 and 2 start an uncompressed chunk (1 resetting the dictionary), followed
+/// by its size − 1 (u16 BE); 0x80 and above an LZMA chunk, whose bits 5–6 say what it resets and bits 0–4 are its
+/// unpacked size's top bits, followed by the unpacked size's low 16 bits and the packed size − 1 (u16 BE each), and
+/// the properties byte when it sets them.
+struct LZMA2ChunkHeader {
+    /// The control byte's fields.
+    enum Control {
+        static var isLZMA: BitFlag { BitFlag(bit: 7) }
+        /// An LZMA chunk's resets: 0 nothing, 1 the state, 2 the state and new properties, 3 everything, the
+        /// dictionary too.
+        static var resets: BitField<Int> { BitField(bits: 5...6) }
+        /// An LZMA chunk's unpacked size − 1, bits 16–20.
+        static var unpackedHigh: BitField<Int> { BitField(bits: 0...4) }
+    }
+
+    let control: Byte
+    /// The bytes it decodes to.
+    let unpacked: Int
+    /// Its data's bytes, after the header (`unpacked` for an uncompressed chunk).
+    let packed: Int
+    /// The header's size: 3, 5, or 6.
+    let headerSize: Int
+    /// The properties byte of an LZMA chunk that sets them (``setsProperties``); 0 otherwise.
+    let propertiesByte: UInt8
+
+    var isLZMA: Bool { control[Control.isLZMA] }
+    /// Whether it resets the dictionary: an LZMA chunk resetting everything, or uncompressed chunk 1.
+    var resetsDictionary: Bool { Self.resetsDictionary(control) }
+    /// Whether an LZMA chunk sets new properties (and resets the state).
+    var setsProperties: Bool { isLZMA && control[Control.resets] >= 2 }
+    /// Whether an LZMA chunk resets the state.
+    var resetsState: Bool { isLZMA && control[Control.resets] >= 1 }
+
+    private static func resetsDictionary(_ control: Byte) -> Bool {
+        control[Control.isLZMA] ? control[Control.resets] == 3 : control == 1
+    }
+
+    /// The header's size for a chunk starting with `control` (not 0, the end), checked against the stream's state.
+    ///
+    /// - Parameters:
+    ///   - control: The control byte.
+    ///   - needsDictionaryReset: Whether no chunk has reset the dictionary yet (the stream's or block's first).
+    ///   - needsProperties: Whether no LZMA chunk has set properties since the last dictionary reset.
+    /// - Returns: 3 for an uncompressed chunk, 5 for an LZMA chunk, 6 for one that sets properties.
+    /// - Throws: ``BytesError/invalidValue`` for a control byte of 3 through 0x7F, a first chunk that doesn't reset
+    ///   the dictionary, or an LZMA chunk needing properties that doesn't set them.
+    static func headerSize(control: Byte, needsDictionaryReset: Bool, needsProperties: Bool) throws(BytesError) -> Int {
+        let resets = resetsDictionary(control)
+        guard resets || !needsDictionaryReset else { throw .invalidValue }
+        guard control[Control.isLZMA] else {
+            guard control <= 2 else { throw .invalidValue }
+            return 3
+        }
+        let setsProperties = control[Control.resets] >= 2
+        guard setsProperties || !(resets || needsProperties) else { throw .invalidValue }
+        return setsProperties ? 6 : 5
+    }
+
+    /// Reads the header at the start of `bytes`, whose control byte ``headerSize(control:needsDictionaryReset:needsProperties:)``
+    /// accepted.
+    ///
+    /// - Throws: ``BytesError/insufficientData`` if `bytes` end inside the header.
+    init(_ bytes: RawSpan) throws(BytesError) {
+        var reader = BigEndianBytesReader(bytes)
+        control = try reader.read(Byte.self)
+        if control[Control.isLZMA] {
+            let setsProperties = control[Control.resets] >= 2
+            let low = try Int(reader.read(UInt16.self))
+            unpacked = (control[Control.unpackedHigh] &<< 16 | low) &+ 1
+            packed = try Int(reader.read(UInt16.self)) &+ 1
+            propertiesByte = setsProperties ? try reader.read(UInt8.self) : 0
+            headerSize = setsProperties ? 6 : 5
+        } else {
+            unpacked = try Int(reader.read(UInt16.self)) &+ 1
+            packed = unpacked
+            propertiesByte = 0
+            headerSize = 3
+        }
+    }
+
+    /// The properties an LZMA chunk that sets them states.
+    ///
+    /// - Throws: ``BytesError/invalidValue`` for a properties byte that isn't LZMA2's.
+    func properties(dictionarySize: Int) throws(BytesError) -> LZMAProperties {
+        try LZMAProperties(lzma2Byte: propertiesByte, dictionarySize: dictionarySize)
+    }
 }
 
 /// An LZMA, LZMA2, and `.xz` decoder: `.xz` files, raw LZMA2 streams, and raw LZMA (`.lzma` files, ZIP's
@@ -126,36 +226,31 @@ package struct LZMA2Decoder: ~Copyable {
         // it, and its output that it fits.
         while true {
             guard position < count else { throw .insufficientData }
-            let control = Int(input.load(fromByteOffset: position, as: UInt8.self))
+            let control = Byte(input.load(fromByteOffset: position, as: UInt8.self))
             if control == 0 {
                 return (position &+ 1, end)
             }
-            if control >= 0xE0 || control == 1 {
+            _ = try LZMA2ChunkHeader.headerSize(
+                control: control, needsDictionaryReset: needsDictionaryReset, needsProperties: needsProperties
+            )
+            let header = try LZMA2ChunkHeader(input.extracting(droppingFirst: position))
+            if header.resetsDictionary {
                 needsProperties = true
                 needsDictionaryReset = false
                 dictionaryStart = end
                 registers.position = 0
-            } else if needsDictionaryReset {
-                throw .invalidValue
             }
-            if control >= 0x80 {
-                let headerSize = control >= 0xC0 ? 6 : 5
-                guard count &- position >= headerSize else { throw .insufficientData }
-                let header = input.extracting(position..<(position &+ headerSize))
-                let unpacked = ((control & 0x1F) &<< 16 | Int(UInt16(bigEndian: header.load(fromByteOffset: 1, as: UInt16.self)))) &+ 1
-                let packed = Int(UInt16(bigEndian: header.load(fromByteOffset: 3, as: UInt16.self))) &+ 1
-                if control >= 0xC0 {
-                    let properties = try LZMAProperties(byte: header.load(fromByteOffset: 5, as: UInt8.self), dictionarySize: dictionarySize)
-                    guard properties.literalContextBits &+ properties.literalPositionBits <= 4 else { throw .invalidValue }
-                    model = LZMAModel(properties: properties)
+            if header.isLZMA {
+                let unpacked = header.unpacked
+                let packed = header.packed
+                if header.setsProperties {
+                    model = try LZMAModel(properties: header.properties(dictionarySize: dictionarySize))
                     needsProperties = false
                     resetState(&registers, model)
-                } else if needsProperties {
-                    throw .invalidValue
-                } else if control >= 0xA0 {
+                } else if header.resetsState {
                     resetState(&registers, model)
                 }
-                position &+= headerSize
+                position &+= header.headerSize
                 guard packed <= count &- position else { throw .insufficientData }
                 guard unpacked <= capacity &- end else { throw .insufficientCapacity }
                 try input.extracting(position..<(position &+ packed)).withUnsafeBytes { chunk throws(BytesError) in
@@ -169,10 +264,8 @@ package struct LZMA2Decoder: ~Copyable {
                 position &+= packed
                 end &+= unpacked
             } else {
-                guard control <= 2 else { throw .invalidValue }
-                guard count &- position >= 3 else { throw .insufficientData }
-                let size = Int(UInt16(bigEndian: input.load(fromByteOffset: position &+ 1, as: UInt16.self))) &+ 1
-                position &+= 3
+                let size = header.unpacked
+                position &+= header.headerSize
                 guard size <= count &- position else { throw .insufficientData }
                 guard size <= capacity &- end else { throw .insufficientCapacity }
                 input.extracting(position..<(position &+ size)).withUnsafeBytes { chunk in

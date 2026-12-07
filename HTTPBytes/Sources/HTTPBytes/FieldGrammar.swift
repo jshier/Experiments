@@ -46,8 +46,7 @@ enum FieldGrammar {
     @inlinable
     static func tokenEnd(_ bytes: RawSpan, from start: Int) -> Int {
         guard start < bytes.byteCount else { return start }
-        let rest = bytes.extracting(droppingFirst: start)
-        return start &+ (rest.firstByteOffset(where: HTTPCharacters.nonToken) ?? rest.byteCount)
+        return bytes.firstByteOffset(where: HTTPCharacters.nonToken, from: start) ?? bytes.byteCount
     }
 
     /// Lanes that end a run of quoted-string text: `"`, `\`, a control other than tab, or DEL.
@@ -67,9 +66,8 @@ enum FieldGrammar {
         var position = start &+ 1
         var escapes = false
         while position < bytes.byteCount {
-            let rest = bytes.extracting(droppingFirst: position)
-            guard let found = rest.firstByteOffset(where: quotedTextStop) else { break }
-            position &+= found
+            guard let found = bytes.firstByteOffset(where: quotedTextStop, from: position) else { break }
+            position = found
             let character = byte(bytes, position)
             if character == 0x22 { return (position &+ 1, escapes) }
             guard character == 0x5C, position &+ 1 < bytes.byteCount, isEscapable(byte(bytes, position &+ 1)) else { throw .invalidQuotedString }
@@ -356,12 +354,12 @@ public struct HTTPListElements: ~Escapable {
         guard position < count else { return nil }
         let start = position
         while true {
-            let rest = bytes.extracting(droppingFirst: position)
-            guard let found = rest.firstByteOffset(where: { $0.matching(0x2C) | $0.matching(0x22) }) else {
+            // `position` is at most `count`: a quoted string ends inside the bytes.
+            guard let found = bytes.firstByteOffset(where: { $0.matching(0x2C) | $0.matching(0x22) }, from: position) else {
                 position = count
                 break
             }
-            position &+= found
+            position = found
             if FieldGrammar.byte(bytes, position) == 0x2C { break }
             position = try FieldGrammar.quotedStringEnd(bytes, from: position).end
         }

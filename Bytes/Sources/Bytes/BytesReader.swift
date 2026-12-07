@@ -29,7 +29,7 @@ public enum BytesError: Error, Hashable, Sendable {
     /// a format for something it doesn't do (streaming a format that works on whole buffers only). Corrupt data is
     /// ``invalidValue``.
     case unsupported
-    /// ``GenericBytesReader/read(_:count:)`` was asked to view memory that isn't aligned for its element type.
+    /// ``GenericBytesReader/read(viewing:count:)`` was asked to view memory that isn't aligned for its element type.
     case misaligned
     /// A ``BytesWriter``, or a codec's output buffer, has less room left than the write needs: more room would let
     /// it go on.
@@ -204,13 +204,12 @@ public extension GenericBytesReader where Mode == BitAddressable {
     ///   - span: The bytes to read. The cursor borrows them.
     ///   - offset: The byte offset to start at, 0 through `span.byteCount`.
     ///   - bitOrder: The order of bits within each byte for sub-byte reads.
-    /// - Throws: ``BytesError/insufficientData`` if `offset` is past the end (or beyond `Int`);
-    ///   ``BytesError/invalidValue`` if it's negative, as ``seek(toByteOffset:)`` does.
+    /// - Throws: ``BytesError/insufficientData`` if `offset` is past the end; ``BytesError/invalidValue`` if it's
+    ///   negative or beyond `Int`, as ``seek(toByteOffset:)`` does.
     @export(implementation) @inline(__always)
     @_lifetime(copy span)
     init(_ span: RawSpan, atByteOffset offset: some BinaryInteger, bitOrder: BitOrder = .mostSignificantFirst) throws(BytesError) {
         self.init(span, bitOrder: bitOrder)
-        guard let offset = Int(exactly: offset) else { throw offset < 0 ? .invalidValue : .insufficientData }
         try seek(toByteOffset: offset)
     }
 
@@ -268,13 +267,12 @@ public extension GenericBytesReader where Mode: ByteAlignedCursorMode {
     /// - Parameters:
     ///   - span: The bytes to read. The cursor borrows them.
     ///   - offset: The byte offset to start at, 0 through `span.byteCount`.
-    /// - Throws: ``BytesError/insufficientData`` if `offset` is past the end (or beyond `Int`);
-    ///   ``BytesError/invalidValue`` if it's negative.
+    /// - Throws: ``BytesError/insufficientData`` if `offset` is past the end; ``BytesError/invalidValue`` if it's
+    ///   negative or beyond `Int`.
     @export(implementation) @inline(__always)
     @_lifetime(copy span)
     init(_ span: RawSpan, atByteOffset offset: some BinaryInteger) throws(BytesError) {
         self.init(span)
-        guard let offset = Int(exactly: offset) else { throw offset < 0 ? .invalidValue : .insufficientData }
         try seek(toByteOffset: offset)
     }
 
@@ -328,7 +326,10 @@ public extension GenericBytesReader {
     @export(implementation)
     var remainingBytes: RawSpan {
         @_lifetime(copy self)
-        get { span.extracting(droppingFirst: span.byteCount &- remainingByteCount) }
+        get {
+            // Unsafe: an unchecked sub-span. Safe: `remainingByteCount` is 0 through `span.byteCount - _byteOffset`.
+            unsafe _bytes(from: span.byteCount &- remainingByteCount, byteCount: remainingByteCount)
+        }
     }
 
     /// Moves to the start of the next byte, unless already at the start of one.
@@ -470,6 +471,25 @@ public extension GenericBytesReader {
         unsafe assume(_byteOffset <= span.byteCount)
         unsafe assume(_bitOffset >= 0)
         unsafe assume(_bitOffset < 8)
+    }
+
+    /// The `byteCount` bytes of ``span`` from `offset`, which the caller has proven are within it: a sub-span
+    /// whose length is `byteCount` itself, so a constant length stays a constant for the reads that follow.
+    ///
+    /// Built from the base address, not `extracting(unchecked:)`: that one computes the length as `upper -
+    /// lower`, overflow-checked, and with the `..<` operator's precondition; LLVM then lost a section's
+    /// constant length and kept every field check inside it (zip directory with 46-byte sub-cursors: 277 K
+    /// against 199 K instructions). The checked `extracting` kept the constant but repeated both bounds.
+    @unsafe
+    @export(implementation) @inline(__always)
+    @_lifetime(copy self)
+    internal func _bytes(from offset: Int, byteCount: Int) -> RawSpan {
+        // Unsafe: a span made from a pointer, its lifetime tied to `span`'s. Safe: the caller proved
+        // `0 <= offset` and `offset + byteCount <= span.byteCount`, so the bytes are inside `span`'s memory;
+        // an empty `span` may have no base address, and then `byteCount` is 0.
+        let base = span.withUnsafeBytes { $0.baseAddress }
+        let bytes = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(start: base.map { unsafe $0 + offset }, count: byteCount))
+        return unsafe _overrideLifetime(bytes, copying: span)
     }
 
     @export(implementation) @inline(__always)
@@ -1014,7 +1034,9 @@ public extension GenericBytesReader {
         guard likely(UInt(bitPattern: byteCount) <= UInt(bitPattern: span.byteCount &- _byteOffset)) else {
             throw Self._countError(byteCount)
         }
-        let bytes = span.extracting(_byteOffset..<(_byteOffset &+ byteCount))
+        // Unsafe: an unchecked sub-span. Safe: the guard proved `0 <= byteCount <= span.byteCount - _byteOffset`, with
+        // the invariant `_byteOffset <= span.byteCount`. (The checked `extracting` repeated both bounds.)
+        let bytes = unsafe _bytes(from: _byteOffset, byteCount: byteCount)
         _byteOffset &+= byteCount
         return bytes
     }
@@ -1036,8 +1058,8 @@ public extension GenericBytesReader {
         _assumeInvariant()
         let start = _byteOffset
         _byteOffset = span.byteCount
-        // `start` is within the span (the invariant), so the range is valid.
-        return unsafe span.extracting(unchecked: start..<span.byteCount)
+        // Unsafe: an unchecked sub-span. Safe: `start` is within the span (the invariant).
+        return unsafe _bytes(from: start, byteCount: span.byteCount &- start)
     }
 }
 
@@ -1129,6 +1151,216 @@ public extension GenericBytesReader {
         _byteOffset &+= count &* T.byteCount
     }
 
+    /// Reads `count` consecutive `T` groups as integers in `byteOrder`, into a new array: a table of offsets
+    /// or sizes whose count the data gives.
+    ///
+    /// ```swift
+    /// let offsets = try reader.read(Byte4.self, .bigEndian, count: entryCount)   // [UInt32]
+    /// ```
+    ///
+    /// The count is checked against the bytes left before anything is allocated, so a hostile count throws
+    /// rather than reserving memory for it; the values are then written in place, as
+    /// ``read(_:_:into:)`` does (vectorized, and for odd widths unpacked with shuffles).
+    ///
+    /// - Parameters:
+    ///   - type: The byte group to read, such as `Byte4.self`.
+    ///   - byteOrder: The byte order of the fields.
+    ///   - count: The number of values.
+    /// - Returns: The values, in order.
+    /// - Throws: ``BytesError/insufficientData`` if fewer than `count` whole `T`s remain;
+    ///   ``BytesError/invalidValue`` if `count` is negative. Nothing is consumed either way.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<T: ByteGroup>(_ type: T.Type, _ byteOrder: ByteOrder, count: Int) throws(BytesError) -> [T.Integer] {
+        guard count >= 0 else { throw .invalidValue }
+        guard likely(remainingByteCount / T.byteCount >= count) else { throw .insufficientData }
+        // Filled through `append(addingCapacity:)`, which reserves exactly `count` from empty, specialized. (A
+        // `reserveCapacity` first cost 20% more for 8 values; `Array(capacity:initializingWith:)` allocates
+        // through the standard library's unspecialized `_allocateBufferUninitialized`.)
+        var values: [T.Integer] = []
+        try values.append(addingCapacity: count) { (output: inout OutputSpan<T.Integer>) throws(BytesError) in
+            try read(T.self, byteOrder, into: &output)
+        }
+        return values
+    }
+
+    /// Reads consecutive `T` groups as two's-complement signed integers in `byteOrder`, each sign-extended to `I`,
+    /// until `output` is full: 24-bit audio samples, 48-bit timestamps. For a group as wide as `I`, read the
+    /// unsigned values and convert their bit patterns instead (`Int32(bitPattern:)`).
+    ///
+    /// - Parameters:
+    ///   - type: The signed integer type of the values, such as `Int32.self`.
+    ///   - fieldType: The byte group each value is stored as, such as `Byte3.self`.
+    ///   - byteOrder: The byte order of the fields.
+    ///   - output: Receives the values, filling its free capacity.
+    /// - Throws: ``BytesError/insufficientData`` if fewer whole `T`s remain than `output` has room for,
+    ///   consuming nothing and appending nothing.
+    /// - Precondition: `I` is at least as wide as the group (checked when the types are known, at no cost).
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
+        _ type: I.Type, asSigned fieldType: T.Type, _ byteOrder: ByteOrder, into output: inout OutputSpan<I>
+    ) throws(BytesError) {
+        precondition(I.bitWidth >= 8 &* T.byteCount, "\(I.self) is narrower than \(T.self)")
+        _assumeInvariant()
+        let count = output.freeCapacity
+        guard likely(remainingByteCount / T.byteCount >= count) else { throw .insufficientData }
+        // An empty output may have no memory behind it: nothing to read, nothing to unwrap.
+        guard count > 0 else { return }
+        guard likely(_bitOffset == 0) else {
+            for _ in 0..<count {
+                try output.append(read(I.self, asSigned: T.self, byteOrder))
+            }
+            return
+        }
+        let span = span
+        let start = _byteOffset
+        // The group's bits at the top of each value, then an arithmetic shift back down copies the sign bit.
+        let shift = I.bitWidth &- 8 &* T.byteCount
+        // Unsafe: initializes the output's free capacity through a pointer. Safe: exactly `count` values, the free
+        // capacity, are initialized and counted (as the unsigned read does, for the same reason).
+        unsafe output.withUnsafeMutableBufferPointer { buffer, initializedCount in
+            let destination = unsafe buffer.baseAddress! + initializedCount
+            var unpacked = 0
+            // Values as wide as the unsigned read's lanes: unpacked by its shuffles, then sign-extended in place.
+            if GroupShuffle.isPreferred, GroupShuffle.handles(T.self), I.bitWidth == T.Integer.bitWidth {
+                let raw = UnsafeMutableRawPointer(destination)
+                unpacked = switch byteOrder {
+                case .littleEndian: unsafe GroupShuffle.unpack(T.self, bigEndian: false, count: count, from: span, at: start, to: raw)
+                case .bigEndian: unsafe GroupShuffle.unpack(T.self, bigEndian: true, count: count, from: span, at: start, to: raw)
+                }
+                for index in 0..<unpacked {
+                    unsafe destination[index] = (destination[index] &<< shift) &>> shift
+                }
+            }
+            switch byteOrder {
+            case .littleEndian:
+                for index in unpacked..<count {
+                    let group = unsafe Load.streamingGroup(T.self, from: span, at: start &+ index &* T.byteCount)
+                    unsafe (destination + index).initialize(to: (I(truncatingIfNeeded: group.littleEndian) &<< shift) &>> shift)
+                }
+            case .bigEndian:
+                for index in unpacked..<count {
+                    let group = unsafe Load.streamingGroup(T.self, from: span, at: start &+ index &* T.byteCount)
+                    unsafe (destination + index).initialize(to: (I(truncatingIfNeeded: group.bigEndian) &<< shift) &>> shift)
+                }
+            }
+            initializedCount &+= count
+        }
+        _byteOffset &+= count &* T.byteCount
+    }
+
+    /// Reads `count` consecutive `T` groups as two's-complement signed integers in `byteOrder`, each sign-extended
+    /// to `I`, into a new array.
+    ///
+    /// ```swift
+    /// let samples = try reader.read(Int32.self, asSigned: Byte3.self, .bigEndian, count: frameCount)   // 24-bit PCM
+    /// ```
+    ///
+    /// The count is checked against the bytes left before anything is allocated; the values are written in place,
+    /// as ``read(_:asSigned:_:into:)`` does.
+    ///
+    /// - Parameters:
+    ///   - type: The signed integer type of the values, such as `Int32.self`.
+    ///   - fieldType: The byte group each value is stored as, such as `Byte3.self`.
+    ///   - byteOrder: The byte order of the fields.
+    ///   - count: The number of values.
+    /// - Returns: The values, in order.
+    /// - Throws: ``BytesError/insufficientData`` if fewer than `count` whole `T`s remain;
+    ///   ``BytesError/invalidValue`` if `count` is negative. Nothing is consumed either way.
+    /// - Precondition: `I` is at least as wide as the group.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
+        _ type: I.Type, asSigned fieldType: T.Type, _ byteOrder: ByteOrder, count: Int
+    ) throws(BytesError) -> [I] {
+        guard count >= 0 else { throw .invalidValue }
+        guard likely(remainingByteCount / T.byteCount >= count) else { throw .insufficientData }
+        var values: [I] = []
+        try values.append(addingCapacity: count) { (output: inout OutputSpan<I>) throws(BytesError) in
+            try read(I.self, asSigned: T.self, byteOrder, into: &output)
+        }
+        return values
+    }
+
+    /// Reads `count` elements with `element`, into a new array: a table of records or variable-length entries
+    /// whose count the data gives.
+    ///
+    /// ```swift
+    /// let sections = try reader.readArray(count: header.sectionCount, minimumElementByteCount: SectionHeader.byteCount) {
+    ///     reader throws(BytesError) in try reader.read(SectionHeader.self)
+    /// }
+    /// ```
+    ///
+    /// Faster than appending in a loop for long tables (256 elements or more): each element is written in place,
+    /// so the array's count isn't stored and reloaded every element (a counted `append` loop around a throwing
+    /// read runs at the store-to-load round trip, about 7 cycles per element). Shorter ones are appended. The
+    /// element closure is called from both paths, so it isn't inlined: for a short table whose elements are cheap
+    /// (an ELF file's 56 section headers), `reserveCapacity` and an `append` loop written out is about 10% faster.
+    ///
+    /// The count is checked against the bytes left before anything is allocated: `count` elements of at least
+    /// `minimumElementByteCount` bytes each must fit, or the input is truncated. So a hostile count can't make
+    /// it reserve more than `remainingByteCount / minimumElementByteCount` elements; pass the elements' encoded
+    /// size (or their smallest one) to keep that close to the input's size.
+    ///
+    /// - Parameters:
+    ///   - count: The number of elements.
+    ///   - minimumElementByteCount: The fewest bytes any element is encoded in, 1 or more.
+    ///   - element: Reads one element from the cursor, called `count` times in order.
+    /// - Returns: The elements, in order.
+    /// - Throws: ``BytesError/invalidValue`` if `count` is negative; ``BytesError/insufficientData`` if fewer
+    ///   than `count × minimumElementByteCount` bytes remain; whatever `element` throws. Nothing is consumed
+    ///   either way.
+    /// - Precondition: `minimumElementByteCount` is at least 1.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func readArray<Element>(
+        count: Int, minimumElementByteCount: Int, _ element: (inout Self) throws(BytesError) -> Element
+    ) throws(BytesError) -> [Element] {
+        precondition(minimumElementByteCount >= 1, "An element is at least one byte")
+        guard count > 0 else {
+            guard count == 0 else { throw .invalidValue }
+            return []
+        }
+        guard likely(remainingByteCount / minimumElementByteCount >= count) else { throw .insufficientData }
+        let start = position, span = span, bitOrder = bitOrder
+        do throws(BytesError) {
+            // Short tables: reserved and appended. `Array(capacity:initializingWith:)` allocates through the
+            // standard library's unspecialized `_allocateBufferUninitialized`, which cost more per array than the
+            // appends' count reloads save on a short one (ELF's 56 section headers: 1.2 against 1.0 µs).
+            guard count >= 256 else {
+                var elements: [Element] = []
+                elements.reserveCapacity(count)
+                for _ in 0..<count {
+                    try elements.append(element(&self))
+                }
+                return elements
+            }
+            // Long ones: written in place through `Array(capacity:initializingWith:)`, whose closure inlines.
+            // (Inside `append(addingCapacity:)`, which isn't inlined, `element` became an indirect call.)
+            return try [Element](capacity: count) { (output: inout OutputSpan<Element>) throws(BytesError) in
+                // Unsafe: initializes the output's free capacity (exactly `count` elements) through a pointer.
+                // Safe: `initialized` grows by the number of elements written, on success and on a throw.
+                try unsafe output.withUnsafeMutableBufferPointer { buffer, initialized throws(BytesError) in
+                    var done = 0
+                    do throws(BytesError) {
+                        while done < count {
+                            unsafe try buffer.initializeElement(at: done, to: element(&self))
+                            done &+= 1
+                        }
+                    } catch {
+                        initialized &+= done
+                        throw error
+                    }
+                    initialized &+= done
+                }
+            }
+        } catch {
+            _restore(span, bitOrder: bitOrder, at: start) // `element` may have replaced the cursor.
+            throw error
+        }
+    }
+
     /// Reads every remaining whole `T`, in order, calling `body` with each.
     ///
     /// When byte-aligned, this is a counted loop of unchecked loads at fixed strides, with one bounds
@@ -1157,7 +1389,7 @@ public extension GenericBytesReader {
     }
 
     /// Reads every remaining whole `T` as an integer in `byteOrder`, in order, calling `body` with each: the
-    /// loop counterpart of ``read(_:_:)``.
+    /// loop counterpart of ``read(_:_:)->T.Integer``.
     ///
     /// ```swift
     /// var sum: UInt64 = 0
@@ -1193,6 +1425,8 @@ public extension GenericBytesReader {
         _: T.Type, limit: Int, staged: Bool = true, _ body: (T) throws(E) -> Void
     ) throws(E) {
         _assumeInvariant()
+        // `limit` is 0 or more (callers clamp it): a negative one would move the cursor backwards, before the span.
+        // (Clamping here cost `for`-`in` over odd widths 9% more instructions.)
         let count = Swift.min(limit, remainingByteCount / T.byteCount)
         guard likely(_bitOffset == 0) else {
             for _ in 0..<count {
@@ -1314,7 +1548,7 @@ public extension BytesReader {
     ) throws(E) {
         Bits<width>._checkWidth()
         _assumeInvariant()
-        var remaining = limit
+        var remaining = limit // 0 or more: callers clamp it (see above).
         // Mid-byte: single values until a byte boundary. Whether one is reachable depends on the width and
         // the bit offset (it always is for odd widths, within 7 values), so give up after 8. Whole bytes
         // never realign, so for them the loop is compiled out (its mere presence slowed `for`-`in` over
@@ -1647,6 +1881,92 @@ enum Load {
     }
 }
 
+// MARK: - Positioned reads
+
+public extension RawSpan {
+    /// The `T.byteCount` bytes at `offset` as an integer in `byteOrder`: one value where the data says it is,
+    /// without a cursor.
+    ///
+    /// ```swift
+    /// let magic = try file.read(Byte4.self, .littleEndian, at: 8) // UInt32
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - type: The byte group to read, such as `Byte4.self`.
+    ///   - byteOrder: The byte order of the field.
+    ///   - offset: Where the bytes start: any integer type, as offsets read from the data come.
+    /// - Returns: The integer, unsigned.
+    /// - Throws: ``BytesError/invalidValue`` if `offset` is negative or beyond `Int`;
+    ///   ``BytesError/insufficientData`` if the bytes pass the end.
+    @export(implementation) @inline(__always)
+    func read<T: ByteGroup>(_ type: T.Type, _ byteOrder: ByteOrder, at offset: some BinaryInteger) throws(BytesError) -> T.Integer {
+        // As `seek(toByteOffset:)` and a read after it. `byteCount >= T.byteCount` first, so the subtraction can't
+        // wrap (a single unsigned compare would pass every offset in a span shorter than `T`).
+        guard let start = Int(exactly: offset), start >= 0 else { throw .invalidValue }
+        guard byteCount >= T.byteCount && start <= byteCount &- T.byteCount else { throw .insufficientData }
+        // Unsafe: an unchecked load. Safe: `T.byteCount` bytes fit from `start` (just checked).
+        return unsafe Load.group(T.self, from: self, at: start).integer(byteOrder)
+    }
+
+    /// The record at `offset`, by its own initializer (its fields' byte order is its own, such as a
+    /// `@BinaryRecord(.littleEndian)` type's): a header the data points to, without a cursor.
+    ///
+    /// ```swift
+    /// let locator = try archive.read(Zip64Locator.self, at: eocdOffset - 20)
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - type: The type to read.
+    ///   - offset: Where the record starts: any integer type, as offsets read from the data come.
+    /// - Returns: The value.
+    /// - Throws: ``BytesError/invalidValue`` if `offset` is negative or beyond `Int`; otherwise what `T`'s
+    ///   initializer throws (``BytesError/insufficientData`` if the record passes the end).
+    @export(implementation) @inline(__always)
+    func read<T: BinaryParsable>(_ type: T.Type, at offset: some BinaryInteger) throws(BytesError) -> T {
+        var reader = try AlignedBytesReader(self, atByteOffset: offset)
+        return try T(parsing: &reader)
+    }
+
+    /// The record at `offset` in `byteOrder`, by its own initializer: a header the data points to, in an order
+    /// the data chose, without a cursor.
+    ///
+    /// - Parameters:
+    ///   - type: The type to read.
+    ///   - byteOrder: The byte order of the record's fields. A constant order compiles one initializer; a
+    ///     run-time one, both.
+    ///   - offset: Where the record starts: any integer type, as offsets read from the data come.
+    /// - Returns: The value.
+    /// - Throws: ``BytesError/invalidValue`` if `offset` is negative or beyond `Int`; otherwise what `T`'s
+    ///   initializer throws (``BytesError/insufficientData`` if the record passes the end).
+    @export(implementation) @inline(__always)
+    func read<T: ByteOrderedParsable>(_ type: T.Type, _ byteOrder: ByteOrder, at offset: some BinaryInteger) throws(BytesError) -> T {
+        switch byteOrder {
+        case .littleEndian:
+            var reader = try LittleEndianBytesReader(self, atByteOffset: offset)
+            return try T(parsing: &reader)
+        case .bigEndian:
+            var reader = try BigEndianBytesReader(self, atByteOffset: offset)
+            return try T(parsing: &reader)
+        }
+    }
+
+    /// The bytes from `offset` on: empty if `offset` is at or past the end, or negative. For a check that is
+    /// simply false where the data runs out, such as a record's `hasMagic` at an offset the data gave.
+    ///
+    /// ```swift
+    /// if CentralDirectoryHeader.hasMagic(archive.bytes(from: directoryOffset)) { … }
+    /// ```
+    ///
+    /// - Parameter offset: The first byte's offset: any integer type, as offsets read from the data come.
+    /// - Returns: The bytes from `offset` to the end, or an empty span at the end.
+    @export(implementation) @inline(__always)
+    @_lifetime(copy self)
+    func bytes(from offset: some BinaryInteger) -> RawSpan {
+        let start = offset < 0 ? byteCount : Int(clamping: offset)
+        return extracting(droppingFirst: min(start, byteCount))
+    }
+}
+
 // MARK: - Comparing and searching
 
 public extension RawSpan {
@@ -1664,6 +1984,18 @@ public extension RawSpan {
         // Unsafe: an unchecked load. Safe: the span has at least `T.byteCount` bytes (checked first).
         guard byteCount >= T.byteCount else { return false }
         return unsafe Load.group(T.self, from: self, at: 0) == prefix
+    }
+
+    /// Whether the span starts with `prefix`: `false` if it's empty. The one-byte form of
+    /// ``hasPrefix(_:)-(T)``, for a `Byte` (not a ``ByteGroup``), such as a one-byte magic number.
+    ///
+    /// - Parameter prefix: The byte to compare with the span's first.
+    /// - Returns: `true` if the span starts with `prefix`.
+    @inlinable @inline(__always)
+    func hasPrefix(_ prefix: Byte) -> Bool {
+        // Unsafe: an unchecked load. Safe: the span has a byte (checked first).
+        guard byteCount >= 1 else { return false }
+        return unsafe Load.native(UInt8.self, from: self, at: 0) == prefix.rawValue
     }
 
     /// Whether the span ends with `suffix`'s bytes: one load and a compare, and `false` if the span is

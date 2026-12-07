@@ -61,6 +61,54 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
         let kind: FieldValueKind
         /// `BitFlag(bit: 7)` or `BitField<…>(bits: 3...4)`.
         let descriptor: String
+        /// The value the field must hold (`expecting:`), as source text.
+        var expected: String?
+        /// The bits it covers, counted from the least significant, when its position is a literal.
+        var bits: ClosedRange<Int>?
+    }
+
+    /// Rejects fields that overlap each other or a reserved range, or reach past the storage, where the positions
+    /// are literals.
+    static func checkLayout(_ fields: [Field], reserved: [String], storage: Storage, properties: [MarkedProperty]) throws {
+        var claimed: [(name: String, bits: ClosedRange<Int>, node: VariableDeclSyntax?)] = []
+        for range in reserved {
+            if let bits = closedRangeBounds(ExprSyntax(stringLiteral: range)) {
+                claimed.append(("reserved bits \(bits.lowerBound)...\(bits.upperBound)", bits, nil))
+            }
+        }
+        for (field, property) in zip(fields, properties) {
+            guard let bits = field.bits else { continue }
+            guard bits.lowerBound >= 0 && bits.upperBound < storage.bitCount else {
+                throw MacroError("'\(field.name)' covers bits \(bits.lowerBound)...\(bits.upperBound), past \(storage.type)'s \(storage.bitCount)",
+                                 at: property.declaration)
+            }
+            if let other = claimed.first(where: { $0.bits.overlaps(bits) }) {
+                throw MacroError("'\(field.name)' overlaps \(other.node == nil ? other.name : "'\(other.name)'")", at: property.declaration)
+            }
+            claimed.append((field.name, bits, property.declaration))
+        }
+    }
+
+    /// Rejects an integer property too narrow for its field when the bit range is a literal: decoding would drop
+    /// the field's high bits (or, for a signed type as wide as the field, its top values would turn negative).
+    static func checkWidth(of range: ExprSyntax?, fitsIn type: String, _ property: MarkedProperty) throws {
+        let typeBits: Int? = switch type {
+        case "Int8": 7
+        case "UInt8": 8
+        case "Int16": 15
+        case "UInt16": 16
+        case "Int32": 31
+        case "UInt32": 32
+        default: nil // 64-bit types hold any field.
+        }
+        // `0...11` arrives unfolded from the compiler (a sequence) and folded from tests (an infix expression).
+        guard let typeBits, let bounds = closedRangeBounds(range) else { return }
+        let width = bounds.count
+        guard width <= typeBits else {
+            throw MacroError(
+                "@Field '\(property.name)' is \(width) bits, more than \(type) holds: use a wider type", at: property.declaration
+            )
+        }
     }
 
     static func fields(of declaration: some DeclGroupSyntax, storage: Storage) throws -> [Field] {
@@ -69,27 +117,40 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
             switch property.markerName {
             case "Flag":
                 guard case .bool = kind else { throw MacroError("@Flag '\(property.name)' must be a Bool", at: property.declaration) }
+                let expected = property.argument("expecting")?.trimmedDescription
                 if let bit = property.argument("bit") {
-                    return Field(name: property.name, type: property.type, kind: kind, descriptor: "BitFlag(bit: \(bit.trimmedDescription))")
+                    let position = bit.integerLiteralValue.flatMap { Int(exactly: $0) }.map { $0...$0 }
+                    return Field(name: property.name, type: property.type, kind: kind, descriptor: "BitFlag(bit: \(bit.trimmedDescription))",
+                                 expected: expected, bits: position)
                 }
                 if let bit = property.argument("bitFromMostSignificant") {
+                    let position = bit.integerLiteralValue.flatMap { Int(exactly: $0) }.map { storage.bitCount - 1 - $0 }.map { $0...$0 }
                     return Field(name: property.name, type: property.type, kind: kind,
-                                 descriptor: "BitFlag(bitFromMostSignificant: \(bit.trimmedDescription), of: \(storage.bitCount))")
+                                 descriptor: "BitFlag(bitFromMostSignificant: \(bit.trimmedDescription), of: \(storage.bitCount))",
+                                 expected: expected, bits: position)
                 }
                 throw MacroError("@Flag needs bit: or bitFromMostSignificant:", at: property.declaration)
             case "Field":
                 let valueType: String = switch kind {
                 case .bool: throw MacroError("A Bool field is a @Flag", at: property.declaration)
+                case .float: throw MacroError("'\(property.name)': a floating-point field belongs in a @BinaryRecord", at: property.declaration)
                 case .integer: "Int"
                 case let .bits(type), let .rawRepresentable(type): type
                 }
+                if case let .integer(type) = kind {
+                    try checkWidth(of: property.argument("bits") ?? property.argument("bitsFromMostSignificant"), fitsIn: type, property)
+                }
+                let expected = property.argument("expecting")?.trimmedDescription
                 if let bits = property.argument("bits") {
                     return Field(name: property.name, type: property.type, kind: kind,
-                                 descriptor: "BitField<\(valueType)>(bits: \(bits.trimmedDescription))")
+                                 descriptor: "BitField<\(valueType)>(bits: \(bits.trimmedDescription))",
+                                 expected: expected, bits: closedRangeBounds(bits))
                 }
                 if let bits = property.argument("bitsFromMostSignificant") {
+                    let fromLeast = closedRangeBounds(bits).map { (storage.bitCount - 1 - $0.upperBound)...(storage.bitCount - 1 - $0.lowerBound) }
                     return Field(name: property.name, type: property.type, kind: kind,
-                                 descriptor: "BitField<\(valueType)>(bitsFromMostSignificant: \(bits.trimmedDescription), of: \(storage.bitCount))")
+                                 descriptor: "BitField<\(valueType)>(bitsFromMostSignificant: \(bits.trimmedDescription), of: \(storage.bitCount))",
+                                 expected: expected, bits: fromLeast)
                 }
                 throw MacroError("@Field needs bits: or bitsFromMostSignificant:", at: property.declaration)
             case "Magic":
@@ -118,6 +179,7 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
         try context.reportingAtProperties {
             let storage = try storage(of: node)
             let fields = try fields(of: declaration, storage: storage)
+            try checkLayout(fields, reserved: reservedRanges(of: node), storage: storage, properties: declaration.markedProperties())
             let access = declaration.accessPrefix
             let inlinable = inliningAttributes(access)
 
@@ -131,12 +193,17 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
                 case let .integer(type):
                     decode.append("self.\(field.name) = \(type)(truncatingIfNeeded: rawValue[\(field.descriptor)])")
                     encode.append("raw[\(field.descriptor)] = Int(\(field.name))")
-                case .rawRepresentable:
+                case .rawRepresentable, .float:
                     decode.append("self.\(field.name) = try rawValue.value(of: \(field.descriptor))")
                     encode.append("raw[\(field.descriptor)] = \(field.name)")
                 }
+                if let expected = field.expected {
+                    decode.append("guard self.\(field.name) == \(expected) else { throw .mismatch }")
+                }
             }
-            let parameters = fields.map { "\($0.name): \($0.type)" }.joined(separator: ", ")
+            let parameters = fields.map { field in
+                field.expected.map { "\(field.name): \(field.type) = \($0)" } ?? "\(field.name): \(field.type)"
+            }.joined(separator: ", ")
             let assignments = fields.map { "self.\($0.name) = \($0.name)" }.joined(separator: "\n")
 
             return [
@@ -146,11 +213,13 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
                 }
                 """,
                 """
-                /// Decodes every field from `rawValue`, checking its reserved bits.
+                /// Decodes every field from `rawValue`, checking its reserved bits, then calls `validate()`.
                 ///
-                /// - Throws: `BytesError.invalidValue` if a reserved bit is set or a field has no matching case.
+                /// - Throws: `BytesError.invalidValue` if a reserved bit is set or a field has no matching case;
+                ///   `BytesError.mismatch` if a field with an expected value holds another; what `validate()` throws.
                 \(raw: inlinable)\(raw: access)init(rawValue: \(raw: storage.type)) throws(BytesError) {
                 \(raw: decode.joined(separator: "\n"))
+                try self.validate()
                 }
                 """,
                 """
@@ -174,15 +243,25 @@ public struct BitFieldsMacro: MemberMacro, ExtensionMacro {
             let storage = try storage(of: node)
             let access = declaration.accessPrefix
             let inlinable = inliningAttributes(access)
+            let generic = genericInliningAttributes(access)
             let (conformances, mode) = storage.inCursorOrder
                 ? ("ByteOrderedParsable, ByteOrderedWritable", "ByteOrderedCursorMode")
                 : ("BinaryParsable, BinaryWritable", "BytesCursorMode")
             let declaration: DeclSyntax = """
             extension \(type.trimmed): \(raw: conformances), FixedSizeBinary {
-            \(raw: inlinable)\(raw: access)init<Mode: \(raw: mode)>(parsing reader: inout GenericBytesReader<Mode>) throws(BytesError) {
-            try self.init(rawValue: \(raw: storage.read("reader")))
+            /// Reads the value and decodes its fields. Consumes nothing if it throws: a reserved bit set, or a field
+            /// with no matching case.
+            \(raw: generic)\(raw: access)init<Mode: \(raw: mode)>(parsing reader: inout GenericBytesReader<Mode>) throws(BytesError) {
+            let __start = reader.position
+            let __rawValue = try \(raw: storage.read("reader"))
+            do throws(BytesError) {
+            try self.init(rawValue: __rawValue)
+            } catch {
+            reader.rewind(to: __start)
+            throw error
             }
-            \(raw: inlinable)\(raw: access)func write<Mode: \(raw: mode)>(to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
+            }
+            \(raw: generic)\(raw: access)func write<Mode: \(raw: mode)>(to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
             try \(raw: storage.write("rawValue", "writer"))
             }
             \(raw: inlinable)\(raw: access)static var byteCount: Int { \(raw: storage.byteCount) }

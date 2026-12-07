@@ -633,15 +633,13 @@ package struct BrotliStream: ~Copyable {
     /// Reads a meta-block header up to its compressed part (or a metadata or uncompressed block's length),
     /// all or nothing.
     private mutating func readMetablockHeader(_ input: RawSpan, at bitPosition: inout Int) throws(BytesError) -> Bool {
-        let inputBits = input.byteCount &<< 3
+        // Each read refills as it needs to, zeros past the end.
         var bits = try BitBuffer(input, atBitPosition: bitPosition, bitOrder: .leastSignificantFirst)
-        bits.refill()
-        let isLast = bits.read(bitCount: 1) == 1
-        if isLast && bits.read(bitCount: 1) == 1 {
-            // ISLASTEMPTY: the stream ends, padded with zeros to a byte.
-            let partial = bits.bitPosition & 7
-            if partial != 0 { guard bits.read(bitCount: 8 &- partial) == 0 else { throw .invalidValue } }
-            guard bits.bitPosition <= inputBits else { return false }
+        let isLast = bits.read(Bool.self)
+        if isLast && bits.read(Bool.self) {
+            // ISLASTEMPTY: the stream ends, padded with zeros to a byte (bits present, if they aren't zeros).
+            guard bits.alignToByteRequiringZeros() else { throw .invalidValue }
+            guard !bits.isOverrun else { return false }
             bitPosition = bits.bitPosition
             stage = .done
             return true
@@ -649,24 +647,21 @@ package struct BrotliStream: ~Copyable {
         // Fields are checked only once the header is known to be all there: past the end, zeros are read, and
         // a truncated header isn't an invalid one.
         var invalid = false
-        let nibbles = Int(bits.read(bitCount: 2))
+        let nibbles = Int(bits.read(Crumb.self).rawValue)
         if nibbles == 3 {
             // Metadata: a reserved bit, the skip length's byte count, the length, then padding. Google's decoder
             // accepts metadata as the last meta-block, ending the stream after it, so this does too.
-            invalid = bits.read(bitCount: 1) != 0
-            let byteCount = Int(bits.read(bitCount: 2))
+            invalid = bits.read(Bool.self)
+            let byteCount = Int(bits.read(Crumb.self).rawValue)
             var skip = 0
             for index in 0..<byteCount {
-                bits.refill()
-                let byte = Int(bits.read(bitCount: 8))
+                let byte = Int(bits.read(Byte.self).rawValue)
                 if index == byteCount &- 1 && byteCount > 1 && byte == 0 { invalid = true }
                 skip |= byte &<< (8 &* index)
             }
             if byteCount > 0 { skip &+= 1 }
-            let partial = bits.bitPosition & 7
-            bits.refill()
-            if partial != 0 && bits.read(bitCount: 8 &- partial) != 0 { invalid = true }
-            guard bits.bitPosition <= inputBits else { return false }
+            if !bits.alignToByteRequiringZeros() { invalid = true }
+            guard !bits.isOverrun else { return false }
             guard !invalid else { throw .invalidValue }
             bitPosition = bits.bitPosition
             isLastMetablock = isLast
@@ -676,21 +671,15 @@ package struct BrotliStream: ~Copyable {
         let nibbleCount = 4 &+ nibbles
         var length = 0
         for index in 0..<nibbleCount {
-            let nibble = Int(bits.read(bitCount: 4))
+            let nibble = Int(bits.read(Nibble.self).rawValue)
             if index == nibbleCount &- 1 && nibbleCount > 4 && nibble == 0 { invalid = true }
             length |= nibble &<< (4 &* index)
         }
         length &+= 1
-        var isUncompressed = false
-        if !isLast {
-            isUncompressed = bits.read(bitCount: 1) == 1
-        }
-        if isUncompressed {
-            let partial = bits.bitPosition & 7
-            bits.refill()
-            if partial != 0 && bits.read(bitCount: 8 &- partial) != 0 { invalid = true }
-        }
-        guard bits.bitPosition <= inputBits else { return false }
+        // ISUNCOMPRESSED, only in a meta-block that isn't the last; its data starts at a byte, after zeros.
+        let isUncompressed = !isLast && bits.read(Bool.self)
+        if isUncompressed && !bits.alignToByteRequiringZeros() { invalid = true }
+        guard !bits.isOverrun else { return false }
         guard !invalid else { throw .invalidValue }
         bitPosition = bits.bitPosition
         isLastMetablock = isLast

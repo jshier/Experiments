@@ -207,7 +207,9 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   every path); `do { } catch` around typed throws boxes (write `do throws(E)`); nested functions capturing state are
   boxed. Check new hot code with `Tools/calls … --callee swift_allocObject`.
 - **Typed throws**: annotate closures' error type (`{ (x) throws(BytesError) in … }`), and never pass a `throws(E)`
-  closure to an untyped `rethrows` API (wrong error, silently; swiftlang/swift#90291): use Bytes' span helpers.
+  closure to an untyped `rethrows` API (wrong error, silently; swiftlang/swift#90291): use Bytes' span helpers. A
+  `throws(E)` protocol requirement isn't devirtualized, even on a concrete type: hot requirements return their
+  failure (`IntegerEncoding.decode`), and new protocols' callers get a `Tools/loops` check for `blr`.
 - **No lazy globals in measured or hot loops** (each read checks `swift_once`); literal `static let`s are static. A
   table that becomes a constant can be rematerialized per iteration: measure after removing a lazy global.
 - **SIMD on Swift 6.4**: scalar-operand comparisons, `pointwiseMin`/`Max`, and array-literal vectors compile badly;

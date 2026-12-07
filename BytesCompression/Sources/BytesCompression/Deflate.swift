@@ -194,30 +194,64 @@ enum GzipFlags {
 /// there is one, then skipped: keeping them would need storage of no fixed size, made while streaming (the decoder's
 /// state stays trivially copyable). ``GzipHeader/parse(_:)`` reads them from a member's first bytes.
 package struct GzipFixedHeader: Hashable, Sendable {
-    /// FTEXT: the encoder thought the data was text.
-    package var isText: Bool
-    /// FHCRC: the header ends with the low 16 bits of its CRC-32 (verified).
-    package var hasHeaderCRC: Bool
-    /// FEXTRA: extra subfields follow the fixed fields.
-    package var hasExtraField: Bool
-    /// FNAME: the original file's name follows, zero-terminated.
-    package var hasName: Bool
-    /// FCOMMENT: a comment follows, zero-terminated.
-    package var hasComment: Bool
+    /// FLG: which optional fields follow, and FTEXT (``GzipFlags``).
+    let flags: Byte
     /// MTIME: the original file's modification time in seconds since 1970 (UTC), or 0 for none.
-    package var modificationTime: UInt32
+    package let modificationTime: UInt32
     /// XFL: the encoder's extra flags (2 slowest, 4 fastest for DEFLATE).
-    var extraFlags: UInt8
+    let extraFlags: UInt8
     /// OS: the file system the member was made on (3 Unix, 255 unknown, …).
-    package var operatingSystem: UInt8
+    package let operatingSystem: UInt8
 
-    /// The fields of a header whose flags byte is `flags`.
-    init(flags: Byte, modificationTime: UInt32, extraFlags: UInt8, operatingSystem: UInt8) {
-        isText = flags[GzipFlags.text]
-        hasHeaderCRC = flags[GzipFlags.headerCRC]
-        hasExtraField = flags[GzipFlags.extra]
-        hasName = flags[GzipFlags.name]
-        hasComment = flags[GzipFlags.comment]
+    /// FTEXT: the encoder thought the data was text.
+    package var isText: Bool { flags[GzipFlags.text] }
+    /// FHCRC: the header ends with the low 16 bits of its CRC-32 (verified).
+    package var hasHeaderCRC: Bool { flags[GzipFlags.headerCRC] }
+    /// FEXTRA: extra subfields follow the fixed fields.
+    package var hasExtraField: Bool { flags[GzipFlags.extra] }
+    /// FNAME: the original file's name follows, zero-terminated.
+    package var hasName: Bool { flags[GzipFlags.name] }
+    /// FCOMMENT: a comment follows, zero-terminated.
+    package var hasComment: Bool { flags[GzipFlags.comment] }
+
+    /// A member's first bytes: ID1, ID2, and CM (8, DEFLATE).
+    static var magic: Byte3 { 0x1F_8B_08 }
+
+    /// Reads a member's 10 fixed bytes from `reader` (byte-aligned), if they're all there: `nil`, consuming nothing,
+    /// when they aren't yet and the bytes there so far agree with a member's start. The streaming decoder
+    /// (``DeflateDecoder``) and ``GzipHeader/parse(_:)`` both read headers through it.
+    ///
+    /// - Throws: ``BytesError/invalidValue`` for bytes that don't start a member (another magic or method: after one,
+    ///   trailing garbage, which more input can't fix); ``BytesError/unsupported`` for reserved flags (RFC 1952,
+    ///   2.3.1.2: they may mean a field a later gzip adds, unreadable here rather than corrupt).
+    static func readIfComplete<Mode>(_ reader: inout GenericBytesReader<Mode>) throws(BytesError) -> Self? {
+        guard reader.remainingByteCount >= 10 else {
+            let start = reader.position
+            defer { reader.rewind(to: start) }
+            do throws(BytesError) {
+                guard try reader.expectIfComplete(magic) else { return nil }
+            } catch {
+                throw .invalidValue
+            }
+            if let flags = try? reader.read(Byte.self), !flags.isZero(GzipFlags.reserved) { throw .unsupported }
+            return nil
+        }
+        let fixed = try reader.read(byteCount: 10)
+        // Two loads within the 10 bytes just read. As two words, the fields cost a few shifts (they were read one at
+        // a time through a checked reader, about 100 instructions a member).
+        let low = UInt64(littleEndian: fixed.load(fromByteOffset: 0, as: UInt64.self))
+        let high = UInt16(littleEndian: fixed.load(fromByteOffset: 8, as: UInt16.self))
+        guard low & 0xFF_FFFF == 0x08_8B_1F else { throw .invalidValue } // `magic`, read little-endian.
+        let flags = Byte(truncatingIfNeeded: low &>> 24)
+        guard flags.isZero(GzipFlags.reserved) else { throw .unsupported }
+        return Self(
+            flags: flags, modificationTime: UInt32(truncatingIfNeeded: low &>> 32),
+            extraFlags: UInt8(truncatingIfNeeded: high), operatingSystem: UInt8(truncatingIfNeeded: high &>> 8)
+        )
+    }
+
+    private init(flags: Byte, modificationTime: UInt32, extraFlags: UInt8, operatingSystem: UInt8) {
+        self.flags = flags
         self.modificationTime = modificationTime
         self.extraFlags = extraFlags
         self.operatingSystem = operatingSystem

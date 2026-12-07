@@ -34,9 +34,18 @@ import Testing
         #expect(throws: AEAError.invalidArchive("entry type 90")) { _ = try parse(header(Array("TYP2".utf8) + [0x5A, 0])) }
         #expect(throws: AEAError.invalidArchive("field subtype 90")) { _ = try parse(header(Array("ABCZ".utf8))) }
         // A field cut short: by the header's end, in the common fields and the others.
-        #expect(throws: AEAError.invalidArchive("a field runs past its header")) { _ = try parse(header(Array("PATP".utf8) + [9, 0, 0x61])) }
-        #expect(throws: AEAError.invalidArchive("a field runs past its header")) { _ = try parse(header(Array("MTMT".utf8) + [1, 2, 3])) }
-        #expect(throws: AEAError.invalidArchive("a field runs past its header")) { _ = try parse(header(Array("TY".utf8))) }
+        // Located at the read that failed: the path's bytes, the time's seconds, the key itself.
+        #expect(throws: AEAError.invalidArchive("a field runs past its header (at byte 12)")) {
+            _ = try parse(header(Array("PATP".utf8) + [9, 0, 0x61]))
+        }
+        #expect(throws: AEAError.invalidArchive("a field runs past its header (at byte 10)")) {
+            _ = try parse(header(Array("MTMT".utf8) + [1, 2, 3]))
+        }
+        #expect(throws: AEAError.invalidArchive("a field runs past its header (at byte 6)")) { _ = try parse(header(Array("TY".utf8))) }
+        // A width field (`1`, `2`, `4`, `8`) cut short, read as one little-endian integer.
+        #expect(throws: AEAError.invalidArchive("a field runs past its header (at byte 10)")) {
+            _ = try parse(header(Array("HLC8".utf8) + [1, 2, 3, 4, 5, 6, 7]))
+        }
         #expect(throws: AEAError.invalidArchive("no entry magic")) { _ = try parse(Array("AB01".utf8) + [6, 0]) }
         #expect(throws: AEAError.invalidArchive("header size 5")) { _ = try parse(Array("AA01".utf8) + [5, 0]) }
         #expect(throws: AEAError.invalidArchive("truncated header")) { _ = try parse(Array("AA01".utf8) + [6]) }

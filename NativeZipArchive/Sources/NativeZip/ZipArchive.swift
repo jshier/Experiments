@@ -84,6 +84,36 @@ enum ZipAttributes {
     static var dosDirectory: BitFlag { BitFlag(bit: 4) }
 }
 
+/// The general purpose bit flags (``ZipEntry/flags``) the reader acts on.
+enum ZipFlags {
+    /// Bit 0: the entry is encrypted.
+    static var encrypted: BitFlag { BitFlag(bit: 0) }
+    /// Bit 1, for LZMA entries: the stream ends with an end marker.
+    static var lzmaEndMarker: BitFlag { BitFlag(bit: 1) }
+    /// Bit 3: a data descriptor follows the payload (and the traditional cipher's check byte is the time's high byte).
+    static var dataDescriptor: BitFlag { BitFlag(bit: 3) }
+    /// Bit 6: PKWARE's strong encryption.
+    static var strongEncryption: BitFlag { BitFlag(bit: 6) }
+}
+
+/// The extra fields the directory parser reads (APPNOTE 4.5, 4.6).
+enum ExtraField: UInt16 {
+    /// ZIP64 extended information: only the saturated fields are present, in this order.
+    case zip64 = 0x0001
+    /// NTFS: 4 reserved bytes, then tagged attributes; tag 1 holds three 64-bit FILETIMEs.
+    case ntfs = 0x000A
+    /// Extended timestamp: a flags byte, then a UTC mtime if bit 0 is set.
+    case extendedTimestamp = 0x5455
+    /// Info-ZIP Unix (old): atime, mtime, then optionally 16-bit UID and GID.
+    case infoZipUnixOld = 0x5855
+    /// Info-ZIP Unix (new): version 1, then sized little-endian UID and GID.
+    case infoZipUnix = 0x7875
+    /// Info-ZIP Unicode path: version 1, the CRC-32 of the header's name, then UTF-8.
+    case unicodePath = 0x7075
+    /// WinZip AES: vendor version (1 or 2), "AE", key strength, the real method.
+    case winZipAES = 0x9901
+}
+
 // MARK: - Archive
 
 /// A zip archive, memory-mapped and indexed by its central directory.
@@ -92,15 +122,6 @@ enum ZipAttributes {
 /// encryption, and archives with data before them (self-extracting archives). Multi-disk archives are
 /// rejected. It's `Sendable`: the mapping is immutable, so entries can be read from several tasks at once.
 public struct ZipArchive: Sendable {
-    /// Record signatures, in file order. Computed, so each use folds to a 32-bit constant.
-    enum Signature {
-        static var localFile: Byte4 { 0x50_4B_03_04 }
-        static var centralDirectory: Byte4 { 0x50_4B_01_02 }
-        static var endOfCentralDirectory: Byte4 { 0x50_4B_05_06 }
-        static var zip64EndOfCentralDirectory: Byte4 { 0x50_4B_06_06 }
-        static var zip64Locator: Byte4 { 0x50_4B_06_07 }
-    }
-
     /// The compression methods that can be read, as ``ZipEntry/method`` values.
     public enum Method {
         /// Method 0: no compression.
@@ -214,32 +235,39 @@ extension ZipArchive {
         var leading: UInt64 = 0
         if location.followingRecord >= location.size {
             let actual = location.followingRecord - location.size
-            if actual > location.offset, location.entryCount == 0 || hasSignature(archive, Signature.centralDirectory, at: actual) {
+            if actual > location.offset, location.entryCount == 0 || CentralDirectoryHeader.hasMagic(archive.bytes(from: actual)) {
                 leading = actual - location.offset
             }
         }
 
         var entries: [ZipEntry] = []
         entries.reserveCapacity(Int(min(location.entryCount, 1 << 20)))
+        var times = DOSTimeConverter()
+        var directory: LittleEndianBytesReader
         do throws(BytesError) {
             var reader = try LittleEndianBytesReader(archive, atByteOffset: location.offset + leading)
-            var directory = try reader.readSection(byteCount: location.size)
+            directory = try reader.readSection(byteCount: location.size)
+        } catch {
+            throw error.zipError("central directory")
+        }
+        // An entry that fails is named by its number and its offset in the file (`located(_:in:)`, after rewinding to
+        // the entry's start: the extra fields' errors are thrown from inside it).
+        var start = directory.position
+        do throws(BytesError) {
             for _ in 0..<location.entryCount {
-                try entries.append(readCentralDirectoryEntry(&directory, leading: leading))
+                start = directory.position
+                try entries.append(readCentralDirectoryEntry(&directory, leading: leading, times: &times))
             }
             // More entries than recorded: a count that wrapped past 65,535 in an archive without ZIP64 records.
-            while directory.remainingByteCount >= 46, try directory.peek(Byte4.self) == Signature.centralDirectory {
-                try entries.append(readCentralDirectoryEntry(&directory, leading: leading))
+            while directory.remainingByteCount >= 46, CentralDirectoryHeader.hasMagic(directory.remainingBytes) {
+                start = directory.position
+                try entries.append(readCentralDirectoryEntry(&directory, leading: leading, times: &times))
             }
         } catch {
-            throw error.zipError("central directory entry \(entries.count)")
+            directory.rewind(to: start)
+            throw error.zipError("central directory entry \(entries.count) at byte \(directory.located(error, in: archive).byteOffset)")
         }
         return (entries, comment, leading)
-    }
-
-    private static func hasSignature(_ archive: RawSpan, _ signature: Byte4, at offset: UInt64) -> Bool {
-        guard var reader = try? LittleEndianBytesReader(archive, atByteOffset: offset) else { return false }
-        return (try? reader.read(Byte4.self)) == signature
     }
 
     private static func readCentralDirectoryLocation(
@@ -263,18 +291,16 @@ extension ZipArchive {
             // ZIP64: saturated fields mean the real values live in the ZIP64 EOCD record, which a
             // fixed-size locator immediately before the classic EOCD points to.
             if location.isSaturated, eocdOffset >= 20,
-               var reader = try? LittleEndianBytesReader(archive, atByteOffset: eocdOffset - 20),
-               let locator = try? reader.read(Zip64Locator.self) { // Another signature: no ZIP64 records.
+               let locator = try? archive.read(Zip64Locator.self, at: eocdOffset - 20) { // Another signature: no ZIP64 records.
                 // The recorded offset doesn't count prepended data; the record usually sits right before
                 // the locator (56 bytes, without extensible data).
                 var recordOffset = locator.recordOffset
                 let usual = UInt64(eocdOffset - 20) &- 56
-                if !hasSignature(archive, Signature.zip64EndOfCentralDirectory, at: recordOffset),
-                   eocdOffset >= 76, hasSignature(archive, Signature.zip64EndOfCentralDirectory, at: usual) {
+                if !Zip64EndOfCentralDirectory.hasMagic(archive.bytes(from: recordOffset)),
+                   eocdOffset >= 76, Zip64EndOfCentralDirectory.hasMagic(archive.bytes(from: usual)) {
                     recordOffset = usual
                 }
-                var zip64 = try LittleEndianBytesReader(archive, atByteOffset: recordOffset)
-                let zip64Record = try zip64.read(Zip64EndOfCentralDirectory.self)
+                let zip64Record = try archive.read(Zip64EndOfCentralDirectory.self, at: recordOffset)
                 location.entryCount = zip64Record.entryCount
                 location.size = zip64Record.size
                 location.offset = zip64Record.offset
@@ -301,7 +327,7 @@ extension ZipArchive {
         let last = archive.byteCount - minimum
         let first = max(0, last - 0xFFFF)
         let window = LittleEndianBytesReader(archive.extracting(first..<last + 4))
-        guard let offset = window.lastByteOffset(of: Signature.endOfCentralDirectory) else { throw .notAZipArchive }
+        guard let offset = window.lastByteOffset(of: 0x50_4B_05_06 as Byte4) else { throw .notAZipArchive } // "PK\5\6"
         return first + offset
     }
 
@@ -310,7 +336,7 @@ extension ZipArchive {
 
     @_lifetime(directory: copy directory)
     private static func readCentralDirectoryEntry(
-        _ directory: inout LittleEndianBytesReader, leading: UInt64
+        _ directory: inout LittleEndianBytesReader, leading: UInt64, times: inout DOSTimeConverter
     ) throws(BytesError) -> ZipEntry {
         // The fixed part in one read (`CentralDirectoryHeader`): one bounds check, each field read once.
         let header = try directory.read(CentralDirectoryHeader.self)
@@ -327,23 +353,24 @@ extension ZipArchive {
         var modificationTime = Double.nan
         var fallbackTime = Double.nan // From fields that the extended timestamp overrides.
         var method = header.method
-        var encryption: ZipEncryption? = header.flags & 0x1 == 0 ? nil : header.flags & 0x40 != 0 ? .unsupported : .traditional
+        var encryption: ZipEncryption? = !header.flags[ZipFlags.encrypted] ? nil
+            : header.flags[ZipFlags.strongEncryption] ? .unsupported : .traditional
         var ownerID: UInt32?
         var groupID: UInt32?
         while extra.remainingByteCount >= 4 {
-            let id = try extra.read(UInt16.self)
+            let id = try ExtraField(rawValue: extra.read(UInt16.self))
             // Tolerate malformed trailing padding: a field that isn't all there ends the list.
             guard var field = extra.readSectionIfComplete(prefixedBy: Byte2.self) else { break }
             switch id {
-            case 0x0001: // ZIP64 extended information: only the saturated fields are present, in this order.
+            case .zip64:
                 if uncompressedSize == UInt32.max { uncompressedSize = try field.read(UInt64.self) }
                 if compressedSize == UInt32.max { compressedSize = try field.read(UInt64.self) }
                 if localHeaderOffset == UInt32.max { localHeaderOffset = try field.read(UInt64.self) }
-            case 0x5455: // Extended timestamp: a flags byte, then a UTC mtime if bit 0 is set.
+            case .extendedTimestamp:
                 if field.remainingByteCount >= 5, try field.read(ExtendedTimestampFlags.self).modification {
                     modificationTime = try Double(field.read(Int32.self, asSigned: Byte4.self))
                 }
-            case 0x000A: // NTFS: 4 reserved bytes, then tagged attributes; tag 1 holds three 64-bit FILETIMEs.
+            case .ntfs:
                 try field.skip(byteCount: 4)
                 while field.remainingByteCount >= 4 {
                     let tag = try field.read(UInt16.self)
@@ -354,7 +381,7 @@ extension ZipArchive {
                         fallbackTime = Double(ticks) / 10_000_000 - 11_644_473_600
                     }
                 }
-            case 0x5855: // Info-ZIP Unix (old): atime, mtime, then optionally 16-bit UID and GID.
+            case .infoZipUnixOld:
                 if field.remainingByteCount >= 8 {
                     try field.skip(byteCount: 4)
                     fallbackTime = try Double(field.read(UInt32.self))
@@ -363,18 +390,18 @@ extension ZipArchive {
                         groupID = try UInt32(field.read(UInt16.self))
                     }
                 }
-            case 0x7875: // Info-ZIP Unix (new): version 1, then sized little-endian UID and GID.
+            case .infoZipUnix:
                 if try field.read(UInt8.self) == 1 {
                     ownerID = try readSizedID(&field)
                     groupID = try readSizedID(&field)
                 }
-            case 0x7075: // Info-ZIP Unicode path: version 1, the CRC-32 of the header's name, then UTF-8.
+            case .unicodePath:
                 if try field.read(UInt8.self) == 1,
                    try field.read(UInt32.self) == CRC32.checksum(nameBytes),
                    let utf8 = try? UTF8Span(validating: Span(viewing: field.read(byteCount: field.remainingByteCount))) {
                     name = String(copying: utf8)
                 }
-            case 0x9901: // WinZip AES: vendor version (1 or 2), "AE", key strength, the real method.
+            case .winZipAES:
                 if header.method == Method.aes, field.remainingByteCount >= 7 {
                     let version = try field.read(UInt16.self)
                     try field.skip(byteCount: 2)
@@ -382,7 +409,7 @@ extension ZipArchive {
                     method = try field.read(UInt16.self)
                     encryption = (1...3).contains(strength) ? .aes(bits: 64 + 64 * Int(strength), authenticatesCRC: version == 1) : .unsupported
                 }
-            default:
+            case nil:
                 break
             }
         }
@@ -404,7 +431,7 @@ extension ZipArchive {
             externalAttributes: header.externalAttributes,
             localHeaderOffset: localHeaderOffset + leading,
             modificationTime: !modificationTime.isNaN ? modificationTime
-                : !fallbackTime.isNaN ? fallbackTime : time(header.date, header.time),
+                : !fallbackTime.isNaN ? fallbackTime : times.time(header.date, header.time),
             encryption: encryption,
             ownerID: ownerID,
             groupID: groupID,
@@ -412,16 +439,14 @@ extension ZipArchive {
         )
     }
 
-    /// A UID or GID in Info-ZIP's new Unix field: a size byte, then that many little-endian bytes.
+    /// A UID or GID in Info-ZIP's new Unix field: a size byte, then that many little-endian bytes (4 from Info-ZIP);
+    /// 0 for none, `nil` for one too large. Bytes past the eighth are skipped.
     private static func readSizedID(_ field: inout LittleEndianBytesReader) throws(BytesError) -> UInt32? {
         let size = try Int(field.read(UInt8.self))
-        if size == 4 { return try field.read(UInt32.self) } // What Info-ZIP writes.
-        var value: UInt64 = 0
-        for index in 0..<size {
-            let byte = try field.read(UInt8.self)
-            if index < 8 { value |= UInt64(byte) << (8 * index) }
-        }
-        return value <= UInt32.max ? UInt32(value) : nil
+        guard size != 0 else { return 0 }
+        let value = try field.read(UInt64.self, byteCount: min(size, 8))
+        if size > 8 { try field.skip(byteCount: size - 8) }
+        return UInt32(exactly: value)
     }
 
     /// Builds an entry from central directory fields, deriving its kind and permissions.
@@ -459,10 +484,10 @@ extension ZipArchive {
         externalAttributes: UInt32,
         localHeaderOffset: UInt64,
         modificationTime: Double,
-        encryption: ZipEncryption? = nil,
-        ownerID: UInt32? = nil,
-        groupID: UInt32? = nil,
-        dosTime: UInt16 = 0
+        encryption: ZipEncryption?,
+        ownerID: UInt32?,
+        groupID: UInt32?,
+        dosTime: UInt16
     ) -> ZipEntry {
         // The high byte of "version made by" is the host OS; Unix's st_mode is the high 16 bits. The `S_IF…`
         // constants are written out: Darwin's are imported as getters, each an out-of-line call.
@@ -492,7 +517,7 @@ extension ZipArchive {
             compressedSize: compressedSize,
             uncompressedSize: uncompressedSize,
             localHeaderOffset: localHeaderOffset,
-            encryption: encryption ?? (flags & 0x1 == 0 ? nil : .traditional),
+            encryption: encryption,
             ownerID: ownerID,
             groupID: groupID,
             hostSystem: UInt8(host),
@@ -531,31 +556,6 @@ extension ZipArchive {
             String(data: Data([UInt8(byte)]), encoding: encoding)?.unicodeScalars.first ?? "\u{FFFD}"
         }
     }()
-
-    /// ``date(_:_:)`` from the raw fields (the `ByteReader` parser's form).
-    static func date(dosDate: UInt16, dosTime: UInt16) -> Date? {
-        // Can't throw: neither has reserved bits or enum fields.
-        date(try! DOSDate(rawValue: dosDate), try! DOSTime(rawValue: dosTime))
-    }
-
-    /// ``date(_:_:)`` as seconds since 1970, NaN if there's no such date. Out of line: entries with an extended
-    /// timestamp (most) never call it.
-    @inline(never)
-    static func time(_ date: DOSDate, _ time: DOSTime) -> Double {
-        Self.date(date, time)?.timeIntervalSince1970 ?? .nan
-    }
-
-    static func date(_ date: DOSDate, _ time: DOSTime) -> Date? {
-        var components = DateComponents()
-        components.year = 1980 + date.yearsSince1980
-        components.month = date.month
-        components.day = date.day
-        components.hour = time.hour
-        components.minute = time.minute
-        components.second = time.halfSeconds * 2
-        // DOS timestamps have no time zone; by convention they're local time.
-        return Calendar.current.date(from: components)
-    }
 }
 
 // MARK: - Entry contents
@@ -757,6 +757,13 @@ public extension ZipArchive {
             result.append(copying: chunk)
         }
         return result
+    }
+
+    /// The byte count of the entry's payload, found through its local header (the benchmarks' "Locate" row).
+    ///
+    /// - Throws: The errors of ``payload(of:in:)``.
+    package func payloadCount(of entry: ZipEntry) throws(ZipError) -> Int {
+        try Self.payload(of: entry, in: file.bytes).byteCount
     }
 
     /// The range of the entry's payload (compressed, possibly encrypted) in the archive file.

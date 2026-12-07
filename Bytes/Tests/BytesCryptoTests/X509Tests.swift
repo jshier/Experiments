@@ -529,7 +529,11 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         for sample in samples {
             _ = try X509Certificate(derEncoded: sample.span.bytes)
             for length in 0..<sample.count {
-                #expect(throws: BytesError.self) { _ = try X509Certificate(derEncoded: sample.span.bytes.extracting(0..<length)) }
+                #expect(throws: LocatedBytesError.self) { _ = try X509Certificate(locating: sample.span.bytes.extracting(0..<length)) }
+            }
+            // Located where the extra byte starts.
+            #expect(throws: LocatedBytesError(.trailingData, byteOffset: sample.count)) {
+                _ = try X509Certificate(locating: (sample + [0]).span.bytes)
             }
             #expect(throws: BytesError.trailingData) { _ = try X509Certificate(derEncoded: (sample + [0]).span.bytes) }
             for _ in 0..<2_000 {
@@ -606,6 +610,114 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         }
     }
 
+    /// DER lengths as an integer encoding: every length form round-trips, and every byte string of up to 3 bytes (and
+    /// random longer ones) decodes as the previous hand-written header parser did.
+    @Test func derLengths() throws {
+        for value: UInt64 in [0, 1, 127, 128, 255, 256, 0xFFFF, 0x1_0000, 0xFF_FFFF, 0x100_0000, 0xFFFF_FFFF] {
+            var bytes = [UInt8](repeating: 0xEE, count: 8)
+            var span = bytes.mutableSpan
+            var writer = AlignedBytesWriter(MutableRawSpan(mutating: &span))
+            try writer.write(value, as: .der)
+            let count = writer.byteOffset
+            #expect(count == DERLength().byteCount(of: value))
+            var reader = AlignedBytesReader(bytes.span.bytes.extracting(0..<count))
+            #expect(try reader.read(.der) == value && reader.isAtEnd, "\(value)")
+        }
+        #expect(DERLength().byteCount(of: 0x1_0000_0000) == nil)
+
+        /// The length bytes' meaning as the header parser read them before `DERLength`: the value and byte count, or
+        /// the error.
+        func reference(_ bytes: [UInt8]) -> Result<(UInt64, Int), BytesError> {
+            guard let first = bytes.first else { return .failure(.insufficientData) }
+            if first < 0x80 { return .success((UInt64(first), 1)) }
+            let count = Int(first & 0x7F)
+            guard count >= 1, count <= 4 else { return .failure(.invalidValue) }
+            guard bytes.count - 1 >= count else { return .failure(.insufficientData) }
+            var length = 0
+            for index in 1...count {
+                length = length << 8 | Int(bytes[index])
+            }
+            guard length >= 0x80, length >> (8 * (count - 1)) != 0 else { return .failure(.invalidValue) }
+            return .success((UInt64(length), 1 + count))
+        }
+        func check(_ bytes: [UInt8]) {
+            var reader = AlignedBytesReader(bytes.span.bytes)
+            switch reference(bytes) {
+            case let .success((value, count)):
+                let decoded = try? reader.read(.der)
+                #expect(decoded == value && reader.byteOffset == count, "\(bytes)")
+            case let .failure(error):
+                #expect(throws: error, "\(bytes)") { _ = try reader.read(.der) }
+                #expect(reader.byteOffset == 0)
+            }
+        }
+        check([])
+        for a in 0...255 {
+            check([UInt8(a)])
+            for b in 0...255 {
+                check([UInt8(a), UInt8(b)])
+            }
+        }
+        for first: UInt8 in [0x81, 0x82, 0x83, 0x84, 0x85, 0xFF, 0x80] {
+            for b in 0...255 {
+                for c in [0, 1, 0x7F, 0x80, 0xFF] {
+                    check([first, UInt8(b), UInt8(c)])
+                }
+            }
+        }
+        var rng = SplitMix64(seed: 690)
+        for _ in 0..<20_000 {
+            let first = UInt8.random(in: 0x80...0x86, using: &rng)
+            check([first] + (0..<Int.random(in: 0...5, using: &rng)).map { _ in UInt8.random(in: 0...255, using: &rng) })
+        }
+    }
+
+    /// `readASN1(_:)` gives the contents' reader; the closure form must read all of them and is atomic.
+    @Test func readingElements() throws {
+        let der: [UInt8] = [0x30, 0x06, 0x02, 0x01, 0x05, 0x04, 0x01, 0xAA, 0x05, 0x00]
+        var reader = AlignedBytesReader(der.span.bytes)
+        var contents = try reader.readASN1(.sequence)
+        #expect(contents.span.byteCount == 6 && reader.byteOffset == 8)
+        func integer(_ reader: inout AlignedBytesReader) throws(BytesError) -> UInt8 {
+            try reader.readASN1Contents(.integer).load(fromByteOffset: 0, as: UInt8.self)
+        }
+        #expect(try integer(&contents) == 5)
+
+        reader = AlignedBytesReader(der.span.bytes)
+        let value = try reader.readASN1(.sequence) { sequence throws(BytesError) in
+            let small = try integer(&sequence)
+            _ = try sequence.readASN1Contents(.octetString)
+            return small
+        }
+        #expect(value == 5 && reader.nextASN1Tag == .null)
+
+        reader = AlignedBytesReader(der.span.bytes)
+        // Contents left unread: trailing data, nothing consumed.
+        #expect(throws: BytesError.trailingData) {
+            try reader.readASN1(.sequence) { sequence throws(BytesError) in _ = try integer(&sequence) }
+        }
+        #expect(reader.byteOffset == 0)
+        // A child running past its complete parent is malformed, not incomplete: invalidValue, nothing consumed.
+        let overrun: [UInt8] = [0x30, 0x02, 0x02, 0x05, 0x01]
+        var short = AlignedBytesReader(overrun.span.bytes)
+        #expect(throws: BytesError.invalidValue) {
+            try short.readASN1(.sequence) { sequence throws(BytesError) in _ = try integer(&sequence) }
+        }
+        #expect(short.byteOffset == 0)
+        // The body's error, nothing consumed.
+        #expect(throws: BytesError.mismatch) {
+            try reader.readASN1(.sequence) { sequence throws(BytesError) in _ = try sequence.readASN1Contents(.octetString) }
+        }
+        #expect(reader.byteOffset == 0)
+        #expect(throws: BytesError.mismatch) { _ = try reader.readASN1(.set) }
+        #expect(reader.byteOffset == 0)
+        // As a prefixed section: the identifier, then `read(sectionPrefixedBy: .der)`.
+        _ = try reader.read(UInt8.self)
+        var section = try reader.read(sectionPrefixedBy: .der)
+        #expect(section.remainingByteCount == 6 && reader.byteOffset == 8)
+        #expect(try integer(&section) == 5)
+    }
+
     /// Certificates built by hand around one malformed field each, which must be rejected.
     @Test func rejectsMalformedFields() throws {
         func tlv(_ tag: UInt8, _ contents: [UInt8]) -> [UInt8] {
@@ -660,6 +772,47 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         #expect(!parses(certificate(extensions: [tlv(0x30, tlv(0x06, [0x55, 0x1D, 0x13]) + tlv(0x04, tlv(0x30, []) + [0x00]))]))) // Trailing.
         #expect(!parses(certificate(signature: tlv(0x03, [0x01, 0x30, 0x00])))) // Signature with unused bits.
         #expect(!parses(certificate(signature: tlv(0x04, [0x30, 0x00])))) // Not a bit string.
+
+        // Errors are located at the start of what failed, in the whole certificate.
+        func failure(_ der: [UInt8]) -> LocatedBytesError? {
+            do throws(LocatedBytesError) {
+                _ = try X509Certificate(locating: der.span.bytes)
+                return nil
+            } catch {
+                return error
+            }
+        }
+        func offset(of part: [UInt8], in der: [UInt8]) throws -> Int { try #require(der.firstRange(of: part)).lowerBound }
+        let duplicate = certificate(extensions: [basic, usage, basic]) // The second `basic`, an extension.
+        try #expect(failure(duplicate) == LocatedBytesError(.invalidValue, byteOffset: offset(of: usage + basic, in: duplicate) + usage.count))
+        let badUsage = tlv(0x30, tlv(0x06, [0x55, 0x1D, 0x0F]) + tlv(0x04, tlv(0x03, [0x07, 0x81]))) // Padding bits set.
+        let withBadUsage = certificate(extensions: [basic, badUsage])
+        try #expect(failure(withBadUsage) == LocatedBytesError(.invalidValue, byteOffset: offset(of: badUsage, in: withBadUsage)))
+        let oneTime = tlv(0x30, tlv(0x17, Array("260101000000Z".utf8))) // A field of the TBSCertificate.
+        let withOneTime = certificate(validity: oneTime)
+        try #expect(failure(withOneTime) == LocatedBytesError(.insufficientData, byteOffset: offset(of: oneTime, in: withOneTime)))
+        let notBitString = tlv(0x04, [0x30, 0x00]) // The certificate's own element.
+        let withOctets = certificate(signature: notBitString)
+        try #expect(failure(withOctets) == LocatedBytesError(.mismatch, byteOffset: offset(of: notBitString, in: withOctets)))
+        let emptySet = tlv(0x30, tlv(0x31, tlv(0x30, tlv(0x06, [0x55, 0x04, 0x03]) + tlv(0x0C, Array("Test".utf8)))) + tlv(0x31, []))
+        let withEmptySet = tlv(0x30, tlv(0x30, tlv(0xA0, tlv(0x02, [0x02])) + tlv(0x02, [0x01]) + algorithm + emptySet + validity + name + key)
+            + algorithm + tlv(0x03, [0x00, 0x30, 0x00]))
+        try #expect(failure(withEmptySet) == LocatedBytesError(.invalidValue, byteOffset: offset(of: emptySet, in: withEmptySet) + emptySet.count - 2))
+        #expect(failure(good) == nil)
+
+        // Common names in BMP (UTF-16BE) and Universal (UTF-32BE) strings; malformed ones read as nil.
+        func commonName(_ tag: UInt8, _ value: [UInt8]) throws -> String? {
+            let subject = tlv(0x30, tlv(0x31, tlv(0x30, tlv(0x06, [0x55, 0x04, 0x03]) + tlv(tag, value))))
+            let der = tlv(0x30, tlv(0x30, tlv(0xA0, tlv(0x02, [0x02])) + tlv(0x02, [0x01]) + algorithm + name + validity + subject + key)
+                + algorithm + tlv(0x03, [0x00, 0x30, 0x00]))
+            return try X509Certificate(derEncoded: der.span.bytes).subject.commonName
+        }
+        let text = "Tést 𝄞"
+        try #expect(commonName(0x1E, text.utf16.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] }) == text)
+        try #expect(commonName(0x1C, text.unicodeScalars.flatMap { scalar in (0..<4).map { UInt8(truncatingIfNeeded: scalar.value >> (24 - 8 * $0)) } }) == text)
+        try #expect(commonName(0x1E, [0x00, 0x54, 0x00]) == nil) // Odd length.
+        try #expect(commonName(0x1E, [0xD8, 0x34]) == nil) // A lone surrogate.
+        try #expect(commonName(0x1C, [0x00, 0x11, 0x00, 0x00]) == nil) // Beyond Unicode.
     }
 
     @Test func pem() throws {

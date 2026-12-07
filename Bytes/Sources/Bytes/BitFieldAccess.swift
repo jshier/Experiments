@@ -18,13 +18,15 @@ public extension FixedWidthInteger {
     /// components.year = 1980 + dosDate[DOSDate.year]
     /// ```
     ///
-    /// Setting stores the low `field.width` bits of the new value (debug builds check that it fits) and leaves
-    /// the other bits alone.
+    /// Setting stores the new value's bits and leaves the other bits alone. A value that doesn't fit in
+    /// `field.width` bits (or is negative) is a programming error, and traps in every build.
     @export(implementation)
     subscript(field: BitField<Int>) -> Int {
         @inline(__always) get { Int(truncatingIfNeeded: _bits(of: field)) }
         @inline(__always) set {
-            assert(newValue >= 0 && UInt64(newValue) <= field._mask, "\(newValue) doesn't fit in \(field.width) bits")
+            // A precondition, not an `assert` and a mask: in release builds that stored the low bits of a value that
+            // didn't fit, as byte groups once did (see `write(_:as:_:)`).
+            precondition(newValue >= 0 && UInt64(newValue) <= field._mask, "\(newValue) doesn't fit in \(field.width) bits")
             _setBits(UInt64(truncatingIfNeeded: newValue), of: field)
         }
     }

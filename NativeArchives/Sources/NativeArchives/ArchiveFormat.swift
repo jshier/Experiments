@@ -1,6 +1,7 @@
 import Bytes
 import BytesCompression
 import Disk
+import Native7z
 import NativeAEA
 package import NativeMacEncodings
 package import System
@@ -72,13 +73,13 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             self = .tar
         } else if starts("PK\u{3}\u{4}") || starts("PK\u{5}\u{6}") || starts("PK\u{7}\u{8}") {
             self = .zip
-        } else if starts("AEA1") {
+        } else if AEAArchive.hasMagic(bytes) {
             self = .appleEncryptedArchive
-        } else if starts("xar!") {
+        } else if XAR.hasMagic(bytes) {
             self = ext == "xip" ? .xip : .xar
-        } else if starts("AA01") || starts("YAA1") || starts("pbz") {
+        } else if AppleArchive.hasMagic(bytes) || starts("pbz") {
             self = .appleArchive
-        } else if head.starts(with: [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        } else if SevenZipArchive.hasMagic(bytes) {
             self = .sevenZip
         } else if let format = DecompressionFormat(detecting: bytes.extracting(0..<min(16, bytes.byteCount))), format.streamsAsAFile {
             self = .compressedFile

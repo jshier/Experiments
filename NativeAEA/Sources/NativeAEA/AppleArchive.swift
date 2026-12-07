@@ -110,11 +110,9 @@ public enum AppleArchive {
     /// (``CpioWalker/maximumHeaderAndName``). Sources nothing walks (decryption to a file) need none.
     public static var headerCarryCapacity: Int { 65_536 }
 
-    /// Whether `bytes` start a plain Apple Archive stream (`AA01` or `YAA1`).
-    static func startsAnArchive(_ bytes: RawSpan) -> Bool {
-        guard bytes.byteCount >= 4 else { return false }
-        let magic = UInt32(bigEndian: bytes.load(fromByteOffset: 0, as: UInt32.self))
-        return magic == 0x4141_3031 || magic == 0x5941_4131 // "AA01", "YAA1"
+    /// Whether `bytes` start a plain Apple Archive stream (`AA01` or `YAA1`): `false` for fewer than 4 bytes.
+    public static func hasMagic(_ bytes: RawSpan) -> Bool {
+        EntryPrefix.hasMagic(bytes)
     }
 
     /// The size of the header starting at `bytes`, from its first 6 bytes.
@@ -151,10 +149,17 @@ public enum AppleArchive {
         do throws(BytesError) {
             problem = try parseFields(&reader, &entry, maximumMetadataByteCount)
         } catch {
-            throw .invalidArchive("a field runs past its header")
+            throw fieldPastEnd(reader.located(error).byteOffset)
         }
         if let problem { throw problem }
         return entry
+    }
+
+    /// A field running past its header's end, the read that failed at `offset` in the header (its key, or the part of
+    /// its value that's cut short). Out of line: the message is built only on this path.
+    @inline(never)
+    private static func fieldPastEnd(_ offset: Int) -> AEAError {
+        .invalidArchive("a field runs past its header (at byte \(offset))")
     }
 
     /// The fields after the magic and size, into `entry`.
@@ -245,11 +250,7 @@ public enum AppleArchive {
         case 0x2A: // "*": a flag
             break
         case 0x31, 0x32, 0x34, 0x38: // "1" "2" "4" "8"
-            let width = Int(subtype - 0x30)
-            var value: UInt64 = 0
-            for index in 0..<width {
-                value |= try UInt64(UInt8(reader.read(Byte.self))) << (8 * index)
-            }
+            let value = try reader.read(UInt64.self, byteCount: Int(subtype &- 0x30), .littleEndian)
             if keyIs(Byte4(ascii: "TYP*")) {
                 guard let type = AAEntryType(rawValue: UInt8(truncatingIfNeeded: value)) else {
                     return .invalidArchive("entry type \(value)")

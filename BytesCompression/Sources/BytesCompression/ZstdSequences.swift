@@ -163,7 +163,7 @@ struct ZstdBlockDecoder: ~Copyable {
             // Unsafe: reading the description within the block, and building into the table's region, which
             // holds `1 << maximumTableLog` entries.
             let (log, maximumSymbol, size) = try unsafe ZstdFSE.readNormalizedCounts(
-                source + position, available: count &- position, maximumSymbol: alphabet.maximumSymbol,
+                RawSpan(_unsafeStart: source + position, byteCount: count &- position), maximumSymbol: alphabet.maximumSymbol,
                 maximumLog: alphabet.maximumTableLog, into: scratch.counts
             )
             try unsafe ZstdFSE.buildSequenceTable(

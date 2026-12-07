@@ -14,17 +14,17 @@ package struct XZBlockLocation: Sendable, Hashable {
     package var unpaddedSize: Int
     /// What it decodes to: the index's record.
     package var uncompressedSize: Int
-    /// Its stream's check type (the stream flags' low 4 bits).
-    package var checkType: Int
+    /// Its stream's check (the stream flags' check type).
+    package var check: XZCheck
 
     /// The block's bytes, header through check, padding included.
     package var storedSize: Int { (unpaddedSize &+ 3) & ~3 }
 
-    package init(offset: Int, unpaddedSize: Int, uncompressedSize: Int, checkType: Int) {
+    package init(offset: Int, unpaddedSize: Int, uncompressedSize: Int, check: XZCheck) {
         self.offset = offset
         self.unpaddedSize = unpaddedSize
         self.uncompressedSize = uncompressedSize
-        self.checkType = checkType
+        self.check = check
     }
 }
 
@@ -40,7 +40,7 @@ package enum XZBlockIndex {
     ///
     /// The checks are the streaming decoder's (``XZDecoder``): what it checks of the blocks themselves (their headers,
     /// sizes against the records, padding, checks) is left to decoding each one
-    /// (``LZMA2Decoder/decodeXZBlock(_:unpaddedSize:checkType:into:)``).
+    /// (``LZMA2Decoder/decodeXZBlock(_:unpaddedSize:check:into:)``).
     ///
     /// - Parameter read: Reads `count` bytes at an offset of the file into the array (replacing its contents), or
     ///   returns `false` if it can't.
@@ -78,12 +78,12 @@ package enum XZBlockIndex {
                 guard blocksSize <= indexStart else { return nil }
             }
             let streamStart = indexStart &- blocksSize &- XZ.headerSize
-            guard streamStart >= 0, read(streamStart, XZ.headerSize, &buffer), buffer.count == XZ.headerSize, let headerCheck = try? XZ.streamHeader(buffer.span.bytes), headerCheck == checkType else { return nil }
+            guard streamStart >= 0, read(streamStart, XZ.headerSize, &buffer), buffer.count == XZ.headerSize, let check = try? XZ.streamHeader(buffer.span.bytes), check.rawValue == checkType else { return nil }
             var blocks: [XZBlockLocation] = []
             blocks.reserveCapacity(records.count)
             var offset = streamStart &+ XZ.headerSize
             for record in records {
-                blocks.append(XZBlockLocation(offset: offset, unpaddedSize: record.unpadded, uncompressedSize: record.uncompressed, checkType: checkType))
+                blocks.append(XZBlockLocation(offset: offset, unpaddedSize: record.unpadded, uncompressedSize: record.uncompressed, check: check))
                 offset &+= (record.unpadded &+ 3) & ~3
             }
             streams.append(blocks)
@@ -94,7 +94,7 @@ package enum XZBlockIndex {
     }
 
     /// A stream footer's check type and index size, if its magic, CRC, and reserved flags check out.
-    static func footer(_ footer: RawSpan) -> (checkType: Int, indexSize: Int)? {
+    static func footer(_ footer: RawSpan) -> (checkType: UInt8, indexSize: Int)? {
         guard let parsed = try? XZStreamFooter(footer) else { return nil }
         return (parsed.checkType, parsed.indexSize)
     }
@@ -102,30 +102,32 @@ package enum XZBlockIndex {
     /// The records of the index in `index` (all of it: indicator through CRC), checked as the streaming decoder checks
     /// them: the indicator, minimal integers, zero padding to 4 bytes, the CRC-32, and nothing after it.
     static func records(_ index: RawSpan) -> [(unpadded: Int, uncompressed: Int)]? {
-        guard index.byteCount >= 8, index.load(fromByteOffset: 0, as: UInt8.self) == 0 else { return nil }
-        var cursor = XZCursor(index, position: 1)
-        guard let count = try? cursor.integer(), count <= UInt64(index.byteCount / 2) else { return nil }
+        guard index.byteCount >= 8 else { return nil }
+        var reader = LittleEndianBytesReader(index)
+        let start = reader.position
+        guard (try? reader.expect(0 as Byte)) != nil, // The indicator.
+              let count = try? reader.readXZInteger(), count <= UInt64(index.byteCount / 2)
+        else { return nil }
         var records: [(unpadded: Int, uncompressed: Int)] = []
         records.reserveCapacity(Int(count))
         // The stream's totals, bounded as each record's is: callers sum the sizes (a forged index of five records near
         // the bound overflowed the parallel source's checked sum, a trap).
         var unpaddedTotal: UInt64 = 0, uncompressedTotal: UInt64 = 0
         for _ in 0..<count {
-            guard let unpadded = try? cursor.integer(), let uncompressed = try? cursor.integer(),
+            guard let record = try? reader.readXZIndexRecord(),
                   // A block holds at least an 8-byte header and LZMA2's end marker; sizes past `Int`'s quarter aren't
                   // a file's.
-                  unpadded >= 9, unpadded <= UInt64(Int.max / 4) &- unpaddedTotal,
-                  uncompressed <= UInt64(Int.max / 4) &- uncompressedTotal
+                  record.unpadded >= 9, record.unpadded <= UInt64(Int.max / 4) &- unpaddedTotal,
+                  record.uncompressed <= UInt64(Int.max / 4) &- uncompressedTotal
             else { return nil }
-            unpaddedTotal &+= unpadded
-            uncompressedTotal &+= uncompressed
-            records.append((Int(unpadded), Int(uncompressed)))
+            unpaddedTotal &+= record.unpadded
+            uncompressedTotal &+= record.uncompressed
+            records.append((Int(record.unpadded), Int(record.uncompressed)))
         }
-        while cursor.position & 3 != 0 {
-            guard (try? cursor.byte()) == 0 else { return nil }
-        }
-        let crc = CRC32.checksum(index.extracting(0..<cursor.position))
-        guard (try? cursor.uint32()) == crc, cursor.position == index.byteCount else { return nil }
+        guard (try? reader.readXZPadding(byteCount: (0 &- reader.byteOffset) & 3)) != nil,
+              let crc = try? reader.peek(UInt32.self), (try? reader.expectChecksum(CRC32.self, since: start, equals: crc)) != nil,
+              reader.remainingByteCount == 4
+        else { return nil }
         return records
     }
 }
@@ -138,14 +140,14 @@ package extension LZMA2Decoder {
     /// - Parameters:
     ///   - block: The block's bytes, header through check (its record's unpadded size rounded up to 4).
     ///   - unpaddedSize: Its index record's unpadded size.
-    ///   - checkType: Its stream's check type.
+    ///   - check: Its stream's check.
     ///   - output: Exactly its record's uncompressed size.
     /// - Throws: ``BytesError/mismatch`` for a block whose sizes differ from its record (or its header's own);
     ///   the streaming decoder's errors otherwise (``BytesError/checksumMismatch``, ``BytesError/invalidValue``,
     ///   ``BytesError/unsupported``, ``BytesError/insufficientData``).
     @unsafe
     mutating func decodeXZBlock(
-        _ block: RawSpan, unpaddedSize: Int, checkType: Int, into output: UnsafeMutableRawBufferPointer
+        _ block: RawSpan, unpaddedSize: Int, check: XZCheck, into output: UnsafeMutableRawBufferPointer
     ) throws(BytesError) {
         guard block.byteCount > 0 else { throw .insufficientData }
         let sizeByte = Int(block.load(fromByteOffset: 0, as: UInt8.self))
@@ -156,8 +158,7 @@ package extension LZMA2Decoder {
             // Unsafe: the output's base address (a placeholder for an empty output, never written: its capacity is 0).
             let base = unsafe (output.baseAddress ?? UnsafeMutableRawPointer(bitPattern: 1)!).assumingMemoryBound(to: UInt8.self)
             result = try unsafe decodeBlock(
-                block, headerSize: (sizeByte &+ 1) &* 4, checkType: checkType, checkSize: XZ.checkSize(checkType), output: base,
-                start: 0, capacity: output.count
+                block, headerSize: (sizeByte &+ 1) &* 4, check: check, output: base, start: 0, capacity: output.count
             )
         } catch .insufficientCapacity {
             // More than the record says: the streaming decoder finds the index disagreeing.

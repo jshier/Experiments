@@ -151,6 +151,101 @@ public extension ByteLanes {
     /// The lanes holding ASCII control characters (below 0x20, and 0x7F).
     @inlinable @inline(__always)
     var asciiControl: ByteMatches { matching(in: 0x00...0x1F) | matching(0x7F) }
+
+    /// Tests which lanes hold a member of `set`: two one-register lookups, an AND, and a comparison per 16
+    /// bytes, whatever the set. Bytes 0x80 and above are never members.
+    ///
+    /// ```swift
+    /// let end = text.firstByteOffset(where: { $0.matching(HTTPToken.delimiters) })
+    /// ```
+    ///
+    /// - Parameter set: The bytes to look for.
+    /// - Returns: The lanes holding a member.
+    @inlinable @inline(__always)
+    func matching(_ set: ASCIISet) -> ByteMatches {
+        // The low nibble picks the column: which high nibbles are members with it. The high nibble picks its bit
+        // (none for 8 through 15: bytes that aren't ASCII).
+        let columns = ByteLanes(vector & SIMD16(repeating: 0x0F)).lookup(in: set.columns.vector)
+        let rowBits: Byte16 = 0x01_02_04_08_10_20_40_80_00_00_00_00_00_00_00_00
+        let bits = ByteLanes(vector &>> SIMD16(repeating: 4)).lookup(in: rowBits.vector)
+        return ByteMatches((columns & bits) .!= SIMD16(repeating: 0))
+    }
+
+    /// Tests which lanes hold a byte that isn't a member of `set`, bytes 0x80 and above included: where a run of
+    /// members ends. The same lookups as ``matching(_:)-(ASCIISet)``, compared with zero instead of against it, so no
+    /// complement is computed.
+    ///
+    /// ```swift
+    /// let tokenEnd = text.firstByteOffset(where: { $0.notMatching(HTTPCharacters.token) }) ?? text.byteCount
+    /// ```
+    ///
+    /// - Parameter set: The bytes a run may hold.
+    /// - Returns: The lanes holding anything else.
+    @inlinable @inline(__always)
+    func notMatching(_ set: ASCIISet) -> ByteMatches {
+        let columns = ByteLanes(vector & SIMD16(repeating: 0x0F)).lookup(in: set.columns.vector)
+        let rowBits: Byte16 = 0x01_02_04_08_10_20_40_80_00_00_00_00_00_00_00_00
+        let bits = ByteLanes(vector &>> SIMD16(repeating: 4)).lookup(in: rowBits.vector)
+        return ByteMatches((columns & bits) .== SIMD16(repeating: 0))
+    }
+}
+
+/// A set of ASCII bytes, tested 16 bytes at a time with ``ByteLanes/matching(_:)-(ASCIISet)`` or one at a time
+/// with ``contains(_:)``: the characters a token may hold, the delimiters that end a field.
+///
+/// ```swift
+/// static let delimiters = ASCIISet(members: "\"(),/:;<=>?@[\\]{}".utf8)
+/// ```
+///
+/// The table is 16 bytes: bit `h` of byte `l` (in memory order) is set when the byte `h << 4 | l` is a member.
+/// Code that builds sets in a hot path or a literal `static let` writes the table itself
+/// (`ASCIISet(columns: 0x…)`); the `BytesMacros` product's `#asciiSet("…")` writes it from the characters.
+@frozen
+public struct ASCIISet: Hashable, Sendable {
+    /// Bit `h` of byte `l` is set when `h << 4 | l` is a member, for `h` from 0 through 7.
+    public let columns: Byte16
+
+    /// A set from its table.
+    ///
+    /// - Parameter columns: Bit `h` of byte `l` set for each member `h << 4 | l`.
+    @inlinable @inline(__always)
+    public init(columns: Byte16) {
+        self.columns = columns
+    }
+
+    /// A set of `members`: for tests, setup, and code that runs once.
+    ///
+    /// - Parameter members: ASCII bytes.
+    /// - Precondition: Every member is below 0x80.
+    @inlinable
+    public init(members: some Sequence<UInt8>) {
+        var table = SIMD16<UInt8>(repeating: 0)
+        for byte in members {
+            precondition(byte < 0x80, "An ASCII set's members are ASCII")
+            table[Int(byte & 0x0F)] |= 1 &<< (byte &>> 4)
+        }
+        columns = Byte16(table)
+    }
+
+    /// Whether `byte` is a member.
+    ///
+    /// - Parameter byte: The byte to test.
+    /// - Returns: `true` if it's in the set.
+    @inlinable @inline(__always)
+    public func contains(_ byte: UInt8) -> Bool {
+        // The columns as two words, byte `l` of the table at bits `8 * (l & 7)` of word `l >> 3`: a select and a shift
+        // (9 instructions, no branch) where indexing the vector shifted all 128 bits (16).
+        let words = unsafe unsafeBitCast(columns.vector, to: SIMD2<UInt64>.self) // Unsafe: 16 bytes as 16 bytes.
+        let low = words.x, high = words.y
+        let word = byte & 8 != 0 ? high : low
+        return byte < 0x80 && (word &>> UInt64((byte & 7) &<< 3 | byte &>> 4)) & 1 != 0
+    }
+
+    /// The bytes in either set.
+    @inlinable @inline(__always)
+    public static func |(lhs: Self, rhs: Self) -> Self {
+        Self(columns: Byte16(lhs.columns.vector | rhs.columns.vector))
+    }
 }
 
 // MARK: - Numbers written as digits
@@ -381,6 +476,38 @@ public extension GenericBytesReader {
         return result
     }
 
+    /// Reads a tar header's numeric field of `width` bytes: leading spaces, then octal digits ended by a NUL, a
+    /// space, or the field's end. Anything after the end is ignored, and a field of only spaces and NULs is 0.
+    /// Consumes the whole field.
+    ///
+    /// ```swift
+    /// let size = try header.read(Int.self, asciiOctalField: 12)   // "00000001750 " → 1000
+    /// ```
+    ///
+    /// GNU tar's base-256 numbers (the first byte's high bit set) aren't octal: check for one first, with
+    /// ``peek(_:)->Byte``, and read it as big-endian bytes.
+    ///
+    /// - Parameters:
+    ///   - type: The integer type to read, such as `Int.self`.
+    ///   - width: The field's width in bytes, 1 or more.
+    /// - Returns: The number.
+    /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bytes remain; ``BytesError/invalidValue``
+    ///   if a byte before the end isn't an octal digit, there are more than 21 digits, `width` is less than 1,
+    ///   or `I` can't represent the number. Nothing is consumed either way.
+    /// - Precondition: The cursor is byte-aligned.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger>(_ type: I.Type, asciiOctalField width: Int) throws(BytesError) -> I {
+        guard width >= 1 else { throw .invalidValue }
+        let start = _byteOffset
+        let field = try read(byteCount: width)
+        guard let value = _ASCIIDigits.octalField(field), let result = I(exactly: value) else {
+            _byteOffset = start
+            throw .invalidValue
+        }
+        return result
+    }
+
     /// Reads a number written as exactly `digitCount` ASCII hexadecimal digits (`0`–`9`, `a`–`f`, `A`–`F`), most
     /// significant first: a cpio (newc) header's fields.
     ///
@@ -451,6 +578,86 @@ public extension GenericBytesReader {
         return result
     }
 
+    /// Reads a number written as 1 through `maximumDigitCount` ASCII hexadecimal digits, most significant first,
+    /// stopping before the first byte that isn't one (or at the end of the data): an HTTP/1.1 chunk's size.
+    ///
+    /// ```swift
+    /// let size = try reader.read(Int.self, asciiHexDigitsUpTo: 16)
+    /// try reader.expect(0x0D_0A as Byte2)   // "\r\n", after any chunk extensions
+    /// ```
+    ///
+    /// Up to 8 digits are one 8-byte load while 8 bytes remain, as for ``read(_:asciiHexDigits:)``; 9 to 16, a
+    /// second load while 16 remain. Otherwise a digit at a time.
+    ///
+    /// - Parameters:
+    ///   - type: The integer type to read, such as `Int.self`.
+    ///   - maximumDigitCount: The most digits to read, 1 through 16; a digit after them is left unread.
+    /// - Returns: The number.
+    /// - Throws: ``BytesError/insufficientData`` if no bytes remain; ``BytesError/invalidValue`` if the next byte
+    ///   isn't a hexadecimal digit, `maximumDigitCount` isn't 1 through 16, or `I` can't represent the number.
+    ///   Nothing is consumed either way.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger>(_ type: I.Type, asciiHexDigitsUpTo maximumDigitCount: Int) throws(BytesError) -> I {
+        guard maximumDigitCount >= 1 && maximumDigitCount <= 16 else { throw .invalidValue }
+        _assumeInvariant()
+        let start = position
+        var wordValue: UInt64?
+        if _bitOffset == 0 && likely(span.byteCount &- _byteOffset >= 8) {
+            // Unsafe: an unchecked load. Safe: 8 bytes remain (just checked).
+            let first = UInt64(littleEndian: unsafe Load.rawBytes(UInt64.self, from: span, at: _byteOffset))
+            // Bit 7 of each byte that isn't a digit, and one past the limit (none in this word above 7).
+            let limit: UInt64 = maximumDigitCount >= 8 ? 0 : 0x80 &<< UInt64(8 &* maximumDigitCount)
+            let firstCount = (_ASCIIDigits.hexInvalid(first) | limit).trailingZeroBitCount &>> 3 // 8: all digits.
+            guard firstCount > 0 else { throw .invalidValue }
+            if firstCount < 8 || maximumDigitCount <= 8 {
+                _byteOffset &+= firstCount
+                wordValue = _ASCIIDigits.combineHex(_ASCIIDigits.hexValues(first) &<< UInt64(64 &- 8 &* firstCount))
+            } else if likely(span.byteCount &- _byteOffset >= 16) {
+                // 8 digits and up to 8 more. Unsafe: an unchecked load. Safe: 16 bytes remain (just checked).
+                let second = UInt64(littleEndian: unsafe Load.rawBytes(UInt64.self, from: span, at: _byteOffset &+ 8))
+                // Bit 7 of the first byte past the limit: 9 to 15 digits stop the second word early.
+                let limit: UInt64 = maximumDigitCount == 16 ? 0 : 0x80 &<< UInt64(8 &* (maximumDigitCount &- 8))
+                let secondCount = (_ASCIIDigits.hexInvalid(second) | limit).trailingZeroBitCount &>> 3
+                _byteOffset &+= 8 &+ secondCount
+                let high = _ASCIIDigits.combineHex(_ASCIIDigits.hexValues(first))
+                // A shift of 64 is a shift of 0 for `&<<`: no second digits takes the first word alone.
+                let low = _ASCIIDigits.combineHex(_ASCIIDigits.hexValues(second) &<< UInt64(64 &- 8 &* secondCount))
+                wordValue = secondCount == 0 ? high : high &<< UInt64(4 &* secondCount) | low
+            } // Else 8 digits and under 16 bytes: the loop, from the start.
+        }
+        let value: UInt64
+        if let wordValue {
+            value = wordValue
+        } else {
+            guard remainingByteCount > 0 else { throw .insufficientData }
+            // Near the end of the data, or past a bit boundary: a digit at a time.
+            var number: UInt64 = 0
+            var count = 0
+            while count < maximumDigitCount, remainingByteCount > 0 {
+                // Can't throw: a byte remains (just checked).
+                let byte = try peek(Byte.self).rawValue
+                let digit: UInt8 = switch byte {
+                case 0x30...0x39: byte &- 0x30
+                case 0x41...0x46: byte &- 0x37
+                case 0x61...0x66: byte &- 0x57
+                default: 0xFF
+                }
+                guard digit != 0xFF else { break }
+                try skip(byteCount: 1)
+                number = number &<< 4 | UInt64(digit) // 16 digits fit in a `UInt64`.
+                count &+= 1
+            }
+            guard count > 0 else { throw .invalidValue }
+            value = number
+        }
+        guard let result = I(exactly: value) else {
+            rewind(to: start)
+            throw .invalidValue
+        }
+        return result
+    }
+
     /// Consumes the next `T.byteCount` bytes if they're the integer `expected`, stored in `byteOrder`: a magic
     /// number as a format's specification writes it, with its byte order, rather than as bytes in memory order.
     ///
@@ -476,9 +683,85 @@ public extension GenericBytesReader {
     }
 }
 
-/// The slow path of ``GenericBytesReader/read(_:asciiDigits:)``, apart from the cursor so it isn't generic.
+public extension FixedWidthInteger {
+    /// The number `digits` spell in ASCII decimal, most significant first: a number already delimited, such as
+    /// an HTTP header's value or a field between separators.
+    ///
+    /// ```swift
+    /// let length = try Int(asciiDigits: value)   // "1024" → 1024
+    /// ```
+    ///
+    /// Up to 8 digits are gathered into one word, then checked and combined together, inline and without a loop
+    /// (faster than a loop at every length up to 8, mostly because varying lengths mispredict a loop's exit); 9 to
+    /// 16, two words the same way; 17 and more, a digit at a time out of line.
+    ///
+    /// - Parameter digits: The digits, at least one; no sign, spaces, or other characters.
+    /// - Throws: ``BytesError/invalidValue`` if `digits` is empty, a byte isn't a digit, or `Self` can't represent
+    ///   the number.
+    @export(implementation) @inline(__always)
+    init(asciiDigits digits: RawSpan) throws(BytesError) {
+        let count = digits.byteCount
+        // 1 to 8 digits in one word (a length, a port, a status), 9 to 16 in two, inline; more, and none, out of line.
+        let value: UInt64? = if UInt(bitPattern: count &- 1) < 8 {
+            _ASCIIDigits.shortValue(of: digits)
+        } else if UInt(bitPattern: count &- 9) < 8 {
+            _ASCIIDigits.mediumValue(of: digits)
+        } else if count > 0 {
+            count <= 19 ? _ASCIIDigits.value(of: digits) : _ASCIIDigits.checkedValue(of: digits)
+        } else {
+            nil
+        }
+        guard let value, let result = Self(exactly: value) else { throw .invalidValue }
+        self = result
+    }
+}
+
 @usableFromInline
 enum _ASCIIDigits {
+    /// The number 1 to 8 digits spell, or `nil` if one isn't an ASCII digit: the digits gathered into one word
+    /// without reading past them (two overlapping 4-byte loads from 4 digits, three byte loads below that), then the
+    /// cursor's SWAR check and combination.
+    @inlinable @inline(__always)
+    static func shortValue(of digits: RawSpan) -> UInt64? {
+        let count = digits.byteCount
+        let word: UInt64
+        // Unsafe: unchecked loads. Safe: every offset is in `0..<count` (the 4-byte loads need `count >= 4`, which
+        // the branch checks; the byte loads use 0, `count / 2`, and `count - 1`, all in bounds for `count >= 1`).
+        if count >= 4 {
+            let low = UInt64(unsafe Load.little(UInt32.self, from: digits, at: 0))
+            let high = UInt64(unsafe Load.little(UInt32.self, from: digits, at: count &- 4))
+            word = low | high &<< UInt64(8 &* (count &- 4)) // The overlap holds the same bytes in both.
+        } else {
+            let middle = count &>> 1
+            word = UInt64(unsafe Load.native(UInt8.self, from: digits, at: 0))
+                | UInt64(unsafe Load.native(UInt8.self, from: digits, at: middle)) &<< UInt64(8 &* middle)
+                | UInt64(unsafe Load.native(UInt8.self, from: digits, at: count &- 1)) &<< UInt64(8 &* (count &- 1))
+        }
+        // The digits' values at the word's top; the bytes shifted in are leading zeros.
+        let values = (word ^ 0x3030_3030_3030_3030) &<< UInt64(64 &- 8 &* count)
+        guard GenericBytesReader<ByteAligned>._areASCIIDigitValues(values) else { return nil }
+        return GenericBytesReader<ByteAligned>._combineASCIIDigits(values)
+    }
+
+    /// The number 9 to 16 digits spell, or `nil` if one isn't an ASCII digit: the last 8 digits from one load, the
+    /// 1 to 8 before them from a load at the start shifted to the word's top (the overlap shifted out), each word
+    /// combined as ``shortValue(of:)``'s, then `high × 10⁸ + low` (below 10¹⁶: no overflow).
+    @inlinable @inline(__always)
+    static func mediumValue(of digits: RawSpan) -> UInt64? {
+        let count = digits.byteCount
+        // Unsafe: unchecked loads. Safe: `count >= 9`, so offsets 0 and `count - 8` both have 8 bytes after them.
+        let first = unsafe Load.little(UInt64.self, from: digits, at: 0)
+        let last = unsafe Load.little(UInt64.self, from: digits, at: count &- 8)
+        // The leading `count - 8` digits' values at the top of the word; the bytes shifted in are leading zeros.
+        let high = (first ^ 0x3030_3030_3030_3030) &<< UInt64(128 &- 8 &* count)
+        let low = last ^ 0x3030_3030_3030_3030
+        // Both words' digit checks in one test (`_areASCIIDigitValues` on each, ORed: one branch, not two).
+        let checks = (high &+ 0x7676_7676_7676_7676) | high | (low &+ 0x7676_7676_7676_7676) | low
+        guard checks & 0x8080_8080_8080_8080 == 0 else { return nil }
+        return GenericBytesReader<ByteAligned>._combineASCIIDigits(high) &* 100_000_000
+            &+ GenericBytesReader<ByteAligned>._combineASCIIDigits(low)
+    }
+
     /// The number `digits` spell, or `nil` if one isn't an ASCII digit. At most 19 digits, so it can't overflow.
     @usableFromInline @inline(never)
     static func value(of digits: RawSpan) -> UInt64? {
@@ -487,6 +770,46 @@ enum _ASCIIDigits {
             let digit = digits.load(fromByteOffset: index, as: UInt8.self) &- 0x30
             guard digit < 10 else { return nil }
             value = value &* 10 &+ UInt64(digit)
+        }
+        return value
+    }
+
+    /// The number `digits` spell at any length, or `nil` if one isn't an ASCII digit or the number passes
+    /// `UInt64`: leading zeros beyond 19 digits are allowed.
+    @usableFromInline @inline(never)
+    static func checkedValue(of digits: RawSpan) -> UInt64? {
+        var value: UInt64 = 0
+        for index in 0..<digits.byteCount {
+            let digit = digits.load(fromByteOffset: index, as: UInt8.self) &- 0x30
+            guard digit < 10 else { return nil }
+            let (times10, overflow) = value.multipliedReportingOverflow(by: 10)
+            let (sum, carry) = times10.addingReportingOverflow(UInt64(digit))
+            guard !overflow && !carry else { return nil }
+            value = sum
+        }
+        return value
+    }
+
+    /// A tar numeric field's value (see ``GenericBytesReader/read(_:asciiOctalField:)``), or `nil` if a byte
+    /// before its end isn't an octal digit or it has more than 21 digits.
+    @usableFromInline @inline(never)
+    static func octalField(_ field: RawSpan) -> UInt64? {
+        let width = field.byteCount
+        var index = 0
+        while index < width, field.load(fromByteOffset: index, as: UInt8.self) == 0x20 {
+            index &+= 1
+        }
+        var value: UInt64 = 0
+        var digits = 0
+        while index < width {
+            let byte = field.load(fromByteOffset: index, as: UInt8.self)
+            if byte == 0 || byte == 0x20 { break }
+            let digit = byte &- 0x30
+            guard digit < 8 else { return nil }
+            digits &+= 1
+            guard digits <= 21 else { return nil } // 21 octal digits are 63 bits.
+            value = value &<< 3 | UInt64(digit)
+            index &+= 1
         }
         return value
     }

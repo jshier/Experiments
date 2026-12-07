@@ -71,6 +71,10 @@ import Testing
         #expect(try read([]) == (nil, 0))
         #expect(try read([0x30]) == (nil, 0))
         #expect(try read([0x30, 0x05, 0x00]) == (nil, 0))
+        #expect(try read([0x30, 0x80, 0x80]) == (nil, 0)) // the remaining length continues
+        let malformedLength = MQTTError(.malformedPacket, "remaining length")
+        #expect(throws: malformedLength) { try read([0x30, 0x80, 0x00]) } // padded
+        #expect(throws: malformedLength) { try read([0x30, 0xFF, 0xFF, 0xFF, 0x80]) } // a fifth byte
         #expect(try read([0x62, 0x02, 0x00, 0x01]) == (.publishRelease, 4))
         // PUBREL needs flags 0b0010; type 0 is reserved. Neither body has arrived.
         #expect(throws: MQTTError.self) { try read([0x60, 0x02, 0x00]) }

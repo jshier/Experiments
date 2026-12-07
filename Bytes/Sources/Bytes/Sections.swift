@@ -2,161 +2,6 @@
 // strings. Reads are atomic (a read that throws consumes nothing), so a streaming parser can tell "not
 // enough data yet" (`insufficientData`) from "malformed" (`invalidValue`, `trailingData`) and retry later.
 
-// MARK: - LEB128
-
-/// Unsigned LEB128, the variable-length integer encoding of MQTT ("Variable Byte Integer"), Protocol
-/// Buffers ("varint"), WebAssembly, and DWARF: 7 bits per byte, least significant group first, with the
-/// high bit set on every byte but the last.
-///
-/// Read and write it like a field type:
-///
-/// ```swift
-/// let remainingLength = try reader.read(LEB128.self, maxByteCount: 4) // MQTT allows up to 4 bytes
-/// try writer.write(remainingLength, as: LEB128.self)
-/// ```
-public enum LEB128 {
-    /// The number of bytes `value` takes encoded, in the fewest bytes.
-    ///
-    /// - Parameter value: The value to encode.
-    /// - Returns: The byte count, 1 through 10.
-    @inlinable
-    public static func byteCount(of value: UInt64) -> Int {
-        // One byte per started group of 7 significant bits, and one byte for zero.
-        (64 &- (value | 1).leadingZeroBitCount &+ 6) / 7
-    }
-
-    /// The largest value that fits in `byteCount` bytes: `2^(7 × byteCount) - 1`, or every bit of a `UInt64`
-    /// for 10 bytes.
-    ///
-    /// - Parameter byteCount: The encoded length, 1 through 10.
-    /// - Returns: The largest value.
-    /// - Precondition: `byteCount` is 1 through 10.
-    @inlinable
-    public static func maxValue(byteCount: Int) -> UInt64 {
-        precondition(byteCount >= 1 && byteCount <= 10, "LEB128 integers are 1 through 10 bytes")
-        return UInt64.lowBitMask(7 &* byteCount) // 70 bits for 10 bytes: every bit
-    }
-}
-
-public extension GenericBytesReader {
-    /// Reads an unsigned LEB128 integer of at most `maxByteCount` bytes. Nothing is consumed if it throws.
-    /// Single-byte values (below 128) take a fast path.
-    ///
-    /// Padded encodings, such as `80 00` for 0, are accepted, as DWARF and WebAssembly allow, unless
-    /// `requiringMinimal`: then a value not in the fewest bytes (MQTT requires them) is rejected. The check
-    /// costs nothing on the single-byte fast path and one compare in the multi-byte loop: a value is padded
-    /// when it's more than one byte and its last byte is zero.
-    ///
-    /// - Parameters:
-    ///   - format: `LEB128.self`, which selects this encoding.
-    ///   - maxByteCount: The longest encoding to accept, 1 through 10.
-    ///   - requiringMinimal: Whether to reject an encoding longer than necessary.
-    /// - Returns: The value.
-    /// - Throws: ``BytesError/insufficientData`` if the data ends before the integer does;
-    ///   ``BytesError/invalidValue`` if it's longer than `maxByteCount` bytes, doesn't fit in 64 bits, or is
-    ///   padded when `requiringMinimal`.
-    /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
-    @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
-    mutating func read(_ format: LEB128.Type, maxByteCount: Int = 10, requiringMinimal: Bool = false) throws(BytesError) -> UInt64 {
-        precondition(maxByteCount >= 1 && maxByteCount <= 10, "LEB128 integers are 1 through 10 bytes")
-        precondition(_bitOffset == 0, "Reading LEB128 requires byte alignment: call alignToByte() first")
-        _assumeInvariant()
-        guard likely(_byteOffset < span.byteCount) else { throw .insufficientData }
-        // Unsafe: an unchecked load. Safe: `_byteOffset` is below the byte count (just checked).
-        let first = unsafe Load.native(UInt8.self, from: span, at: _byteOffset)
-        if likely(first < 0x80) {
-            _byteOffset &+= 1
-            return UInt64(first)
-        }
-        let (value, byteCount) = try BytesReader._readLEB128(
-            in: span, at: _byteOffset, maxByteCount: maxByteCount, requiringMinimal: requiringMinimal
-        )
-        _byteOffset &+= byteCount
-        return value
-    }
-}
-
-// Not generic: called from either reader's specialized code, it takes no type metadata.
-extension BytesReader {
-    /// The multi-byte case: the LEB128 integer at `offset` and its length. Out of line and static, like the
-    /// other slow paths, so callers keep their cursor in registers.
-    ///
-    /// - Parameters:
-    ///   - span: The bytes being read.
-    ///   - offset: The byte offset of the integer.
-    ///   - maxByteCount: The longest encoding to accept.
-    ///   - requiringMinimal: Whether to reject a padded encoding.
-    /// - Returns: The value and the number of bytes it took.
-    /// - Throws: As ``read(_:maxByteCount:requiringMinimal:)``.
-    @usableFromInline
-    static func _readLEB128(
-        in span: RawSpan, at offset: Int, maxByteCount: Int, requiringMinimal: Bool
-    ) throws(BytesError) -> (UInt64, Int) {
-        var value: UInt64 = 0
-        var index = 0
-        while true {
-            // Too long first: more data can't fix it, so a streaming caller mustn't wait for any.
-            guard index < maxByteCount else { throw .invalidValue }
-            guard offset &+ index < span.byteCount else { throw .insufficientData }
-            let byte = span.load(fromByteOffset: offset &+ index, as: UInt8.self) // Rare: checked.
-            // The tenth byte can hold only the 64th bit.
-            guard index < 9 || byte <= 1 else { throw .invalidValue }
-            value |= UInt64(byte & 0x7F) &<< UInt64(7 &* index)
-            index &+= 1
-            if byte < 0x80 {
-                // Only called for more than one byte: a last byte of zero adds nothing, so fewer would do.
-                guard !requiringMinimal || byte != 0 else { throw .invalidValue }
-                return (value, index)
-            }
-        }
-    }
-}
-
-extension GenericBytesWriter {
-    /// Writes `value` as unsigned LEB128, in ``LEB128/byteCount(of:)`` bytes.
-    ///
-    /// - Parameters:
-    ///   - value: The value to encode.
-    ///   - format: `LEB128.self`, which selects this encoding.
-    /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room, writing nothing.
-    /// - Precondition: The cursor is byte-aligned.
-    @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
-    public mutating func write(_ value: UInt64, as format: LEB128.Type) throws(BytesError) {
-        precondition(_bitOffset == 0, "Writing LEB128 requires byte alignment: call alignToByte() first")
-        _assumeInvariant()
-        if likely(value < 0x80) {
-            guard likely(_byteOffset < _bytes.byteCount) else { throw .insufficientCapacity }
-            unsafe Store.little(UInt8(truncatingIfNeeded: value), to: &_bytes, at: _byteOffset) // Unchecked: see `Store`.
-            _byteOffset &+= 1
-            return
-        }
-        let byteCount = LEB128.byteCount(of: value)
-        guard likely(_bytes.byteCount &- _byteOffset >= byteCount) else { throw .insufficientCapacity }
-        Self._storeLEB128(value, byteCount: byteCount, to: &_bytes, at: _byteOffset)
-        _byteOffset &+= byteCount
-    }
-
-    /// Stores `value` as `byteCount` bytes of LEB128 (at least ``LEB128/byteCount(of:)``) at `offset`.
-    /// Capacity already checked.
-    ///
-    /// - Parameters:
-    ///   - value: The value to encode.
-    ///   - byteCount: The number of bytes to write, 1 through 10.
-    ///   - bytes: The buffer to write into.
-    ///   - offset: The byte offset of the first byte.
-    @export(implementation)
-    static func _storeLEB128(_ value: UInt64, byteCount: Int, to bytes: inout MutableRawSpan, at offset: Int) {
-        var remaining = value
-        for index in 0..<byteCount {
-            let more: UInt8 = index &+ 1 < byteCount ? 0x80 : 0
-            bytes.storeBytes(of: UInt8(truncatingIfNeeded: remaining & 0x7F) | more, toByteOffset: offset &+ index, as: UInt8.self)
-            remaining &>>= 7
-        }
-    }
-}
-
 // MARK: - Sections
 
 public extension GenericBytesReader {
@@ -209,33 +54,6 @@ public extension GenericBytesReader {
         )
     }
 
-    /// Reads a section whose byte count comes first, as LEB128 of at most `maxByteCount` bytes.
-    ///
-    /// ```swift
-    /// var properties = try reader.read(sectionPrefixedBy: LEB128.self, maxByteCount: 4)
-    /// ```
-    ///
-    /// - Parameters:
-    ///   - lengthType: `LEB128.self`, which selects this length encoding.
-    ///   - maxByteCount: The longest length encoding to accept, 1 through 10.
-    ///   - requiringMinimal: Whether to reject a length not in the fewest bytes.
-    /// - Returns: A cursor over the section, borrowing the same memory.
-    /// - Throws: ``BytesError/insufficientData`` if the length or the section isn't all there;
-    ///   ``BytesError/invalidValue`` if the length is longer than `maxByteCount`, doesn't fit in an `Int`, or
-    ///   is padded when `requiringMinimal`. Nothing is consumed, not even the length.
-    /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
-    @export(implementation) @inline(__always)
-    @_lifetime(copy self)
-    @_lifetime(self: copy self)
-    mutating func read(
-        sectionPrefixedBy lengthType: LEB128.Type, maxByteCount: Int = 10, requiringMinimal: Bool = false
-    ) throws(BytesError) -> Self {
-        try Self(
-            read(bytesPrefixedBy: LEB128.self, maxByteCount: maxByteCount, requiringMinimal: requiringMinimal),
-            byteOffset: 0, bitOffset: 0, bitOrder: bitOrder
-        )
-    }
-
     /// Reads bytes whose count comes first, as a `L` in `byteOrder`, as a span of the same memory.
     ///
     /// - Parameters:
@@ -267,9 +85,9 @@ public extension GenericBytesReader {
         _byteOffset = start &+ count
         // One length check: `read(byteCount:)` checked again, and its checked `extracting` a third time (zip
         // directories with `read(sectionPrefixedBy:)` measured 0.7% more instructions than a hand-written
-        // check). Unsafe: unchecked extracting. Safe: `peek` proved `start <= span.byteCount`, and the guard
+        // check). Unsafe: an unchecked sub-span. Safe: `peek` proved `start <= span.byteCount`, and the guard
         // that `count` bytes follow.
-        return unsafe span.extracting(unchecked: start..<_byteOffset)
+        return unsafe _bytes(from: start, byteCount: count)
     }
 
     /// Reads a section whose byte count comes first, as a `L` in `byteOrder`, if it's all there: `nil` if
@@ -288,7 +106,9 @@ public extension GenericBytesReader {
     /// - Parameters:
     ///   - lengthType: The byte group the length is stored as, such as `Byte2.self`.
     ///   - byteOrder: The byte order of the length.
-    /// - Returns: A cursor over the section, borrowing the same memory, or `nil` if it isn't all there.
+    /// - Returns: A cursor over the section, borrowing the same memory, or `nil` if it isn't all there (including
+    ///   a length beyond `Int`, which no input satisfies; ``readSectionIfComplete(byteCount:)`` throws
+    ///   ``BytesError/invalidValue`` for one, for a stream that must tell "wait" from "malformed").
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
@@ -303,8 +123,8 @@ public extension GenericBytesReader {
         let start = _byteOffset &+ L.byteCount
         guard likely(span.byteCount &- start >= count) else { return nil }
         _byteOffset = start &+ count
-        // Unsafe: unchecked extracting. Safe: `start + count <= span.byteCount`, checked above.
-        return Self(unsafe span.extracting(unchecked: start..<_byteOffset), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)
+        // Unsafe: an unchecked sub-span. Safe: `start + count <= span.byteCount`, checked above.
+        return Self(unsafe _bytes(from: start, byteCount: count), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)
     }
 
     /// Calls `body` with each tag-length-value record's tag and a cursor over its value, until fewer bytes
@@ -367,8 +187,8 @@ public extension GenericBytesReader {
             let start = recordStart &+ headerByteCount
             guard likely(span.byteCount &- start >= paddedCount) else { throw .insufficientData }
             _byteOffset = start &+ paddedCount
-            // Unsafe: unchecked extracting. Safe: `start + count <= start + paddedCount <= span.byteCount`, checked above.
-            var value = Self(unsafe span.extracting(unchecked: start..<(start &+ count)), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)
+            // Unsafe: an unchecked sub-span. Safe: `start + count <= start + paddedCount <= span.byteCount`, checked above.
+            var value = Self(unsafe _bytes(from: start, byteCount: count), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)
             do throws(BytesError) {
                 try body(tag, &value)
             } catch {
@@ -378,39 +198,60 @@ public extension GenericBytesReader {
         }
     }
 
-    /// Reads bytes whose count comes first, as LEB128 of at most `maxByteCount` bytes, as a span of the same
-    /// memory.
+    /// Calls `body` with a cursor over each length-prefixed record, until fewer bytes remain than a length: a
+    /// list of records with no tag, such as Apple Archive's extended attributes, whose lengths count themselves.
+    ///
+    /// ```swift
+    /// try blob.forEachRecord(prefixedBy: Byte4.self, .littleEndian, includingPrefix: true) { (entry) throws(BytesError) in
+    ///     let name = try entry.read(utf8TerminatedBy: 0)
+    ///     let value = entry.readRemainingBytes()
+    ///     …
+    /// }
+    /// ```
+    ///
+    /// Each record is all or nothing, as in ``forEachRecord(tag:length:_:paddedTo:_:)``: if one isn't all there,
+    /// or `body` throws on it, the cursor is left at its start. Trailing bytes too few for a length are left
+    /// unread: check with ``expectEnd()``.
     ///
     /// - Parameters:
-    ///   - lengthType: `LEB128.self`, which selects this count encoding.
-    ///   - maxByteCount: The longest count encoding to accept, 1 through 10.
-    ///   - requiringMinimal: Whether to reject a count not in the fewest bytes.
-    /// - Returns: A span of the counted bytes, not including the count.
-    /// - Throws: ``BytesError/insufficientData`` if the count or the bytes aren't all there;
-    ///   ``BytesError/invalidValue`` if the count is longer than `maxByteCount`, doesn't fit in an `Int`, or is
-    ///   padded when `requiringMinimal`. Nothing is consumed.
-    /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
+    ///   - lengthType: The byte group each length is stored as, such as `Byte4.self`.
+    ///   - byteOrder: The byte order of the lengths.
+    ///   - includingPrefix: Whether each length counts its own `L.byteCount` bytes as well as the record's.
+    ///   - body: Called with a cursor over each record, not including its length.
+    /// - Throws: ``BytesError/insufficientData`` if a record isn't all there; ``BytesError/invalidValue`` if a
+    ///   length doesn't fit in an `Int`, or is less than `L.byteCount` when `includingPrefix`; or whatever `body`
+    ///   throws.
+    /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(copy self)
     @_lifetime(self: copy self)
-    mutating func read(
-        bytesPrefixedBy lengthType: LEB128.Type, maxByteCount: Int = 10, requiringMinimal: Bool = false
-    ) throws(BytesError) -> RawSpan {
-        let start = _byteOffset
-        let length = try read(LEB128.self, maxByteCount: maxByteCount, requiringMinimal: requiringMinimal)
-        guard let count = Int(exactly: length) else {
-            _byteOffset = start
-            throw .invalidValue
+    mutating func forEachRecord<L: ByteGroup>(
+        prefixedBy lengthType: L.Type, _ byteOrder: ByteOrder, includingPrefix: Bool = false,
+        _ body: (inout Self) throws(BytesError) -> Void
+    ) throws(BytesError) {
+        precondition(_bitOffset == 0, "Reading records requires byte alignment: call alignToByte() first")
+        while true {
+            _assumeInvariant()
+            let recordStart = _byteOffset
+            guard span.byteCount &- recordStart >= L.byteCount else { return }
+            // Unsafe: an unchecked load. Safe: `L.byteCount` bytes are there (just checked).
+            let length = unsafe Load.group(L.self, from: span, at: recordStart).integer(byteOrder)
+            guard var count = Int(exactly: length) else { throw .invalidValue }
+            if includingPrefix {
+                guard count >= L.byteCount else { throw .invalidValue }
+                count &-= L.byteCount
+            }
+            let start = recordStart &+ L.byteCount
+            guard likely(span.byteCount &- start >= count) else { throw .insufficientData }
+            _byteOffset = start &+ count
+            // Unsafe: an unchecked sub-span. Safe: `0 <= count <= span.byteCount - start`, checked above.
+            var record = Self(unsafe _bytes(from: start, byteCount: count), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)
+            do throws(BytesError) {
+                try body(&record)
+            } catch {
+                _byteOffset = recordStart
+                throw error
+            }
         }
-        guard likely(span.byteCount &- _byteOffset >= count) else {
-            _byteOffset = start
-            throw .insufficientData
-        }
-        let end = _byteOffset &+ count
-        // Unsafe: unchecked extracting. Safe: the cursor is in the span, and `count` bytes follow it (checked).
-        let bytes = unsafe span.extracting(unchecked: _byteOffset..<end)
-        _byteOffset = end
-        return bytes
     }
 
     /// Checks that every byte has been read (see ``isAtEnd``): for checking that a section was fully consumed.
@@ -524,24 +365,37 @@ public extension GenericBytesReader {
     /// let name = try reader.read(bytesTerminatedBy: 0)
     /// ```
     ///
-    /// Finds the terminator 16 bytes at a time (`RawSpan.firstByteOffset(where:)`).
+    /// Finds the terminator 16 bytes at a time (`RawSpan.firstByteOffset(where:)`). With a `maxByteCount`, it
+    /// looks no further than that many bytes and the terminator: a name a format limits, in a stream that
+    /// would otherwise be scanned to its end for a terminator that isn't there.
     ///
-    /// - Parameter terminator: The byte that ends the bytes.
+    /// - Parameters:
+    ///   - terminator: The byte that ends the bytes.
+    ///   - maxByteCount: The most bytes before the terminator, 0 or more; no limit by default.
     /// - Returns: A span of the bytes, not including the terminator.
-    /// - Throws: ``BytesError/insufficientData`` if no terminator follows, consuming nothing.
-    /// - Precondition: The cursor is byte-aligned.
+    /// - Throws: ``BytesError/insufficientData`` if the data ends before a terminator;
+    ///   ``BytesError/invalidValue`` if more than `maxByteCount` bytes precede it (more data can't fix that).
+    ///   Nothing is consumed either way.
+    /// - Precondition: The cursor is byte-aligned, and `maxByteCount` isn't negative.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
-    mutating func read(bytesTerminatedBy terminator: UInt8) throws(BytesError) -> RawSpan {
+    mutating func read(bytesTerminatedBy terminator: UInt8, maxByteCount: Int = .max) throws(BytesError) -> RawSpan {
         precondition(_bitOffset == 0, "Reading a span requires byte alignment: call alignToByte() first")
+        precondition(maxByteCount >= 0, "A negative maximum")
         _assumeInvariant()
         let start = _byteOffset
-        // Unsafe: unchecked extracting. Safe: `start <= span.byteCount` (the invariant).
-        let rest = unsafe span.extracting(unchecked: start..<span.byteCount)
-        guard let length = rest.firstByteOffset(where: { $0.matching(terminator) }) else { throw .insufficientData }
+        let remaining = span.byteCount &- start
+        // The bytes allowed and the terminator, or all that remain: `maxByteCount + 1` can't overflow when it's
+        // below `remaining`.
+        let window = maxByteCount < remaining ? maxByteCount &+ 1 : remaining
+        // Unsafe: an unchecked sub-span. Safe: `start + window <= span.byteCount` (the invariant and `window`).
+        let rest = unsafe _bytes(from: start, byteCount: window)
+        guard let length = rest.firstByteOffset(where: { $0.matching(terminator) }) else {
+            throw window < remaining ? .invalidValue : .insufficientData
+        }
         _byteOffset = start &+ length &+ 1
-        // Unsafe: unchecked extracting. Safe: `length < rest.byteCount`: it's the offset of a byte in `rest`.
+        // Unsafe: an unchecked sub-span. Safe: `length < rest.byteCount`: it's the offset of a byte in `rest`.
         return unsafe rest.extracting(unchecked: 0..<length)
     }
 
@@ -550,24 +404,185 @@ public extension GenericBytesReader {
     ///
     /// ```swift
     /// let name = try reader.read(utf8TerminatedBy: 0)
+    /// let label = try reader.read(utf8TerminatedBy: 0, maxByteCount: 255)
     /// ```
     ///
-    /// - Parameter terminator: The byte that ends the text.
+    /// One scan finds the terminator or the first byte that isn't ASCII, whichever comes first: ASCII text,
+    /// the usual case, is then known valid without a second pass. Text with other characters is validated in
+    /// full after the terminator is found.
+    ///
+    /// - Parameters:
+    ///   - terminator: The byte that ends the text.
+    ///   - maxByteCount: The most bytes before the terminator, 0 or more; no limit by default.
     /// - Returns: A UTF-8 view of the text, not including the terminator.
-    /// - Throws: ``BytesError/insufficientData`` if no terminator follows; ``BytesError/invalidValue`` if the
-    ///   bytes before it aren't valid UTF-8. Nothing is consumed either way.
+    /// - Throws: ``BytesError/insufficientData`` if the data ends before a terminator;
+    ///   ``BytesError/invalidValue`` if the bytes before it aren't valid UTF-8, or more than `maxByteCount`
+    ///   precede it. Nothing is consumed either way.
+    /// - Precondition: The cursor is byte-aligned, and `maxByteCount` isn't negative.
+    @export(implementation) @inline(__always)
+    @_lifetime(copy self)
+    @_lifetime(self: copy self)
+    mutating func read(utf8TerminatedBy terminator: UInt8, maxByteCount: Int = .max) throws(BytesError) -> UTF8Span {
+        precondition(_bitOffset == 0, "Reading a span requires byte alignment: call alignToByte() first")
+        precondition(maxByteCount >= 0, "A negative maximum")
+        _assumeInvariant()
+        let start = _byteOffset
+        let remaining = span.byteCount &- start
+        let window = maxByteCount < remaining ? maxByteCount &+ 1 : remaining // As in `read(bytesTerminatedBy:)`.
+        // Unsafe: an unchecked sub-span. Safe: `start + window <= span.byteCount` (the invariant and `window`).
+        let rest = unsafe _bytes(from: start, byteCount: window)
+        let ending = window < remaining ? BytesError.invalidValue : .insufficientData
+        guard let first = rest.firstByteOffset(where: { $0.matching(terminator) | $0.nonASCII }) else { throw ending }
+        if likely(rest.load(fromByteOffset: first, as: UInt8.self) == terminator) {
+            // The offset from `first`, not the result's count: the standard library's initializer is a call, and
+            // the next read waited on it (22.8 µs against 18.4 for 64 KB of names, 2026-12-06).
+            _byteOffset = start &+ first &+ 1
+            // Unsafe: skips the standard library's validation. Safe: every byte before `first` is below 0x80
+            // (the scan stopped at the first that isn't), and such bytes are valid UTF-8 in any order.
+            return unsafe UTF8Span(unchecked: Span(viewing: rest.extracting(unchecked: 0..<first)), isKnownASCII: true)
+        }
+        let text = try Self._utf8(in: rest, terminatedBy: terminator, from: first, ending: ending)
+        _byteOffset = start &+ text.count &+ 1
+        return text
+    }
+
+    /// The rest of ``read(utf8TerminatedBy:maxByteCount:)`` after a byte that isn't ASCII: the terminator found
+    /// from `offset`, and the text validated in full. Out of line: it isn't generic.
+    @export(implementation) @inline(never)
+    @_lifetime(copy rest)
+    internal static func _utf8(
+        in rest: RawSpan, terminatedBy terminator: UInt8, from offset: Int, ending: BytesError
+    ) throws(BytesError) -> UTF8Span {
+        guard let end = rest.firstByteOffset(where: { $0.matching(terminator) }, from: offset) else { throw ending }
+        guard let text = try? UTF8Span(validating: Span(viewing: rest.extracting(first: end))) else { throw .invalidValue }
+        return text
+    }
+
+    /// Reads a field of exactly `width` bytes, returning the part before its first `padding` byte: a fixed-width
+    /// name padded with NULs (tar's names, a PE section's name) or spaces. Consumes the whole field.
+    ///
+    /// ```swift
+    /// let name = try reader.read(bytesPaddedTo: 100)   // tar: up to 100 bytes, NUL-padded
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - width: The field's width in bytes.
+    ///   - padding: The byte that fills the field after its value; NUL by default.
+    /// - Returns: The bytes before the first `padding` byte: all `width` of them if there's none.
+    /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bytes remain; ``BytesError/invalidValue``
+    ///   if `width` is negative. Nothing is consumed either way.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
     @_lifetime(self: copy self)
-    mutating func read(utf8TerminatedBy terminator: UInt8) throws(BytesError) -> UTF8Span {
+    mutating func read(bytesPaddedTo width: Int, padding: UInt8 = 0) throws(BytesError) -> RawSpan {
+        let field = try read(byteCount: width)
+        guard let length = field.firstByteOffset(where: { $0.matching(padding) }) else { return field }
+        // Unsafe: an unchecked sub-span. Safe: `length < field.byteCount`: it's the offset of a byte in `field`.
+        return unsafe field.extracting(unchecked: 0..<length)
+    }
+
+    /// Reads a field of exactly `width` bytes as UTF-8, up to its first `padding` byte, as
+    /// ``read(bytesPaddedTo:padding:)`` reads its bytes.
+    ///
+    /// ```swift
+    /// let owner = try reader.read(utf8PaddedTo: 32)   // tar's user name
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - width: The field's width in bytes.
+    ///   - padding: The byte that fills the field after its value; NUL by default.
+    /// - Returns: A UTF-8 view of the bytes before the first `padding` byte.
+    /// - Throws: As ``read(bytesPaddedTo:padding:)``, and ``BytesError/invalidValue`` if those bytes aren't valid
+    ///   UTF-8. Nothing is consumed either way.
+    /// - Precondition: The cursor is byte-aligned.
+    @export(implementation) @inline(__always)
+    @_lifetime(copy self)
+    @_lifetime(self: copy self)
+    mutating func read(utf8PaddedTo width: Int, padding: UInt8 = 0) throws(BytesError) -> UTF8Span {
         let start = _byteOffset
-        let bytes = try read(bytesTerminatedBy: terminator)
+        let bytes = try read(bytesPaddedTo: width, padding: padding)
         guard let text = UTF8Span(validating: bytes, excluding: { _ in .none }) else {
             _byteOffset = start
             throw .invalidValue
         }
         return text
+    }
+
+    /// Reads UTF-16 code units in `byteOrder` up to the next `terminator` unit, and consumes the terminator too:
+    /// a NUL-terminated UTF-16 name, as 7z's file names and PE's resource strings are stored.
+    ///
+    /// ```swift
+    /// let name = try reader.read(utf16TerminatedBy: 0, .littleEndian)
+    /// ```
+    ///
+    /// The terminator is found at whole code units from the cursor, not at any byte. Text that's all ASCII is
+    /// copied a unit at a time; anything else is transcoded with unpaired surrogates replaced by U+FFFD, as
+    /// `String(decoding:as:)` does.
+    ///
+    /// - Parameters:
+    ///   - terminator: The code unit that ends the text; usually 0.
+    ///   - byteOrder: The code units' byte order.
+    /// - Returns: The text, not including the terminator.
+    /// - Throws: ``BytesError/insufficientData`` if no terminator follows, consuming nothing.
+    /// - Precondition: The cursor is byte-aligned.
+    @export(implementation)
+    @_lifetime(self: copy self)
+    mutating func read(utf16TerminatedBy terminator: UInt16, _ byteOrder: ByteOrder) throws(BytesError) -> String {
+        precondition(_bitOffset == 0, "Reading text requires byte alignment: call alignToByte() first")
+        _assumeInvariant()
+        let start = _byteOffset
+        // Unsafe: an unchecked sub-span. Safe: `start <= span.byteCount` (the invariant).
+        let rest = unsafe _bytes(from: start, byteCount: span.byteCount &- start)
+        guard let (text, unitCount) = _UTF16Text.decode(rest, terminatedBy: terminator, bigEndian: byteOrder == .bigEndian) else {
+            throw .insufficientData
+        }
+        _byteOffset = start &+ (unitCount &+ 1) &* 2
+        return text
+    }
+}
+
+/// The non-generic body of ``GenericBytesReader/read(utf16TerminatedBy:_:)``.
+@usableFromInline
+enum _UTF16Text {
+    /// The text before the first `terminator` unit in `bytes`, and its count of units; `nil` if there's no
+    /// terminator.
+    @usableFromInline @inline(never)
+    static func decode(_ bytes: RawSpan, terminatedBy terminator: UInt16, bigEndian: Bool) -> (String, Int)? {
+        let unitCount = bytes.byteCount &>> 1
+        var count = 0
+        var isASCII = true
+        while true {
+            guard count < unitCount else { return nil }
+            let unit = unit(bytes, at: count, bigEndian: bigEndian)
+            if unit == terminator { break }
+            isASCII = isASCII && unit < 0x80
+            count &+= 1
+        }
+        if isASCII {
+            let text = String(unsafeUninitializedCapacity: count) { buffer in
+                for index in 0..<count {
+                    // Unsafe: writes the string's uninitialized storage. Safe: `index < count`, the capacity;
+                    // each byte is below 0x80, so valid UTF-8, and the count returned is the count written.
+                    unsafe buffer[index] = UInt8(truncatingIfNeeded: unit(bytes, at: index, bigEndian: bigEndian))
+                }
+                return count
+            }
+            return (text, count)
+        }
+        var units: [UInt16] = []
+        units.reserveCapacity(count)
+        for index in 0..<count {
+            units.append(unit(bytes, at: index, bigEndian: bigEndian))
+        }
+        return (String(decoding: units, as: UTF16.self), count)
+    }
+
+    /// The code unit at `index`, in its byte order.
+    @inline(__always)
+    static func unit(_ bytes: RawSpan, at index: Int, bigEndian: Bool) -> UInt16 {
+        let raw = bytes.load(fromByteOffset: index &* 2, as: UInt16.self)
+        return bigEndian ? UInt16(bigEndian: raw) : UInt16(littleEndian: raw)
     }
 }
 
@@ -648,23 +663,6 @@ public extension GenericBytesWriter {
         try write(text.span.bytes, terminatedBy: terminator)
     }
 
-    /// Writes `bytes` preceded by their byte count as LEB128.
-    ///
-    /// - Parameters:
-    ///   - bytes: The bytes to write.
-    ///   - lengthType: `LEB128.self`, which selects this count encoding.
-    /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room, writing nothing.
-    /// - Precondition: The cursor is byte-aligned.
-    @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
-    mutating func write(_ bytes: RawSpan, prefixedBy lengthType: LEB128.Type) throws(BytesError) {
-        precondition(_bitOffset == 0, "Writing a span requires byte alignment: call alignToByte() first")
-        let count = UInt64(bytes.byteCount)
-        guard likely(remainingByteCount &- LEB128.byteCount(of: count) >= bytes.byteCount) else { throw .insufficientCapacity }
-        try write(count, as: LEB128.self)
-        try write(bytes)
-    }
-
     /// Writes a section whose byte count comes first, as a `L` in `byteOrder`: `body` writes the section
     /// with a writer of its own, and its byte count is filled in afterwards, with nothing moved or copied.
     ///
@@ -702,53 +700,6 @@ public extension GenericBytesWriter {
         // above), and the body wrote only after them.
         unsafe Store.group(L(length, byteOrder), to: &_bytes, at: prefixOffset)
         _byteOffset = sectionStart &+ written
-        return result
-    }
-
-    /// Writes a section whose byte count comes first as LEB128 of at most `maxByteCount` bytes.
-    ///
-    /// The count's length isn't known until the section is written, so this reserves `maxByteCount` bytes for
-    /// it, and `body` gets the capacity after them. If the count turns out shorter, the section is moved down
-    /// (a copy of it), leaving up to `maxByteCount - 1` stale bytes after the cursor. To avoid both, compute
-    /// the section's size first and write the count with ``write(_:as:)-(UInt64,_)`` (see
-    /// ``LEB128/byteCount(of:)``). Pick the smallest `maxByteCount` your format allows.
-    ///
-    /// If this throws, the cursor doesn't move, though bytes after it may have been overwritten.
-    ///
-    /// - Parameters:
-    ///   - lengthType: `LEB128.self`, which selects this count encoding.
-    ///   - maxByteCount: The most bytes the count may take, 1 through 10.
-    ///   - body: Writes the section with a writer over the free bytes after the reserved count.
-    /// - Returns: What `body` returns.
-    /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `maxByteCount` bytes are free;
-    ///   ``BytesError/invalidValue`` if the section is too long for `maxByteCount` bytes of LEB128; or whatever
-    ///   `body` throws.
-    /// - Precondition: `maxByteCount` is 1 through 10, and the cursor is byte-aligned.
-    @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
-    mutating func write<R: ~Copyable>(
-        sectionPrefixedBy lengthType: LEB128.Type, maxByteCount: Int, _ body: (inout Self) throws(BytesError) -> R
-    ) throws(BytesError) -> R {
-        precondition(maxByteCount >= 1 && maxByteCount <= 10, "LEB128 integers are 1 through 10 bytes")
-        precondition(_bitOffset == 0, "Writing a section requires byte alignment: call alignToByte() first")
-        _assumeInvariant()
-        guard likely(_bytes.byteCount &- _byteOffset >= maxByteCount) else { throw .insufficientCapacity }
-        let prefixOffset = _byteOffset
-        var written = 0
-        let result = try _writeSection(from: prefixOffset &+ maxByteCount, written: &written, body)
-        guard UInt64(written) <= LEB128.maxValue(byteCount: maxByteCount) else { throw .invalidValue }
-        let prefixByteCount = LEB128.byteCount(of: UInt64(written))
-        if prefixByteCount < maxByteCount, written > 0 {
-            let source = prefixOffset &+ maxByteCount
-            let destination = prefixOffset &+ prefixByteCount
-            // An overlapping move down, byte by byte from the front: the standard library has no safe
-            // `memmove` within a span. This path is rare (see above), so the loop costs nothing that matters.
-            for index in 0..<written {
-                _bytes[destination &+ index] = _bytes[source &+ index]
-            }
-        }
-        Self._storeLEB128(UInt64(written), byteCount: prefixByteCount, to: &_bytes, at: prefixOffset)
-        _byteOffset = prefixOffset &+ prefixByteCount &+ written
         return result
     }
 

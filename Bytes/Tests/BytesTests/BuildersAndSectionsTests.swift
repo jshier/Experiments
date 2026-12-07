@@ -49,9 +49,9 @@ import Testing
         // LEB128 lengths.
         let leb: [UInt8] = [0x02, 0x10, 0x20, 0x05, 0x30]
         var lebReader = BytesReader(leb.span)
-        let two = try lebReader.read(bytesPrefixedBy: LEB128.self)
+        let two = try lebReader.read(bytesPrefixedBy: .leb128())
         #expect([UInt8](copying: two) == [0x10, 0x20])
-        #expect(throws: BytesError.insufficientData) { _ = try lebReader.read(bytesPrefixedBy: LEB128.self) }
+        #expect(throws: BytesError.insufficientData) { _ = try lebReader.read(bytesPrefixedBy: .leb128()) }
         let lebOffset = lebReader.byteOffset
         #expect(lebOffset == 3)
     }

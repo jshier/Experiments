@@ -188,13 +188,14 @@ import Testing
         #expect(tree["l"]?.kind == .symbolicLink && tree["l"]?.linkTarget == "t.txt")
         #expect(tree["l"]?.attributes?["com.example.l"] == custom)
         #expect(tree["t.txt"]?.attributes?["com.example.l"] == nil)
-        // In a tracked process (a terminal's) the kernel owns the attribute and the value can't be read back: run the
-        // test with `Tools/untracked` to check it. Which branch ran is printed.
+        // Provenance is the system's and never restored (Disk's AppleDouble skips it). In a tracked process (a
+        // terminal's) the kernel writes its own and the value can't be read back: run the test with `Tools/untracked`
+        // to check the archive's isn't copied. Which branch ran is printed.
         if SystemAttributes.isProvenanceTracked(scratchDirectory: directory.url) {
             print("restoresALinksAttributes: provenance-tracked process, provenance read-back not checked")
         } else {
             print("restoresALinksAttributes: untracked process, provenance read-back checked")
-            #expect(tree["l"]?.attributes?[SystemAttributes.provenance] == provenance)
+            #expect(tree["l"]?.attributes?[SystemAttributes.provenance] != provenance)
         }
     }
 

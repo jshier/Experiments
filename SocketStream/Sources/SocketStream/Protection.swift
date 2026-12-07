@@ -227,7 +227,7 @@ extension Transfer {
         var connection = connection
         var received = ByteBuffer(capacity: workload.receiveCapacity)
         var plain = ByteBuffer(capacity: workload.receiveCapacity)
-        var checker = PacketChecker(payloadSize: workload.payloadSize)
+        var checker = PacketChecker(payloadSize: workload.payloadSize, maximumPacketSize: workload.receiveCapacity)
         var wireBytes = 0
         var plainBytes = 0
         var ended = false

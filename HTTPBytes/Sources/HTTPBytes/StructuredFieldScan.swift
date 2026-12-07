@@ -9,7 +9,7 @@ import BytesBase64
 /// (`firstByteOffset(where:)` with a lane test for the bytes that end or can't be in each); keys, numbers, and
 /// whitespace, which are short, a byte at a time.
 @usableFromInline
-enum StructuredFieldScan {
+package enum StructuredFieldScan {
     // MARK: Bytes
 
     /// The byte at `offset`, unchecked.
@@ -72,17 +72,15 @@ enum StructuredFieldScan {
             .| (vector .== SIMD16(repeating: 0x25)))
     }
 
-    /// Lanes that can't be in a Token after its first byte: not a token character (`tchar`), `:`, or `/`. Two
-    /// one-register lookups, as `HTTPCharacters.nonToken`, with `:` and `/` added to its column table.
+    /// A Token's characters after its first byte: the token characters (`HTTPCharacters.token`), `:`, and `/`.
+    @inlinable @inline(__always)
+    package static var tokenCharacters: ASCIISet { ASCIISet(columns: 0xE8_FC_F8_FC_FC_FC_FC_FC_F8_F8_FC_54_D0_54_F4_74) }
+
+    /// Lanes that can't be in a Token after its first byte (not ``tokenCharacters``): two one-register lookups, as
+    /// `HTTPCharacters.nonToken`.
     @inlinable @inline(__always)
     static func tokenStop(_ lanes: ByteLanes) -> ByteMatches {
-        // `HTTPCharacters.nonToken`'s tables with bit 1 set in column 0xA (`:`, row 3) and bit 0 in column 0xF (`/`,
-        // row 2).
-        let columns = SIMD16<UInt8>(0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3F, 0x15, 0x34, 0x15, 0x3D, 0x1D)
-        let rows = SIMD16<UInt8>(0, 0, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0, 0, 0, 0, 0, 0, 0, 0)
-        let column = ByteLanes(lanes.vector & SIMD16(repeating: 0x0F)).lookup(in: columns)
-        let row = ByteLanes(lanes.vector &>> SIMD16(repeating: 4)).lookup(in: rows)
-        return ByteMatches((column & row) .== SIMD16(repeating: 0))
+        lanes.notMatching(tokenCharacters)
     }
 
     /// Lanes that aren't Base64 characters (`=` included: padding ends the characters).
@@ -211,10 +209,10 @@ enum StructuredFieldScan {
         var offset = start
         var isEscaped = false
         while true {
-            guard offset < count, let found = bytes.extracting(droppingFirst: offset).firstByteOffset(where: stringStop) else {
+            guard offset < count, let found = bytes.firstByteOffset(where: stringStop, from: offset) else {
                 throw .invalidString
             }
-            offset &+= found
+            offset = found
             let stop = byte(bytes, offset)
             if stop == 0x22 {
                 position = offset &+ 1
@@ -232,9 +230,7 @@ enum StructuredFieldScan {
     /// The end of the Token at `position` (its first byte, a letter or `*`, is there).
     @inlinable
     static func tokenEnd(_ bytes: RawSpan, from position: Int) -> Int {
-        let next = position &+ 1
-        guard let found = bytes.extracting(droppingFirst: next).firstByteOffset(where: tokenStop) else { return bytes.byteCount }
-        return next &+ found
+        bytes.firstByteOffset(where: tokenStop, from: position &+ 1) ?? bytes.byteCount
     }
 
     /// A Byte Sequence at `position` (its opening colon).
@@ -246,7 +242,7 @@ enum StructuredFieldScan {
     static func byteSequence(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredByteSequence {
         let count = bytes.byteCount
         let start = position &+ 1
-        let end = bytes.extracting(droppingFirst: start).firstByteOffset(where: base64Stop).map { start &+ $0 } ?? count
+        let end = bytes.firstByteOffset(where: base64Stop, from: start) ?? count
         var offset = end
         while offset < count, byte(bytes, offset) == 0x3D {
             offset &+= 1
@@ -272,12 +268,12 @@ enum StructuredFieldScan {
         var pending = 0
         var lower: UInt8 = 0x80, upper: UInt8 = 0xBF
         while true {
-            guard offset < count, let found = bytes.extracting(droppingFirst: offset).firstByteOffset(where: displayStop) else {
+            guard offset < count, let found = bytes.firstByteOffset(where: displayStop, from: offset) else {
                 throw .invalidDisplayString
             }
             // Plain bytes are ASCII: none can continue a sequence.
-            guard found == 0 || pending == 0 else { throw .invalidDisplayString }
-            offset &+= found
+            guard found == offset || pending == 0 else { throw .invalidDisplayString }
+            offset = found
             let stop = byte(bytes, offset)
             if stop == 0x22 {
                 guard pending == 0 else { throw .invalidDisplayString }

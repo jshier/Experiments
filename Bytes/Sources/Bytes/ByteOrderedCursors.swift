@@ -118,6 +118,117 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     }
 }
 
+// MARK: - Runs of integers in the cursor's byte order
+
+public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
+    /// Reads consecutive `I`s, each `MemoryLayout<I>.size` bytes in the cursor's byte order, until `output` is full.
+    ///
+    /// - Parameters:
+    ///   - type: The integer type, such as `UInt32.self` or `Int16.self` (two's complement).
+    ///   - output: Receives the values, filling its free capacity.
+    /// - Throws: ``BytesError/insufficientData`` if fewer whole values remain than `output` has room for,
+    ///   consuming nothing and appending nothing.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type, into output: inout OutputSpan<I>) throws(BytesError) {
+        _assumeInvariant()
+        let count = output.freeCapacity
+        let size = MemoryLayout<I>.size
+        guard likely((span.byteCount &- _byteOffset) / size >= count) else { throw .insufficientData }
+        // An empty output may have no memory behind it: nothing to read, nothing to unwrap.
+        guard count > 0 else { return }
+        let span = span
+        let start = _byteOffset
+        // Unsafe: initializes the output's free capacity through a pointer, from unchecked loads. Safe: exactly
+        // `count` values, the free capacity, are initialized and counted, and the guard proved `count × size`
+        // bytes follow `start`. (`OutputSpan.append`'s per-value check and count update keep the loop scalar.)
+        unsafe output.withUnsafeMutableBufferPointer { buffer, initializedCount in
+            let destination = unsafe buffer.baseAddress! + initializedCount
+            // One loop per byte order: a straight load/swap/store the compiler vectorizes.
+            switch Mode.byteOrder {
+            case .bigEndian:
+                for index in 0..<count {
+                    let raw = unsafe Load.native(I.self, from: span, at: start &+ index &* size)
+                    unsafe (destination + index).initialize(to: I(bigEndian: raw))
+                }
+            case .littleEndian:
+                for index in 0..<count {
+                    let raw = unsafe Load.native(I.self, from: span, at: start &+ index &* size)
+                    unsafe (destination + index).initialize(to: I(littleEndian: raw))
+                }
+            }
+            initializedCount &+= count
+        }
+        _byteOffset &+= count &* size
+    }
+
+    /// Reads `count` consecutive `I`s in the cursor's byte order, into a new array: the ordered counterpart of
+    /// ``GenericBytesReader/read(_:_:count:)``.
+    ///
+    /// ```swift
+    /// var reader = BigEndianBytesReader(table)
+    /// let offsets = try reader.read(UInt32.self, count: entryCount)   // big-endian
+    /// ```
+    ///
+    /// For a zero-copy view of values in native byte order, use ``GenericBytesReader/read(viewing:count:)``.
+    ///
+    /// - Parameters:
+    ///   - type: The integer type, such as `UInt32.self` or `Int16.self` (two's complement).
+    ///   - count: The number of values.
+    /// - Returns: The values, in order.
+    /// - Throws: ``BytesError/insufficientData`` if fewer than `count` whole values remain;
+    ///   ``BytesError/invalidValue`` if `count` is negative. Nothing is consumed either way; the count is checked
+    ///   before anything is allocated.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type, count: Int) throws(BytesError) -> [I] {
+        guard count >= 0 else { throw .invalidValue }
+        guard likely((span.byteCount &- _byteOffset) / MemoryLayout<I>.size >= count) else { throw .insufficientData }
+        var values: [I] = []
+        try values.append(addingCapacity: count) { (output: inout OutputSpan<I>) throws(BytesError) in
+            try read(I.self, into: &output)
+        }
+        return values
+    }
+
+    /// Reads consecutive `T` groups as two's-complement signed integers in the cursor's byte order, each
+    /// sign-extended to `I`, until `output` is full, as ``GenericBytesReader/read(_:asSigned:_:into:)``.
+    ///
+    /// - Parameters:
+    ///   - type: The signed integer type of the values, such as `Int32.self`.
+    ///   - fieldType: The byte group each value is stored as, such as `Byte3.self`.
+    ///   - output: Receives the values, filling its free capacity.
+    /// - Throws: As ``GenericBytesReader/read(_:asSigned:_:into:)``.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
+        _ type: I.Type, asSigned fieldType: T.Type, into output: inout OutputSpan<I>
+    ) throws(BytesError) {
+        try read(I.self, asSigned: T.self, Mode.byteOrder, into: &output)
+    }
+
+    /// Reads `count` consecutive `T` groups as two's-complement signed integers in the cursor's byte order, each
+    /// sign-extended to `I`, into a new array, as ``GenericBytesReader/read(_:asSigned:_:count:)``.
+    ///
+    /// ```swift
+    /// let samples = try reader.read(Int32.self, asSigned: Byte3.self, count: frameCount)   // 24-bit PCM
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - type: The signed integer type of the values, such as `Int32.self`.
+    ///   - fieldType: The byte group each value is stored as, such as `Byte3.self`.
+    ///   - count: The number of values.
+    /// - Returns: The values, in order.
+    /// - Throws: As ``GenericBytesReader/read(_:asSigned:_:count:)``.
+    @export(implementation) @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
+        _ type: I.Type, asSigned fieldType: T.Type, count: Int
+    ) throws(BytesError) -> [I] {
+        try read(I.self, asSigned: T.self, Mode.byteOrder, count: count)
+    }
+}
+
 public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     /// Writes `value`'s `MemoryLayout<I>.size` bytes in the writer's byte order.
     ///

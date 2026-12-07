@@ -63,7 +63,7 @@ Full documentation is in `Sources/Bytes/Bytes.docc`, including a guide to writin
   and byte groups, with `.invalidValue` for undefined values.
 - **Standard library types** whose every bit pattern is valid (`ConvertibleFromBytes`: integers, floats,
   SIMD vectors, `InlineArray`s of them): `reader.load(Float.self)` and `writer.store(value)` in native
-  byte order, and zero-copy typed spans with `reader.read(InlineArray<4, UInt8>.self, count: n)`.
+  byte order, and zero-copy typed spans with `reader.read(viewing: InlineArray<4, UInt8>.self, count: n)`.
 
 ## Loops
 
@@ -81,7 +81,7 @@ Iterating never moves the cursor; `forEach` consumes what it reads.
 ## Variable-size data
 
 ```swift
-let length = try reader.read(LEB128.self, maxByteCount: 4)                 // varints: MQTT, protobuf, Wasm
+let length = try reader.read(.leb128(maxByteCount: 4))                     // varints: MQTT, protobuf, Wasm (or .quic)
 var body = try reader.readSection(byteCount: Int(length))                  // a cursor bounded to the section
 var record = try reader.read(sectionPrefixedBy: Byte2.self, .bigEndian)    // length first, then the section
 let name = try record.read(utf8PrefixedBy: Byte2.self, .bigEndian)         // validated UTF8Span, no copy
@@ -96,9 +96,9 @@ try writer.write(sectionPrefixedBy: Byte2.self, .bigEndian) { (section) throws(B
 Reading a section as its own cursor bounds every read in it, and reads stay atomic: a section whose
 length or bytes haven't all arrived throws `.insufficientData` without consuming its length, so a
 streaming parser can wait and retry, while malformed data throws `.invalidValue`. A `ByteGroup`-prefixed
-section writer fills in the length in place; a LEB128-prefixed one reserves `maxByteCount` bytes and moves
-the section down if the length is shorter, so size the section first when you can (`LEB128.byteCount(of:)`)
-and write the length directly.
+section writer fills in the length in place; one prefixed by a variable-length integer (`.leb128(…)`, `.quic`)
+reserves the encoding's longest form and moves the section down if the length is shorter, so size the section
+first when you can (`LEB128.byteCount(of:)`) and write the length directly.
 
 ### Scanning text and bytes, 16 at a time
 
@@ -125,7 +125,7 @@ let same = topic.span.bytes.bytesEqual(expected)                           // XO
 ### Typed blocks in, typed blocks out, and shuffles
 
 ```swift
-let blocks = try reader.read(InlineArray<48, UInt8>.self, count: n)       // a view: no copy
+let blocks = try reader.read(viewing: InlineArray<48, UInt8>.self, count: n) // a view: no copy
 try writer.write(InlineArray<64, UInt8>.self, count: n, filling: { out in  // fill the next n in place
     for i in blocks.indices { out[i] = encode(blocks[i]) }
 })
@@ -134,7 +134,7 @@ let (o0, o1, o2, o3) = ByteLanes.interleave(a, b, c, d)                    // as
 let characters = ByteLanes(indices).lookup(in: (t0, t1, t2, t3))           // 64-byte table: one `tbl`
 ```
 
-- A loop from one typed span to another (`read(_:count:)` to `write(_:count:filling:)`) has one bounds
+- A loop from one typed span to another (`read(viewing:count:)` to `write(_:count:filling:)`) has one bounds
   check per span, before the loop, and is the shape LLVM vectorizes best. A loop over 3-byte groups in and
   4-byte groups out compiles to `ld3` and `st4`.
 - **Table lookups and shuffles** are NEON's `tbl` and `zip`, through the CBytesNEON C module (the

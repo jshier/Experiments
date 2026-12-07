@@ -152,13 +152,13 @@ import Testing
         ]
         for (bytes, minimal) in cases {
             var plain = BytesReader(bytes.span)
-            let value = try plain.read(LEB128.self, maxByteCount: 4)
+            let value = try plain.read(.leb128(maxByteCount: 4))
             var checked = BytesReader(bytes.span)
             if let minimal {
-                #expect(try checked.read(LEB128.self, maxByteCount: 4, requiringMinimal: true) == minimal)
+                #expect(try checked.read(.leb128(maxByteCount: 4, requiringMinimal: true)) == minimal)
                 #expect(value == minimal)
             } else {
-                #expect(throws: BytesError.invalidValue) { _ = try checked.read(LEB128.self, maxByteCount: 4, requiringMinimal: true) }
+                #expect(throws: BytesError.invalidValue) { _ = try checked.read(.leb128(maxByteCount: 4, requiringMinimal: true)) }
                 let unmoved = checked.byteOffset
                 #expect(unmoved == 0, "\(bytes)")
             }
@@ -167,13 +167,13 @@ import Testing
         // Prefixed: a padded length throws, consuming nothing; a minimal one reads the section.
         let padded: [UInt8] = [0x82, 0x00, 0xAA, 0xBB]
         var reader = BytesReader(padded.span)
-        #expect(throws: BytesError.invalidValue) { _ = try reader.read(bytesPrefixedBy: LEB128.self, maxByteCount: 4, requiringMinimal: true) }
+        #expect(throws: BytesError.invalidValue) { _ = try reader.read(bytesPrefixedBy: .leb128(maxByteCount: 4, requiringMinimal: true)) }
         let unmoved = reader.byteOffset
         #expect(unmoved == 0)
-        #expect(try reader.read(bytesPrefixedBy: LEB128.self, maxByteCount: 4).byteCount == 2)
+        #expect(try reader.read(bytesPrefixedBy: .leb128(maxByteCount: 4)).byteCount == 2)
         let minimal: [UInt8] = [0x02, 0xAA, 0xBB]
         var sectionReader = BytesReader(minimal.span)
-        var section = try sectionReader.read(sectionPrefixedBy: LEB128.self, maxByteCount: 4, requiringMinimal: true)
+        var section = try sectionReader.read(sectionPrefixedBy: .leb128(maxByteCount: 4, requiringMinimal: true))
         #expect(try section.read(Byte2.self, .bigEndian) == 0xAABB)
     }
 }

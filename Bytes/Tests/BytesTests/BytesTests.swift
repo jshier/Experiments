@@ -110,26 +110,26 @@ struct ReferenceStream {
         for (value, encoded) in Self.leb128Vectors {
             #expect(LEB128.byteCount(of: value) == encoded.count)
             var reader = BytesReader(encoded.span)
-            #expect(try reader.read(LEB128.self) == value)
+            #expect(try reader.read(.leb128()) == value)
             let isAtEnd = reader.isAtEnd
             #expect(isAtEnd)
             let written = try [UInt8](capacity: 10) { output in
-                try output.withBytesWriter { (writer: inout BytesWriter) throws(BytesError) in try writer.write(value, as: LEB128.self) }
+                try output.withBytesWriter { (writer: inout BytesWriter) throws(BytesError) in try writer.write(value, as: .leb128()) }
             }
             #expect(written == encoded, "\(value)")
         }
         // Too long for MQTT's 4 bytes, truncated, and past 64 bits: nothing consumed.
         let five: [UInt8] = [0x80, 0x80, 0x80, 0x80, 0x01]
         var reader = BytesReader(five.span)
-        #expect(throws: BytesError.invalidValue) { _ = try reader.read(LEB128.self, maxByteCount: 4) }
-        #expect(try reader.read(LEB128.self) == 1 << 28)
+        #expect(throws: BytesError.invalidValue) { _ = try reader.read(.leb128(maxByteCount: 4)) }
+        #expect(try reader.read(.leb128()) == 1 << 28)
         let truncated: [UInt8] = [0x80, 0x80]
         var short = BytesReader(truncated.span)
-        #expect(throws: BytesError.insufficientData) { _ = try short.read(LEB128.self, maxByteCount: 4) }
+        #expect(throws: BytesError.insufficientData) { _ = try short.read(.leb128(maxByteCount: 4)) }
         #expect(short.byteOffset == 0)
         let tooBig: [UInt8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02]
         var big = BytesReader(tooBig.span)
-        #expect(throws: BytesError.invalidValue) { _ = try big.read(LEB128.self) }
+        #expect(throws: BytesError.invalidValue) { _ = try big.read(.leb128()) }
     }
 
     @Test func prefixedSectionsAndStrings() throws {
@@ -141,7 +141,7 @@ struct ReferenceStream {
         #expect(throws: BytesError.trailingData) { try section.expectEnd() }
         try section.skip(byteCount: 2)
         try section.expectEnd()
-        var text = try reader.read(sectionPrefixedBy: LEB128.self, maxByteCount: 4)
+        var text = try reader.read(sectionPrefixedBy: .leb128(maxByteCount: 4))
         #expect(try String(copying: text.read(utf8ByteCount: 2)) == "hi")
         #expect(try String(copying: reader.read(utf8PrefixedBy: Byte2.self, .bigEndian)) == "é")
 
@@ -157,7 +157,7 @@ struct ReferenceStream {
         #expect(bad.byteOffset == 0)
         let lebIncomplete: [UInt8] = [0x05, 0x01]
         var lebPartial = BytesReader(lebIncomplete.span)
-        #expect(throws: BytesError.insufficientData) { _ = try lebPartial.read(bytesPrefixedBy: LEB128.self) }
+        #expect(throws: BytesError.insufficientData) { _ = try lebPartial.read(bytesPrefixedBy: .leb128()) }
         #expect(lebPartial.byteOffset == 0)
     }
 
@@ -172,11 +172,11 @@ struct ReferenceStream {
                 }
                 #expect(returned == 42)
                 // LEB128 prefix: reserved 4 bytes, moved down to 1.
-                try writer.write(sectionPrefixedBy: LEB128.self, maxByteCount: 4) { section throws(BytesError) in
+                try writer.write(sectionPrefixedBy: .leb128(maxByteCount: 4)) { section throws(BytesError) in
                     try section.write(Byte4(littleEndian: 0x0403_0201))
                 }
                 // LEB128 prefix that needs 2 bytes.
-                try writer.write(sectionPrefixedBy: LEB128.self, maxByteCount: 4) { section throws(BytesError) in
+                try writer.write(sectionPrefixedBy: .leb128(maxByteCount: 4)) { section throws(BytesError) in
                     try section.write(Byte.self, count: 200) { Byte(truncatingIfNeeded: $0) }
                 }
             }
@@ -189,7 +189,7 @@ struct ReferenceStream {
         var mutable = buffer.mutableSpan
         var writer = BytesWriter(&mutable)
         #expect(throws: BytesError.invalidValue) {
-            try writer.write(sectionPrefixedBy: LEB128.self, maxByteCount: 1) { section throws(BytesError) in
+            try writer.write(sectionPrefixedBy: .leb128(maxByteCount: 1)) { section throws(BytesError) in
                 try section.write(Byte.self, count: 128) { _ in 0 }
             }
         }
@@ -238,6 +238,102 @@ struct ReferenceStream {
                 #expect(bulkReader.isAtEnd == true && eachReader.byteOffset == single.count)
             }
         }
+    }
+
+    /// `read(_:_:count:)` into a new array: every count around the vector widths, odd widths, and the errors, which
+    /// consume nothing and allocate nothing for a hostile count.
+    @Test func readIntegerArrays() throws {
+        let data = SampleBytes.random(1_000)
+        for count in [0, 1, 7, 8, 9, 63, 64, 65, 249] {
+            var reader = BytesReader(data.span)
+            try reader.skip(byteCount: 1) // Unaligned in memory.
+            let values = try reader.read(Byte4.self, .bigEndian, count: count)
+            var expected: [UInt32] = []
+            var each = BytesReader(data.span)
+            try each.skip(byteCount: 1)
+            for _ in 0..<count {
+                try expected.append(each.read(Byte4.self, .bigEndian))
+            }
+            #expect(values == expected, "Byte4 × \(count)")
+            #expect(reader.byteOffset == 1 + 4 * count)
+            var odd = BytesReader(data.span)
+            let triples = try odd.read(Byte3.self, .littleEndian, count: count)
+            var oddEach = BytesReader(data.span)
+            #expect(try triples == (0..<count).map { _ in try oddEach.read(Byte3.self, .littleEndian) }, "Byte3 × \(count)")
+        }
+        var reader = BytesReader(data.span)
+        #expect(throws: BytesError.insufficientData) { _ = try reader.read(Byte4.self, .bigEndian, count: 251) }
+        #expect(throws: BytesError.insufficientData) { _ = try reader.read(Byte4.self, .bigEndian, count: .max) }
+        #expect(throws: BytesError.invalidValue) { _ = try reader.read(Byte4.self, .bigEndian, count: -1) }
+        #expect(reader.byteOffset == 0)
+    }
+
+    /// `readArray(count:minimumElementByteCount:_:)`: short tables (appended) and long ones (written in place)
+    /// match a loop, and every error consumes nothing, including one thrown by the element partway through.
+    @Test func readArrays() throws {
+        let data = SampleBytes.random(3_000)
+        struct Pair: Equatable { var a: UInt32; var b: UInt16 }
+        func pair(_ reader: inout BytesReader) throws(BytesError) -> Pair {
+            try Pair(a: reader.read(Byte4.self, .bigEndian), b: reader.read(Byte2.self, .littleEndian))
+        }
+        for count in [0, 1, 2, 255, 256, 257, 500] {
+            var reader = BytesReader(data.span)
+            let pairs = try reader.readArray(count: count, minimumElementByteCount: 6, pair)
+            var each = BytesReader(data.span)
+            var expected: [Pair] = []
+            for _ in 0..<count {
+                try expected.append(pair(&each))
+            }
+            #expect(pairs == expected, "\(count) pairs")
+            #expect(reader.byteOffset == 6 * count)
+        }
+        for count in [3, 300] {
+            var reader = BytesReader(data.span)
+            try reader.skip(bitCount: 3)
+            var seen = 0
+            #expect(throws: BytesError.mismatch) {
+                _ = try reader.readArray(count: count, minimumElementByteCount: 1) { reader throws(BytesError) in
+                    seen += 1
+                    if seen == count { throw .mismatch }
+                    return try reader.read(Byte2.self, .littleEndian)
+                }
+            }
+            #expect(reader.byteOffset == 0 && reader.bitOffset == 3, "thrown at element \(count)")
+        }
+        var reader = BytesReader(data.span)
+        #expect(throws: BytesError.insufficientData) { _ = try reader.readArray(count: 501, minimumElementByteCount: 6, pair) }
+        #expect(throws: BytesError.insufficientData) { _ = try reader.readArray(count: .max, minimumElementByteCount: 1, pair) }
+        #expect(throws: BytesError.invalidValue) { _ = try reader.readArray(count: -1, minimumElementByteCount: 6, pair) }
+        #expect(reader.byteOffset == 0)
+    }
+
+    // A negative `maxCount` once moved the cursor backwards, before the span, and the next span read memory before
+    // it (8 values from 4, the first the array's heap header).
+    @Test func nextSpanIgnoresNegativeCounts() {
+        let data: [UInt8] = Array(0..<16)
+        let groups = BytesReader(data.span).values(of: Byte4.self, .littleEndian)
+        var groupIterator = groups.makeBorrowingIterator()
+        let negativeGroups = groupIterator.nextSpan(maxCount: -4).count
+        #expect(negativeGroups == 0)
+        var groupCount = 0
+        while true {
+            let span = groupIterator.nextSpan(maxCount: 1_024)
+            if span.isEmpty { break }
+            groupCount += span.count
+        }
+        #expect(groupCount == 4)
+
+        let nibbles = BytesReader(data.span).values(of: Nibble.self)
+        var nibbleIterator = nibbles.makeBorrowingIterator()
+        let negativeNibbles = nibbleIterator.nextSpan(maxCount: -8).count
+        #expect(negativeNibbles == 0)
+        var nibbleCount = 0
+        while true {
+            let span = nibbleIterator.nextSpan(maxCount: 4_096)
+            if span.isEmpty { break }
+            nibbleCount += span.count
+        }
+        #expect(nibbleCount == 32)
     }
 
     /// `forEach` stopped by its body partway through a run long enough to stage: everything up to and
@@ -314,7 +410,7 @@ struct ReferenceStream {
         let words: [UInt32] = [1, 2]
         var reader = BytesReader(words.span.bytes)
         try reader.skip(byteCount: 1)
-        #expect(try reader.read(UInt32.self, count: 0).isEmpty)
+        #expect(try reader.read(viewing: UInt32.self, count: 0).isEmpty)
     }
 
     @Test func bitIterationRealigns() throws {
@@ -798,7 +894,7 @@ struct RawBytes<let n: Int>: ByteRepresentable, Equatable {
         var reader = BytesReader(data.span)
         try reader.skip(byteCount: 1)
         // Alignment 1: viewable at any offset.
-        let addresses = try reader.read(InlineArray<4, UInt8>.self, count: 25)
+        let addresses = try reader.read(viewing: InlineArray<4, UInt8>.self, count: 25)
         #expect(addresses.count == 25 && reader.byteOffset == 101)
         for index in addresses.indices {
             #expect((0..<4).map { addresses[index][$0] } == Array(data[1 + 4 * index..<5 + 4 * index]))
@@ -808,16 +904,16 @@ struct RawBytes<let n: Int>: ByteRepresentable, Equatable {
             iterated += Int(address[0])
         }
         #expect(iterated == (0..<25).reduce(0) { $0 + Int(data[1 + 4 * $1]) })
-        #expect(throws: BytesError.insufficientData) { _ = try reader.read(UInt8.self, count: 1) }
+        #expect(throws: BytesError.insufficientData) { _ = try reader.read(viewing: UInt8.self, count: 1) }
 
         // Alignment 4: viewable only where the memory is aligned; nothing consumed otherwise.
         let words: [UInt32] = (0..<16).map { $0 &* 0x0101_0101 } // An array of UInt32 is 4-byte aligned.
         var aligned = BytesReader(words.span.bytes)
-        let view = try aligned.read(UInt32.self, count: 16)
+        let view = try aligned.read(viewing: UInt32.self, count: 16)
         #expect(Array(0..<16).map { view[$0] } == words)
         var misaligned = BytesReader(words.span.bytes)
         try misaligned.skip(byteCount: 1)
-        #expect(throws: BytesError.misaligned) { _ = try misaligned.read(UInt32.self, count: 2) }
+        #expect(throws: BytesError.misaligned) { _ = try misaligned.read(viewing: UInt32.self, count: 2) }
         #expect(misaligned.byteOffset == 1)
     }
 }
@@ -1256,11 +1352,11 @@ struct WideByte5: ByteGroup {
     @Test func overlongLEB128AtEndIsInvalid() {
         let data: [UInt8] = [0x80, 0x80, 0x80, 0x80]
         var reader = BytesReader(data.span)
-        #expect(throws: BytesError.invalidValue) { _ = try reader.read(LEB128.self, maxByteCount: 4) }
+        #expect(throws: BytesError.invalidValue) { _ = try reader.read(.leb128(maxByteCount: 4)) }
         #expect(reader.byteOffset == 0)
         let short: [UInt8] = [0x80, 0x80, 0x80]
         var incomplete = BytesReader(short.span)
-        #expect(throws: BytesError.insufficientData) { _ = try incomplete.read(LEB128.self, maxByteCount: 4) }
+        #expect(throws: BytesError.insufficientData) { _ = try incomplete.read(.leb128(maxByteCount: 4)) }
     }
 
     /// A length that can't fit in an `Int` is malformed, not incomplete.

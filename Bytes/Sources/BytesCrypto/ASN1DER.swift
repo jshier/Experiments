@@ -96,13 +96,12 @@ public extension GenericBytesReader where Mode == ByteAligned {
     ///
     /// ```swift
     /// var reader = AlignedBytesReader(der)
-    /// let certificate = try reader.readASN1Element(.sequence)
-    /// var fields = try AlignedBytesReader(der.extracting(..<certificate.contents.upperBound),
-    ///                                     atByteOffset: certificate.contents.lowerBound)
+    /// let element = try reader.readASN1Element()
+    /// if element.tag.isConstructed { try check(reader.span.extracting(element.contents)) }
     /// ```
     ///
-    /// The span a reader reads bounds the element: to read the children of a constructed element, read a span that
-    /// ends where the element does, from its contents' start, so offsets stay those of the whole input.
+    /// For an element of a known tag, ``readASN1(_:)`` gives a reader over its contents, and ``readASN1(_:_:)``
+    /// parses them with a closure.
     ///
     /// - Returns: The element's tag and offsets in ``span``.
     /// - Throws: ``BytesError/insufficientData`` if the element runs past the end; ``BytesError/invalidValue`` for
@@ -129,6 +128,62 @@ public extension GenericBytesReader where Mode == ByteAligned {
         guard element.tag == tag else { throw .mismatch }
         try seek(toByteOffset: element.range.upperBound)
         return element
+    }
+
+    /// Reads one DER element, which must have tag `tag`, and returns a reader over its contents: a constructed
+    /// element's children.
+    ///
+    /// ```swift
+    /// var algorithm = try reader.readASN1(.sequence)
+    /// let identifier = try algorithm.readASN1Contents(.objectIdentifier)
+    /// ```
+    ///
+    /// The reader's offsets count from the contents' start. To read them all and check that nothing follows, pass
+    /// a closure (``readASN1(_:_:)``).
+    ///
+    /// - Parameter tag: The expected tag.
+    /// - Returns: A reader over the element's contents, borrowing the same memory.
+    /// - Throws: What ``readASN1Element(_:)`` throws. Nothing is consumed then.
+    @inlinable
+    @_lifetime(copy self)
+    @_lifetime(self: copy self)
+    mutating func readASN1(_ tag: ASN1Tag) throws(BytesError) -> Self {
+        let element = try readASN1Element(tag)
+        return Self(span.extracting(element.contents))
+    }
+
+    /// Reads one DER element, which must have tag `tag`, and parses its contents with `body`, which must read all
+    /// of them.
+    ///
+    /// ```swift
+    /// let (r, s) = try reader.readASN1(.sequence) { (values) throws(BytesError) in
+    ///     (try scalar(values.readASN1UnsignedInteger()), try scalar(values.readASN1UnsignedInteger()))
+    /// }
+    /// ```
+    ///
+    /// Atomic: if `body` throws, or leaves contents unread, nothing is consumed.
+    ///
+    /// - Parameters:
+    ///   - tag: The expected tag.
+    ///   - body: Parses the contents, given a reader over them (offsets from the contents' start).
+    /// - Returns: What `body` returns.
+    /// - Throws: What ``readASN1Element(_:)`` throws; ``BytesError/trailingData`` if `body` leaves contents unread;
+    ///   or what `body` throws, except that ``BytesError/insufficientData`` from `body` becomes
+    ///   ``BytesError/invalidValue``: the element is all there, so contents that end too soon are malformed, not
+    ///   waiting for more input.
+    @export(implementation)
+    @_lifetime(self: copy self)
+    mutating func readASN1<R: ~Copyable>(_ tag: ASN1Tag, _ body: (inout Self) throws(BytesError) -> R) throws(BytesError) -> R {
+        let start = position
+        var contents = try readASN1(tag)
+        do throws(BytesError) {
+            let result = try body(&contents)
+            try contents.expectEnd()
+            return result
+        } catch {
+            rewind(to: start)
+            throw error == .insufficientData ? .invalidValue : error
+        }
     }
 
     /// The next element's tag, or nil at the end.
@@ -158,28 +213,110 @@ extension ASN1Element {
         let identifier = bytes.byteOffsetLoad(start)
         // The high-tag-number form (tag numbers above 30) isn't used by X.509.
         guard identifier & 0x1F != 0x1F else { throw .invalidValue }
-        let first = bytes.byteOffsetLoad(start &+ 1)
-        var length: Int
-        var contentStart = start &+ 2
-        if first < 0x80 {
-            length = Int(first)
-        } else {
-            // 0x80 is the indefinite form, BER only; more than four length bytes would be 4 GiB.
-            let lengthByteCount = Int(first & 0x7F)
-            guard lengthByteCount >= 1, lengthByteCount <= 4 else { throw .invalidValue }
-            guard count &- contentStart >= lengthByteCount else { throw .insufficientData }
-            length = 0
-            for index in 0..<lengthByteCount {
-                length = length &<< 8 | Int(bytes.byteOffsetLoad(contentStart &+ index))
-            }
-            contentStart &+= lengthByteCount
-            // Shortest form: no leading zero byte, and the long form only from 128.
-            guard length >= 0x80, length >> (8 &* (lengthByteCount &- 1)) != 0 else { throw .invalidValue }
-        }
-        guard length <= count &- contentStart else { throw .insufficientData }
-        let end = contentStart &+ length
+        let (length, lengthByteCount) = DERLength().decode(bytes, at: start &+ 1)
+        guard lengthByteCount > 0 else { throw lengthByteCount == 0 ? .insufficientData : .invalidValue }
+        let contentStart = start &+ 1 &+ lengthByteCount
+        // `decode` returned, so its bytes are there: `contentStart <= count`.
+        guard length <= UInt64(count &- contentStart) else { throw .insufficientData }
+        let end = contentStart &+ Int(length)
         return ASN1Element(tag: ASN1Tag(rawValue: identifier), range: start..<end, contents: contentStart..<end)
     }
+}
+
+// MARK: - Lengths
+
+/// DER's length octets (X.690, 8.1.3 and 10.1) as an `IntegerEncoding`: the definite form in the fewest bytes, one
+/// byte below 128, otherwise `0x80 | n` and then n big-endian bytes with no leading zero. At most four length bytes
+/// (lengths below 4 GiB), all X.509 needs.
+///
+/// ```swift
+/// var contents = try reader.read(sectionPrefixedBy: .der)   // after the identifier octet
+/// try writer.write(UInt64(contents.byteCount), as: .der)
+/// ```
+///
+/// A reader's `readASN1(_:)` reads a whole element (identifier and length) with it.
+@frozen
+public struct DERLength: IntegerEncoding, Hashable {
+    /// DER's length encoding.
+    @inlinable @inline(__always)
+    public init() {}
+
+    /// 5: the first byte and four length bytes.
+    @inlinable @inline(__always)
+    public var maximumByteCount: Int { 5 }
+
+    /// The bytes `value` takes (1 through 5), or `nil` from 4 GiB.
+    ///
+    /// - Parameter value: The length.
+    /// - Returns: The byte count, or `nil`.
+    @inlinable @inline(__always)
+    public func byteCount(of value: UInt64) -> Int? {
+        if value < 0x80 { return 1 }
+        guard value <= 0xFFFF_FFFF else { return nil }
+        // The first byte, then one per started byte of the value.
+        return 1 &+ (71 &- value.leadingZeroBitCount) &>> 3
+    }
+
+    /// The length at `offset`: see `IntegerEncoding.decode(_:at:)`.
+    ///
+    /// - Parameters:
+    ///   - bytes: The bytes to read.
+    ///   - offset: Where the length starts, 0 through `bytes.byteCount`.
+    /// - Returns: The length and its byte count; a byte count of 0 if `bytes` ends inside it, −1 for the indefinite
+    ///   form (`0x80`), more than four length bytes, or a length not in its shortest form.
+    @inlinable @inline(__always)
+    public func decode(_ bytes: RawSpan, at offset: Int) -> (value: UInt64, byteCount: Int) {
+        // One compare for both ends: a negative offset is a caller's mistake, the end is "wait for more".
+        guard likely(UInt(bitPattern: offset) < UInt(bitPattern: bytes.byteCount)) else {
+            precondition(offset >= 0, "A negative offset")
+            return (0, 0)
+        }
+        let first = bytes.byteOffsetLoad(offset)
+        if likely(first < 0x80) { return (UInt64(first), 1) }
+        return Self.decodeLongForm(bytes, at: offset, first: first)
+    }
+
+    /// The long form of ``decode(_:at:)``, out of line: `first` is `0x80 | n`.
+    @usableFromInline
+    static func decodeLongForm(_ bytes: RawSpan, at offset: Int, first: UInt8) -> (value: UInt64, byteCount: Int) {
+        // 0x80 is the indefinite form, BER only; more than four length bytes would be 4 GiB.
+        let count = Int(first & 0x7F)
+        guard count >= 1, count <= 4 else { return (0, -1) }
+        guard bytes.byteCount &- offset &- 1 >= count else { return (0, 0) }
+        var value: UInt64 = 0
+        for index in 1...count {
+            value = value &<< 8 | UInt64(bytes.byteOffsetLoad(offset &+ index))
+        }
+        // Shortest form: no leading zero byte, and the long form only from 128.
+        guard value >= 0x80, value &>> UInt64(8 &* (count &- 1)) != 0 else { return (0, -1) }
+        return (value, 1 &+ count)
+    }
+
+    /// Stores `value` in `byteCount` bytes (``byteCount(of:)``) at `offset`.
+    ///
+    /// - Parameters:
+    ///   - value: The length.
+    ///   - byteCount: Its byte count, from ``byteCount(of:)``.
+    ///   - bytes: The buffer to write into.
+    ///   - offset: Where the length starts.
+    @inlinable @inline(__always)
+    public func encode(_ value: UInt64, byteCount: Int, to bytes: inout MutableRawSpan, at offset: Int) {
+        guard byteCount > 1 else {
+            bytes.storeBytes(of: UInt8(truncatingIfNeeded: value), toByteOffset: offset, as: UInt8.self)
+            return
+        }
+        bytes.storeBytes(of: 0x80 | UInt8(truncatingIfNeeded: byteCount &- 1), toByteOffset: offset, as: UInt8.self)
+        for index in 1..<byteCount {
+            let shift = UInt64(8 &* (byteCount &- 1 &- index))
+            bytes.storeBytes(of: UInt8(truncatingIfNeeded: value &>> shift), toByteOffset: offset &+ index, as: UInt8.self)
+        }
+    }
+}
+
+public extension IntegerEncoding where Self == DERLength {
+    /// DER's length octets: see ``DERLength``.
+    @inlinable @inline(__always)
+    static var der: DERLength { DERLength() }
 }
 
 // MARK: - Object identifiers

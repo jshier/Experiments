@@ -83,17 +83,16 @@ public struct HTTPMethod: Sendable, Hashable, CustomStringConvertible {
 /// The character classes HTTP's grammar uses, as 16-lane tests for `RawSpan.containsByte(where:)`,
 /// `firstByteOffset(where:)`, and `ByteBlock.mask(_:)`.
 public enum HTTPCharacters {
-    /// Lanes that aren't token characters (`tchar`, RFC 9110 §5.6.2): two one-register table lookups on the low and
-    /// high nibbles, ANDed (a lane is a token character when its row's bit is set in its column's entry).
+    /// The token characters (`tchar`, RFC 9110 §5.6.2): `!#$%&'*+-.^_|~`, the backtick, digits, and letters. The table is a literal
+    /// (`ASCIISet(members:)` in the tests checks it), so a hot loop's test folds to constants.
+    @inlinable @inline(__always)
+    public static var token: ASCIISet { ASCIISet(columns: 0xE8_FC_F8_FC_FC_FC_FC_FC_F8_F8_F4_54_D0_54_F4_70) }
+
+    /// Lanes that aren't token characters (``token``): two one-register table lookups on the low and high nibbles,
+    /// ANDed, then compared with zero (`ByteLanes.notMatching(_:)`).
     @inlinable @inline(__always)
     public static func nonToken(_ lanes: ByteLanes) -> ByteMatches {
-        // Bit (row - 2) of `columns[low nibble]` is set when (row, column) is a token character; `rows[high nibble]` is
-        // that bit, or 0 for rows 0, 1, and 8–15 (controls, space, DEL is excluded by its column, and non-ASCII).
-        let columns = SIMD16<UInt8>(0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C)
-        let rows = SIMD16<UInt8>(0, 0, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0, 0, 0, 0, 0, 0, 0, 0)
-        let column = ByteLanes(lanes.vector & SIMD16(repeating: 0x0F)).lookup(in: columns)
-        let row = ByteLanes(lanes.vector &>> SIMD16(repeating: 4)).lookup(in: rows)
-        return ByteMatches((column & row) .== SIMD16(repeating: 0))
+        lanes.notMatching(token)
     }
 
     /// Lanes that end a field value or can't be in one (RFC 9110 §5.5): controls other than horizontal tab (CR and LF

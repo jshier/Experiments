@@ -347,47 +347,28 @@ enum ZstdSequenceAlphabet {
 // 0–15), the value's extra-bit count (16–23), the state's bit count (24–31), and the value's baseline (32–63).
 
 enum ZstdFSE {
-    /// 32 bits of the description at `bitPosition`, zeros past `available` bytes: at least 25 meaningful.
-    @inline(__always)
-    private static func peek(_ source: UnsafeRawPointer, available: Int, at bitPosition: Int) -> UInt32 {
-        let byte = bitPosition &>> 3
-        var word: UInt32 = 0
-        if byte &+ 4 <= available {
-            // Unsafe: a 4-byte load. Safe: within `available` bytes of `source`, checked.
-            word = UInt32(littleEndian: unsafe source.loadUnaligned(fromByteOffset: byte, as: UInt32.self))
-        } else {
-            var index = 0
-            while byte &+ index < available, index < 4 {
-                // Unsafe: a byte load. Safe: below `available`, checked.
-                word |= UInt32(unsafe source.load(fromByteOffset: byte &+ index, as: UInt8.self)) &<< UInt32(8 &* index)
-                index &+= 1
-            }
-        }
-        return word &>> UInt32(bitPosition & 7)
-    }
-
-    /// Reads an FSE table description (RFC 8878, 4.1.1) at `source`, as libzstd's `FSE_readNCount`.
+    /// Reads an FSE table description (RFC 8878, 4.1.1) at the start of `bytes`, as libzstd's `FSE_readNCount`.
     ///
     /// - Parameters:
-    ///   - source: The description's first byte.
-    ///   - available: Bytes from `source` that may belong to it.
+    ///   - bytes: The description, and what follows it in the block (bytes that may belong to it).
     ///   - maximumSymbol: The largest symbol the alphabet has (at most 255).
     ///   - maximumLog: The largest accuracy log allowed.
     ///   - counts: Receives the normalized counts (-1 for "less than one"), `maximumSymbol + 1` of them.
     /// - Returns: The accuracy log, the last symbol described, and the description's size in bytes.
     /// - Throws: ``BytesError/invalidValue`` for an accuracy log too large, counts that don't add up, too many
-    ///   symbols, or a description longer than `available`.
+    ///   symbols, or a description longer than `bytes`.
     static func readNormalizedCounts(
-        _ source: UnsafeRawPointer, available: Int, maximumSymbol: Int, maximumLog: Int,
-        into counts: UnsafeMutablePointer<Int16>
+        _ bytes: RawSpan, maximumSymbol: Int, maximumLog: Int, into counts: UnsafeMutablePointer<Int16>
     ) throws(BytesError) -> (tableLog: Int, maximumSymbol: Int, size: Int) {
         // Unsafe: stores into `counts`, at indices at most `maximumSymbol` (checked before each).
         for index in 0...maximumSymbol {
             unsafe counts[index] = 0
         }
-        let tableLog = Int(unsafe peek(source, available: available, at: 0) & 0xF) &+ 5
+        // Zeros past the end, as libzstd reads them: a description running past `bytes` is refused once, at the end
+        // (every loop below ends by its symbol count, whatever the bits).
+        var bits = try BitBuffer(bytes, atBitPosition: 0, bitOrder: .leastSignificantFirst)
+        let tableLog = Int(bits.read(bitCount: 4)) &+ 5
         guard tableLog <= maximumLog else { throw .invalidValue }
-        var bitPosition = 4
         var remaining = (1 &<< tableLog) &+ 1
         var threshold = 1 &<< tableLog
         var bitCount = tableLog &+ 1
@@ -397,23 +378,23 @@ enum ZstdFSE {
             if previousWasZero {
                 // A run of zero counts: 2-bit repeat fields, 3 meaning "three more, and another field".
                 while true {
-                    let repeated = Int(unsafe peek(source, available: available, at: bitPosition) & 3)
-                    bitPosition &+= 2
+                    let repeated = Int(bits.read(bitCount: 2))
                     symbol &+= repeated
                     if repeated != 3 || symbol > maximumSymbol { break }
                 }
                 guard symbol <= maximumSymbol else { throw .invalidValue }
             }
-            let bits = Int(unsafe peek(source, available: available, at: bitPosition))
+            bits.refill()
+            let value = Int(bits.peek(bitCount: bitCount))
             let maximum = (2 &* threshold &- 1) &- remaining
             var count: Int
-            if bits & (threshold &- 1) < maximum {
-                count = bits & (threshold &- 1)
-                bitPosition &+= bitCount &- 1
+            if value & (threshold &- 1) < maximum {
+                count = value & (threshold &- 1)
+                bits.consume(bitCount: bitCount &- 1)
             } else {
-                count = bits & (2 &* threshold &- 1)
+                count = value
                 if count >= threshold { count &-= maximum }
-                bitPosition &+= bitCount
+                bits.consume(bitCount: bitCount)
             }
             count &-= 1 // Counts are stored plus one; -1 means "less than one".
             remaining &-= count < 0 ? 1 : count
@@ -427,8 +408,8 @@ enum ZstdFSE {
             }
             if symbol > maximumSymbol { break }
         }
-        guard remaining == 1, bitPosition <= available &* 8 else { throw .invalidValue }
-        return (tableLog, symbol &- 1, (bitPosition &+ 7) &>> 3)
+        guard remaining == 1, !bits.isOverrun else { throw .invalidValue }
+        return (tableLog, symbol &- 1, (bits.bitPosition &+ 7) &>> 3)
     }
 
     /// Spreads the symbols of the counts in `scratch` over a table of `1 << tableLog` cells (RFC 8878,
@@ -639,7 +620,7 @@ enum ZstdHuffman {
         // Unsafe: the source and scratch through pointers. Safe: the counts' reader stays within `count` bytes
         // (throwing past them), and the table built from them is the caller's, sized for log 6.
         let (tableLog, maximumSymbol, headerSize) = try unsafe ZstdFSE.readNormalizedCounts(
-            source, available: count, maximumSymbol: 255, maximumLog: 6, into: scratch.counts
+            RawSpan(_unsafeStart: source, byteCount: count), maximumSymbol: 255, maximumLog: 6, into: scratch.counts
         )
         try unsafe ZstdFSE.buildByteTable(table, maximumSymbol: maximumSymbol, tableLog: tableLog, scratch: scratch)
         // Unsafe: the weights' bitstream, table, and output. Safe: the stream is the rest of the `count` bytes;

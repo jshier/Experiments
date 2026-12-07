@@ -76,14 +76,7 @@ public enum HTTPToken {
     /// `bytes` as a non-negative decimal number (1 to 18 digits, so it can't overflow), or `nil`.
     @inlinable
     public static func decimal(_ bytes: RawSpan) -> Int? {
-        let count = bytes.byteCount
-        guard count > 0, count <= 18 else { return nil }
-        var value = 0
-        for offset in 0..<count {
-            let digit = bytes.load(fromByteOffset: offset, as: UInt8.self) &- 0x30
-            guard digit < 10 else { return nil }
-            value = value &* 10 &+ Int(digit)
-        }
-        return value
+        guard bytes.byteCount <= 18 else { return nil }
+        return try? Int(asciiDigits: bytes)
     }
 }

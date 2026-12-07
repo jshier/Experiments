@@ -660,34 +660,21 @@ struct InflateStream: ~Copyable {
                 guard header.isClear(ZlibHeader.presetDictionary) else { throw BytesError.unsupported }
                 stage = .blockHeader
             case .gzipHeader:
-                guard reader.remainingByteCount >= 10 else {
-                    // Not all there yet, but bytes that can't start a member (after one: trailing garbage) throw now,
-                    // rather than waiting for input that can't help.
-                    try Self.checkGzipMagic(reader.remainingBytes)
-                    return false
-                }
-                let fixed = try reader.read(byteCount: 10)
-                // Two loads within the 10 bytes just read. As two words, the fields cost a few shifts (they were
-                // read one at a time through a checked reader, about 100 instructions a member).
-                let low = UInt64(littleEndian: fixed.load(fromByteOffset: 0, as: UInt64.self))
-                let high = UInt16(littleEndian: fixed.load(fromByteOffset: 8, as: UInt16.self))
-                guard low & 0xFF_FFFF == 0x08_8B_1F else { throw BytesError.invalidValue } // ID1, ID2, CM (8, DEFLATE)
-                gzipFlags = Byte(truncatingIfNeeded: low &>> 24)
-                // Reserved flags may mean a field a later gzip adds (RFC 1952, 2.3.1.2): unreadable here, not corrupt.
-                guard gzipFlags.isZero(GzipFlags.reserved) else { throw BytesError.unsupported }
-                gzipHeader = GzipFixedHeader(
-                    flags: gzipFlags, modificationTime: UInt32(truncatingIfNeeded: low &>> 32),
-                    extraFlags: UInt8(truncatingIfNeeded: high), operatingSystem: UInt8(truncatingIfNeeded: high &>> 8)
-                )
+                // Not all there yet, bytes that can't start a member (after one: trailing garbage) throw now, rather
+                // than waiting for input that can't help.
+                let start = reader.position
+                guard let header = try GzipFixedHeader.readIfComplete(&reader) else { return false }
+                gzipFlags = header.flags
+                gzipHeader = header
                 // The header's CRC only matters with FHCRC (the optional fields, when present, add to it regardless).
-                if gzipFlags[GzipFlags.headerCRC] { headerCRC.update(fixed) }
+                if gzipFlags[GzipFlags.headerCRC] { headerCRC.update(reader.bytes(since: start)) }
                 stage = .gzipExtraLength
             case .gzipExtraLength:
                 if gzipFlags[GzipFlags.extra] {
-                    let lengthBytes = try reader.read(byteCount: 2)
-                    headerCRC.update(lengthBytes)
-                    var lengthReader = AlignedBytesReader(lengthBytes)
-                    stage = try .gzipExtra(remaining: Int(lengthReader.read(Byte2.self, .littleEndian)))
+                    let start = reader.position
+                    let length = try Int(reader.read(Byte2.self, .littleEndian))
+                    headerCRC.update(reader.bytes(since: start))
+                    stage = .gzipExtra(remaining: length)
                 } else {
                     stage = .gzipName
                 }
@@ -726,16 +713,6 @@ struct InflateStream: ~Copyable {
         }
         position = reader.bitPosition
         return true
-    }
-
-    /// Throws unless `bytes` start as a gzip header does, as far as they go: its magic and method, `1F 8B 08`.
-    ///
-    /// - Throws: ``BytesError/invalidValue`` for a byte that differs.
-    private static func checkGzipMagic(_ bytes: RawSpan) throws(BytesError) {
-        let magic: InlineArray<3, UInt8> = [0x1F, 0x8B, 0x08]
-        for index in 0..<min(bytes.byteCount, 3) where bytes.load(fromByteOffset: index, as: UInt8.self) != magic[index] {
-            throw .invalidValue
-        }
     }
 
     /// Reads and checks the container's trailer at byte `position / 8`.
@@ -794,7 +771,11 @@ struct InflateStream: ~Copyable {
         case .fixedHuffman:
             next = .huffman(fixed: true)
         case .dynamicHuffman:
-            guard try readDynamicTables(&bits) else { return false }
+            do throws(BytesError) {
+                guard try readDynamicTables(&bits) else { return false }
+            } catch .insufficientData {
+                return false // A value read from past the end: more input decides it.
+            }
             next = .huffman(fixed: false)
         }
         // A truncated header reads zeros from the buffer; caught here, before anything changes.
@@ -810,7 +791,8 @@ struct InflateStream: ~Copyable {
     /// - Parameter bits: The bit buffer, positioned after the block type.
     /// - Returns: `false` if the header ran past the end of the input.
     /// - Throws: ``BytesError/invalidValue`` for too many codes, an invalid or over-subscribed code, a bad
-    ///   repeat, or a missing end-of-block code.
+    ///   repeat, or a missing end-of-block code; ``BytesError/insufficientData`` for a bad repeat read from past the
+    ///   end of the input (as `false`: more input decides it).
     private mutating func readDynamicTables(_ bits: inout BitBuffer) throws(BytesError) -> Bool {
         let literalCount = bits.read(Int.self, as: Bits<5>.self) &+ 257 // HLIT
         let distanceCount = bits.read(Int.self, as: Bits<5>.self) &+ 1 // HDIST
@@ -844,12 +826,10 @@ struct InflateStream: ~Copyable {
                 index &+= 1
                 continue
             case 16: // The previous length, 3 to 6 times.
-                guard index > 0 else {
-                    // Zeros past the end of a truncated header can decode as code 16 here: that's more input
-                    // needed, not an invalid stream (a socket stream's reads ended 8 bytes into a header).
-                    if bits.isOverrun { return false }
-                    throw .invalidValue
-                }
+                // Zeros past the end of a truncated header can decode as code 16 here: that's more input needed
+                // (`valueError`'s `insufficientData`), not an invalid stream (a socket stream's reads ended 8 bytes
+                // into a header).
+                guard index > 0 else { throw bits.valueError }
                 repeated = lengths[index &- 1]
                 count = 3 &+ Int(bits.read(Crumb.self))
             case 17: // Zero, 3 to 10 times.
@@ -859,10 +839,7 @@ struct InflateStream: ~Copyable {
                 repeated = 0
                 count = 11 &+ Int(bits.read(Bits<7>.self))
             }
-            guard index &+ count <= total else {
-                if bits.isOverrun { return false }
-                throw .invalidValue
-            }
+            guard index &+ count <= total else { throw bits.valueError }
             for offset in index..<(index &+ count) {
                 lengths[offset] = repeated
             }

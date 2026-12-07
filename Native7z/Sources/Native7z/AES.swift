@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
+internal import BytesMacros
 internal import Synchronization
 #if arch(arm64)
 internal import CNative7z
@@ -226,33 +227,51 @@ package struct AESDecryptor: Sendable {
 }
 
 /// 7zAES's parameters: the key derivation's cycles and salt, and the IV.
-struct AESProperties: Hashable, Sendable {
-    var cyclesPower: Int
-    var salt: [UInt8]
-    var iv: SIMD16<UInt8>
+package struct AESProperties: Hashable, Sendable {
+    package var cyclesPower: Int
+    package var salt: [UInt8]
+    package var iv: SIMD16<UInt8>
+
+    /// The properties' first byte: the key derivation's cycles, and whether a salt and an IV follow (each then one byte
+    /// longer than the second byte's nibble says).
+    @BitFields(Byte.self)
+    struct Flags {
+        @Field(bits: 0...5) var cyclesPower: Int
+        @Flag(bit: 6) var hasIV: Bool
+        @Flag(bit: 7) var hasSalt: Bool
+    }
+
+    /// The second byte, when the first has a salt or an IV: their sizes, less the first byte's flags.
+    @BitFields(Byte.self)
+    struct Sizes {
+        @Field(bits: 4...7) var salt: Int
+        @Field(bits: 0...3) var iv: Int
+    }
 
     /// Parses a 7zAES coder's properties.
-    init(_ bytes: RawSpan) throws(SevenZipError) {
+    package init(_ bytes: RawSpan) throws(SevenZipError) {
         salt = []
         iv = .zero
         cyclesPower = 0
-        guard bytes.byteCount > 0 else { return }
-        let first = bytes.load(fromByteOffset: 0, as: UInt8.self)
-        cyclesPower = Int(first & 0x3F)
-        if first & 0xC0 == 0 {
-            guard bytes.byteCount == 1 else { throw .unsupportedFeature("7zAES properties") }
-        } else {
-            guard bytes.byteCount >= 2 else { throw .unsupportedFeature("7zAES properties") }
-            let second = bytes.load(fromByteOffset: 1, as: UInt8.self)
-            let saltSize = Int((first >> 7) & 1) + Int(second >> 4)
-            let ivSize = Int((first >> 6) & 1) + Int(second & 0x0F)
-            guard bytes.byteCount == 2 + saltSize + ivSize else { throw .unsupportedFeature("7zAES properties") }
-            for index in 0..<saltSize {
-                salt.append(bytes.load(fromByteOffset: 2 + index, as: UInt8.self))
+        guard !bytes.isEmpty else { return }
+        var reader = AlignedBytesReader(bytes)
+        do throws(BytesError) {
+            let flags = try reader.read(Flags.self)
+            cyclesPower = flags.cyclesPower
+            if flags.hasSalt || flags.hasIV {
+                let sizes = try reader.read(Sizes.self)
+                let saltSize = (flags.hasSalt ? 1 : 0) + sizes.salt
+                let ivSize = (flags.hasIV ? 1 : 0) + sizes.iv
+                guard reader.remainingByteCount == saltSize + ivSize else { throw BytesError.invalidValue }
+                salt = try [UInt8](copying: reader.read(byteCount: saltSize))
+                let ivBytes = try reader.read(byteCount: ivSize)
+                for index in 0..<ivSize {
+                    iv[index] = ivBytes.load(fromByteOffset: index, as: UInt8.self)
+                }
             }
-            for index in 0..<ivSize {
-                iv[index] = bytes.load(fromByteOffset: 2 + saltSize + index, as: UInt8.self)
-            }
+            try reader.expectEnd()
+        } catch {
+            throw .unsupportedFeature("7zAES properties")
         }
         guard cyclesPower <= 24 || cyclesPower == 0x3F else { throw .unsupportedFeature("7zAES with 2^\(cyclesPower) key rounds") }
     }

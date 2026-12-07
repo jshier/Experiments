@@ -1513,12 +1513,12 @@ public extension GenericBytesWriter {
     }
 
     /// Writes `count` values of `T` in place: `body` fills a typed view of the next `count` values' bytes,
-    /// then the writer moves past them. The counterpart of ``GenericBytesReader/read(_:count:)``: together they
+    /// then the writer moves past them. The counterpart of ``GenericBytesReader/read(viewing:count:)``: together they
     /// let a loop go from one typed span to another, which is the shape the compiler vectorizes best.
     ///
     /// ```swift
     /// // Base64: 3 bytes in, 4 characters out, per element. Compiles to NEON `ld3`/`st4`.
-    /// let groups = try reader.read(InlineArray<3, UInt8>.self, count: count / 3)
+    /// let groups = try reader.read(viewing: InlineArray<3, UInt8>.self, count: count / 3)
     /// try writer.write(InlineArray<4, UInt8>.self, count: groups.count, filling: { output in
     ///     for index in groups.indices { output[index] = encode(groups[index]) }
     /// })

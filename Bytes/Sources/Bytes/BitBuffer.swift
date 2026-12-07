@@ -303,6 +303,33 @@ public struct BitBuffer: ~Copyable, ~Escapable {
         }
     }
 
+    /// Consumes the bits up to the next byte boundary, and reports whether they were all zero: the padding
+    /// formats require to be zero before byte-aligned data (Brotli's metadata and uncompressed blocks, bzip2's
+    /// stream end). Does nothing, and returns `true`, if already on a boundary.
+    ///
+    /// ```swift
+    /// guard bits.alignToByteRequiringZeros() else { throw .invalidValue }
+    /// ```
+    ///
+    /// - Returns: `true` if every skipped bit was zero.
+    @inlinable
+    public mutating func alignToByteRequiringZeros() -> Bool {
+        let partial = bitPosition & 7
+        guard partial != 0 else { return true }
+        if _count < 8 { refill() }
+        return read(bitCount: 8 &- partial) == 0
+    }
+
+    /// The error for a value the decoder can't use: ``BytesError/insufficientData`` if the buffer read past
+    /// the end (the value is the end's zeros, and more input may make it valid), else
+    /// ``BytesError/invalidValue``.
+    ///
+    /// ```swift
+    /// guard symbol < alphabetSize else { throw bits.valueError }
+    /// ```
+    @inlinable
+    public var valueError: BytesError { isOverrun ? .insufficientData : .invalidValue }
+
     /// Ends the buffer, returning a cursor at the next unread bit.
     ///
     /// - Returns: A ``BytesReader`` over the same data and bit order.

@@ -189,10 +189,8 @@ func exactStatusLineParts(_ bytes: RawSpan, at start: Int, checked: Int, options
     let reasonStart = after == .space ? start &+ 13 : start &+ 12
     // The reason phrase's end: the first field-value stop (tabs are allowed), from where the last call's scan stopped.
     let from = Swift.max(checked, reasonStart)
-    guard from < count,
-          let offset = bytes.extracting(droppingFirst: from).firstByteOffset(where: HTTPCharacters.fieldValueStop)
+    guard from < count, let stop = bytes.firstByteOffset(where: HTTPCharacters.fieldValueStop, from: from)
     else { return .needsMore(lineStart: start, checked: Swift.max(from, count)) }
-    let stop = from &+ offset
     guard let next = try lineEnd(bytes, at: stop, allowsBareLineFeed: options.allowsBareLineFeed, otherwise: .invalidStatus)
     else { return .needsMore(lineStart: start, checked: stop) }
     return .line(version: version, code: code, reasonStart: reasonStart, reasonEnd: stop, next: next)

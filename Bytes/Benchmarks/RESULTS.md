@@ -3954,3 +3954,141 @@ members) pass.
   misaligned type can't be written in the first place.
 - `ZstdHistogram.count` zeroed the whole counts span, not `maximumSymbol + 1` entries; `buildTable` passes 256 entries
   for at most 53 symbols, so every block cleared about 2.5 KB more. Bounded again.
+
+## From the swift-binary-parsing comparison: sub-spans, bulk reads into arrays, review fixes (2026-12-06, M3 Ultra; baselines `m3u-1205-after` → `bpc-1206-after`, `bpc-1206-after2`)
+
+What `BinaryParsingComparison/COMPARISON.md` found on Bytes' side, then an adversarial review of the primitives and
+macros. The comparison's own rows are in `BinaryParsingComparison/RESULTS.md` (same date).
+
+- **Sub-spans built from the base pointer** (`_bytes(from:byteCount:)`, used by `read(byteCount:)`, `remainingBytes`,
+  `readRemainingBytes`, the sections, the typed-span read, and the terminated reads). `RawSpan.extracting(unchecked:)`
+  computes its count as `upper − lower` with an overflow check behind the range's precondition, so a constant-length
+  section's fields kept their checks.
+- **`read(_:_:count:) -> [T.Integer]`**: a counted table of integers through `append(addingCapacity:)` and the
+  existing `read(_:_:into:)`. 127 K instructions, 14 µs for 196,608 `UInt32`s against 2,365 K, 76 µs appending in
+  `forEach`.
+- **`readArray(count:minimumElementByteCount:_:)`**: checks the count against what the input can hold before
+  reserving; appends below 256 elements, writes in place from 256; restores the cursor on any throw.
+- **Review fixes:** a negative `maxCount` in `nextSpan(maxCount:)` moved the cursor before the span (clamped once per
+  chunk); `@BinaryRecord`'s `write(to:)` checks capacity once and rewinds on a throw; `@BitFields`' `init(parsing:)`
+  rewinds when its validation throws; an integer field wider than its type is a compile-time error; the `BitField<Int>`
+  setter's range check is a `precondition`.
+
+Instructions, `m3u-1205-after` → `bpc-1206-after` (every row that moved more than 2%):
+
+| Row | Before | After | Change |
+|---|---:|---:|---:|
+| Fields: Bytes, fixed-size records | 200,000 | 144,000 | −28.0% |
+| Prefixed sections: 64 KB, `readSectionIfComplete(prefixedBy:_:)` | 71,000 | 53,000 | −25.4% |
+| Prefixed sections: 64 KB, `read(sectionPrefixedBy:)` | 75,000 | 57,000 | −24.0% |
+| Fields: Bytes | 286,000 | 264,000 | −7.7% |
+| Fields: Bytes, entries in `atomically` | 286,000 | 264,000 | −7.7% |
+| Fields: Bytes, entries between `position` and `rewind(to:)` | 292,000 | 270,000 | −7.5% |
+| ASCII: 20,000 log lines, `read(_:asciiDigits:)` | 5,063,000 | 4,702,000 | −7.1% |
+| Fields: `LittleEndianBytesReader` | 290,000 | 270,000 | −6.9% |
+| Fields: Bytes, entries in `atomically`, body in the closure | 454,000 | 432,000 | −4.8% |
+
+**The clamp's cost, and where it went.** Clamping the limit inside `_forEach` (`max(0, min(limit, …))`) cost
+`for`-`in` over `Byte3`, `Byte5`, `Byte6`, and `Byte7` 8.6–8.9% more instructions (`bpc-1206-after`: `Byte3`
+4,002 K → 4,346 K), since `nextSpan`'s limit isn't a constant. Clamped once per chunk in the two `nextSpan(maxCount:)`
+implementations instead (`bpc-1206-after2`), those rows are back within 0.1% of before. `for`-`in Bit` (+0.8%:
+31.41 M → 31.67 M) and `Crumb` (+1.0%) moved in both runs and didn't move back without the clamp. Not traced.
+
+Every other row is within ±2%. Tests: Bytes, BinaryParsingComparison, MQTT, NativeAEA, HTTPBytes, BytesCompression,
+Native7z, NativeMacEncodings, Disk, and NativeArchives pass. NativeZipArchive passes except
+`AppleDoubleTests/restoresALinksAttributes`, whose `com.apple.provenance` read-back on a symlink fails in this
+session's shell (the same entry's other attribute is restored, so the AppleDouble parse is right).
+
+## The parsing plan: new reads, their adopters, and fixes (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `bpc-1206-after2` → `parsing-1206-after`)
+
+`Writeups/Bytes-Parsing-Plan-2026-12-06.md`: fixes for the review's five bugs, new API with adopters in every client,
+the macros' gaps, and cleanups; the clients' numbers are in their own RESULTS.md (`pr-1206-before` →
+`parsing-1206-after`). (The `restoresALinksAttributes` failure above was the test's: Disk never restores
+provenance, and only untracked processes took that branch. Fixed in the test.)
+
+New rows, each against the hand-written form it replaces (`ParsingAdditions.swift`), in one run:
+
+| Work | New API: instructions, time | By hand: instructions, time |
+|---|---:|---:|
+| Record table: 5,461 × 12 B | `readArray(of:count:)`: 132 K, 6.2 µs | reserve and append: 208 K, 12 µs |
+| Signed samples: 21,845 × `Byte3` | `read(_:asSigned:_:count:)`: 78 K, 5.1 µs | one read each: 437 K, 40 µs |
+| 15-byte needle in 64 KB, partial matches every 16 B | `firstByteOffset(of: RawSpan)`: 67 K, 2.7 µs | first byte, then compare: 362 K, 51 µs |
+| Names of 3–40 B in 64 KB, ASCII | `read(utf8TerminatedBy:)`: 153 K, 24 µs | scan, then validate: 322 K, 18 µs |
+| Names of 3–40 B in 64 KB, a quarter with é | `read(utf8TerminatedBy:)`: 348 K, 25 µs | scan, then validate: 443 K, 23 µs |
+| QUIC varints of 1–8 B in 64 KB | `read(.quic)`: 592 K, 34 µs | HTTPBytes' switch: 382 K, 20 µs |
+| LEB128 of 1–4 B | `read(.leb128())`: 1,417 K, 64 µs (2,010 K before the protocol change) | — |
+
+- **QUIC varints stay 1.55× a hand loop's instructions.** The loop is fully inlined (no witness call since the
+  protocol's `decode` stopped throwing, 831 K → 500 K), but `read(_:)` then gained a check of the conformer's byte
+  count against what remains (`UInt(n &- 1) < UInt(remaining)`, so a wrong conformer traps instead of reading past
+  the span): LLVM merges the decode's two failure returns into the success path's tail, so the check stays, 3
+  instructions a value (about 10% of the row; 500 K → 592 K in all, LEB128 1,350 K → 1,417 K). Kept: the protocol is
+  public. A decode switching on the tag (`first >> 6`) instead of the length
+  compiled to 43 instructions against 40.
+- **Terminated names: half the instructions, and slower in this binary.** The ASCII path set the reader's offset from
+  the result's `count`, so the next read waited on the standard library's `UTF8Span(unchecked:isKnownASCII:)`, an
+  out-of-line call: in a probe (`~/Scratch/bytes-bench-1206.noindex/probe`, the same fixture, min of 5 × 200 runs)
+  22.8 µs against 17.5 by hand. Advancing by the scan's offset instead: 18.9–19.2 µs. The benchmark binary still reads
+  24 against 18 after the fix (its loop has the new offset update, checked in the disassembly): code placement there,
+  not work. Not chased further.
+- **`ASCIISet.contains`**: 16 → 9 instructions, branch-free (the vector as two words, a select, a shift; indexing a
+  `SIMD16` by a variable shifted 128 bits). HTTPBytes' token loop: 19 → 12 instructions a byte (its two-word map: 11).
+- **The macros' generic members** (`init(parsing:)` and `write(to:)` over any cursor mode) are
+  `@export(implementation)` in public types (`@inlinable` in `package` ones, swiftlang/swift#90225), so clients no
+  longer link unspecialized copies.
+- Every row in `bpc-1206-after2` (bandwidth, fields, prefixed sections) is within ±1% in instructions.
+
+Tests: every package's full suite passes (Bytes 574, BytesCompression 513, Disk 183, NativeAEA 136, HTTPBytes 275,
+NativeZipArchive 86, Native7z 51, NativeMacEncodings 36, NativeArchives 29, MQTT 21, BinaryParsingComparison 19,
+CryptoComparison 12, SocketStream 7 through its toolchain); no warnings except SocketStream's known `-dyld_env`.
+
+## API additions: hex and decimal digits, LEB128's 2-byte path, positioned reads (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `api-leb128-off` → `api-leb128-pair`, `api-digits-1`)
+
+`Writeups/Bytes-API-Additions-2026-12-06.md`: what the parsing plan's adopters asked for, after an adversarial review.
+
+| Work | New: instructions, time | Before: instructions, time |
+|---|---:|---:|
+| 20,000 chunk sizes (1–4 digits ¾ of them, then 8, 12) | `asciiHexDigitsUpTo: 15`: 1,185 K, 102 µs | 8 digits, then 8 more: 1,787 K, 121 µs |
+| 20,000 decimal fields of 1–5 digits | `Int(asciiDigits:)`: 1,040 K, 39 µs | inlined loop: 962 K, 58 µs; out of line: 1,143 K, 64 µs |
+| 20,000 decimal fields of 6–8 digits | `Int(asciiDigits:)`: 1,002 K, 37 µs | inlined loop: 1,602 K, 85 µs; out of line: 1,782 K, 111 µs |
+| 20,000 decimal fields of 9–18 digits | `Int(asciiDigits:)`: 2,888 K, 180 µs | inlined loop: 2,648 K, 158 µs; out of line: 2,826 K, 165 µs |
+| LEB128 of 1–4 B, `read` | 2-byte path inline: 1,059 K | out of line: 1,417 K |
+| LEB128 of 1–4 B, `requiringMinimal` | 1,181 K | 1,556 K |
+| LEB128 of 2 B, `read` | 722 K, 33 µs | 2,198 K, 82 µs |
+| LEB128 of 2 B, `requiringMinimal` | 820 K, 34 µs | 2,361 K, 67 µs |
+
+- **Decimal: fewer instructions isn't faster.** At 1–5 digits the word path (two overlapping loads, the SWAR check
+  and combination) runs 8% more instructions than an inlined loop and takes two thirds of its time: the loop's exit
+  depends on a length that varies field to field, and mispredicts. The review's probe (one length per run, so no
+  mispredictions) had the loop ahead at 1 digit; mixed lengths are what headers have. 9 digits and more first kept
+  the loop, out of line: 2–9% more instructions and 9–14% more time than the old forms (the dispatch on the count).
+  The two-word path below replaced it for 9–16.
+
+### `Int(asciiDigits:)` for 9–16 digits in two words (baselines `api-digits-1` → `api-digits-2`)
+
+The last 8 digits from one load, the 1–8 before them from a load at the start shifted to the word's top, both
+checked in one test (the two add-and-OR checks ORed: one branch), each combined, then `high × 10⁸ + low`. Inline,
+like the 1–8 path; 17–19 digits keep the loop. One run:
+
+| Fields of | `Int(asciiDigits:)` | Inlined loop | Out-of-line loop |
+|---|---:|---:|---:|
+| 9–16 digits (new row) | 1,202 K, 48 µs | 2,443 K, 140 µs | 2,621 K, 156 µs |
+| 9–18 digits (a quarter 18) | 1,840 K, 91 µs (2,888 K, 180 µs before) | 2,648 K, 154 µs | 2,826 K, 174 µs |
+| 6–8 digits | 942 K, 37 µs (1,002 K, 37 µs) | 1,602 K, 88 µs | 1,782 K, 114 µs |
+| 1–5 digits | 979 K, 40 µs (1,040 K, 39 µs) | 962 K, 50 µs | 1,143 K, 63 µs |
+
+2.9× the inlined loop's speed at 9–16 digits, half its instructions. The 1–8 rows lost 6% of their instructions
+with the same times: the dispatch's new shape, not new work.
+- **Hex: one read of up to 15 digits.** The second word is loaded only after 8 digits and with 16 bytes left; 8
+  digits and fewer than 16 bytes go a digit at a time from the start (the review: gating the whole path on 16 bytes
+  sent short tails to the loop).
+- **LEB128's 2-byte path: 46 → 22 instructions per 2-byte value, +2.5 per 1-byte value.** The third exit (beside
+  the 1-byte return and the out-of-line call) costs the 1-byte path's callers a couple of moves: MQTT's parse rows,
+  whose lengths are all 1 byte, +0.4–1.1% (`MQTT/Benchmarks/RESULTS.md`). Even at about 5% 2-byte values. One
+  `UInt16` load or two byte loads: the same counts. The LEB128 rows' times are from two runs (the 2-byte row is new;
+  "before" is the same code with the path disabled).
+- **Positioned reads** (`RawSpan.read(_:_:at:)`, `read(_:at:)`): no row (the review: no adopter reads in a loop);
+  `Tools/calls` shows the offset's conversion folded for `Int` (PCAPNG's magic) and `UInt64` (NativeZip's ZIP64
+  record, one specialized out-of-line `read`).
+- **`ByteLanes.notMatching(_:)`**: HTTPBytes' prototype moved here, the same code (its token, URI, and
+  registered-name scans).

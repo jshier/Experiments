@@ -284,6 +284,78 @@ public extension RawSpan {
         return last &+ lane
     }
 
+    /// The offset of the first byte at or after `start` for which `test` reports a match, or `nil`: as
+    /// ``firstByteOffset(where:)``, for a scan that continues where the last one stopped.
+    ///
+    /// ```swift
+    /// let lineEnd = buffer.firstByteOffset(where: { $0.matching(0x0A) }, from: lineStart)
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - test: As ``firstByteOffset(where:)``.
+    ///   - start: Where to start looking, 0 through `byteCount`.
+    /// - Returns: The offset in this span of the first matching byte, or `nil` if none matches.
+    /// - Precondition: `start` is 0 through `byteCount`.
+    @inlinable @inline(__always)
+    func firstByteOffset(where test: (ByteLanes) -> ByteMatches, from start: Int) -> Int? {
+        precondition(UInt(bitPattern: start) <= UInt(bitPattern: byteCount), "A search starting outside the span")
+        // Unsafe: an unchecked sub-span. Safe: `0 <= start <= byteCount` (the precondition).
+        let rest = unsafe extracting(unchecked: start..<byteCount)
+        return rest.firstByteOffset(where: test).map { start &+ $0 }
+    }
+
+    /// The offset of the first occurrence of `needle` at or after `start`, or `nil`: a boundary or a
+    /// delimiter whose length is only known at run time, such as a multipart boundary.
+    ///
+    /// ```swift
+    /// let end = body.firstByteOffset(of: boundary.span.bytes, from: partStart)
+    /// ```
+    ///
+    /// Tests 16 starting offsets at a time for the needle's first and last bytes, then compares the whole
+    /// needle at each offset where both match. An empty needle is found at `start`.
+    ///
+    /// - Parameters:
+    ///   - needle: The bytes to find.
+    ///   - start: Where to start looking, 0 through `byteCount`.
+    /// - Returns: The offset in this span of the first match, or `nil` if there is none.
+    /// - Precondition: `start` is 0 through `byteCount`.
+    @inlinable
+    func firstByteOffset(of needle: RawSpan, from start: Int = 0) -> Int? {
+        precondition(UInt(bitPattern: start) <= UInt(bitPattern: byteCount), "A search starting outside the span")
+        let length = needle.byteCount
+        guard length > 0 else { return start }
+        let first = needle.load(fromByteOffset: 0, as: UInt8.self)
+        guard length > 1 else { return firstByteOffset(where: { $0.matching(first) }, from: start) }
+        let last = byteCount &- length // The last offset the needle fits at.
+        var offset = start
+        let head = SIMD16<UInt8>(repeating: first)
+        let tail = SIMD16<UInt8>(repeating: needle.load(fromByteOffset: length &- 1, as: UInt8.self))
+        // Each block tests 16 starting offsets, reading through `offset + 15 + length - 1 <= byteCount - 1`.
+        while offset &+ 15 <= last {
+            // Unsafe: unchecked loads. Safe: the block reads `offset ..< offset + 15 + length`, within the span
+            // by the loop's condition.
+            var lanes = ByteMatches(unsafe Load.candidates(in: self, at: offset, byteCount: length, head: head, tail: tail)).nibbleMask
+            while unlikely(lanes != 0) {
+                let lane = lanes.trailingZeroBitCount &>> 2
+                // Unsafe: an unchecked sub-span. Safe: `offset + lane <= last`, so `length` bytes follow it.
+                if unsafe extracting(unchecked: (offset &+ lane)..<(offset &+ lane &+ length)).bytesEqual(needle) {
+                    return offset &+ lane
+                }
+                lanes &= ~(0xF &<< UInt64(lane &<< 2)) // Four bits a lane.
+            }
+            offset &+= 16
+        }
+        while offset <= last {
+            // Unsafe: an unchecked sub-span. Safe: `start <= offset <= last`, so `length` bytes follow it.
+            if load(fromByteOffset: offset, as: UInt8.self) == first,
+               unsafe extracting(unchecked: offset..<(offset &+ length)).bytesEqual(needle) {
+                return offset
+            }
+            offset &+= 1
+        }
+        return nil
+    }
+
     /// Compares two spans' bytes 16 at a time, as ``containsByte(where:)`` scans: XOR each pair of
     /// blocks, OR the differences, and check once.
     ///

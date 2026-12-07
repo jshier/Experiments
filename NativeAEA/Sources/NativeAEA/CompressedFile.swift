@@ -58,19 +58,22 @@ public final class CompressedFile: Sendable {
             }
         }
         guard pathExtension?.lowercased() == "lzma" else { throw .invalidHeader("not a compressed file") }
-        guard head.count >= 13 else { throw .truncated }
-        let bytes = head.span.bytes
-        let dictionarySize = UInt32(littleEndian: bytes.load(fromByteOffset: 1, as: UInt32.self))
-        let decodedSize = UInt64(littleEndian: bytes.load(fromByteOffset: 5, as: UInt64.self))
+        let header: LZMAAloneHeader
+        do throws(BytesError) {
+            var reader = AlignedBytesReader(head.span.bytes)
+            header = try reader.read(LZMAAloneHeader.self)
+        } catch {
+            throw .truncated
+        }
         let properties: LZMAProperties
         do throws(BytesError) {
-            properties = try LZMAProperties(byte: head[0], dictionarySize: Int(dictionarySize))
+            properties = try LZMAProperties(byte: header.properties, dictionarySize: Int(header.dictionarySize))
         } catch {
             throw .invalidHeader("an .lzma file's properties")
         }
         // A size past `Int`'s range is no real file's: unknown, as the stream's own end marker then says.
-        let size = decodedSize == .max ? nil : Int(exactly: decodedSize)
-        return (.lzma(properties, uncompressedSize: size), 13)
+        let size = header.decodedSize == .max ? nil : Int(exactly: header.decodedSize)
+        return (.lzma(properties, uncompressedSize: size), LZMAAloneHeader.byteCount)
     }
 
     /// Closes the file: the end of reading it. Safe to call more than once.

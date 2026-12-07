@@ -429,6 +429,17 @@ func expectError(_ kind: MQTTError.Kind, _ bytes: [UInt8], sourceLocation: Sourc
         #expect(try encoded(.authenticate(MQTTAuthenticate())) == [0xF0, 0x00])
         #expect(try encoded(.disconnect(MQTTDisconnect(reasonCode: .serverBusy))) == [0xE0, 0x01, 0x89])
     }
+
+    /// Variable Byte Integers are written in at most 4 bytes: a Subscription Identifier past 268,435,455
+    /// isn't written as a fifth byte.
+    @Test func variableByteIntegersAreAtMostFourBytes() throws {
+        #expect(try fieldBytes { writer throws(BytesError) in
+            try writer.write(MQTTProperty.subscriptionIdentifier(268_435_455))
+        } == [0x0B, 0xFF, 0xFF, 0xFF, 0x7F])
+        #expect(throws: BytesError.invalidValue) {
+            _ = try fieldBytes { writer throws(BytesError) in try writer.write(MQTTProperty.subscriptionIdentifier(268_435_456)) }
+        }
+    }
 }
 
 // MARK: - README

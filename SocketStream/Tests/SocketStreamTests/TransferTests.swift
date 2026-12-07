@@ -83,4 +83,22 @@ import Testing
             #expect(check.packets == 20)
         }
     }
+
+    /// A packet larger than the receive buffer is an error as soon as its fixed header says so, not a wait for
+    /// bytes that can't arrive (the full buffer's next read would trap); one exactly the buffer's size is checked.
+    @Test func packetsLargerThanTheBufferAreRefused() throws {
+        let stream = Fixtures.stream(payloadSize: 32, count: 2)
+        let first = Fixtures.stream(payloadSize: 32, count: 1).count
+        // A buffer one byte short of the first packet, full of it.
+        var checker = PacketChecker(payloadSize: 32, maximumPacketSize: first - 1)
+        #expect(throws: TransferError.self) { _ = try checker.check(stream.span.bytes.extracting(0..<(first - 1))) }
+        #expect(checker.packets == 0)
+        // Only the fixed header arrived: already enough to refuse it.
+        var early = PacketChecker(payloadSize: 32, maximumPacketSize: first - 1)
+        #expect(throws: TransferError.self) { _ = try early.check(stream.span.bytes.extracting(0..<5)) }
+
+        var fits = PacketChecker(payloadSize: 32, maximumPacketSize: first)
+        #expect(try fits.check(stream.span.bytes.extracting(0..<first)) == first)
+        #expect(fits.packets == 1)
+    }
 }

@@ -8,9 +8,11 @@ A comparison of two Swift libraries for reading binary data on the same work:
 It is written for swift-binary-parsing's authors. It covers:
 
 - Where Bytes is faster, and why, from the generated code.
-- A patched copy of swift-binary-parsing that applies those reasons. It closes most of the gap, and in two rows passes
-  Bytes.
+- A patched copy of swift-binary-parsing that applies those reasons. It closes most of the gap, and ties Bytes on
+  the zip directory's fixed-size records and on building an array of integers.
 - A list of changes, ordered by what they buy.
+- What Bytes changed after the first version of this comparison: the patch had passed Bytes in two rows, and the
+  reasons were in Bytes (sub-spans that lost their constant length, and no in-place bulk read).
 
 Every number here is measured. The patch is `Patches/swift-binary-parsing-tuned.patch` (161 lines added, 34 removed, all
 in `Sources/BinaryParsing`), and it passes swift-binary-parsing's own 65 tests.
@@ -25,7 +27,8 @@ in `Sources/BinaryParsing`), and it passes swift-binary-parsing's own 65 tests.
 6. [Robustness findings](#robustness-findings)
 7. [Where swift-binary-parsing is as fast or faster](#where-swift-binary-parsing-is-as-fast-or-faster)
 8. [Recommendations, in order](#recommendations-in-order)
-9. [Reproducing](#reproducing)
+9. [What Bytes changed after the first comparison](#what-bytes-changed-after-the-first-comparison)
+10. [Reproducing](#reproducing)
 
 ## Setup
 
@@ -34,7 +37,7 @@ in `Sources/BinaryParsing`), and it passes swift-binary-parsing's own 65 tests.
 | Machine | Apple M3 Ultra (24 performance and 8 efficiency cores), 256 GB, macOS 27.2.1, idle (load under 4) |
 | Compiler | Swift 6.4.4 (Xcode 27.3, 27C5035i), `-c release`, the packages' default settings |
 | swift-binary-parsing | `main` at [`b98530d`](https://github.com/apple/swift-binary-parsing/commit/b98530d677cbc5e55fa07362e10ead062adc2ab0) (2026-11-19), and the 0.0.4 tag for comparison |
-| Bytes | this repository at `3426f29` (2026-12-05) |
+| Bytes | this repository at `3426f29` (2026-12-05) with the changes [below](#what-bytes-changed-after-the-first-comparison) (2026-12-06) |
 | Harness | [package-benchmark](https://github.com/ordo-one/package-benchmark) 1.40: median wall-clock time, retired instructions, mallocs; 100 iterations or one second per benchmark, 3 warm-up iterations |
 
 Each comparison runs the same work, and tests check that both sides produce identical output (`swift test`, 18 tests).
@@ -62,55 +65,64 @@ The work comes in two kinds:
 
 ### Same work, only the library differs
 
-Times and instructions from one run (`bpc-1206-main`). "×" is swift-binary-parsing's value over Bytes': above 1, Bytes
-is faster. The "patched" columns come from the run against the patched copy of `main` (`bpc-1206-tuned3`), each against
-Bytes' row in that same run.
+Times and instructions from one run (`bpc-1206-final`). "×" is swift-binary-parsing's value over Bytes': above 1,
+Bytes is faster. The "patched" columns come from the run against the patched copy of `main` (`bpc-1206-final-tuned`),
+each against Bytes' row in that same run.
 
 | Workload | Bytes | `ParserSpan` (main) | × time | × instr. | Patched `ParserSpan` | × time | × instr. |
 |---|---|---|---:|---:|---|---:|---:|
-| Zip directory, field by field | 9.9 µs, 285 K | 17 µs, 420 K | **1.72** | 1.47 | 9.7 µs, 275 K | 0.97 | 0.96 |
-| Zip directory, each 46-byte header as a sub-cursor | 7.4 µs, 199 K | 13 µs, 318 K | **1.75** | 1.60 | 6.8 µs, 147 K | 0.92 | 0.74 |
-| Zip directory, header checked once (Bytes `@BinaryRecord`; `ParserSpan` `_checkCount` + `_unchecked:`) | 7.4 µs, 200 K | 15 µs, 300 K | **2.02** | 1.50 | 6.3 µs, 155 K | 0.85 | 0.78 |
+| Zip directory, field by field | 8.6 µs, 263 K | 17 µs, 419 K | **1.97** | 1.59 | 9.5 µs, 275 K | 1.08 | 1.05 |
+| Zip directory, each 46-byte header as a sub-cursor | 6.4 µs, 143 K | 12 µs, 317 K | **1.87** | 2.21 | 6.9 µs, 147 K | 1.00 | 1.03 |
+| Zip directory, header checked once (Bytes `@BinaryRecord`; `ParserSpan` `_checkCount` + `_unchecked:`) | 6.9 µs, 143 K | 15 µs, 299 K | **2.18** | 2.09 | 6.3 µs, 155 K | 0.96 | 1.08 |
 | `UInt32` big-endian, summed per value | 10 µs, 198 K | 10 µs, 198 K | 1.00 | 1.00 | 10 µs, 198 K | 1.00 | 1.00 |
-| `UInt32` big-endian into an array (Bytes `forEach`; `Array(parsing:count:)`) | 76 µs, 2,365 K | 359 µs, 2,759 K | **4.72** | 1.17 | 14 µs, 140 K | **0.19** | 0.06 |
-| 24-bit big-endian, per value (`Byte3`; `byteCount: 3`) | 56 µs, 1,427 K | 159 µs, 4,461 K | **2.84** | 3.13 | 96 µs, 2,886 K | 1.75 | 2.02 |
-| MQTT PUBLISH stream | 165 µs, 2,978 K | 253 µs, 4,078 K | **1.53** | 1.37 | 174 µs, 3,193 K | 1.10 | 1.07 |
-| LZ4 `swift-help` (10.6 MB out), same algorithm | 3,838 µs, 49 M | 3,883 µs, 55 M | 1.01 | 1.12 | 3,838 µs, 53 M | 1.03 | 1.08 |
-| LZ4 `tricolor.qoi` (22 KB out), same algorithm | 8.4 µs, 162 K | 8.4 µs, 184 K | 1.00 | 1.14 | 8.1 µs, 177 K | 1.07 | 1.09 |
-| QOI `antelope.qoi` (1833×1222), same algorithm | 8,086 µs, 129 M | 7,639 µs, 130 M | 0.94 | 1.01 | 7,537 µs, 130 M | 0.97 | 1.01 |
-| QOI `tricolor.qoi` (600×600, 98.5% runs), same algorithm | 189 µs, 4,567 K | 179 µs, 4,571 K | 0.95 | 1.00 | 175 µs, 4,571 K | 1.00 | 1.00 |
+| `UInt32` big-endian into an array (Bytes `read(_:_:count:)`; `Array(parsing:count:)`) | 14 µs, 127 K | 348 µs, 2,757 K | **25** | 22 | 14 µs, 140 K | 1.00 | 1.10 |
+| The same, Bytes appending in `forEach` (for comparison) | 75 µs, 2,363 K | 348 µs, 2,757 K | **4.6** | 1.17 | 14 µs, 140 K | 0.18 | 0.06 |
+| 24-bit big-endian, per value (`Byte3`; `byteCount: 3`) | 56 µs, 1,427 K | 172 µs, 4,458 K | **3.07** | 3.12 | 95 µs, 2,885 K | 1.73 | 2.02 |
+| MQTT PUBLISH stream | 151 µs, 2,900 K | 246 µs, 4,076 K | **1.63** | 1.41 | 175 µs, 3,193 K | 1.14 | 1.10 |
+| LZ4 `swift-help` (10.6 MB out), same algorithm | 3,543 µs, 45 M | 3,805 µs, 55 M | 1.07 | 1.22 | 3,742 µs, 53 M | 1.07 | 1.18 |
+| LZ4 `tricolor.qoi` (22 KB out), same algorithm | 6.8 µs, 147 K | 7.8 µs, 184 K | 1.14 | 1.25 | 7.8 µs, 177 K | 1.17 | 1.20 |
+| QOI `antelope.qoi` (1833×1222), same algorithm | 7,889 µs, 129 M | 7,574 µs, 130 M | 0.96 | 1.01 | 7,500 µs, 130 M | 0.95 | 1.01 |
+| QOI `tricolor.qoi` (600×600, 98.5% runs), same algorithm | 174 µs, 4,567 K | 175 µs, 4,571 K | 1.01 | 1.00 | 174 µs, 4,571 K | 1.00 | 1.00 |
 
 No row allocates differently on the two sides: zero mallocs in the integer, zip, and MQTT rows, one or two (the
 output) in the rest.
 
 ### swift-binary-parsing's examples as published, against their Bytes ports
 
+Same runs. The ELF ports' rows come from a run of the ELF rows alone (`bpc-1206-final-elf`), after the port went back
+to appending in a loop (see [What Bytes changed](#what-bytes-changed-after-the-first-comparison)); the example's
+numbers in that run are within 1% of the full run's.
+
 | Example, input | Bytes port | Example (main) | × time | × instr. | Example on the patch | × time | × instr. |
 |---|---|---|---:|---:|---|---:|---:|
-| ELF `helloworld` (352 B, 32-bit) | 0.83 µs, 4,983 | 1.04 µs, 8,631 | 1.25 | 1.73 | 0.96 µs, 7,647 | 1.21 | 1.53 |
-| ELF `swift-help` (10.6 MB, 64-bit: 9 program headers, 56 sections) | 1.0 µs, 9,463 | 2.2 µs, 29 K | **2.21** | 3.06 | 1.4 µs, 20 K | 1.50 | 2.11 |
-| ELF `swift-help`, all 56 section names | 1.7 µs, 23 K | 2.6 µs, 37 K | **1.51** | 1.61 | 2.1 µs, 32 K | 1.24 | 1.39 |
-| PNG `tiny.png` (10 KB, 7 chunks) | 1.5 µs, 18 K | 1.9 µs, 27 K | 1.24 | 1.50 | 1.9 µs, 27 K | 1.28 | 1.50 |
-| PNG `tricolor.png` (31 KB) | 1.9 µs, 24 K | 2.3 µs, 33 K | 1.22 | 1.38 | 2.4 µs, 32 K | 1.24 | 1.33 |
-| PNG `antelope.png` (4.6 MB, 281 IDAT chunks copied) | 80 µs, 1,386 K | 82 µs, 1,411 K | 1.03 | 1.02 | 86 µs, 1,405 K | 1.08 | 1.02 |
-| PCAPNG `sample.pcap` (224 B) | 1.3 µs, 13 K | 1.3 µs, 16 K | 1.07 | 1.23 | 1.3 µs, 16 K | 0.97 | 1.23 |
-| PCAPNG, 1,000 packets (746 KB, synthetic) | 195 µs, 4,131 K | 255 µs, 4,874 K | **1.31** | 1.18 | 226 µs, 4,559 K | 1.10 | 1.10 |
-| BPList `sample.plist` (1 KB, 71 objects) | 5.2 µs, 95 K | 6.4 µs, 115 K | 1.24 | 1.21 | 6.0 µs, 106 K | 1.18 | 1.12 |
-| BPList, 1,000 records (152 KB, 8,990 objects) | 1,347 µs, 25 M | 1,709 µs, 30 M | **1.27** | 1.20 | 1,446 µs, 27 M | 1.10 | 1.08 |
-| QOI `antelope.qoi` | 7,705 µs, 111 M | 36,000 µs, 762 M | **4.7** | 6.9 | unchanged | | |
-| QOI `tricolor.qoi` | 73 µs, 1,319 K | 4,436 µs, 104 M | **61** | 79 | unchanged | | |
-| LZ4 `swift-help.lz4` | 2,593 µs, 46 M, 2 mallocs | 178,000 µs, 3,112 M, 706 K mallocs | **69** | 68 | unchanged | | |
-| LZ4 `tricolor.qoi.lz4` | 7.7 µs, 153 K, 2 mallocs | 381 µs, 7,127 K, 2,397 mallocs | **50** | 47 | unchanged | | |
+| ELF `helloworld` (352 B, 32-bit) | 0.92 µs, 4,877 | 1.0 µs, 8,600 | 1.09 | 1.76 | 0.96 µs, 7,714 | 1.05 | 1.58 |
+| ELF `swift-help` (10.6 MB, 64-bit: 9 program headers, 56 sections) | 0.92 µs, 9,013 | 2.0 µs, 29 K | **2.23** | 3.17 | 1.4 µs, 20 K | 1.55 | 2.17 |
+| ELF `swift-help`, all 56 section names | 1.7 µs, 23 K | 2.5 µs, 37 K | **1.48** | 1.66 | 2.1 µs, 32 K | 1.27 | 1.40 |
+| PNG `tiny.png` (10 KB, 7 chunks) | 1.5 µs, 18 K | 2.0 µs, 27 K | 1.40 | 1.50 | 2.0 µs, 27 K | 1.26 | 1.48 |
+| PNG `tricolor.png` (31 KB) | 1.9 µs, 24 K | 2.3 µs, 33 K | 1.22 | 1.37 | 2.6 µs, 32 K | 1.29 | 1.37 |
+| PNG `antelope.png` (4.6 MB, 281 IDAT chunks copied) | 80 µs, 1,382 K | 84 µs, 1,411 K | 1.05 | 1.02 | 81 µs, 1,405 K | 0.89 | 1.02 |
+| PCAPNG `sample.pcap` (224 B) | 1.2 µs, 13 K | 1.3 µs, 16 K | 1.10 | 1.20 | 1.4 µs, 16 K | 1.13 | 1.20 |
+| PCAPNG, 1,000 packets (746 KB, synthetic) | 195 µs, 4,090 K | 238 µs, 4,870 K | **1.22** | 1.19 | 219 µs, 4,563 K | 1.12 | 1.11 |
+| BPList `sample.plist` (1 KB, 71 objects) | 4.5 µs, 80 K, 25 mallocs | 6.4 µs, 112 K, 35 mallocs | **1.40** | 1.40 | 5.8 µs, 104 K | 1.31 | 1.32 |
+| BPList, 1,000 records (152 KB, 8,990 objects) | 1,199 µs, 22 M, 6,963 mallocs | 1,611 µs, 30 M, 8,985 mallocs | **1.34** | 1.36 | 1,433 µs, 27 M | 1.20 | 1.23 |
+| QOI `antelope.qoi` | 7,254 µs, 111 M | 36,000 µs, 761 M | **5.0** | 6.9 | unchanged | | |
+| QOI `tricolor.qoi` | 67 µs, 1,319 K | 4,370 µs, 104 M | **65** | 79 | unchanged | | |
+| LZ4 `swift-help.lz4` | 2,517 µs, 47 M, 2 mallocs | 169,000 µs, 3,110 M, 706 K mallocs | **67** | 66 | unchanged | | |
+| LZ4 `tricolor.qoi.lz4` | 6.8 µs, 156 K, 2 mallocs | 371 µs, 7,131 K, 2,397 mallocs | **55** | 46 | unchanged | | |
 
-The QOI and LZ4 examples lose almost all of their time outside the library, in how they build their output (see
-[below](#where-the-examples-lose-time-outside-the-library)). The "same algorithm" rows in the first table are the
-library comparison for those two.
+- The QOI and LZ4 examples lose almost all of their time outside the library, in how they build their output (see
+  [below](#where-the-examples-lose-time-outside-the-library)). The "same algorithm" rows in the first table are the
+  library comparison for those two.
+- The BPList port now reserves its offset table and each array's elements exactly (`readArray`), where the example
+  appends to an empty array: 22–29% fewer mallocs, part of the port's lead in those rows.
+- PNG `antelope.png`'s patched-run times differ by 11% for nearly identical instruction counts: noise in a
+  memory-bound row.
 
 ### In one paragraph
 
-Where the work is reading fields, Bytes is 1.5–2.8× faster than `ParserSpan` on `main` (4.7× building an array), and
-the example parsers are 1.2–2.2× slower than their Bytes ports. Almost none of that is in `ParserSpan`'s design. It comes from a handful of
-implementation details:
+Where the work is reading fields, Bytes is 1.6–3.1× faster than `ParserSpan` on `main` (25× building an array of
+integers), and the example parsers are 1.1–2.2× slower than their Bytes ports. Almost none of that is in
+`ParserSpan`'s design. It comes from a handful of implementation details:
 
 - calls that don't inline;
 - per-site throw paths;
@@ -118,8 +130,8 @@ implementation details:
 - two copies of every read for a run-time byte order;
 - a counted append loop.
 
-Fixing them in about 160 lines brings the zip directory level with Bytes or ahead of it, and `Array(parsing:count:)` to
-5× faster than Bytes. MQTT drops to within 10%, the examples to within 10–50%, and odd widths to 1.75×.
+Fixing them in about 160 lines brings the zip directory and `Array(parsing:count:)` level with Bytes (0.96–1.08× in
+time). MQTT drops to within 15%, the examples to within 5–55%, and odd widths to 1.7×.
 
 ## What upstream's #74 changed
 
@@ -205,12 +217,16 @@ brk   #0x1
 
 | Row | main | patched |
 |---|---|---|
-| Zip directory, sub-cursors | 318 K, 13 µs | **147 K, 6.8 µs** (Bytes 199 K, 7.4 µs) |
-| Zip directory, field by field | 420 K, 17 µs | 275 K, 9.7 µs (Bytes 285 K) |
-| Zip directory, checked once | 300 K, 15 µs | 155 K, 6.3 µs (Bytes 199 K) |
-| MQTT PUBLISH stream | 4,078 K, 253 µs | 3,193 K, 174 µs (Bytes 2,978 K, 165 µs) |
+| Zip directory, sub-cursors | 317 K, 12 µs | **147 K, 6.9 µs** (Bytes 143 K, 6.9 µs) |
+| Zip directory, field by field | 419 K, 17 µs | 275 K, 9.5 µs (Bytes 263 K, 8.8 µs) |
+| Zip directory, checked once | 299 K, 15 µs | 155 K, 6.3 µs (Bytes 143 K, 6.6 µs) |
+| MQTT PUBLISH stream | 4,076 K, 246 µs | 3,193 K, 175 µs (Bytes 2,900 K, 153 µs) |
 
-The patched sub-cursor zip parser runs fewer instructions than Bytes' own (147 K against 199 K). Why wasn't traced.
+In the first version of this comparison the patched sub-cursor parser ran fewer instructions than Bytes' own (147 K
+against 199 K). The cause was in Bytes: its sub-cursors were made with `RawSpan.extracting(unchecked:)`, which lost the
+section's constant length, so each field's check stayed. Building the sub-span from the base pointer fixed it (see
+[What Bytes changed](#what-bytes-changed-after-the-first-comparison)). The same applies to any library: a sub-span
+whose length the optimizer can't see as the constant it was made with keeps every check inside it.
 
 ### 2. Every throw site is its own path
 
@@ -236,7 +252,7 @@ The patched sub-cursor zip parser runs fewer instructions than Bytes' own (147 K
 location recovered from the cursor, as Bytes does. That's an API decision, so it isn't in the patch.
 
 The measured cost of the current design is the gap the patch leaves in the field-by-field rows (zip 275 K against
-Bytes' 285 K is now level, but the function is still 1.6× Bytes' size). Two alternatives were measured in earlier work
+Bytes' 263 K, and the function is still 1.6× Bytes' size). Two alternatives were measured in earlier work
 (`RESULTS.md`, 2026-11-09):
 
 - Wrapping each read to attach a location cost 15% when the closure wasn't inlined.
@@ -301,11 +317,11 @@ public init(parsing input: inout ParserSpan, endianness: Endianness) throws(Pars
 
 | Example | main | patched | Bytes |
 |---|---|---|---|
-| ELF `swift-help` | 29 K, 2.2 µs | 20 K, 1.4 µs | 9.5 K, 1.0 µs |
-| ELF `helloworld` | 8,631 | 7,647 | 4,983 |
-| PCAPNG, 1,000 packets | 4,874 K, 255 µs | 4,559 K, 226 µs | 4,131 K, 195 µs |
+| ELF `swift-help` | 29 K, 2.0 µs | 20 K, 1.4 µs | 9.0 K, 0.92 µs |
+| ELF `helloworld` | 8,600 | 7,714 | 4,877 |
+| PCAPNG, 1,000 packets | 4,870 K, 238 µs | 4,563 K, 219 µs | 4,090 K, 195 µs |
 
-What remains (2.1× for ELF `swift-help`) is per-field checks where Bytes has one per header. The examples' header
+What remains (2.2× for ELF `swift-help`) is per-field checks where Bytes has one per header. The examples' header
 initializers (`ProgramHeader.init(parsing:class:endian:)`, 233 instructions; `SectionHeader…`, 277) are separate
 calls, and each field is still checked. An API that takes the byte order as a type would let a whole header compile to
 one check:
@@ -355,8 +371,8 @@ The signed form sign-extends with one shift pair.
 
 | Row | main | patched | Bytes |
 |---|---|---|---|
-| 24-bit, per value | 4,461 K, 159 µs | 2,886 K, 96 µs | 1,427 K, 56 µs |
-| BPList, 1,000 records | 30 M, 1,709 µs | 27 M, 1,446 µs | 25 M, 1,347 µs |
+| 24-bit, per value | 4,458 K, 172 µs | 2,885 K, 95 µs | 1,427 K, 56 µs |
+| BPList, 1,000 records | 30 M, 1,611 µs | 27 M, 1,433 µs | 22 M, 1,199 µs |
 
 The patched loop is still scalar (24 instructions), because it chooses between the two load positions at run time.
 Bytes' constant-width form has no branch:
@@ -408,9 +424,22 @@ append loop with a throwing read inside. Bytes' `forEach` loop keeps the count i
 
 | Row | main | patched | Bytes |
 |---|---|---|---|
-| `UInt32` into an array | 2,759 K, 359 µs | **140 K, 14 µs** | 2,365 K, 76 µs |
+| `UInt32` into an array | 2,757 K, 348 µs | **140 K, 14 µs** | 2,363 K, 75 µs (`forEach` and append); **127 K, 14 µs** (`read(_:_:count:)`) |
 
-This is the one place where the patched library is far ahead of Bytes, and Bytes should copy it.
+In the first version of this comparison this was the one place where the patched library was far ahead of Bytes.
+Bytes copied it, without `unsafe` in the library:
+
+- `read(Byte4.self, .bigEndian, count: n)` checks `n` against the bytes left, then fills the array with
+  `append(addingCapacity:)`, whose `OutputSpan` the existing bulk read `read(_:_:into:)` writes: 127 K, 14 µs.
+  `append(addingCapacity:)` reserves exactly, so a separate `reserveCapacity` first only added work (20% for 8 values).
+- `readArray(count:minimumElementByteCount:_:)` does the same for any element, read by a closure. It checks `count`
+  against `remainingByteCount / minimumElementByteCount` before reserving anything (the hostile-count rule below).
+  From 256 elements it writes in place; below that it reserves and appends. In place for every count cost the ELF
+  port's 9 and 56 headers 20% in time, as it did the patch's untyped form: `Array(capacity:)` and
+  `append(addingCapacity:)` aren't inlined, so their closure, and the element closure inside it, are indirect calls.
+
+The same lesson for `Array(parsing:count:)`: write in place where the per-element closure is inlined, and append
+(with the count checked first) for short tables.
 
 ### 6. The NUL scan is a byte loop
 
@@ -427,7 +456,7 @@ byte per iteration.
 
 | Row | main | patched | Bytes |
 |---|---|---|---|
-| ELF `swift-help`, 56 section names | 37 K, 2.6 µs | 32 K, 2.1 µs | 23 K, 1.7 µs |
+| ELF `swift-help`, 56 section names | 37 K, 2.5 µs | 32 K, 2.1 µs | 23 K, 1.7 µs |
 
 Most of what remains is the example's own per-call work: a `Data.withParserSpan` per name, and two seeks. The names are short (5–25
 bytes), so the scan is a small part of the row.
@@ -455,10 +484,11 @@ struct CentralDirectoryHeader {
 let header = try reader.read(CentralDirectoryHeader.self)   // one check, no `unsafe` in user code
 ```
 
-- **On `main`, hand-written isn't enough.** The checked-once `ParserSpan` parser runs 300 K instructions, barely fewer
-  than the sub-cursor version's 318 K, because the slices around the header are still calls (see
+- **On `main`, hand-written isn't enough.** The checked-once `ParserSpan` parser runs 299 K instructions, barely fewer
+  than the sub-cursor version's 317 K, because the slices around the header are still calls (see
   [1](#1-slicespanbytecount-and-its-relatives-arent-inlined)).
-- **With the patch,** it is the fastest row in this comparison: 155 K, 6.3 µs, against Bytes' 199 K, 7.3 µs.
+- **With the patch,** it ties Bytes' macro records: 155 K, 6.3 µs, against Bytes' 143 K, 6.6 µs. (In the first version
+  it was the fastest row, against Bytes' 199 K, before Bytes' sub-span fix.)
 
 A public, safe macro (or a record type) would give every user that result without `unsafe`.
 
@@ -523,12 +553,13 @@ The same applies wherever a count from the input sizes an allocation before the 
 - **Standard-width integers:** identical. One check and one load per value; both loops vectorize (198 K instructions,
   10 µs, either library).
 - **The decoders' "same algorithm" ports:**
-  - QOI ties: within 1% in instructions, and `ParserSpan` is 5–6% faster in time on both images in this run.
-  - LZ4 is within 1% in time; `ParserSpan` runs 8–14% more instructions.
+  - QOI ties: within 1% in instructions, and within 4% in time (`ParserSpan` ahead on `antelope.qoi`).
+  - LZ4: Bytes is 7–14% faster in time; `ParserSpan` runs 22–25% more instructions.
   - The work is the decoding, not the reads.
-- **Patched, on the fixed-size zip records:** `ParserSpan` beats Bytes by 8–15% in time and 22–26% in instructions.
-- **Patched, on arrays of integers:** 5× faster than Bytes' `forEach`-and-append. Bytes has no in-place bulk read, and
-  should get one.
+- **Patched, on the fixed-size zip records:** a tie (0.96–1.00× in time); Bytes runs 3–8% fewer instructions. In the
+  first version the patch was 8–15% faster than Bytes here.
+- **Patched, on arrays of integers:** a tie with Bytes' `read(_:_:count:)` (14 µs each; Bytes 127 K instructions,
+  `ParserSpan` 140 K). In the first version Bytes had only `forEach` and append, 5× slower.
 - **What Bytes took from swift-binary-parsing earlier** (`RESULTS.md`):
   - `atomically { }`;
   - throwing instead of trapping when an untrusted value doesn't fit an `Int`;
@@ -554,6 +585,56 @@ that run its code; where two changes share rows, both are named. The first seven
 | 11 | A throw-site design that merges: a location recovered from the cursor (a throwing parse consumes nothing), or a smaller error | API | code size and register pressure in every parser; earlier measurements put a located wrapper at 1.3–15% |
 | 12 | The examples: `OutputRawSpan`/`OutputSpan` for output, `InlineArray` for small tables, no `Set` for a handful of flags | examples | QOI 4.7–61×, LZ4 50–69× |
 
+## What Bytes changed after the first comparison
+
+The first version of this document found two rows where the patched library passed Bytes, and both causes were in
+Bytes. This round fixed them, then an adversarial review of Bytes' primitives and macros found robustness bugs, also
+fixed. Bytes' rows, `bpc-1206-main` (before) → `bpc-1206-final` (after), same machine:
+
+| Row | Before | After | Change |
+|---|---|---|---:|
+| Zip directory, sub-cursors | 199 K, 7.4 µs | 143 K, 6.4 µs | −28% instructions |
+| Zip directory, macro records | 200 K, 7.4 µs | 143 K, 6.9 µs | −28% |
+| Zip directory, field by field | 285 K, 9.9 µs | 263 K, 8.6 µs | −7.7% |
+| `UInt32` into an array | 2,365 K, 76 µs (`forEach`, append) | 127 K, 14 µs (`read(_:_:count:)`) | **5.4× faster** |
+| MQTT PUBLISH stream | 2,978 K, 165 µs | 2,900 K, 151 µs | −2.6% |
+| BPList `sample.plist` | 95 K, 5.2 µs, 35 mallocs | 80 K, 4.5 µs, 25 mallocs | −16% |
+| BPList, 1,000 records | 25 M, 1,347 µs, 8,985 mallocs | 22 M, 1,199 µs, 6,963 mallocs | −11% |
+| LZ4, exact literal copies (`read(byteCount:)` per literal), `swift-help` / `tricolor` | 49 M / 162 K | 45 M / 147 K | −8 to −9% |
+| LZ4, overrun literal copies, `swift-help` / `tricolor` | 46.0 M / 153 K | 46.7 M / 155 K | +1.5% (time −3%; not traced) |
+| ELF `swift-help` / `helloworld` | 9,463 / 4,983 | 9,013 / 4,877 | −4.8% / −2.1% |
+
+**Sub-spans from the base pointer.** `RawSpan.extracting(unchecked:)` computes the new count as `upper − lower` with an
+overflow check, behind the range's own `lower <= upper` precondition. After it, LLVM no longer knew a 46-byte section
+was 46 bytes, and every field read from it kept its check. Bytes' sections, `read(byteCount:)`, and the record reads now
+build the sub-span from the base pointer and the offset the caller has already checked, with the parent's lifetime
+(`_overrideLifetime(_:copying:)`). Prefixed-section rows in Bytes' own benchmarks dropped 24–25%, fixed-size records
+28%.
+
+**Bulk reads into arrays.** `read(_:_:count:)` and `readArray(count:minimumElementByteCount:_:)` (see
+[5](#5-arrayparsingcount-reloads-the-arrays-count-every-element)). The ELF port tried `readArray` and went back to a
+`reserveCapacity` and `append` loop: below 256 elements `readArray` appends too, but its element closure is called
+from both of its paths and isn't inlined, which cost 56 headers 12% (10,131 against 9,013 instructions). The BPList
+port keeps it: its elements are whole object reads, and its offset table runs to 8,990 entries.
+
+**From the adversarial review** (a separate reviewer given the code, not the conclusions; each fix has a test):
+
+- `nextSpan(maxCount:)` with a negative `maxCount` moved the cursor backwards, before the span, and the unchecked
+  loads after it read there. Now clamped at 0, once per chunk. (Clamping in the inner loop instead cost `for`-`in` over
+  3-, 5-, 6-, and 7-byte values 9% more instructions.)
+- A `@BinaryRecord`'s `write(to:)` left a partial record behind when a later field threw: it now checks capacity once
+  and rewinds on any throw. A `@BitFields` type's `init(parsing:)` consumed its bytes when its own validation threw:
+  it now rewinds. Bytes' contract is that a throwing read or write consumes nothing (the same contract
+  [2](#2-every-throw-site-is-its-own-path) relies on to recover a location).
+- A `@BitFields` integer field wider than its type (say, 9 bits in a `UInt8`) truncated silently. It is now a compile-time
+  error naming the field and the width.
+- The `BitField<Int>` setter's range check was an `assert`, so release builds wrote out-of-range values into the
+  neighboring fields; it is a `precondition` now.
+
+Rejected: removing the branch on a nil base address per sub-span (one well-predicted branch); preconditions on
+byte alignment (a documented contract, already checked); a separate fixed-size overload of `readArray` (the
+`minimumElementByteCount` check covers its purpose).
+
 ## Reproducing
 
 ```sh
@@ -567,5 +648,7 @@ BINARY_PARSING=/absolute/path/swift-binary-parsing swift package --disable-sandb
 ../Tools/bench-table . --metric 'Instructions|wall|Malloc' NAME-004 NAME NAME-patched
 ```
 
-Baselines: `bpc-1206-v004`, `bpc-1206-main`, and `bpc-1206-tuned3`, in `.benchmarkBaselines/ComparisonBenchmarks/`.
+Baselines, in `.benchmarkBaselines/ComparisonBenchmarks/`: `bpc-1206-final` and `bpc-1206-final-tuned` (this version;
+`bpc-1206-final-elf` for the ELF port's rows), and `bpc-1206-v004`, `bpc-1206-main`, and `bpc-1206-tuned3` (the
+first version, Bytes before its changes).
 The history behind this document, with earlier analyses and runs on an M1 Max, is in `RESULTS.md`.
