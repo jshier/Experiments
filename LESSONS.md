@@ -21,7 +21,11 @@ Where to look:
   requirements that aren't devirtualized, restoring a replaced cursor: "The parsing plan's phase A…"; when a library
   helper loses to a client's loop, a variable `SIMD16` index, a resilient Foundation type stored on a hot path:
   "The parsing plan's phase B…"; a branchless path beating a loop on varying lengths, what an inline fast path costs
-  the paths before it, bounds for a read at an offset: "Bytes API additions…".
+  the paths before it, bounds for a read at an offset: "Bytes API additions…"; an OR-accumulate scan's latency chain,
+  testing each pass, redundant overlap only for cheap tests, a branch around an inlined long-input loop: "ASCII
+  validation: one accumulator is a latency chain"; the standard library's byte-at-a-time UTF-8 path, gating SIMD
+  lookups on `isLookupVectorized`, previous bytes as unaligned loads: "UTF-8 validation: the standard library's slow
+  path…"; what `@once`/`@callable(once)` closures cost or save, and what still specializes: "Called-once closures…".
 - Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization"; a borrow
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
@@ -2349,3 +2353,110 @@ of the old one kept in its tests (cuts at every byte, mutations, walkers at many
   generated `hasMagic`) had one client with three static calls; it would have meant the macro's conformance lists,
   snapshot re-records, and a witness nothing dispatches through. A clamped `RawSpan.bytes(from:)` served the same
   calls and the non-record `hasMagic`s too.
+
+## ASCII validation: one accumulator is a latency chain (2026-12-07)
+
+Numbers in `Bytes/Benchmarks/RESULTS.md` (same date). Prompted by an article on ASCII validation in Dart
+(modulovalue.com, "ASCII Validation from 2.5 to 114 GB/s with SIMD").
+
+- **An OR-accumulate scan with one accumulator runs at one vector OR's latency, not its throughput.**
+  `containsByte(where:)`'s loop is 5 instructions per 16 bytes (`ldr q`, `orr.16b`, add, compare, branch). Each
+  `orr` waits on the last, so the loop runs at 16 bytes per 2 cycles, about 32 GB/s at any size. The standard library's
+  `UTF8Span(validating:)` executes about as many instructions (298 K against 329 K for 64 KB × 16) at 3.5× the
+  speed. Unrolling 8 blocks into the same accumulator only doubled the speed: LLVM kept most of the chain. Four
+  independent accumulators over 64 bytes per iteration (two `ldp q`, 11 instructions) ran at 127–135 GB/s in L1
+  and L2. The Dart article found that a tree of ORs and a chain of them performed the same; that doesn't carry
+  over here, because its loop had other limits.
+- **What else the article did, Bytes already had**: unchecked loads in the loop, overlapping loads for the tail
+  instead of a byte loop (Dart can't load unaligned vectors), constants that aren't lazy globals.
+- **Accumulate-then-test reads the whole input**: with a 0xFF at 1 KB of 64 KB, `containsByte` took 36 µs for 16
+  scans. The standard library stops at the byte, and took 5.9 µs, mostly in its failure path.
+- **Test each pass instead of accumulating.** A 128-byte pass whose eight blocks are ORed as a tree and tested
+  (`cbnz`) has no chain to the next pass. It ran at 160–165 GB/s in L1, stops within 128 bytes of a match, and the
+  test cost nothing measurable. ORing the same trees into one accumulator ran at 45–49 GB/s: LLVM reassociated
+  the tree into the chain. (Now `containsByte(where:)`'s passes and `RawSpan.isASCII`.)
+- **Keep the loop's offset free of anything but an add.** Folding the last pass into the loop with
+  `offset = min(offset + 128, count - 128)` made the address of every load wait on a compare and a select:
+  92–103 GB/s against 163. Peel the last pass instead.
+- **Redundant overlapping work is free only for cheap tests.** Covering the last 1–128 bytes with two 64-byte
+  strides, some bytes tested twice, made `isASCII` faster everywhere. The same ending in `containsByte(where:)` made
+  HTTP's token-set test (two `tbl` per block) 59–75% slower at 64–129 bytes, because heavier tests are bound by
+  the vector pipes, not by the chain. A generic scan over caller-supplied tests should never test more blocks than
+  the simple loop; a dedicated entry point for a known-cheap test can. An adversarial review found this, with a
+  timing harness over the clients' real tests; the benchmarks' rows used only cheap ones.
+- **An inlined loop for long inputs can cost short inputs a taken branch.** LLVM placed the pass loop inline, so
+  spans of 16–128 bytes jumped around it: a cycle, 10–20% at 32–96 bytes, for every test. `if unlikely(count >
+  128) { repeat … while … }` (Bytes' `unlikely`) moved the loop aside, so the short path falls through and pays
+  only the compare. Check the entry with `objdump` (the first few instructions) after adding a size class.
+
+## UTF-8 validation: the standard library's slow path, and SIMD that needs its instruction (2026-12-07)
+
+- **The standard library's `UTF8Span(validating:)` validates a byte at a time once any byte isn't ASCII**, from byte
+  0: it tests the whole input for ASCII first (32 bytes per test), and on failure starts over in a scalar state
+  machine. One accent at the end of 64 KB: 3.9 GB/s against 110 for pure ASCII. Read the standard library's source
+  (`StringUTF8Validation.swift`) before assuming its paths are vectorized.
+- **Keiser and Lemire's lookups need single-instruction table lookups to pay.** With NEON `tbl`, 16 GB/s on
+  three-byte text against the standard library's 2. With `ByteLanes.lookup`'s lane-at-a-time fallback (the portable
+  builds), the same code tied the byte loop (0.96–1.24× its time). Gate a lookup-heavy kernel on
+  `ByteLanes.isLookupVectorized` and keep the scalar code as the fallback, here applied only after the ASCII prefix.
+- **The bytes before each lane can be unaligned loads** at `offset - 1`, `- 2`, `- 3` rather than `ext`s across two
+  registers: they go to the load pipes, not the vector ones, and no state crosses iterations. The first block's
+  bytes before the span come from a 32-byte local (16 zeros, then the block); inputs under 32 bytes, from a
+  zero-padded 64-byte local, whose zeros also end an unfinished last sequence as an error.
+- **An inline scan that reports where it stopped** (`_asciiPrefixBound`, a multiple of 128 bytes) lets an
+  out-of-line kernel start there, rather than a `Bool` scan followed by a second pass over the prefix.
+
+## Called-once closures (SE-0571, `@once` and `@callable(once)`) on the main snapshot (2026-12-07)
+
+Probed with `main-2026-12-01` (`Tools/toolchains.json`; `-enable-experimental-feature OnceFunctions`; release/6.5
+doesn't have the feature). Probes and numbers in `~/Scratch/once-functions.noindex`.
+
+- **Where the closure is inlined or specialized, `@once` changes nothing**: an inlined `with…` scope over a span still
+  vectorizes (`udot`), the closure specializer still makes `Tf1c_n`/`Tf1E_n` copies of non-inlined callees (escaping,
+  non-escaping, async), typed throws are unchanged, and LLVM merges every `@once` function into its ordinary twin.
+  Bytes' closure-taking API is all inlinable, so adopting `@once` there would change no code it generates.
+- **Across a module boundary the conventions differ.** `@once` and `@callable(once)` closures are `@callee_owned`:
+  the callee consumes the context, so the caller doesn't release it. But an `@once` context is always a box of its own
+  whose destructor traps (how a dropped `@once` closure is caught); it never uses a single captured reference as the
+  context, as ordinary and `@callable(once)` closures do. Per call to an opaque function:
+
+  | Closure | Against the ordinary closure |
+  |---|---|
+  | escaping `@once`, one class capture | a heap box: +310 instructions, +11.5 ns (2.6×) |
+  | non-escaping `@once`, one class capture | a stack object: +34 instructions, about +1 ns |
+  | escaping `@once`, two captures (both box) | −66 instructions, −4.5 ns (16% faster): no release at the caller |
+  | escaping `@callable(once)`, one capture | the same |
+  | `@callable(once)` callback slot, set then fired | −16 instructions: no retain in `set`, no release after |
+
+  So `@once` on a non-inlinable API is a cost for one-reference captures and a gain for larger ones;
+  `@callable(once)` is never worse.
+- **Captures are moved only when noncopyable.** A copyable capture (a class reference) passed to a `consuming`
+  parameter is still borrowed from the context and retained; a noncopyable capture is passed `@owned`.
+- **What doesn't work yet:** `Optional<@callable(once) …>.take()` (SE-0571's own `Completion` example) and `swap` are
+  rejected: SILGen copies the function to reabstract it for `Optional`'s generic `inout` method
+  (`~/Scratch/swift-bugs/` report 30). Wrap the function in a noncopyable struct and take that. `Optional<@once …>`
+  can't be formed (not `Deinitable`). The snapshot's `Task`, `TaskGroup.addTask`, and continuations haven't adopted
+  `@once`, so `[sending x]` in them is an error and `withPriority`'s `nonisolated(unsafe)` hand-off stays.
+- **The always-boxed context buys a free `withoutActuallyDeiniting`; the alternative was prototyped** (a compiler patch
+  on `main` behind environment switches, the measurements, and a discussion draft in
+  `~/Scratch/once-functions.noindex/context-tradeoff/`). Letting an `@once` closure adopt a single class capture as
+  its context (trapping where the value is destroyed instead) makes the escaping one-capture case cost what an
+  ordinary closure does (446 → 134 instructions, 0.38 → 0.14 s per 20 M), but conversion to `@callable(once)` then
+  has to wrap every value in a thunk with a trapping context: +320 instructions for captureless and multi-capture
+  closures, a wash for one capture. The hybrid works: a builtin compares the context's metadata destructor (address
+  point − 2 words; null, Embedded, and arm64e answer "wrap") with a trapping destructor the runtime exports, so boxes
+  from every module match (older deployment targets fall back to the per-module one and recognize only their own).
+  The free branch costs ~7 instructions and brings captureless and two-capture conversions back to the current
+  design's cost. Measure such runtime changes in-process (`proc_pid_rusage`'s `ri_instructions`):
+  `DYLD_LIBRARY_PATH` doesn't survive SIP-protected launchers like `/usr/bin/time`. Passing copyable captures
+  `@owned` to escaping consuming-call closures is independent of either design and removes the copy before a
+  `consuming` use (`@callable(once)`: 197 → 146 instructions, below the ordinary closure's 196).
+- **Building the compiler with such a change**: anything run on every capture during lowering sees interface types;
+  `SILType::isMoveOnly()` on one with type parameters asserts in `computeInvertibleConformances` (the stdlib's
+  `_getAtPartialKeyPath` hit it). Ask the contextual type, and test cheap closure conditions first.
+- **Two more upstream bugs** (`~/Scratch/swift-bugs/` 31, 32): reabstracting an `@isolated(any) @once` function, or
+  reading its `.isolation`, fails the move checker (fixed for reabstraction by treating `function_extract_isolation`
+  like `switch_enum` in borrow-to-destructure; patch in the report); and at `-O` a dropped `@once` closure doesn't trap
+  when the drop is inlined or a captureless closure is specialized into the callee that drops it. Refusing to delete
+  dead `@once` closures is not the fix: after an inlined call the leftover destroy isn't a drop, and called closures
+  then trap.

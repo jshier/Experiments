@@ -46,6 +46,53 @@ import Testing
         }
     }
 
+    /// `isASCII` at every length to 300 (its 64-byte strides, one or two at the end, after none, one, or two
+    /// passes) with a non-ASCII byte at every position, against a byte loop.
+    @Test func isASCIIAtEveryLengthAndPosition() {
+        var generator = SplitMix64(seed: 3)
+        let ascii = (0..<301).map { _ in UInt8(truncatingIfNeeded: generator.next()) & 0x7F }
+        for count in 0...300 {
+            let whole = ascii.span.bytes.extracting(0..<count).isASCII
+            #expect(whole, "\(count)")
+            for position in 0..<count {
+                var bytes = ascii
+                bytes[position] = 0x80 | UInt8(truncatingIfNeeded: generator.next())
+                let found = bytes.span.bytes.extracting(0..<count).isASCII
+                #expect(!found, "\(position) of \(count)")
+            }
+        }
+    }
+
+    /// `containsByte(where:)`'s 128-byte passes and `isASCII`'s: lengths around one, two, and several passes and
+    /// what they leave, a match at every position, spans starting at several offsets in a block, and matches just
+    /// outside the span (which an unchecked load past either end would find).
+    @Test(arguments: [64, 65, 127, 128, 129, 192, 193, 255, 256, 257, 300, 319, 320, 321, 383, 384, 385, 448, 511, 512,
+                      513, 1_000, 1_024])
+    func containsByteInLongSpans(count: Int) {
+        var generator = SplitMix64(seed: UInt64(count))
+        let ascii = (0..<count + 16).map { _ in UInt8(truncatingIfNeeded: generator.next()) & 0x7F }
+        let noLineFeed = Self.filler(count + 16, seed: UInt64(count) &+ 2_000, excluding: [0x0A])
+        for start in [1, 7, 15] {
+            var text = ascii, bytes = noLineFeed
+            (text[start - 1], text[start + count]) = (0xFF, 0x80)
+            (bytes[start - 1], bytes[start + count]) = (0x0A, 0x0A)
+            let none = text.span.bytes.extracting(start..<(start + count)).containsByte(where: \.nonASCII)
+            let noneFound = bytes.span.bytes.extracting(start..<(start + count)).containsByte { $0.matching(0x0A) }
+            let isASCII = text.span.bytes.extracting(start..<(start + count)).isASCII
+            #expect(!none && !noneFound && isASCII, "\(count) from \(start)")
+        }
+        for position in 0..<count {
+            var text = ascii
+            text[position &+ 1] = 0x80 | UInt8(truncatingIfNeeded: generator.next())
+            var bytes = noLineFeed
+            bytes[position &+ 1] = 0x0A
+            let nonASCII = text.span.bytes.extracting(1..<(1 + count)).containsByte(where: \.nonASCII)
+            let found = bytes.span.bytes.extracting(1..<(1 + count)).containsByte { $0.matching(0x0A) }
+            let isASCII = text.span.bytes.extracting(1..<(1 + count)).isASCII
+            #expect(nonASCII && found && !isASCII, "\(position) of \(count)")
+        }
+    }
+
     @Test(arguments: lengths)
     func bytesEqualAgreesWithAByteLoop(count: Int) {
         let a = Self.filler(count, seed: UInt64(count) &+ 1_000, excluding: [])

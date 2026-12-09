@@ -278,7 +278,13 @@ public extension GenericBytesReader {
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read(utf8ByteCount byteCount: Int) throws(BytesError) -> UTF8Span {
-        try read(utf8ByteCount: byteCount, excluding: { _ in .none })
+        let start = _byteOffset
+        let bytes = try read(byteCount: byteCount)
+        guard let text = UTF8Span(validating: bytes) else {
+            _byteOffset = start
+            throw .invalidValue
+        }
+        return text
     }
 
     /// Reads the next `byteCount` bytes as validated UTF-8 in which no byte matches `excluded`, viewing
@@ -323,7 +329,13 @@ public extension GenericBytesReader {
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(utf8PrefixedBy lengthType: L.Type, _ byteOrder: ByteOrder) throws(BytesError) -> UTF8Span {
-        try read(utf8PrefixedBy: L.self, byteOrder, excluding: { _ in .none })
+        let start = _byteOffset
+        let bytes = try read(bytesPrefixedBy: L.self, byteOrder)
+        guard let text = UTF8Span(validating: bytes) else {
+            _byteOffset = start
+            throw .invalidValue
+        }
+        return text
     }
 
     /// Reads UTF-8 whose byte count comes first, as a `L` in `byteOrder`, in which no byte matches
@@ -502,7 +514,7 @@ public extension GenericBytesReader {
     mutating func read(utf8PaddedTo width: Int, padding: UInt8 = 0) throws(BytesError) -> UTF8Span {
         let start = _byteOffset
         let bytes = try read(bytesPaddedTo: width, padding: padding)
-        guard let text = UTF8Span(validating: bytes, excluding: { _ in .none }) else {
+        guard let text = UTF8Span(validating: bytes) else {
             _byteOffset = start
             throw .invalidValue
         }

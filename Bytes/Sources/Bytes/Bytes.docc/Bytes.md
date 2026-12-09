@@ -80,11 +80,13 @@ Beyond the types below, `Bytes` extends the standard library (DocC can't link th
 `copyBytes(within:toByteOffset:)` on `MutableRawSpan` and `MutableSpan<UInt8>`; one value at an offset without a
 cursor, `read(_:_:at:)` (a byte group, or a record in a byte order) and `read(_:at:)` (a record), and `bytes(from:)`
 (empty past the end) on `RawSpan`; `hasPrefix`, `hasSuffix`,
-`bytesEqual`, `containsByte(where:)`, `firstByteOffset(where:)`, `firstByteOffset(where:from:)`,
+`bytesEqual`, `containsByte(where:)`, `isASCII`, `firstByteOffset(where:)`, `firstByteOffset(where:from:)`,
 `firstByteOffset(of:from:)` (a byte group or a span of any length), `commonPrefixLength(at:and:from:maxLength:)`,
 and its unchecked form `unsafeCommonPrefixLength` on `RawSpan`; `byteBlock(at:)` and `byteBlock(at:padding:)` on `RawSpan`
 (see ``ByteBlock``); `chunks(of:)` on `RawSpan`, its whole fixed-size chunks as a typed view (`InlineArray<n, UInt8>`
-elements, which ``ByteBlock/init(_:)`` takes for 64); `UTF8Span(validating:excluding:)`; and bit
+elements, which ``ByteBlock/init(_:)`` takes for 64); `UTF8Span(validating:)` and
+`UTF8Span(validating:excluding:)` (ASCII inline, anything else with SIMD table lookups, about 16 GB/s against the
+standard library's 2); and bit
 helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bits(from:upTo:)`,
 `bits(from:count:)`, `keepingLowBits(_:)`, `lowBitMask(_:)`, `signedBits(_:as:)`, and `matches(_:mask:)`, and
 `init(asciiDigits:)` for a number already delimited.

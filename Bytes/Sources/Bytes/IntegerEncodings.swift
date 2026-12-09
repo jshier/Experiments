@@ -486,7 +486,7 @@ public extension GenericBytesReader {
     mutating func read<E: IntegerEncoding>(utf8PrefixedBy encoding: E) throws(BytesError) -> UTF8Span {
         let start = _byteOffset
         let bytes = try read(bytesPrefixedBy: encoding)
-        guard let text = UTF8Span(validating: bytes, excluding: { _ in .none }) else {
+        guard let text = UTF8Span(validating: bytes) else {
             _byteOffset = start
             throw .invalidValue
         }

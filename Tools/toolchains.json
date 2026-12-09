@@ -8,6 +8,14 @@
       },
       "directory": "swift-PR-91981-2511.xctoolchain",
       "bundle_id": "org.swift.pr.91981.2511"
+    },
+    "main-2026-12-01": {
+      "description": "Swift main snapshot, for SE-0571 @once functions (experimental feature OnceFunctions)",
+      "install": {
+        "swiftly": "main-snapshot-2026-12-01"
+      },
+      "directory": "swift-DEVELOPMENT-SNAPSHOT-2026-12-01-a.xctoolchain",
+      "bundle_id": "org.swift.65202612011a"
     }
   }
 }

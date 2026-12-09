@@ -49,7 +49,7 @@ package enum NameFold {
     /// The fold's hash of `bytes`.
     @inline(__always)
     static func hash(_ bytes: RawSpan, scratch: inout Scratch?) -> UInt64 {
-        if isASCII(bytes) { return hashLowered(bytes) }
+        if bytes.isASCII { return hashLowered(bytes) }
         return hashUnicode(bytes, scratch: &scratch)
     }
 
@@ -59,24 +59,6 @@ package enum NameFold {
         let reused = scratch ?? Scratch()
         scratch = reused
         return hashUnicode(bytes, scratch: reused)
-    }
-
-    /// Whether every byte is below 0x80.
-    @inline(__always)
-    static func isASCII(_ bytes: RawSpan) -> Bool {
-        let count = bytes.byteCount
-        var high: UInt64 = 0
-        var offset = 0
-        while offset &+ 8 <= count {
-            // Unsafe: an unchecked, unaligned 8-byte load. Safe: `offset + 8 <= count`, within the span.
-            high |= unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self)
-            offset &+= 8
-        }
-        while offset < count {
-            high |= UInt64(bytes.load(fromByteOffset: offset, as: UInt8.self))
-            offset &+= 1
-        }
-        return high & 0x8080_8080_8080_8080 == 0
     }
 
     /// Each byte from `A` to `Z` lowered (by its 0x20 bit); every other byte, non-ASCII included, as it is.

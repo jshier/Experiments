@@ -137,7 +137,7 @@ let package = Package(
         ),
         .testTarget(
             name: "BytesTests",
-            dependencies: ["Bytes", "BytesTestSupport"],
+            dependencies: ["Bytes", "BytesTestSupport", "BytesTesting"],
             swiftSettings: strictSettings + portableSwiftSettings
         ),
         // The asynchronous parts: `ByteBuffer.receive`, lending spans to tasks, and asynchronous pipeline stages. (The

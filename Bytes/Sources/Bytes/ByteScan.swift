@@ -169,13 +169,17 @@ public struct ByteMatches: Sendable {
 }
 
 public extension RawSpan {
-    /// Whether any byte passes `test`, tested 16 at a time: whole 16-byte blocks, then the last 16 bytes
-    /// (overlapping the block before them), all ORed together and checked once at the end. A 32-byte
-    /// string takes two tests and no branches but the loop's.
+    /// Whether any byte passes `test`, tested 16 at a time. (For ASCII validation, ``isASCII`` is faster from 64
+    /// bytes.)
     ///
-    /// Shorter spans fill one block with overlapping loads (the first and last 8 bytes, or 4, or bytes 0,
-    /// `count / 2`, and `count - 1`), which repeats some bytes but leaves none out, so they take one test
-    /// too.
+    /// - While more than 128 bytes remain: 128 bytes a pass, the matches of its eight blocks ORed as a tree and
+    ///   checked every pass, so a long scan stops within 128 bytes of a match.
+    /// - The last 16 to 128 bytes (all of a span that long): whole 16-byte blocks, then the last 16 bytes
+    ///   (overlapping the block before them), all ORed together and checked once at the end. A 32-byte string
+    ///   takes two tests and no branches but the loop's.
+    /// - Shorter spans fill one block with overlapping loads (the first and last 8 bytes, or 4, or bytes 0,
+    ///   `count / 2`, and `count - 1`), which repeats some bytes but leaves none out, so they take one test
+    ///   too.
     ///
     /// - Parameter test: Builds the matches for one block of 16 bytes, from ``ByteLanes/matching(_:)-(UInt8)`` and
     ///   ``ByteLanes/nonASCII``. It may see some bytes more than once.
@@ -205,8 +209,26 @@ public extension RawSpan {
             }
             return test(ByteLanes(block)).any
         }
-        var found = ByteMatches.none
+        // While more than 128 bytes remain, 128 a pass, each pass's matches ORed as a tree and checked. The blocks
+        // below are ORed into one accumulator, a chain (each `orr` waits on the last: 16 bytes every 2 cycles, 32 GB/s
+        // on an M3 Ultra at any size); a pass checked on its own has no chain to the next one, and stops at a match
+        // (`Benchmarks/RESULTS.md`, 2026-12-07). The rest, 128 bytes or fewer (all of a short span: then this loop
+        // costs one compare), goes to the blocks below, which test each byte no more often than they did before
+        // this loop: ending with two 64-byte strides instead, which test some bytes twice, made tests heavier than
+        // one compare (HTTP's token sets, MQTT's wildcards) 20-75% slower at 64-192 bytes. `RawSpan.isASCII`, whose
+        // test is the high bit alone, ends that way. (`unlikely` only places this loop out of the way: without it,
+        // spans of 16 to 128 bytes took a branch around it, a cycle on each, 10-20% at 32-96 bytes.)
         var offset = 0
+        if unlikely(count > 128) {
+            repeat {
+                // Unsafe: unchecked loads. Safe: `0 <= offset` and `offset + 128 < count`.
+                if unsafe (_matches(in64BytesAt: offset, where: test) | _matches(in64BytesAt: offset &+ 64, where: test)).any {
+                    return true
+                }
+                offset &+= 128
+            } while count &- offset > 128
+        }
+        var found = ByteMatches.none
         let last = count &- 16
         while offset < last {
             // Unsafe: an unchecked load. Safe: `0 <= offset < count - 16`, so the 16 bytes from `offset` are inside the
@@ -219,6 +241,55 @@ public extension RawSpan {
         // Checked: `count >= 16` is known here, so its check folds.
         found = found | test(ByteLanes(load(fromByteOffset: last, as: SIMD16<UInt8>.self)))
         return found.any
+    }
+
+    /// Whether every byte is ASCII (below 0x80): `!containsByte(where: { $0.nonASCII })`, faster from 64 bytes.
+    ///
+    /// Spans of 64 bytes and more are read as ``containsByte(where:)`` reads long spans, 128 bytes a pass, each
+    /// pass checked (so a scan stops within 128 bytes of the first byte that isn't ASCII); the last 1 to 128
+    /// bytes, or a span of 64 to 128, are the 64 bytes ending at the end plus, if more than 64 remain, the 64 at
+    /// the pass's offset. Testing a byte twice costs this test (the high bit, nothing to compute) less than the
+    /// chain of 16-byte blocks that `containsByte(where:)` ends with. About 165 GB/s in L1 on an M3 Ultra,
+    /// against 30 for one accumulator and 110 for the standard library's UTF-8 validation.
+    ///
+    /// ```swift
+    /// guard header.isASCII else { throw .invalidValue }
+    /// ```
+    @inlinable @inline(__always)
+    var isASCII: Bool {
+        let count = byteCount
+        // `unlikely` only places the short path first, falling through: a guard here put a taken branch, about a
+        // cycle, ahead of every span under 64 bytes.
+        guard unlikely(count >= 64) else { return !containsByte(where: { $0.nonASCII }) }
+        var offset = 0
+        while count &- offset > 128 {
+            // Unsafe: unchecked loads. Safe: `0 <= offset` and `offset + 128 < count`.
+            if unsafe (_matches(in64BytesAt: offset, where: { $0.nonASCII }) | _matches(in64BytesAt: offset &+ 64, where: { $0.nonASCII })).any {
+                return false
+            }
+            offset &+= 128
+        }
+        // Unsafe: unchecked loads. Safe: `count >= 64`, so `0 <= count - 64`. The loop stopped with
+        // `0 < count - offset <= 128`; the stride at `offset` is read only when `count - offset > 64`, so then
+        // `offset + 64 < count`. The 64 bytes ending at the end, and those at `offset` when more than 64 remain,
+        // cover `offset..<count`.
+        let end = unsafe _matches(in64BytesAt: count &- 64, where: { $0.nonASCII })
+        guard count &- offset > 64 else { return !end.any }
+        return unsafe !(_matches(in64BytesAt: offset, where: { $0.nonASCII }) | end).any
+    }
+
+    /// The matches of `test` in the 64 bytes at `offset`, four blocks ORed as a tree (two levels, not a chain of
+    /// three).
+    ///
+    /// - Precondition: `0 <= offset <= byteCount - 64`; not checked.
+    @unsafe @inlinable @inline(__always)
+    internal func _matches(in64BytesAt offset: Int, where test: (ByteLanes) -> ByteMatches) -> ByteMatches {
+        // Unsafe: unchecked loads. Safe: the caller's precondition puts all 64 bytes inside the span.
+        let first = unsafe test(ByteLanes(unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self)))
+            | test(ByteLanes(unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 16, as: SIMD16<UInt8>.self)))
+        let second = unsafe test(ByteLanes(unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 32, as: SIMD16<UInt8>.self)))
+            | test(ByteLanes(unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 48, as: SIMD16<UInt8>.self)))
+        return first | second
     }
 
     /// The offset of the first byte that matches `test`, or `nil`: a terminator, a delimiter, the first byte
@@ -394,38 +465,5 @@ public extension RawSpan {
         difference |= load(fromByteOffset: last, as: SIMD16<UInt8>.self) ^ other.load(fromByteOffset: last, as: SIMD16<UInt8>.self)
         let words = bitCast(difference, to: SIMD2<UInt64>.self)
         return words[0] | words[1] == 0
-    }
-}
-
-public extension UTF8Span {
-    /// Views `bytes` as UTF-8 in which no byte matches `excluded`, or returns `nil` if the bytes aren't
-    /// valid UTF-8 or any matches `excluded`.
-    ///
-    /// Both are checked in one pass in the usual case, ASCII: bytes below 0x80 are each a whole, valid
-    /// UTF-8 character, so text that's ASCII and has no `excluded` byte needs no other check. Anything
-    /// else is validated in full, then scanned for `excluded` again.
-    ///
-    /// ```swift
-    /// let name = UTF8Span(validating: bytes, excluding: { $0.matching(0) }) // no U+0000
-    /// ```
-    ///
-    /// - Parameters:
-    ///   - bytes: The bytes to view.
-    ///   - excluded: Builds the matches for one block of 16 bytes, as for `RawSpan.containsByte(where:)`;
-    ///     no byte may match.
-    @inlinable @inline(__always)
-    @_lifetime(copy bytes)
-    init?(validating bytes: RawSpan, excluding excluded: (ByteLanes) -> ByteMatches) {
-        if !bytes.containsByte(where: { $0.nonASCII | excluded($0) }) {
-            // Unsafe: skips the standard library's validation. Safe: every byte was just checked to be
-            // below 0x80, and such bytes are valid UTF-8 in any order. No safe initializer skips the
-            // validation, which is an out-of-line call; this check is inline, 16 bytes at a time.
-            self = unsafe UTF8Span(unchecked: Span(viewing: bytes), isKnownASCII: true)
-            return
-        }
-        guard let text = try? UTF8Span(validating: Span(viewing: bytes)), !bytes.containsByte(where: excluded) else {
-            return nil
-        }
-        self = text
     }
 }

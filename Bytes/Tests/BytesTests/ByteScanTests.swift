@@ -75,6 +75,28 @@ import Testing
         #expect(isKnownASCII == true)
     }
 
+    /// `UTF8Span(validating:)` (no excluded bytes): ASCII through `isASCII` at lengths on each of its paths,
+    /// multi-byte UTF-8 and invalid UTF-8 through the standard library's validation.
+    @Test func validatingWithoutExclusions() {
+        // The text and whether it's known ASCII, or `nil` (results as values: `UTF8Span` can't escape).
+        func check(_ bytes: [UInt8]) -> (String, Bool)? {
+            guard let text = UTF8Span(validating: bytes.span.bytes) else { return nil }
+            return (String(copying: text), text.isKnownASCII)
+        }
+        for count in [0, 1, 15, 16, 63, 64, 100, 128, 129, 200, 300] {
+            let ascii = (0..<count).map { UInt8(truncatingIfNeeded: 0x20 &+ $0 % 0x5F) }
+            let text = check(ascii)
+            #expect(text?.0 == String(decoding: ascii, as: UTF8.self) && text?.1 == true, "\(count)")
+            guard count >= 2 else { continue }
+            let accented = Array(ascii.dropLast(2)) + [0xC3, 0xA9] // é at the end
+            let valid = check(accented)
+            #expect(valid?.0 == String(decoding: accented, as: UTF8.self) && valid?.1 == false, "\(count)")
+            var invalid = ascii
+            invalid[count / 2] = 0xFF
+            #expect(check(invalid) == nil, "\(count)")
+        }
+    }
+
     @Test func readingExcludingConsumesNothingOnFailure() throws {
         let bytes: [UInt8] = [0x00, 0x03, 0x61, 0x23, 0x62, 0x00, 0x01, 0x61]
         var reader = BytesReader(bytes.span)

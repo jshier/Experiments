@@ -4092,3 +4092,206 @@ with the same times: the dispatch's new shape, not new work.
   record, one specialized out-of-line `read`).
 - **`ByteLanes.notMatching(_:)`**: HTTPBytes' prototype moved here, the same code (its token, URI, and
   registered-name scans).
+
+## ASCII validation (2026-12-07, M3 Ultra, Swift 6.4.4; baseline `ascii-validation-1`)
+
+New rows in `Scan.swift`: `!containsByte(where: { $0.nonASCII })` (Bytes' ASCII check, and the first pass of
+`UTF8Span(validating:excluding:)`) against the standard library's `UTF8Span(validating:)` on random ASCII. Each
+iteration scans 16 times.
+
+| Input | `containsByte(where: nonASCII)` | `UTF8Span(validating:)` |
+|---|---:|---:|
+| 64 KB (L1) | 329 K, 33 µs (32 GB/s) | 298 K, 9.5 µs (111 GB/s) |
+| 1 MB (L2) | 5,247 K, 542 µs (31 GB/s) | 4,723 K, 164 µs (102 GB/s) |
+| 64 KB, 0xFF at 1 KB | 329 K, 36 µs (whole input) | 132 K, 5.9 µs (stops early) |
+
+- **The loop is latency-bound**: 5 instructions per 16 bytes, each `orr.16b` waiting on the last, so 16 bytes every 2
+  cycles at any size. The instruction counts are about equal; the times are 3.5× apart.
+- **A probe outside the repository, best of 7, GB/s**, each variant in its own `@inline(never)` function:
+
+  | Bytes | `containsByte` | 8 blocks, 1 accumulator | 4 blocks, 4 accumulators | 8 blocks, 4 accumulators | stdlib |
+  |---:|---:|---:|---:|---:|---:|
+  | 64 | 26 | 21 | 35 | 20 | 17 |
+  | 1 K | 54 | 120 | 135 | 143 | 85 |
+  | 16 K | 34 | 71 | 133 | 132 | 105 |
+  | 64 K | 32 | 65 | 127 | 125 | 113 |
+  | 1 M | 32 | 63 | 106 | 107 | 104 |
+  | 64 M | 31 | 63 | 78 | 78 | 78 |
+
+  Four accumulators over 64 bytes (two `ldp q`, 11 instructions per iteration) are 4× the current loop in L1 and
+  match memory bandwidth at 64 MB. 16 bytes and below are unchanged (one block either way). Adopted in another
+  shape (passes checked each time rather than accumulators), in the next section.
+
+## `RawSpan.isASCII` and `containsByte(where:)`'s 128-byte passes (2026-12-07, M3 Ultra, Swift 6.4.4; baselines `ascii-scan-before` → `ascii-scan-after`, also in HTTPBytes and MQTT)
+
+- **`containsByte(where:)`**: while more than 128 bytes remain, 128 bytes a pass, the eight blocks' matches
+  ORed as a tree and checked every pass (no chain between passes; stops within 128 bytes of a match). The last 16
+  to 128 bytes, and all of a span that long, go through the 16-byte loop as before.
+- **`RawSpan.isASCII`** (new): the same passes, but from 64 bytes, and its last 1 to 128 bytes are the 64 bytes
+  ending at the end, plus the 64 at the pass's offset if more than 64 remain. Bytes tested twice cost a high-bit
+  test almost nothing.
+- **`UTF8Span(validating:)`** (new, `RawSpan`): `isASCII`, then the standard library's validation. The readers
+  without an exclusion (`read(utf8ByteCount:)`, `read(utf8PrefixedBy:_:)`, `read(utf8PaddedTo:)`,
+  `read(utf8PrefixedBy: encoding)`) use it in place of `excluding: { _ in .none }`. Disk's name fold uses
+  `isASCII` in place of its own 8-byte loop.
+
+| ASCII validation, 16 scans an iteration | `isASCII` | `containsByte(where: nonASCII)` | before (`containsByte`) | standard library |
+|---|---:|---:|---:|---:|
+| 64 KB (L1) | 166 K, 6.4 µs (165 GB/s) | 166 K, 6.5 µs | 329 K, 36 µs (29 GB/s) | 298 K, 9.6 µs (109 GB/s) |
+| 1 MB (L2) | 2,623 K, 152 µs (110 GB/s) | 2,626 K, 147 µs | 5,247 K, 534 µs (31 GB/s) | 4,723 K, 151 µs |
+| 4,096 strings of 16–256 B | 3,412 K, 230 µs (3.5 ns each) | 4,129 K, 504 µs | — (new row) | 7,868 K, 514 µs |
+| 64 KB, 0xFF at 1 KB | 4.6 K, 0.79 µs | 4.6 K, 0.75 µs | 329 K, 33 µs | 132 K, 5.5 µs |
+
+- **How the shape was chosen** (probes outside the repository, best of 7, one run each):
+  - One accumulator per 64-byte tree, tested at the end: 45–49 GB/s (LLVM reassociates the tree into the chain).
+    Checking each pass instead: 140 GB/s for 64 bytes a pass, 160–165 for 128 (in L1).
+  - Folding the last pass into the loop by clamping the offset (`min(offset + 128, count - 128)`): 92–103 GB/s,
+    a chain through the offset.
+  - Four clamped blocks for 16–63 bytes: two cycles slower than the 16-byte loop at 16–48 bytes.
+  - `SIMD16.max()` for the check compiled to a call.
+- **The adversarial review found the first version slow for heavier tests**: ending every span of 64 bytes and
+  more with two 64-byte strides tested some bytes twice. For one compare that's free, but for HTTP's token set
+  (two `tbl`) it was +59% at 64 B and +75% at 129 B, and for MQTT's wildcards +21% and +53%. The topics row here
+  was +28% in instructions. Hence `containsByte` keeps the 16-byte loop for its last 128 bytes and `isASCII` gets
+  the strides. The review's harness, old and new back to back, ns per call (code placement moves these ±20% at
+  ~2 ns):
+
+  | Test | 32 B | 64 B | 96 B | 129 B | 192 B | 1 KB | 16 KB |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | `nonASCII`, before | 1.27 | 2.01 | 2.50 | 3.24 | 3.97 | 17.8 | 481 |
+  | `isASCII` | 1.43 | 1.52 | 1.51 | 1.84 | 1.84 | 6.0 | 101 |
+  | `matching(0x0A)` before → after | 1.27 → 1.41 | 2.01 → 2.01 | 2.50 → 2.50 | 3.23 → 2.25 | 4.03 → 2.99 | 17.9 → 9.9 | 482 → 159 |
+  | MQTT wildcard or NUL | 1.35 → 1.47 | 2.50 → 2.50 | 2.99 → 2.99 | 3.73 → 3.48 | 4.47 → 4.71 | 29.9 → 21.9 | 949 → 347 |
+  | HTTP field value stops | 1.51 → 1.55 | 2.50 → 2.50 | 2.99 → 2.99 | 4.22 → 4.29 | 5.21 → 5.95 | 37.1 → 26.3 | 974 → 411 |
+  | HTTP token set (`notMatching`) | 1.58 → 1.66 | 2.50 → 2.50 | 3.15 → 3.23 | 4.47 → 4.83 | 5.78 → 6.33 | 28.3 → 29.9 | 492 → 474 |
+
+  The token set doesn't gain: two `tbl` per block keep it bound by the vector pipes, and the per-pass check adds
+  to them (+6–10% from 129 B to 1 KB).
+- **The pass loop is behind `unlikely(count > 128)`**: placed inline, spans of 16–128 bytes took a branch around
+  it, 10–20% at 32–96 bytes. Moved aside, what's left is the compare, 2–3 instructions a call: the 64-byte topics
+  row +7% in instructions (647 K → 692 K), MQTT's parse and encode rows +1–2% (a topic is checked twice: as UTF-8
+  and for wildcards), HTTPBytes ±0.3% (NIOHPACK's +4% is in code that doesn't use Bytes). Their times moved
+  −2% to +15% between the two runs, within the drift (the +15% row: +1.9% instructions).
+- **Code size**: `containsByte` now inlines the test 11 times (3 before). The review measured HTTPBytes'
+  `__text` +5.4% (+9.7 KB) for the first version, which inlined it 19 times.
+
+### GB/s from 128 B to 64 MiB, against the article's steps (2026-12-07)
+
+A sweep like the article's chart: one program outside the repository (`@inline(never)` functions over one array of
+random printable ASCII). Each point is the best of 9 rounds with the methods taking turns, each round about 10 MB
+(at least one pass), then the better of two runs. The article's steps are written in Swift: the early-exit byte loop,
+the byte loop that ORs everything and tests once, and SWAR with 8-byte words. "Bytes before" is the 16-byte
+one-accumulator loop this change replaced. GB/s:
+
+| Input | `isASCII` | `containsByte` | `UTF8Span` | OR loop | SWAR | Bytes before | Early exit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 128 B | 57.7 | 32.5 | 27.3 | 51.9 | 20.4 | 37.1 | 3.3 |
+| 256 B | 103.9 | 57.7 | 45.1 | 74.2 | 25.3 | 47.2 | 3.5 |
+| 512 B | 137.6 | 86.5 | 64.9 | 115.4 | 98.9 | 51.9 | 3.8 |
+| 1 KiB | 160.7 | 129.9 | 86.5 | 135.2 | 135.7 | 55.1 | 3.9 |
+| 2 KiB | 171.2 | 159.4 | 103.8 | 144.3 | 150.4 | 44.8 | 4.0 |
+| 4 KiB | 178.4 | 172.5 | 93.1 | 141.1 | 146.4 | 41.8 | 4.0 |
+| 8 KiB | 183.4 | 180.5 | 96.2 | 143.2 | 147.2 | 36.6 | 4.0 |
+| 16 KiB | 177.7 | 174.4 | 109.2 | 136.3 | 138.0 | 34.4 | 4.0 |
+| 32 KiB | 183.4 | 181.6 | 116.0 | 132.7 | 133.7 | 33.4 | 4.0 |
+| 64 KiB | 185.8 | 185.0 | 121.7 | 131.0 | 131.5 | 32.9 | 4.1 |
+| 128 KiB | 181.9 | 181.3 | 123.0 | 129.2 | 129.2 | 32.6 | 4.0 |
+| 256 KiB | 113.7 | 113.9 | 110.9 | 113.2 | 114.1 | 32.5 | 4.0 |
+| 512 KiB | 115.0 | 115.2 | 113.1 | 114.6 | 114.7 | 32.5 | 4.1 |
+| 1 MiB | 115.4 | 115.6 | 114.2 | 115.1 | 115.3 | 32.5 | 4.0 |
+| 2 MiB | 115.8 | 115.8 | 114.7 | 115.4 | 115.7 | 32.5 | 4.0 |
+| 4 MiB | 113.7 | 113.7 | 112.9 | 113.7 | 113.7 | 32.5 | 4.0 |
+| 8 MiB | 112.8 | 111.4 | 110.8 | 110.6 | 109.0 | 32.4 | 4.0 |
+| 16 MiB | 110.1 | 110.0 | 109.5 | 110.3 | 110.7 | 32.4 | 4.0 |
+| 32 MiB | 107.8 | 108.0 | 107.1 | 105.6 | 106.1 | 32.4 | 3.9 |
+| 64 MiB | 89.3 | 97.5 | 86.7 | 95.6 | 90.2 | 32.4 | 3.9 |
+
+- **In L1 (to 128 KiB), `isASCII` peaks at 185.8 GB/s**, about 46 bytes a cycle at the performance cores' 4.05 GHz.
+  The article estimates 48 bytes a cycle (three 16-byte loads) as the M3's L1 limit. Past L1, every vectorized method runs at the same ~110–115 GB/s,
+  the cache's pace, not the code's.
+- **LLVM vectorizes the article's branchless byte loop on its own**: 130–144 GB/s in L1, faster than Bytes' old
+  hand-written SIMD loop at every size. That loop's single accumulator was the only thing slower than plain Swift.
+  `isASCII` beats the vectorized byte loop by 19–42% from 1 KiB to 128 KiB, and by 11% at 128 B.
+- **The standard library** reaches 123 GB/s in L1 and matches the rest beyond it. Below 1 KiB it pays a call:
+  27 GB/s at 128 B against `isASCII`'s 58.
+- **The early-exit byte loop stays scalar** (a compare and a branch per byte): 3.3–4.1 GB/s, the article's 2.5 GB/s
+  baseline on a faster core.
+
+## `UTF8Span(validating:)` for text that isn't ASCII: Keiser and Lemire's lookups (2026-12-07, M3 Ultra, Swift 6.4.4; baselines `utf8-validation`, `utf8-validation-portable`)
+
+`UTF8Span(validating: RawSpan)` and `(validating:excluding:)` checked ASCII inline and handed anything else to the
+standard library, whose validator (`StringUTF8Validation.swift`) tests the whole input for ASCII 32 bytes at a time,
+then, if any byte isn't, starts over at byte 0 a byte at a time: 2–4 GB/s for an input with one accent anywhere. Now
+an inline scan (`_asciiPrefixBound`, `isASCII`'s 128-byte passes keeping where they stopped) finds the ASCII prefix,
+and an out-of-line validator (`UTF8Validation.swift`) checks the rest with Keiser and Lemire's lookup algorithm
+(simdjson's, simdutf's): per 16 bytes, three `tbl` lookups on nibbles of the byte and the one before, a check that
+leads two and three bytes back are followed by continuations, about 13 vector instructions; 64-byte stretches of
+ASCII skipped. Times for 16 validations (µs), Bytes and the standard library in one run, the machine idle:
+
+| Input | Bytes | Standard library | Bytes GB/s | Standard library GB/s | Instructions |
+|---|---:|---:|---:|---:|---|
+| 64 KB ASCII | 6.42 | 9.50 | 163 | 110 | 174 K vs 298 K |
+| 64 KB ASCII, é in the last 2 bytes | 6.92 | 269 | 152 | 3.9 | 178 K vs 7.64 M |
+| 64 KB, é every 100 B | 50 | 360 | 21.0 | 2.9 | 1.13 M vs 7.43 M |
+| 64 KB, all 漢 (3-byte) | 66 | 536 | 15.9 | 2.0 | 1.41 M vs 11.0 M |
+| 4,096 strings of 16–256 B, each with an é | 1,078 | 3,521 | | | 21.0 M vs 70.0 M |
+
+- **7–8× on text that isn't ASCII, 39× when only the end isn't**, 1.5× on ASCII (the standard library's 32-byte
+  test), 3.3× on short strings, where a string costs about 16 ns against 54.
+- **The loop is at its instruction count**: `Tools/loops` says `vector128` with no calls, 15 `tbl` per 64 bytes
+  (12, and 3 in the ASCII branch's boundary check). 16 GB/s is 4 cycles per 16 bytes: ~13 vector instructions on 4
+  pipes.
+- **Four error accumulators**, one per block of a 64-byte stretch: one would be the latency chain of the ASCII scans
+  (an `orr` per block). An ASCII stretch after one that wasn't checks its first block only, for a sequence the
+  stretch before left unfinished; one at the end is checked on the last three bytes.
+- **Portable builds use the standard library from the ASCII prefix on.** A lane at a time, the lookups cost what
+  its byte loop does (`Portable`: 0.96–1.24× its time, a first run on a loaded machine), so where `ByteLanes.isLookupVectorized` is false
+  the standard library validates the bytes after the prefix: 38× when only the end isn't ASCII, the same 1.5× on
+  ASCII, within 3% on dense text, 7% slower on the short strings (the inline scan, then the standard library's own).
+- **Clients' ASCII strings**: MQTT's parse rows take 0.1–1% fewer instructions (3% copying strings) than
+  `ascii-scan-after` (MQTT's `utf8-validation` baseline); encode rows are unchanged.
+- **Review**: an adversarial review compared the initializers with the standard library on every input of 0–3 bytes,
+  boundary bytes in 4- and 5-byte inputs, 43 M fuzzed inputs in all three builds, and under AddressSanitizer: no
+  difference. Seven mutants (dropped checks, table bytes, loop bounds) each fail `UTF8ValidationTests`. Its notes
+  taken: portable builds use the standard library; `excluding:` scans for excluded bytes before validating.
+
+### GB/s from 128 B to 64 MiB (2026-12-07)
+
+The ASCII sweep's program (best of 9 interleaved rounds, the better of two runs; scratch program, data on the
+results page) with Bytes' `UTF8Span(validating:)` added, and three valid UTF-8 inputs at every size:
+
+| Input | é every 100 B: Bytes | Swift | All 漢: Bytes | Swift | é at the end: Bytes | Swift |
+|---|---:|---:|---:|---:|---:|---:|
+| 128 B | 13.7 | 3.3 | 10.8 | 1.8 | 13.7 | 3.0 |
+| 1 KiB | 20.2 | 3.3 | 15.5 | 2.0 | 66.7 | 3.7 |
+| 8 KiB | 20.7 | 3.3 | 16.2 | 2.0 | 150.4 | 3.8 |
+| 64 KiB | 21.5 | 3.3 | 16.2 | 2.0 | 169.8 | 3.9 |
+| 128 KiB | 21.3 | 3.3 | 16.2 | 2.0 | 172.2 | 3.9 |
+| 1 MiB | 21.4 | 3.4 | 16.2 | 2.0 | 115.4 | 3.9 |
+| 64 MiB | 21.3 | 3.3 | 16.1 | 2.0 | 89.8 | 3.8 |
+
+- **On ASCII, Bytes' `UTF8Span(validating:)` peaks where `isASCII` does**: 185.2 GB/s against 185.9 at 64 KiB,
+  134.0 against 160.2 at 1 KiB, 37.1 against 64.9 at 128 B (about 1.5 ns more a call), the standard library 27.3 to
+  121.8. The 163 GB/s in the table above is package-benchmark's median of 16 calls with `blackHole` between them, the
+  same harness that puts `isASCII` at 161 (`Scan: ASCII validation, 64 KB (x16), isASCII`, 6.50 µs): a harness's
+  difference, not the code's.
+- **Text that isn't ASCII runs at the lookups' pace at every size**, 16–21 GB/s from 4 KiB to 64 MiB, under every
+  cache's bandwidth; the standard library's byte loop, 2–4 GB/s, likewise. With only the end not ASCII, Bytes follows
+  the ASCII curve down to memory's pace.
+
+### What else the ASCII and UTF-8 work changed (2026-12-07)
+
+Instruction counts, the commit before the work (a worktree of `6f6aee6`) against the working tree, run back to back
+(baselines `utf8-ab-head` → `utf8-ab-work`; MQTT's and HTTPBytes' `ascii-scan-before` → `utf8-validation`,
+`ascii-scan-after`). The clients' strings are short ASCII (topics, names, keys), where validation was already cheap.
+
+- **HTTPBytes**: 181 of 183 rows within 0.5%; Host values +1.3%, NIOHPACK's decoder (no Bytes code) +4.1%.
+- **MQTT**: +1.0–1.6% instructions on the Bytes rows (the 128-byte passes cost +1–2%, the UTF-8 initializer took back
+  up to 1%); times within the runs' drift.
+- **BinaryParsingComparison**: "MQTT PUBLISH stream: Bytes" +6.3% instructions (2.49 M → 2.65 M) yet 130 → 115 µs in
+  two of three alternating rounds (`utf8-ab-head2`…`work3`) and level in the third, whose control row was also slow:
+  probably ~10% faster, not settled. BPList, PCAPNG, PNG, ELF: unchanged (BPList's −4.3% is rounding, 22–23 M both
+  ways in the alternating rounds).
+- **Bytes' terminated-name rows**: identical; `read(utf8TerminatedBy:)` doesn't go through the initializers.
+- **NativeZipArchive**: nothing attributable; every row past ±1% is a file-system row, and the floor rows, which
+  validate no names, moved 9–10% themselves.
