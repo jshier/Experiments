@@ -140,7 +140,7 @@ import Testing
         #expect(reader.byteOffset == 13)
     }
 
-    @Test func recordsAreAllOrNothing() throws {
+    @Test func recordsAreAllOrNothing() {
         // The second record claims 9 bytes, with 2 there: it throws, and the cursor stays at its start.
         let truncated: [UInt8] = [0x01, 0x00, 0x01, 0x00, 0xFF, 0x02, 0x00, 0x09, 0x00, 0xAA, 0xBB]
         var reader = BytesReader(truncated.span)

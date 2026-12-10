@@ -62,6 +62,11 @@ import Foundation
 
             case let .archivesOpened(archives):
                 for archive in archives {
+                    // Any volume of a RAR set expands the whole set: another volume of one already expanding (or
+                    // opened with it) is the same archive.
+                    if let set = Self.volumeSet(of: archive), state.expansions.contains(where: { Self.volumeSet(of: $0.archive) == set }) {
+                        continue
+                    }
                     state.expansions.append(Expansion.State(id: uuid(), archive: archive))
                 }
 
@@ -133,6 +138,13 @@ import Foundation
                     }
                 }
             }
+    }
+
+    /// The RAR volume set `archive` belongs to, named by its folder and its name less `.partN.rar` (lowercased, as the
+    /// volume's names compare), or `nil` if it isn't a numbered volume.
+    static func volumeSet(of archive: URL) -> String? {
+        guard let match = archive.lastPathComponent.wholeMatch(of: #/(.*)\.part\d+\.rar/#.ignoresCase()) else { return nil }
+        return archive.deletingLastPathComponent().path(percentEncoded: false).lowercased() + "/" + match.1.lowercased()
     }
 
     /// Reads every running expansion's counters: its progress, and one more sample of its bytes for the throughput (a

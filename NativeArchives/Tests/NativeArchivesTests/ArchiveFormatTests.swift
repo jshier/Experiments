@@ -22,6 +22,10 @@ import Testing
         #expect(Self.format("pbze....") == .appleArchive)
         // A 3-byte file can still be a `pbz` stream's start; nothing else is that short.
         #expect(Self.format("pbz") == .appleArchive)
+        // RAR5, and the older RAR versions (recognized, refused when opened).
+        #expect(Self.format("Rar!\u{1A}\u{7}\u{1}\u{0}") == .rar)
+        #expect(Self.format("Rar!\u{1A}\u{7}\u{0}....") == .rar)
+        #expect(Self.format("......", "RAR") == .rar)
         #expect(Self.format("%PDF-1.7") == nil)
         // Too short to say, or nothing at all.
         #expect(Self.format("PK") == nil)

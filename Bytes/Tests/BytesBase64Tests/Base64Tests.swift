@@ -67,7 +67,7 @@ func reference(_ bytes: [UInt8], alphabet: Base64.Alphabet = .standard, padding:
     }
 
     /// Too little room throws before reading or writing anything.
-    @Test func insufficientCapacityChangesNothing() throws {
+    @Test func insufficientCapacityChangesNothing() {
         let bytes: [UInt8] = Array("foobar!".utf8)
         var output = [UInt8](repeating: 0xAA, count: 11) // needs 12
         var span = output.mutableSpan

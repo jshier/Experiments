@@ -13,6 +13,22 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-10: `MappedFile.willNeed`, read-ahead for a mapped cold file (M3 Ultra, load 4–7)
+
+`madvise(MADV_WILLNEED)` on a page-aligned range of a mapping: advice, no wait. NativeRar's `DataReader` keeps 32 MiB
+asked for ahead of where it reads (pieces of 1 MiB and more). `nunarchive -d` on a fresh APFS clone of each archive (its
+own cold page cache), three runs each:
+
+| Archive | Without | With | Warm |
+|---|---|---|---|
+| VTK: one solid stream, 189 MB → 1.78 GB, decoded on one thread | 1.59–1.66 s | 1.07–1.35 s | 0.94 s |
+| sg2: 7 volumes, 640 MB → 2.66 GB, 6,714 files decoded in parallel | 1.56–1.61 s | 1.47–1.57 s | 1.06 s |
+
+Faulting a cold mapping's pages one at a time stalled the single decoding thread (about 290 MB/s). `MADV_SEQUENTIAL`
+on the whole mapping changed nothing (1.63–1.81 s), and `MADV_WILLNEED` on whole volumes at open did as well as the
+window (1.04–1.25 s) but would read a huge archive into memory at once. sg2's files are small and many decode at once,
+so faults overlap there already.
+
 ## 2026-12-06: stored bytes and codecs in the progress (baselines `stored-before` → `stored-after-final`; the two intermediate ones removed, M3 Ultra, under load)
 
 `ExtractionProgress.finishedBytes`, `storedBytes`, `codecs` (ARCHITECTURE.md, "Stored bytes"): per file, in the

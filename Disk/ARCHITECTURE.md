@@ -61,6 +61,15 @@ descriptor:
   on exFAT and FAT, `EMLINK`) is a copy, made after the deferred pass so the target is finished: the target opened
   `O_NOFOLLOW_ANY | O_RESOLVE_BENEATH`, the copy created like any file, `fcopyfile(DATA | XATTR)`, the quarantine, the
   ACL, then mode, times, and flags in one `fsetattrlist` (`copyRefusedHardLink`; removed if anything fails).
+- **File copies** (`Planner.fileCopy(_:ofPath:metadata:tag:)`, RAR's): the copy's path is claimed as a file
+  (duplicates and `existingItems` apply as to any file), and the copy is made in its own pass after the writers and
+  before the hard links: the source opened as a refused link's is (and checked to be the item the plan made), the copy
+  created like any file, `fcopyfile(DATA)` only, then the copy's own metadata (`makeFileCopy`; removed if anything
+  fails). A hard link to a copy's path links the copy; a copy of a hard link, a copy, or a link to a copy copies what it
+  resolves to, resolved at planning (the copies are made in parallel: none reads another); a copy of a symbolic link is
+  refused. A copy of a path with nothing planned copies a file already there, but fails if a later entry makes one there
+  (checked before the pass). The source is opened `O_NONBLOCK`, so a FIFO there is refused at once rather than waited
+  on.
 - **What the volume can't hold** isn't a failure (`VolumeShortfalls`, counted on the destination and shared with
   reopened ones): a quarantine it refuses, a hard link copied, a symbolic link or special file it refuses (skipped),
   flags it refuses (dropped on a retry). The destination reads the volume's capabilities once: files are written plain

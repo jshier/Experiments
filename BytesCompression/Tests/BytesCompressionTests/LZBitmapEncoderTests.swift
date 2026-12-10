@@ -130,7 +130,7 @@ struct LZBitmapEncoderTests {
     }
 
     @Test("Appends after bytes already in the output; nothing on failure")
-    func appends() throws {
+    func appends() {
         let data = Self.content(0, size: 5000)
         var encoder = LZBitmapEncoder()
         let expected = appleLZBitmapEncode(data, capacity: 10_000)!

@@ -34,6 +34,7 @@ let package = Package(
         .package(path: "../Native7z"),
         .package(path: "../NativeAEA"),
         .package(path: "../NativeMacEncodings"),
+        .package(path: "../NativeRar"),
         .package(path: "../NativeZipArchive"),
     ],
     targets: [
@@ -47,6 +48,7 @@ let package = Package(
                 .product(name: "NativeAEA", package: "NativeAEA"),
                 .product(name: "NativeMacEncodings", package: "NativeMacEncodings"),
                 .product(name: "Native7z", package: "Native7z"),
+                .product(name: "NativeRar", package: "NativeRar"),
                 .product(name: "NativeZip", package: "NativeZipArchive"),
             ],
             swiftSettings: strictSettings

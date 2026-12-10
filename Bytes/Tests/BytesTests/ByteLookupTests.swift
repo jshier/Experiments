@@ -70,7 +70,7 @@ import Testing
     }
 
     /// Without room, it throws before calling `body`, and writes nothing.
-    @Test func insufficientCapacityDoesNotCallBody() throws {
+    @Test func insufficientCapacityDoesNotCallBody() {
         var output = [UInt8](repeating: 0, count: 7)
         var span = output.mutableSpan
         var writer = BytesWriter(&span)

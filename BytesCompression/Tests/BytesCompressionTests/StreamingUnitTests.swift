@@ -201,7 +201,7 @@ import Testing
 
     /// A corrupt stream whose first code length steps `+1 −1` for 100 KB: it throws as soon as the steps pass the bound,
     /// whole, a byte at a time, and through a `Pipeline` with small buffers, which it trapped (the decoder held it all).
-    @Test func endlessCodeLengthStepsThrow() throws {
+    @Test func endlessCodeLengthStepsThrow() {
         let corrupt = BZip2Craft.endlessSteps(byteCount: 100_000)
         #expect(Self.decodeAll(corrupt, .bzip2) == .invalidValue)
         let trickled = Self.trickle(corrupt, .bzip2)

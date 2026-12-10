@@ -31,7 +31,7 @@ struct MissingTestFile: Error, CustomStringConvertible {
     }
 
     /// The checked-once parser still rejects a cut-short header, a bad signature, and an extra field past its block.
-    @Test func centralDirectoryPrecheckedRejects() throws {
+    @Test func centralDirectoryPrecheckedRejects() {
         let entry = makeCentralDirectory(count: 1)
         var badSignature = entry
         badSignature[0] = 0
@@ -53,7 +53,7 @@ struct MissingTestFile: Error, CustomStringConvertible {
 
     /// Both reject QoS 3, another packet type, and a packet cut short.
     @Test(arguments: [[0x36, 0x03, 0x00, 0x01, 0x61], [0x20, 0x03, 0x00, 0x01, 0x61], [0x30, 0x05, 0x00, 0x01, 0x61]] as [[UInt8]])
-    func mqttPublishRejects(packet: [UInt8]) throws {
+    func mqttPublishRejects(packet: [UInt8]) {
         #expect(throws: (any Error).self) { _ = try MQTTPublish.parseWithBytes(packet.span.bytes) }
         #expect(throws: (any Error).self) { _ = try MQTTPublish.parseWithParserSpan(packet.span.bytes) }
     }

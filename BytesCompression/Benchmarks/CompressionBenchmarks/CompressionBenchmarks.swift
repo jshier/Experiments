@@ -21,6 +21,8 @@ let benchmarks: @Sendable () -> Void = {
     registerZstdEncodeAllocationBenchmarks()
     registerLZMABenchmarks()
     registerLZMAAllocationBenchmarks()
+    registerRAR5Benchmarks()
+    registerRAR5AllocationBenchmarks()
     registerLZMAStreamingBenchmarks()
     registerDecompressorBenchmarks()
     registerDeflate64Benchmarks()

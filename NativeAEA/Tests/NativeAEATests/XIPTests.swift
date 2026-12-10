@@ -555,7 +555,7 @@ func makeXIP(
     }
 
     /// A byte that isn't a hex digit in any of the first 12 fields (and crc's 13th) is the same error, wherever it is.
-    @Test func newcRejectsNonHexInEveryField() throws {
+    @Test func newcRejectsNonHexInEveryField() {
         for kind in ["070701", "070702"] {
             for field in 0..<(kind == "070702" ? 13 : 12) {
                 for position in 0..<8 {

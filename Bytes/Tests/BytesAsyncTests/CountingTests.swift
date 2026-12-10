@@ -81,7 +81,7 @@ import Testing
     }
 
     /// The operation runs at the priority asked for, returns its value, and its typed error passes through.
-    @Test(arguments: [TaskPriority.utility, .userInitiated, .high]) func runsAtPriority(priority: TaskPriority) async throws {
+    @Test(arguments: [TaskPriority.utility, .userInitiated, .high]) func runsAtPriority(priority: TaskPriority) async {
         let seen = await withPriority(priority) { Task.basePriority }
         #expect(seen == priority)
         // Child tasks of the operation inherit it.

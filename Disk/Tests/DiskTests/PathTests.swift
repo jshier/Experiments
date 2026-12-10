@@ -22,7 +22,7 @@ import Testing
     }
 
     @Test(arguments: invalid)
-    func rejectsUnsafePaths(_ path: String) throws {
+    func rejectsUnsafePaths(_ path: String) {
         let bytes = Array(path.utf8)
         let valid = EntryPath.isValid(bytes.span.bytes)
         #expect(!valid, "\(path.debugDescription)")

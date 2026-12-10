@@ -7,6 +7,9 @@
 # (between a swap's renames, mid-generation, mid-download) lose no set and leave no staging the next fetch doesn't
 # reclaim (owner files half made included). Generators run with TESTDATA_GENERATOR_PATH, and a new tool, liblzma,
 # libzstd, or macOS build makes a set again. The check's own cleanup stops a background fetch when a check fails.
+# Downloads go to paths inside their set (subdirectories, spaces) from download list files, names outside the set fail,
+# TESTDATA_SEEDS supplies files by path and by SHA-256 (never a wrong one, never changed), and an on-request set is
+# fetched only by name.
 tools="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/check-test-data.XXXXXX")" || exit 1
 work="$(cd "$work" && pwd -P)" # TestData's path is resolved (/var → /private/var): compare like with like
@@ -154,10 +157,16 @@ sleep 10
 EOF
 chmod +x "$work/bin/curl"
 
-set_downloads() { # set_downloads TEXT: replaces the DOWNLOADS table (with the plain set added)
-    DL="$1$plain"$'\n' GEN=$'\ngen gens/gen/make.sh dl -\nro gens/ro/make.sh - -\nbad gens/bad/make.sh - -\nwait gens/wait/make.sh - -\nversioned gens/versioned/make.sh - checktool,xz,zstd,macos\n' \
-        perl -0777 -i -pe '
-        s/^DOWNLOADS=".*?^"/DOWNLOADS="$ENV{DL}"/ms; s/^GENERATED=".*?^"/GENERATED="$ENV{GEN}"/ms' "$repo/Tools/test-data"
+# set_tables DOWNLOADS GENERATED DOWNLOAD_LISTS ON_REQUEST: replaces the copy's tables (the lists name files in $repo).
+set_tables() {
+    DL="$1" GEN="$2" LISTS="$3" REQ="$4" perl -0777 -i -pe '
+        s/^DOWNLOADS=".*?^"/DOWNLOADS="$ENV{DL}"/ms; s/^GENERATED=".*?^"/GENERATED="$ENV{GEN}"/ms;
+        s/^DOWNLOAD_LISTS=".*?^"/DOWNLOAD_LISTS="$ENV{LISTS}"/ms; s/^ON_REQUEST=".*"$/ON_REQUEST="$ENV{REQ}"/m' \
+        "$repo/Tools/test-data"
+}
+GENERATORS=$'\ngen gens/gen/make.sh dl -\nro gens/ro/make.sh - -\nbad gens/bad/make.sh - -\nwait gens/wait/make.sh - -\nversioned gens/versioned/make.sh - checktool,xz,zstd,macos\n'
+set_downloads() { # set_downloads TEXT: replaces the DOWNLOADS table (with the plain set added), no lists or on-request sets
+    set_tables "$1$plain"$'\n' "$GENERATORS" $'\n' ""
 }
 td() { "$repo/Tools/test-data" "$@"; }
 log="$work/log"
@@ -1037,3 +1046,71 @@ check "KILL mid-download leaves staging" "$(staging_left)" 2
 check "  the next fetch" "$(fetch plain)" 0
 check "  reclaimed it and downloaded" "$(said 'removed .plain.download') $(cat "$data/plain/plain.txt")" "1 plain file"
 check "  no staging left" "$(staging_left)" 0
+
+# Downloads at paths inside their set (subdirectories, a name with spaces) from a download list file (comments and blank
+# lines skipped); names that aren't paths inside the set fail without writing anything.
+mkdir -p "$repo/lists" "$repo/src/nested"
+echo first > "$repo/src/nested/one.txt"
+echo second > "$repo/src/nested/two.txt"
+sum_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+cat > "$repo/lists/nested.txt" << EOF
+# nested's files
+
+nested file://$repo/src/nested/one.txt $(sum_of "$repo/src/nested/one.txt") a/b/one.txt
+nested file://$repo/src/nested/two.txt $(sum_of "$repo/src/nested/two.txt") a/two words.txt
+EOF
+badnames=""
+for name in ../escape1.txt /escape2.txt a//escape3.txt ./escape4.txt a/../escape5.txt; do
+    badnames="${badnames}badname file://$repo/src/nested/one.txt $(sum_of "$repo/src/nested/one.txt") $name"$'\n'
+done
+set_tables $'\n'"$plain"$'\n'"$badnames" $'\n' $'\nlists/nested.txt\n' ""
+check "a download list's set: fetch" "$(fetch nested)" 0
+check "  its files at their paths" "$(cat "$data/nested/a/b/one.txt" "$data/nested/a/two words.txt" | tr '\n' ' ')" \
+    "first second "
+check "  listed with their paths" \
+    "$(td list | grep -c -e $'^nested\ta/b/one.txt\t6$' -e $'^nested\ta/two words.txt\t7$' | tr -d ' ')" 2
+check "  fetched again: nothing done" "$(fetch nested; said Downloading)" "0
+0"
+check "names outside the set: fetch fails" "$(fetch badname; said "isn't a path inside the set")" "1
+5"
+check "  nothing written" \
+    "$(find "$repo" -name 'escape*' | wc -l | tr -d ' ') $([[ -e "$data/badname" ]] && echo yes || echo no) $(staging_left)" \
+    "0 no 0"
+
+# Seeds: files taken from TESTDATA_SEEDS (a missing seed directory skipped) by path (SEED/SET/FILE, SEED/FILE) and, under
+# another name, by SHA-256; each checked and copied, the seeds untouched. A seed at the file's path whose content differs
+# isn't used: that file is downloaded (here it fails: no URL serves it), the rest are still taken.
+mkdir -p "$work/seed/seeded" "$work/seed/deep" "$repo/src/seeds"
+echo "x seed" > "$repo/src/seeds/x"
+echo "y seed" > "$repo/src/seeds/y"
+echo "z right" > "$repo/src/seeds/z"
+cp "$repo/src/seeds/x" "$work/seed/seeded/x.txt"
+cp "$repo/src/seeds/y" "$work/seed/deep/renamed.bin"
+echo "z wrong" > "$work/seed/z.txt"
+seeded=""
+for file in x:x.txt y:sub/y.txt z:z.txt; do
+    seeded="${seeded}seeded file://$repo/src/none/${file%%:*} $(sum_of "$repo/src/seeds/${file%%:*}") ${file#*:}"$'\n'
+done
+set_tables $'\n'"$plain"$'\n'"$seeded" $'\n' $'\n' ""
+seeds_before="$(cd "$work/seed" && find . -type f -exec shasum -a 256 {} + | sort)"
+check "seeds: fetch (z has no right seed and no download)" \
+    "$(TESTDATA_SEEDS="$work/nothere:$work/seed" fetch seeded; said 'Copying seeded/'; said 'download of')" "1
+2
+1"
+check "  x by its path, y by its SHA-256" "$(cat "$data/seeded/x.txt" "$data/seeded/sub/y.txt" | tr '\n' ' ')" "x seed y seed "
+check "  z not taken from the wrong seed" "$([[ -e "$data/seeded/z.txt" ]] && echo yes || echo no) $(staging_left)" "no 0"
+check "  the seeds untouched" "$(cd "$work/seed" && find . -type f -exec shasum -a 256 {} + | sort)" "$seeds_before"
+cp "$repo/src/seeds/z" "$work/seed/z.txt"
+check "  z's seed made right: fetch takes it from SEED/FILE" \
+    "$(TESTDATA_SEEDS="$work/seed" fetch seeded; said 'Copying seeded/z.txt from')" "0
+1"
+check "  z's content" "$(cat "$data/seeded/z.txt")" "z right"
+
+# An on-request set: left out of a fetch naming no set (with a note), fetched when named.
+rm -rf "$data/nested"
+set_tables $'\n'"$plain"$'\n' $'\n' $'\nlists/nested.txt\n' "nested"
+check "an on-request set: fetch naming no set" "$(fetch; said 'not fetching nested')" "0
+1"
+check "  nested left out, plain fetched" "$([[ -e "$data/nested" ]] && echo yes || echo no) $(cat "$data/plain/plain.txt")" \
+    "no plain file"
+check "  fetched by name" "$(fetch nested) $(cat "$data/nested/a/b/one.txt")" "0 first"

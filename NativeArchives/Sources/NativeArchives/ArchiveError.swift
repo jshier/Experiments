@@ -2,6 +2,7 @@ public import Disk
 public import Native7z
 public import NativeAEA
 public import NativeMacEncodings
+public import NativeRar
 public import NativeZip
 public import System
 
@@ -26,6 +27,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     case macEncoding(MacEncodingError)
     /// Native7z's.
     case sevenZip(SevenZipError)
+    /// NativeRar's.
+    case rar(RarError)
     /// Disk's: opening the archive file, making, publishing, or discarding the destination.
     case disk(DiskError)
     /// The operation was cancelled.
@@ -44,6 +47,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .appleArchive(error): error.isCancellation
         case let .macEncoding(error): error.isCancellation
         case let .sevenZip(error): error.isCancellation
+        case let .rar(error): error.isCancellation
         case .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable: false
         }
     }
@@ -51,7 +55,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// Disk's error, whichever package passed it on.
     public var diskError: DiskError? {
         switch self {
-        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)): error
+        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)), let .rar(.disk(error)): error
         default: nil
         }
     }
@@ -92,6 +96,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .appleArchive(error): error.description
         case let .macEncoding(error): error.description
         case let .sevenZip(error): error.description
+        case let .rar(error): error.description
         case let .disk(error): error.description
         case .cancelled: "cancelled"
         case let .option(why): why

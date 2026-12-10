@@ -4,6 +4,7 @@ import Disk
 import Native7z
 import NativeAEA
 package import NativeMacEncodings
+import NativeRar
 package import System
 
 /// The archive formats `NativeArchives` reads, recognized by their first bytes (then by extension): which reader opens
@@ -33,6 +34,9 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     case macEncoded(MacEncodingFormat)
     /// 7z (Native7z's `SevenZipArchive`): `7z` 0xBC 0xAF 0x27 0x1C.
     case sevenZip
+    /// RAR (NativeRar's `RarArchive`): RAR5 (`Rar!` 0x1A 0x07 0x01 0x00), any volume of a set; RAR 1.5–4.x's and 1.4's
+    /// signatures too, recognized and not read.
+    case rar
 
     /// The bytes ``init(magic:pathExtension:)`` looks at: a file's first 512 (a tar header).
     package static let magicCount = 512
@@ -54,6 +58,7 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         case .cpio: "cpio"
         case let .macEncoded(format): format.description
         case .sevenZip: "7z"
+        case .rar: "RAR"
         }
     }
 
@@ -81,6 +86,8 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             self = .appleArchive
         } else if SevenZipArchive.hasMagic(bytes) {
             self = .sevenZip
+        } else if RarArchive.hasMagic(bytes) {
+            self = .rar
         } else if let format = DecompressionFormat(detecting: bytes.extracting(0..<min(16, bytes.byteCount))), format.streamsAsAFile {
             self = .compressedFile
         } else if let kind = StreamArchive.kind(of: head) {
@@ -96,6 +103,7 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             case "tar": self = .tar
             case "cpio": self = .cpio
             case "7z": self = .sevenZip
+            case "rar": self = .rar
             case let ext? where Self.compressedExtensions.contains(ext): self = .compressedFile
             default: return nil
             }

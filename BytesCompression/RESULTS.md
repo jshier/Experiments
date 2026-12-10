@@ -8,6 +8,87 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-10, M3 Ultra: RAR5 decoding (baselines `rar5-fast` → `rar5-delta` → `rar5-fixes`)
+
+Apple M3 Ultra (32 cores), macOS 27.2.1, Xcode 27.3, Swift 6.4.4. `RAR5Decoder` (RAR 5 and RAR 7: extended distances,
+dictionaries to 64 GiB; solid streams; delta, E8, E8E9, ARM filters), `RARHuffman` (11-bit quick table for main symbols,
+distance entries carrying slot base and length bonus), `RARFilters` (delta vectorized for 1–4 channels: NEON prefix sum
+with `tbl` lane shifts; `Tools/loops` says vector128 for all 4 loops), BLAKE2sp in BytesCrypto. Write-out follows
+unrar's `UnpWriteBuf` schedule exactly. Archives and extraction: `../NativeRar/RESULTS.md`. Plan and progress:
+`../Writeups/RAR-Plan-2026-12-09.md`; lessons: `../LESSONS.md`, 2026-12-10.
+
+### Against the references (idle machine, `Tools/compare-runs --rounds 3`)
+
+Ours is a driver decoding plus CRC-32; the others are built from source (unrar 7.3.2, 7-Zip 26.06) as `7zz t -mmt1`,
+`unrar t -mt1`, `unrar t`. Wall min, instructions, cycles.
+
+| Stream | Ours | 7-Zip `-mmt1` | unrar `-mt1` | unrar multithreaded |
+|---|---|---|---|---|
+| VTK, solid, 1.78 GB, RAR 7 algorithm | 0.88 s, 9.09 G, 3.55 G | 1.27 s, 9.3 G, 5.15 G | 1.78 s, 15.7 G, 7.21 G | 1.00 s, 17.6 G, 8.71 G |
+| sg2, 7 volumes, 2.66 GB | 3.37 s, 37.9 G, 13.5 G | 4.57 s, 36.8 G, 18.3 G | 6.92 s, 62.9 G, 27.8 G | 4.82 s, 69.7 G, 33.6 G |
+| Braid, 14.9 MB | 0.02 s, 272 M, 106 M | 0.03 s, 255 M, 129 M | 0.04 s, 432 M, 181 M | |
+
+Fastest in time and cycles everywhere, single-threaded even against unrar's multithreaded decoder; instructions on sg2
+are 3% above 7-Zip's. Peak memory for ours (400 MiB, 726 MiB) is the driver holding every input volume, not the decoder.
+
+### Benchmarks (package-benchmark, p50)
+
+Instructions and time; `rar5-fast` is the first working fast loop, `rar5-delta` adds the vector delta filter and
+`decodeLong` inlined, `rar5-fixes` is after the review's fixes. Times from the full runs (not interleaved: ±5–10%).
+
+| Benchmark | Metric | rar5-fast | rar5-delta | rar5-fixes | delta → fixes |
+|---|---|---:|---:|---:|---:|
+| Braid (14.9 MB) | Instructions | 284 M | 232 M | 213 M | −8.2% |
+| Braid | Time (µs) | 24,000 | 23,000 | 20,000 | −13.0% |
+| sg2, 7 volumes | Instructions | 42 G | 39 G | 37 G | −5.1% |
+| sg2 | Time (µs) | 3,253,000 | 3,527,000 | 3,219,000 | −8.7% |
+| solid VTK (1.78 GB) | Instructions | 8.397 G | 8.378 G | 8.357 G | −0.3% |
+| VTK | Time (µs) | 852,000 | 922,000 | 825,000 | −10.5% |
+| zeros (4.56 GB) | Instructions | 2.106 G | 2.107 G | 2.113 G | +0.3% |
+| zeros | Time (µs) | 161,000 | 167,000 | 154,000 | −7.8% |
+
+(The "+ CRC-32" rows move the same way, adding 4 M on Braid, 0.44 G on VTK, 1.1 G on zeros.) The review's fixes cost
+no instructions (the unrar write schedule, filters across window passes) except the history-saving copy, +2%
+instructions on VTK and no cycles.
+
+Instructions on sg2 (driver, no CRC), by step:
+
+| Step | Instructions |
+|---|---:|
+| Start | 42.7 G |
+| Literal-first check | 42.1 G |
+| Vector delta | 39.5 G |
+| `decodeLong` `@inline(__always)` | 37.9 G |
+| After the review fixes | 37.2 G |
+
+`mainBits` = 12 was tried: 44.2 G, reverted. The delta filter covers 1.35 GB of sg2's 2.66 GB output. sg2's symbols:
+289 M literals, 150 M matches (6 M at distance < 16), 76 K two-literal pairs, 31,546 table reads.
+
+### Allocations
+
+`Allocations:RAR5_decode_Braid`: 0 mallocs, 0 syscalls, 0 context switches (threshold
+`Thresholds/CompressionBenchmarks.Allocations:RAR5_decode_Braid.p90.json`).
+
+### Verification
+
+- `RAR_SAMPLES=… BULK_TESTS=1 swift test -c release --filter RAR5` over every RAR5 sample in TestData: 9.2 GiB in 6.9 s.
+
+  | Outcome | Count |
+  |---|---:|
+  | ok | 7,312 |
+  | corrupt, as unrar finds | 2 |
+  | unchecked | 5 |
+  | skipped archive | 41 |
+  | volume sets | 25 |
+
+- Truncation at every cut (bulk) and a trickle a byte at a time.
+- `RAR5CraftedTests`: 14 hand-made streams, each checked against unrar's output size and CRC-32.
+- Adversarial review: 13 defects, all fixed and each matched against unrar (write schedule; more than 8,192 filters;
+  filters in the window's next pass; copies overwriting history; empty or table-only blocks; negative staging counts
+  on truncated input; huge dictionaries; solid dictionaries larger than the window; incomplete Huffman tables; a
+  quadratic write-out). A 100-seed fuzz against unrar matched across input and output chunkings. unrar's multithreaded
+  decoder differs on one crafted stream: `-mt1` is the oracle.
+
 ## 2026-12-05, M3 Ultra: a benchmark pass (baselines `m3u-1205-before` → `m3u-1205-after`)
 
 Every build (`-portable`, `-portable-no-c` too); the before tree from a snapshot made before any change; Swift 6.4.4,

@@ -18,6 +18,9 @@
 	Single compressed files (2026-11-27): gzip (org.gnu.gnu-zip-archive, which .tgz conforms to), bzip2
 	(public.bzip2-archive), and xz (org.tukaani.xz-archive) are the system's; Zstandard (.zst) and LZMA (.lzma) have
 	only dynamic types, so they're imported below (UTType(filenameExtension:) on macOS 27.2).
+
+	RAR (.rar, every volume of a set: NAME.partN.rar) has only a dynamic type on macOS 27.2, so it's imported as
+	com.rarlab.rar-archive, RARLAB's identifier (2026-12-10).
 	-->
 	<key>UTImportedTypeDeclarations</key>
 	<array>
@@ -102,6 +105,29 @@
 				</array>
 			</dict>
 		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.rarlab.rar-archive</string>
+			<key>UTTypeDescription</key>
+			<string>RAR Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rar</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/vnd.rar</string>
+					<string>application/x-rar-compressed</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
@@ -164,6 +190,18 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>org.7-zip.7-zip-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>RAR Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(NUNARCHIVER_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.rarlab.rar-archive</string>
 			</array>
 		</dict>
 		<dict>

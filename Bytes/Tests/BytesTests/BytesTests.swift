@@ -1269,7 +1269,7 @@ func randomRoundTrips(count: Int, seed: UInt64) -> [RoundTrip] {
 
     struct Stop: Error {}
 
-    @Test func forEachStopsWhereBodyThrows() throws {
+    @Test func forEachStopsWhereBodyThrows() {
         let data = SampleBytes.random(100)
         var groups = BytesReader(data.span)
         var seen = 0

@@ -138,6 +138,14 @@ mca.
 
 ### Dynamic: what the program did
 
+**`Tools/compare-runs [--rounds N] [--keep-output] NAME=COMMAND...`** — whole programs against each other, interleaved
+(the order rotated each round), from `/usr/bin/time -l`: wall time (min and max), CPU time, instructions retired,
+cycles, and peak memory footprint per process, no attaching. For a driver against reference tools that
+package-benchmark can't run (RAR5: `rar5drive` against `7zz t -mmt1` and `unrar t -mt1`). Each COMMAND runs under
+`/bin/bash -c` (one argument; globs work), its output discarded; a non-zero exit stops the tool (exit 1). Counts
+include the kernel's work for the process and the shell's start (10–25 M instructions): compare programs that do
+seconds of work. Minimums are the figures to compare; times drift between runs, instruction counts don't.
+
 **`Tools/counters [--mode MODE] [--keep F.trace] [--time-limit T] [--timeout S] -- PROGRAM ARGS`** (or `--trace F`,
 `--list-modes`) — CPU Counters (xctrace; no sudo). `bottlenecks` (default): share of cycles useful /
 discarded / delivery (front end) / processing (back end); `delivery` breaks the front end down.
@@ -339,7 +347,23 @@ set failed); `fetch SET` also fetches the sets SET's generator reads. Tests that
   BytesCompression/Benchmarks/RESULTS-lz4-lzfse.md and RESULTS-lzbitmap.md say how to add them back as targets).
   Repository snapshots (`*.unpack.tar.gz`) are unpacked into a staging directory and swapped in; their `.unpacked`
   marker records every file's SHA-256, and a set that no longer matches it (a file deleted or edited, or left over
-  from an older pin) is unpacked again.
+  from an older pin) is unpacked again. A download's file name is a path inside its set (`sub/dir/name`, spaces
+  allowed as the line's last field; `.`, `..`, empty parts, tabs, and a leading `/` fail the set), and a set of many
+  files keeps its lines in a file named in `DOWNLOAD_LISTS` (`rar-samples-downloads`: 1,068 lines in
+  `Tools/test-data-generators/rar-samples/downloads.txt`). Every set's files are checked in one Perl process, so a
+  fetch with nothing to do takes about a second (a set of several GB longer: it hashes them, `rar-corpora` 10 s).
+  Also downloaded: `rar-reference-sources` (the unrar and 7-Zip sources `rar-references` builds),
+  `rar-samples-downloads` (what `rar-samples` is made of), and `rar-corpora` (3.4 GB of real RAR archives for
+  benchmarks: Zenodo's RAR 5 solid and 7-volume sets and RAR 2.9 archives, DEF CON 33's soundtracks, at
+  `zenodo-rar5-solid/…`, `defcon33/…`). Sets in `ON_REQUEST` (`rar-corpora`) are left out of a `fetch` that names no
+  set, with a note; named, they're fetched like any other.
+- **Seeds**: `TESTDATA_SEEDS=DIR[:DIR…]` names directories holding copies of downloads (the collection a set was
+  gathered in), so a fetch copies instead of downloading: a file is looked for at `SEED/SET/FILE`, `SEED/FILE`, and
+  `SEED/BASENAME`, then by SHA-256 among every file under the seeds (hashed once per set, only when the paths missed),
+  copied with `cp -c` (a clone on the same APFS volume) into the download staging and checked like a download. Seeds
+  are only read. `TESTDATA_SEEDS=~/Scratch/rar.noindex/samples:~/Scratch/rar.noindex/refs Tools/test-data fetch
+  rar-samples rar-corpora` takes everything but 7-Zip's 2 MB source tarball (and libarchive's and ClamAV's few source
+  files) from the local RAR collection.
 - **Generated** by a checked-in script, run with an empty staging directory as its argument that then replaces the
   set. `GENERATED`'s third column names the sets a generator reads, its fourth the tools whose resolved paths and
   versions are part of its hash (lz4; xz and zstd, each with Homebrew's library that it and Python's lzma and zstd
@@ -361,6 +385,19 @@ set failed); `fetch SET` also fetches the sets SET's generator reads. Tests that
   what `aa extract` and `ditto -x -k` made of each at generation time, read by DiskTestSupport's `TreeManifest`, so
   tests compare NativeAEA's and NativeZip's extractions item by item without running Apple's tools. When
   a generated file is what benchmarks measure, the generator checks its SHA-256 against the measured one.
+  `rar-references` (`Tools/test-data-generators/rar-references`, about a minute): unrar 7.30 beta 2 and 7-Zip 26.06
+  with its RAR codecs (Homebrew's 7zz has none), built from their pinned tarballs with Xcode's clang, as
+  `TestData/rar-references/unrar` and `7zz`: reference decoders for verdicts and timing, never linked into a package.
+  `rar-samples` (`Tools/test-data-generators/rar-samples`, about 50 s): 1,208 small RAR samples (47 MB; anything over
+  50 MB is in `rar-corpora`) from 13 projects' test suites (libarchive, junrar, rarfile, 7-Zip-JBinding,
+  SharpCompress, unrar.rs, …) and DEF CON 31, at `SET/FILE` as its `MANIFEST.tsv` lists them: cloned from
+  `rar-samples-downloads` or derived (uudecoded, uncompressed, byte arrays from libarchive's C sources, ClamAV's XOR
+  undone), each checked by SHA-256, nothing else in the tree. With `passwords.tsv` (archive, password; every volume
+  listed, one row per password where entries differ) and the reference unrar's manifests, made at generation time:
+  `reference/unrar-t.tsv` (each sample without a password and with each of its passwords: unrar t's exit status and
+  name, the listing's Details line, its messages) and `reference/unrar-files.tsv` (every entry `unrar lt` lists: size,
+  packed size, UTC mtime, attributes, CRC32 or BLAKE2, host, compression, flags, link target, and the entry's `unrar t`
+  result); formats in `make-samples.sh`.
 
 Don't check in archives, images, or other test binaries: add a download line or a generator to the script.
 Scripts that write test data source `Tools/lib/testdata.sh` and call `in_testdata PATH` before every write or

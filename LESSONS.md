@@ -30,6 +30,9 @@ Where to look:
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
   storage…". Secrets (clearing, where `~Copyable` spreads): "One AEAD protocol, fixed-size keys, and secrets".
+- RAR5 decoding (a 7-Zip-style fast loop, register pressure from rare calls, `inout` readers, unrar's write schedule
+  deciding which filters apply, wide copies clobbering history, `unrar -mt1` as the oracle): "RAR5 in Swift
+  (2026-12-10)".
 - Compression codecs: "Compression and crypto", "Apple Encrypted Archives and the LZMA decoder", "Xcode's `.xip`…",
   "Every zip method in Swift", "Zstandard encoding", "One-shot reuse and gzip members", "The fix plan", "Small inputs
   and making coders", "Matching libzstd 1.6.0's encoder cycle for cycle", "Errors that say what failed…".
@@ -2481,3 +2484,39 @@ Set up for `SwiftWASMFetch` (`README.md`).
   throws `JSException`, so `do throws(JSException)` and map to the wrapper's own error. `JSClosure.async` with
   `JavaScriptEventLoop.installGlobalExecutor()` in a synchronous `main` gives JavaScript a promise-returning Swift
   function. Node's fetch rejects a refused connection with `TypeError: fetch failed`.
+
+## RAR5 in Swift: a register loop, rare calls, and unrar's write schedule (2026-12-10)
+
+`RAR5Decoder`, `RARHuffman`, `RARFilters` in BytesCompression; numbers in `BytesCompression/RESULTS.md`, 2026-12-10;
+plan and progress in `Writeups/RAR-Plan-2026-12-09.md`. Result: fastest of Swift, 7-Zip, and unrar (`-mt1` and
+multithreaded) in time and cycles on every stream, 37.2 G instructions on sg2 from 42.7 G.
+
+- **An `inout` bit reader stays in memory.** Passing the reader `inout` to an out-of-line function kept it in memory
+  for the whole loop. `readFilter` takes it by value and returns it.
+- **Register pressure comes from rare calls.** An `@inline(never)` `decodeLong` (a slow path, about once per 30 K
+  symbols) forced spills of the hot state around its call site; `@inline(__always)` cut 1.5 G instructions on sg2
+  (39.5 G → 37.9 G). The remaining spills come from other rare calls (`readFilter`, `copyFar`, `LZCopy.repeating`),
+  deferred as minor.
+- **7-Zip's split beat one general loop with per-symbol checks:** a fast loop that stops a longest match short of the
+  window's end and the read border (`decodeFast`), and a one-symbol general path for everything else (wrap, block
+  ends, the write border: `decodeOne`).
+- **Distance entries carry their work.** A slot's table entry holds its base and length bonus, so a match computes
+  nothing per symbol. `mainBits` = 12 instead of 11 cost more (44.2 G against 42.7 G at the time): reverted.
+- **Profilers name the wrong function.** A load's cost was attributed to the getter after it; read the disassembly
+  around the hot address.
+- **Matching unrar's write schedule is correctness, not only timing.** Filters apply at write-outs, so when write-outs
+  happen decides which filters apply. Out-of-order filters, a full queue, and a filter one window ahead each produced
+  different bytes until the schedule matched `UnpWriteBuf` exactly (every 4 MiB or a window's worth if smaller, a full
+  filter queue, the file's end; filtered blocks written whole, even past the file's size, so a file can finish at a
+  write point past its size).
+- **A wide-copy overrun can clobber history.** A 16-byte copy writes up to 16 bytes past a match's end. On the
+  window's later passes those bytes are the previous pass's data, which a later match at a distance in (W−16, W] still
+  reads. The fix saves and restores the 16 bytes after each match once the window has wrapped: +2% instructions on VTK,
+  no cycles. No sample archive caught it; the review did.
+- **Use unrar's single-threaded decoder as the oracle (`-mt1`).** Its multithreaded decoder differed on a crafted
+  stream. The same review found 13 defects every sample test passed (more than 8,192 filters, empty or table-only
+  blocks, negative staging counts on truncated input, huge or larger-than-window dictionaries, incomplete Huffman
+  tables, a quadratic write-out); a 100-seed fuzz against `unrar -mt1` across input and output chunkings agreed after.
+- **A tool for whole-program comparison:** `Tools/compare-runs` interleaves programs under `time -l` (wall,
+  instructions, cycles, peak memory); with it the driver's 400 and 726 MiB peaks were seen to be the input volumes the
+  driver holds, not the decoder.

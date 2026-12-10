@@ -74,6 +74,8 @@ enum Step: Sendable {
     /// Another name for the file of step `to` (planned `hardLinked`).
     case hardLink([UInt8], to: Int)
     case hardLinkPath([UInt8], target: [UInt8])
+    /// A file copy of the entry at `source` (`fileCopy(_:ofPath:metadata:tag:)`).
+    case copy([UInt8], source: [UInt8], metadata: EntryMetadata)
     /// `addAttachments(toPath:)` with one attribute, `com.example.t`.
     case attachments([UInt8], attribute: [UInt8])
     case device([UInt8])
@@ -89,6 +91,10 @@ enum Step: Sendable {
     static func link(_ path: String, target: String) -> Step { .link(Array(path.utf8), target: target) }
     static func hardLink(_ path: String, to step: Int) -> Step { .hardLink(Array(path.utf8), to: step) }
     static func hardLinkPath(_ path: String, target: String) -> Step { .hardLinkPath(Array(path.utf8), target: Array(target.utf8)) }
+    static func copy(_ path: String, of source: String, metadata: EntryMetadata = .init()) -> Step {
+        .copy(Array(path.utf8), source: Array(source.utf8), metadata: metadata)
+    }
+
     static func attachments(_ path: String, attribute: [UInt8]) -> Step { .attachments(Array(path.utf8), attribute: attribute) }
 }
 
@@ -122,6 +128,8 @@ func plan(
             try planner.hardLink(EntryPath(validating: path.span.bytes), to: tokens[to], tag: index)
         case let .hardLinkPath(path, target):
             try planner.hardLink(EntryPath(validating: path.span.bytes), toPath: EntryPath(validating: target.span.bytes), tag: index)
+        case let .copy(path, source, metadata):
+            try planner.fileCopy(EntryPath(validating: path.span.bytes), ofPath: EntryPath(validating: source.span.bytes), metadata: metadata, tag: index)
         case let .attachments(path, attribute):
             try planner.addAttachments(attributes: testAttribute(attribute).span.bytes, accessControlList: RawSpan(), toPath: EntryPath(validating: path.span.bytes), tag: index)
         case let .device(path):

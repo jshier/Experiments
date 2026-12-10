@@ -16,6 +16,24 @@ SDK tree of 6,649 items, 91 MB, in six formats), `sdk-compressed` (the same tree
 codec; new set), `archive-coverage`, `nativezip-formats`, `native7z-formats`, `mac-encodings`, and with `--xcode` the
 Xcode archives in `~/Scratch`.
 
+## 2026-12-10: RAR (NativeRar through NativeArchives)
+
+M3 Ultra (32 cores), macOS 27.2.1, Xcode 27.3, a local Release build (`mise run build --release`), load average 3–5.
+`mise run bench --rounds 2` on three RAR sets added to the default list (a volume set is cloned whole and its size
+summed; the app is opened on one volume). Every archive expanded with no warning; sg2's tree is identical to unrar's
+(contents, modes, times).
+
+| Archive | Packed | Written | Entries | App s (two rounds) | Before read-ahead |
+|---|---|---|---|---|---|
+| `sg2.part03.rar` (7 volumes, 6,714 files, opened on the third) | 640 MB | 2.66 GB | 6,715 | 1.43, 1.50 | 1.41, 1.42 |
+| `local3b_kf5_15_utm_vtk.rar` (one solid stream, one file) | 189 MB | 1.78 GB | 1 | 1.06, 1.06 | 1.58, 1.60 |
+| `test_read_format_rar5_multiple_files_solid.rar` | 4 KB | 16 KB | 4 | 0.056, 0.057 | 0.06 |
+
+The bench reads each archive from a fresh clone, so its pages aren't cached: VTK's single decoding thread stalled on
+each page fault until NativeRar asked for its volume's pages 32 MiB ahead (Disk's `MappedFile.willNeed`,
+`Disk/RESULTS.md` 2026-12-10). Warm, `nunarchive -d` expands VTK in 0.99 s (unrar 1.30 s) and sg2 in 1.06 s (unrar 8.1
+s). Opening several volumes of one set at once expands it once (`Archiver.volumeSet(of:)`).
+
 ## 2026-11-29: baseline, 1.0 (1), the distributed build
 
 M3 Ultra (32 cores), macOS 27.2.1, Xcode 27.3 (27C5035i). The app measured is the exported Developer ID build

@@ -109,19 +109,9 @@ extension Destination {
         // Unsafe (here and below): `path` as a `PathRef` for errors and the calls that report with it. Safe: the
         // caller's NUL-terminated string, valid for this call; every use reads it before this returns.
         let name = unsafe PathRef(cString: path)
-        // Unsafe: `target` to `openat`. Safe: the caller's NUL-terminated string; read only during the call.
-        let source = unsafe Sys.openat(root, target, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | openBeneath)
-        // Unsafe: `target` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.
-        guard source >= 0 else { throw .system("open", path: unsafe PathRef(cString: target), code: errno) }
+        // Unsafe: the two C strings to `openCopySource`. Safe: the caller's, NUL-terminated, valid for the call.
+        let (source, info) = try unsafe openCopySource(target, for: name, made: made, operation: "link")
         defer { Sys.close(source) }
-        var info = stat()
-        guard Sys.fstat(source, &info) == 0 else { throw .system("stat", path: unsafe PathRef(cString: target), code: errno) }
-        // Only a file has more than one name.
-        guard info.st_mode & S_IFMT == S_IFREG else { throw .system("link", path: name, code: ENOTSUP) }
-        // The file the extraction made there (when its writer recorded it), not another put at its path since.
-        if let made, made.device != info.st_dev || made.inode != info.st_ino {
-            throw .refused("\(unsafe PathRef(cString: target).string) was replaced after it was written: not copied to \(name.string)")
-        }
         // Unsafe: `path` to `createFile`. Safe: NUL-terminated, valid for the call.
         let copy = try unsafe createFile(root, path, mode: 0o600, path: name)
         if copy < 0 { return .skipped }
@@ -154,6 +144,72 @@ extension Destination {
             throw failure
         }
         countShortfall(.copiedHardLink)
+        return .made
+    }
+
+    /// Opens the file at `source` (from the destination) to be copied to `name`, and its `stat`: a file (else
+    /// `ENOTSUP` from `operation`), and the one the extraction made there when its writer recorded that (`made`).
+    private func openCopySource(_ source: UnsafePointer<CChar>, for name: PathRef, made: FileIdentities.Identity?, operation: String) throws(DiskError) -> (Int32, stat) {
+        // Unsafe: `source` to `openat`. Safe: the caller's NUL-terminated string; read only during the call.
+        // Non-blocking: a FIFO the user had at the path opens at once (and is refused below) instead of waiting for a
+        // writer; a regular file reads the same.
+        let descriptor = unsafe Sys.openat(root, source, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC | openBeneath)
+        // Unsafe: `source` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.
+        guard descriptor >= 0 else { throw .system("open", path: unsafe PathRef(cString: source), code: errno) }
+        var info = stat()
+        do throws(DiskError) {
+            // Unsafe: as above.
+            guard Sys.fstat(descriptor, &info) == 0 else { throw .system("stat", path: unsafe PathRef(cString: source), code: errno) }
+            // Only a file has more than one name, or is copied.
+            guard info.st_mode & S_IFMT == S_IFREG else { throw .system(operation, path: name, code: ENOTSUP) }
+            // The file the extraction made there (when its writer recorded it), not another put at its path since.
+            if let made, made.device != info.st_dev || made.inode != info.st_ino {
+                // Unsafe: as above.
+                throw .refused("\(unsafe PathRef(cString: source).string) was replaced after it was written: not copied to \(name.string)")
+            }
+        } catch {
+            Sys.close(descriptor)
+            throw error
+        }
+        return (descriptor, info)
+    }
+
+    /// Makes `path` a copy of the file at `source` (both from the destination, NUL-terminated, valid for the call): a
+    /// file copy (``Planner/fileCopy(_:ofPath:metadata:tag:)``), made after the writers, before the hard links.
+    ///
+    /// The copy is created as a file is (``DestinationOptions/existingItems`` applies to it), then gets the source's
+    /// data (`fcopyfile`'s `COPYFILE_DATA`: not its extended attributes or ACL, as unrar copies only the data), the
+    /// options' quarantine, and `metadata`'s mode, times, owner (as root), and flags in one `fsetattrlist`, last. A copy
+    /// that fails is removed.
+    ///
+    /// - Returns: ``ItemOutcome/made``, or ``ItemOutcome/skipped`` if something was there and the policy is
+    ///   ``ExistingItemPolicy/skip``.
+    func makeFileCopy(_ path: UnsafePointer<CChar>, of source: UnsafePointer<CChar>, metadata: EntryMetadata, made: FileIdentities.Identity?) throws(DiskError) -> ItemOutcome {
+        // Unsafe: `path` as a `PathRef`, and both C strings to `openCopySource`. Safe: the caller's NUL-terminated
+        // strings, valid for this call; every use reads them before this returns.
+        let name = unsafe PathRef(cString: path)
+        let (input, _) = try unsafe openCopySource(source, for: name, made: made, operation: "copyfile")
+        defer { Sys.close(input) }
+        let final = finalMode(metadata.mode, default: 0o644)
+        let creation = creationMode(final)
+        // Unsafe: `path` to `createFile`. Safe: NUL-terminated, valid for the call.
+        let copy = try unsafe createFile(root, path, mode: creation, path: name)
+        if copy < 0 { return .skipped }
+        var failure: DiskError?
+        do throws(DiskError) {
+            if Sys.fcopyfile(input, copy, Int32(COPYFILE_DATA)) != 0 { throw .system("copyfile", path: name, code: errno) }
+            var attributes = attributes(metadata, mode: final, created: createdMode(creation), compressed: false)
+            try finish(copy, attributes: &attributes, path: name)
+        } catch {
+            failure = error
+        }
+        let closed = Sys.closeChecked(copy)
+        if failure == nil, closed != 0 { failure = .system("close", path: name, code: closed) }
+        if let failure {
+            // Unsafe: `path` to `unlinkat`. Safe: NUL-terminated, valid for the call.
+            _ = unsafe Sys.unlinkat(root, path, AT_SYMLINK_NOFOLLOW_ANY | atBeneath)
+            throw failure
+        }
         return .made
     }
 

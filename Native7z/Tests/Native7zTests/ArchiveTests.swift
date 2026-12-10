@@ -119,7 +119,7 @@ struct ArchiveTests {
     }
 
     @Test
-    func refusesMultiVolume() throws {
+    func refusesMultiVolume() {
         #expect(throws: SevenZipError.multiVolumeUnsupported) {
             _ = try SevenZipArchive(path: Fixtures.path("multi.7z.001"))
         }

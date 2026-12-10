@@ -226,6 +226,24 @@ public final class MappedFile: Sendable {
         // promise).
         return unsafe UnsafeRawBufferPointer(start: base + range.lowerBound, count: range.count)
     }
+
+    /// Asks the kernel to read `range` in ahead of use, without waiting (`MADV_WILLNEED`): a reader of a cold file keeps
+    /// a window paged in ahead of itself rather than stalling on each page's fault (a solid RAR stream decoded on one
+    /// thread: 1.6 s → 1.05 s cold, Disk/RESULTS.md 2026-12-10). Advice only: nothing is read here, nothing fails.
+    ///
+    /// - Precondition: `range` lies within `0...count`.
+    public func willNeed(_ range: Range<Int>) {
+        precondition(range.lowerBound >= 0 && range.upperBound <= count, "a range outside the mapping")
+        guard let base = unsafe base, !range.isEmpty else { return }
+        // From the page holding the range's start (`madvise` takes page-aligned addresses); the mapping itself starts
+        // `lead` bytes before `base`, on a page boundary.
+        let page = Int(getpagesize())
+        let first = (lead + range.lowerBound) & ~(page - 1)
+        Sys.countOther()
+        // Unsafe: advice on part of the mapping. Safe: from a page boundary within the mapping (`first` <= `lead +
+        // range.lowerBound`) to the range's end, inside it; advice changes no contents.
+        _ = unsafe madvise(UnsafeMutableRawPointer(mutating: base - lead + first), lead + range.upperBound - first, MADV_WILLNEED)
+    }
 }
 
 /// One file written at a path of the caller's choosing, outside any ``Destination``: a decrypted or converted stream.

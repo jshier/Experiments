@@ -68,6 +68,8 @@ extension Planner {
         do {
             // Files the links and special files replace (`.keepLast`), set aside before anything takes their names.
             try setAsideReplaced(shared)
+            // Copies before the hard links: a link to a copy links the copy.
+            try await fileCopyPass(shared, width: width, progress: progress)
             let refused = try await hardLinkPass(shared, width: width, progress: progress)
             phase(.hardLinks, &phases)
             try specialPass(shared, progress: progress)
@@ -192,8 +194,8 @@ extension Planner {
         let refused = Mutex<[Int]>([])
         try await inLanes(links.count, width: width) { index throws(DiskError) in
             let link = links[index]
-            // Replaced by a later entry at the same item; or not this pass's.
-            if link.struck || link.toLink != toLinks { return }
+            // Replaced by a later entry at the same item; not this pass's; or a copy (made before).
+            if link.struck || link.toLink != toLinks || link.isCopy { return }
             do throws(DiskError) {
                 // Unsafe: two C strings from the arena to `makeHardLink`. Safe: `link.path` and `link.target` are
                 // offsets `storePath` returned (the link's path, and the path of the file it names: from the token
@@ -218,6 +220,45 @@ extension Planner {
         report.hardLinks += counter.value
         report.skipped += skipped.value
         return refused.withLock { $0 }
+    }
+
+    /// The copies (``Planner/fileCopy(_:ofPath:metadata:tag:)``), each a file of its own with its own metadata
+    /// (``Destination/makeFileCopy(_:of:metadata:made:)``). Counted in ``ExtractionReport/files``.
+    private mutating func fileCopyPass(_ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?) async throws(DiskError) {
+        guard !copies.isEmpty else { return }
+        // A copy whose source had nothing planned may copy what was in the destination, not what a later entry made
+        // there (unrar refuses a reference to a later entry): those fail.
+        var later: Set<Int> = []
+        for index in hardLinks.indices where hardLinks[index].sourceUnplanned && !hardLinks[index].struck {
+            let count = setPath(stored: hardLinks[index].target)
+            if ((try? findClaim(count, hash: fold(count))) ?? -1) >= 0 { later.insert(index) }
+        }
+        let links = hardLinks, copies = copies, destination = destination
+        let context = context
+        let counter = RelaxedCounter(), skipped = RelaxedCounter()
+        try await inLanes(links.count, width: width) { [later] index throws(DiskError) in
+            let link = links[index]
+            if link.struck || !link.isCopy { return }
+            do throws(DiskError) {
+                if later.contains(index) {
+                    // Unsafe: the source's path, from the arena. Safe: as below.
+                    throw .refused("a copy of \(unsafe PathRef(cString: arena.cString(link.target)).string), which a later entry makes")
+                }
+                let made = link.targetIdentity >= 0 ? context.identities[link.targetIdentity] : nil
+                // Unsafe: two C strings from the arena to `makeFileCopy`. Safe: as in the hard-link pass.
+                if try unsafe destination.makeFileCopy(arena.cString(link.path), of: arena.cString(link.target), metadata: copies[link.copy], made: made) == .made {
+                    counter.add()
+                } else {
+                    skipped.add()
+                }
+                progress?.add(entries: 1, bytes: 0)
+            } catch {
+                // Unsafe: the copy's path, from the arena, to `record`. Safe: the same NUL-terminated string.
+                try unsafe Self.record(context, error, path: arena.cString(link.path), tag: link.tag)
+            }
+        }
+        report.files += counter.value
+        report.skipped += skipped.value
     }
 
     /// The hard links the volume refused, made as copies of their files (``Destination/copyRefusedHardLink(_:to:)``).
@@ -342,7 +383,7 @@ extension Planner {
         // The names each file may have: itself and the hard links planned to it. One with more isn't the file the
         // extraction made (another name for someone else's file, put at its path since).
         var linksTo: [Int: Int] = [:]
-        for link in hardLinks where !link.struck {
+        for link in hardLinks where !link.struck && !link.isCopy {
             linksTo[link.target, default: 0] += 1
         }
         var names: [Int] = []

@@ -161,6 +161,36 @@ struct ArchiverTests {
         await store.dismount()
     }
 
+    @Test func `a RAR volume set expands once`() async {
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+        let first = URL(filePath: "/archives/Backup.part1.rar")
+        let others = [URL(filePath: "/archives/Backup.part2.rar"), URL(filePath: "/archives/backup.PART10.RAR")]
+        // Another folder's set, and a name that isn't a volume's, are archives of their own.
+        let elsewhere = URL(filePath: "/other/Backup.part2.rar")
+        let plain = URL(filePath: "/archives/Backup.rar")
+
+        await store.send(.archivesOpened([first] + others + [elsewhere, plain])) {
+            $0.expansions = [
+                Expansion.State.DebugSnapshot(id: UUID(1), archive: first),
+                Expansion.State.DebugSnapshot(id: UUID(2), archive: elsewhere),
+                Expansion.State.DebugSnapshot(id: UUID(3), archive: plain),
+            ]
+        }
+        // Opened again while it's expanding: nothing new.
+        await store.send(.archivesOpened(others))
+
+        for archive in [first, elsewhere, plain] {
+            #expect(await expander.waitForStart(of: archive))
+            expander.finish(archive, with: .cancelled)
+            await store.receive(\.expansions, timeout: .seconds(5)) {
+                $0.expansions.removeFirst()
+            }?.value
+        }
+        await store.dismount()
+    }
+
     @Test func cancel() async {
         let store = await TestStoreActor(initialState: Archiver.State()) {
             Archiver()

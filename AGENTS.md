@@ -20,12 +20,13 @@ Independent experiments, each its own SwiftPM package (no root package):
 | Project | What | Record |
 |---|---|---|
 | `Bytes` | Span-based binary reading/writing (bit and byte cursors, bit fields, records), SIMD scanning (`ByteLanes`, NEON via `CBytesNEON`), checksums, buffers; `BytesBase64`; `BytesAsync` (async pipelines and the waiting primitives Disk, NativeAEA, NativeZip share); `BytesMacros`; `BytesFoundation`; `BytesCrypto` (AEADs on ARM's AES/PMULL, hashes, KDFs, TLS 1.3, P-256/P-384, HPKE, RSA, DER/PEM/X.509) | `Benchmarks/RESULTS.md`, `RESULTS-*.md` |
-| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz, bzip2, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
+| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz, bzip2, RAR5, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
 | `MQTT` | MQTT 5 packets on Bytes | `Benchmarks/RESULTS.md` |
 | `SocketStream` | MQTT over sockets with a PR toolchain's I/O, compressed and TLS-encrypted through Bytes pipelines | `RESULTS.md` |
 | `NativeZipArchive` | ZIP extraction, every method and encryption in Swift; `ZipExtractor`; typed `throws(ZipError)` | `Benchmarks/RESULTS.md` |
 | `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, extracted as `aa extract`/`xip --expand` do; `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
 | `Native7z` | 7z extraction (every coder 7-Zip writes, AES), folders in parallel through Disk | `RESULTS.md` |
+| `NativeRar` | RAR5 extraction (multi-volume sets, solid streams, links and file copies) on BytesCompression's `RAR5Decoder`, streams in parallel through Disk; references unrar and 7-Zip in `TestData/rar-references` | `RESULTS.md` |
 | `NativeMacEncodings` | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble decoded through Disk | `RESULTS.md` |
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `nunarchive` | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
@@ -165,6 +166,7 @@ One line each; the reference is `Tools/README.md`.
 | `runtime-count` | LLDB breakpoints that count (`swift_task_switch`, `swift_allocObject`, `malloc`); `--who SYM=REG`; perturbs timing |
 | `allocations [--history]` | Instruments' Allocations, live callers; `--history` for freed ones (malloc stack logging) |
 | `tasks` | Swift Concurrency template: real hops per task (moves, not executor checks: pair with `runtime-count`) |
+| `compare-runs [--rounds N] NAME=COMMAND…` | Whole programs interleaved under `time -l`: wall, CPU, instructions, cycles, peak memory per process; a driver against reference tools (`7zz`, `unrar`) |
 | `syscalls [--threads] [--callers N] [--call RE] -- PROGRAM` | System Trace (no sudo): every syscall by name with count, time, errors, per thread and by caller; the breakdown behind package-benchmark's `.syscalls` count |
 | `bench-table PKG BASELINE…` | Baselines side by side, units normalized, 3–4 significant digits |
 | `slim-baselines` | Shrinks saved baselines ~9x without changing what they report; run after every `baseline update` |

@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UTType(importedAs: "org.lz4.lz4-archive"),
         UTType(importedAs: "com.apple.lzfse-archive"),
         UTType("org.7-zip.7-zip-archive"),
+        UTType(importedAs: "com.rarlab.rar-archive"),
     ].compactMap(\.self)
 
     private lazy var progressWindow = ProgressWindowController(store: store)

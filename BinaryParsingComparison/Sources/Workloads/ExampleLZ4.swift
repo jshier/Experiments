@@ -238,8 +238,7 @@ extension ExampleLZ4: ExpressibleByParsing {
 
                     guard seq.offset <= blockData.count else {
                         throw ExampleError(
-                            description:
-                            "Tried to offset too much: \(seq.offset) with count \(blockData.count)"
+                            description: "Tried to offset too much: \(seq.offset) with count \(blockData.count)"
                         )
                     }
 

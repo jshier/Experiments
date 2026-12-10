@@ -57,6 +57,16 @@
 #                         HTTPBytes' benchmarks), and tests/top1k, real requests and responses from the Tranco top 1,000.
 #   swift-crypto          apple/swift-crypto 5.2.0 (Apache-2.0, at b0b1963), unpacked: the source swift-crypto-boring
 #                         patches.
+#   rar-reference-sources unrar 7.30 beta 2's source (rarlab's unrarsrc-7.3.2.tar.gz) and 7-Zip 26.06's (ip7z/7zip at
+#                         d3296e3), kept packed: rar-references builds them.
+#   rar-samples-downloads The RAR samples rar-samples is made of, as published (1,061 files from 13 projects' test suites
+#                         at pinned commits, and DEF CON 31's two small archives), and the sources it derives the rest
+#                         from; listed in Tools/test-data-generators/rar-samples/downloads.txt.
+#   rar-corpora           Large real RAR archives for benchmarks (3.4 GB; fetched only by name, see ON_REQUEST): Zenodo's
+#                         RAR 5 solid (189 MB) and 7-volume (640 MB) sets, its RAR 2.9 archives (MITgcm_c67k, 99 MB;
+#                         code4bench, 636 MB with an entry over 4 GB; howfar, 266 MB; prec_asc, 298 MB), and DEF CON 33's
+#                         two soundtrack archives (949 MB stored FLAC, 331 MB Opus), at the paths they have in the
+#                         collection rar-samples comes from (zenodo-rar5-solid/…, defcon33/…).
 # Repository snapshots are `*.unpack.tar.gz` files: unpacked (top directory stripped) into a staging directory beside
 # the set's, with the set's downloaded files, then swapped in for the set's directory. Its `.unpacked` marker holds the
 # tarballs' SHA-256s and a manifest of every file (SHA-256) and link: a set whose files no longer match (one deleted or
@@ -119,8 +129,23 @@
 #                         LZFSE, compress's .Z) and plain, each checked to decompress to the same tar, for the Nunarchiver
 #                         app's baseline (Nunarchiver's `mise run bench`) and the single-file decoders
 #                         (NativeArchives/Fixtures/sdk-compressed; needs sdk-shaped, Homebrew's xz, zstd, lz4; about 250 MB).
+#   rar-references        unrar 7.30 beta 2 (`unrar`) and 7-Zip 26.06 with its RAR codecs (`7zz`; Homebrew's has none),
+#                         built from rar-reference-sources with Xcode's clang: the reference decoders for verdicts,
+#                         manifests, and timing, never linked into a package (Tools/test-data-generators/rar-references;
+#                         about a minute).
+#   rar-samples           1,208 small RAR samples (47 MB; every one under 50 MB, the rest are rar-corpora): projects'
+#                         test archives (libarchive, junrar, rarfile, 7-Zip-JBinding, SharpCompress, unrar.rs, …),
+#                         hostile and malformed ones included, laid out SET/FILE as their MANIFEST.tsv lists them; the
+#                         ones published as they are cloned from rar-samples-downloads, the rest derived (uudecoded,
+#                         uncompressed, byte arrays from C sources, ClamAV's XOR undone), each checked by SHA-256. With
+#                         passwords.tsv (each encrypted sample's passwords) and reference/unrar-t.tsv and
+#                         reference/unrar-files.tsv: rar-references' unrar's verdict on every sample, without and with
+#                         its passwords, and every entry it lists, with its test result (formats in the generator,
+#                         Tools/test-data-generators/rar-samples/make-samples.sh; about 50 s).
 #
-# To add a set: add lines to DOWNLOADS (set, URL, SHA-256, file name) or a line to GENERATED (set, generator
+# To add a set: add lines to DOWNLOADS (set, URL, SHA-256, file name: a path inside the set, `sub/dir/name` too, the rest
+# of the line, so it may hold spaces; no `.`, `..`, or empty parts, no tab, no leading `/`; a set of many files can keep
+# its lines in a file of its own named in DOWNLOAD_LISTS) or a line to GENERATED (set, generator
 # script relative to the repository, then after commas any files outside its directory it reads (hashed with it), the
 # sets it reads, and the tools whose paths and versions matter (lz4, xz with Homebrew's liblzma, zstd with Homebrew's
 # libzstd, python3, openssl, clang, 7zz, macos by product and build version, sdk: Xcode's macOS SDK by path, version,
@@ -128,6 +153,14 @@
 # generated set comes after it in GENERATED. Generators run with a fixed PATH, Homebrew's bin then /usr/bin:/bin:/usr/sbin:/sbin
 # (TESTDATA_GENERATOR_PATH replaces it), and their tools are looked up there, so the same tools run, and hash alike,
 # whatever PATH the fetch had. TESTDATA_HOMEBREW_DIR replaces Homebrew's prefix (tests point it at fake libraries).
+# A set named in ON_REQUEST (large downloads) is left out of a `fetch` that names no set, with a note; named, it's fetched
+# like any other.
+#
+# Seeds: TESTDATA_SEEDS names directories (separated by colons) that may hold copies of downloads, such as the collection
+# a set was first gathered in, so a fetch takes them from there instead of the network. A file to download is looked
+# for at SEED/SET/FILE, SEED/FILE, and SEED/BASENAME, then, if none of those has its SHA-256, among every file under
+# the seeds by SHA-256 (hashed once per set, only when a lookup by path missed). A match is copied (`cp -c`: a clone
+# on the same APFS volume) into the download staging and checked by SHA-256 like a download. Seeds are only read.
 #
 # Everything this script and the generators write or delete is checked to be inside TestData/ first
 # (`in_testdata` in Tools/lib/testdata.sh: no symbolic links, and TestData itself not a link unless
@@ -226,7 +259,34 @@ httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5
 http-parser https://raw.githubusercontent.com/nodejs/http-parser/ec8b5ee63f0e51191ea43bb0c6eac7bfbff3141d/test.c 5fb25742a1bafc286ebf0af35c36b854fdc8152537719d5bd38b81a15e9256f7 test.c
 swift-crypto https://github.com/apple/swift-crypto/archive/b0b1963823fe828065ef49c09c8c9489f43cf7be.tar.gz b1dc2f90e77987046ff1b58c2da185cd7adb136ad30ecec9d99b0bc8e2ea2f19 swift-crypto-5.2.0.unpack.tar.gz
 h2o https://github.com/h2o/h2o/archive/d3e43fcf00c3e6b17826b95d2d362d646185918a.tar.gz 23706494c2ad840ff4786c4d18fd8438e369399afc98e5f6038c42cca71cf838 h2o-d3e43fc.tar.gz
+rar-reference-sources https://www.rarlab.com/rar/unrarsrc-7.3.2.tar.gz f61a1160d6e2ebbda2ad353c8e82f62ab4312f97fde23c6c2c982d25e0014f99 unrarsrc-7.3.2.tar.gz
+rar-reference-sources https://github.com/ip7z/7zip/archive/d3296e39e1f1f92c7b41c0c3848e65640428d42d.tar.gz adef737a73a2668d26c0733e496e1600662af2a8779e084e6475a0162e012576 7zip-26.06.tar.gz
+rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20flac.rar d0b864d8759b998daa1aaf3c7c73bb1dd2d1a54ac9cb0d12fe82691d941c39bd defcon33/DEF CON 33 OST - flac.rar
+rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20opus%20320k.rar ee08c0264c82397a2c7c2dd91d7a28a6ccb991f56099782ff7448f4970841afa defcon33/DEF CON 33 OST - opus 320k.rar
+rar-corpora https://zenodo.org/records/8298366/files/MITgcm_c67k.rar 077db3f7d29357abd0b7ac891884eac04a1f69b206658ecc19686aa743221b67 zenodo-rar4/MITgcm_c67k.rar
+rar-corpora https://zenodo.org/records/2582968/files/code4bench.rar 91508eeee93e0e1a6ce5f362834571954e8627cf9f69a0c4c5659ced1e26fc7b zenodo-rar4/code4bench.rar
+rar-corpora https://zenodo.org/records/1209483/files/howfar.rar 4ddfa34305557f66b4f3c05a1f8d29e2fca0c5e14faa6a90ea591e71575b8893 zenodo-rar4-howfar/howfar.rar
+rar-corpora https://zenodo.org/records/8269792/files/prec_asc.rar 3f6acc0ab840b9532afe8f8d59d98a246dd65d5ef622c8954d3477ceca499a77 zenodo-rar4-prec/prec_asc.rar
+rar-corpora https://zenodo.org/records/3958910/files/sg2.part01.rar 20aa1ad7e1a442b842f7683076e9b64702c403b41df95d5041141916bb5f285c zenodo-rar5-multivolume/sg2.part01.rar
+rar-corpora https://zenodo.org/records/3958910/files/sg2.part02.rar 02bef0e837d78e3465b677c30786551c8630dae61669fc4773f7db44196b0e42 zenodo-rar5-multivolume/sg2.part02.rar
+rar-corpora https://zenodo.org/records/3958910/files/sg2.part03.rar 1e382fa559ca3ee5a682bce8a1603a9484e52002863a21cd83ac378e1ebf5329 zenodo-rar5-multivolume/sg2.part03.rar
+rar-corpora https://zenodo.org/records/3958910/files/sg2.part04.rar aed2c081e32d43bf28bfb633a4036bc3d04898edb3bf68f4e188db2d015abd96 zenodo-rar5-multivolume/sg2.part04.rar
+rar-corpora https://zenodo.org/records/3958910/files/sg2.part05.rar 1205d162186f165650f86d5aa7cd43c0ee5e4feb04ddbe7616a22bc45ca69529 zenodo-rar5-multivolume/sg2.part05.rar
+rar-corpora https://zenodo.org/records/3958910/files/sg2.part06.rar efa45ed95f2232bdb8242bfc2d6818b1900996bbf341b3d28e0f2db2582a7b3c zenodo-rar5-multivolume/sg2.part06.rar
+rar-corpora https://zenodo.org/records/3958910/files/sg2.part07.rar fefc0b477ad56d6d3d22c35a5fb21cd85b275d99e87310fc1b6010659f0b9ebb zenodo-rar5-multivolume/sg2.part07.rar
+rar-corpora https://zenodo.org/records/3724084/files/local3b_kf5_15_utm_vtk.rar 6cf3ea9087c840ba1cf5cae0e5811b0312b7d49336f5b3960820c3af5dc9cf32 zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar
 "
+# Files of DOWNLOADS lines (relative to the repository; blank lines and `#` lines skipped), appended to DOWNLOADS: for
+# sets of many files.
+DOWNLOAD_LISTS="
+Tools/test-data-generators/rar-samples/downloads.txt
+"
+for list in $DOWNLOAD_LISTS; do
+    [[ -f "$EXPERIMENTS_DIR/$list" ]] || die "the download list $list isn't there"
+    DOWNLOADS="$DOWNLOADS$(perl -ne 'print unless /^\s*(#|$)/' "$EXPERIMENTS_DIR/$list")"$'\n'
+done
+# Sets a `fetch` naming no set leaves out (space-separated): large downloads, fetched only by name.
+ON_REQUEST="rar-corpora"
 GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
@@ -246,6 +306,8 @@ native7z-formats Native7z/Tests/Native7zTests/Fixtures/make-fixtures.sh - 7zz,ma
 sdk-shaped NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh,Disk/Fixtures/archive-coverage/manifest.py - python3,7zz,macos,sdk
 sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk-shaped xz,zstd,lz4,macos
 swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring.sh swift-crypto -
+rar-references Tools/test-data-generators/rar-references/make-references.sh rar-reference-sources clang,sdk,macos
+rar-samples Tools/test-data-generators/rar-samples/make-samples.sh rar-samples-downloads,rar-references perl,macos
 "
 STAMP=".generator"
 MARKER=".unpacked"
@@ -892,38 +954,98 @@ generator_hash() {
     } | shasum -a 256 | cut -d' ' -f1
 }
 
-# Downloads SET's files (each checked by SHA-256), then unpacks its snapshots if they need it. `|| return 1` on every
-# step: this runs in an `||` list, where `set -e` doesn't apply.
+# Reads SET's DOWNLOADS lines on stdin and prints those whose file isn't in place with its SHA-256, as "STATUS<tab>SEED
+# <tab>URL<tab>SUM<tab>FILE": STATUS "get" (missing, or different), "link" (a symbolic link), or "bad" (FILE isn't a
+# path inside the set); SEED, for "get", a copy with its SHA-256 under TESTDATA_SEEDS, or "-". One process for all of
+# a set's files: a set of a thousand files is checked in a second. Only reads.
+pending_downloads() {
+    perl -MDigest::SHA -MFile::Find -se '
+        my @seeds = grep { length } split /:/, $seeds;
+        my (%index, $indexed, %sums);
+        sub digest {
+            my $path = shift;
+            return $sums{$path} //= (-f $path ? Digest::SHA->new(256)->addfile($path, "b")->hexdigest : "");
+        }
+        sub seed_for {
+            my ($file, $sum) = @_;
+            return "-" unless @seeds;
+            (my $base = $file) =~ s{.*/}{};
+            for my $seed (@seeds) {
+                for my $candidate ("$seed/$set/$file", "$seed/$file", "$seed/$base") {
+                    return $candidate if digest($candidate) eq $sum;
+                }
+            }
+            # Every file under the seeds, by SHA-256: once, and only when a lookup by path missed.
+            if (!$indexed++) {
+                my @dirs = grep { -d } @seeds;
+                find({ no_chdir => 1, wanted => sub { $index{digest($_)} //= $_ if !-l $_ && -f _ } }, @dirs) if @dirs;
+            }
+            return $index{$sum} // "-";
+        }
+        while (<STDIN>) {
+            my (undef, $url, $sum, $file) = split " ", $_, 4;
+            next unless defined $file;
+            $file =~ s/\s+$//;
+            my $status;
+            if ($file =~ m{\t|^/} || grep { $_ eq "" || $_ eq "." || $_ eq ".." } split(m{/}, $file, -1)) {
+                $status = "bad";
+            } elsif (-l "$root/$file") {
+                $status = "link";
+            } elsif (-f _ && digest("$root/$file") eq $sum) {
+                next;
+            } else {
+                $status = "get";
+            }
+            print join("\t", $status, $status eq "get" ? seed_for($file, $sum) : "-", $url, $sum, $file), "\n";
+        }' -- -root="$ROOT/$1" -set="$1" -seeds="${TESTDATA_SEEDS:-}"
+}
+
+# Downloads SET's files, or copies them from a seed (each checked by SHA-256), then unpacks its snapshots if they need
+# it. `|| return 1` on every step: this runs in an `||` list, where `set -e` doesn't apply.
 fetch_set() {
-    local set="$1" url sum file target partial downloads="" failed=0 lines
+    local set="$1" url sum file target partial downloads="" failed=0 lines pending status seed
     lines="$(downloads_of "$set")"
     in_testdata "$ROOT/$set"
-    while read -r _ url sum file; do
+    pending="$(pending_downloads "$set" <<< "$lines")" || { note "error: can't check $set's files"; return 1; }
+    while IFS=$'\t' read -r status seed url sum file; do
         [[ -n "$file" ]] || continue
         target="$ROOT/$set/$file"
-        if [[ -L "$target" ]]; then
-            note "error: $set/$file is a symbolic link (to $(readlink "$target")): remove it and fetch again"
-            failed=1
-            continue
-        fi
-        [[ -f "$target" && "$(sha256 "$target")" == "$sum" ]] && continue
+        case "$status" in
+            bad)
+                note "error: $set's file '$file' isn't a path inside the set (no '.', '..', or empty parts, tab, or leading /)"
+                failed=1
+                continue ;;
+            link)
+                note "error: $set/$file is a symbolic link (to $(readlink "$target")): remove it and fetch again"
+                failed=1
+                continue ;;
+        esac
         in_testdata "$target"
-        mkdir -p "$ROOT/$set" || { note "error: can't create $ROOT/$set"; return 1; }
+        mkdir -p "$(dirname "$target")" || { note "error: can't create $(dirname "$target")"; return 1; }
         # Downloaded into staging of its own (removed on exit, or by the next fetch if this one is killed).
         if [[ -z "$downloads" ]]; then
             make_staging "$set" download || return 1
             downloads="$STAGED"
         fi
         partial="$downloads/$file"
-        note "Downloading $set/$file"
-        if ! curl -fsSL --retry 3 -o "$partial" "$url"; then
-            rm -f "$partial"; note "error: download of $url failed"; failed=1; continue
+        mkdir -p "$(dirname "$partial")" || { note "error: can't create $(dirname "$partial")"; return 1; }
+        if [[ "$seed" != - ]]; then
+            note "Copying $set/$file from $seed"
+            # A clone where the seed is on the same APFS volume, else a copy.
+            if ! cp -c "$seed" "$partial" 2> /dev/null && ! cp "$seed" "$partial"; then
+                rm -f "$partial"; note "error: can't copy $seed"; failed=1; continue
+            fi
+        else
+            note "Downloading $set/$file"
+            if ! curl -fsSL --retry 3 -o "$partial" "$url"; then
+                rm -f "$partial"; note "error: download of $url failed"; failed=1; continue
+            fi
         fi
         if [[ "$(sha256 "$partial")" != "$sum" ]]; then
             rm -f "$partial"; note "error: $set/$file doesn't match its SHA-256"; failed=1; continue
         fi
         if ! chmod 644 "$partial" || ! rename_path "$partial" "$target"; then rm -f "$partial"; failed=1; break; fi
-    done <<< "$lines"
+    done <<< "$pending"
     [[ -z "$downloads" ]] || discard_staging "$downloads" || failed=1
     (( failed == 0 )) || return 1
     grep -q '\.unpack\.tar\.gz$' <<< "$lines" || return 0
@@ -953,7 +1075,7 @@ unpack_set() {
     done <<< "$lines"
     while read -r _ url sum file; do
         [[ -n "$file" ]] || continue
-        ln "$ROOT/$set/$file" "$staging/$file" ||
+        { mkdir -p "$(dirname "$staging/$file")" && ln "$ROOT/$set/$file" "$staging/$file"; } ||
             { note "error: can't link $set/$file into $staging"; discard_staging "$staging"; return 1; }
     done <<< "$lines"
     { echo "sums$sums"; manifest "$staging"; } > "$staging/$MARKER" ||
@@ -998,7 +1120,14 @@ fetch() {
         for name in "$@"; do check_set "$name"; done
         wanted="$(with_inputs "$@" | sort -u)"
     else
-        wanted="$(sets)"
+        wanted=""
+        for name in $(sets); do
+            if [[ " $ON_REQUEST " == *" $name "* ]]; then
+                note "not fetching $name: it's fetched only by name (Tools/test-data fetch $name)"
+            else
+                wanted="$wanted$name"$'\n'
+            fi
+        done
     fi
     for name in $(generated_sets); do
         for input in $(inputs_of "$name"); do check_set "$input"; done
@@ -1017,18 +1146,20 @@ fetch() {
 
 list() {
     # A set another fetch is swapping in can vanish between the test and the read: it reads as missing.
-    local set url sum file files
-    while read -r set url sum file; do
-        [[ -n "$set" ]] || continue
-        printf '%s\t%s\t%s\n' "$set" "$file" "$(stat -f %z "$ROOT/$set/$file" 2> /dev/null || echo missing)"
-    done <<< "$DOWNLOADS"
+    local set file files
+    # One process for every download (a thousand `stat`s took seconds).
+    perl -se 'while (<STDIN>) {
+        my ($set, undef, undef, $file) = split " ", $_, 4;
+        next unless defined $file;
+        $file =~ s/\s+$//;
+        my $size = -s "$root/$set/$file";
+        printf "%s\t%s\t%s\n", $set, $file, -f _ ? $size // 0 : "missing";
+    }' -- -root="$ROOT" <<< "$DOWNLOADS"
     while read -r set file; do
         [[ -n "$set" ]] || continue
         if [[ -f "$ROOT/$set/$STAMP" ]] && files="$(cd "$ROOT/$set" 2> /dev/null && find . -type f ! -name '.*' | sort)"; then
-            while IFS= read -r file; do
-                [[ -n "$file" ]] || continue
-                printf '%s\t%s\t%s\n' "$set" "${file#./}" "$(stat -f %z "$ROOT/$set/${file#./}" 2> /dev/null || echo missing)"
-            done <<< "$files"
+            perl -sne 'chomp; next if $_ eq ""; s{^\./}{}; my @s = lstat "$root/$_";
+                printf "%s\t%s\t%s\n", $set, $_, @s ? $s[7] : "missing"' -- -root="$ROOT/$set" -set="$set" <<< "$files"
         else
             printf '%s\t*\tmissing\n' "$set"
         fi

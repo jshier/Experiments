@@ -438,6 +438,9 @@ struct NUnarchive: AsyncParsableCommand {
             Console.out("\(file.format): \(file.files.map { "\($0.name) (data \($0.dataForkSize.map(String.init) ?? "?"), resource \($0.resourceForkSize))" }.joined(separator: ", "))")
         case let .sevenZip(sevenZip, _):
             Console.out("7z, \(sevenZip.entries.count) entries in \(sevenZip.folderCount) folders\(sevenZip.hasEncryptedHeader ? ", header encrypted" : "")\(sevenZip.hasEncryptedData ? ", data encrypted" : "")")
+        case let .rar(rar):
+            let volumes = rar.volumePaths.count
+            Console.out("RAR5, \(rar.entries.count) entries\(volumes > 1 ? " in \(volumes) volumes" : "")\(rar.isSolid ? ", solid" : "")\(rar.isLocked ? ", locked" : "")")
         }
     }
 

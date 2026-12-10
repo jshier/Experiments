@@ -89,7 +89,7 @@ import Testing
     }
 
     @Test(arguments: [false, true])
-    func digitsRejectAnythingElse(nearTheEnd: Bool) throws {
+    func digitsRejectAnythingElse(nearTheEnd: Bool) {
         for digitCount in [1, 2, 7, 8, 9, 15, 16, 17, 19] {
             for badIndex in 0..<digitCount {
                 for bad: UInt8 in [0x2F, 0x3A, 0x20, 0x00, 0xB0, 0xFF] {

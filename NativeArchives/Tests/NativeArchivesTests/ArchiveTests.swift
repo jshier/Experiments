@@ -372,6 +372,56 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).count == 2)
     }
 
+    /// RAR (the `rar-samples` set): any volume of a set opens the set, verifies, and expands beside itself into a folder
+    /// named for the set; a single solid archive too.
+    @Test(
+        .enabled(if: (try? TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar5_multiple_files_solid.rar")) != nil, "run `Tools/test-data fetch rar-samples`"),
+        arguments: [
+            ("test_read_format_rar5_multiarchive_solid", 4, 2), ("test_read_format_rar5_multiarchive", 8, 5),
+            ("test_read_format_rar5_multiple_files_solid", 0, 0),
+        ]
+    )
+    func rarExpandsAsItsVolumeSet(name: String, volumes: Int, opened: Int) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
+        defer { directory.remove() }
+        let names = volumes == 0 ? ["\(name).rar"] : (1...volumes).map { "\(name).part0\($0).rar" }
+        for volume in names {
+            try FileManager.default.copyItem(
+                at: TestData.file(set: "rar-samples", name: "libarchive-test/\(volume)"), to: directory.path(volume)
+            )
+        }
+        let path = FilePath(directory.path(names[max(opened - 1, 0)]).path(percentEncoded: false))
+        let archive = try Archive.open(path)
+        #expect(archive.format == .rar)
+        #expect(try await archive.verify().isEmpty)
+        var listed = 0
+        try await archive.list { _ in listed += 1 }
+        #expect(listed > 0)
+        archive.close()
+        let expanded = try await ArchiveExpansion.expand(path)
+        #expect(expanded.summary.files > 0)
+        #expect(expanded.summary.failures.isEmpty)
+        // Named for the set, whichever volume was opened (one top-level item is moved out under its own name).
+        if expanded.summary.topLevelNames?.isSingle != true {
+            #expect(expanded.path.lastComponent?.string == name)
+        }
+        await ArchiveExpansion.waitForRemovals()
+        // Nothing but the volumes and what they expanded to.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).count == names.count + 1)
+    }
+
+    /// Encrypted RAR archives (headers, or only data) can't be decrypted yet: said so at opening, with no password asked.
+    @Test(
+        .enabled(if: (try? TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar5_encrypted.rar")) != nil, "run `Tools/test-data fetch rar-samples`"),
+        arguments: ["test_read_format_rar5_encrypted.rar", "test_read_format_rar5_encrypted_filenames.rar"]
+    )
+    func encryptedRarIsUnsupported(name: String) throws {
+        let path = try FilePath(TestData.file(set: "rar-samples", name: "libarchive-test/\(name)").path(percentEncoded: false))
+        let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(path) }
+        guard case .unsupported? = error else { Issue.record("\(String(describing: error))"); return }
+        #expect(error?.message == "“\(name)”, an encrypted RAR archive, can’t be read.")
+    }
+
     @Test func unrecognizedFilesSaySo() throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
         defer { directory.remove() }
@@ -387,6 +437,12 @@ import Testing
         #expect(ArchiveExpansion.folderName(for: "/a/site.tar.gz") == "site")
         #expect(ArchiveExpansion.folderName(for: "/a/site.TAR.XZ") == "site")
         #expect(ArchiveExpansion.folderName(for: "/a/README") == "README")
+        // A RAR volume: its set's name.
+        #expect(ArchiveExpansion.folderName(for: "/a/backup.part03.rar") == "backup")
+        #expect(ArchiveExpansion.folderName(for: "/a/Backup.v2.PART1.RAR") == "Backup.v2")
+        #expect(ArchiveExpansion.folderName(for: "/a/backup.rar") == "backup")
+        #expect(ArchiveExpansion.folderName(for: "/a/backup.partial.rar") == "backup.partial")
+        #expect(ArchiveExpansion.folderName(for: "/a/.part1.rar") == ".part1.rar")
         // A stem that can't name an item: the whole name.
         #expect(ArchiveExpansion.folderName(for: "/a/..zip") == "..zip")
         #expect(ArchiveExpansion.folderName(for: "/a/...tar.gz") == "...tar.gz")

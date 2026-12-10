@@ -41,6 +41,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     var arena: [UInt8] = []
     var links: [LinkRecord] = []
     var hardLinks: [HardLinkRecord] = []
+    /// The metadata of the copies among `hardLinks`.
+    var copies: [EntryMetadata] = []
     var specials: [SpecialRecord] = []
     var deferred: [DeferredEntry] = []
     var fixes: [DirectoryFix] = []
@@ -129,6 +131,16 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var toLink = false
         /// The target file's slot in ``FileIdentities`` (checked before a refused link is copied), or -1.
         var targetIdentity = -1
+        /// A copy (``Planner/fileCopy(_:ofPath:metadata:tag:)``): its metadata's index in `copies`; -1 for a link.
+        var copy = -1
+        /// A link to a copy (or to such a link): the copy's record, so a copy of this link copies the copy's source
+        /// (copies are made in parallel, none from another); -1 otherwise.
+        var linkedCopy = -1
+        /// A copy whose source path had nothing planned when the copy was: it may copy a file already in the
+        /// destination, but not one a later entry makes there (checked before the copies are made).
+        var sourceUnplanned = false
+
+        var isCopy: Bool { copy >= 0 }
     }
 
     struct SpecialRecord {
@@ -507,7 +519,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
 
     /// The generous fold's hash of the path buffer's first `count` bytes.
     @inline(__always)
-    private mutating func fold(_ count: Int) -> UInt64 {
+    mutating func fold(_ count: Int) -> UInt64 {
         NameFold.hash(Self.prefix(path, count), scratch: &foldScratch)
     }
 
@@ -515,7 +527,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// -1. Candidates are claims with the same hash; each is confirmed by the volume (`Destination.sameItem`).
     ///
     /// - Parameter dropped: Find only entries dropped or refused as duplicates (else they're passed over).
-    private mutating func findClaim(_ count: Int, hash: UInt64, dropped: Bool = false) throws(DiskError) -> Int {
+    mutating func findClaim(_ count: Int, hash: UInt64, dropped: Bool = false) throws(DiskError) -> Int {
         var cursor = claims.cursor(hash)
         while let index = claims.next(hash, &cursor) {
             let kind = claims[index].kind
@@ -727,7 +739,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         case .directory: .directory
         case .file, .largeFile: .file
         case .symbolicLink: .symbolicLink
-        case .hardLink: .hardLink
+        case .hardLink: hardLinks[Int(claim.index)].isCopy ? .file : .hardLink
         case .special, .vacant, .dropped: .other
         }
         return PlannedItem(kind: kind, modification: claim.modification)
@@ -1132,10 +1144,36 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// Records another name for the entry at `target`, an earlier entry's path (a tar archive's hard links name their
     /// target by path, not by a planned file), made after the writers as ``hardLink(_:to:tag:)``'s are: `linkat` within
     /// the destination, following no link in either path. The target is the entry the volume says is at that path now
-    /// (the survivor of duplicates), and a link to a link links its file. A target the extraction didn't make (or that
-    /// isn't there by then) fails the link, as `tar` fails it.
+    /// (the survivor of duplicates), a link to a link links its file, and a link to a copy
+    /// (``fileCopy(_:ofPath:metadata:tag:)``) links the copy. A target the extraction didn't make (or that isn't there by
+    /// then) fails the link, as `tar` fails it.
     public mutating func hardLink(_ entry: EntryPath, toPath target: EntryPath, tag: Int = 0) throws(DiskError) {
+        try byPath(entry, target: target, copy: nil, tag: tag)
+    }
+
+    /// Records a copy of the file at `source`, an earlier entry's path (RAR's file copies): a file of its own at `entry`
+    /// with the source's data and `metadata` (mode, times, flags, owner; not the source's extended attributes or ACL),
+    /// made after the writers and before the hard links, so a hard link to the copy's path links the copy.
+    ///
+    /// The copy is an entry like a file: the duplicate policy and ``DestinationOptions/existingItems`` apply to its own
+    /// path. The source is resolved as ``hardLink(_:toPath:tag:)`` resolves a target: the entry at that path when the
+    /// copy is planned (one a later entry replaces is copied from the hidden name it's kept under), a hard link's file,
+    /// a copy's source, a link to a copy's source; all resolved when the copy is planned, as copies are made in
+    /// parallel and none reads another. A path with nothing planned yet may name a file already in the destination,
+    /// copied as it is by then; if a later entry makes something there, the copy fails (unrar refuses a reference to a
+    /// later entry). A symbolic link or anything but a file isn't copied (a FIFO is opened without waiting). A copy
+    /// that a later entry replaces takes nothing with it: hard links planned to it link what's at its path then.
+    ///
+    /// A copy of the user's own file (one `.skip` or `.fail` kept, or one no entry names) is a new file with
+    /// `metadata`'s mode and times, not the user's file's (unrar's too); outside staging, the user sees it beside theirs.
+    public mutating func fileCopy(_ entry: EntryPath, ofPath source: EntryPath, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
+        try byPath(entry, target: source, copy: metadata, tag: tag)
+    }
+
+    /// ``hardLink(_:toPath:tag:)`` and, with `copy`, ``fileCopy(_:ofPath:metadata:tag:)``.
+    private mutating func byPath(_ entry: EntryPath, target: EntryPath, copy: EntryMetadata?, tag: Int) throws(DiskError) {
         try checkStopped()
+        let isCopy = copy != nil
         let targetCount = setPath(target)
         guard targetCount > 0 else {
             // The failure names the link.
@@ -1143,7 +1181,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             try entryFailed(.unsafePath(""), tag: tag, count: count)
             return
         }
-        // A link to itself: the file is already there (bsdtar leaves it).
+        // A link to itself: the file is already there (bsdtar leaves it). A copy of itself too.
         if entry.bytes.bytesEqual(target.bytes) {
             progress?.add(entries: 1, bytes: 0)
             return
@@ -1165,18 +1203,35 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var toLink = false
         // The target file's slot, if it was planned deferred (a copy, where the volume refuses the link, checks it).
         var targetIdentity = -1
-        if targetClaim >= 0 {
+        // A link to a copy, or to such a link: the copy's record.
+        var linkedCopy = -1
+        var sourceUnplanned = false
+        if targetClaim >= 0, isCopy {
+            do throws(DiskError) {
+                (targetOffset, toLink, targetIdentity) = try copySource(claim: targetClaim)
+            } catch {
+                let count = setPath(entry)
+                try entryFailed(error, tag: tag, count: count)
+                return
+            }
+        } else if targetClaim >= 0 {
             let claim = claims[targetClaim]
             switch claim.kind {
             case .file, .largeFile:
                 claims[targetClaim].flags |= Claim.linked
                 targetOffset = linkTarget(claim.start)
                 if claim.deferred >= 0 { targetIdentity = deferred[Int(claim.deferred)].identity }
+            case .hardLink where hardLinks[Int(claim.index)].isCopy:
+                // A link to a copy: the copy (made before the links).
+                targetOffset = claim.start
+                linkedCopy = Int(claim.index)
             case .hardLink:
                 // A chain's first file (the pass makes links in any order).
-                targetOffset = hardLinks[Int(claim.index)].target
-                toLink = hardLinks[Int(claim.index)].toLink
-                targetIdentity = hardLinks[Int(claim.index)].targetIdentity
+                let record = hardLinks[Int(claim.index)]
+                targetOffset = record.target
+                toLink = record.toLink
+                targetIdentity = record.targetIdentity
+                linkedCopy = record.linkedCopy
             case .symbolicLink:
                 targetOffset = claim.start
                 toLink = true
@@ -1185,6 +1240,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             }
         } else {
             targetOffset = storePath(targetCount)
+            sourceUnplanned = isCopy
         }
         let count = setPath(entry)
         noteTopLevel(count)
@@ -1193,7 +1249,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             if policy == .keepFirst {
                 _ = dropped(count, bytes: 0, attachments: false)
             } else {
-                _ = refused(.refused("a hard link to \(droppedTarget), which isn't extracted"), count: count, tag: tag, bytes: 0, attachments: false)
+                let what = isCopy ? "a copy of" : "a hard link to"
+                _ = refused(.refused("\(what) \(droppedTarget), which isn't extracted"), count: count, tag: tag, bytes: 0, attachments: false)
             }
             return
         }
@@ -1201,6 +1258,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         let checked: (replacing: Int, hash: UInt64, aside: Int)?
         do throws(DiskError) {
             guard count > 0 else { throw .unsafePath("") }
+            if isCopy, toLink { throw .refused("a copy of a symbolic link: \(currentPath)") }
             _ = try parent(count)
             // The link is its target's item (a name the volume folds together with it): already there.
             let hash = fold(count)
@@ -1216,13 +1274,70 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         }
         guard let checked else { return }
         let stored = storePath(count)
-        // Resolved again: replacing an entry (above) may have moved the target to a hidden name (`t/a`, `t/b` → `t/a`,
-        // then `t/A` → `t/b`: `A` replaces `a`, which `b` links to).
-        hardLinks.append(HardLinkRecord(
+        var record = HardLinkRecord(
+            // Resolved again: replacing an entry (above) may have moved the target to a hidden name (`t/a`, `t/b` →
+            // `t/a`, then `t/A` → `t/b`: `A` replaces `a`, which `b` links to).
             path: stored, target: linkTarget(targetOffset), tag: tag, aside: checked.aside, toLink: toLink, targetIdentity: targetIdentity
-        ))
-        let claim = Claim(hash: checked.hash, start: stored, count: count, kind: .hardLink, index: hardLinks.count - 1)
+        )
+        record.linkedCopy = linkedCopy
+        record.sourceUnplanned = sourceUnplanned
+        if let copy {
+            record.copy = copies.count
+            copies.append(copy)
+        }
+        hardLinks.append(record)
+        var claim = Claim(hash: checked.hash, start: stored, count: count, kind: .hardLink, index: hardLinks.count - 1)
+        if let copy { claim.modification = copy.times.modification }
         if checked.replacing >= 0 { claims[checked.replacing] = claim } else { claims.insert(claim) }
+    }
+
+    /// What a copy of claim `index` copies, resolved when the copy is planned (copies are made in parallel, so none
+    /// reads another): a file; a copy's source; a link's file; for a link to a copy, that copy's source, or what's at
+    /// the copy's path now if a later entry replaced it. Its arena offset, whether it's a symbolic link, and the file's
+    /// identity slot (or -1). The path buffer is overwritten.
+    private mutating func copySource(claim index: Int) throws(DiskError) -> (offset: Int, toLink: Bool, identity: Int) {
+        var index = index
+        // A replaced copy's path can hold a link to another copy, and so on: bounded, as a file system bounds links.
+        for _ in 0..<32 {
+            let claim = claims[index]
+            switch claim.kind {
+            case .file, .largeFile:
+                claims[index].flags |= Claim.linked
+                return (linkTarget(claim.start), false, claim.deferred >= 0 ? deferred[Int(claim.deferred)].identity : -1)
+            case .hardLink:
+                let record = hardLinks[Int(claim.index)]
+                guard !record.isCopy, record.linkedCopy >= 0 else { return (record.target, record.toLink, record.targetIdentity) }
+                let copy = hardLinks[record.linkedCopy]
+                if !copy.struck { return (copy.target, copy.toLink, copy.targetIdentity) }
+                let count = setPath(stored: copy.path)
+                let found = try findClaim(count, hash: fold(count))
+                guard found >= 0 else { return (copy.path, false, -1) }
+                index = found
+            case .symbolicLink:
+                return (claim.start, true, -1)
+            default:
+                return (claim.start, false, -1)
+            }
+        }
+        throw .refused("a copy through too many links to copies: \(currentPath)")
+    }
+
+    /// Copies the path stored at `offset` in the arena into the path buffer, NUL-terminated: its length.
+    mutating func setPath(stored offset: Int) -> Int {
+        let bytes = arena.span.bytes
+        var end = offset
+        while bytes.load(fromByteOffset: end, as: UInt8.self) != 0 {
+            end += 1
+        }
+        let count = end - offset
+        bytes.extracting(offset..<end).withUnsafeBytes { stored in
+            // Unsafe: copies a stored path into the path buffer. Safe: the planner stored it from the buffer (under
+            // `PATH_MAX`), the buffer holds `PATH_MAX + 1`; the span's buffer is valid inside `withUnsafeBytes`.
+            if count > 0 { unsafe path.base.copyMemory(from: stored.baseAddress!, byteCount: count) }
+        }
+        // Unsafe: the NUL after the path. Safe: offset `count`, under `PATH_MAX`, within the buffer.
+        unsafe path.base.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
+        return count
     }
 
     /// Records a FIFO or device, made after the writers (devices: as root, with ``DestinationOptions/allowsDevices``).

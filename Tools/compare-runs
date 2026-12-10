@@ -1,0 +1,95 @@
+#!/bin/bash
+# compare-runs — whole programs timed against each other, interleaved: wall and CPU time, instructions retired, cycles,
+# and peak memory per process, from `/usr/bin/time -l` (no attaching, no prompts). For comparing a driver with
+# reference tools (`7zz t -mmt1`, `unrar t`) on the same input, where package-benchmark can't run the other program.
+#
+# usage: Tools/compare-runs [--rounds N] [--keep-output] NAME=COMMAND...
+#
+# Each COMMAND is run by `/bin/bash -c` (quote it as one argument; it may use globs), its stdout and stderr discarded
+# unless --keep-output (then they go to stderr). Every round runs every command once, the order rotated by one each
+# round so none always runs first (cold caches) or after the same neighbour. A command that exits non-zero stops the
+# tool (exit 1) with its output on stderr. Default rounds: 3.
+#
+# Output, tab-separated, one line per command in the order given:
+#   name  rounds  wall min  wall max  cpu min (user+sys)  instructions min  cycles min  peak memory max
+# Times in seconds (3 decimals), counts in G (billions, 3 significant digits) when at least 1 G, else M; memory in MiB
+# (the peak memory footprint, as Activity Monitor counts it). Instructions and cycles include the kernel's work for
+# the process. Minimums are the figures to compare: other load only adds. Times drift 5–10% between runs; instruction
+# counts don't (AGENTS.md, Benchmarks).
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+rounds=3
+keep=
+names=()
+commands=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rounds) need_value "$@"; need_number "$1" "$2"; rounds="$2"; shift ;;
+        --keep-output) keep=1 ;;
+        -h|--help) usage ;;
+        -*) die "unknown option $1" ;;
+        *=*) names+=("${1%%=*}"); commands+=("${1#*=}") ;;
+        *) die "a command is NAME=COMMAND, not '$1'" ;;
+    esac
+    shift
+done
+[[ ${#commands[@]} -gt 0 ]] || usage 2
+[[ "$rounds" -gt 0 ]] || die "--rounds must be at least 1"
+for name in "${names[@]}"; do
+    [[ -n "$name" && "$name" != *$'\t'* ]] || die "a NAME is non-empty, without tabs"
+done
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/compare-runs.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+count=${#commands[@]}
+for ((round = 0; round < rounds; round++)); do
+    for ((step = 0; step < count; step++)); do
+        index=$(((step + round) % count))
+        note "round $((round + 1))/$rounds: ${names[$index]}"
+        if [[ -n "$keep" ]]; then
+            /usr/bin/time -l -o "$work/time" /bin/bash -c "${commands[$index]}" >&2 && rc=0 || rc=$?
+        else
+            /usr/bin/time -l -o "$work/time" /bin/bash -c "${commands[$index]}" > "$work/output" 2>&1 && rc=0 || rc=$?
+        fi
+        if [[ "$rc" != 0 ]]; then
+            [[ -n "$keep" ]] || cat "$work/output" >&2
+            fail "${names[$index]} exited $rc"
+        fi
+        perl -ne '
+            our ($real, $cpu, $instructions, $cycles, $peak);
+            if (/^\s*([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys/) { ($real, $cpu) = ($1, $2 + $3) }
+            $instructions = $1 if /^\s*(\d+)\s+instructions retired/;
+            $cycles = $1 if /^\s*(\d+)\s+cycles elapsed/;
+            $peak = $1 if /^\s*(\d+)\s+peak memory footprint/;
+            END { print join("\t", $real // "", $cpu // "", $instructions // "", $cycles // "", $peak // ""), "\n" }
+        ' "$work/time" >> "$work/runs.$index"
+    done
+done
+
+for ((index = 0; index < count; index++)); do
+    perl -e '
+        my ($name, $file) = @ARGV;
+        open my $in, "<", $file or die;
+        my ($n, $wmin, $wmax, $cmin, $imin, $ymin, $pmax);
+        while (<$in>) {
+            chomp;
+            my ($w, $c, $i, $y, $p) = split /\t/, $_, -1;
+            $n++;
+            $wmin = $w if !defined $wmin || $w < $wmin;
+            $wmax = $w if !defined $wmax || $w > $wmax;
+            $cmin = $c if !defined $cmin || $c < $cmin;
+            $imin = $i if $i ne "" && (!defined $imin || $i < $imin);
+            $ymin = $y if $y ne "" && (!defined $ymin || $y < $ymin);
+            $pmax = $p if $p ne "" && (!defined $pmax || $p > $pmax);
+        }
+        my $count = sub {
+            my $v = shift;
+            return "-" unless defined $v;
+            return sprintf("%.3g G", $v / 1e9) if $v >= 1e9;
+            return sprintf("%.3g M", $v / 1e6);
+        };
+        printf "%s\t%d\t%.3f s\t%.3f s\t%.3f s\t%s\t%s\t%s\n", $name, $n, $wmin, $wmax, $cmin,
+            $count->($imin), $count->($ymin), defined $pmax ? sprintf("%.1f MiB", $pmax / 1048576) : "-";
+    ' "${names[$index]}" "$work/runs.$index"
+done

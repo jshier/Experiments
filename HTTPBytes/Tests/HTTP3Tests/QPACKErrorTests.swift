@@ -85,7 +85,7 @@ import Testing
         #expect(Self.error(&none, "0400 80", stream: 4) == .tooManyBlockedStreams)
     }
 
-    @Test func fieldSectionTooLarge() throws {
+    @Test func fieldSectionTooLarge() {
         var decoder = QPACKDecoder(maximumTableCapacity: 0, maximumFieldSectionSize: 40)
         // :path=/index.html is 5 + 11 + 32 = 48.
         #expect(Self.error(&decoder, "0000510b2f696e6465782e68746d6c") == .fieldSectionTooLarge)

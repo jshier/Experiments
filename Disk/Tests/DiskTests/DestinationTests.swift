@@ -654,8 +654,16 @@ import Testing
         // A prefix of an open file, whose descriptor can go once it's mapped.
         let descriptor = try FileDescriptor.open(directory.filePath("file"), .readOnly)
         let prefix = try MappedFile(descriptor, count: 4_096, access: .sequential)
+        // A mapping starting mid-page (its `lead`): read-ahead advice from any offset in it, empty and whole ranges
+        // included, rounds to its pages and changes nothing.
+        let middle = try MappedFile(descriptor, range: 5_000..<bytes.count)
         try descriptor.close()
         #expect(Array(prefix.buffer(0..<4_096)) == Array(bytes[..<4_096]))
+        for range in [0..<0, 0..<1, 1..<17_000, 30_000..<middle.count, 0..<middle.count, middle.count..<middle.count] {
+            middle.willNeed(range)
+        }
+        empty.willNeed(0..<0)
+        #expect(Array(middle.buffer(0..<middle.count)) == Array(bytes[5_000...]))
     }
 
     /// A file cut short while its private copy is made: the mapping took the size from before the copy, past the copy's

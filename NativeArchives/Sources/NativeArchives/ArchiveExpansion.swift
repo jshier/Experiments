@@ -114,9 +114,12 @@ public enum ArchiveExpansion {
 
     /// The archive's name without its extension, as Archive Utility names the folder: `Archive.zip` → `Archive`,
     /// `backup.tar.zip` → `backup.tar`; a compressed tar or cpio loses both (`site.tar.gz`, `site.tgz`, `site.cpgz` →
-    /// `site`).
+    /// `site`); a RAR volume is named for its set (`backup.part03.rar` → `backup`, whichever volume was opened).
     public static func folderName(for archive: FilePath) -> String {
         guard let name = archive.lastComponent else { return "Archive" }
+        if let match = name.string.wholeMatch(of: /(.*)\.part\d+\.rar/.ignoresCase()) {
+            return usable(String(match.1), or: name.string)
+        }
         let lowered = name.string.lowercased()
         for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma", ".tar.z", ".tar.lz4", ".tar.lzfse"] where lowered.hasSuffix(compound) {
             return usable(String(name.string.dropLast(compound.count)), or: name.string)

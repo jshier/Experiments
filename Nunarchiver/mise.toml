@@ -499,8 +499,9 @@ notarize "$app" "$(notary_profile "${usage_profile:-}")" "${usage_dry_run:-false
 #
 # The default list covers each format with real-sized input where a set has one: sdk-shaped (one ~90 MB SDK tree as
 # aar, two ZIPs, tar.gz, cpgz, 7z), sdk-compressed (its tar plain and as every single-file codec), archive-coverage's
-# Apple Archive codecs and ZIPs, nativezip-formats' methods, native7z-formats' coders and filters, and mac-encodings'
-# encodings. Encrypted archives are left out: the app asks for their password in its window. So is nativezip-formats'
+# Apple Archive codecs and ZIPs, nativezip-formats' methods, native7z-formats' coders and filters, mac-encodings'
+# encodings, and RAR5: a 7-volume set opened at its third volume (the whole set is cloned), a 1.78 GB solid stream
+# (RAR 7's algorithm), and a small solid archive. Encrypted archives are left out: the app asks for their password in its window. So is nativezip-formats'
 # ppmd.zip: it's the fixture of a method NativeZip doesn't read (method 98 on a payload that isn't PPMd), and the app's
 # alert for it is right.
 #
@@ -567,6 +568,8 @@ if [ ${#archives[@]} -eq 0 ]; then
     native7z-formats/filter-arm64.7z native7z-formats/filter-delta4.7z
     mac-encodings/macbinary3.bin mac-encodings/binhex.hqx mac-encodings/sample.uu mac-encodings/sample-base64.uu
     mac-encodings/applesingle2.as
+    rar-corpora/zenodo-rar5-multivolume/sg2.part03.rar rar-corpora/zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar
+    rar-samples/libarchive-test/test_read_format_rar5_multiple_files_solid.rar
   )
   [ $xcode = 1 ] && archives+=("$HOME/Scratch/Xcode_27.3_beta.xip" "$HOME/Scratch/Xcode_27.3_beta_2.aea")
 fi
@@ -604,8 +607,21 @@ for ((round = 1; round <= rounds; round++)); do
     [ "$set" = Scratch ] && set=xcode
     directory="$run/$round-$index"
     mkdir "$directory" || exit 1
-    cp -c "$path" "$directory/$name" || exit 1
-    size=$(stat -f %z "$path")
+    # A RAR volume (NAME.partN.rar) brings its whole set; its size is the set's.
+    base=""
+    case "$name" in
+      *.[pP][aA][rR][tT][0-9]*.[rR][aA][rR]) base=${name%.[pP][aA][rR][tT][0-9]*} ;;
+    esac
+    if [ -n "$base" ]; then
+      size=0
+      for volume in "$(dirname "$path")/$base".[pP][aA][rR][tT][0-9]*.[rR][aA][rR]; do
+        cp -c "$volume" "$directory/" || exit 1
+        size=$((size + $(stat -f %z "$volume")))
+      done
+    else
+      cp -c "$path" "$directory/$name" || exit 1
+      size=$(stat -f %z "$path")
+    fi
     started=$(date '+%Y-%m-%d %H:%M:%S')
     t0=$(gdate +%s.%N)
     gtimeout 600 open -W -n -a "$app" "$directory/$name"
@@ -628,7 +644,7 @@ for ((round = 1; round <= rounds; round++)); do
           print "$o\t$s\t$e\t$b\n" }')
     fi
     [ $rc = 124 ] && outcome="timeout"
-    items=$(find "$directory" -mindepth 1 ! -path "$directory/$name" 2> /dev/null | wc -l | tr -d ' ')
+    items=$(find "$directory" -mindepth 1 ! -path "$directory/$name" ! -path "$directory/${base:-$name}.[pP][aA][rR][tT]*" 2> /dev/null | wc -l | tr -d ' ')
     [ "$outcome" = expanded ] || failures=$((failures + 1))
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%.2f\t%s\t%s\t%s\n' "$round" "$set" "$name" "$size" "$outcome" "$seconds" "$wall" \
       "$entries" "$written" "$items"

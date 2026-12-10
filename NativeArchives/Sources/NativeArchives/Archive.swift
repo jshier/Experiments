@@ -4,6 +4,7 @@ import Foundation
 public import Native7z
 public import NativeAEA
 import NativeMacEncodings
+public import NativeRar
 public import NativeZip
 public import System
 
@@ -114,6 +115,8 @@ package struct Archive: Sendable {
         case macEncoded(MacEncodedFile)
         /// 7z, opened with the password it needs (if it's encrypted).
         case sevenZip(SevenZipArchive, password: String?)
+        /// RAR (RAR5), any volume of a set opened as the set.
+        case rar(RarArchive)
     }
 
     package let path: FilePath
@@ -136,6 +139,7 @@ package struct Archive: Sendable {
         case let .stream(archive): archive.kind == .tar ? .tar : .cpio
         case let .macEncoded(file): .macEncoded(file.format)
         case .sevenZip: .sevenZip
+        case .rar: .rar
         }
     }
 
@@ -183,6 +187,8 @@ package struct Archive: Sendable {
             do throws(MacEncodingError) { return try Archive(path: path, reader: .macEncoded(MacEncodedFile(path: path))) } catch { throw .macEncoding(error) }
         case .sevenZip:
             return try openSevenZip(path, credentials: credentials)
+        case .rar:
+            return try openRar(path)
         case .xar:
             throw .unsupported("“\(path.lastComponent?.string ?? path.string)”, a XAR archive (a package, not a .xip),")
         }
@@ -233,6 +239,21 @@ package struct Archive: Sendable {
             if matches == false { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
         }
         return Archive(path: path, reader: .sevenZip(archive, password: password))
+    }
+
+    /// RAR: the set of the volume opened (every volume found and read). Encrypted archives, headers or data, can't be
+    /// decrypted yet: unsupported, not a password to ask for.
+    private static func openRar(_ path: FilePath) throws(ArchiveError) -> Archive {
+        let name = path.lastComponent?.string ?? path.string
+        let archive: RarArchive
+        do throws(RarError) {
+            archive = try RarArchive(path: path)
+        } catch {
+            if case .passwordRequired = error { throw .unsupported("“\(name)”, an encrypted RAR archive,") }
+            throw .rar(error)
+        }
+        if archive.hasEncryptedData { throw .unsupported("“\(name)”, an encrypted RAR archive,") }
+        return Archive(path: path, reader: .rar(archive))
     }
 
     private static func openEncryptedArchive(_ path: FilePath, credentials: ArchiveCredentials) throws(ArchiveError) -> AEAArchive {
@@ -294,6 +315,7 @@ package struct Archive: Sendable {
         case let .stream(archive): archive.close()
         case let .macEncoded(file): file.close()
         case let .sevenZip(archive, _): archive.close()
+        case let .rar(archive): archive.close()
         }
     }
 
@@ -323,6 +345,8 @@ package struct Archive: Sendable {
             try await Self.extractMacEncoded(file, into: destination, options: options)
         case let .sevenZip(archive, password):
             try await Self.extractSevenZip(archive, password: password, into: destination, options: options)
+        case let .rar(archive):
+            try await Self.extractRar(archive, into: destination, options: options)
         }
     }
 
@@ -356,6 +380,38 @@ package struct Archive: Sendable {
         summary.shortfalls = report.shortfalls
         summary.seconds = report.seconds
         summary.failures = result.failures.map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) }
+        summary.duplicatesDropped = report.duplicatesDropped
+        summary.topLevelNames = report.topLevelNames
+        return summary
+    }
+
+    /// A RAR's extraction, Disk's report as the summary: Unix modes applied as unrar applies them (less the umask,
+    /// special bits as asked), older versions of files and links leaving the destination skipped.
+    private static func extractRar(_ archive: RarArchive, into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
+        var rarOptions = RarExtractionOptions()
+        rarOptions.existingItems = options.existingItems
+        rarOptions.duplicates = options.disk.duplicates
+        rarOptions.progress = options.disk.progress
+        rarOptions.appliesUnixModes = true
+        rarOptions.keepsSpecialBits = options.keepsSpecialBits
+        rarOptions.maxConcurrency = options.disk.writers == DiskDefaults.writers ? nil : options.disk.writers
+        let result: RarSummary
+        do throws(RarError) {
+            result = try await archive.extract(into: destination, options: rarOptions)
+        } catch {
+            throw .rar(error)
+        }
+        let report = result.report
+        var summary = ArchiveSummary()
+        summary.files = report.files
+        summary.directories = report.directories
+        summary.symbolicLinks = report.symbolicLinks
+        summary.hardLinks = report.hardLinks
+        summary.fileBytes = report.fileBytes
+        summary.entries = report.files + report.directories + report.symbolicLinks + report.hardLinks + report.specialFiles
+        summary.shortfalls = report.shortfalls
+        summary.seconds = report.seconds
+        summary.failures = result.failures.map { ArchiveFailure(path: $0.path.string, error: .rar($0.error)) }
         summary.duplicatesDropped = report.duplicatesDropped
         summary.topLevelNames = report.topLevelNames
         return summary
@@ -550,6 +606,20 @@ package struct Archive: Sendable {
                 let time = entry.modificationTime.map { Date(timeIntervalSince1970: Double($0.seconds) + Double($0.nanoseconds) / 1e9) }
                 body(ArchiveEntry(path: entry.path, kind: kind, size: Int(clamping: entry.size), linkTarget: nil, modificationTime: time))
             }
+        case let .rar(archive):
+            for entry in archive.entries {
+                let kind: ArchiveEntry.Kind = switch entry.kind {
+                // A copy of an earlier file is a file of its own once extracted.
+                case .file, .fileCopy: .file
+                case .directory: .directory
+                case .symbolicLink: .symbolicLink
+                case .hardLink: .hardLink
+                }
+                let time = entry.modificationTime.map { Date(timeIntervalSince1970: Double($0.seconds) + Double($0.nanoseconds) / 1e9) }
+                body(ArchiveEntry(
+                    path: entry.path, kind: kind, size: Int(clamping: entry.size ?? 0), linkTarget: entry.linkTarget, modificationTime: time
+                ))
+            }
         }
     }
 
@@ -605,6 +675,13 @@ package struct Archive: Sendable {
         case let .sevenZip(archive, password):
             // Every entry checked; each failure reported, none thrown.
             return await archive.verify(password: password).map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) }
+        case let .rar(archive):
+            // Every file checked; each failure reported, cancellation thrown.
+            do throws(RarError) {
+                return try await archive.verify().map { ArchiveFailure(path: $0.path.string, error: .rar($0.error)) }
+            } catch {
+                throw .rar(error)
+            }
         }
         return []
     }

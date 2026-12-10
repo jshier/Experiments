@@ -156,7 +156,7 @@ import Testing
 
     /// Every cut of a small stream is too short.
     @Test(arguments: Family.allCases)
-    func everyCutIsTooShort(_ family: Family) throws {
+    func everyCutIsTooShort(_ family: Family) {
         let data = StreamedSamples.mixed(6_000, seed: 14)
         let stream = appleEncode(data, family.algorithm)
         for cut in 0..<stream.count {
@@ -186,7 +186,7 @@ import Testing
 
     /// Blocks streaming refuses: LZ4 and LZVN blocks over 256 KiB compressed or 24 MiB decoded (a limit), an LZFSE
     /// block larger than its counts allow, and an unknown block.
-    @Test func streamingLimits() throws {
+    @Test func streamingLimits() {
         let tooLong = Array("bv41".utf8) + Self.le32(1_000) + Self.le32((256 << 10) + 1)
         #expect(throws: BytesError.limitExceeded) { _ = try StreamedDecoding.staged(tooLong, .lz4(framed: true)) }
         let tooLarge = Array("bvxn".utf8) + Self.le32((24 << 20) + 1) + Self.le32(100)
@@ -202,7 +202,7 @@ import Testing
     }
 
     /// An LZFSE header can't claim more output than its literals and matches make, streaming or whole.
-    @Test func decodedSizeBoundedByCounts() throws {
+    @Test func decodedSizeBoundedByCounts() {
         var block = Array(lzfseBlocks(appleEncode(SampleBytes.text(50_000, seed: 17), COMPRESSION_LZFSE))[0].bytes)
         // The decoded size, at bytes 4–7: past 40,000 + 10,000 × 2,359.
         block.replaceSubrange(4..<8, with: Self.le32(23_630_005))

@@ -53,7 +53,7 @@ struct ErrorVocabularyTests {
 
     /// bzip2's block CRC and stream CRC: `checksumMismatch`; streamed, every later call throws the same error until a
     /// reset (it rethrew `invalidValue`).
-    @Test func bzip2Checks() throws {
+    @Test func bzip2Checks() {
         let stream = bzip2Compress(Self.text, level: 9)
         // "BZh9", the block magic (6 bytes), then the block's CRC; the stream's CRC is in the last 4–5 bytes
         // (after the 48-bit end magic, not byte-aligned): flip a bit in its middle.

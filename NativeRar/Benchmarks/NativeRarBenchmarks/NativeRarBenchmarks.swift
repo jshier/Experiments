@@ -1,0 +1,125 @@
+import Benchmark
+import BytesTestSupport
+import Disk
+import Foundation
+import NativeRar
+import System
+
+/// The corpora (`TestData/rar-corpora`, `Tools/test-data fetch rar-corpora`) and where extractions go.
+enum Corpora {
+    /// 189 MB holding 1.78 GB: one solid file (a VTK mesh), a 4 MiB dictionary.
+    static let solid = "zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar"
+    /// 7 volumes, 640 MB holding 437 MB: 1,103 files (most already compressed), non-solid, files split across volumes.
+    static let volumes = "zenodo-rar5-multivolume/sg2.part01.rar"
+
+    static let output = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeRarBenchmarks.noindex")
+
+    static func path(_ name: String) throws -> FilePath {
+        try FilePath(TestData.file(set: "rar-corpora", name: name).path(percentEncoded: false))
+    }
+
+    static func removeOutput() {
+        guard FileManager.default.fileExists(atPath: output.path) else { return }
+        if (try? FileManager.default.removeItem(at: output)) != nil { return }
+        _ = try? ExternalTool.run("/bin/chmod", ["-R", "u+w", output.path])
+        try? FileManager.default.removeItem(at: output)
+    }
+}
+
+// The benchmark tool launches this executable once to list the benchmarks and again for each one it runs, so
+// registration does no work: archives are opened in each benchmark's body, before `startMeasurement()`. Every row
+// stops at 5 s (the corpora: 1–3 iterations). The codec rows (one stream memory to memory, a reused `RAR5Decoder`) are
+// BytesCompression's (CompressionBenchmarks).
+let benchmarks: @Sendable () -> Void = {
+    Benchmark.defaultConfiguration = .init(
+        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
+        warmupIterations: 0,
+        scalingFactor: .one,
+        maxDuration: .seconds(5),
+        maxIterations: 3
+    )
+
+    // MARK: Opening
+
+    // Every volume found and mapped, the headers read, the entries listed (the multi-volume set from its third volume:
+    // the first found by name first). Throughput isn't meaningful: instructions and mallocs per open. Thresholds
+    // (`Thresholds/NativeRarBenchmarks.Open-*`): mallocs grow with the entries (names, pieces), not with anything else.
+    for (row, name) in [("solid", Corpora.solid), ("7volumes", "zenodo-rar5-multivolume/sg2.part03.rar")] {
+        Benchmark(
+            "Open-\(row)",
+            configuration: .init(
+                maxDuration: .seconds(5),
+                maxIterations: 20,
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 16])]
+            )
+        ) { benchmark in
+            let path = try Corpora.path(name)
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                let archive = try RarArchive(path: path)
+                blackHole(archive.entries.count)
+                archive.close()
+            }
+        }
+    }
+
+    // MARK: Verifying
+
+    // Every file decoded and its checksum checked, nothing written (`unrar t`): the solid file by one stream worker,
+    // the multi-volume set's files in parallel (packed parts' checksums checked at each volume boundary). The solid
+    // row's threshold (`Thresholds/NativeRarBenchmarks.Verify-solid`) is its point: 1.78 GB in 4 MiB chunks, mallocs
+    // that don't grow with the chunks (or the blocks). The parallel rows' malloc counts vary by thousands between runs.
+    for (row, name) in [("solid", Corpora.solid), ("7volumes", Corpora.volumes)] {
+        Benchmark(
+            "Verify-\(row)",
+            configuration: .init(
+                metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .throughput],
+                maxDuration: .seconds(5),
+                maxIterations: 2,
+                thresholds: row == "solid" ? [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 4])] : nil
+            )
+        ) { benchmark in
+            let archive = try RarArchive(path: Corpora.path(name))
+            defer { archive.close() }
+            var failures: [RarExtractionFailure] = []
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                failures = try await archive.verify()
+            }
+            benchmark.stopMeasurement()
+            precondition(failures.isEmpty, "\(name): \(failures)")
+        }
+    }
+
+    // MARK: Extraction
+
+    // The solid file written as its stream worker decodes it (chunks to the writer), and the 1,103 files of the volume
+    // set decoded by the writers in parallel (stored ones written from the mappings). Each iteration extracts into its
+    // own directory, removed in the teardown.
+    // No malloc thresholds: the writers' and workers' interleaving changes the counts by thousands between runs.
+    for (row, name) in [("solid", Corpora.solid), ("7volumes", Corpora.volumes)] {
+        Benchmark(
+            "Extract-\(row)",
+            configuration: .init(
+                metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                maxDuration: .seconds(5),
+                maxIterations: 2,
+                setup: { Corpora.removeOutput() },
+                teardown: { Corpora.removeOutput() }
+            )
+        ) { benchmark in
+            let archive = try RarArchive(path: Corpora.path(name))
+            defer { archive.close() }
+            var options = RarExtractionOptions()
+            options.existingItems = .replace
+            var summary = RarSummary()
+            benchmark.startMeasurement()
+            for iteration in benchmark.scaledIterations {
+                let target = Corpora.output.appending(path: "extract-\(row)-\(iteration)-\(UUID().uuidString)")
+                summary = try await archive.extract(to: FilePath(target.path(percentEncoded: false)), options: options)
+            }
+            benchmark.stopMeasurement()
+            precondition(summary.failures.isEmpty, "\(name): \(summary.failures)")
+        }
+    }
+}
