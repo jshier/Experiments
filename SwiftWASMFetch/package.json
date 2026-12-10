@@ -1,0 +1,9 @@
+{
+    "name": "swiftwasmfetch-driver",
+    "private": true,
+    "type": "module",
+    "description": "Runs FetchDemo's WebAssembly under Node; PackageToJS's output (.build/plugins/PackageToJS/outputs/Package) resolves its WASI shim from this package's node_modules",
+    "dependencies": {
+        "@bjorn3/browser_wasi_shim": "0.3.0"
+    }
+}

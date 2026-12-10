@@ -16,6 +16,14 @@
       },
       "directory": "swift-DEVELOPMENT-SNAPSHOT-2026-12-01-a.xctoolchain",
       "bundle_id": "org.swift.65202612011a"
+    },
+    "swift-6.4.3": {
+      "description": "Swift 6.4.3 release, open source: Xcode's toolchain can't target WebAssembly (SwiftWASMFetch, with the matching wasm Swift SDK)",
+      "install": {
+        "swiftly": "6.4.3"
+      },
+      "directory": "swift-6.4.3-RELEASE.xctoolchain",
+      "bundle_id": "org.swift.643202611191a"
     }
   }
 }

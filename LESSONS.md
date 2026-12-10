@@ -60,6 +60,7 @@ Where to look:
   latency against throughput at short sizes, bitsliced AES, combining parallel MACs): "Beating BoringSSL: what Swift
   can and can't reach". Stored `InlineArray`s indexed by a variable, header C under `optsize`, Apple's DIT API,
   documenting as a way to find work: "Variable indices into stored arrays, and what writing the docs found".
+- Swift on WebAssembly (toolchain and SDK, JavaScriptKit, PackageToJS under Node): "Swift on WebAssembly…".
 
 ## Vectorization on ARM64
 
@@ -2460,3 +2461,23 @@ doesn't have the feature). Probes and numbers in `~/Scratch/once-functions.noind
   when the drop is inlined or a captureless closure is specialized into the callee that drops it. Refusing to delete
   dead `@once` closures is not the fix: after an inlined call the leftover destroy isn't a drop, and called closures
   then trap.
+
+## Swift on WebAssembly: toolchain, Swift SDK, and JavaScriptKit under Node (2026-12-09)
+
+Set up for `SwiftWASMFetch` (`README.md`).
+
+- **Xcode's toolchain can't build for WebAssembly**, even at 6.4.4: install the open-source release (`swift-6.4.3`
+  in `Tools/toolchains.json`, ~1.5 GB through swiftly; swiftly's default stays as it was) and the Swift SDK for exactly
+  that version (`swift sdk install URL --checksum SUM` run with the toolchain; ids `swift-6.4.3-RELEASE_wasm` and
+  `…_wasm-embedded`, installed per user in `~/Library/org.swift.swiftpm/swift-sdks`). The SDK id follows from `swift
+  --version`'s `(swift-X-RELEASE)`.
+- **Every link prints `clang: warning: argument unused during compilation: '-rdynamic'`**: the SDK's flags, not the
+  package's; nothing to fix in sources.
+- **JavaScriptKit 0.65's PackageToJS** (`swift package --swift-sdk ID js --product P`) writes
+  `.build/plugins/PackageToJS/outputs/Package/` and cleans it when the build graph changes. Its JS imports
+  `@bjorn3/browser_wasi_shim` without installing it: a `package.json` at the package root with that dependency lets
+  Node resolve it upward from `.build`. No sandbox flag needed.
+- Errors: `JSException(message:)` makes one from Swift (its `init(_ thrownValue:)` is `package`); `JSPromise.value`
+  throws `JSException`, so `do throws(JSException)` and map to the wrapper's own error. `JSClosure.async` with
+  `JavaScriptEventLoop.installGlobalExecutor()` in a synchronous `main` gives JavaScript a promise-returning Swift
+  function. Node's fetch rejects a refused connection with `TypeError: fetch failed`.

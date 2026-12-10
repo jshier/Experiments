@@ -33,6 +33,7 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `Nunarchiver` | macOS app (TCA26, Xcode project) replacing Archive Utility; build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Nunarchiver/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `bench`, `icons`; notarizing uploads to Apple: the user's call) | `RESULTS.md` |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md`, `COMPARISON.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
+| `SwiftWASMFetch` | The web Fetch API from Swift compiled to WebAssembly (JavaScriptKit); open-source toolchain `swift-6.4.3` plus its wasm Swift SDK (Xcode's can't target wasm); `./run` packages it and drives it under Node against the local Firewalk server | `README.md` |
 | `NativeISO8601`, `*Benchmark` | Smaller benchmarks | READMEs |
 
 Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark); baselines in each

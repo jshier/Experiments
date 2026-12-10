@@ -1,0 +1,18 @@
+#!/bin/bash
+# Builds FetchDemo for WebAssembly, packages it for JavaScript (PackageToJS), and runs it under Node
+# against the local Firewalk server. Usage: ./run [BASE_URL] (default http://localhost:8080).
+set -euo pipefail
+
+cd "$(dirname "$0")"
+toolchain=(../Tools/toolchain "$(cat .swift-toolchain)")
+# The Swift SDK must match the toolchain's version exactly: swift-6.4.3 → swift-6.4.3-RELEASE_wasm.
+version="$("${toolchain[@]}" -- swift --version 2>&1 | perl -ne 'print $1 if /\((swift-[^)]+-RELEASE)\)/')"
+sdk="${version}_wasm"
+if [[ -z "$version" ]] || ! grep -qx "$sdk" <<<"$("${toolchain[@]}" -- swift sdk list)"; then
+    echo "run: no wasm Swift SDK installed for $(cat .swift-toolchain); see README.md" >&2
+    exit 2
+fi
+
+"${toolchain[@]}" -- swift package --swift-sdk "$sdk" js --product FetchDemo
+[[ -d node_modules ]] || npm install --no-audit --no-fund
+node run.mjs "$@"
