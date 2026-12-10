@@ -57,6 +57,10 @@ public final class LiveArchiveExpander: ArchiveExpander {
         await ArchiveExpansion.waitForRemovals()
     }
 
+    /// `@concurrent`: the features call it from the main actor, where a nonisolated async function would otherwise run
+    /// (approachable concurrency). Its bookkeeping (the journal's write, the activity, the log) then waited on a main
+    /// thread busy launching the app: ~46 ms after each archive was published, every expansion of a launch at once.
+    @concurrent
     public func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome {
         let progress = ExtractionProgress()
         let started = ContinuousClock.now

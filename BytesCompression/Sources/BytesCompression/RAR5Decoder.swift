@@ -591,6 +591,10 @@ public struct RAR5Decoder: ~Copyable {
             }
             if entry.kindBits == RAREntry.Kind.long.rawValue {
                 entry = main.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+            } else if entry.kindBits == RAREntry.Kind.pair.rawValue && position &+ 1 == limit {
+                // A pair whose second literal is where the loop stops: unrar decodes a literal a symbol, so its border
+                // check falls between them (the write-out then ends a byte earlier). The first alone.
+                entry = RAREntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
             }
             bits.consume(entry.bitCount)
             if entry.kindBits == RAREntry.Kind.symbol.rawValue {

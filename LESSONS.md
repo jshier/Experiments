@@ -32,7 +32,8 @@ Where to look:
   storage…". Secrets (clearing, where `~Copyable` spreads): "One AEAD protocol, fixed-size keys, and secrets".
 - RAR5 decoding (a 7-Zip-style fast loop, register pressure from rare calls, `inout` readers, unrar's write schedule
   deciding which filters apply, wide copies clobbering history, `unrar -mt1` as the oracle): "RAR5 in Swift
-  (2026-12-10)".
+  (2026-12-10)"; whether to decode one stream on several threads (no: ~1.3× for +55% CPU), pairs at a write border,
+  checksums' cost: "RAR5 multithreading: measured, reviewed, and declined".
 - Compression codecs: "Compression and crypto", "Apple Encrypted Archives and the LZMA decoder", "Xcode's `.xip`…",
   "Every zip method in Swift", "Zstandard encoding", "One-shot reuse and gzip members", "The fix plan", "Small inputs
   and making coders", "Matching libzstd 1.6.0's encoder cycle for cycle", "Errors that say what failed…".
@@ -53,7 +54,9 @@ Where to look:
 - The app (TCA26, SwiftUI, AppKit): "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app",
   "Distributing and measuring the app" (Developer ID export, `mise run bench`), "Separate Debug and Release apps"
   (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments),
-  "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`).
+  "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`);
+  "The app against its command-line tool" (equal spans, `nonisolated async` on the main actor, launch cost, cold header
+  walks).
 - Tooling, Instruments, LLDB, the Edit tool's traps: "Every zip method in Swift", "The second cleanup pass", "The
   survey's bugs", "Masked tables…".
 - Memory footprint, malloc's caching, `mmap`/`madvise`: "Giving memory back, and positions past 2^32".
@@ -2520,3 +2523,46 @@ multithreaded) in time and cycles on every stream, 37.2 G instructions on sg2 fr
 - **A tool for whole-program comparison:** `Tools/compare-runs` interleaves programs under `time -l` (wall,
   instructions, cycles, peak memory); with it the driver's 400 and 726 MiB peaks were seen to be the input volumes the
   driver holds, not the decoder.
+
+## RAR5 multithreading: measured, reviewed, and declined (2026-12-10)
+
+M3 Ultra. `Writeups/RAR-MT-Plan-2026-12-10.md` has the numbers and the reviewed design.
+
+- **Split the work before designing it.** A probe that decoded VTK's blocks into sequences (A, parallelizable) and
+  applied them (B, serial) gave A 0.76 s and B 0.56–0.6 s. B is slow because matches reach 1–32 MB back (cache misses
+  the fused loop hides behind Huffman work). The first estimate (1.6–2×) left out what the real B also does: copying
+  out, border checks, filters. Against the fused decoder's 0.86 s that is ~1.3× for ~55% more CPU.
+- **Compare with the reference's parallel mode before building one.** unrar's multithreaded `t` took 1.11 s on VTK and
+  0.62 s on DEF CON flac; NativeRar took 0.86 s and 0.42 s (one thread per stream, streams in parallel).
+- **Exact speculation is a second decoder.** The review found six exactness rules a token design must follow before it
+  matches the fused loop on crafted input (block boundaries inside a group, errors against the true input end,
+  block-level errors before the border write-out, history around literal stores, when the tables' copy is taken,
+  symbols that produce nothing after a border write-out). It also found a real bug in the fused loop.
+- **A two-literal Huffman entry must not cross a stop that unrar checks per literal.** `decodeFast` stored a pair at
+  `limit − 1`, so the border write-out came a byte late (`RAR5CraftedTests.pairAtTheWriteBorder`). Any multi-symbol
+  table entry needs the same split wherever the reference checks between symbols.
+- **Time the checksum too.** CRC-32 (hardware) was 0.025 s for 1.7 GB; BLAKE2sp (4-lane NEON) was 1.29 s. For a single
+  large BLAKE2sp-hashed file the hash, not the decoder, is the serial path worth overlapping.
+
+## The app against its command-line tool: launch, the main actor, cold headers (2026-12-10)
+
+M3 Ultra. Numbers in `Nunarchiver/RESULTS.md` and `NativeRar/RESULTS.md`, 2026-12-10, later.
+
+- **Compare equal spans.** `nunarchive -v` times the extraction after opening; the app's log line times from before
+  the open. On a cold 7-volume RAR the open was 0.5 s, enough to make the app look a third slower when it wasn't.
+  `mise run bench --cli NUNARCHIVE` now times both on their own cold clones, as whole processes.
+- **`nonisolated async` runs on the main actor when called from it** (approachable concurrency:
+  `NonisolatedNonsendingByDefault`). A service method called from a TCA `addTask` closure ran its bookkeeping on the main
+  thread while its child task did the work. At launch the main thread is busy, and each expansion's end waited ~46 ms.
+  The tell: several independent tasks all finishing within the same millisecond. Fix: `@concurrent` on methods that
+  should never wait on the caller's actor. Log a timestamp inside the work as well as around it.
+- **An app's launch costs ~0.33 s, mostly waiting**: LaunchServices, `launchd`, `dyld`, then the open-documents event.
+  The process itself used ~8 ms of CPU (Time Profiler `--all-processes` samples only running threads). AppKit doesn't
+  open documents passed on the command line, so per-process profilers need the `open` path.
+- **Header walks on cold mapped files are latency-bound.** Each RAR header's place comes from the previous one, so a
+  volume's walk is a chain of page faults (~70 µs each), slower than reading the whole file. Independent files
+  (volumes) can be walked concurrently by predicting their names, but bound the speculation: unbounded, every
+  existing name was parsed, and non-members doubled the open. Within one file only a read-ahead of the whole thing
+  helps.
+- **Archive Utility can't read Deflate64**, and its error alert waits for a click. Compare against it only with archives
+  it reads (`ditto -c -k`).

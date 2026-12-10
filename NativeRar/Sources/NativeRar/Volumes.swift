@@ -1,6 +1,8 @@
 internal import Bytes
 internal import Disk
+internal import Dispatch
 internal import Foundation
+internal import Synchronization
 internal import System
 
 // A multi-volume archive's volumes, found from any of them (unrar 7.3.2's `pathfn.cpp` and `volume.cpp`):
@@ -160,13 +162,14 @@ enum VolumeSet {
         let opened = try open(path, index: 0)
         let main = opened.headers.main
         guard main.isVolume, opened.headers.headerEncryption == nil else { return [opened] }
+        var ahead = ParsedAhead(from: opened)
         var first = opened
-        if main.volumeNumber != 0 { first = try firstVolume(of: opened) }
+        if main.volumeNumber != 0 { first = try firstVolume(of: opened, ahead: &ahead) }
         var volumes = [first]
         while continues(volumes[volumes.count - 1]) {
             guard volumes.count < maximumVolumes else { throw .invalidHeader("archive (too many volumes)") }
             let previous = volumes[volumes.count - 1]
-            let next = try nextVolume(after: previous, first: first, number: volumes.count, reusing: opened)
+            let next = try nextVolume(after: previous, first: first, number: volumes.count, reusing: opened, ahead: &ahead)
             volumes.append(next)
         }
         return volumes
@@ -197,14 +200,14 @@ enum VolumeSet {
     }
 
     /// The set's first volume, from a later one.
-    private static func firstVolume(of opened: OpenedVolume) throws(RarError) -> OpenedVolume {
+    private static func firstVolume(of opened: OpenedVolume, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
         let (directory, name) = directoryAndName(opened.path)
         var candidates: [[UInt8]] = []
         if !VolumeNames.isOldNumbered(name), let new = VolumeNames.firstNew(name) { candidates.append(new) }
         candidates.append(VolumeNames.firstOld(name))
         for candidate in candidates {
             let path = sibling(directory, candidate)
-            guard exists(path), let volume = try? open(path, index: 0), isFirst(volume, of: opened) else { continue }
+            guard exists(path), let volume = try? open(path, index: 0, ahead: &ahead), isFirst(volume, of: opened) else { continue }
             return volume
         }
         // A first volume with another extension (a self-extractor's `.exe`): any `base.*` that says it's first.
@@ -226,7 +229,7 @@ enum VolumeSet {
     }
 
     /// Volume `number` after `previous`: its new-numbering name if that's the set's, else its old-numbering one.
-    private static func nextVolume(after previous: OpenedVolume, first: OpenedVolume, number: Int, reusing opened: OpenedVolume) throws(RarError) -> OpenedVolume {
+    private static func nextVolume(after previous: OpenedVolume, first: OpenedVolume, number: Int, reusing opened: OpenedVolume, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
         let (directory, name) = directoryAndName(previous.path)
         var candidates: [[UInt8]] = []
         if !VolumeNames.isOldNumbered(name), let new = VolumeNames.nextNew(name) { candidates.append(new) }
@@ -237,7 +240,7 @@ enum VolumeSet {
             guard exists(path) else { continue }
             do throws(RarError) {
                 // The volume the archive was opened with is mapped once.
-                let volume = path == opened.path ? opened : try open(path, index: number)
+                let volume = try path == opened.path ? opened : open(path, index: number, ahead: &ahead)
                 try check(volume, number: number, after: previous, first: first)
                 return volume
             } catch {
@@ -277,4 +280,103 @@ enum VolumeSet {
 extension FileHeader {
     /// A service header (quick open, recovery record, comment) whole in its volume.
     var isUnsplitService: Bool { isService && !splitBefore && !splitAfter }
+}
+
+extension VolumeSet {
+    /// Opens `path` as volume `index`: from `ahead` if it was opened there.
+    private static func open(_ path: FilePath, index: Int, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
+        if let volume = try ahead.take(path, index: index) { return volume }
+        return try open(path, index: index)
+    }
+
+    /// The set's other volumes, opened ahead of the search and all at once: opening one walks its headers, a page
+    /// fault each on a cold file (6,715 in sg2's 7 volumes: 0.48 s cold, 0.023 s warm), and a volume's walk doesn't
+    /// depend on another's. The search (`volumes(from:)`) still decides every volume as before; it takes one from here
+    /// only where its path and number are the ones opened, and the rest are dropped (unmapped) with this.
+    ///
+    /// The names follow from the opened volume's alone, as the search tries them: the first (if the opened one isn't), then
+    /// each next, the new-numbering name if it exists, else the old one; up to the first missing, in batches (4, doubling up to
+    /// a core's worth), and no batch after one whose volume fails, has another number, or ends the set. (Unbounded, 33
+    /// non-member names after sg2 doubled its open, and on volumes `MappedFile` copies, each was copied.)
+    struct ParsedAhead {
+        private var volumes: [FilePath: (index: Int, result: Result<OpenedVolume, RarError>)] = [:]
+
+        init() {}
+
+        init(from opened: OpenedVolume) {
+            let (directory, openedName) = VolumeSet.directoryAndName(opened.path)
+            /// The first of `candidates` that exists.
+            func existing(_ candidates: [[UInt8]?]) -> (name: [UInt8], path: FilePath)? {
+                for case let name? in candidates {
+                    let path = VolumeSet.sibling(directory, name)
+                    if VolumeSet.exists(path) { return (name, path) }
+                }
+                return nil
+            }
+            // The names, one at a time (`next()`): `firstVolume`'s candidates, then `nextVolume`'s, the opened volume
+            // skipped (it's open already) or ending them if it ends the set.
+            var name = openedName
+            var index = opened.headers.main.volumeNumber
+            var first: (path: FilePath, index: Int)?
+            if index != 0 {
+                let new = VolumeNames.isOldNumbered(openedName) ? nil : VolumeNames.firstNew(openedName)
+                // No first, or only the opened volume under its first name (no `part1`, or a `.exe` first): the search
+                // finds what it finds without this.
+                guard let found = existing([new, VolumeNames.firstOld(openedName)]), found.path != opened.path else { return }
+                first = (found.path, 0)
+                name = found.name
+                index = 0
+            }
+            func next() -> (path: FilePath, index: Int)? {
+                if let pending = first {
+                    first = nil
+                    return pending
+                }
+                while index + 1 < VolumeSet.maximumVolumes {
+                    let new = VolumeNames.isOldNumbered(name) ? nil : VolumeNames.nextNew(name)
+                    guard let (following, path) = existing([new, VolumeNames.nextOld(name)]) else { return nil }
+                    name = following
+                    index += 1
+                    guard path == opened.path else { return (path, index) }
+                    guard VolumeSet.continues(opened) else { return nil }
+                }
+                return nil
+            }
+            // Batches of 4, doubling up to a core's worth, up to the first volume that ends the set, fails, or isn't the
+            // number it would be (past it the search opens nothing ahead): names that exist but aren't the set's cost one
+            // batch at most, no larger than the set before it.
+            let cores = max(ProcessInfo.processInfo.activeProcessorCount, 4)
+            var width = 4
+            while true {
+                var batch: [(path: FilePath, index: Int)] = []
+                while batch.count < width, let item = next() {
+                    batch.append(item)
+                }
+                // One volume gains nothing from another thread.
+                guard batch.count > 1 || !volumes.isEmpty, !batch.isEmpty else { return }
+                let candidates = batch
+                let results = Mutex([Result<OpenedVolume, RarError>?](repeating: nil, count: candidates.count))
+                DispatchQueue.concurrentPerform(iterations: candidates.count) { item in
+                    let result = Result { () throws(RarError) in try VolumeSet.open(candidates[item].path, index: candidates[item].index) }
+                    results.withLock { $0[item] = result }
+                }
+                let parsed = results.withLock { $0 }
+                for (item, result) in parsed.enumerated() {
+                    guard let result else { return }
+                    volumes[candidates[item].path] = (candidates[item].index, result)
+                    guard case let .success(volume) = result, volume.headers.main.volumeNumber == candidates[item].index,
+                          VolumeSet.continues(volume)
+                    else { return }
+                }
+                width = min(width * 2, cores)
+            }
+        }
+
+        /// The volume at `path` opened as number `index` (or how opening it failed), once; `nil` if it wasn't.
+        mutating func take(_ path: FilePath, index: Int) throws(RarError) -> OpenedVolume? {
+            guard let entry = volumes[path], entry.index == index else { return nil }
+            volumes[path] = nil
+            return try entry.result.get()
+        }
+    }
 }

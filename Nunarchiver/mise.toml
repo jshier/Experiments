@@ -514,7 +514,9 @@ notarize "$app" "$(notary_profile "${usage_profile:-}")" "${usage_dry_run:-false
 #
 # Rows (stdout, tab-separated): round, set, archive, archive bytes, outcome (expanded, "expanded, with a warning",
 # failed …, timeout), app seconds, wall seconds (open -W: launch, expansion, the quit's second), entries, bytes
-# written, items in the expanded tree (find). Notes on stderr; exit 1 if any archive didn't expand cleanly. Needs
+# written, items in the expanded tree (find). With --cli, a last column: `nunarchive` expanding its own clone of
+# the archive just before the app, timed as a whole process (its opening of the archive included, as in the app's time).
+# Notes on stderr; exit 1 if any archive didn't expand cleanly. Needs
 # gtimeout and gdate (coreutils).
 [tasks.bench]
 description = "Expand every format's test archives through the app, timed by its log line (tab-separated rows)"
@@ -525,6 +527,7 @@ flag "--app <app>" help="the Nunarchiver.app to measure (default: the `mise run 
 flag "--rounds <n>" default="1" help="expand every archive N times, round by round"
 flag "--xcode" help="also Xcode's archives in ~/Scratch (Xcode_27.3_beta.xip, Xcode_27.3_beta_2.aea: 167 K items, 10 GB written each); local only"
 flag "--keep" help="keep the expanded trees (default: each removed after its row)"
+flag "--cli <nunarchive>" help="also time this nunarchive on its own clone of each archive, before the app (the last column: wall seconds of the whole process)"
 arg "[archive]..." var=#true help="archives to expand instead of the default list (paths, or SET/FILE under TestData/)"
 '''
 run = '''
@@ -539,6 +542,11 @@ xcode=0
 [ "${usage_xcode:-}" = true ] && xcode=1
 keep=0
 [ "${usage_keep:-}" = true ] && keep=1
+cli=${usage_cli:-}
+if [ -n "$cli" ]; then
+  [ -x "$cli" ] || { echo "bench: no nunarchive at $cli" >&2; exit 2; }
+  cli=$(cd "$(dirname "$cli")" && pwd -P)/$(basename "$cli")
+fi
 eval "archives=(${usage_archive:-})"
 if ! command -v gtimeout > /dev/null || ! command -v gdate > /dev/null; then
   echo "bench: needs gtimeout and gdate (brew install coreutils)" >&2
@@ -596,7 +604,9 @@ remove_tree() {
   esac
 }
 
-printf 'round\tset\tarchive\tarchive bytes\toutcome\tapp s\twall s\tentries\tbytes written\titems\n'
+cli_header=""
+[ -n "$cli" ] && cli_header=$'\tcli s'
+printf 'round\tset\tarchive\tarchive bytes\toutcome\tapp s\twall s\tentries\tbytes written\titems%s\n' "$cli_header"
 failures=0
 for ((round = 1; round <= rounds; round++)); do
   index=0
@@ -622,6 +632,19 @@ for ((round = 1; round <= rounds; round++)); do
       cp -c "$path" "$directory/$name" || exit 1
       size=$(stat -f %z "$path")
     fi
+    # nunarchive first, on a clone of its own (cold too), expanding beside it as the app does.
+    cli_column=""
+    if [ -n "$cli" ]; then
+      cli_directory="$directory-cli"
+      mkdir "$cli_directory" && cp -c "$directory"/* "$cli_directory/" || exit 1
+      c0=$(gdate +%s.%N)
+      if gtimeout 600 "$cli" "$cli_directory/$name" > /dev/null 2>&1; then
+        cli_column=$(printf '\t%.3f' "$(echo "$(gdate +%s.%N) - $c0" | bc)")
+      else
+        cli_column=$'\tfailed'
+      fi
+      [ $keep = 1 ] || remove_tree "$cli_directory"
+    fi
     started=$(date '+%Y-%m-%d %H:%M:%S')
     t0=$(gdate +%s.%N)
     gtimeout 600 open -W -n -a "$app" "$directory/$name"
@@ -646,15 +669,16 @@ for ((round = 1; round <= rounds; round++)); do
     [ $rc = 124 ] && outcome="timeout"
     items=$(find "$directory" -mindepth 1 ! -path "$directory/$name" ! -path "$directory/${base:-$name}.[pP][aA][rR][tT]*" 2> /dev/null | wc -l | tr -d ' ')
     [ "$outcome" = expanded ] || failures=$((failures + 1))
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%.2f\t%s\t%s\t%s\n' "$round" "$set" "$name" "$size" "$outcome" "$seconds" "$wall" \
-      "$entries" "$written" "$items"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%.2f\t%s\t%s\t%s%s\n' "$round" "$set" "$name" "$size" "$outcome" "$seconds" "$wall" \
+      "$entries" "$written" "$items" "$cli_column"
     [ $keep = 1 ] || remove_tree "$directory"
   done
 done
 # `open -a` registered this copy with LaunchServices: unregister it, so "Open With" never picks a build. (A
 # distributed copy measured in place is registered again the next time the Finder sees it.)
 "$LSREGISTER" -u "$app" > /dev/null 2>&1
-[ $keep = 1 ] || rmdir "$run" 2> /dev/null
+# (The Finder's `.DS_Store` from the app's reveals first: it kept every run's directory.)
+[ $keep = 1 ] || { rm -f "$run/.DS_Store" && rmdir "$run" 2> /dev/null; }
 [ $failures = 0 ] || { echo "bench: $failures archive(s) not expanded cleanly" >&2; exit 1; }
 {% endraw %}
 '''

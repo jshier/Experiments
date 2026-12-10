@@ -89,6 +89,33 @@ unrar 7.30 `t -mt1` (`/usr/bin/time -l`, the same machine): the volume set 62.9 
 reader, pieces under 1 MiB skipped): cold-cache extraction of the solid VTK stream went from 1.6 s to 1.07–1.35 s; the
 7-volume set's is unchanged. Warm-cache rows don't see it.
 
+**Opening a volume set cold** (2026-12-10, later; `nunarchive -l` on fresh clones, three rounds): opening walks each
+volume's headers, and each header is a page fault on a cold file whose position comes from the one before. sg2's 6,715
+headers took 0.48 s cold against 0.021–0.024 s warm, a third of the whole expansion. `VolumeSet.ParsedAhead` now
+predicts the set's other volume names from the opened one's, as the search tries them (new numbering, else old), and
+maps and parses the volumes that exist concurrently. The search is unchanged: it takes a parsed volume where its path
+and number match, and the rest are dropped. Cold opens: 0.25–0.28 s from `part01` or `part03`, warm unchanged.
+Expansions through the app and `nunarchive`: 1.41–1.42 → 1.17–1.25 s.
+
+The review found the first version unbounded. It parsed every name that existed, so 33 non-member `sg2.part08…40.rar`
+took 0.94 s and 724 MB (against 0.47 s), and on volumes that `MappedFile` copies (exFAT, network) each was copied.
+Opening from the middle of a set without `part1` also predicted every volume at the wrong number. Now batches start
+at 4 and double up to the core count, stop after a volume that fails, has another number, or ends the set, and nothing
+is predicted when the only first volume is the opened one. Cold:
+
+| Case | Before | Bounded |
+|---|---|---|
+| sg2 | 0.46 s | 0.275 s |
+| sg2 plus 33 non-member successors | 0.47 s | 0.28 s |
+| sg2, no `part1` / a `.exe` first | 0.08 / 0.46 s | 0.08 / 0.46 s |
+| sg2, volume 2 foreign or truncated (an error either way) | 0.08 s | 0.17–0.25 s (one batch of 4) |
+
+The review's 321 crafted directories (each volume missing, foreign, truncated, empty, a directory, unreadable;
+swapped; old and new names mixed; self-extractors; links) give the same volumes and errors as before, on 2,149
+opens. Reading all 640 MB cold takes 0.10–0.12 s, so the walk is
+still latency-bound. Asking for whole volumes at open (`willNeed`) would come close to that, but it would read every
+byte even to list the set: left out.
+
 Malloc thresholds (`Thresholds/`): Open-* and Verify-solid, the deterministic rows. Opening allocates nothing per entry
 now (121 mallocs for 1,103 entries: the catalog's arrays, reserved from the first pass's counts). Verify-solid's 16
 mallocs for 1.78 GB (425 chunks of 4 MiB) is the check that nothing allocates per chunk or per block; the process's first

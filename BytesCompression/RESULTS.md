@@ -89,6 +89,18 @@ Instructions on sg2 (driver, no CRC), by step:
   quadratic write-out). A 100-seed fuzz against unrar matched across input and output chunkings. unrar's multithreaded
   decoder differs on one crafted stream: `-mt1` is the oracle.
 
+### Later on 2026-12-10: multithreading one stream, declined; a pair at the write border
+
+Decoding one stream on several threads (helpers Huffman-decode blocks into tokens, the decoder applies them) would gain
+~1.3× on VTK for ~55% more CPU, and only on single large files. Single-threaded per stream, NativeRar already beats
+unrar's multithreaded `t` on VTK (0.86 s against 1.11 s) and DEF CON flac (0.42 s against 0.62 s). Not built: the
+measurements, the review, and the design are in `../Writeups/RAR-MT-Plan-2026-12-10.md`.
+
+The review found a fused-loop bug. `decodeFast` stored a two-literal pair entry whose second literal was at its stop,
+which put the border write-out a byte later than unrar's; a byte that matters for solid files and sized files ended
+by a filter. Fixed, and covered by `RAR5CraftedTests.pairAtTheWriteBorder`, which fails without the fix. Cost
+(package-benchmark, the same run): VTK 8.37 → 8.44 G instructions (+0.8%), Braid 213 → 208 M (−2.3%), times unchanged.
+
 ## 2026-12-05, M3 Ultra: a benchmark pass (baselines `m3u-1205-before` → `m3u-1205-after`)
 
 Every build (`-portable`, `-portable-no-c` too); the before tree from a snapshot made before any change; Swift 6.4.4,

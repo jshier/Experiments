@@ -120,6 +120,44 @@ struct RAR5CraftedTests {
         #expect(File.decode(files) == .success(expected))
     }
 
+    /// A two-literal pair entry (`ab`, 2-bit codes) one byte before the first write border's stop (`offset` 1): unrar
+    /// decodes a literal a symbol, so it writes out after `a` and (past the solid file's size) stops there; the next
+    /// file's match repeats `a`. Decoded as one symbol, the pair stopped after `b`. Offset 2: the stop after a whole
+    /// pair (`b`); 3: a pair, then the next pair one byte before the stop (`a`). Expected outputs are unrar 7.3.2 `-mt1`'s.
+    @Test(arguments: [(1, UInt8(0x61)), (2, 0x62), (3, 0x61)])
+    func pairAtTheWriteBorder(offset: Int, repeated: UInt8) {
+        var tables = Builder.Tables()
+        tables.main = [UInt8](repeating: 10, count: 306)
+        tables.main[0x61] = 2
+        tables.main[0x62] = 2
+        var first = Builder(tables: tables)
+        first.writeTables()
+        // `x`, then matches of distance 1 to the pair's place: the first border's stop is 0x1004 before the window's
+        // 0x40000.
+        first.literal(0x78)
+        var position = 1
+        let target = 0x40000 - 0x1004 - offset
+        while position < target {
+            let length = min(target - position, 4000)
+            first.match(length: length, distance: 1)
+            position += length
+        }
+        for _ in 0..<4 {
+            first.literals([0x61, 0x62])
+        }
+        // Symbols after, so the pair isn't in the block's last bytes (where pairs are split anyway).
+        first.literals(repeatElement(0x78, count: 200))
+        var second = Builder(tables: tables)
+        second.writeTables()
+        second.match(length: 10, distance: 1)
+        let files = [
+            File(packed: first.block(tables: true, last: true), unpackedSize: 10),
+            File(packed: second.block(tables: true, last: true), unpackedSize: 10, solid: true),
+        ]
+        let expected = [UInt8](repeating: 0x78, count: 10) + [UInt8](repeating: repeated, count: 10)
+        #expect(File.decode(files) == .success(expected))
+    }
+
     /// A filtered block is written whole, past the file's size.
     @Test func filterPastSize() {
         let packed = Builder.stream { stream in

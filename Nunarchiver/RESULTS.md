@@ -7,7 +7,7 @@ packages' records (`Disk/RESULTS.md`, `NativeAEA/RESULTS.md`, `NativeZipArchive/
 
 ## How it's measured
 
-`mise run bench [--app APP] [--rounds N] [--xcode]` (`mise.toml`): every archive in its list cloned into a directory of
+`mise run bench [--app APP] [--rounds N] [--xcode] [--cli NUNARCHIVE]` (`mise.toml`): every archive in its list cloned into a directory of
 its own under `~/Scratch/nunarchiver-bench.noindex`, opened with `open -W -n -a APP`, and timed by the app's log line
 (`NAME: expanded to … in S s, N entries, B bytes`: the expansion from its start to the tree published, without the
 launch). "Wall" is
@@ -15,6 +15,49 @@ launch). "Wall" is
 SDK tree of 6,649 items, 91 MB, in six formats), `sdk-compressed` (the same tree's tar, plain and as every single-file
 codec; new set), `archive-coverage`, `nativezip-formats`, `native7z-formats`, `mac-encodings`, and with `--xcode` the
 Xcode archives in `~/Scratch`.
+
+## 2026-12-10, later: the app against `nunarchive`
+
+M3 Ultra (24 performance + 8 efficiency cores), macOS 27.2.1, Xcode 27.3, local Release builds, load average 4–8 (other
+agents' builds): times are good to ~10%. Each tool expanded its own fresh clone of each archive beside itself, both
+timed from before the archive is opened. That's the bench's new `--cli NUNARCHIVE` column: the whole process, its
+open included, as in the app's time. (`nunarchive -v` prints a time that starts after the open: comparing it with the
+app's time made the app look ~0.5 s slower on sg2.)
+
+**The expansion is as fast in the app** (two to three rounds each):
+
+| Archive | App s | `nunarchive` s |
+|---|---|---|
+| sdk.tar.gz | 0.20–0.23 | 0.23–0.24 |
+| sdk.7z | 0.27–0.31 | 0.31–0.42 |
+| sdk-ditto.zip | 0.22 | 0.27–0.28 |
+| big.7z (4.8 GB out) | 0.79–0.80 | 0.80–1.03 |
+| VTK .rar (1.78 GB out) | 1.26–1.31 | 1.30–1.31 |
+| sg2 .rar, 7 volumes (before the volume fix below) | 1.41–1.42 | 1.41–1.42 |
+| sg2 .rar (after) | 1.17–1.22 | 1.18–1.46 |
+
+**What's slower is around it**, from double-click to the item in the folder (a 3 MB `ditto` zip, three rounds, the
+item's change time against the `open`):
+
+| Tool | Item appears | Process ends |
+|---|---|---|
+| `nunarchive` | 0.017 s | 0.022 s |
+| Nunarchiver | 0.35–0.38 s | 1.45–1.49 s |
+| Archive Utility | 0.49–0.62 s | 0.72–0.86 s |
+
+- **Launching takes ~0.33 s**: ~170 ms before the process logs anything (LaunchServices, `launchd`, `dyld`), ~165 ms more
+  until the open-documents event starts the expansion. The process itself used ~8 ms of CPU (Time Profiler, every
+  process): the rest is waiting on system services. Archive Utility's launch is slower still.
+- **The app stays a second** after the last expansion (`AppDelegate.observe`: a moment for a reveal to land and for
+  archives opened right after). It's the Dock icon only; the item is there.
+- **Fixed: each expansion's end waited ~46 ms for the main thread.** `LiveArchiveExpander.expand` was a nonisolated
+  async function. With approachable concurrency these run on the caller's actor, and the TCA task calling it runs on the
+  main actor. So its bookkeeping (the sweep journal's write, the App Nap activity, the log line, the cleanup) ran on a
+  main thread busy launching the app. The work itself ran in its child task and published the tree in 3.9 ms; three
+  archives in one launch each logged ~58 ms and all finished within a millisecond. Now `@concurrent`: 3–4 ms each, as
+  `nunarchive`. This is the ~0.045 s "fixed cost" the 2026-11-29 baseline saw on small archives.
+- **Fixed in NativeRar: opening a multi-volume set cold** walked each volume's headers one page fault at a time (sg2:
+  0.48 s of its 1.42 s; 0.023 s warm). The volumes are now parsed concurrently, in batches: 0.25–0.28 s (`NativeRar/RESULTS.md`).
 
 ## 2026-12-10: RAR (NativeRar through NativeArchives)
 
