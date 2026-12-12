@@ -1,8 +1,3 @@
 {
-  "cpuTotal" : 5701631,
-  "instructions" : 48431103,
-  "mallocCountTotal" : 81,
-  "peakMemoryResident" : 87834624,
-  "throughput" : 118,
-  "wallClock" : 10600447
+  "mallocCountTotal": 73
 }

@@ -60,12 +60,51 @@ func commonCryptoSHA224(_ bytes: [UInt8]) -> [UInt8] {
     return digest
 }
 
+/// Hands `message` to `update` in pieces of `size` bytes (the last shorter).
+@inline(__always)
+func hashInPieces(_ message: [UInt8], of size: Int, _ update: (RawSpan) -> Void) {
+    let bytes = message.span.bytes
+    var offset = 0
+    while offset < bytes.byteCount {
+        let end = min(offset + size, bytes.byteCount)
+        update(bytes.extracting(offset..<end))
+        offset = end
+    }
+}
+
+/// Whether two 32-byte digests are equal.
+func sameDigest(_ a: InlineArray<32, UInt8>, _ b: InlineArray<32, UInt8>) -> Bool {
+    (0..<32).allSatisfy { a[$0] == b[$0] }
+}
+
 func registerCryptoBenchmarks() {
     // SHA-224: SHA-256's block function, so SHA-256's speed (CompressionBenchmarks' "SHA-256 1 MB" rows).
     register("SHA-224 1 MB: Bytes", hashFixture, check: { message, digest in
         (0..<28).map { digest[$0] } == commonCryptoSHA224(message)
     }) { message in BytesCrypto.SHA224.hash(message.span.bytes) }
     register("SHA-224 1 MB: CommonCrypto", hashFixture) { message in commonCryptoSHA224(message) }
+
+    // BLAKE2s and BLAKE2sp (RAR5's file hash): one update, and 16 KiB updates (an extractor's chunks), whose digests
+    // must match; and a 64-byte message, where the call and setup costs show.
+    register("BLAKE2sp 1 MB: Bytes", hashFixture) { message in BLAKE2sp.hash(message.span.bytes) }
+    register("BLAKE2sp 1 MB in 16 KiB updates: Bytes", hashFixture, check: { message, digest in
+        sameDigest(digest, BLAKE2sp.hash(message.span.bytes))
+    }) { message in
+        var hash = BLAKE2sp()
+        hashInPieces(message, of: 16 << 10) { hash.update($0) }
+        return hash.finalize()
+    }
+    register("BLAKE2s 1 MB: Bytes", hashFixture) { message in BLAKE2s.hash(message.span.bytes) }
+    register("BLAKE2s 1 MB in 16 KiB updates: Bytes", hashFixture, check: { message, digest in
+        sameDigest(digest, BLAKE2s.hash(message.span.bytes))
+    }) { message in
+        var hash = BLAKE2s()
+        hashInPieces(message, of: 16 << 10) { hash.update($0) }
+        return hash.finalize()
+    }
+    let short = Lazy { (0..<64).map { UInt8(truncatingIfNeeded: $0 &* 31) } }
+    register("BLAKE2sp 64 B: Bytes", short) { message in BLAKE2sp.hash(message.span.bytes) }
+    register("BLAKE2s 64 B: Bytes", short) { message in BLAKE2s.hash(message.span.bytes) }
 
     let fixture = signingFixture
     register("ECDSA sign P-256: Bytes", fixture, check: { f, signature in

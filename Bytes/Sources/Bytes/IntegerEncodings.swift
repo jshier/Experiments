@@ -66,26 +66,34 @@ public protocol IntegerEncoding: Sendable {
 /// ```
 ///
 /// Padded encodings, such as `80 00` for 0, are read as DWARF and WebAssembly allow, unless `requiringMinimal`:
-/// then one not in the fewest bytes (MQTT requires them) is ``BytesError/invalidValue``. Single-byte values (below
-/// 128) take an inline fast path; longer ones are decoded out of line, 8 bytes at once where 8 remain.
+/// then one not in the fewest bytes (MQTT requires them) is ``BytesError/invalidValue``. A tenth byte holds only the
+/// 64th bit: one above 1 is invalid too, unless `truncatingOverflow`, which drops its other bits as unrar does (RAR5's
+/// "vint", `RawRead::GetV`). A tenth byte with its high bit set, so that an eleventh would follow, is invalid either
+/// way (unrar reads it as 0). Single-byte values (below 128) take an inline fast path; longer ones are decoded out of
+/// line, 8 bytes at once where 8 remain.
 @frozen
 public struct LEB128: IntegerEncoding, Hashable {
     /// The longest encoding read, 1 through 10 bytes. Writes of values longer than this throw.
     public let maxByteCount: Int
     /// Whether reads reject an encoding longer than its value needs.
     public let requiringMinimal: Bool
+    /// Whether reads drop a tenth byte's bits past the 64th (unrar's `GetV`) rather than reject them.
+    public let truncatingOverflow: Bool
 
     /// LEB128 of at most `maxByteCount` bytes.
     ///
     /// - Parameters:
     ///   - maxByteCount: The longest encoding to accept, 1 through 10.
     ///   - requiringMinimal: Whether to reject an encoding longer than necessary.
+    ///   - truncatingOverflow: Whether to drop a tenth byte's bits past the 64th, as unrar reads RAR5's vints, rather
+    ///     than reject them. A tenth byte that continues is invalid either way.
     /// - Precondition: `maxByteCount` is 1 through 10.
     @inlinable @inline(__always)
-    public init(maxByteCount: Int = 10, requiringMinimal: Bool = false) {
+    public init(maxByteCount: Int = 10, requiringMinimal: Bool = false, truncatingOverflow: Bool = false) {
         precondition(maxByteCount >= 1 && maxByteCount <= 10, "LEB128 integers are 1 through 10 bytes")
         self.maxByteCount = maxByteCount
         self.requiringMinimal = requiringMinimal
+        self.truncatingOverflow = truncatingOverflow
     }
 
     /// The number of bytes `value` takes encoded, in the fewest bytes.
@@ -130,7 +138,8 @@ public struct LEB128: IntegerEncoding, Hashable {
     ///   - bytes: The bytes to read.
     ///   - offset: Where the integer starts, 0 through `bytes.byteCount`.
     /// - Returns: The value and its byte count; a byte count of 0 if `bytes` ends inside it, −1 if it's longer
-    ///   than `maxByteCount`, doesn't fit in 64 bits, or is padded when `requiringMinimal`.
+    ///   than `maxByteCount`, doesn't fit in 64 bits (and not `truncatingOverflow`), or is padded when
+    ///   `requiringMinimal`.
     @inlinable @inline(__always)
     public func decode(_ bytes: RawSpan, at offset: Int) -> (value: UInt64, byteCount: Int) {
         // One compare for both ends: a negative offset is a caller's mistake, the end is "wait for more".
@@ -151,7 +160,9 @@ public struct LEB128: IntegerEncoding, Hashable {
                 return (UInt64(pair & 0x7F) | UInt64(pair &>> 8) &<< 7, 2)
             }
         }
-        return Self._decodeLonger(bytes, at: offset, maxByteCount: maxByteCount, requiringMinimal: requiringMinimal)
+        return Self._decodeLonger(
+            bytes, at: offset, maxByteCount: maxByteCount, requiringMinimal: requiringMinimal, truncatingOverflow: truncatingOverflow
+        )
     }
 
     /// Stores `value` in `byteCount` bytes at `offset` (at least ``IntegerEncoding/byteCount(of:)``; more pads it).
@@ -182,10 +193,11 @@ public struct LEB128: IntegerEncoding, Hashable {
     ///   - offset: The byte offset of the integer, in bounds.
     ///   - maxByteCount: The longest encoding to accept.
     ///   - requiringMinimal: Whether to reject a padded encoding.
+    ///   - truncatingOverflow: Whether to drop a tenth byte's bits past the 64th rather than reject them.
     /// - Returns: The value and the number of bytes it took, or a byte count of 0 or −1, as ``decode(_:at:)``.
     @usableFromInline
     static func _decodeLonger(
-        _ bytes: RawSpan, at offset: Int, maxByteCount: Int, requiringMinimal: Bool
+        _ bytes: RawSpan, at offset: Int, maxByteCount: Int, requiringMinimal: Bool, truncatingOverflow: Bool
     ) -> (value: UInt64, byteCount: Int) {
         let incomplete = (value: UInt64(0), byteCount: 0), invalid = (value: UInt64(0), byteCount: -1)
         if bytes.byteCount &- offset >= 8 {
@@ -213,9 +225,14 @@ public struct LEB128: IntegerEncoding, Hashable {
             // Too long first: more data can't fix it, so a streaming caller mustn't wait for any.
             guard index < maxByteCount else { return invalid }
             guard offset &+ index < bytes.byteCount else { return incomplete }
-            let byte = bytes.load(fromByteOffset: offset &+ index, as: UInt8.self) // Rare: checked.
-            // The tenth byte can hold only the 64th bit.
-            guard index < 9 || byte <= 1 else { return invalid }
+            var byte = bytes.load(fromByteOffset: offset &+ index, as: UInt8.self) // Rare: checked.
+            if index == 9 {
+                // The tenth byte holds only the 64th bit: the others are invalid, or dropped (unrar's `GetV`). One that
+                // continues is invalid either way.
+                guard byte <= 1 || truncatingOverflow && byte < 0x80 else { return invalid }
+                // What's kept: a last byte that adds nothing is padding to `requiringMinimal` (below).
+                byte &= 1
+            }
             value |= UInt64(byte & 0x7F) &<< UInt64(7 &* index)
             index &+= 1
             if byte < 0x80 {
@@ -250,10 +267,12 @@ public extension IntegerEncoding where Self == LEB128 {
     /// - Parameters:
     ///   - maxByteCount: The longest encoding to accept, 1 through 10.
     ///   - requiringMinimal: Whether to reject an encoding longer than necessary.
+    ///   - truncatingOverflow: Whether to drop a tenth byte's bits past the 64th rather than reject them: RAR5's
+    ///     vints, read as unrar reads them (`.leb128(truncatingOverflow: true)`).
     /// - Returns: The encoding.
     @inlinable @inline(__always)
-    static func leb128(maxByteCount: Int = 10, requiringMinimal: Bool = false) -> LEB128 {
-        LEB128(maxByteCount: maxByteCount, requiringMinimal: requiringMinimal)
+    static func leb128(maxByteCount: Int = 10, requiringMinimal: Bool = false, truncatingOverflow: Bool = false) -> LEB128 {
+        LEB128(maxByteCount: maxByteCount, requiringMinimal: requiringMinimal, truncatingOverflow: truncatingOverflow)
     }
 }
 

@@ -29,7 +29,7 @@ public final class AsyncLimiter: Sendable {
 
     /// - Parameters:
     ///   - permits: Tasks inside at once (at least 1).
-    ///   - waiters: Tasks expected to wait at once, reserved for (more grow the storage once).
+    ///   - waiters: Tasks expected to wait at once, reserved for when two first wait (more grow the storage once).
     @inlinable
     public init(_ permits: Int, waiters: Int = 32) {
         state = Mutex(State(available: max(1, permits), waiters: WaiterQueue(capacity: waiters)))
@@ -177,8 +177,8 @@ public final class AsyncIndexPool: Sendable {
     public func activateAll() {
         var handed = state.withLock { state -> WaiterQueue<Handed> in
             guard state.active < count else { return WaiterQueue() }
-            // Storage only when someone waits (it's usually nobody).
-            var handed = state.waiters.isEmpty ? WaiterQueue<Handed>() : WaiterQueue(capacity: min(state.waiters.count, count &- state.active))
+            // Storage only when two or more wait (it's usually nobody): the first handed takes the queue's own slot.
+            var handed = WaiterQueue<Handed>(capacity: min(state.waiters.count, count &- state.active) &- 1)
             var added: [Int] = []
             for index in state.active..<count {
                 // Waiters first (a closed pool has none: closing resumed them).

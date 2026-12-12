@@ -79,11 +79,11 @@ public extension DecompressionFormat {
     /// - Parameters:
     ///   - properties: The header's properties.
     ///   - uncompressedSize: The entry's recorded size.
-    ///   - hasEndMarker: General-purpose flag bit 1: the stream ends with an end marker. The size is then its maximum
-    ///     (the marker is required, and a stream decoding past the size throws ``BytesError/limitExceeded``);
-    ///     without it, the stream ends at `uncompressedSize`, with a marker or without one.
+    ///   - hasEndMarker: General-purpose flag bit 1: the stream ends with an end marker. It's then required, and a
+    ///     stream decoding past the size throws ``BytesError/mismatch``; without it, the stream ends at
+    ///     `uncompressedSize`, with a marker or without one.
     static func zipLZMA(_ properties: LZMAProperties, uncompressedSize: Int, hasEndMarker: Bool) -> DecompressionFormat {
-        .lzma(properties, uncompressedSize: hasEndMarker ? nil : uncompressedSize, maximumSize: hasEndMarker ? uncompressedSize : nil)
+        .lzma(properties, uncompressedSize: uncompressedSize, endsWithMarker: hasEndMarker)
     }
 }
 
@@ -241,5 +241,70 @@ public extension LZMAProperties {
         let dictionarySize = UInt32(littleEndian: header.load(fromByteOffset: 5, as: UInt32.self))
         guard propertiesSize == 5 else { throw .invalidValue }
         try self.init(byte: header.load(fromByteOffset: 4, as: UInt8.self), dictionarySize: Int(dictionarySize))
+    }
+}
+
+/// What a RAR5 file header's compression information says about decoding its data: the dictionary (the window its
+/// stream needs) and the algorithm. One per file; a solid stream's later files may state a smaller dictionary.
+///
+/// ```swift
+/// let parameters = try RAR5Parameters(compressionInfo: header.compressionInfo)
+/// try decoder.reset(for: parameters, solid: header.isSolid, decodedSize: header.size)
+/// ```
+public struct RAR5Parameters: Hashable, Sendable {
+    /// The compression algorithm: how many distance codes the tables have.
+    public enum Algorithm: Hashable, Sendable {
+        /// Algorithm 0 (RAR 5.0–6.x), or algorithm 1 with the RAR 5 compatibility flag: 64 distance codes.
+        case rar5
+        /// Algorithm 1 (RAR 7): 80 distance codes, for dictionaries past 4 GiB.
+        case rar7
+    }
+
+    /// The dictionary size in bytes (unrar's `WinSize`).
+    public var dictionarySize: Int
+    public var algorithm: Algorithm
+
+    /// Parameters from their values.
+    ///
+    /// - Parameters:
+    ///   - dictionarySize: The dictionary size in bytes.
+    ///   - algorithm: The compression algorithm.
+    @inlinable
+    public init(dictionarySize: Int, algorithm: Algorithm = .rar5) {
+        self.dictionarySize = dictionarySize
+        self.algorithm = algorithm
+    }
+
+    /// The largest dictionary RAR states that a decoder can use: 64 GiB (unrar's `UNPACK_MAX_DICT`).
+    public static var maximumDictionarySize: Int { 1 << 36 }
+
+    /// Reads a file header's compression information (a vint; RAR 5.0 technote): the algorithm version (bits 0-5), the
+    /// dictionary's power of two over 128 KiB (bits 10-14, to 15 for version 0) and for version 1 its 32nds more (bits
+    /// 15-19), and bit 20, version 1 data RAR 5 can read. Solid (bit 6) and the method (bits 7-9) are the archive
+    /// layer's.
+    ///
+    /// - Parameter info: The header's compression information.
+    /// - Throws: ``BytesError/unsupported`` for an algorithm version past 1, or a dictionary past
+    ///   ``maximumDictionarySize``.
+    @inlinable
+    public init(compressionInfo info: UInt64) throws(BytesError) {
+        let version = info & 0x3F
+        guard version <= 1 else { throw .unsupported }
+        let size = Self.dictionarySize(compressionInfo: info)
+        guard size <= UInt64(Self.maximumDictionarySize) else { throw .unsupported }
+        self.init(dictionarySize: Int(size), algorithm: version == 1 && info & 0x10_0000 == 0 ? .rar7 : .rar5)
+    }
+
+    /// The dictionary size compression information states, whatever its version (for a message naming a dictionary too
+    /// large to use).
+    ///
+    /// - Parameter info: The header's compression information.
+    /// - Returns: The dictionary size in bytes: up to 2^48 for version 1's largest.
+    @inlinable
+    public static func dictionarySize(compressionInfo info: UInt64) -> UInt64 {
+        let version = info & 0x3F
+        var size: UInt64 = 0x20000 << ((info >> 10) & (version == 0 ? 0x0F : 0x1F))
+        if version == 1 { size += size / 32 * ((info >> 15) & 0x1F) }
+        return size
     }
 }

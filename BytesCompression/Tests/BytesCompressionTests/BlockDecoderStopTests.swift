@@ -1,6 +1,8 @@
 import Bytes
+import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
+import BytesTesting
 import BytesTestSupport
 import Synchronization
 import Testing
@@ -65,7 +67,7 @@ func collect<Source: OrderedBlockSource>(_ source: Source) async -> (blocks: [In
     /// A `pbz` stream in upstream blocks, stopped while its producer is in the middle of a block that spans more upstream
     /// blocks than are in flight: everything ends (the upstream is stopped with a failure, which wakes the producer),
     /// with every buffer of every pool back, and the consumer's own result is the result.
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 2, 8], Stop.allCases)
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [1, 2, 8], Stop.allCases)
     func stoppingMidBlockEnds(decoders: Int, stop: Stop) async throws {
         var stream = try Self.big.get()
         let ranges = try Self.storedRanges(stream)
@@ -110,7 +112,7 @@ func collect<Source: OrderedBlockSource>(_ source: Source) async -> (blocks: [In
 
     /// The smallest pools (one decoder, no extra buffers, upstream and downstream) decode a stream whose blocks span many
     /// upstream blocks to the end, every buffer back after.
-    @Test(.timeLimit(.minutes(1))) func smallestPoolsFinish() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func smallestPoolsFinish() async throws {
         let stream = try Self.big.get()
         let segments = BlockDecoderTests.segments(of: stream, size: 4_096, decoders: 1, extraBuffers: 0)
         let blocks = ParallelBlockDecoder(pbz: .zlib, blockSize: Self.blockSize, upstream: segments, decoders: 1, extraBuffers: 0)
@@ -133,7 +135,7 @@ func collect<Source: OrderedBlockSource>(_ source: Source) async -> (blocks: [In
 
     /// A stop with no failure (`stop(nil)`: the consumer is done) wakes a consumer waiting for a block with the
     /// cancellation failure; it doesn't wait for the block. What `withDecoding` returns is still the consumer's own.
-    @Test(.timeLimit(.minutes(1))) func stopWakesAWaitingConsumer() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func stopWakesAWaitingConsumer() async throws {
         let (plain, _) = try BlockDecoderTests.indexedStream(blockSize: 20_000)
         var stage = plain
         let gate = Gate()
@@ -143,10 +145,13 @@ func collect<Source: OrderedBlockSource>(_ source: Source) async -> (blocks: [In
             stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 20_000, decoders: 2, extraBuffers: 1,
             scratchCapacity: 20_064
         )
+        // The stop comes once the consumer waits for block 1 (the observer runs under the source's lock: it only signals).
+        let waiting = AsyncLatch(count: 1)
+        source.observer = { if $0 == .consumerWaits(block: 1) { waiting.arrive() } }
         let outcome: Result<Int, TestFailure> = await source.withDecoding { group in
             // Block 1 is held until after the stop.
             group.addTask {
-                try? await Task.sleep(for: .milliseconds(50))
+                await waiting.wait()
                 source.stop(nil)
                 gate.open()
             }
@@ -191,17 +196,21 @@ func collect<Source: OrderedBlockSource>(_ source: Source) async -> (blocks: [In
         #expect(again.pool.buffersInUse == 0)
     }
 
-    /// Failures come in block order: block 5 fails at once, block 2 only after a while; the consumer gets blocks 0 and 1,
+    /// Failures come in block order: block 5 fails at once, block 2 only after block 5 has; the consumer gets blocks 0 and 1,
     /// then block 2's failure, every time (it was block 5's, or whichever came first in time).
-    @Test(.timeLimit(.minutes(1)), arguments: [2, 8])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [2, 8])
     func failuresComeInBlockOrder(decoders: Int) async throws {
         let (plain, _) = try BlockDecoderTests.indexedStream(blockSize: 20_000)
         var stage = plain
-        stage.failing = [2: 30_000, 5: 0]
+        stage.failing = [5: 0]
+        stage.failsAfter = [2: 5]
         let stream = try pbzStream(BlockDecoderTests.text, blockSize: 20_000)
         var fileStage = MemoryStage(bytes: stream, blocks: [])
-        fileStage.failing = [2: 30_000, 5: 0]
+        fileStage.failing = [5: 0]
+        fileStage.failsAfter = [2: 5]
         for _ in 0..<3 {
+            stage.failed = FailedBlocks()
+            fileStage.failed = FailedBlocks()
             let indexed = ParallelBlockDecoder(
                 stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 20_000, decoders: decoders,
                 extraBuffers: 4, scratchCapacity: 20_064
@@ -236,7 +245,7 @@ func collect<Source: OrderedBlockSource>(_ source: Source) async -> (blocks: [In
     }
 
     /// An upstream block's failure reaches a `pbz` stream's consumer after every block that ends before it.
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 8])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [1, 8])
     func upstreamFailuresComeInOrder(decoders: Int) async throws {
         let stream = try Self.big.get()
         let ranges = try Self.storedRanges(stream)

@@ -82,14 +82,23 @@ captured again when `Package.swift` is newer, the target's Swift files change, o
 to get SIL, IR or remarks for a package target with its real flags and dependencies. (`-Xswiftc -save-optimization-record` in
 a normal SwiftPM build produces empty records or multi-threaded-WMO errors.)
 
-**`Tools/calls FILE|--target PKG TARGET PATTERN [--callee REGEX] [--sum] [--branches]`** — static call sites per caller
+**`Tools/calls FILE|--target PKG TARGET PATTERN [--callee REGEX] [--sum] [--branches | --loads]`** — static call sites per caller
 and callee (demangled): from relocations in objects (`objdump -dr`); in linked binaries, from objdump with targets named from the stubs
 (`otool -Iv`) or the symbol at the address. Kinds: `call` (`bl`; `blr` as `(indirect)`), `tail` (`b`
 to a symbol), `jump` (`br`: `(jump table)` when its register was last written by an `add` of a table entry, else
 `(indirect)`). `--branches` lists conditional branches instead (`b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`), kind `branch`,
 "callee" the mnemonic and `back` (a target at or before it: a loop's) or `forward`: constant-time code's review list,
 where each must test a public value (a loop counter, a bounds trap, the stack guard), or it's a leak (2026-11-28, the
-P-256/P-384 ladder, inversion, and signing step, each forward branch traced to its compare). One disassembly and one bulk demangle for all matches (about 0.5 s for a 2 MB object). Exit 1 when
+P-256/P-384 ladder, inversion, and signing step, each forward branch traced to its compare). `--loads` lists loads
+whose address could depend on data instead, kind `load`, "callee" the class: `table indexed` (a register index into
+a constant table, or into a pointer loaded from one: a lookup table such as an S-box, whose cache lines leak the index
+to timing, which neither instruction counts nor `--branches` can see), `table` (a constant table at a fixed offset: a
+literal or mask), and `indexed` (a register index into a pointer that isn't a table's: a buffer walk; public when the
+index is). The address's origin is followed through `adrp`/`adr`, `add`/`sub`/`orr`/`eor`/`mov`, and 64-bit loads, in
+disassembly order within a function; `ldr` at a fixed offset from a non-table pointer isn't listed. The gate:
+`--loads --callee 'table indexed'`, exit 1 meaning none (2026-12-10: it flags Native7z's table decryptor, 16 such
+loads in `decryptPortably` and 8 in its key schedule, and passes BytesCrypto's hardware and bitsliced AES in every
+build). `--branches` and `--loads` together are refused (exit 2). One disassembly and one bulk demangle for all matches (about 0.5 s for a 2 MB object). Exit 1 when
 nothing matches
 (`--callee swift_retain` finding none is that answer). Aliases are counted like the function they name. A name defined in several merged
 objects (or several objects of a linked binary) gets a note; its counts cover every copy. Callee names are read whole
@@ -144,7 +153,9 @@ cycles, and peak memory footprint per process, no attaching. For a driver agains
 package-benchmark can't run (RAR5: `rar5drive` against `7zz t -mmt1` and `unrar t -mt1`). Each COMMAND runs under
 `/bin/bash -c` (one argument; globs work), its output discarded; a non-zero exit stops the tool (exit 1). Counts
 include the kernel's work for the process and the shell's start (10–25 M instructions): compare programs that do
-seconds of work. Minimums are the figures to compare; times drift between runs, instruction counts don't.
+seconds of work. Minimums are the figures to compare; times drift between runs, instruction counts don't. A
+compound COMMAND (`cd D && tool`, a pipeline) is measured as bash: its times are the whole tree's, but its
+instructions, cycles, and memory are bash's own (~21 M, 1.9 MiB); end it with `exec tool …` (2026-12-11).
 
 **`Tools/counters [--mode MODE] [--keep F.trace] [--time-limit T] [--timeout S] -- PROGRAM ARGS`** (or `--trace F`,
 `--list-modes`) — CPU Counters (xctrace; no sudo). `bottlenecks` (default): share of cycles useful /
@@ -157,12 +168,46 @@ mode records on every CPU (on the M1 Max, `processing`, `sme_streaming`, `sme_en
 saying so), and the `*_sampling` modes' shares print as `-` (read them in Instruments). xctrace stops PROGRAM at
 `--time-limit` (then reports) or `--timeout` (default 300 s; then fails).
 
-**`Tools/profile [--top N] [--high-frequency] [--keep F.trace] [--time-limit T] [--timeout S] -- PROGRAM ARGS`** — Time
+**`Tools/profile [--top N] [--high-frequency] [--keep F.trace] [--time-limit T] [--timeout S] [--top-functions] [--calltree PCT] [--source REGEX [--source-mode M]] [--hangs [--hang-threshold MS]] -- PROGRAM ARGS`** — Time
 Profiler, symbolicated from a dSYM made with `dsymutil`, so leaf frames include **inlined** functions (Base64:
-`bytes_interleave4` 39% inside `encodeBlocks`). Without a dSYM, xctrace leaves SwiftPM binaries unsymbolicated. A
-recording with no samples exits 2 ("no samples"); one the dSYM names nothing in (every sample outside PROGRAM's code,
-or a `--dsym` that isn't the recorded program's) is shown, and kept with `--keep`, unsymbolicated, with a note saying
-which program and that the dSYM may not match.
+`bytes_interleave4` 39% inside `encodeBlocks`). (Since xctrace 27.3 a recording already names functions, inlined ones
+included, from the object files' debug info while they're still in `.build`; the dSYM covers a binary whose objects
+are gone, for about 1.5 s.) A recording with no samples exits 2 ("no samples"); one the dSYM names nothing in (every
+sample outside PROGRAM's code, or a `--dsym` that isn't the recorded program's) is shown, and kept with `--keep`,
+unsymbolicated, with a note saying which program and that the dSYM may not match.
+
+Views from `xctrace show` (Xcode 27.3 or later; `Tools/doctor`'s `xctrace-show` row), each a section after the default
+table, which then has the header `== self samples`; they work on a recording too (`--trace F --dsym BINARY`):
+
+- **`--top-functions`** — per thread, the `--top N` functions by total time (self plus callees, wherever they are in
+  the stack): `== top functions` with thread, total ms, share of the thread, self ms, function. The inclusive view the
+  default table (self samples only) lacks; `start` and `main` lead it, so give `--top` room.
+- **`--calltree PCT`** — the call tree with branches under PCT percent of the whole pruned (xctrace's
+  `minimum-threshold`): `== calltree` with total ms, share, self ms, and the function indented two spaces per level
+  under process and thread. Which callers the time comes through: `--calltree 5` on a function called from two places
+  shows both paths with their split (66.5% and 33.4%).
+- **`--source REGEX`** — cost-annotated source of each function whose name matches (jq's regex) and has self time,
+  heaviest first, at most `--top N`: `== source NAME`, then xctrace's annotation (`Line  Weight  %  Source`), the
+  function's lines only. **`--source-mode disassembly`** annotates instructions instead (`Offset  Weight  %
+  Instruction`, in address order: the hot loop's cost per instruction, `madd` 83.5% and `cmp` 16.4% in `spin_a`);
+  `interleave` puts each line's instructions under it. The functions are the real ones (inlined frames hidden):
+  inlined code's samples land on its call's line in source mode and on its own instructions in disassembly, so for an
+  `@inline(__always)` helper ask for its caller, in disassembly. (An `[inlined]` node's annotation is wrong: xctrace
+  puts every sample on the function's first instruction.) Source needs debug info the dSYM or the objects still have:
+  a one-step `clang -g` build deletes its object and has no lines ("Can't find source code": the tool suggests
+  disassembly and exits 1). A REGEX matching nothing exits 1.
+- **`--hangs`** — the main thread's hangs: `== hangs` with start ms, duration ms, type (Hang, Microhang, Brief
+  Unresponsiveness), thread; then `== triage`, `xctrace triage`'s report of the `--top N` longest: the main thread's CPU
+  use and call tree during each (system libraries flattened), with the `xctrace show` commands that print them in full
+  (they name the recording: keep it with `--keep`). Hangs watches an app's main run loop, so only AppKit/UIKit
+  programs have any (a command-line program, even one running `CFRunLoopRun`, never does: an empty table and a note).
+  **`--hang-threshold MS`** reports unresponsiveness from MS (default 250; 100 lists "Brief Unresponsiveness").
+  Example: `Tools/profile --hangs --hang-threshold 100 -- path/to/App.app/Contents/MacOS/App` (it shows its window).
+
+```sh
+Tools/profile --top 3 --top-functions --calltree 2 -- .build/release/driver ARGS
+Tools/profile --top 1 --source 'encodeBlocks' --source-mode disassembly --keep /abs/run.trace -- .build/release/driver ARGS
+```
 
 **`Tools/sample-top [--seconds N] [--delay N] -- PROGRAM`** (or `--pid`, `--file`) — macOS `sample`, self
 samples per thread with kernel waits folded into "(waiting)". No Instruments; attaches to a running process. A
@@ -191,7 +236,7 @@ non-zero, or a breakpoint never resolves (`hits NAME 0 (unresolved)`); `--timeou
 PROGRAM. Each hit costs tens of µs and perturbs timing: run two workload sizes to separate per-iteration from fixed
 counts. (DTrace can't trace system libraries with SIP on.)
 
-**`Tools/allocations [--top N] [--timeout S] [--keep F] -- PROGRAM ARGS`** — Instruments' Allocations: allocations made,
+**`Tools/allocations [--top N] [--timeout S] [--keep F] [--live-only] -- PROGRAM ARGS`** — Instruments' Allocations: allocations made,
 still live, and bytes by size class (`== categories`, Instruments' "All …" rows apart under `== totals`), then live
 allocations by responsible caller. Use when a malloc threshold fails. Needs the attach prompt approved (above); xctrace
 stops PROGRAM at `--timeout` (default 120 s). Its callers cover only allocations still live at the end: **`--history`**
@@ -200,15 +245,33 @@ in full mode, dumping `malloc_history PID -allEvents` at `exit` (by PID, so anot
 interfere; its errors are passed on), and grouping every allocation by the innermost frame of PROGRAM's own code
 (standard-library specializations skipped). Full mode allocates an autorelease pool page per Swift Concurrency job that
 a normal run doesn't; they're left out and counted. About 9 s for a 6 s, 30,000-file extraction.
+**`--live-only`** records only allocations still live at the end (Allocations' `discardEventsForFreedMemory`, through
+xctrace 27.3's `--recording-options`): every count is then a live count (allocations = live; a program freeing 1 M
+48-byte blocks shows none of them), and the recording is far smaller (1 M transient mallocs: 14 MB, not 124 MB; saved
+about 1 s sooner): for growth and leaks in long runs, where the full recording is mostly freed events; the callers
+table is the same. Two failures it now names: a program that ends within a few milliseconds is gone before Instruments
+attaches (it injects a library after the launch: "ended before Instruments could attach", exit 1, not the prompt
+hint), and xctrace now and then saves a recording unsymbolicated (3 of 13 runs of a 100,000-allocation program; every
+caller an address, the system's too, and `xctrace symbolicate` can't repair it): a note says to run it again. Run from
+a directory holding an entry named `allocations` (Tools/ itself), xctrace read `--template Allocations` as that file
+("Incompatible Template Error"); the tool then names the template by its file.
 
-**`Tools/tasks [--top N] [--keep F.trace] [--time-limit T] [--timeout S] -- PROGRAM ARGS`** (or `--trace F`) —
+**`Tools/tasks [--top N] [--forest] [--keep F.trace] [--time-limit T] [--timeout S] -- PROGRAM ARGS`** (or `--trace F`) —
 Instruments' Swift Concurrency template: per task, its runs, the threads it ran on, thread and actor switches (real
 hops), continuation waits, and the wait from runnable to running; per-thread running time (threads named with their
 id, `NAME (0x…)`); totals. It records moves, not executor checks (`swift_task_switch` fast paths change no state): pair
 it with `Tools/runtime-count` for those. (Before 2026-11-24 it merged every pool thread into one, so its thread and
 switch counts read 1 and 0: recheck conclusions drawn from them, such as SocketStream's "zero hops".)
+**`--forest`** adds `== forest`, Swift Tasks' Task Forest (`xctrace show --object-graph 'Task Forest' --seed all
+--depth none --format json`, Xcode 27.3): task (two spaces per level under its parent), children, created by (the first
+creation-backtrace frame outside the concurrency runtime, with its binary). It holds structured tasks only, a task
+group's and `async let`'s children and their parents, never `Task {}` or `Task.detached` (checked): the hops test's
+`main (1)` with its four group children, of the 85 tasks the recording has (`Task.sleep`'s own among them). A parent is
+labelled by the function it was in when sampled (a `main` that awaits `Task.sleep` first shows as `_sleep`'s closure).
+For the Mermaid drawing, `xctrace show F.trace --track 'Swift Tasks' --object-graph 'Task Forest' --seed ID --format
+markdown` on a kept recording.
 
-**`Tools/syscalls [--threads] [--callers N] [--call REGEX] [--all-processes] [--keep DIR] [--time-limit T] [--timeout S] -- PROGRAM ARGS`**
+**`Tools/syscalls [--summary] [--threads] [--callers N] [--call REGEX] [--all-processes] [--keep DIR] [--time-limit T] [--timeout S] -- PROGRAM ARGS`**
 (or `--attach PID|NAME [--duration T]`, or `--input F.trace`) — which system calls a program made, and who made them:
 Instruments' System Trace, no sudo, no `get-task-allow` (a kernel trace attaches to nothing, so PROGRAM runs as built).
 package-benchmark's `.syscalls` counts them; this names them. One row per syscall, most frequent first: count, total µs,
@@ -225,6 +288,11 @@ empty program, the save included; a 1 M-call trace is 214 MB), so a program maki
 times longer: judge counts, not its total time (the per-call durations shown are the kernel's, about 1 µs for such a
 write). Reading a recording back is slow: 1 M calls took 53 s to export and 43 s to read, so keep recordings short.
 `cpu µs` can exceed `total µs`: it is Instruments' on-core accounting, not part of the duration.
+**`--summary`** reads xctrace's own "By System Call" summary (`xctrace show --summary`, Xcode 27.3) instead of exporting
+every call: columns count, total µs, min µs, avg µs, max µs (no wait, cpu, or errors), the same `total` row, `--threads`,
+`--call`, and process filtering; not `--callers` (exit 2), which needs every call's backtrace. Counts match the export
+exactly (the test's 6,000 writes and 7 rmdirs); on 200,000 writes the tool took 5 s rather than 16 s (the summary itself
+1.8 s, the rest the table of contents), and the gap grows with the recording.
 
 The recording tools (`allocations`, `counters`, `profile`, `tasks`) share these rules: xctrace's own `--time-limit`
 ends PROGRAM; if xctrace hangs 60 s past it (an attach prompt), it's interrupted and only the processes it started are
@@ -233,7 +301,11 @@ program with no Swift tasks for `tasks`, a mode that records nothing on this CPU
 mode exits 2 with the reason (the recording's `end-reason`, or the metrics it holds), never 0 with nothing printed.
 `--time-limit` takes a whole number from 1 with ms/s/m/h, at most 10,000,000 s. `--keep` takes a new path ending in
 `.trace` or an earlier recording (replaced); anything else is refused with exit 2 and left alone (`--history`'s and
-sample-top's `--keep` take a new file).
+sample-top's `--keep` take a new file). **Sampling recordings can't overlap**: Time Profiler, CPU Counters, and the
+templates that include Time Profiler (System Trace, Swift Concurrency) each lock kperf, and a second one started
+meanwhile, by any agent, records nothing ("could not lock kperf. Likely another session just started"; xctrace still
+saves the empty recording). `profile`, `counters`, `tasks`, and `syscalls` say so and exit 2: retry when the other ends.
+(Allocations' template has no Time Profiler.)
 
 **`Tools/bench-table PKG [--metric R] [--filter R] [--percentile p50] BASELINE...`** — baselines side by side
 with change, units normalized (counts unscaled from K–P, times in µs from ns–Ms). A benchmark name used in two
@@ -341,7 +413,7 @@ set failed); `fetch SET` also fetches the sets SET's generator reads. Tests that
 `fetch` to run. Two kinds of set:
 - **Downloaded**, pinned to a revision and checked by SHA-256: `swift-binary-parsing` (its PNG, QOI, ELF, PCAPNG,
   and binary plist samples, read by BinaryParsingComparison after its own `Data/`), `wycheproof` (C2SP's AEAD,
-  HMAC, HKDF, ECDSA, and ECDH vectors, for BytesCrypto), `rfc8448` (TLS 1.3's example handshake traces, for the key
+  AES-CBC, HMAC, HKDF, ECDSA, and ECDH vectors, for BytesCrypto), `rfc8448` (TLS 1.3's example handshake traces, for the key
   schedule and record tests), `rfc9180` (HPKE's test vectors), `c-references` (the lzfse and libzbitmap sources
   BytesCompression's LZFSE, LZVN, and LZBITMAP coders were compared against; not built now:
   BytesCompression/Benchmarks/RESULTS-lz4-lzfse.md and RESULTS-lzbitmap.md say how to add them back as targets).
@@ -361,9 +433,8 @@ set failed); `fetch SET` also fetches the sets SET's generator reads. Tests that
   gathered in), so a fetch copies instead of downloading: a file is looked for at `SEED/SET/FILE`, `SEED/FILE`, and
   `SEED/BASENAME`, then by SHA-256 among every file under the seeds (hashed once per set, only when the paths missed),
   copied with `cp -c` (a clone on the same APFS volume) into the download staging and checked like a download. Seeds
-  are only read. `TESTDATA_SEEDS=~/Scratch/rar.noindex/samples:~/Scratch/rar.noindex/refs Tools/test-data fetch
-  rar-samples rar-corpora` takes everything but 7-Zip's 2 MB source tarball (and libarchive's and ClamAV's few source
-  files) from the local RAR collection.
+  are only read. Example: `TESTDATA_SEEDS=~/Scratch/collection.noindex Tools/test-data fetch rar-samples rar-corpora`
+  copies whatever the collection holds and downloads the rest.
 - **Generated** by a checked-in script, run with an empty staging directory as its argument that then replaces the
   set. `GENERATED`'s third column names the sets a generator reads, its fourth the tools whose resolved paths and
   versions are part of its hash (lz4; xz and zstd, each with Homebrew's library that it and Python's lzma and zstd
@@ -521,8 +592,8 @@ There are two different LLVMs on this machine; don't mix up what they tell you.
 | `nm` | `--defined-only` (double dash with Xcode's nm), `T`/`t` text symbols. Demangle with `xcrun swift-demangle --simplified`. |
 | `lldb --batch` | Breakpoint counting (Tools/runtime-count), `disassemble -n`, register reads. Breakpoints perturb timing. |
 | `sample` | Quick per-thread stacks of a live process (Tools/sample-top). |
-| `xctrace` / Instruments | See below. Useful: CPU Counters, Time Profiler, Allocations, Swift Tasks/Actors/Executors, System Call Trace. Processor Trace: unsupported on M3 Ultra ("does not have a CPU that supports Processor Trace"). |
-| `dsymutil` | Makes the dSYM xctrace needs to symbolicate SwiftPM binaries. |
+| `xctrace` / Instruments | See below. Useful: CPU Counters, Time Profiler, Allocations, Swift Tasks/Actors/Executors, System Call Trace. Since 27.3, `xctrace show` prints call trees, summaries, lists, annotated source, and object graphs (text, Markdown, JSON), and `xctrace triage` reports hangs. Processor Trace: unsupported on M3 Ultra ("does not have a CPU that supports Processor Trace"). |
+| `dsymutil` | Makes the dSYM `xctrace symbolicate` reads (27.3 already names functions from the objects' debug info while they exist). |
 | DTrace, `fs_usage`, `powermetrics` | Need sudo; DTrace can't see system libraries with SIP on. Avoid. |
 
 ### xctrace
@@ -537,7 +608,56 @@ There are two different LLVMs on this machine; don't mix up what they tell you.
   table[@schema="NAME"]'` exports one as XML. Repeated values are written once with `id` and later as
   `ref`: convert with `yq -p xml -o json` and resolve `"+@ref"` against `"+@id"` in jq (the `resolve`
   snippet in `Tools/counters`). Allocations data is under `tracks/track[@name="Allocations"]/details/
-  detail[@name="Statistics"|"Allocations List"]` instead, as XML attributes.
+  detail[@name="Statistics"|"Allocations List"]` instead, as XML attributes. The table of contents' `<device>` now
+  carries the CPU layout (`<cpu core-count="32"><core-type name="Performance" count="24"/>…`; Apple's notes call it
+  `cpu-cores`).
+
+#### xctrace 27.3 (Xcode 27.3, 27C47)
+
+Every command's options, from `xctrace help COMMAND` (the release notes are a summary):
+
+| Command | What | Options |
+|---|---|---|
+| `record` | record a template | `--output`, `--append-run`, `--run-name`, `--template`, `--device`, `--instrument`, `--time-limit`, `--window` (keep only the last DURATION), `--package`, `--all-processes`/`--attach PID\|NAME`/`--launch -- CMD`, `--target-stdin NAME`, `--target-stdout NAME` (`-`: the terminal), `--env VAR=value`, `--notify-tracing-started NAME`, `--no-prompt`, `--recording-options FILE`, `--show-recording-options` (now Allocations, Leaks, VM Tracker too) |
+| `import` | a file (`.ktrace`, `.logarchive`, …) into a `.trace` | `--input`, `--output`, `--template`, `--instrument`, `--run-name`, `--package`, `--append-run` |
+| `export` | XML (or HAR) | `[TRACE]`/`--input`, `--output`, `--toc` or `--xpath EXPR`, `--har`, and for a non-`.trace` input (imported in memory) `--template`, `--instrument`, `--package` |
+| `symbolicate` | rewrite a recording's addresses | `--input`, `--output` (default: in place), `--dsym PATH` (a directory is searched; none: a best effort) |
+| `toc` | **new**: static tracks (one per instrument) as a tree with their details (`[calltree]`, `[summary]`, `[list]`, `[object-graph]`, each with its schema and focus destinations), then "Details for dynamic tracks" by shape (`Process`, `Process/Thread`, `CPU`, `Swift Tasks/Swift Task`) | `[TRACE]`/`--input`, `--run`, `--format text\|markdown` |
+| `show` | **new**: one detail as text, Markdown, or JSON | `[TRACE]`/`--input`, `--track PATH` (titles joined by `/`: `'Time Profiler'`, `'busy (55691)/Main Thread (0x52769c0)'`), one of `--calltree`/`--summary`/`--list`/`--object-graph NAME`; `--run`, `--time-start`/`--time-end`/`--duration` (ns, us, ms, s), `--format text\|markdown\|json`, `--sort COLUMN` with `--ascending`/`--descending`, `--arrange-columns 'A\|B\|...'`, `--hide-ids`, `--include-backtraces` (lists), `--focus ID` (repeatable: follow a row's focus destination, e.g. `--focus 20840:5 --calltree Subtree`), `--include-source-info` (file:line and `[disassembly]` tags in a call tree), `--hide-heaviest-stack`, `--source ID` with `--source-mode source\|disassembly\|interleave` and `--full-source`, `--function EXPR` (repeatable), `--resolve ID` (a node's symbol descriptor for `prune`/`charge`), `--overview` (columns, weights, functions, filterable columns, focus destinations), `--top-functions`, `--seed ID,...\|all` and `--depth N\|none` (object graphs) |
+| `triage` | **new**: a hang report (needs Hangs and Time Profiler: the Time Profiler template has both) | `[TRACE]`/`--input`, `--process PID\|NAME`, `--run`, `--style hangs` (required), `--limit N\|none` (default 10), `--format text\|markdown` |
+| `list` | devices, templates, instruments, runs, tracks | `templates --verbose`/`instruments --verbose` (descriptions), **new** `runs --input T [--verbose]` (template, target, duration, end reason; verbose: instruments and their settings, arguments, environment, core layout), **new** `tracks --input T --type SHAPE` (the paths of every track of a dynamic shape, for `--track`) |
+
+`show --function` on a Time Profiler call tree (`--overview` lists them per detail): `separate-by-thread`/`no-…`,
+`separate-by-category`, `callees-of`/`callers-of` (`symbol=` a descriptor from `--resolve`, or `library=UUID`),
+`hide-system-libraries`, `hide-inlined`, `prune`, `charge`, `flatten-library`, `charge-library`,
+`flatten-unknown-library`, `charge-unknown-library`, `flatten-system-libraries`, `charge-system-libraries`,
+`flatten-recursion`, `invert-calltree`, `minimum-sample:N`, `minimum-threshold:Weight=25ms` (or `=5%`),
+`string-matching:COLUMN=TEXT` (case-insensitive substring; columns `thread`, `process`, `core`, `thread-state`,
+`stack`, …) with `match-all`/`match-any`. Summaries take `minimum-value:Count=40`/`maximum-value:Duration=10ms`.
+
+What it does, tried on small recordings (the details are in `LESSONS.md`, 2026-12-11):
+
+- **`show` reads what `export` can't, fast**: a call tree or summary in about 1 s, where the export path's XML through
+  yq and jq takes seconds to minutes. JSON nodes are flat, in depth-first order, each with `id`, `name`, `parentIndex`,
+  and `columns.COLUMN.{value, formatted}` (weights in ns; a summary's `Count`, durations). Node IDs are stable across
+  runs of `show` with the same track, detail, filters, and range: pass `--source`/`--focus` IDs with the same options.
+- **Supported details**: Time Profiler's `Profile` call tree (and its per-process and per-thread tracks), System Call
+  Trace's summaries and call tree, Swift Tasks' summaries, `Task Creation Calltree` and `Task Forest`, Hangs' list,
+  Thread Activity, Filesystem Activity. **Not**: Allocations ("not supported by xctrace show": keep exporting
+  `Statistics`/`Allocations List`), and CPU Counters' `Summary: Metrics` prints its averages as
+  `-922,337,203,685.4776%` (an overflow): `Tools/counters` keeps its export.
+- **Annotated source**: `--source ID` annotates the selected node's samples only: a node of the ordinary call tree
+  holds one call path (300 of 896 ms for a function called from two places); a root of `--function
+  no-separate-by-thread --function hide-inlined --function invert-calltree` holds all of the function's self time. An
+  `[inlined]` node's annotation puts every sample on the first instruction: annotate the function it was inlined into.
+- **`--target-stdin`** feeds the file to the program but never closes the pipe: a program reading to end-of-file
+  blocks until `--time-limit`, and so does `-` (xctrace's own input). Without the option the launched program's
+  standard input is also a pipe that never ends. Not adopted by the Tools: a program that reads its input from
+  standard input can't be recorded with `--launch` (give it a file argument).
+- `--template NAME` is tried as a path first, case-insensitively: from a directory with an `allocations` file, `--template
+  Allocations` fails ("Incompatible Template Error"); give the template's file.
+- `record` exit statuses: 0 normally, 54 when `--time-limit` ended the recording, 2 for a failed attach, 55 for a
+  `symbolicate` that found no dSYM; `triage` and `show` exit 1 on a missing track or detail (the message on stderr).
 
 ## Binary Ninja MCP
 

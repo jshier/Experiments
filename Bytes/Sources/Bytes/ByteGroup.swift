@@ -436,16 +436,22 @@ public extension ByteGroup {
     ///
     /// - Parameter value: The literal's value.
     /// - Precondition: `value` fits in `byteCount` bytes.
-    @export(implementation) @inline(__always)
+    @export(implementation) @inline(always)
     init(integerLiteral value: Integer) {
         precondition(value <= Self._mask, "\(Self.self) literals have at most \(Self.byteCount) bytes")
         // The bytes reversed with shifts, not `init(bigEndian:)`'s byte swap: the compiler evaluates a
         // global's initializer at compile time only if it can fold every operation, and it can't fold a
         // byte swap (an LLVM intrinsic). With the swap, `static let signature: Byte4 = 0x50_4B_01_02` was
         // a lazily initialized global, checked on every use: 41% more instructions parsing zip headers.
+        // `@inline(always)` and a `while`: unoptimized, `@inline(always)` still inlines (into a concrete
+        // `Integer`), where `@inline(__always)` left a generic call with a `for … in` iterating through
+        // unspecialized generics per byte; literals in debug tests' loops cost that per use (`LESSONS.md`, "Debug
+        // test time is `for … in` over ranges").
         var littleEndian: Integer = 0
-        for index in 0..<Self.byteCount {
+        var index = 0
+        while index < Self.byteCount {
             littleEndian |= (value &>> (8 &* index) & 0xFF) &<< (8 &* (Self.byteCount &- 1 &- index))
+            index &+= 1
         }
         self.init(littleEndian: littleEndian)
     }

@@ -118,6 +118,7 @@ if [[ -z "$trace" ]]; then
         --output "$trace" --time-limit "$recording_limit" --launch -- "$program" "$@" \
         > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
     [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"
+    kperf_busy "$SCRATCH/record.log"
     [[ -d "$trace" ]] || { tail -5 "$SCRATCH/record.log" >&2; die "xctrace record failed ($AUTH_HINT)"; }
     if [[ -z "$limit" ]] && grep -q 'Reached specified time limit' "$SCRATCH/record.log"; then
         fail "$(basename "$program") didn't finish in ${timeout} s (--timeout) and was stopped${keep:+; the recording is in $keep}"

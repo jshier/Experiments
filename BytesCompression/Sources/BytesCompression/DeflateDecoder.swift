@@ -350,16 +350,18 @@ struct InflateStream: ~Copyable {
     static var fixedDistances: Int { tableSize }
     static var dynamicLiterals: Int { tableSize + distanceTableSize }
     static var dynamicDistances: Int { 2 * tableSize + distanceTableSize }
-    static var totalTableSize: Int { 2 * tableSize + 2 * distanceTableSize }
+    /// The code-length code's table, which only headers use: a 7-bit root and no subtables (its codes are at most 7
+    /// bits), entries holding the code's length and the symbol (0 for bits that aren't a code). In this buffer rather than a
+    /// `HuffmanTable` of its own: one allocation fewer per decoder.
+    static var codeLengthCodes: Int { 2 * tableSize + 2 * distanceTableSize }
+    static var codeLengthRootBits: Int { 7 }
+    static var totalTableSize: Int { 2 * tableSize + 2 * distanceTableSize + (1 << codeLengthRootBits) }
 
     /// Uninitialized: a decode reads only entries `buildTable` wrote (the fixed tables, copied at creation from ones it
     /// built once, and a dynamic block's two from its header before its symbols), and `HuffmanTable.build` writes
     /// every entry of a code's root and subtables (the incomplete codes it accepts, a root of invalid entries and the
     /// one code's).
     private var tables: UninitializedBuffer<UInt32>
-    /// The code-length code, which only headers use: `Bytes`' plain table, entries holding just the symbol.
-    private var codeLengthTable = HuffmanTable(symbolCount: 19, maximumCodeLength: 7, rootBits: 7)
-
     /// Room the fast loop needs before each symbol: three literals, a longest match, and the copy's overrun.
     static var fastRoom: Int { DeflateDecoder.fastRoom }
 
@@ -807,7 +809,16 @@ struct InflateStream: ~Copyable {
         }
         guard !bits.isOverrun else { return false }
         // zlib rejects incomplete code-length codes, unlike the others.
-        try codeLengthTable.build(codeLengths: codeLengthLengths.span, bitOrder: .leastSignificantFirst, allowingIncomplete: false)
+        do {
+            var all = tables.mutableSpan
+            var table = all._mutatingExtracting(Self.codeLengthCodes..<(Self.codeLengthCodes &+ (1 &<< Self.codeLengthRootBits)))
+            _ = try HuffmanTable.build(
+                codeLengths: codeLengthLengths.span, bitOrder: .leastSignificantFirst, rootBits: Self.codeLengthRootBits,
+                maximumCodeLength: Self.codeLengthRootBits, allowingIncomplete: false, into: &table, invalid: UInt32(0),
+                symbol: { symbol, length in UInt32(truncatingIfNeeded: length | symbol &<< 8) },
+                subtable: { _, _ in UInt32(0) } // None: no code is longer than the root.
+            )
+        }
 
         // The literal/length and distance code lengths, as one sequence with run-length codes 16 to 18.
         var lengths = InlineArray<318, UInt8>(repeating: 0) // 286 + 32
@@ -817,7 +828,11 @@ struct InflateStream: ~Copyable {
             bits.refill()
             // Past the end, zeros decode as some code: harmless, since the overrun is checked before
             // anything is used.
-            let symbol = try codeLengthTable.decode(&bits)
+            let entry = tables.span[Self.codeLengthCodes &+ Int(truncatingIfNeeded: bits.bits & ((1 &<< UInt64(Self.codeLengthRootBits)) &- 1))]
+            // A complete code (as built) fills every entry; checked anyway, as `HuffmanTable.decode` did.
+            guard entry & 0x1F != 0 else { throw .invalidValue }
+            bits.consume(bitCount: Int(entry & 0x1F))
+            let symbol = Int(entry &>> 8)
             let repeated: UInt8
             let count: Int
             switch symbol {

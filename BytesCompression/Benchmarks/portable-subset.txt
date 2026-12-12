@@ -14,6 +14,7 @@ Inflate (gzip )?(dickens \(9\.7 MB\)|Main\.js \(3\.8 MB\)|JSON \(1\.6 KB\)): Byt
 Parallel (deflate 1|inflate) dickens \(256\.0 KB\): Bytes, \d+ lanes, (sync|async task group)
 Pipeline (deflate 1|brotli 5|TLS \+ inflate|TLS \+ brotli) .*(JSON \(1\.6 KB\)|Main\.js \(3\.8 MB\)): Bytes
 AES-(128|256)-CTR 1 MB: Bytes
+AES-(128|256)-CBC decrypt .*: Bytes
 AES-(128|256)-GCM (seal|open) .*: Bytes
 ChaCha20-Poly1305 (seal|open) .*: Bytes
 SHA-(1|256|512) .*: Bytes

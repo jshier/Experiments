@@ -2,8 +2,10 @@ import Bytes
 import BytesTesting
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import Native7z
+import Synchronization
 import System
 import Testing
 
@@ -27,7 +29,7 @@ struct ExtractionTests {
         let directory = try TemporaryDirectory(prefix: "Native7zTests")
         defer { directory.remove() }
         var options = SevenZipExtractionOptions()
-        options.maxConcurrency = count
+        options.disk.writers = count
         options.maxDecoders = count
         // A pool of two chunks: every segment waits for its writers.
         options.decodingMemory = 8 << 20
@@ -51,7 +53,7 @@ struct ExtractionTests {
         options.minimumSegment = 0
         options.decodingMemory = chunks * options.chunkSize
         options.maxDecoders = decoders
-        options.maxConcurrency = 2
+        options.disk.writers = 2
         for name in ["lzma2-blocks", "solid-blocks", "lzma2"] {
             let (summary, root) = try await Fixtures.extract(Fixtures.archive(name), into: directory, name: "\(name)-\(chunks)", options: options)
             #expect(summary.failures.isEmpty)
@@ -67,13 +69,13 @@ struct ExtractionTests {
         let archive = try Fixtures.archive("aes")
         await #expect(throws: SevenZipError.self) { _ = try await Fixtures.extract(archive, into: directory) }
         var options = SevenZipExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let (summary, _) = try await Fixtures.extract(archive, into: directory, name: "collected", options: options)
         #expect(!summary.failures.isEmpty)
         #expect(summary.failures.allSatisfy { $0.error.isPasswordFailure })
         // The password in the options instead.
         options.password = Fixtures.password
-        options.stopsOnFirstFailure = true
+        options.disk.stopsOnFirstFailure = true
         let (fixed, root) = try await Fixtures.extract(archive, into: directory, name: "with-password", options: options)
         #expect(fixed.failures.isEmpty)
         #expect(try Fixtures.differences(Fixtures.items(of: root), Fixtures.manifest("aes")).isEmpty)
@@ -86,7 +88,7 @@ struct ExtractionTests {
         let archive = try Fixtures.archive("aes-nonsolid", password: Fixtures.password)
         var options = SevenZipExtractionOptions()
         options.password = "wrong"
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let (summary, _) = try await Fixtures.extract(archive, into: directory, options: options)
         let files = archive.entries.count { $0.kind != .directory && $0.size > 0 }
         #expect(summary.failures.count == files)
@@ -97,7 +99,7 @@ struct ExtractionTests {
     func verifiesEveryFixture() async throws {
         for (name, password) in Fixtures.compared {
             let archive = try Fixtures.archive(name, password: password)
-            let failures = await archive.verify()
+            let failures = try await archive.verify()
             #expect(failures.isEmpty, "\(name): \(failures)")
         }
     }
@@ -115,7 +117,7 @@ struct ExtractionTests {
         let archive = try SevenZipArchive(path: FilePath(url.path(percentEncoded: false)))
         let first = try #require(archive.entries.first { $0.size > 0 && $0.kind == .file })
         var options = SevenZipExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let (summary, root) = try await Fixtures.extract(archive, into: directory, options: options)
         #expect(summary.failures.count == 1)
         if case .crcMismatch? = summary.failures.first?.error {} else {
@@ -128,7 +130,7 @@ struct ExtractionTests {
         }
         // Stopping at the first failure throws it.
         await #expect(throws: SevenZipError.self) { _ = try await Fixtures.extract(archive, into: directory, name: "stopped") }
-        let failures = await archive.verify()
+        let failures = try await archive.verify()
         #expect(failures.count == 1)
     }
 
@@ -139,17 +141,30 @@ struct ExtractionTests {
         let directory = try TemporaryDirectory(prefix: "Native7zTests")
         defer { directory.remove() }
         let archive = try Fixtures.archive(name)
-        for delay in [0, 2, 10] {
-            let target = FilePath(directory.path("out-\(delay)").path(percentEncoded: false))
-            let task = Task {
-                try await archive.extract(to: target)
+        // Cancelled once the writers have started `writes` files (0: at once), signalled by the writers themselves.
+        for writes in [0, 1, 8] {
+            let target = FilePath(directory.path("out-\(writes)").path(percentEncoded: false))
+            let (started, continuation) = AsyncStream<Void>.makeStream()
+            let count = Mutex(0)
+            var options = SevenZipExtractionOptions()
+            options.beforeWrite = { _ in
+                if count.withLock({ $0 += 1; return $0 }) == writes { continuation.yield() }
             }
-            try await Task.sleep(for: .milliseconds(delay))
+            let task = Task { [options] in
+                // An archive with fewer files finishes first: the wait below ends then.
+                defer { continuation.finish() }
+                return try await archive.extract(to: target, options: options)
+            }
+            if writes > 0 {
+                for await _ in started {
+                    break
+                }
+            }
             task.cancel()
             do {
                 _ = try await task.value
             } catch let error as SevenZipError {
-                #expect(error.isCancellation, "\(name) after \(delay) ms: \(error)")
+                #expect(error.isCancellation, "\(name) after \(writes) writes: \(error)")
             }
         }
     }
@@ -164,5 +179,88 @@ struct ExtractionTests {
         let (summary, root) = try await Fixtures.extract(archive, into: directory)
         #expect(summary.failures.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: root.appending(path: "two.txt").path(percentEncoded: false)))
+    }
+
+    // MARK: Decoder memory
+
+    /// The decoders' memory (`decoderMemory`), end to end: with a budget smaller than any share, each folder or block
+    /// decodes alone (the most held is one share) and everything is still extracted, with small pools and several
+    /// decoders; with room for two shares, never more than the budget. Block segments take the folder workers' budget
+    /// (`lzma2-blocks`, `solid-blocks`), folders of one file the writers' (`lzma2-nonsolid`, every model budgeted here).
+    @Test(.timeLimit(.minutes(1)), arguments: ["lzma2-blocks", "solid-blocks", "lzma2-nonsolid"])
+    func decoderMemoryIsBounded(name: String) async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        let held = Mutex(0)
+        var options = SevenZipExtractionOptions()
+        options.chunkSize = 64 << 10
+        options.minimumSegment = 0
+        options.decodingMemory = 4 * options.chunkSize
+        options.maxDecoders = 4
+        options.disk.writers = 3
+        options.keptMemory = 0
+        options.decoderMemory = 1
+        options.decoderMemoryHeld = { largest in held.withLock { $0 = largest } }
+        let (alone, aloneRoot) = try await Fixtures.extract(Fixtures.archive(name), into: directory, name: "alone", options: options)
+        #expect(alone.failures.isEmpty)
+        #expect(try Fixtures.differences(Fixtures.items(of: aloneRoot), Fixtures.manifest(name)).isEmpty)
+        let share = held.withLock { $0 }
+        // Granted alone: one share, which is larger than the budget.
+        #expect(share > 1, "\(name)")
+
+        options.decoderMemory = 2 * share
+        let (two, twoRoot) = try await Fixtures.extract(Fixtures.archive(name), into: directory, name: "two", options: options)
+        #expect(two.failures.isEmpty)
+        #expect(try Fixtures.differences(Fixtures.items(of: twoRoot), Fixtures.manifest(name)).isEmpty)
+        #expect(held.withLock { $0 } <= options.decoderMemory, "\(name)")
+
+        // Verification takes the same budget for each folder (every model budgeted here).
+        options.decoderMemory = 1
+        held.withLock { $0 = 0 }
+        #expect(try await Fixtures.archive(name).verify(options: options).isEmpty)
+        #expect(held.withLock { $0 } > 1, "\(name)")
+    }
+
+    // MARK: Verification
+
+    /// Cancelling verification throws `cancelled` (until 2026-12-10 it returned the failures found so far, and the
+    /// folders not checked looked intact): between folders, with one worker and several, and inside a folder (the one
+    /// folder of `lzma2`, cancelled before its first megabyte).
+    @Test(.timeLimit(.minutes(1)), arguments: [("many-nonsolid", 1), ("many-nonsolid", 4), ("lzma2", 1)])
+    func verificationThrowsWhenCancelled(name: String, decoders: Int) async throws {
+        let archive = try Fixtures.archive(name)
+        let (started, continuation) = AsyncStream<Void>.makeStream()
+        var options = SevenZipExtractionOptions()
+        options.maxDecoders = decoders
+        options.beforeVerify = { folder in
+            guard folder == 0 else { return }
+            continuation.yield()
+            // Until the task is cancelled: a stream that never yields ends its iteration then.
+            let (cancelled, keep) = AsyncStream<Void>.makeStream()
+            for await _ in cancelled {}
+            keep.finish()
+        }
+        let task = Task { [options] in try await archive.verify(options: options) }
+        for await _ in started {
+            break
+        }
+        task.cancel()
+        await #expect(throws: SevenZipError.cancelled) { _ = try await task.value }
+        // Not cancelled: every folder checked.
+        options.beforeVerify = nil
+        #expect(try await archive.verify(options: options).isEmpty)
+    }
+
+    /// The options' `disk` reaches Disk: timings, when asked for.
+    @Test
+    func diskSettingsReachTheExtraction() async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        var options = SevenZipExtractionOptions()
+        options.disk.collectsTimings = true
+        options.disk.writers = 1
+        let (summary, _) = try await Fixtures.extract(Fixtures.archive("lzma2"), into: directory, options: options)
+        #expect(summary.failures.isEmpty)
+        #expect(!summary.report.phaseSeconds.isEmpty)
     }
 }

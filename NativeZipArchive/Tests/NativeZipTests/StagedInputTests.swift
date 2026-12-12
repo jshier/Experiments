@@ -1,6 +1,7 @@
 import Bytes
 import BytesCompression
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeZip
 import Testing
@@ -85,8 +86,9 @@ import zlib
     }
 
     /// An encrypted LZMA entry whose stream ends with its marker (flag bit 1) and decodes past its recorded size, streamed
-    /// from staged input: the decoder stops at the first byte past the size (BytesCompression's `.lzma(maximumSize:)`;
-    /// NativeZip counted chunks itself before), a size mismatch one byte past. At its own size it decodes.
+    /// from staged input: the decoder stops at the first byte past the size (BytesCompression's
+    /// `.lzma(endsWithMarker:)`: `mismatch`; NativeZip counted chunks itself before), a size mismatch one byte past. At
+    /// its own size it decodes.
     @Test func endMarkerLZMAPastItsSizeStopsThere() throws {
         let vector = LZMAVector.named("text-marker")
         let temporary = try TemporaryDirectory(prefix: "NativeZipStagedLZMA")

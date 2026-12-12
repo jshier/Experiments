@@ -3,6 +3,7 @@ import Bytes
 import BytesCompression
 import BytesTestSupport
 import Foundation
+import RAR5TestArchives
 
 // RAR5 decoding: `RAR5Decoder` memory to memory, a decoder made once and reused, every file of an archive in order (a
 // solid stream continued across its files, a split file's parts across volumes), into a 4 MiB output buffer that's
@@ -16,116 +17,62 @@ import Foundation
 // - Braid: rar-samples' sharpcompress/Rar.issue1050.rar (14.9 MB from 4.2 MB): binary model data, literal-heavy.
 // - zeros: rar-samples' junrar rar7-md6g.rar (4.56 GB from 184 KB, RAR7's 6 GB dictionary): the longest matches.
 
-/// The files of an unencrypted RAR5 archive's volumes, as the decoder takes them (the archive layer proper is
-/// NativeRar's: this reads only what decoding needs, trusting the input).
+/// The files of an unencrypted RAR5 archive's volumes, as the decoder takes them (read by `RAR5TestArchives`, the
+/// tests' parser; the archive layer proper is NativeRar's).
 final class RAR5Fixture {
     struct File {
         /// The packed data: (volume, range) parts.
         var parts: [(volume: Int, range: Range<Int>)]
         var unpackedSize: Int?
         var crc: UInt32?
-        var dictionarySize: Int
-        var extendedDistances: Bool
+        var parameters: RAR5Parameters
         var solid: Bool
     }
 
     let volumes: [[UInt8]]
     let files: [File]
     let unpackedSize: Int
-    var decoder = RAR5Decoder()
+    /// RAR7's 6 GB dictionary (zeros) is past the default limit.
+    var decoder = RAR5Decoder(maximumDictionarySize: 64 << 30)
     let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 << 20, alignment: 64)
 
     init(_ urls: [URL]) {
         volumes = urls.map { Array(try! Data(contentsOf: $0)) }
-        var files: [File] = []
-        for (index, volume) in volumes.enumerated() {
-            for (file, splitBefore) in Self.files(volume, volume: index) {
-                if splitBefore {
-                    files[files.count - 1].parts += file.parts
-                    files[files.count - 1].crc = file.crc
-                } else {
-                    files.append(file)
-                }
-            }
+        let parsed = volumes.enumerated().map { RAR5TestEntry.entries($0.element, volume: $0.offset)! }
+        // Compressed files only (directories and stored files aren't the decoder's), a split file's parts joined.
+        files = RAR5TestEntry.joined(parsed)!.filter(\.isCompressedFile).map { entry in
+            File(
+                parts: entry.pieces.map { ($0.volume, $0.range) }, unpackedSize: entry.unpackedSize, crc: entry.crc,
+                parameters: try! RAR5Parameters(compressionInfo: entry.compressionInfo), solid: entry.solid
+            )
         }
-        self.files = files
         unpackedSize = files.reduce(0) { $0 + ($1.unpackedSize ?? 0) }
     }
 
     deinit { output.deallocate() }
-
-    /// The compressed files of a volume, each with whether it continues the previous volume's last.
-    static func files(_ bytes: [UInt8], volume: Int) -> [(File, Bool)] {
-        var position = 8
-        func vint() -> Int {
-            var value = 0, shift = 0
-            while true {
-                let byte = bytes[position]
-                position += 1
-                value |= Int(byte & 0x7F) << shift
-                if byte & 0x80 == 0 { return value }
-                shift += 7
-            }
-        }
-        var files: [(File, Bool)] = []
-        while position + 7 <= bytes.count {
-            position += 4
-            let headerSize = vint()
-            let headerEnd = position + headerSize
-            let type = vint(), flags = vint()
-            if flags & 1 != 0 { _ = vint() }
-            let dataSize = flags & 2 != 0 ? vint() : 0
-            if type == 5 { break }
-            if type == 2 {
-                let fileFlags = vint(), unpacked = vint()
-                _ = vint()
-                if fileFlags & 2 != 0 { position += 4 }
-                var crc: UInt32?
-                if fileFlags & 4 != 0 {
-                    crc = (0..<4).reduce(0) { $0 | UInt32(bytes[position + $1]) << (8 * $1) }
-                    position += 4
-                }
-                let info = vint()
-                let version = info & 0x3F
-                var dictionary = 0x20000 << ((info >> 10) & (version == 0 ? 0x0F : 0x1F))
-                if version == 1 { dictionary += dictionary / 32 * ((info >> 15) & 0x1F) }
-                if fileFlags & 1 == 0 && (info >> 7) & 7 != 0 {
-                    files.append((File(
-                        parts: [(volume, headerEnd..<(headerEnd + dataSize))],
-                        unpackedSize: fileFlags & 8 != 0 ? nil : unpacked, crc: flags & 0x10 != 0 ? nil : crc,
-                        dictionarySize: dictionary, extendedDistances: version == 1 && info & 0x10_0000 == 0,
-                        solid: info & 0x40 != 0
-                    ), flags & 0x08 != 0))
-                }
-            }
-            position = headerEnd + dataSize
-        }
-        return files
-    }
 
     /// Decodes every file, `consume` given each output chunk with its file's index; returns the bytes decoded.
     @inline(__always)
     func decodeAll(_ consume: (Int, RawSpan) -> Void) -> Int {
         var produced = 0
         for (index, file) in files.enumerated() {
-            try! decoder.start(
-                dictionarySize: file.dictionarySize, extendedDistances: file.extendedDistances, solid: file.solid,
-                unpackedSize: file.unpackedSize
-            )
+            try! decoder.reset(for: file.parameters, solid: file.solid, decodedSize: file.unpackedSize)
             var part = 0
             var offset = file.parts[0].range.lowerBound
-            while !decoder.isFinished {
+            var status = TransformStatus.needsInput
+            while status != .finished {
                 let (volume, range) = file.parts[part]
                 let ended = part == file.parts.count - 1
                 var span = OutputRawSpan(buffer: output, initializedCount: 0)
                 let bytes = volumes[volume]
-                let consumed = bytes.span.bytes.extracting(offset..<range.upperBound).withUnsafeBytes { input in
-                    try! decoder.decode(RawSpan(_unsafeBytes: input), inputEnded: ended, into: &span)
+                let progress = bytes.span.bytes.extracting(offset..<range.upperBound).withUnsafeBytes { input in
+                    try! decoder.transform(RawSpan(_unsafeBytes: input), into: &span, flush: ended ? .finish : .none)
                 }
+                status = progress.status
                 let count = span.finalize(for: output)
                 consume(index, RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: output[..<count])))
                 produced &+= count
-                offset &+= consumed
+                offset &+= progress.consumed
                 if offset == range.upperBound && !ended {
                     part += 1
                     offset = file.parts[part].range.lowerBound

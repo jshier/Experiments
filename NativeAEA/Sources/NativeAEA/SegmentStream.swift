@@ -130,7 +130,7 @@ public struct AEASegmentStage: IndexedBlockStage, BlockReadingStage {
         // The engine gives the read buffer for compressed segments: `segmentStream` makes one whenever the archive is
         // encrypted.
         precondition(destination.count == stored.count, "an encrypted segment with nowhere to decrypt it")
-        let key = archive.segmentKeys[job.index]
+        let key = archive.segmentSecrets[job.index].key
         // The output or the read buffer, this decoder's own, `storedSize` bytes: safe.
         var target = unsafe MutableRawSpan(_unsafeBytes: destination)
         if unsafe stored.baseAddress == UnsafeRawPointer(destination.baseAddress) {

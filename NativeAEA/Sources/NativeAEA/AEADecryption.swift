@@ -64,10 +64,10 @@ extension AEAKeys {
     /// The archive's main key, from what the profile takes: the prologue's key material (0), the symmetric key (1,
     /// 2), an ECDH shared secret with the prologue's ephemeral public key (3, 4), or the password (5).
     static func mainKey(_ prologue: AEAPrologue, signingPublicKey signing: [UInt8], decryptionKey: AEADecryptionKey?) throws(AEAError) -> Key32 {
-        let salt = prologue.salt.span.bytes
+        let salt = prologue.salt
         switch prologue.profile {
         case .signed:
-            return mainKey(prologue, input: prologue.keyMaterial.span.bytes, salt: salt, signing: signing.span.bytes)
+            return mainKey(prologue, input: prologue.keyMaterial, salt: salt, signing: signing.span.bytes)
         case .symmetric, .symmetricSigned:
             guard case let .symmetric(key) = decryptionKey else { throw .missingKey("a symmetric key") }
             guard key.count == 32 else { throw .missingKey("a 32-byte symmetric key (this one has \(key.count))") }
@@ -76,10 +76,10 @@ extension AEAKeys {
             guard case let .recipientPrivateKey(scalar) = decryptionKey else { throw .missingKey("the recipient's private key") }
             // HKDF(ECDH x-coordinate, salt, info … | ephemeral public | recipient public | signing public).
             let (secret, recipient) = try scalar.withBytes { scalar throws(AEAError) in
-                try ecdh(scalar, ephemeralPublicKey: prologue.keyMaterial.span.bytes)
+                try ecdh(scalar, ephemeralPublicKey: prologue.keyMaterial)
             }
             return mainKey(
-                prologue, input: secret.span.bytes, salt: salt, sender: prologue.keyMaterial.span.bytes,
+                prologue, input: secret.span.bytes, salt: salt, sender: prologue.keyMaterial,
                 recipient: recipient.span.bytes, signing: signing.span.bytes
             )
         case .scrypt:

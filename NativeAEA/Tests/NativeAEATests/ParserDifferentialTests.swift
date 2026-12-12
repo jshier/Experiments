@@ -1,6 +1,7 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeAEA
 import Synchronization

@@ -42,10 +42,10 @@ public nonisolated(nonsending) func perform<T: Sendable>(on queue: DispatchQueue
     }
 }
 
-/// Runs `operation` in a child task at `priority` and returns its result: for work that must run at a priority of its
-/// own whatever the caller's, such as a command-line tool's main task (which runs at the default priority, not
-/// user-initiated) or a GUI app that may be in the background (where its work would run at background QoS, on the
-/// efficiency cores).
+/// Runs `operation` in the calling task at `priority` or higher, and returns its result: for work that must run at
+/// least at a priority of its own whatever the caller's, such as a command-line tool's main task (which runs at the
+/// default priority, not user-initiated) or a GUI app that may be in the background (where its work would run at
+/// background QoS, on the efficiency cores).
 ///
 /// ```swift
 /// func run() async throws {
@@ -53,28 +53,29 @@ public nonisolated(nonsending) func perform<T: Sendable>(on queue: DispatchQueue
 /// }
 /// ```
 ///
-/// Child tasks `operation` starts inherit the priority. Being a child task, it keeps the caller's cancellation and
-/// task-locals; its error type passes through.
+/// A caller below `priority` is escalated to it, for the rest of its life: escalation is never undone. Child tasks
+/// `operation` starts, and the jobs it runs after its first suspension, run at the raised priority. A caller already at
+/// `priority` or above runs `operation` as it is: this never lowers a priority. Being the calling task, `operation`
+/// keeps its cancellation, task-locals, and task executor preference; its error type passes through.
 ///
 /// - Parameters:
-///   - priority: The child task's priority.
+///   - priority: The least priority to run at.
 ///   - operation: The work.
 /// - Returns: What `operation` returns.
 /// - Throws: What `operation` throws.
 @export(implementation)
-public nonisolated(nonsending) func withPriority<T: Sendable, E: Error>(
-    _ priority: TaskPriority, operation: sending @escaping () async throws(E) -> T
+public nonisolated(nonsending) func withPriority<T, E: Error>(
+    _ priority: TaskPriority, operation: nonisolated(nonsending) () async throws(E) -> T
 ) async throws(E) -> T {
-    // Unchecked: the region checker can't see that `operation`, sent here, goes on to the child task through the group's
-    // body closure. Safe: the child is its only user, and the caller gave it up (`sending`).
-    nonisolated(unsafe) let operation = operation
-    // A `Result` through a non-throwing group: `withThrowingTaskGroup` would turn `E` into `any Error`.
-    let result = await withTaskGroup(of: Result<T, E>.self) { group in
-        group.addTask(priority: priority) {
-            do throws(E) { return try await .success(unsafe operation()) } catch { return .failure(error) }
-        }
-        // One child: `next()` returns its result.
-        return await group.next()!
+    // The calling task escalated (SE-0462), not a task started at `priority`. A task group's child can't be raised
+    // above its parent: `addTask(priority: .userInitiated)` under a command-line tool's `.medium` main task reported a
+    // base priority of `.userInitiated` but ran at `.medium`, its threads at default QoS (Unwrap/RESULTS.md,
+    // 2026-12-11, "priority"). An unstructured `Task(priority:)` did run at it, but lost the caller's task executor
+    // preference and needed its cancellation forwarded.
+    if Task.currentPriority < priority {
+        // Unsafe: the current task's handle, used only inside the closure (never stored). Safe: escalating the task
+        // running this code, which is alive for the call.
+        unsafe withUnsafeCurrentTask { task in unsafe task?.escalatePriority(to: priority) }
     }
-    return try result.get()
+    return try await operation()
 }

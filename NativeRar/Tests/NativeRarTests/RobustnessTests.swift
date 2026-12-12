@@ -3,6 +3,7 @@ import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import Foundation
 import NativeRar
 import Synchronization
@@ -50,6 +51,64 @@ struct RobustnessTests {
         }
     }
 
+    /// Compression this reader doesn't decode is reported with the compression as stored, then the entry's name:
+    /// opening, reading, verifying, and extracting alike.
+    @Test func unsupportedCompression() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
+        defer { directory.remove() }
+        // Algorithm 2 (none yet), and algorithm 1 (RAR7) with a 128 GiB dictionary (past unrar's 64 GiB).
+        let cases: [(algorithm: UInt64, bits: UInt64, text: String)] = [
+            (2, 0, "compression algorithm 2"), (1, 20, "a dictionary of \(UInt64(1) << 37) bytes"),
+        ]
+        for test in cases {
+            let file = Build.fileHeader("f", size: 1, method: 3, dictionaryBits: test.bits, crc: Self.crc([0]), data: [0], algorithm: test.algorithm)
+            let archive = try Self.open(Build.archive([file]), in: directory)
+            defer { archive.close() }
+            let compression = RarCompression(information: test.algorithm | 3 << 7 | test.bits << 10)
+            #expect(compression.algorithm == Int(test.algorithm) && compression.method == 3 && compression.description == test.text)
+            let expected = RarError.unsupportedMethod(compression, "f")
+            #expect(throws: expected) { _ = try archive.contents(of: archive.entries[0]) }
+            #expect(try await archive.verify().map(\.error) == [expected])
+            var options = RarExtractionOptions()
+            options.disk.stopsOnFirstFailure = false
+            let summary = try await archive.extract(to: Self.output(directory, "out-\(test.algorithm)"), options: options)
+            #expect(summary.failures.map(\.error) == [expected])
+            #expect(expected.description == "'f' uses unsupported RAR compression (\(test.text)).")
+        }
+    }
+
+    /// Modes as unrar sets them, the umask taken by Disk: a Unix archive's mode less the umask, the special bits only
+    /// with `keepsSpecialBits`; a Windows archive's files 0666 and directories 0777 less the umask.
+    @Test(arguments: [false, true]) func modes(_ keepsSpecialBits: Bool) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
+        defer { directory.remove() }
+        let files = [
+            Build.fileHeader("setuid", size: 1, crc: Self.crc([0x41]), attributes: 0o104755, data: [0x41]),
+            Build.fileHeader("sticky", size: 0, attributes: 0o041757, directory: true, data: nil),
+            Build.fileHeader("plain", size: 1, crc: Self.crc([0x41]), attributes: 0o100777, data: [0x41]),
+            Build.fileHeader("windows.txt", size: 1, crc: Self.crc([0x41]), host: 0, attributes: 0x20, data: [0x41]),
+            Build.fileHeader("windows", size: 0, host: 0, attributes: 0x10, directory: true, data: nil),
+        ]
+        let archive = try Self.open(Build.archive(files), in: directory)
+        defer { archive.close() }
+        var options = RarExtractionOptions()
+        options.keepsSpecialBits = keepsSpecialBits
+        let out = Self.output(directory)
+        let summary = try await archive.extract(to: out, options: options)
+        #expect(summary.failures.isEmpty, "\(summary.failures)")
+        let umask = UInt16(getumask())
+        let special: UInt16 = keepsSpecialBits ? 0o7777 : 0o777
+        let expected: [(String, UInt16)] = [
+            ("setuid", 0o4755 & special & ~umask), ("sticky", 0o1757 & special & ~umask), ("plain", 0o777 & ~umask),
+            ("windows.txt", 0o666 & ~umask), ("windows", 0o777 & ~umask),
+        ]
+        for (name, mode) in expected {
+            var info = stat()
+            #expect(lstat(out.appending(name).string, &info) == 0)
+            #expect(UInt16(info.st_mode) & 0o7777 == mode, "\(name): \(String(info.st_mode & 0o7777, radix: 8)), expected \(String(mode, radix: 8))")
+        }
+    }
+
     /// Opening a later volume scans its siblings for the first: a damaged one (the trapping time) is passed over.
     @Test func damagedSibling() throws {
         let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
@@ -81,7 +140,7 @@ struct RobustnessTests {
         defer { archive.close() }
         let probe = ExtractionProbe()
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         options.chunkSize = 4096
         options.writerDecodedLimit = 0
         let allocated = archive.layoutAllocation(options: options, tries: 5)
@@ -182,7 +241,7 @@ struct RobustnessTests {
         let archive = try Self.open(Build.archive(files, solid: true), in: directory)
         defer { archive.close() }
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         options.chunkSize = 4096
         options.writerDecodedLimit = 0
         options.probe = ExtractionProbe()
@@ -214,7 +273,7 @@ struct RobustnessTests {
             try Data().write(to: URL(filePath: out.appending("big").string))
             options.existingItems = kind == "exists-fail" ? .fail : .skip
         } else {
-            options.duplicates = .keepFirst
+            options.disk.duplicates = .keepFirst
         }
         options.chunkSize = 16 << 10
         options.writerDecodedLimit = 0
@@ -259,9 +318,18 @@ struct RobustnessTests {
 
         var options = RarExtractionOptions()
         options.probe = ExtractionProbe()
-        // Unsafe: the verifying task's handle, used only to cancel it, inside the closure.
+        // Unsafe: the verifying task's handle, used only to cancel it, inside the closure. (One stream is verified on
+        // the calling task: this one, not the test's.)
         options.afterBuffer = { unsafe withUnsafeCurrentTask { unsafe $0?.cancel() } }
-        await #expect(throws: RarError.cancelled) { _ = try await archive.verify(options: options) }
+        let midStream = Task { [options] () async -> RarError? in
+            do throws(RarError) {
+                _ = try await archive.verify(options: options)
+                return nil
+            } catch {
+                return error
+            }
+        }
+        #expect(await midStream.value == .cancelled)
         #expect(options.probe!.decodedBytes < 8 << 20, "\(options.probe!.decodedBytes) of \(size)")
     }
 
@@ -317,7 +385,7 @@ struct RobustnessTests {
         let failures = try await archive.verify()
         #expect(failures.map(\.entry.path) == ["bad"])
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let out = Self.output(directory)
         let summary = try await archive.extract(to: out, options: options)
         #expect(summary.failures.map(\.entry.path) == ["bad"])

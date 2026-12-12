@@ -15,7 +15,9 @@ struct RarExtractor: ~Copyable {
     private let options: RarExtractionOptions
     private let observer: RarExtractionObserver
     private let record: PlanRecord
-    private let umask: UInt16
+    /// Owner and group names looked up for ``RarExtractionOptions/restoresOwnership``, each once, by their bytes.
+    private var users: [[UInt8]: UInt32?] = [:]
+    private var groups: [[UInt8]: UInt32?] = [:]
     /// The entry's path in the destination, built here.
     private var path = [UInt8](repeating: 0, count: Int(PATH_MAX) * 2)
 
@@ -30,7 +32,6 @@ struct RarExtractor: ~Copyable {
         self.options = options
         self.observer = observer
         self.record = record
-        umask = UInt16(truncatingIfNeeded: getumask())
     }
 
     private consuming func finish() -> Planner<RarContentSource> {
@@ -42,75 +43,62 @@ struct RarExtractor: ~Copyable {
         _ archive: ArchiveStorage, into target: Destination, options: RarExtractionOptions, observer: RarExtractionObserver
     ) async throws(RarError) -> RarSummary {
         let layout = ExtractionLayout(archive, options: options)
-        let writers = max(1, options.maxConcurrency ?? DiskDefaults.writers)
-        var settings = ExtractionSettings()
-        settings.writers = writers
-        settings.fileSystemWidth = min(DiskDefaults.fileSystemWidth, writers)
-        settings.stopsOnFirstFailure = options.stopsOnFirstFailure
-        settings.progress = options.progress
-        settings.duplicates = options.duplicates
-        let source = RarContentSource(archive: archive, writers: writers, options: options)
-        let record = PlanRecord()
         let catalog = archive.catalog
-        // The totals, from the headers, before anything is written (copies are made from the destination: no bytes).
-        var expected = (entries: 0, bytes: 0)
+        // The totals, from the headers, before anything is written (copies are made from the destination: no bytes):
+        // for progress, and for Disk, which starts no more writers than the work can use.
+        var expected = ExpectedWork()
         for index in 0..<catalog.count where catalog.version(index) == nil {
-            expected.entries += 1
-            if catalog.kind(index) == .file {
-                let (sum, overflow) = expected.bytes.addingReportingOverflow(Int(clamping: catalog.size(index) ?? 0))
-                expected.bytes = overflow ? .max : sum
+            expected.addEntry(fileBytes: catalog.kind(index) == .file ? catalog.size(index) ?? 0 : nil)
+        }
+        var settings = options.disk
+        settings.writers = max(1, settings.writers)
+        settings.fileSystemWidth = min(settings.fileSystemWidth, settings.writers)
+        settings.expectedWork = expected
+        settings.progress?.addExpected(expected)
+        let source = RarContentSource(archive: archive, writers: settings.writers, options: options)
+        let record = PlanRecord()
+        // The most decoder memory either budget granted at once (the workers' and the writers' own), for tests.
+        defer {
+            if let probe = options.probe {
+                probe.held(max(layout.budget?.largestHeld ?? 0, source.state.windows.largestHeld))
             }
         }
-        options.progress?.addExpected(entries: expected.entries, bytes: expected.bytes)
 
-        let report: ExtractionReport<RarError>
-        do throws(ExtractionError<RarError, RarError>) {
-            report = try await Extraction.run(into: target, source: source, settings: settings) {
-                (planner: inout Planner<RarContentSource>) async throws(RarError) in
-                var extractor = RarExtractor(planner: planner, archive: archive, layout: layout, options: options, observer: observer, record: record)
+        let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: RarError.init) {
+            (planner: inout Planner<RarContentSource>) async throws(RarError) in
+            var extractor = RarExtractor(planner: planner, archive: archive, layout: layout, options: options, observer: observer, record: record)
+            var failure: RarError?
+            do throws(RarError) {
                 // The workers decode while the entries are planned (and the writers write).
-                async let workers: Void = {
-                    if let pool = layout.pool, let budget = layout.budget {
-                        await StreamWorkers.run(
-                            archive, tables: layout.tables, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
-                            probe: options.probe
-                        )
-                    }
-                }()
-                var failure: RarError?
-                do throws(RarError) {
-                    try await extractor.planEntries()
-                } catch {
-                    failure = error
-                    // Stop the workers: nothing more will be written.
-                    layout.pool?.close()
-                    layout.budget?.close()
-                    for table in layout.tables {
+                let tables = layout.tables, pool = layout.pool, budget = layout.budget
+                try await withBackgroundWork {
+                    guard let pool, let budget else { return }
+                    await StreamWorkers.run(
+                        archive, tables: tables, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
+                        maximumDictionarySize: options.maximumDictionarySize, probe: options.probe
+                    )
+                } stoppingWith: {
+                    // Planning failed: nothing more will be written, so the workers stop.
+                    pool?.close()
+                    budget?.close()
+                    for table in tables {
                         table.fail(from: 0, .cancelled)
                     }
+                } _: { () async throws(RarError) in
+                    try await extractor.planEntries()
                 }
-                await workers
-                planner = extractor.finish()
-                if let failure { throw failure }
+            } catch {
+                failure = error
             }
-        } catch {
-            target.close()
-            switch error {
-            case let .plan(error), let .source(error): throw error
-            case let .disk(error): throw RarError(error)
-            }
+            planner = extractor.finish()
+            if let failure { throw failure }
         }
-        target.close()
 
         // Disk's failures (writing, making directories and links), with the source's own errors for what it failed.
         var failures = record.failures
         for failure in report.failures {
             guard failure.tag >= 0, failure.tag < catalog.count else { continue }
-            let error: RarError = switch failure.error {
-            case let .disk(error): RarError(error)
-            case let .source(error): error
-            }
-            failures.append(RarExtractionFailure(entry: catalog.entry(failure.tag), path: FilePath(failure.path), error: error))
+            failures.append(RarExtractionFailure(entry: catalog.entry(failure.tag), path: FilePath(failure.path), error: failure.error.flattened(RarError.init)))
         }
         failures.sort { $0.entry.index < $1.entry.index }
         return RarSummary(failures: failures, skipped: record.skipped, report: report)
@@ -124,7 +112,7 @@ struct RarExtractor: ~Copyable {
             do throws(RarError) {
                 try await plan(index)
             } catch {
-                if error.isCancellation || error == .disk(.stopped) || options.stopsOnFirstFailure { throw error }
+                if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
                 let entry = catalog.entry(index)
                 record.failures.append(RarExtractionFailure(entry: entry, path: FilePath(entry.path), error: error))
                 releaseChunks(index)
@@ -133,9 +121,9 @@ struct RarExtractor: ~Copyable {
     }
 
     private func skip(_ index: Int, _ reason: RarSkipReason) {
-        let entry = catalog.entry(index)
-        observer.onEvent?(.skipped(entry, reason: reason))
-        record.skipped.append((entry, reason))
+        let skipped = RarSkippedEntry(entry: catalog.entry(index), reason: reason)
+        observer.onEvent?(.skipped(skipped))
+        record.skipped.append(skipped)
         releaseChunks(index)
     }
 
@@ -182,6 +170,12 @@ struct RarExtractor: ~Copyable {
             skip(index, .olderVersion)
             return
         }
+        // Before `path` is borrowed below (`entryPath`): resolving may look a name up and remember it.
+        var owner: Owner?
+        if options.restoresOwnership {
+            let rare = catalog.records[index].rare
+            if rare >= 0, let stored = catalog.rare[Int(rare)].owner { owner = resolve(stored) }
+        }
         let kind = catalog.kind(index)
         let sanitized = try catalog.withPath(index) { (bytes: RawSpan) throws(RarError) in try Self.sanitize(bytes, into: &path) }
         let count = sanitized.count
@@ -201,9 +195,9 @@ struct RarExtractor: ~Copyable {
         let tag = index
         var metadata = EntryMetadata(mode: mode(of: index))
         if options.restoresTimestamps, kind != .symbolicLink || options.restoresLinkTimestamps {
-            let times = catalog.times(index)
-            metadata.times = EntryTimes(modification: times.modification, creation: times.creation, access: times.access)
+            metadata.times = catalog.times(index)
         }
+        metadata.owner = owner
 
         switch kind {
         case .directory:
@@ -299,14 +293,31 @@ struct RarExtractor: ~Copyable {
         return upward <= depth
     }
 
-    /// The mode an entry gets: 0666 for files and 0777 for directories less the umask, as `unar` leaves every RAR
-    /// entry (a Windows archive's attributes, the read-only bit included, are ignored by unrar on Unix too); with
-    /// `appliesUnixModes`, a Unix archive's mode (special bits only if asked) less the umask, as unrar applies it.
+    /// The mode an entry gets, before Disk takes the umask from it (``RarArchive/destinationOptions(_:quarantine:)``:
+    /// `.umask`) and strips the special bits unless ``RarExtractionOptions/keepsSpecialBits``: 0666 for files and 0777
+    /// for directories, as `unar` leaves every RAR entry (a Windows archive's attributes, the read-only bit included,
+    /// are ignored by unrar on Unix too); with `appliesUnixModes`, a Unix archive's mode, as unrar applies it.
     private func mode(of index: Int) -> UInt16 {
         let record = catalog.records[index]
-        let mask: UInt16 = options.keepsSpecialBits ? 0o7777 : 0o777
-        if options.appliesUnixModes, record.hostOS == 1 { return UInt16(truncatingIfNeeded: record.attributes) & 0o7777 & mask & ~umask }
-        return (record.kind == .directory ? 0o777 : 0o666) & ~umask
+        if options.appliesUnixModes, record.hostOS == 1 { return UInt16(truncatingIfNeeded: record.attributes) & 0o7777 }
+        return record.kind == .directory ? 0o777 : 0o666
+    }
+
+    /// unrar's `SetUnixOwner`: a stored name that names a user (group) here gives its ID, else the stored ID; neither,
+    /// and the owner isn't restored. (Disk restores owners only as root.) Names are looked up by their stored bytes.
+    private mutating func resolve(_ owner: RarOwner) -> Owner? {
+        var user = owner.userID
+        if let name = owner.userNameBytes {
+            if users[name] == nil { users[name] = OwnerLookup.id(of: name, isGroup: false) }
+            if let found = users[name] ?? nil { user = found }
+        }
+        var group = owner.groupID
+        if let name = owner.groupNameBytes {
+            if groups[name] == nil { groups[name] = OwnerLookup.id(of: name, isGroup: true) }
+            if let found = groups[name] ?? nil { group = found }
+        }
+        guard let user, let group else { return nil }
+        return Owner(user: user, group: group)
     }
 
     private func relativePath(_ bytes: [UInt8], _ count: Int) -> FilePath {
@@ -317,78 +328,69 @@ struct RarExtractor: ~Copyable {
 /// What planning keeps for the end of the extraction: failures planning found, and entries skipped.
 final class PlanRecord {
     var failures: [RarExtractionFailure] = []
-    var skipped: [(entry: RarEntry, reason: RarSkipReason)] = []
+    var skipped: [RarSkippedEntry] = []
 }
 
 /// Decodes every file and checks its checksum, writing nothing (`unrar t`): streams in parallel, each by one task with
-/// its own reader and a 1 MiB buffer, each stream's decoder memory taken from a ``DecoderBudget`` first.
+/// its own reader and a 1 MiB buffer, each stream's decoder memory taken from an `AsyncOrderedByteBudget` first (in
+/// stream order, as extraction's workers take theirs).
 enum RarVerifier {
+    /// A worker's state: its reader, its buffer, the failures it found, and whether it saw cancellation (then it
+    /// checks nothing more: every stream it claims after passes its ticket).
+    struct Worker: ~Copyable {
+        var reader: DataReader
+        let buffer = RawStorage(byteCount: 1 << 20)
+        var failures: [RarExtractionFailure] = []
+        var cancelled = false
+    }
+
     @concurrent
     static func verify(_ archive: ArchiveStorage, options: RarExtractionOptions) async throws(RarError) -> [RarExtractionFailure] {
         if Task.isCancelled { throw .cancelled }
-        let catalog = archive.catalog
         // Each stream's files (a stored file is a stream of its own), in order.
-        var streams: [[Int]] = []
-        var streamOf: [Int: Int] = [:]
-        for index in 0..<catalog.count where catalog.kind(index) == .file {
-            let start = archive.streamStart(of: index)
-            if let stream = streamOf[start] {
-                streams[stream].append(index)
-            } else {
-                streamOf[start] = streams.count
-                streams.append([index])
-            }
-        }
-        let all = streams
-        // A stored file's stream needs no window.
-        let windows = all.map { files in archive.isInStream(files[0]) ? ExtractionLayout.window(archive, files: files) : 0 }
-        let budget = DecoderBudget(capacity: options.decoderMemory, probe: options.probe)
-        let next = RelaxedCounter()
-        let workers = max(1, min(options.maxDecoders ?? DiskDefaults.writers, all.count))
-        // `nil`: cancelled.
-        let collected: [RarExtractionFailure]? = await withTaskCancellationHandler {
-            await withTaskGroup(of: [RarExtractionFailure]?.self) { group in
-                for _ in 0..<workers {
-                    group.addTask {
-                        var reader = DataReader(archive: archive, probe: options.probe)
-                        let buffer = RawStorage(byteCount: 1 << 20)
-                        var failures: [RarExtractionFailure] = []
-                        while let stream = next.claim(below: all.count) {
-                            let window = windows[stream]
-                            if window == 0 {
-                                budget.pass(stream)
-                            } else if await !budget.acquire(stream, bytes: window) {
-                                return nil
-                            }
-                            let found = verify(all[stream], archive: archive, reader: &reader, buffer: buffer, options: options)
-                            if window > 0 {
-                                budget.release(window)
-                                // The window this stream made goes with its budget.
-                                if window - ExtractionLayout.decoderOverhead > StreamWorkers.keptWindow { reader = DataReader(archive: archive, probe: options.probe) }
-                            }
-                            guard let found else { return nil }
-                            failures += found
-                        }
-                        return failures
-                    }
-                }
-                var all: [RarExtractionFailure] = []
-                var cancelled = false
-                for await failures in group {
-                    if let failures { all += failures } else { cancelled = true }
-                }
-                return cancelled ? nil : all
-            }
+        let all = StreamGroups(archive)
+        let budget = AsyncOrderedByteBudget(capacity: options.decoderMemory)
+        defer { options.probe?.held(budget.largestHeld) }
+        let results = await forEachClaimed(all.count, workers: options.maxDecoders ?? DiskDefaults.writers) {
+            Worker(reader: DataReader(archive: archive, maximumDictionarySize: options.maximumDictionarySize, probe: options.probe))
         } onCancel: {
             budget.close()
+        } _: { @concurrent stream, worker in
+            let files = all.files(stream)
+            // A stored file's stream needs no window.
+            let window = archive.isInStream(files.first!) ? ExtractionLayout.window(archive, files: files) : 0
+            // After cancellation nothing more is checked, but every ticket is still used: a later stream's worker may
+            // be waiting for its turn.
+            if window == 0 || worker.cancelled {
+                budget.pass(stream)
+                if worker.cancelled { return }
+            } else if await !budget.acquire(stream, bytes: window) {
+                worker.cancelled = true
+                return
+            }
+            let found = verify(files, archive: archive, reader: &worker.reader, buffer: worker.buffer, options: options)
+            if window > 0 {
+                budget.release(window)
+                // The window this stream made goes with its budget.
+                if window - ExtractionLayout.decoderOverhead > StreamWorkers.keptWindow { worker.reader.releaseMemory() }
+            }
+            if let found { worker.failures += found } else { worker.cancelled = true }
+        } finish: { worker in
+            worker.cancelled ? nil : worker.failures
         }
-        guard let collected, !Task.isCancelled else { throw .cancelled }
+        var collected: [RarExtractionFailure] = []
+        for result in results {
+            // A worker that saw cancellation: the list would be partial.
+            guard let failures = result else { throw .cancelled }
+            collected += failures
+        }
+        if Task.isCancelled { throw .cancelled }
         return collected.sorted { $0.entry.index < $1.entry.index }
     }
 
     /// One stream: its files' failures, or `nil` if the task was cancelled (checked once per buffer).
     private static func verify(
-        _ files: [Int], archive: ArchiveStorage, reader: inout DataReader, buffer: RawStorage, options: RarExtractionOptions
+        _ files: ArraySlice<Int>, archive: ArchiveStorage, reader: inout DataReader, buffer: RawStorage, options: RarExtractionOptions
     ) -> [RarExtractionFailure]? {
         let catalog = archive.catalog
         var failures: [RarExtractionFailure] = []
@@ -415,7 +417,7 @@ enum RarVerifier {
                     checksum.update(buffer.bytes(0..<count))
                     options.afterBuffer?()
                 }
-                try checksum.check()
+                try checksum.check(overrun: reader.overrun)
             } catch {
                 fail(index, error)
                 // A checksum mismatch leaves the stream's window right; anything else ends the stream.
@@ -424,7 +426,7 @@ enum RarVerifier {
                 default: break
                 }
                 if !catalog.data(index).isStored {
-                    for later in files[(offset + 1)...] {
+                    for later in files.dropFirst(offset + 1) {
                         fail(later, error)
                     }
                     return failures
@@ -432,5 +434,31 @@ enum RarVerifier {
             }
         }
         return failures
+    }
+}
+
+/// Users and groups by name, for restoring RAR owners.
+package enum OwnerLookup {
+    /// A user's or group's ID by name (`getpwnam_r`, `getgrnam_r`), or `nil`: the name's bytes as stored (a C string:
+    /// one with a NUL in it names nothing).
+    package static func id(of name: [UInt8], isGroup: Bool) -> UInt32? {
+        guard !name.contains(0) else { return nil }
+        // The name as a C string: its bytes and a NUL.
+        var cName = name.map { CChar(bitPattern: $0) }
+        cName.append(0)
+        var buffer = [CChar](repeating: 0, count: 16384)
+        if isGroup {
+            var entry = unsafe group()
+            var result: UnsafeMutablePointer<group>?
+            // Unsafe: C calls with pointers to locals. Safe: `cName` is NUL-terminated; `entry`, `buffer` and `result`
+            // outlive the call, which writes only within `buffer.count`.
+            let found = unsafe getgrnam_r(cName, &entry, &buffer, buffer.count, &result)
+            return unsafe found == 0 && result != nil ? entry.gr_gid : nil
+        }
+        var entry = unsafe passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        // Unsafe and safe: as above.
+        let found = unsafe getpwnam_r(cName, &entry, &buffer, buffer.count, &result)
+        return unsafe found == 0 && result != nil ? entry.pw_uid : nil
     }
 }

@@ -28,6 +28,16 @@ enum Signature {
         case rar50
         /// `Rar!\x1A\x07` and 2–4: a format newer than RAR5 (unrar refuses it by name).
         case future(UInt8)
+
+        /// The version as ``RarError/unsupportedVersion(_:)`` names it: `nil` for RAR5, the one this reader reads.
+        var unsupported: RarFormatVersion? {
+            switch self {
+            case .rar14: .rar14
+            case .rar15: .rar15
+            case .rar50: nil
+            case let .future(version): .future(version)
+            }
+        }
     }
 
     /// unrar's `MAXSFXSIZE`: a signature must lie within the file's first 4 MiB.
@@ -80,72 +90,78 @@ enum Signature {
     }
 }
 
-/// Reads a header's fields within its bounds: every read past `end` throws.
-struct FieldReader: ~Escapable {
-    let bytes: RawSpan
-    var position: Int
-    var end: Int
+// MARK: Fields
 
-    @_lifetime(copy bytes)
-    init(_ bytes: RawSpan, from start: Int, to end: Int) {
-        self.bytes = bytes
-        position = start
-        self.end = end
-    }
-
-    var remaining: Int { end - position }
-
-    /// A vint: 7 bits a byte, low group first, at most 10 bytes.
+/// A header's fields on Bytes' cursor: each header is read from a section of its own (`readSection(byteCount:)`), so
+/// every read is bounded by the header's end, and one past it is a damaged header (``RarError/invalidHeader(_:)``: the
+/// header's CRC matched, so its fields are what was written). Positions in the volume are the section's start (`base`)
+/// plus the cursor's offset.
+extension GenericBytesReader where Mode == LittleEndianBytes {
+    /// A vint: LEB128 as unrar's `RawRead::GetV` reads it (a tenth byte's bits past the 64th dropped). One that runs
+    /// past the header's end, or past ten bytes, is a damaged header (unrar reads it as 0).
+    @inline(__always)
+    @_lifetime(self: copy self)
     mutating func vint() throws(RarError) -> UInt64 {
-        var value: UInt64 = 0
-        var shift: UInt64 = 0
-        while position < end, shift < 70 {
-            let byte = bytes.load(fromByteOffset: position, as: UInt8.self)
-            position += 1
-            value |= UInt64(byte & 0x7F) &<< shift
-            if byte & 0x80 == 0 { return value }
-            shift += 7
+        do throws(BytesError) {
+            return try read(.leb128(truncatingOverflow: true))
+        } catch {
+            throw .invalidHeader("header (a number runs past its end)")
         }
-        throw .invalidHeader("header (a number runs past its end)")
     }
 
     /// A vint that must fit an `Int` (a size, a count).
+    @inline(__always)
+    @_lifetime(self: copy self)
     mutating func size() throws(RarError) -> Int {
-        let value = try vint()
-        guard value <= UInt64(Int.max) else { throw .invalidHeader("header (a size past 2^63)") }
-        return Int(value)
+        guard let size = try Int(exactly: vint()) else { throw .invalidHeader("header (a size past 2^63)") }
+        return size
     }
 
-    mutating func byte() throws(RarError) -> UInt8 {
-        guard position < end else { throw .invalidHeader("header (a field runs past its end)") }
-        defer { position += 1 }
-        return bytes.load(fromByteOffset: position, as: UInt8.self)
+    /// A fixed-width little-endian field.
+    @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func field<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type) throws(RarError) -> I {
+        do throws(BytesError) {
+            return try read(I.self)
+        } catch {
+            throw HeaderParser.fieldError(error)
+        }
     }
 
-    mutating func uint32() throws(RarError) -> UInt32 {
-        guard end - position >= 4 else { throw .invalidHeader("header (a field runs past its end)") }
-        defer { position += 4 }
-        // Unsafe: an unaligned load of a trivial integer. Safe: the 4 bytes are within the span (checked above).
-        return UInt32(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromByteOffset: position, as: UInt32.self))
+    /// The next `count` bytes.
+    @inline(__always)
+    @_lifetime(copy self)
+    @_lifetime(self: copy self)
+    mutating func fieldBytes(_ count: Int) throws(RarError) -> RawSpan {
+        do throws(BytesError) {
+            return try read(byteCount: count)
+        } catch {
+            throw HeaderParser.fieldError(error)
+        }
     }
 
-    mutating func uint64() throws(RarError) -> UInt64 {
-        guard end - position >= 8 else { throw .invalidHeader("header (a field runs past its end)") }
-        defer { position += 8 }
-        // Unsafe: an unaligned load of a trivial integer. Safe: the 8 bytes are within the span (checked above).
-        return UInt64(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromByteOffset: position, as: UInt64.self))
+    /// The next `count` bytes as their range in the volume, the cursor's section starting at `base` there.
+    @inline(__always)
+    @_lifetime(self: copy self)
+    mutating func range(_ count: Int, base: Int) throws(RarError) -> Range<Int> {
+        let start = base + byteOffset
+        do throws(BytesError) {
+            try skip(byteCount: count)
+        } catch {
+            throw HeaderParser.fieldError(error)
+        }
+        return start..<(start + count)
     }
 
-    /// The next `count` bytes' range in `bytes`.
-    mutating func range(_ count: Int) throws(RarError) -> Range<Int> {
-        guard count >= 0, end - position >= count else { throw .invalidHeader("header (a field runs past its end)") }
-        defer { position += count }
-        return position..<(position + count)
-    }
-
-    mutating func array(_ count: Int) throws(RarError) -> [UInt8] {
-        let range = try range(count)
-        return [UInt8](copying: bytes.extracting(range))
+    /// The next `count` bytes, copied: a fixed-size field (a salt, an IV, a check value).
+    @_lifetime(self: copy self)
+    mutating func inlineBytes<let count: Int>(_: InlineArray<count, UInt8>.Type = InlineArray<count, UInt8>.self) throws(RarError) -> InlineArray<count, UInt8> {
+        let bytes = try fieldBytes(count)
+        var result = InlineArray<count, UInt8>(repeating: 0)
+        for index in 0..<count {
+            result[index] = bytes.load(fromByteOffset: index, as: UInt8.self)
+        }
+        return result
     }
 }
 
@@ -189,7 +205,7 @@ struct FileHeader {
     var encryption: EncryptionParameters?
     /// The BLAKE2sp hash's 32 bytes in the volume.
     var blake2sp: Range<Int>?
-    var times = RarTimes()
+    var times = EntryTimes()
     /// The file version (`FHEXTRA_VERSION`), when not 0.
     var version: UInt64?
     var redirection: Redirection?
@@ -198,13 +214,6 @@ struct FileHeader {
     var splitBefore: Bool { blockFlags & 0x08 != 0 }
     var splitAfter: Bool { blockFlags & 0x10 != 0 }
     var isDirectory: Bool { fileFlags & 0x01 != 0 }
-}
-
-/// A file's times, as stored: Unix seconds (with nanoseconds) or Windows' FILETIME, converted.
-struct RarTimes: Sendable, Hashable {
-    var modification: Timestamp?
-    var creation: Timestamp?
-    var access: Timestamp?
 }
 
 /// A redirection record: a link or a reference to another file.
@@ -227,12 +236,31 @@ struct Redirection: Sendable, Hashable {
     var kind: Kind? { Kind(rawValue: type) }
 }
 
-/// The Unix owner record: names and numeric IDs, each optional.
+/// An entry's Unix owner record (``RarEntry/owner``): a user's and a group's names and numeric IDs, each optional.
+///
+/// Names are kept as unrar keeps them: their bytes up to a NUL, at most 255 (`UnixOwnerName[256]`), which is what
+/// restoring owners looks up (`getpwnam_r`, `getgrnam_r`). A name stored longer is cut there, and the record's later
+/// fields are read from inside it, as unrar reads them. A record whose fields run past its header is ignored (unrar
+/// reads the missing bytes as zeros, and would restore a missing ID as 0: root).
 public struct RarOwner: Sendable, Hashable {
-    public var userName: String?
-    public var groupName: String?
-    public var userID: UInt32?
-    public var groupID: UInt32?
+    /// The user's name as stored: up to a NUL, at most 255 bytes (`nil`: none, or empty).
+    public let userNameBytes: [UInt8]?
+    /// The group's name as stored: up to a NUL, at most 255 bytes (`nil`: none, or empty).
+    public let groupNameBytes: [UInt8]?
+    /// The user's numeric ID, if stored.
+    public let userID: UInt32?
+    /// The group's numeric ID, if stored.
+    public let groupID: UInt32?
+
+    /// The user's name: its bytes as far as they're valid UTF-8 (as entry names are kept).
+    public var userName: String? { userNameBytes.map(Self.text) }
+    /// The group's name: its bytes as far as they're valid UTF-8.
+    public var groupName: String? { groupNameBytes.map(Self.text) }
+
+    private static func text(_ bytes: [UInt8]) -> String {
+        let span = bytes.span.bytes
+        return String(decoding: bytes[..<span.utf8ValidPrefixByteCount], as: UTF8.self)
+    }
 }
 
 /// What a volume's headers say about the volume (its file headers go to a ``HeaderVisitor`` as they're read).
@@ -297,20 +325,23 @@ enum HeaderParser {
     static let maximumHeaderSize = 0x20_0000
     /// unrar's `MAXPATHSIZE`: names and link targets are read up to this many bytes.
     static let maximumNameSize = 0x1_0000
+    /// unrar's `UnixOwnerName[256]`: an owner record's names are read up to this many bytes.
+    static let maximumOwnerNameSize = 255
+
+    /// A fixed-size field that doesn't fit its header: one running past the header's end. (A vint that does, or runs past
+    /// ten bytes, is "a number runs past its end".)
+    static func fieldError(_: BytesError) -> RarError {
+        .invalidHeader("header (a field runs past its end)")
+    }
 
     /// The format of the archive in `bytes` and where it starts.
     static func signature(_ bytes: RawSpan) throws(RarError) -> Int {
         guard let (format, offset) = Signature.find(bytes) else { throw .notARarArchive }
-        switch format {
-        case .rar50:
-            // The eighth byte must be 0: unrar refuses the file otherwise.
-            guard offset + Signature.rar5Size <= bytes.byteCount else { throw .truncated("the signature") }
-            guard bytes.load(fromByteOffset: offset + 7, as: UInt8.self) == 0 else { throw .notARarArchive }
-            return offset
-        case .rar15: throw .unsupportedVersion("RAR 1.5–4.x")
-        case .rar14: throw .unsupportedVersion("RAR 1.4")
-        case let .future(version): throw .unsupportedVersion("a RAR format newer than 5 (signature version \(version))")
-        }
+        if let unsupported = format.unsupported { throw .unsupportedVersion(unsupported) }
+        // The eighth byte must be 0: unrar refuses the file otherwise.
+        guard offset + Signature.rar5Size <= bytes.byteCount else { throw .truncated("the signature") }
+        guard bytes.load(fromByteOffset: offset + 7, as: UInt8.self) == 0 else { throw .notARarArchive }
+        return offset
     }
 
     /// Every header of one volume, up to its end-of-archive header (or the file's end), checked: CRCs, sizes within
@@ -322,68 +353,86 @@ enum HeaderParser {
 
     /// Every header of one volume, as ``volume(_:index:)`` reads them, each file and service header given to `visitor`
     /// in order.
+    ///
+    /// The volume is read with one cursor, each header with a section of its own: the volume ending inside a header
+    /// or its data is ``RarError/truncated(_:)``; a field running past its header's end is
+    /// ``RarError/invalidHeader(_:)``.
     static func volume<Visitor: HeaderVisitor>(_ bytes: RawSpan, index: Int, into visitor: inout Visitor) throws(RarError) -> VolumeHeaders {
         var headers = VolumeHeaders()
         let start = try signature(bytes)
         headers.start = start
-        let count = bytes.byteCount
-        var position = start + Signature.rar5Size
+        var reader = LittleEndianBytesReader(bytes)
+        do throws(BytesError) {
+            // Within the volume: `signature` checked it holds the signature.
+            try reader.skip(byteCount: start + Signature.rar5Size)
+        } catch {
+            throw .truncated("the signature")
+        }
         var sawMain = false
-        while position < count {
+        while !reader.isAtEnd {
+            let position = reader.byteOffset
             // The CRC and at least 3 bytes: the smallest header is 7 bytes. Fewer left is the file's end without an
             // end-of-archive header (some writers stop there).
-            guard count - position >= 7 else {
+            guard reader.remainingByteCount >= 7 else {
                 if sawMain { break }
                 throw .truncated("the main header")
             }
-            // Unsafe: an unaligned load of a trivial integer. Safe: at least 7 bytes are left (checked above).
-            let headerCRC = UInt32(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromByteOffset: position, as: UInt32.self))
-            // The header's size: a vint of 1–3 bytes.
-            var sizeBytes = 0
-            var size = 0
-            while sizeBytes < 3 {
-                let byte = bytes.load(fromByteOffset: position + 4 + sizeBytes, as: UInt8.self)
-                size |= Int(byte & 0x7F) << (7 * sizeBytes)
-                sizeBytes += 1
-                if byte & 0x80 == 0 { break }
-                if sizeBytes == 3 { throw .invalidHeader("header at offset \(position) (its size)") }
+            // The CRC, and the header's size: a vint of 1–3 bytes (within the 7 bytes there are: only a third byte that
+            // continues fails).
+            let headerCRC: UInt32
+            let size: Int
+            do throws(BytesError) {
+                headerCRC = try reader.read(UInt32.self)
+                size = try Int(truncatingIfNeeded: reader.read(.leb128(maxByteCount: 3)))
+            } catch {
+                throw .invalidHeader("header at offset \(position) (its size)")
             }
             guard size > 0 else { throw .invalidHeader("header at offset \(position) (its size)") }
-            let headerSize = 4 + sizeBytes + size
-            guard headerSize <= count - position else { throw .truncated("the header at offset \(position)") }
-            let headerEnd = position + headerSize
+            // The header's fields start here: positions in the volume are `base` plus the section's offset.
+            let base = reader.byteOffset
+            let headerSize = base - position + size
+            var header: LittleEndianBytesReader
+            do throws(BytesError) {
+                header = try reader.readSection(byteCount: size)
+            } catch {
+                throw .truncated("the header at offset \(position)")
+            }
+            let headerEnd = base + size
+            // The CRC precedes what it covers (the size and the header), so it's checked here rather than read past.
             guard CRC32.checksum(bytes.extracting((position + 4)..<headerEnd)) == headerCRC else {
                 throw .invalidHeader("header at offset \(position) (its CRC doesn't match)")
             }
-            var reader = FieldReader(bytes, from: position + 4 + sizeBytes, to: headerEnd)
-            let type = try reader.vint()
-            let blockFlags = try reader.vint()
+            let type = try header.vint()
+            let blockFlags = try header.vint()
             var extraSize = 0
             if blockFlags & 0x01 != 0 {
-                extraSize = try reader.size()
+                extraSize = try header.size()
                 // unrar: an extra area as large as the header is broken.
                 guard extraSize < headerSize else { throw .invalidHeader("header at offset \(position) (its extra area's size)") }
             }
             var dataSize = 0
-            if blockFlags & 0x02 != 0 { dataSize = try reader.size() }
-            let (next, overflow) = headerEnd.addingReportingOverflow(dataSize)
-            guard !overflow, next <= count else { throw .truncated("the data at offset \(headerEnd)") }
+            if blockFlags & 0x02 != 0 { dataSize = try header.size() }
+            do throws(BytesError) {
+                try reader.skip(byteCount: dataSize)
+            } catch {
+                throw .truncated("the data at offset \(headerEnd)")
+            }
             let extra = (headerEnd - extraSize)..<headerEnd
 
             switch type {
             case HeaderType.main:
                 guard !sawMain else { throw .invalidHeader("archive (a second main header)") }
-                headers.main = try main(&reader, extra: extra)
+                headers.main = try main(&header)
                 sawMain = true
             case HeaderType.encryption:
                 guard !sawMain else { throw .invalidHeader("archive (an encryption header after the main header)") }
-                headers.headerEncryption = try HeaderEncryption(parameters: encryption(&reader, isHeader: true))
+                headers.headerEncryption = try HeaderEncryption(parameters: encryption(&header, isHeader: true))
                 // Everything after it is encrypted: nothing more can be read without the key.
                 return headers
             case HeaderType.file, HeaderType.service:
                 guard sawMain else { throw .invalidHeader("archive (a file header before the main header)") }
-                var file = try fileHeader(&reader, extra: extra, isService: type == HeaderType.service, blockFlags: blockFlags)
-                file.data = headerEnd..<next
+                var file = try fileHeader(&header, base: base, in: bytes, extra: extra, isService: type == HeaderType.service, blockFlags: blockFlags)
+                file.data = headerEnd..<(headerEnd + dataSize)
                 file.volume = index
                 headers.note(file)
                 try visitor.visit(file)
@@ -391,20 +440,19 @@ enum HeaderParser {
                 guard sawMain else { throw .invalidHeader("archive (an end header before the main header)") }
                 headers.hasEnd = true
                 // Its flags may be missing (unrar reads a field past a header's end as 0).
-                let flags = reader.remaining > 0 ? try reader.vint() : 0
+                let flags = header.isAtEnd ? 0 : try header.vint()
                 headers.nextVolume = flags & 0x01 != 0
                 return headers
             default:
                 // Unknown headers are skipped (unrar reads past them too).
                 break
             }
-            position = next
         }
         guard sawMain else { throw .truncated("the main header") }
         return headers
     }
 
-    private static func main(_ reader: inout FieldReader, extra: Range<Int>) throws(RarError) -> MainHeader {
+    private static func main(_ reader: inout LittleEndianBytesReader) throws(RarError) -> MainHeader {
         let flags = try reader.vint()
         var header = MainHeader()
         header.isVolume = flags & 0x01 != 0
@@ -423,49 +471,47 @@ enum HeaderParser {
     }
 
     /// An encryption record (a file's) or the archive encryption header's fields.
-    static func encryption(_ reader: inout FieldReader, isHeader: Bool) throws(RarError) -> EncryptionParameters {
+    static func encryption(_ reader: inout LittleEndianBytesReader, isHeader: Bool) throws(RarError) -> EncryptionParameters {
         let version = try reader.vint()
         let flags = try reader.vint()
-        let rounds = try reader.byte()
-        var parameters = EncryptionParameters(version: version, rounds: rounds, isHeader: isHeader)
-        guard version == 0, rounds <= EncryptionParameters.maximumRoundsLog2 else {
+        let roundsLog2 = try reader.field(UInt8.self)
+        var parameters = EncryptionParameters(version: version, roundsLog2: roundsLog2, isHeader: isHeader)
+        guard version == 0, roundsLog2 <= EncryptionParameters.maximumRoundsLog2 else {
             // A version or a KDF count unrar doesn't know: still encrypted, never decryptable.
             parameters.isKnown = false
             return parameters
         }
-        parameters.salt = try reader.array(16)
-        if !isHeader { parameters.initializationVector = try reader.array(16) }
+        parameters.salt = try reader.inlineBytes()
+        if !isHeader { parameters.initializationVector = try reader.inlineBytes() }
         parameters.macsChecksums = !isHeader && flags & 0x02 != 0
         if flags & 0x01 != 0 {
-            let check = try reader.array(8)
-            let checksum = try reader.array(4)
+            let check: InlineArray<8, UInt8> = try reader.inlineBytes()
+            let checksum = try reader.fieldBytes(4)
             // The check value is trusted only when its SHA-256's first 4 bytes match (unrar: a damaged check value
             // that the header CRC missed would refuse a right password); RAR 5.21 and earlier wrote zeros in service
-            // headers.
+            // headers. (Public data: no constant-time compare.)
             let digest = SHA256.hash(check.span.bytes)
-            var matches = true
-            for index in 0..<4 where digest[index] != checksum[index] {
-                matches = false
-            }
-            if matches, !check.allSatisfy({ $0 == 0 }) || isHeader { parameters.passwordCheck = check }
+            let matches = digest.span.bytes.extracting(0..<4).bytesEqual(checksum)
+            let isZero = check.indices.allSatisfy { check[$0] == 0 }
+            if matches, !isZero || isHeader { parameters.passwordCheck = check }
         }
         return parameters
     }
 
     private static func fileHeader(
-        _ reader: inout FieldReader, extra: Range<Int>, isService: Bool, blockFlags: UInt64
+        _ reader: inout LittleEndianBytesReader, base: Int, in bytes: RawSpan, extra: Range<Int>, isService: Bool, blockFlags: UInt64
     ) throws(RarError) -> FileHeader {
         let fileFlags = try reader.vint()
         let unpacked = try reader.vint()
         let attributes = try reader.vint()
-        var times = RarTimes()
-        if fileFlags & 0x02 != 0 { times.modification = try Timestamp(seconds: Int64(reader.uint32())) }
-        let crc: UInt32? = fileFlags & 0x04 != 0 ? try reader.uint32() : nil
+        var times = EntryTimes()
+        if fileFlags & 0x02 != 0 { times.modification = try Timestamp(seconds: Int64(reader.field(UInt32.self))) }
+        let crc: UInt32? = fileFlags & 0x04 != 0 ? try reader.field(UInt32.self) : nil
         let compression = try reader.vint()
         let hostOS = try reader.vint()
         let nameSize = try reader.size()
         // unrar reads at most `MAXPATHSIZE` bytes of a name.
-        let name = try reader.range(min(nameSize, min(reader.remaining, maximumNameSize)))
+        let name = try reader.range(min(nameSize, reader.remainingByteCount, maximumNameSize), base: base)
         var header = FileHeader(
             isService: isService, blockFlags: blockFlags, fileFlags: fileFlags, unpackedSize: fileFlags & 0x08 != 0 ? nil : unpacked,
             attributes: attributes, crc: crc, compression: compression, hostOS: hostOS, name: name, data: 0..<0, volume: 0
@@ -473,8 +519,8 @@ enum HeaderParser {
         header.times = times
         // The extra area, read from its start (unrar skips any fields before it, and ignores an area that overlaps
         // them).
-        if !extra.isEmpty, extra.lowerBound >= reader.position {
-            readExtras(reader.bytes, extra, into: &header)
+        if !extra.isEmpty, extra.lowerBound >= base + reader.byteOffset {
+            readExtras(bytes, extra, into: &header)
         }
         return header
     }
@@ -482,21 +528,21 @@ enum HeaderParser {
     /// The extra records (unrar's `ProcessExtra50`): a record that runs past its own size is ignored, as is anything
     /// after a record whose size doesn't fit.
     private static func readExtras(_ bytes: RawSpan, _ area: Range<Int>, into header: inout FileHeader) {
-        var outer = FieldReader(bytes, from: area.lowerBound, to: area.upperBound)
-        while outer.remaining >= 2 {
-            guard let size = try? outer.size(), size > 0, size <= outer.remaining else { return }
-            let next = outer.position + size
+        var outer = LittleEndianBytesReader(bytes.extracting(area))
+        while outer.remainingByteCount >= 2 {
+            guard let size = try? outer.size(), size > 0, size <= outer.remainingByteCount else { return }
             // A record's fields are read up to the header's end, not the record's, as unrar reads them (a hash record too
             // small for its hash takes the next record's bytes); the next record starts where its size says.
-            var record = FieldReader(bytes, from: outer.position, to: area.upperBound)
-            outer.position = next
-            guard let type = try? record.vint() else { return }
+            let start = area.lowerBound + outer.byteOffset
+            var record = LittleEndianBytesReader(bytes.extracting(start..<area.upperBound))
+            // Within the area: `size` is at most what's left.
+            guard (try? outer.skip(byteCount: size)) != nil, let type = try? record.vint() else { return }
             do throws(RarError) {
                 switch type {
                 case 0x01:
                     header.encryption = try encryption(&record, isHeader: false)
                 case 0x02:
-                    if try record.vint() == 0 { header.blake2sp = try record.range(32) }
+                    if try record.vint() == 0 { header.blake2sp = try record.range(32, base: start) }
                 case 0x03:
                     // unrar reads times only from a record of at least 5 bytes.
                     guard size >= 5 else { break }
@@ -512,7 +558,7 @@ enum HeaderParser {
                     // As unrar reads it: a record with an empty (or too long) target is ignored; one of type 0
                     // (`FSREDIR_NONE`) makes the entry a plain file again.
                     if length > 0, length < maximumNameSize {
-                        header.redirection = kind == 0 ? nil : try Redirection(type: kind, target: record.range(length), isDirectory: flags & 0x01 != 0)
+                        header.redirection = kind == 0 ? nil : try Redirection(type: kind, target: record.range(length, base: start), isDirectory: flags & 0x01 != 0)
                     }
                 case 0x06:
                     header.owner = try owner(&record)
@@ -528,20 +574,20 @@ enum HeaderParser {
     }
 
     /// The high-precision times record: Unix seconds (with nanoseconds when flagged) or Windows FILETIMEs.
-    private static func readTimes(_ record: inout FieldReader, into times: inout RarTimes) throws(RarError) {
+    private static func readTimes(_ record: inout LittleEndianBytesReader, into times: inout EntryTimes) throws(RarError) {
         let flags = try record.vint()
         let unix = flags & 0x01 != 0
-        func read(_ record: inout FieldReader) throws(RarError) -> Timestamp {
-            try unix ? Timestamp(seconds: Int64(record.uint32())) : windowsTime(record.uint64())
+        func read(_ record: inout LittleEndianBytesReader) throws(RarError) -> Timestamp {
+            try unix ? Timestamp(seconds: Int64(record.field(UInt32.self))) : Timestamp(windowsFileTime: record.field(UInt64.self))
         }
         var modification = flags & 0x02 != 0 ? try read(&record) : nil
         var creation = flags & 0x04 != 0 ? try read(&record) : nil
         var access = flags & 0x08 != 0 ? try read(&record) : nil
         if unix, flags & 0x10 != 0 {
             // Nanoseconds for each time present, the top 2 bits reserved; values past a second are ignored.
-            func adjust(_ time: inout Timestamp?, _ record: inout FieldReader) throws(RarError) {
+            func adjust(_ time: inout Timestamp?, _ record: inout LittleEndianBytesReader) throws(RarError) {
                 guard let value = time else { return }
-                let nanoseconds = try record.uint32() & 0x3FFF_FFFF
+                let nanoseconds = try record.field(UInt32.self) & 0x3FFF_FFFF
                 if nanoseconds < 1_000_000_000 { time = Timestamp(seconds: value.seconds, nanoseconds: nanoseconds) }
             }
             try adjust(&modification, &record)
@@ -553,27 +599,24 @@ enum HeaderParser {
         if let access { times.access = access }
     }
 
-    /// A Windows FILETIME (100 ns since 1601, unsigned) as a Unix time. Every value converts exactly: the arithmetic is
-    /// unsigned on either side of the Unix epoch, and the seconds (at most 2^64 / 10^7) fit an `Int64`.
-    static func windowsTime(_ value: UInt64) -> Timestamp {
-        let epoch: UInt64 = 116_444_736_000_000_000
-        if value >= epoch {
-            let ticks = value - epoch
-            return Timestamp(seconds: Int64(ticks / 10_000_000), nanoseconds: UInt32(ticks % 10_000_000) * 100)
-        }
-        // Before 1970: the seconds rounded down, the nanoseconds what's left above them.
-        let ticks = epoch - value
-        let seconds = (ticks + 9_999_999) / 10_000_000
-        return Timestamp(seconds: -Int64(seconds), nanoseconds: UInt32(seconds * 10_000_000 - ticks) * 100)
+    /// The Unix owner record (unrar's `FHEXTRA_UOWNER`): flags, then the names (a vint length and bytes) and the IDs
+    /// (vints) the flags say are there.
+    private static func owner(_ record: inout LittleEndianBytesReader) throws(RarError) -> RarOwner {
+        let flags = try record.vint()
+        let user = flags & 0x01 != 0 ? try ownerName(&record) : nil
+        let group = flags & 0x02 != 0 ? try ownerName(&record) : nil
+        let userID = flags & 0x04 != 0 ? try UInt32(truncatingIfNeeded: record.vint()) : nil
+        let groupID = flags & 0x08 != 0 ? try UInt32(truncatingIfNeeded: record.vint()) : nil
+        return RarOwner(userNameBytes: user, groupNameBytes: group, userID: userID, groupID: groupID)
     }
 
-    private static func owner(_ record: inout FieldReader) throws(RarError) -> RarOwner {
-        let flags = try record.vint()
-        var owner = RarOwner()
-        if flags & 0x01 != 0 { owner.userName = try String(decoding: record.array(record.size()), as: UTF8.self) }
-        if flags & 0x02 != 0 { owner.groupName = try String(decoding: record.array(record.size()), as: UTF8.self) }
-        if flags & 0x04 != 0 { owner.userID = try UInt32(truncatingIfNeeded: record.vint()) }
-        if flags & 0x08 != 0 { owner.groupID = try UInt32(truncatingIfNeeded: record.vint()) }
-        return owner
+    /// An owner record's name as unrar reads it: at most ``maximumOwnerNameSize`` of its stated bytes are read (a longer
+    /// one's rest is read as the record's next fields), and it's a C string: up to a NUL. Empty: `nil`, as unrar treats
+    /// it (no name to look up).
+    private static func ownerName(_ record: inout LittleEndianBytesReader) throws(RarError) -> [UInt8]? {
+        let length = try record.vint()
+        let bytes = try record.fieldBytes(Int(min(length, UInt64(maximumOwnerNameSize))))
+        let end = bytes.firstByteOffset { $0.matching(0) } ?? bytes.byteCount
+        return end == 0 ? nil : [UInt8](copying: bytes.extracting(0..<end))
     }
 }

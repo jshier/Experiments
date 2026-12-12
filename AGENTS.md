@@ -28,10 +28,10 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `Native7z` | 7z extraction (every coder 7-Zip writes, AES), folders in parallel through Disk | `RESULTS.md` |
 | `NativeRar` | RAR5 extraction (multi-volume sets, solid streams, links and file copies) on BytesCompression's `RAR5Decoder`, streams in parallel through Disk; references unrar and 7-Zip in `TestData/rar-references` | `RESULTS.md` |
 | `NativeMacEncodings` | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble decoded through Disk | `RESULTS.md` |
-| `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `nunarchive` | — |
+| `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `unwrap` (its command in the `UnwrapCommand` library, which the app embeds) | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `PLAN.md`, `WRITEUP.md` |
-| `Nunarchiver` | macOS app (TCA26, Xcode project) replacing Archive Utility; build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Nunarchiver/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `bench`, `icons`; notarizing uploads to Apple: the user's call) | `RESULTS.md` |
+| `Unwrap` | macOS app (TCA26, Xcode project; Nunarchiver until 1.1) replacing Archive Utility, embedding the `unwrap` tool (`Contents/Helpers/unwrap`, installed from Settings); build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Unwrap/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `publish`, `bench`, `icons`; notarizing uploads to Apple and publishing makes a public GitHub release on jshier/Unwrap and pushes the casks in jshier/homebrew-tap (`~/Code/Unwrap`, `~/Code/homebrew-tap`): both the user's call; `bench` and any launch of the app pass `--args -RevealsExpandedItems NO`, else a Finder window per archive) | `RESULTS.md` |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md`, `COMPARISON.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
 | `SwiftWASMFetch` | The web Fetch API from Swift compiled to WebAssembly (JavaScriptKit); open-source toolchain `swift-6.4.3` plus its wasm Swift SDK (Xcode's can't target wasm); `./run` packages it and drives it under Node against the local Firewalk server | `README.md` |
@@ -82,7 +82,7 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   review-and-fix cycle the user asks for runs until a review comes back clean or the user ends it. (Reviews have found
   defects every test passed.)
 - **SwiftFormat**: `swiftformat .` from the root (options and their reasons in `.swiftformat`) at the end of every
-  change set, after tests pass; then only `swift build --build-tests` per package (and Nunarchiver's `mise run
+  change set, after tests pass; then only `swift build --build-tests` per package (and Unwrap's `mise run
   build`), no warnings. Never while another agent edits the tree. Agents format the files they changed before reporting. Known
   traps: `redundantParens` turns `!(unsafe f())` into unparseable `!unsafe f()` (write `unsafe !f()`); `redundantSelf`
   can drop a TCA26 `@FeatureEnvironment` `self.` (`// swiftformat:disable:next redundantSelf`). Bug reports:
@@ -155,19 +155,19 @@ One line each; the reference is `Tools/README.md`.
 | `loops FILE\|--target PKG TARGET PATTERN [--require OPS] [--forbid OPS]` | Natural and irreducible loops of matching functions with a verdict (`vector128`, `scalar`, `+lane-moves`, `+calls`); an assertion with `--require`/`--forbid`. PATTERN is a regex on demangled names without parameter types: anchor it (`…:\)`) |
 | `remarks` | Swift's own LLVM optimization remarks (vectorized or why not; `--passes sil-inliner`, `inline`, …) |
 | `swiftc-target PKG TARGET -- ARGS` | A target's exact `swiftc` command plus yours: SIL, IR, assembly with real flags |
-| `calls FILE\|--target … PATTERN [--callee REGEX] [--sum] [--branches]` | Static call sites per caller and callee; exit 1 when nothing matches (that's the answer to "no `swift_retain`"); `--branches`: conditional branches and their direction, constant-time code's review list |
+| `calls FILE\|--target … PATTERN [--callee REGEX] [--sum] [--branches \| --loads]` | Static call sites per caller and callee; exit 1 when nothing matches (that's the answer to "no `swift_retain`"); `--branches`: conditional branches and their direction, constant-time code's review list; `--loads`: loads whose address could depend on data (`table indexed`: a lookup table, the cache-timing leak counts can't see; gate with `--callee 'table indexed'`) |
 | `ct-check --variant V… -- PROGRAM ARGS` | Constant time by counts: a program's retired instructions per secret (`{}` in ARGS), minimum of repeats, against the noise; Bytes' `CryptoTiming` is the driver |
 | `sil-trace` | SIL instructions matching MATCH after every pass that changed them |
 | `mca` | llvm-mca on the loop `loops` finds; a lower bound (Apple models derive from Cyclone) |
 | `bn` | Binary Ninja's MCP server from the shell; `loop-il` prints loops' IL |
 | `counters` | CPU Counters: bottlenecks, `simd_fp_unit_instructions` (run-time proof of vectorization); some modes record nothing on the M1 Max |
-| `profile` | Time Profiler symbolicated from a dSYM, inlined frames included |
+| `profile [--top-functions] [--calltree PCT] [--source RE] [--hangs]` | Time Profiler symbolicated from a dSYM, inlined frames included; xctrace 27.3 views: inclusive time, the call tree, cost-annotated source or disassembly (`--source-mode disassembly`), an app's hangs with `xctrace triage` |
 | `sample-top` | macOS `sample`, self samples per thread; attaches to a running process |
 | `runtime-count` | LLDB breakpoints that count (`swift_task_switch`, `swift_allocObject`, `malloc`); `--who SYM=REG`; perturbs timing |
-| `allocations [--history]` | Instruments' Allocations, live callers; `--history` for freed ones (malloc stack logging) |
-| `tasks` | Swift Concurrency template: real hops per task (moves, not executor checks: pair with `runtime-count`) |
+| `allocations [--history] [--live-only]` | Instruments' Allocations, live callers; `--history` for freed ones (malloc stack logging); `--live-only` records no freed events (long runs) |
+| `tasks [--forest]` | Swift Concurrency template: real hops per task (moves, not executor checks: pair with `runtime-count`); `--forest`: the structured-task tree |
 | `compare-runs [--rounds N] NAME=COMMAND…` | Whole programs interleaved under `time -l`: wall, CPU, instructions, cycles, peak memory per process; a driver against reference tools (`7zz`, `unrar`) |
-| `syscalls [--threads] [--callers N] [--call RE] -- PROGRAM` | System Trace (no sudo): every syscall by name with count, time, errors, per thread and by caller; the breakdown behind package-benchmark's `.syscalls` count |
+| `syscalls [--summary] [--threads] [--callers N] [--call RE] -- PROGRAM` | System Trace (no sudo): every syscall by name with count, time, errors, per thread and by caller; the breakdown behind package-benchmark's `.syscalls` count; `--summary` reads xctrace's own summary (min/avg/max, faster on big recordings, no callers) |
 | `bench-table PKG BASELINE…` | Baselines side by side, units normalized, 3–4 significant digits |
 | `slim-baselines` | Shrinks saved baselines ~9x without changing what they report; run after every `baseline update` |
 | `debuggable PROGRAM` | Prints a `get-task-allow`-signed copy |
@@ -187,8 +187,10 @@ which expire); a package names its entry in `.swift-toolchain` (SocketStream: `p
 
 - swiftly is installed without shell integration: use it only to install and remove (`Tools/toolchain install NAME`),
   never `swiftly use` or `swiftly run`. PR builds are ~3 GB: ask first.
-- `Tools/toolchain list` shows entries, users, unregistered toolchains, and broken links. Remove toolchains your work
-  installed once unused; ask before removing others.
+- `Tools/toolchain list` shows entries, users, unregistered toolchains, and broken links. The rolling `main` and
+  `release-6.5` entries stay at the latest snapshot (`swiftly list-available main-snapshot`, `6.5.x-snapshot`: update
+  the entry's spec, `install`, then `swiftly uninstall` the old one), except while bisecting; older toolchains are
+  deleted unless a package pins them or the registry notes why they stay.
 - Use: `eval "$(Tools/toolchain SocketStream env)"`, `Tools/toolchain SocketStream -- swift run …`, `Tools/toolchain
   SocketStream test`, `Tools/toolchain pr-91981 -- Tools/loops …`. Code needing the toolchain's runtime embeds
   `DYLD_LIBRARY_PATH` computed in Package.swift (see SocketStream's).
@@ -209,6 +211,12 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
 - **Hidden allocations**: a `var` pointer assigned in branches and borrowed by a span is heap-boxed (use `let`s set on
   every path); `do { } catch` around typed throws boxes (write `do throws(E)`); nested functions capturing state are
   boxed. Check new hot code with `Tools/calls … --callee swift_allocObject`.
+- **Allocations per item** (`LESSONS.md`, "Mallocs and system calls toward zero"): `Array` never reallocs, so reserve
+  once from a known count or grow ×2, never an exact `reserveCapacity(count + n)` in a loop; `withUnsafeTemporaryAllocation`
+  is on the stack only up to 1,024 bytes, an `InlineArray` only in a synchronous frame; work handed between threads
+  carries no closure per item (values in a reused node); names stay bytes (ranges into the input) until shown; group by
+  counting sort, not an array per group; walkers and decoders reuse buffers the caller or the walker owns; workers are
+  sized by the work, not `min(workers, count)`.
 - **Typed throws**: annotate closures' error type (`{ (x) throws(BytesError) in … }`), and never pass a `throws(E)`
   closure to an untyped `rethrows` API (wrong error, silently; swiftlang/swift#90291): use Bytes' span helpers. A
   `throws(E)` protocol requirement isn't devirtualized, even on a concrete type: hot requirements return their
@@ -234,6 +242,54 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   volume inflates kernel-heavy rows (`Tools/disk-space`); benchmark output goes in a `*.noindex` directory.
 - Swift's `&>>` binds tighter than `&*`: parenthesize. Foundation's file APIs decompose names; compare paths by `utf8`.
 
+## Shared designs
+
+Every codec and archive format has the same shape, so the archive layer, the CLIs, and Unwrap take a new one
+without special cases. Plans: `Writeups/Decompressor-Design-Plan-2026-12-10.md`, `Archive-Shared-Plan-2026-12-10.md`
+(their "Decisions after review" sections).
+
+- **Decoders share one shape**: limits at `init` (`maximumWindowSize`/`maximumDictionarySize`; a negative one is a
+  `precondition`; exceeding one throws `.limitExceeded` before allocating); per-stream parameters in `reset(…)`, whose
+  `reset()` repeats the last and allocates nothing; `decompress(_:into:) -> TransformProgress` (never a byte count
+  returned as `Int`) and `ByteTransform` + `ResettableByteTransform`. A call given input or room makes progress unless
+  it returns `.needsInput` with fewer than `maximumUnitByteCount` bytes unconsumed (drivers keep no stall counters).
+  The input's end comes as `.finish` (then `.finished`, `.needsOutput`, or `.insufficientData`, never `.needsInput`);
+  formats that end themselves (RAR5, raw LZMA2) return `.finished` without it. A size the container states is exact:
+  past it `.mismatch`, never `.limitExceeded`; a size hint only sizes memory. Where a decoder has `releaseMemory()`,
+  decoding throws `.invalidValue` until the next reset with parameters. Decoders owning memory are `~Copyable` and
+  `@unchecked Sendable`. `BytesError` cases as their docs define them, `- Throws:` on every public call, public
+  decoders in the DocC catalog. Containers reach decoders through `Decompressor`/`DecompressionFormat` and
+  `ContainerFormats.swift`'s mappings, never a decoder's internals. Entry-point changes are checked by instruction
+  counts; hot loops don't change for the shape.
+- **Extractors share one shape**: options embed `disk: ExtractionSettings` (writers, progress, duplicates,
+  `stopsOnFirstFailure`, timings) rather than copying its fields; the driver sets `fileSystemWidth =
+  min(disk.fileSystemWidth, writers)` and runs through Disk's `Extraction.run(…mappingDisk:)`, with failures made the
+  format's by `EntryError.flattened(_:)` and totals from `ExpectedWork`. Progress is Disk's `ExtractionProgress`
+  (polled atomic counters), never Foundation's `Progress`. Format-specific options sit beside `disk`, not in it.
+  NativeArchives reaches each format through its `package` `ArchiveReading` adapter (one `*Reading.swift` per
+  format; `Archive.reading` is the only switch over `Archive.Reader`), whose `ArchiveOptions.disk` wins over the
+  format's own; summaries come from `ArchiveSummary.init(report:failures:)`. A new format adds an adapter and a
+  `Reader` case, and then the CLIs and Unwrap need nothing of their own.
+- **Shared primitives, not copies**: worker loops are BytesAsync's `forEachClaimed` (it keeps claiming after
+  cancellation, which is what wakes waiting writers), buffers `AsyncSegmentBufferPool`, decoder memory
+  `AsyncOrderedByteBudget`/`AsyncByteBudget` (every early return passes its ticket), planning beside the workers
+  `withBackgroundWork`, per-writer state Disk's `WriterLocal`, read-ahead `MappedFile.ReadAhead` (adopted only where
+  it wins cold), test lifetimes `DiskTesting`'s `.diskLifetimes`. Headers parse on Bytes' cursors and
+  `IntegerEncoding`s; errors map with `rethrowing(as:)` (closure form: a method reference captures a stale `self`);
+  Windows FILETIMEs with `Timestamp(windowsFileTime:)`; test builders with `append(_:as:)`. Slack-refilled bit reading
+  is Bytes' `BitRegister<MostSignificantFirst|LeastSignificantFirst>`, canonical Huffman codes with lenient lengths
+  `HuffmanTable.CanonicalCode` (`.firstPlace` or `.invalid` for codes past the used symbols, as the reference tool
+  does); keys and checksums BytesCrypto's (BLAKE2 keyed, `AES.CBCDecryptor`, `PBKDF2.Chain`). A second copy of any of
+  these is a review finding; a new primitive goes where its second user can reach it.
+- **Same answers across formats**: verification throws `.cancelled` when cancelled before every item was checked
+  (never partial results that look clean); results, failures, and skipped entries are structs, not tuples; an
+  unsupported method's error carries the method first, then the entry's name; an unsupported version is typed, and
+  the archive layer reports it as unsupported, not damaged; `limitExceeded` reads "needs more memory to decompress than
+  allowed", never "corrupt"; names and owners stay raw bytes until shown. Give exactly what a checksum covers: a reader
+  never vouches for bytes it doesn't hand back (`NativeRar/RESULTS.md`, "Overrun").
+- **Regexes**: avoid them in libraries (byte scans are cheaper and exact); where one is needed, build it once in a
+  `static let`, since Swift doesn't cache compiled regexes.
+
 ## Tests
 
 - **Two sets**: `swift test` (debug) is the fast set; `BULK_TESTS=1 swift test -c release` adds the bulk sweeps
@@ -252,6 +308,18 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   `DiskTestSupport` (`readTree` with `readdir`, `TreeParts`, xattrs/ACLs/`decmpfs`; `com.apple.provenance` ignored by
   default).
 - Every suite that touches Disk carries `.diskLifetimes`: close what a test opens at the end of its use.
+- **Tests run as fast as they can, with no real-time delays**: no sleeps, wall-clock deadlines, or "wait a bit and
+  check" in the regular sets. Wait on the signals the code gives (hooks, gates, continuations), or inject a clock and
+  advance it; where a wait has no signal, add a `package` hook (Disk's `onJobWait`, the block decoders' `observer`), and
+  make test-side waits honour cancellation. A test that truly needs real time is opt-in (its own trait or environment flag, like `.bulk`) and not part
+  of `swift test`. Time limits are hang detectors only (a generous `.ownThreads(timeLimit:)` on async tests of
+  concurrent code; `.timeLimit` is fine on synchronous bodies).
+- **Time-limited tests that suspend run on threads of their own**: new async tests of concurrent code, and any
+  `.timeLimit` test that fails only in a full run, take `.ownThreads(timeLimit:)` (BytesTesting), and
+  `Task(executorPreference: OwnThreads.executor)` for unstructured tasks. A full run's synchronous tests fill the
+  cooperative pool for minutes, and `.timeLimit` and wall-clock watchdogs count a suspended test's wait behind them (a
+  synchronous body keeps its thread). `OwnThreads.sleep(for:)` exists for opt-in timed tests, not the regular sets
+  (`LESSONS.md`, 2026-12-11).
 - **No `.serialized`, no global actors, no process-wide state** in tests (umask, working directory, environment):
   per-test temporary directories, port 0, immutable `static let` fixtures.
 - In debug, helpers can cost more than the code tested: decode into uninitialized room, build fixtures once.
@@ -263,7 +331,8 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   (`ab-old-*`/`ab-new-*` are tracked and get overwritten); check `git status` for modified `results.json`; slim with
   `Tools/slim-baselines PKG` before committing. Compare with `Tools/bench-table`.
 - Bytes has three builds by trait (`Bytes/bench optimized|portable|portable-no-c`); BytesCompression mirrors them.
-- **A benchmark costs a few seconds, and one run is enough.** The `benchmarks` closure only registers (it runs in
+- **A benchmark runs at most 5 seconds** (`maxDuration` ≤ `.seconds(5)`, fixture setup included in what you expect to
+  wait), **and one run is enough.** The `benchmarks` closure only registers (it runs in
   every process start): fixtures are made lazily in `setup:` (the `Lazy`/`register` pattern in
   `BytesCompression/Benchmarks/CompressionBenchmarks/Fixtures.swift`), results checked there. No data-derived names.
   Check registration with `time .build/release/TARGET --filter NOTHING`.
@@ -281,6 +350,12 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
 
 ### Parallel agents
 
+- **Budget wall time and tokens**: every agent gets a time box in its prompt ("report within N minutes: what's done,
+  what's measured, what's left") and a narrow scope. Size the box from the scope: items with minutes each, build, test,
+  and report included (typically 15–30 minutes); cut or split scope rather than grant a long box. Don't start an agent whose work depends on another's unfinished
+  work: sequence it after the blocking work lands. Keep the machine below overload (32 cores, not infinite): at most
+  2–3 build- or test-heavy agents at once, `swift build -j 8` and test workers capped at 8 per agent, one heavy job
+  per agent at a time, never benchmarks alongside tests; check `uptime` before launching more.
 - Timings aren't trustworthy while other agents build: judge by instruction and allocation counts and codegen; time on
   an idle machine afterwards. No shared benchmark locks or waiting for quiet, except for a final timing the user asks
   for.
@@ -297,8 +372,11 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
 
 `xcrun objdump` (`-d --no-show-raw-insn --symbolize-operands`, `-r`) is the workhorse; `otool -tV` resolves stubs;
 `nm --defined-only` with `xcrun swift-demangle --simplified`; `dsymutil` for symbolication. DTrace, `fs_usage`,
-`powermetrics` need sudo: avoid. xctrace details and Binary Ninja's MCP server (complementary to the scripts: CFGs, IL,
-cross-references; close what you open) are in `Tools/README.md`.
+`powermetrics` need sudo: avoid. xctrace details (27.3's `toc`, `show`, `triage`: call trees, summaries, annotated source,
+object graphs as text, Markdown, or JSON) and Binary Ninja's MCP server (complementary to the scripts: CFGs, IL,
+cross-references; close what you open) are in `Tools/README.md`. Sampling recordings (Time Profiler, CPU Counters, System
+Trace, Swift Concurrency) can't overlap, even across agents: the second records nothing ("could not lock kperf"), and
+`profile`, `counters`, `tasks`, `syscalls` exit 2 saying so: retry.
 
 macOS userland is BSD: no `gawk`, GNU `sed`, `timeout` (`gtimeout` from coreutils), or `%N` in `date`. Prefer Perl for
 anything non-trivial. The `Brewfile` lists what the Tools use (`Tools/doctor` checks it; installing is the user's

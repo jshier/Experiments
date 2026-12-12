@@ -16,7 +16,7 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeAEA", targets: ["NativeAEA"]),
-        // The command-line tool is `nunarchive`, in ../NativeArchives (every format, on the archive layer).
+        // The command-line tool is `unwrap`, in ../NativeArchives (every format, on the archive layer).
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
@@ -55,6 +55,8 @@ let package = Package(
                 .product(name: "Disk", package: "Disk"),
                 // Reading extracted trees: items, extended attributes, ACLs, `decmpfs`.
                 .product(name: "DiskTestSupport", package: "Disk"),
+                // `.diskLifetimes`.
+                .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 // The decoding engine's source protocol, for a source that cancels its consumer (CancellationTests).

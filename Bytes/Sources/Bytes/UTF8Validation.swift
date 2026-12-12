@@ -62,6 +62,27 @@ public extension UTF8Span {
     }
 }
 
+public extension RawSpan {
+    /// How many leading bytes are whole, valid UTF-8 characters: `byteCount` when all of them are. A name read from
+    /// an archive, kept as far as it's valid (as RAR's tools keep one).
+    ///
+    /// ```swift
+    /// let valid = name.utf8ValidPrefixByteCount
+    /// let text = String(copying: UTF8Span(validating: name.extracting(0..<valid))!) // Valid: can't be nil.
+    /// ```
+    ///
+    /// What `UTF8Span(validating:)` accepts is valid: no overlong forms, surrogates, code points past U+10FFFF, or
+    /// stray continuation bytes; a character the bytes end inside isn't counted. The bytes are validated at
+    /// `UTF8Span(validating: RawSpan)`'s speed first; only invalid ones are scanned again, from the first stretch that
+    /// isn't ASCII, to find where the error starts.
+    @inlinable @inline(__always)
+    var utf8ValidPrefixByteCount: Int {
+        let ascii = _asciiPrefixBound
+        if ascii == byteCount || _isValidUTF8(afterASCII: ascii) { return byteCount }
+        return _utf8ErrorOffset(afterASCII: ascii)
+    }
+}
+
 // MARK: - The scans
 
 extension RawSpan {
@@ -86,6 +107,23 @@ extension RawSpan {
         let end = unsafe _matches(in64BytesAt: count &- 64, where: { $0.nonASCII })
         guard count &- offset > 64 else { return end.any ? offset : count }
         return unsafe (_matches(in64BytesAt: offset, where: { $0.nonASCII }) | end).any ? offset : count
+    }
+
+    /// Where the first byte that isn't part of a whole, valid UTF-8 character is (`byteCount` if there's none), given
+    /// that the first `ascii` bytes are ASCII: the slow path of `utf8ValidPrefixByteCount`, after `_isValidUTF8` failed.
+    ///
+    /// - Precondition: `0 <= ascii <= byteCount`, and the first `ascii` bytes are below 0x80; not checked.
+    @usableFromInline @inline(never)
+    func _utf8ErrorOffset(afterASCII ascii: Int) -> Int {
+        // The standard library's error starts where the first invalid or unfinished character does: at its lead byte
+        // (a truncated, overlong, surrogate, or too-large sequence) or at the stray byte itself. Its validation starts
+        // at `ascii`, a character boundary: no sequence starts in the ASCII before it.
+        do throws(UTF8.ValidationError) {
+            _ = try UTF8Span(validating: Span<UInt8>(viewing: extracting(ascii..<byteCount)))
+            return byteCount
+        } catch {
+            return ascii &+ error.byteOffsets.lowerBound
+        }
     }
 
     /// Whether the bytes are valid UTF-8, given that the first `ascii` are ASCII: Keiser and Lemire's lookup

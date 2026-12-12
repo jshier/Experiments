@@ -43,6 +43,9 @@ package enum ZstdFrameIndex {
         read: (_ offset: Int, _ count: Int, _ into: inout [UInt8]) -> Bool
     ) -> [ZstdFrameLocation]? {
         var frames: [ZstdFrameLocation] = []
+        // Reserved for a few frames (the parallel source asks for 2), or the limit if smaller: growth from empty was 2
+        // mallocs for the first frames.
+        frames.reserveCapacity(min(frameLimit, 16))
         var buffer: [UInt8] = []
         var position = 0
         while position < fileSize, frames.count < frameLimit {

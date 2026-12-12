@@ -138,8 +138,11 @@ public extension GenericBytesReader {
     ///
     /// Each record is all or nothing: if one's value isn't all there, or `body` throws on it, the cursor is
     /// left at the start of that record (earlier records stay consumed). Trailing bytes too few for a
-    /// record's tag and length are left unread, as `forEach` leaves a partial value. To stop quietly at an
-    /// incomplete record instead, loop with ``readSectionIfComplete(prefixedBy:_:)``.
+    /// record's tag and length are left unread, as `forEach` leaves a partial value.
+    ///
+    /// Formats whose readers tolerate a list cut short, such as zip's extra fields (Info-ZIP ends the list at a field
+    /// that isn't all there), pass `stoppingAtIncompleteRecord: true`: then a record whose value isn't all there
+    /// ends the loop quietly instead, the cursor left at that record's start.
     ///
     /// Formats that pad each value to a multiple of some size, after a length that doesn't count the padding,
     /// pass that size as `alignment`: PCAPNG's options (4), RIFF's chunks (2). The cursor `body` gets covers
@@ -159,15 +162,18 @@ public extension GenericBytesReader {
     ///   - lengthType: The byte group each length is stored as, such as `Byte2.self`.
     ///   - byteOrder: The byte order of the tags and lengths.
     ///   - alignment: The multiple each value is padded to, a power of two: 1 (the default) for no padding.
+    ///   - stoppingAtIncompleteRecord: Whether a record whose value or padding isn't all there ends the loop (the
+    ///     cursor at its start) rather than throwing ``BytesError/insufficientData``.
     ///   - body: Called with each record's tag and a cursor over its value.
-    /// - Throws: ``BytesError/insufficientData`` if a record's value or its padding isn't all there;
-    ///   ``BytesError/invalidValue`` if its length doesn't fit in an `Int`; or whatever `body` throws.
+    /// - Throws: ``BytesError/insufficientData`` if a record's value or its padding isn't all there (unless
+    ///   `stoppingAtIncompleteRecord`); ``BytesError/invalidValue`` if its length doesn't fit in an `Int`, even
+    ///   padded; or whatever `body` throws.
     /// - Precondition: `alignment` is a power of two, and the cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(self: copy self)
     mutating func forEachRecord<Tag: ByteGroup, Length: ByteGroup>(
         tag tagType: Tag.Type, length lengthType: Length.Type, _ byteOrder: ByteOrder, paddedTo alignment: Int = 1,
-        _ body: (Tag.Integer, inout Self) throws(BytesError) -> Void
+        stoppingAtIncompleteRecord: Bool = false, _ body: (Tag.Integer, inout Self) throws(BytesError) -> Void
     ) throws(BytesError) {
         precondition(_bitOffset == 0, "Reading records requires byte alignment: call alignToByte() first")
         precondition(alignment > 0 && alignment & (alignment &- 1) == 0, "The alignment must be a power of two")
@@ -185,7 +191,11 @@ public extension GenericBytesReader {
             let paddedCount = (count &+ (alignment &- 1)) & ~(alignment &- 1)
             guard paddedCount >= count else { throw .invalidValue } // Wrapped: a length near `Int.max`.
             let start = recordStart &+ headerByteCount
-            guard likely(span.byteCount &- start >= paddedCount) else { throw .insufficientData }
+            guard likely(span.byteCount &- start >= paddedCount) else {
+                // The cursor is still at the record's start. (Usually a literal: the test folds.)
+                if stoppingAtIncompleteRecord { return }
+                throw .insufficientData
+            }
             _byteOffset = start &+ paddedCount
             // Unsafe: an unchecked sub-span. Safe: `start + count <= start + paddedCount <= span.byteCount`, checked above.
             var value = Self(unsafe _bytes(from: start, byteCount: count), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)
@@ -209,7 +219,7 @@ public extension GenericBytesReader {
     /// }
     /// ```
     ///
-    /// Each record is all or nothing, as in ``forEachRecord(tag:length:_:paddedTo:_:)``: if one isn't all there,
+    /// Each record is all or nothing, as in ``forEachRecord(tag:length:_:paddedTo:stoppingAtIncompleteRecord:_:)``: if one isn't all there,
     /// or `body` throws on it, the cursor is left at its start. Trailing bytes too few for a length are left
     /// unread: check with ``expectEnd()``.
     ///

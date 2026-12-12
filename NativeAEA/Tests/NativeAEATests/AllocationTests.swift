@@ -1,4 +1,5 @@
 import BytesCrypto
+import DiskTesting
 import NativeAEA
 import Synchronization
 import Testing

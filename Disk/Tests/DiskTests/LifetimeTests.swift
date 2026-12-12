@@ -1,6 +1,7 @@
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import Foundation
 import System
 import Testing

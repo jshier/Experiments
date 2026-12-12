@@ -3,10 +3,13 @@
 # xctrace): where it ran, whether it hopped between threads or actors, how long it waited for its executor,
 # and how often it suspended on a continuation (I/O, `withCheckedContinuation`, …).
 #
-# usage: Tools/tasks [--top N] [--keep FILE.trace] [--time-limit T] [--timeout S] -- PROGRAM [ARGS...]
-#        Tools/tasks [--top N] --trace FILE.trace
+# usage: Tools/tasks [--top N] [--forest] [--keep FILE.trace] [--time-limit T] [--timeout S] -- PROGRAM [ARGS...]
+#        Tools/tasks [--top N] [--forest] --trace FILE.trace
 #
 #   --top N            tasks listed (default 20)
+#   --forest           also the structured-concurrency tree (Swift Tasks' Task Forest, through `xctrace show
+#                      --object-graph`, Xcode 27.3 or later): every task that has a parent or children, under its
+#                      parent, with where it was created
 #   --keep FILE.trace  keep the recording: a new path ending in .trace, or an earlier recording (replaced)
 #   --time-limit T     stop recording after T (xctrace's units: 500ms, 5s, 2m; plain numbers are seconds) and
 #                      summarize what was recorded; PROGRAM is ended
@@ -20,6 +23,9 @@
 #      Running, i.e. from being made runnable to running), lifetime
 #   == threads: thread, runs, running time (task code only)
 #   == totals: tasks, runs, thread switches, actor switches, continuations, scheduling waits (median, p90)
+#   == forest (with --forest): task (two spaces per level below its parent), children, created by (the first
+#      frame of its creation backtrace outside the concurrency runtime, with its binary). Only structured tasks are
+#      in the forest: a task group's or `async let`'s children and their parents, not unstructured `Task {}`s
 #   Times in µs. Threads are named as Instruments names them, with their id: "NAME (0x1a2b3c)".
 #
 # What it can't show: executor *checks* that don't change state. A plain `nonisolated` async function calls
@@ -35,10 +41,11 @@ source "$(dirname "$0")/lib/common.sh" || exit 2
 have yq || die "needs yq: brew install yq"
 have jq || die "needs jq: brew install jq"
 
-top=20 keep='' trace='' limit='' timeout=300
+top=20 keep='' trace='' limit='' timeout=300 forest=''
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --top) need_value "$@"; need_number "$1" "$2"; top="$2"; shift ;;
+        --forest) forest=1 ;;
         --keep) need_value "$@"; keep="$2"; shift ;;
         --trace) need_value "$@"; trace="$2"; shift ;;
         --time-limit) need_value "$@"; limit="$2"; shift ;;
@@ -50,6 +57,7 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 need_xcode_tools # once here, not in every `| demangle` subshell, and before anything is recorded
+[[ -z "$forest" ]] || need_xctrace_show
 
 # xctrace's --time-limit in whole seconds (rounded up), for the backstop; dies on anything else: no leading zeros
 # (bash would read 08 as octal), and at most 10,000,000 s, so the arithmetic can't wrap.
@@ -106,6 +114,7 @@ if [[ -z "$trace" ]]; then
     with_timeout $((backstop + 60)) xctrace record --template 'Swift Concurrency' --output "$trace" \
         --time-limit "$recording_limit" --launch -- "$program" "$@" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
     [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"
+    kperf_busy "$SCRATCH/record.log"
     [[ -d "$trace" ]] || { tail -5 "$SCRATCH/record.log" >&2; die "xctrace record failed ($AUTH_HINT)"; }
     if [[ -z "$limit" ]] && grep -q 'Reached specified time limit' "$SCRATCH/record.log"; then
         fail "$(basename "$program") didn't finish in ${timeout} s (--timeout) and was stopped${keep:+; the recording is in $keep}"
@@ -171,3 +180,25 @@ jq -r --argjson top "$top" '
         ($tasks | map(.actorSwitches) | add), ($tasks | map(.continuations) | add), ($allWaits | length),
         ($allWaits | pct(0.5) // 0 | us), ($allWaits | pct(0.9) // 0 | us)] | @tsv)
 ' "$SCRATCH/states.json" | demangle
+[[ -n "$forest" ]] || exit 0
+
+# The Task Forest: every node seeded, edges followed without limit. Nodes name their children ("outgoing"); a node
+# with no parent ("incoming") is a root. Each node's creation backtrace is in "backtraces", innermost frame first.
+if ! xctrace show "$trace" --track 'Swift Tasks' --object-graph 'Task Forest' --seed all --depth none --format json \
+    > "$SCRATCH/forest.json" 2> "$SCRATCH/forest.err"; then
+    tail -3 "$SCRATCH/forest.err" >&2
+    die "xctrace show couldn't read the Task Forest from $trace"
+fi
+echo "== forest"
+printf '%s\t%s\t%s\n' task children "created by"
+jq -r '
+    (.backtraces // [] | map({key: .id, value: .frames}) | from_entries) as $bt
+    | (.nodes // [] | map({key: .id, value: .}) | from_entries) as $nodes
+    | def runtime: test("^(libswift_Concurrency|libswiftCore|libdispatch|libsystem_[a-z_]+)\\.dylib$");
+      def creator: (.annotations["Creation Backtrace"].backtrace // "") as $b
+        | [($bt[$b] // [])[] | select(.library | runtime | not)][0] // null
+        | if . == null then "-" else "\(.symbol) (\(.library))" end;
+      def tree($id; $depth): $nodes[$id] as $n
+        | ([([range(0; $depth)] | map("  ") | join("")) + $n.label, ($n.outgoing | length), ($n | creator)] | @tsv),
+          ($n.outgoing[].to as $child | tree($child; $depth + 1));
+    .nodes // [] | map(select((.incoming | length) == 0)) | .[] | tree(.id; 0)' "$SCRATCH/forest.json" | demangle

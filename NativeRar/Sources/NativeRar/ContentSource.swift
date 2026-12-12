@@ -1,5 +1,5 @@
 internal import Bytes
-internal import BytesCrypto
+internal import BytesAsync
 internal import Disk
 
 /// Where Disk's writers get entries' bytes.
@@ -8,7 +8,7 @@ internal import Disk
 ///   written.
 /// - A compressed file alone in its stream, up to the writer's buffer, is decoded by its writer into the writer's
 ///   buffer (its decoder reused for every such file) and written a buffer at a time. One of unknown size may fill its
-///   whole window: those take their window from the writers' own ``DecoderBudget`` first.
+///   whole window: those take their window from the writers' own budget first (``SourceState/windows``).
 /// - A file of a solid stream (or a large one) is written from its stream's chunks as the stream worker decodes them
 ///   (``StreamTable``), each chunk given back once written.
 /// - A file copy isn't written here: Disk copies it from the destination after the writers (`Planner.fileCopy`).
@@ -84,15 +84,16 @@ struct RarContentSource: ContentSource {
         for pieceIndex in data.pieces where left > 0 {
             let piece = catalog.pieces[pieceIndex]
             // Each part but the last is checked against its recorded packed checksum before any of it is written.
-            if pieceIndex < data.pieces.upperBound - 1, piece.check >= 0, !Self.matches(piece, catalog.checks[Int(piece.check)], archive) {
-                throw .source(.packedChecksumMismatch("", volume: archive.volumePaths[Int(piece.volume)].string))
+            if pieceIndex < data.pieces.upperBound - 1, !archive.pieceMatches(pieceIndex) {
+                throw .source(.packedChecksumMismatch("", volume: archive.volumes[Int(piece.volume)].path.string))
             }
+            // The span borrows the mapping (`volume`, which the archive keeps alive too); ranges were checked against
+            // the volume's size when its header was read.
+            let volume = archive.volumes[Int(piece.volume)].file
             var position = piece.range.lowerBound
             while position < piece.range.upperBound, left > 0 {
                 let count = min(Self.storedPieceSize, piece.range.upperBound - position, left)
-                // Unsafe: the mapping's bytes for the part. Safe: ranges were checked against the volume's size when its
-                // header was read; the archive keeps the mapping alive past this write.
-                let bytes = unsafe RawSpan(_unsafeBytes: archive.volumes[Int(piece.volume)].buffer(position..<(position + count)))
+                let bytes = volume.bytes.extracting(position..<(position + count))
                 checksum.update(bytes)
                 try await Self.write(bytes, to: &output)
                 position += count
@@ -106,21 +107,12 @@ struct RarContentSource: ContentSource {
         }
     }
 
-    static func matches(_ piece: Piece, _ check: Piece.Check, _ archive: ArchiveStorage) -> Bool {
-        archive.withBytes(volume: Int(piece.volume), piece.range) { bytes -> Bool in
-            switch check {
-            case let .crc(expected): CRC32.checksum(bytes) == expected
-            case let .blake2sp(expected): Array(BLAKE2spDigest.of(bytes)) == expected
-            }
-        }
-    }
-
     /// A compressed file alone in its stream, decoded by its writer a buffer at a time.
     private nonisolated(nonsending) func writeDecoded(_ index: Int, writer: Int, to output: inout FileOutput) async throws(EntryError<RarError>) {
         let archive = state.archive
         if let error = archive.failure(of: index) { throw .source(error) }
-        let slot = state.slot(writer)
-        let buffer = slot.buffer()
+        let slot = state.kits.slot(writer: writer)
+        let buffer = slot.value.buffer
         var checksum = DataChecksum(archive.catalog, index)
         // A file of unknown size may fill its window: its share of the writers' budget first. (One of known size, at
         // most the buffer, touches no more of its window than its size and the decoder's last write-outs.)
@@ -132,10 +124,10 @@ struct RarContentSource: ContentSource {
         defer {
             if budgeted > 0 { state.windows.release(budgeted) }
             // A large window goes back with the file.
-            if window > StreamWorkers.keptWindow { slot.reader = DataReader(archive: archive, probe: state.probe) }
+            if window > StreamWorkers.keptWindow { slot.value.reader.releaseMemory() }
         }
         do throws(RarError) {
-            try slot.reader.start(index, continuing: false)
+            try slot.value.reader.start(index, continuing: false)
         } catch {
             throw .source(error)
         }
@@ -143,12 +135,16 @@ struct RarContentSource: ContentSource {
         while more {
             let count: Int
             do throws(RarError) {
-                buffer.reuse(buffer.byteCount)
+                // Only what the last fill gave back (nothing, after one under the resident floor).
+                if slot.value.givenBack > 0 {
+                    buffer.reuse(slot.value.givenBack)
+                    slot.value.givenBack = 0
+                }
                 // Unsafe: an output span over the writer's own buffer. Safe: only this writer uses its slot, one file at a
                 // time; the bytes are written before the buffer is reused.
                 count = try unsafe buffer.withOutputRawSpan(overwriting: 0..<buffer.byteCount) { space throws(RarError) -> Int in
                     while space.freeCapacity > 0 {
-                        more = try slot.reader.read(into: &space)
+                        more = try slot.value.reader.read(into: &space)
                         if !more { break }
                     }
                     return space.byteCount
@@ -161,12 +157,9 @@ struct RarContentSource: ContentSource {
             checksum.update(bytes)
             try await Self.write(bytes, to: &output)
             buffer.giveBack(count)
+            slot.value.givenBack = count
         }
-        do throws(RarError) {
-            try checksum.check()
-        } catch {
-            throw .source(error)
-        }
+        try await Self.finish(checksum, overrun: slot.value.reader.overrun, to: &output)
     }
 
     /// A file of a stream decoded by a stream worker: each chunk it overlaps, as it's decoded.
@@ -208,11 +201,22 @@ struct RarContentSource: ContentSource {
             }
         }
         if let failure = table.failure(of: file) { throw .source(failure) }
+        try await Self.finish(checksum, overrun: table.overrun(of: file), to: &output)
+    }
+
+    /// Checks a decoded file's checksum over its data and `overrun` (what the decoder wrote past its size), then writes
+    /// the overrun after the data, as unrar does (``Overrun``): Disk takes it for a file planned without a size, and
+    /// refuses it for a checksummed one, held to its header's size, which then fails rather than being written short.
+    private nonisolated(nonsending) static func finish(
+        _ checksum: DataChecksum, overrun: Overrun, to output: inout FileOutput
+    ) async throws(EntryError<RarError>) {
         do throws(RarError) {
-            try checksum.check()
+            try checksum.check(overrun: overrun)
         } catch {
             throw .source(error)
         }
+        guard overrun.count > 0 else { return }
+        try await write(overrun.bytes.span.bytes, to: &output)
     }
 
     @inline(__always)
@@ -225,55 +229,35 @@ struct RarContentSource: ContentSource {
     }
 }
 
-/// A BLAKE2sp digest as bytes.
-enum BLAKE2spDigest {
-    static func of(_ bytes: RawSpan) -> [UInt8] {
-        let digest = BLAKE2sp.hash(bytes)
-        return (0..<32).map { digest[$0] }
-    }
-}
-
-/// A writer's decoding kit: its reader (the decoder made once) and a buffer made on its first decoded file.
-///
-/// `@unchecked Sendable`: shared through ``SourceState``, but used only by its writer (Disk's `FileOutput.writerIndex`),
-/// one job at a time.
-final class WriterSlot: @unchecked Sendable {
+/// A writer's decoding kit, made on its first decoded file: its reader (the decoder made once) and its buffer (at its
+/// full size, touched only as far as files reach).
+struct WriterKit: ~Copyable {
     var reader: DataReader
-    private var storage: RawStorage?
-
-    init(archive: ArchiveStorage, probe: ExtractionProbe?) {
-        reader = DataReader(archive: archive, probe: probe)
-    }
-
-    /// The writer's buffer, made (at its full size, touched only as far as files reach) on first use.
-    func buffer() -> RawStorage {
-        if let storage { return storage }
-        let made = RawStorage(byteCount: RarContentSource.writerBufferSize)
-        storage = made
-        return made
-    }
+    let buffer = RawStorage(byteCount: RarContentSource.writerBufferSize)
+    /// How much of the buffer the last fill gave back (`RawStorage.giveBack`): what the next fill takes back with
+    /// `reuse` first. Pairing them keeps files under the resident floor (most of them) free of `madvise` calls.
+    var givenBack = 0
 }
 
 /// What the source's writers share: the archive, a decoding kit per writer, and their decoders' memory budget.
 final class SourceState: Sendable {
     let archive: ArchiveStorage
-    private let slots: [WriterSlot]
+    /// Each writer's kit (Disk's `FileOutput.writerIndex`).
+    let kits: WriterLocal<WriterKit>
     let beforeWrite: (@Sendable (Int) async -> Void)?
     let probe: ExtractionProbe?
-    /// The windows of files of unknown size the writers decode (the stream workers have their own budget: a writer
-    /// waiting on theirs could hold up the files they need written).
-    let windows: DecoderBudget
+    /// The windows of files of unknown size the writers decode, in arrival order (the stream workers have their own
+    /// budget: a writer waiting on theirs could hold up the files they need written).
+    let windows: AsyncByteBudget
 
     init(archive: ArchiveStorage, writers: Int, options: RarExtractionOptions) {
         self.archive = archive
         probe = options.probe
-        slots = (0..<max(1, writers)).map { _ in WriterSlot(archive: archive, probe: options.probe) }
+        let maximumDictionarySize = options.maximumDictionarySize, probe = options.probe
+        kits = WriterLocal(writers: writers) {
+            WriterKit(reader: DataReader(archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe))
+        }
         beforeWrite = options.beforeWrite
-        windows = DecoderBudget(capacity: options.decoderMemory, probe: options.probe)
-    }
-
-    func slot(_ index: Int) -> WriterSlot {
-        precondition(index >= 0 && index < slots.count, "a writer index beyond the extraction's writers")
-        return slots[index]
+        windows = AsyncByteBudget(capacity: options.decoderMemory)
     }
 }

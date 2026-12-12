@@ -116,6 +116,32 @@ enum VolumeNames {
         return result
     }
 
+    /// The set a name shows it belongs to, from the name alone (no headers): new numbering's `name.partN.rar` (`part`
+    /// and the `.rar` in any case), or old numbering's `name.rar` and `name.r00` … `name.z99`. The first volume's name,
+    /// the set's name (`name`), and whether it's new numbering, or `nil`. The headers say which numbering a set uses: a name ending `.partN.rar`
+    /// is taken as new, as RAR 3 and later write them.
+    static func set(of name: [UInt8]) -> (first: [UInt8], name: [UInt8], isNew: Bool)? {
+        guard let dot = extensionDot(name), dot > 0 else { return nil }
+        let ext = name[(dot + 1)...].map { $0 | 0x20 }
+        if ext.elementsEqual("rar".utf8) {
+            // `name.partN.rar`: digits, then `part`, then a dot.
+            var position = dot
+            while position > 0, isDigit(name[position - 1]) {
+                position -= 1
+            }
+            let part = Array(".part".utf8)
+            if position < dot, position >= part.count,
+               name[(position - part.count)..<position].map({ $0 | 0x20 }).elementsEqual(part),
+               let first = firstNew(name) {
+                return (first, Array(name[..<(position - part.count)]), true)
+            }
+            return (name, Array(name[..<dot]), false)
+        }
+        // Old numbering: a letter from `r` to `z` and two digits.
+        guard ext.count == 3, ext[0] >= UInt8(ascii: "r"), ext[0] <= UInt8(ascii: "z"), isDigit(ext[1]), isDigit(ext[2]) else { return nil }
+        return (firstOld(name), Array(name[..<dot]), false)
+    }
+
     /// The next volume's name in old numbering: `rar` → `r00`, `r99` → `s00`, ….
     static func nextOld(_ name: [UInt8]) -> [UInt8] {
         let name = withVolumeExtension(name)
@@ -231,12 +257,13 @@ enum VolumeSet {
     /// Volume `number` after `previous`: its new-numbering name if that's the set's, else its old-numbering one.
     private static func nextVolume(after previous: OpenedVolume, first: OpenedVolume, number: Int, reusing opened: OpenedVolume, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
         let (directory, name) = directoryAndName(previous.path)
-        var candidates: [[UInt8]] = []
-        if !VolumeNames.isOldNumbered(name), let new = VolumeNames.nextNew(name) { candidates.append(new) }
-        candidates.append(VolumeNames.nextOld(name))
+        // The new-numbering name first, then the old one (no array of candidates: two names, tried in turn).
+        let new = VolumeNames.isOldNumbered(name) ? nil : VolumeNames.nextNew(name)
+        let old = VolumeNames.nextOld(name)
         var refused: (path: FilePath, error: RarError)?
-        for candidate in candidates {
-            let path = sibling(directory, candidate)
+        for candidate in 0..<2 {
+            guard let candidateName = candidate == 0 ? new : old else { continue }
+            let path = sibling(directory, candidateName)
             guard exists(path) else { continue }
             do throws(RarError) {
                 // The volume the archive was opened with is mapped once.
@@ -253,7 +280,7 @@ enum VolumeSet {
             default: throw .wrongVolume(refused.path.string)
             }
         }
-        throw .missingVolume(sibling(directory, candidates[0]).string)
+        throw .missingVolume(sibling(directory, new ?? old).string)
     }
 
     /// Whether `volume` is the set's volume `number`, following `previous`.
@@ -268,7 +295,9 @@ enum VolumeSet {
         let open = previous.headers.continuing
         let next = volume.headers.continuation
         if let open {
-            guard let next, volume.name(of: next) == previous.name(of: open), next.isService == open.isService else {
+            guard let next, next.isService == open.isService,
+                  volume.file.bytes.extracting(next.name).bytesEqual(previous.file.bytes.extracting(open.name))
+            else {
                 throw .wrongVolume(volume.path.string)
             }
         } else if next != nil {
@@ -305,13 +334,14 @@ extension VolumeSet {
 
         init(from opened: OpenedVolume) {
             let (directory, openedName) = VolumeSet.directoryAndName(opened.path)
-            /// The first of `candidates` that exists.
-            func existing(_ candidates: [[UInt8]?]) -> (name: [UInt8], path: FilePath)? {
-                for case let name? in candidates {
-                    let path = VolumeSet.sibling(directory, name)
-                    if VolumeSet.exists(path) { return (name, path) }
+            /// The new-numbering name if it exists, else the old one if it does.
+            func existing(_ new: [UInt8]?, _ old: [UInt8]) -> (name: [UInt8], path: FilePath)? {
+                if let new {
+                    let path = VolumeSet.sibling(directory, new)
+                    if VolumeSet.exists(path) { return (new, path) }
                 }
-                return nil
+                let path = VolumeSet.sibling(directory, old)
+                return VolumeSet.exists(path) ? (old, path) : nil
             }
             // The names, one at a time (`next()`): `firstVolume`'s candidates, then `nextVolume`'s, the opened volume
             // skipped (it's open already) or ending them if it ends the set.
@@ -322,7 +352,7 @@ extension VolumeSet {
                 let new = VolumeNames.isOldNumbered(openedName) ? nil : VolumeNames.firstNew(openedName)
                 // No first, or only the opened volume under its first name (no `part1`, or a `.exe` first): the search
                 // finds what it finds without this.
-                guard let found = existing([new, VolumeNames.firstOld(openedName)]), found.path != opened.path else { return }
+                guard let found = existing(new, VolumeNames.firstOld(openedName)), found.path != opened.path else { return }
                 first = (found.path, 0)
                 name = found.name
                 index = 0
@@ -334,7 +364,7 @@ extension VolumeSet {
                 }
                 while index + 1 < VolumeSet.maximumVolumes {
                     let new = VolumeNames.isOldNumbered(name) ? nil : VolumeNames.nextNew(name)
-                    guard let (following, path) = existing([new, VolumeNames.nextOld(name)]) else { return nil }
+                    guard let (following, path) = existing(new, VolumeNames.nextOld(name)) else { return nil }
                     name = following
                     index += 1
                     guard path == opened.path else { return (path, index) }

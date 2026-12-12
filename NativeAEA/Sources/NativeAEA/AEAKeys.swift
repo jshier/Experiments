@@ -147,7 +147,10 @@ public enum AEAKeys {
         _ prologue: AEAPrologue, input: RawSpan, salt: RawSpan, sender: RawSpan = RawSpan(), recipient: RawSpan = RawSpan(),
         signing: RawSpan = RawSpan()
     ) -> Key32 {
-        var info = Array("AEA_AMK".utf8)
+        // Sized once (it was grown twice).
+        var info: [UInt8] = []
+        info.reserveCapacity(7 + 4 + sender.byteCount + recipient.byteCount + signing.byteCount)
+        info.append(contentsOf: "AEA_AMK".utf8)
         info.append(prologue.profileWord, as: Byte4.self, .littleEndian)
         info.append(copying: sender)
         info.append(copying: recipient)

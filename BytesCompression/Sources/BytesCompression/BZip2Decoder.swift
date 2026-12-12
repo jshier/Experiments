@@ -556,8 +556,12 @@ enum BZip2Stream {
             rowEnd &+= unsafe counts[Int(rowByte)]
         }
         let ramp = SIMD4<UInt32>(0, 256, 512, 768)
-        for index in 0..<runCount {
+        // `while` loops, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per run
+        // and per entry (`LESSONS.md`, "Debug test time is `for … in` over ranges").
+        var index = 0
+        while index < runCount {
             let run = unsafe runs[index]
+            index &+= 1
             let byte = run & 0xFF
             let length = run &>> 8
             let target = unsafe starts[Int(byte)]
@@ -573,13 +577,15 @@ enum BZip2Stream {
                     offset &+= 4
                 } while offset < Int(length)
             } else {
-                for offset in 0..<Int(length) {
+                var offset = 0
+                while offset < Int(length) {
                     let row = position &+ UInt32(truncatingIfNeeded: offset)
                     while row >= rowEnd && rowByte < 255 {
                         rowByte &+= 1
                         rowEnd &+= unsafe counts[Int(rowByte)]
                     }
                     unsafe to[offset] = (row &+ rowByte &<< 2) &<< 8 | byte
+                    offset &+= 1
                 }
             }
             position &+= length
@@ -796,7 +802,6 @@ struct BZip2SymbolState {
     let counts: UnsafeMutablePointer<UInt32>
     let list: UnsafeMutableRawPointer
     let endOfBlock: Int
-    let alphabetSize: Int
     /// Bytes so far, including the current run's.
     var length = 0
     var runCount = 0
@@ -816,7 +821,6 @@ struct BZip2SymbolState {
         unsafe counts.initialize(repeating: 0, count: 256)
         unsafe list = workspace + BZip2Workspace.list
         endOfBlock = header.alphabetSize &- 1
-        alphabetSize = header.alphabetSize
         runByte = UInt32(unsafe list.load(as: UInt8.self))
         front = unsafe list.loadUnaligned(as: SIMD16<UInt8>.self)
     }
@@ -836,7 +840,7 @@ struct BZip2SymbolState {
         if unlikely(entry < 1 &<< 9) {
             // A long code, an invalid one, or the end of the block (which the primary table leaves out, so that
             // this one test covers it).
-            entry = unsafe BZip2Tables.decodeSlowly(bits.bits, table: table, alphabetSize: alphabetSize)
+            entry = unsafe BZip2Tables.decodeSlowly(bits.bits, table: table)
             guard entry >= 0 else { throw bits.valueError }
             if entry & 0x1FF == endOfBlock {
                 bits.consume(entry &>> 9)
@@ -1074,38 +1078,32 @@ enum BZip2Segments {
 
 // MARK: - Bits
 
-/// bzip2's bitstream, most significant bit first, in a 64-bit register refilled 8 bytes at a time (as Bytes'
-/// `BitBuffer`, over raw memory). Past the end of the input it adds zeros; ``isOverrun`` reports reading them.
+/// bzip2's bitstream, most significant bit first: Bytes' `BitRegister` over raw memory, refilled against the input's
+/// end. Past the end it adds zeros; ``isOverrun`` reports reading them.
 @safe
 struct BZip2Bits {
     let input: UnsafeRawPointer
     let end: Int
-    /// The next bit in bit 63. Bits past `count` hold the input's next bits or zeros, which a refill ORs in
-    /// again at the same positions.
-    var bits: UInt64 = 0
-    var count = 0
-    /// The next input byte to load; past `end` once zeros have been added.
-    var next: Int
+    var register: BitRegister<MostSignificantFirst>
 
     @unsafe
     init(_ input: UnsafeRawPointer, end: Int, at position: Int) {
         unsafe self.input = input
         self.end = end
-        next = position
+        register = BitRegister(byteOffset: position)
     }
+
+    /// The next bit in bit 63; `count` of them valid.
+    @inline(__always) var bits: UInt64 { register.bits }
+    @inline(__always) var count: Int { register.bitCount }
+    /// The next input byte to load; past `end` once zeros have been added.
+    @inline(__always) var next: Int { register.nextByte }
 
     /// Fills the register to at least 56 bits.
     @inline(__always)
     mutating func refill() {
-        if likely(end &- next >= 8) {
-            // Unsafe: an 8-byte load. Safe: the branch checked that 8 bytes remain.
-            let word = UInt64(bigEndian: unsafe input.loadUnaligned(fromByteOffset: next, as: UInt64.self))
-            bits |= word &>> UInt64(truncatingIfNeeded: count)
-            next &+= (63 &- count) &>> 3
-            count |= 56
-        } else {
-            (bits, count, next) = unsafe Self.refillSlowly(bits, count, next, input: input, end: end)
-        }
+        // Unsafe: the register's refill from the input. Safe: `end` bytes are readable at `input`.
+        unsafe register.refill(from: input, byteCount: end)
     }
 
     /// The 8 bytes at the next byte to load, for ``refill(with:)``.
@@ -1113,53 +1111,32 @@ struct BZip2Bits {
     /// - Precondition: 8 bytes remain.
     @unsafe @inline(__always)
     func nextWord() -> UInt64 {
-        UInt64(bigEndian: unsafe input.loadUnaligned(fromByteOffset: next, as: UInt64.self))
+        unsafe register.word(at: input)
     }
 
     /// Fills the register to at least 56 bits from `word`, the 8 bytes at the next byte to load (loaded before
     /// the register's last bits were consumed: the next byte to load doesn't change until a refill).
     @inline(__always)
     mutating func refill(with word: UInt64) {
-        bits |= word &>> UInt64(truncatingIfNeeded: count)
-        next &+= (63 &- count) &>> 3
-        count |= 56
-    }
-
-    /// Within 8 bytes of the end: adds bytes one at a time, zeros past the end.
-    @inline(never)
-    static func refillSlowly(
-        _ bits: UInt64, _ count: Int, _ next: Int, input: UnsafeRawPointer, end: Int
-    ) -> (UInt64, Int, Int) {
-        var bits = bits
-        var count = count
-        var next = next
-        while count <= 56 {
-            // Unsafe: a byte load. Safe: below `end`.
-            let byte = next < end ? UInt64(unsafe input.load(fromByteOffset: next, as: UInt8.self)) : 0
-            bits |= byte &<< UInt64(truncatingIfNeeded: 56 &- count)
-            next &+= 1
-            count &+= 8
-        }
-        return (bits, count, next)
+        register.refill(with: word)
     }
 
     @inline(__always)
     mutating func consume(_ bitCount: Int) {
-        bits &<<= UInt64(truncatingIfNeeded: bitCount)
-        count &-= bitCount
+        register.consume(bitCount: bitCount)
     }
 
     /// Reads the next `bitCount` bits, 1 through 56, refilling first if needed.
     @inline(__always)
     mutating func read(_ bitCount: Int) -> UInt64 {
-        if count < bitCount { refill() }
-        let value = bits &>> UInt64(truncatingIfNeeded: 64 &- bitCount)
-        consume(bitCount)
+        if register.bitCount < bitCount { refill() }
+        let value = register.peek(bitCount: bitCount)
+        register.consume(bitCount: bitCount)
         return value
     }
 
     /// The position of the next bit, from the start of the input.
-    var bitPosition: Int { next &<< 3 &- count }
+    var bitPosition: Int { register.bitPosition }
 
     /// Whether bits past the end of the input were read.
     var isOverrun: Bool { bitPosition > end &<< 3 }
@@ -1176,82 +1153,49 @@ struct BZip2Bits {
 
 /// A Huffman table's decoding tables, in `stride` bytes of the workspace: a primary table indexed by the next
 /// 10 bits (each entry the code's length in bits 9–13 and its symbol in 0–8, or 0 for a longer or invalid
-/// code), then for longer codes, per length, the left-aligned 32-bit limit of the codes that long or shorter
-/// and the offset from a code to its symbol's place in the symbols sorted by length.
+/// code, and for the end of the block), then Bytes' `HuffmanTable.CanonicalCode` of the symbols for the rest.
 enum BZip2Tables {
     static var primarySize: Int { 2 &<< BZip2Stream.tableBits }
-    static var limits: Int { primarySize } // 24 8-byte limits, by length
-    static var offsets: Int { primarySize &+ 192 } // 24 4-byte offsets, by length
-    static var symbols: Int { primarySize &+ 288 } // 258 2-byte symbols, by length
-    static var stride: Int { primarySize &+ 1024 }
+    static var stride: Int { primarySize &+ HuffmanTable.CanonicalCode<UInt16>.byteCount(symbolCount: 258) }
+
+    /// The canonical code of a table at `table`, for `symbolCount` symbols (at most 258).
+    @unsafe @inline(__always)
+    static func code(_ table: UnsafeRawPointer, symbolCount: Int) -> HuffmanTable.CanonicalCode<UInt16> {
+        // Unsafe: the code's memory. Safe: `stride` bytes at `table` hold the primary table and then the code's
+        // `byteCount(symbolCount: 258)` (64-byte aligned: the workspace and the primary table's size are); its build
+        // writes it, and a decode only reads it.
+        unsafe HuffmanTable.CanonicalCode(
+            UnsafeMutableRawPointer(mutating: table + primarySize), symbolCount: symbolCount,
+            maximumLength: BZip2Stream.maximumCodeLength
+        )
+    }
 
     /// Builds the tables for `count` symbols' code lengths (1 through 20), assigned canonically as bzip2
-    /// does: by length, then by symbol.
+    /// does: by length, then by symbol. Over-subscribed and incomplete codes decode as libbzip2 decodes them.
     static func build(lengths: UnsafePointer<UInt8>, count: Int, into table: UnsafeMutableRawPointer) {
-        // Unsafe: the tables' stores. Safe: lengths are 1 through 20, counts' and offsets' indices; symbols
-        // are stored at their places by length, below `count` (at most 258); primary entries are stored only
-        // for codes that fit their length, so below 1024.
-        let tableBits = BZip2Stream.tableBits
-        var counts = InlineArray<24, Int>(repeating: 0)
-        for symbol in 0..<count {
-            counts[Int(unsafe lengths[symbol])] &+= 1
-        }
-        var starts = InlineArray<24, Int>(repeating: 0)
-        var total = 0
-        for length in 1...20 {
-            starts[length] = total
-            total &+= counts[length]
-        }
-        let sorted = unsafe (table + symbols).assumingMemoryBound(to: UInt16.self)
-        var next = starts
-        for symbol in 0..<count {
-            let length = Int(unsafe lengths[symbol])
-            unsafe sorted[next[length]] = UInt16(truncatingIfNeeded: symbol)
-            next[length] &+= 1
-        }
-        let primary = unsafe table.assumingMemoryBound(to: UInt16.self)
-        unsafe primary.initialize(repeating: 0, count: 1 &<< tableBits)
-        let limit = unsafe (table + limits).assumingMemoryBound(to: UInt64.self)
-        let offset = unsafe (table + offsets).assumingMemoryBound(to: Int32.self)
-        var code = 0
-        for length in 1...20 {
-            let first = code
-            unsafe limit[length] = UInt64(truncatingIfNeeded: first &+ counts[length]) &<< UInt64(32 &- length)
-            unsafe offset[length] = Int32(truncatingIfNeeded: starts[length] &- first)
-            if length <= tableBits {
-                let span = 1 &<< (tableBits &- length)
-                for index in 0..<counts[length] {
-                    let code = first &+ index
-                    if code >= 1 &<< length { break } // Oversubscribed: the rest can't be decoded.
-                    let symbol = unsafe sorted[starts[length] &+ index]
-                    // The end of the block (the last symbol) takes the slow path: one test fewer per symbol.
-                    if symbol == count &- 1 { continue }
-                    let entry = UInt16(truncatingIfNeeded: length &<< 9) | symbol
-                    unsafe (primary + code &* span).initialize(repeating: entry, count: span)
-                }
-            }
-            code = (first &+ counts[length]) &<< 1
-        }
+        // Unsafe: the code's build. Safe: `lengths` holds `count` (at most 258) lengths of 1 through 20 (the table
+        // reader checks them), the primary table `1 << tableBits` 2-byte entries at `table`.
+        let endOfBlock = UInt16(truncatingIfNeeded: count &- 1)
+        unsafe code(table, symbolCount: count).build(
+            lengths: lengths, primary: table.assumingMemoryBound(to: UInt16.self), primaryBits: BZip2Stream.tableBits,
+            long: 0, entry: { UInt16(truncatingIfNeeded: $0) },
+            // The end of the block (the last symbol) takes the slow path: one test fewer per symbol.
+            withLength: { symbol, length in symbol == endOfBlock ? 0 : UInt16(truncatingIfNeeded: length &<< 9) | symbol }
+        )
     }
 
     /// Decodes a code from the next bits (at least 20 buffered) by its canonical limits: the codes the primary
     /// table leaves out (longer ones, and the end of the block's).
     ///
-    /// - Returns: The code's length in bits 9–13 and its symbol in 0–8, or -1 for no valid code.
-    @inline(__always)
-    static func decodeSlowly(_ bits: UInt64, table: UnsafeRawPointer, alphabetSize: Int) -> Int {
-        // Unsafe: limit, offset, and symbol loads. Safe: lengths are 1 through 20, within 24; the symbol's place
-        // is checked to be below `alphabetSize`.
-        let next = bits &>> 32
-        let limit = unsafe (table + limits).assumingMemoryBound(to: UInt64.self)
-        let offset = unsafe (table + offsets).assumingMemoryBound(to: Int32.self)
-        let sorted = unsafe (table + symbols).assumingMemoryBound(to: UInt16.self)
-        for length in 1...BZip2Stream.maximumCodeLength where unsafe next < limit[length] {
-            let place = Int(unsafe offset[length]) &+ Int(truncatingIfNeeded: next &>> UInt64(32 &- length))
-            guard place >= 0 && place < alphabetSize else { return -1 }
-            return length &<< 9 | Int(unsafe sorted[place])
-        }
-        return -1
+    /// - Returns: The code's length in bits 9–13 and its symbol in 0–8, or -1 for no valid code (past every
+    ///   code's limit: libbzip2's `GET_MTF_VAL` past 20 bits).
+    @unsafe @inline(__always)
+    static func decodeSlowly(_ bits: UInt64, table: UnsafeRawPointer) -> Int {
+        // The code viewed with the region's 258 symbols, not the block's alphabet: `.invalid` reads only the places
+        // below the used count the build stored, so the result is the same, and the view's precondition folds (the
+        // alphabet's size checked on every long code cost bzip2's decode 0.1–0.2% in instructions).
+        let (symbol, length, valid) = unsafe code(table, symbolCount: 258).decode(bits, from: 1, outOfRange: .invalid)
+        return valid ? length &<< 9 | Int(symbol) : -1
     }
 }
 
@@ -1418,7 +1362,7 @@ struct BZip2Workspace: ~Copyable {
     ///   them) that `expand` reads, and the segment walk's arena, page links, records, and lane state, each before
     ///   it's read (`BZip2Segments.walk` says how).
     /// - `groups`: `BZip2Tables.build` writes every entry it and `decodeSlowly` read (the primary table whole,
-    ///   limits and offsets for lengths 1–20, the sorted symbols below the alphabet size), for each table the
+    ///   the code's limits and offsets for lengths 0–20, its entries below the alphabet size), for each table the
     ///   selectors name (selectors name only the block's tables).
     /// - `selectors`, `frequencies`, `starts`, `lengths`: written for the block before they're read (the
     ///   selectors below the count read, the counts zeroed by `BZip2SymbolState`, the starts from them, the

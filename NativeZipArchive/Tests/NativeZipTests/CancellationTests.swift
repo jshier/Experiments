@@ -1,12 +1,13 @@
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeZip
 import System
 import Testing
 
-/// Cancellation reaches the worker pools: extraction throws ``ZipError/cancelled`` (never a damaged entry's error),
-/// verification doesn't report unchecked entries as intact. The calling task is cancelled before the call, so the
-/// outcome doesn't depend on timing.
+/// Cancellation reaches the worker pools: extraction throws ``ZipError/cancelled`` (never a damaged entry's error), and
+/// so does verification when entries went unchecked. The calling task is cancelled before the call, so the outcome
+/// doesn't depend on timing (except in the tests that cancel midway).
 @Suite(.diskLifetimes) struct CancellationTests {
     /// Cancels the current task (the test's own child task), then runs `body`.
     private static func cancelled<R: Sendable>(_ body: @escaping @Sendable () async throws(ZipError) -> R) async -> Result<R, ZipError> {
@@ -43,7 +44,7 @@ import Testing
         defer { directory.remove() }
         let out = FilePath(directory.path("out").path)
         let result = await Self.cancelled { () async throws(ZipError) in
-            try await ZipExtractor.extract(into: out, stopOnFirstError: false) { extractor async throws(ZipError) in
+            try await ZipExtractor.extract(into: out) { extractor async throws(ZipError) in
                 try await extractor.add(archive)
             }
         }
@@ -83,16 +84,58 @@ import Testing
         }
     }
 
-    @Test func verificationReportsUncheckedEntries() async throws {
+    /// Cancelled before anything is checked, on one worker (inline) and several: `.cancelled`, not a list of failures
+    /// that leaves the unchecked entries looking intact.
+    @Test(arguments: [1, 4])
+    func verificationThrowsWhenEntriesGoUnchecked(workers: Int) async throws {
         let archive = try ZipArchive(url: TestData.file(set: "nativezip-formats", name: "zstd-large.zip"))
-        let files = archive.entries.filter { $0.kind != .directory }
-        let failures = try await Self.cancelled { await archive.verify().map(\.error) }.get()
-        #expect(failures == Array(repeating: .cancelled, count: files.count))
+        let result = await Self.cancelled { () async throws(ZipError) in try await archive.verify(maxConcurrency: workers) }
+        #expect(throws: ZipError.cancelled) { _ = try result.get() }
+    }
+
+    /// Cancelled with nothing left to check (only directories): every entry it had was checked, so the result stands.
+    @Test func verificationWithNothingUncheckedReturns() async throws {
+        let archive = try ZipArchive(url: TestData.file(set: "nativezip-formats", name: "zstd-large.zip"))
+        let directories = archive.entries.filter { $0.kind == .directory }
+        let result = await Self.cancelled { () async throws(ZipError) in try await archive.verify(directories) }
+        #expect(try result.get().isEmpty)
+    }
+
+    /// Cancelled midway through many entries, on one worker and several: `.cancelled`, or (when every entry was checked
+    /// before the cancel landed) the full result, which is empty for an intact archive: never a partial list.
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 8])
+    func verificationCancelledMidway(workers: Int) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeZipCancellation")
+        defer { directory.remove() }
+        // 400 files of 64 KB text: about 50 ms to verify on one worker, so most cancels land midway.
+        let source = directory.path("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        for index in 0..<400 {
+            try Data(SampleBytes.text(64 << 10, seed: UInt64(index))).write(to: source.appending(path: "file-\(index).txt"))
+        }
+        let url = directory.path("Many.zip")
+        try ExternalTool.run("/usr/bin/zip", ["-q", "-r", "-1", url.path, "."], in: source)
+        let archive = try ZipArchive(url: url)
+        for round in 0..<8 {
+            let task = Task { () async -> Result<[ZipExtractionFailure], ZipError> in
+                do throws(ZipError) {
+                    return try await .success(archive.verify(maxConcurrency: workers))
+                } catch {
+                    return .failure(error)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(1 + round * 2))
+            task.cancel()
+            switch await task.value {
+            case let .success(failures): #expect(failures.isEmpty, "round \(round): \(failures)")
+            case let .failure(error): #expect(error == .cancelled, "round \(round): \(error)")
+            }
+        }
     }
 
     /// Not cancelled: every entry is checked and intact.
     @Test func verificationChecksEverything() async throws {
         let archive = try ZipArchive(url: TestData.file(set: "nativezip-formats", name: "zstd-large.zip"))
-        #expect(await archive.verify().isEmpty)
+        #expect(try await archive.verify().isEmpty)
     }
 }

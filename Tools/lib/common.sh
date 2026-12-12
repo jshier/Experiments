@@ -522,6 +522,24 @@ compiled_tool() {
 }
 AUTH_HINT="if macOS showed an authorization prompt (Developer Tools access, or attaching to a process), the user has to approve it; ask them, then retry"
 
+# xctrace's `show`, `toc`, and `triage` (call trees, summaries, lists, annotated source, object graphs, hang reports)
+# came with Xcode 27.3. Call before using them, so an older Xcode is a missing dependency (exit 2) with the reason,
+# not xctrace's "Unknown command name" halfway through.
+need_xctrace_show() {
+    xctrace help show > /dev/null 2>&1 ||
+        die "needs xctrace show (Xcode 27.3 or later; this is $(xctrace version 2> /dev/null || echo 'no xctrace'))"
+}
+
+# Stops the tool (exit 2) when xctrace's record LOG says the recording never started because another recording holds
+# kperf, the CPU's sampling hardware: two sampling recordings (Time Profiler, CPU Counters, or a template that includes
+# Time Profiler: System Trace, Swift Concurrency) can't overlap, whoever started the other. xctrace still saves an empty
+# recording, so without this check the tool would report "no samples" or an empty table.
+kperf_busy() {
+    if grep -q 'could not lock kperf' "$1" 2> /dev/null; then
+        die "the recording didn't start: another recording is sampling (xctrace: \"$(perl -ne 'if (/could not lock kperf[^\n]*/) { print $&; exit }' "$1")\"). Sampling recordings (Time Profiler, CPU Counters, System Trace, Swift Concurrency) can't overlap, even from another agent: retry when the other one ends"
+    fi
+}
+
 # A scratch directory that's removed on exit.
 scratch_dir() {
     SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/experiments-tool.XXXXXX")"

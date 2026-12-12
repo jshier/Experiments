@@ -1,4 +1,5 @@
 import Bytes
+import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
 import BytesTesting
@@ -87,7 +88,7 @@ import Testing
     /// Out-of-order claims with the smallest pools and every decoder count: the stream decodes to the end (a slot
     /// overwritten, or a block the consumer waits for left without a buffer, would hang or corrupt it), every buffer
     /// back. The consumer lags, so decoding runs as far ahead as the pool lets it.
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 2, 3, 4, 8], [0, 1, 2])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [1, 2, 3, 4, 8], [0, 1, 2])
     func reorderedTailFinishes(decoders: Int, extraBuffers: Int) async throws {
         try await Self.decodeToTheEnd(decoders: decoders, extraBuffers: extraBuffers, blockSize: 10_000)
     }
@@ -100,6 +101,9 @@ import Testing
         )
         let tailStart = stage.blocks.count - min(stage.blocks.count, min(decoders, stage.blocks.count) + extraBuffers)
         let pool = source.pool
+        let published = PublishedBlocks()
+        source.observer = { if case let .published(block) = $0 { published.record(block) } }
+        let blockCount = stage.blocks.count
         let decoded: Result<[UInt8], TestFailure> = await source.withDecoding { _ in
             var joined: [UInt8] = []
             do throws(TestFailure) {
@@ -110,7 +114,9 @@ import Testing
                     _ = consume block
                     // Before and in the tail, a lagging consumer: every buffer fills before it takes the next block, so
                     // the blocks published span as far as they can (a slot per buffer alone is overwritten).
-                    if index >= tailStart - decoders - extraBuffers - 4 { try? await Task.sleep(for: .milliseconds(2)) }
+                    if index >= tailStart - decoders - extraBuffers - 4 {
+                        await published.wait(above: index, count: min(pool.count, blockCount - index - 1))
+                    }
                 }
             } catch {
                 return .failure(error)
@@ -124,15 +130,17 @@ import Testing
     /// A block failing among the reordered tail: the first block claimed there fails at once, a lower one claimed after
     /// it fails later. The consumer gets every block before the lower one, then its failure (one decoder: it must go on
     /// past its own failure and past claims above it, or no one decodes the lower blocks and the consumer waits forever).
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 2, 8])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [1, 2, 8])
     func lowestFailingBlockInTheTail(decoders: Int) async throws {
         let (plain, _) = try Self.stream.get()
         let tail = Array(Self.claimOrder(plain.blocks, tail: decoders + 3).suffix(decoders + 3))
         let first = tail[0]
         let lower = try #require(tail.dropFirst().first { $0 < first }, "no lower block claimed after the first: \(tail)")
         var stage = plain
-        stage.failing = [first: 0, lower: 20_000]
+        stage.failing = [first: 0]
+        stage.failsAfter = [lower: first]
         for _ in 0..<3 {
+            stage.failed = FailedBlocks()
             let source = ParallelBlockDecoder(
                 stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 10_000, decoders: decoders,
                 extraBuffers: 3, scratchCapacity: 10_064
@@ -163,7 +171,7 @@ import Testing
 
     /// Cancelling while the tail's blocks are published out of order (its last-claimed block held back): the consumer
     /// gets the cancellation failure, and every buffer comes back, the published blocks' included.
-    @Test(.timeLimit(.minutes(1))) func cancellingInTheTailReleasesEveryBuffer() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func cancellingInTheTailReleasesEveryBuffer() async throws {
         let (plain, _) = try Self.stream.get()
         let tailCount = 4 + 4
         let tailStart = plain.blocks.count - tailCount
@@ -176,7 +184,10 @@ import Testing
             stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 10_000, decoders: 4,
             extraBuffers: 4, scratchCapacity: 10_064
         )
-        let failure: TestFailure? = await Task {
+        // The tail's blocks but the held one, published (the observer only signals: it runs under the source's lock).
+        let tailPublished = AsyncLatch(count: tailCount - 1)
+        source.observer = { if case let .published(block) = $0, block >= tailStart { tailPublished.arrive() } }
+        let failure: TestFailure? = await Task(executorPreference: OwnThreads.executor) {
             let result: TestFailure? = await source.withDecoding { _ in
                 do throws(TestFailure) {
                     for _ in 0..<tailStart {
@@ -184,7 +195,7 @@ import Testing
                         _ = consume block
                     }
                     // The tail's other blocks are published meanwhile.
-                    try? await Task.sleep(for: .milliseconds(100))
+                    await tailPublished.wait()
                     withUnsafeCurrentTask { $0?.cancel() }
                     gate.open()
                     while let block = try await source.nextBlock() {
@@ -204,10 +215,59 @@ import Testing
 
 /// Every decoder count and small pool, over blocks small enough for long tails of varied sizes.
 @Suite(.bulk) struct BlockDecoderTailBulkTests {
-    @Test(.timeLimit(.minutes(5)), arguments: 1...8, [700, 3_000])
+    @Test(.ownThreads(timeLimit: .minutes(5)), arguments: 1...8, [700, 3_000])
     func reorderedTailsFinish(decoders: Int, blockSize: Int) async throws {
         for extraBuffers in 0...4 {
             try await BlockDecoderTailTests.decodeToTheEnd(decoders: decoders, extraBuffers: extraBuffers, blockSize: blockSize)
+        }
+    }
+}
+
+/// The blocks a ``ParallelBlockDecoder`` has published (its observer records them, under the source's lock), for a
+/// consumer to wait until as many as it wants are waiting to be taken.
+final class PublishedBlocks: Sendable {
+    private struct State {
+        var published = Set<Int>()
+        var wanted: (above: Int, count: Int)?
+        var waiter: CheckedContinuation<Void, Never>?
+
+        func has(above: Int, count: Int) -> Bool { published.count { $0 > above } >= count }
+    }
+
+    private let state = Mutex(State())
+
+    func record(_ block: Int) {
+        let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            state.published.insert(block)
+            guard let wanted = state.wanted, state.has(above: wanted.above, count: wanted.count) else { return nil }
+            state.wanted = nil
+            return state.waiter.take()
+        }
+        waiter?.resume()
+    }
+
+    /// Suspends until `count` blocks past `above` are published (one task waits at a time), or until the task is
+    /// cancelled (the time limit's cancellation), which records an issue: a missing signal fails instead of hanging.
+    func wait(above: Int, count: Int) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let ready = state.withLock { state -> Bool in
+                    if state.has(above: above, count: count) || Task.isCancelled { return true }
+                    state.wanted = (above, count)
+                    state.waiter = continuation
+                    return false
+                }
+                if ready { continuation.resume() }
+            }
+        } onCancel: {
+            let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+                state.wanted = nil
+                return state.waiter.take()
+            }
+            waiter?.resume()
+        }
+        if Task.isCancelled, !state.withLock({ $0.has(above: above, count: count) }) {
+            Issue.record("cancelled waiting for \(count) blocks published past block \(above)")
         }
     }
 }

@@ -43,6 +43,25 @@ extension DeflateFormat {
         }
     }
 
+    /// What ``combine(_:_:shift:secondLength:)`` needs of a second piece beyond its checksum, from its length alone: for
+    /// gzip, `x^(8·length)` modulo CRC-32's polynomial (about 40 of the multiplications `CRC32.combine` makes); 0
+    /// otherwise. A parallel coder computes it on the worker that made the piece, outside the lock that orders the
+    /// pieces, so combining under that lock is one multiplication (a whole `CRC32.combine` there held it 1–2 µs a piece).
+    func shift(forLength length: Int) -> UInt32 {
+        self == .gzip ? CRC32Shift.power(byteCount: length) : 0
+    }
+
+    /// The checksum of two pieces end to end, as ``combine(_:_:secondLength:)``, with the second's
+    /// ``shift(forLength:)`` computed beforehand.
+    @inline(__always)
+    func combine(_ first: UInt32, _ second: UInt32, shift: UInt32, secondLength: Int) -> UInt32 {
+        switch self {
+        case .raw: 0
+        case .zlib: Adler32.combine(first, second, secondLength: secondLength)
+        case .gzip: CRC32Shift.multiply(shift, first) ^ second
+        }
+    }
+
     /// The header an encoder writes: nothing for raw DEFLATE; zlib's 2 bytes (DEFLATE, a 32 KB window, `level`'s
     /// class); gzip's 10 (no flags, no time, the extra flags for the slowest and fastest levels, unknown OS).
     ///
@@ -462,5 +481,43 @@ enum DeflateAlphabet {
                 value: Int(Deflate.distanceBases[symbol]), extraBits: Int(Deflate.distanceExtraBits[symbol])
             )
         }
+    }
+}
+
+/// CRC-32's combine in two halves (zlib's `crc32_combine_gen` and `crc32_combine_op`): the power of `x` a piece's length
+/// shifts by, and the multiplication by it. Bytes' `CRC32.combine` does both at once; parallel coders split them to
+/// keep the first out of their locks. (Proposed for Bytes as `CRC32.shift(byteCount:)` and
+/// `CRC32.combine(_:_:shift:)`; until then, here.)
+package enum CRC32Shift {
+    /// `x^(8·byteCount)` modulo the polynomial, bit-reflected: about `log2(byteCount)` squarings and as many
+    /// multiplications, 32 steps each.
+    package static func power(byteCount: Int) -> UInt32 {
+        precondition(byteCount >= 0, "Negative length")
+        var power: UInt32 = 1 << 31 // x^0, bit-reflected.
+        var square: UInt32 = 1 << 30 // x^1
+        for _ in 0..<3 {
+            square = multiply(square, square)
+        } // x^8: one byte.
+        var remaining = UInt64(byteCount)
+        while remaining != 0 {
+            if remaining & 1 != 0 { power = multiply(square, power) }
+            remaining &>>= 1
+            square = multiply(square, square)
+        }
+        return power
+    }
+
+    /// `a·b` modulo the polynomial, both bit-reflected (zlib's `multmodp`).
+    @inline(__always)
+    package static func multiply(_ a: UInt32, _ b: UInt32) -> UInt32 {
+        var mask: UInt32 = 1 << 31
+        var product: UInt32 = 0
+        var b = b
+        while mask != 0 {
+            if a & mask != 0 { product ^= b }
+            mask &>>= 1
+            b = b & 1 != 0 ? b &>> 1 ^ 0xEDB8_8320 : b &>> 1
+        }
+        return product
     }
 }

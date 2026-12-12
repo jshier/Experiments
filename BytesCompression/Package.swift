@@ -117,11 +117,19 @@ let package = Package(
         // (The lzfse and libzbitmap C references that BytesCompression's LZFSE, LZVN, and LZBITMAP coders were
         // checked against are no longer built: `Tools/test-data fetch c-references` has their source, and
         // Benchmarks/RESULTS-lz4-lzfse.md and RESULTS-lzbitmap.md say how to add them back as targets.)
+        // The RAR5 decoder's tests' and benchmarks' one header walk (its types `package`; no product: NativeRar, which
+        // has the archive layer proper, depends on this package).
+        .target(
+            name: "RAR5TestArchives",
+            dependencies: [.product(name: "Bytes", package: "Bytes")],
+            path: "Tests/RAR5TestArchives",
+            swiftSettings: commonSettings
+        ),
         .testTarget(
             name: "BytesCompressionTests",
             dependencies: [
                 "BytesCompression", "BytesCompressionAsync", "CLibDeflate", "CBrotli", "CZstd", "CLZMA", "CBZip2",
-                "BytesReferenceCodecs",
+                "BytesReferenceCodecs", "RAR5TestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 // Pipelines of codecs and TLS records (PipelineTests).
@@ -145,6 +153,7 @@ let package = Package(
                 "CLZMA",
                 "CBZip2",
                 "BytesReferenceCodecs",
+                "RAR5TestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),

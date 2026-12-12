@@ -18,6 +18,32 @@ public struct Timestamp: Sendable, Hashable {
     }
 }
 
+public extension Timestamp {
+    /// A Windows FILETIME (100-nanosecond ticks since 1601, unsigned: RAR's and 7z's times) as seconds and nanoseconds
+    /// since 1970. Exact for every value: the arithmetic is unsigned on either side of the Unix epoch, a time before it
+    /// is its seconds rounded down with the nanoseconds above them, and the seconds (at most 2^64 / 10^7) fit an
+    /// `Int64`.
+    @inlinable
+    init(windowsFileTime value: UInt64) {
+        let epoch: UInt64 = 116_444_736_000_000_000
+        if value >= epoch {
+            let ticks = value &- epoch
+            self.init(seconds: Int64(ticks / 10_000_000), nanoseconds: UInt32(ticks % 10_000_000) &* 100)
+        } else {
+            let ticks = epoch &- value
+            let seconds = (ticks &+ 9_999_999) / 10_000_000
+            self.init(seconds: -Int64(seconds), nanoseconds: UInt32(seconds &* 10_000_000 &- ticks) &* 100)
+        }
+    }
+}
+
+extension Timestamp {
+    /// A `stat` time.
+    init(_ time: timespec) {
+        self.init(seconds: Int64(time.tv_sec), nanoseconds: UInt32(time.tv_nsec))
+    }
+}
+
 /// An entry's times. Those left `nil` are left as the file system sets them (the time of extraction).
 public struct EntryTimes: Sendable, Hashable {
     public var modification: Timestamp?
@@ -174,8 +200,8 @@ struct AttributeList {
     }
 
     /// Sets them on `name` in `directory` (one component, or a path resolved without following links), on a symbolic
-    /// link itself.
-    mutating func apply(_ directory: Int32, _ name: UnsafePointer<CChar>) -> Int32 {
+    /// link itself; `options` adds to `FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY` (`FSOPT_RESOLVE_BENEATH`).
+    mutating func apply(_ directory: Int32, _ name: UnsafePointer<CChar>, options: UInt32 = 0) -> Int32 {
         if isEmpty { return 0 }
         let count = count
         var span = values.mutableSpan
@@ -183,7 +209,7 @@ struct AttributeList {
         // NUL-terminated string, valid for this call; the list and the 64-byte buffer (never `nil`) are this value's
         // own, valid inside `withUnsafeMutableBytes`, `count` at most 64; the call only reads them.
         return span.withUnsafeMutableBytes { values in
-            unsafe Sys.setattrlistat(directory, name, &list, values.baseAddress!, count, UInt32(FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY))
+            unsafe Sys.setattrlistat(directory, name, &list, values.baseAddress!, count, UInt32(FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY) | options)
         }
     }
 }
@@ -209,11 +235,36 @@ public struct ExtendedAttributeBlob: Sendable {
     /// Appends one attribute.
     public mutating func append(name: String, value: RawSpan) {
         let size = 4 + name.utf8.count + 1 + value.byteCount
+        reserve(size)
         bytes.append(UInt32(size), as: Byte4.self, .littleEndian)
         bytes.append(contentsOf: name.utf8)
         bytes.append(0)
         bytes.append(copying: value)
     }
+
+    /// Appends one attribute, its name given as bytes (without a NUL: no String to make), its room reserved at once.
+    public mutating func append(name: RawSpan, value: RawSpan) {
+        let size = 4 + name.byteCount + 1 + value.byteCount
+        reserve(size)
+        bytes.append(UInt32(size), as: Byte4.self, .littleEndian)
+        bytes.append(copying: name)
+        bytes.append(0)
+        bytes.append(copying: value)
+    }
+
+    /// Room for `size` more bytes, grown at most once per attribute (geometrically: an exact reservation per append would
+    /// copy the whole blob each time).
+    private mutating func reserve(_ size: Int) {
+        if bytes.capacity - bytes.count < size { bytes.reserveCapacity(max(bytes.count + size, 2 * bytes.capacity)) }
+    }
+
+    /// Removes every attribute, keeping the buffer's capacity if `keepingCapacity` (a blob reused from entry to entry).
+    public mutating func removeAll(keepingCapacity: Bool = false) {
+        bytes.removeAll(keepingCapacity: keepingCapacity)
+    }
+
+    /// Whether there are no attributes.
+    public var isEmpty: Bool { bytes.isEmpty }
 
     /// Calls `body` with each attribute's name and value, in order.
     ///
@@ -590,12 +641,14 @@ public struct Quarantine: Sendable, Hashable {
     }
 }
 
-/// NUL-terminated copies of byte runs, on the stack.
+/// NUL-terminated copies of byte runs, on the stack up to 1,024 bytes with the NUL (`withUnsafeTemporaryAllocation`'s
+/// limit): every `EntryPath` (under `PATH_MAX`, 1,024, bytes) fits; a longer run (a symbolic link's target) is copied
+/// to the heap.
 enum CString {
     /// Calls `body` with a NUL-terminated copy of `count` bytes at `bytes`.
     @inline(__always)
     static func with<R, E: Error>(_ bytes: UnsafeRawPointer, count: Int, _ body: (UnsafePointer<CChar>) throws(E) -> R) throws(E) -> R {
-        // `count + 1` bytes of stack: the caller's `count` bytes, then the NUL.
+        // `count + 1` bytes: the caller's `count` bytes, then the NUL (on the stack up to 1,024 of them).
         try withUnsafeTemporaryAllocation(byteCount: count + 1, alignment: 1) { buffer throws(E) -> R in
             // Unsafe (the next two): copies the caller's bytes into the temporary buffer and stores a NUL after them.
             // Safe: the caller keeps `count` readable bytes at `bytes` for the call (the contract; with a count of 0

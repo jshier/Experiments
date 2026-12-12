@@ -90,7 +90,7 @@ let benchmarks: @Sendable () -> Void = {
                             let file = try MacEncodedFile(path: Inputs.file(format, mebibytes: mebibytes))
                             defer { file.close() }
                             let verified = try await file.verify()
-                            precondition(verified.first?.dataForkSize == mebibytes << 20, "\(format): decoded \(String(describing: verified.first?.dataForkSize))")
+                            precondition(verified.dataForkBytes == mebibytes << 20, "\(format): decoded \(verified.dataForkBytes)")
                         },
                         teardown: { Inputs.remove() }
                     )

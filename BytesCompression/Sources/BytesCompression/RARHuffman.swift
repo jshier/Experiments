@@ -60,8 +60,8 @@ struct RAREntry: Equatable {
 
 /// One code's tables, at a fixed place in a decoder's workspace.
 ///
-/// Layout: the primary lookup (`1 << bits` entries), the canonical limits and positions (16 each), the symbols in code
-/// order (`symbolCount` 16-bit values), and each symbol's entry without its length (`symbolCount` entries).
+/// Layout: the primary lookup (`1 << bits` entries), then Bytes' `HuffmanTable.CanonicalCode` with each symbol's entry
+/// without its length, in code order (its limits and offsets for the codes longer than the lookup).
 @safe
 struct RARCodeTable {
     let base: UnsafeMutableRawPointer
@@ -71,7 +71,7 @@ struct RARCodeTable {
     let symbolCount: Int
 
     static func byteCount(bits: Int, symbolCount: Int) -> Int {
-        let size = 4 &* (1 &<< bits) &+ 4 &* 16 &+ 4 &* 16 &+ 2 &* symbolCount &+ 4 &* symbolCount
+        let size = 4 &* (1 &<< bits) &+ HuffmanTable.CanonicalCode<UInt32>.byteCount(symbolCount: symbolCount)
         return (size &+ 63) & ~63
     }
 
@@ -83,25 +83,11 @@ struct RARCodeTable {
     }
 
     // Unsafe: typed views of the layout's regions. Safe: the owner's workspace holds `byteCount(bits:symbolCount:)`
-    // bytes at `base`, 64-byte aligned, and each region is aligned for its type.
-    @inline(__always) private var primaryBytes: Int { 4 &* (1 &<< bits) }
+    // bytes at `base`, 64-byte aligned, and the canonical code's region starts 64-byte aligned (the lookup's 4-byte
+    // entries are at least 2^7).
     @inline(__always) var primary: UnsafeMutablePointer<UInt32> { unsafe base.assumingMemoryBound(to: UInt32.self) }
-    /// `limits[l]`: the first left-aligned 16-bit code past every code of `l` bits or fewer.
-    @inline(__always) var limits: UnsafeMutablePointer<UInt32> {
-        unsafe base.advanced(by: primaryBytes).assumingMemoryBound(to: UInt32.self)
-    }
-
-    /// `positions[l]`: the index in `sorted` of the first code of `l` bits.
-    @inline(__always) var positions: UnsafeMutablePointer<UInt32> {
-        unsafe base.advanced(by: primaryBytes &+ 64).assumingMemoryBound(to: UInt32.self)
-    }
-
-    @inline(__always) var sorted: UnsafeMutablePointer<UInt16> {
-        unsafe base.advanced(by: primaryBytes &+ 128).assumingMemoryBound(to: UInt16.self)
-    }
-
-    @inline(__always) var symbolEntries: UnsafeMutablePointer<UInt32> {
-        unsafe base.advanced(by: (primaryBytes &+ 128 &+ 2 &* symbolCount &+ 3) & ~3).assumingMemoryBound(to: UInt32.self)
+    @inline(__always) var canonical: HuffmanTable.CanonicalCode<UInt32> {
+        unsafe HuffmanTable.CanonicalCode(base + 4 &* (1 &<< bits), symbolCount: symbolCount, maximumLength: 15)
     }
 
     /// Builds the tables from `lengths` (one per symbol, 0–15), each symbol's entry given by `entry` (its length is
@@ -109,66 +95,19 @@ struct RARCodeTable {
     /// entry wherever both codes fit the lookup.
     ///
     /// Any lengths are accepted, as unrar accepts them, and decode exactly as unrar's `MakeDecodeTables` and
-    /// `DecodeNumber` decode them: a code's length is the first whose left-aligned limit is above the next 16 bits (15
-    /// if none below 15 is), and a position past the symbols gives symbol 0. (Archives exist whose content depends on
-    /// it: libarchive's `test_read_format_rar5_bad_tables.rar` decodes to its CRC through an over-subscribed table.)
-    /// The result depends only on the code's own bits, so lookups of any width give it.
+    /// `DecodeNumber` decode them: a code's length is the first whose left-aligned limit is above the next bits (15
+    /// if none below 15 is), a place past the used symbols gives symbol 0, and one past the alphabet the first place.
+    /// (Archives exist whose content depends on it: libarchive's `test_read_format_rar5_bad_tables.rar` decodes to its
+    /// CRC through an over-subscribed table.) The result depends only on the code's own bits, so lookups of any width
+    /// give it.
     @inline(__always)
     func build(lengths: UnsafePointer<UInt8>, pairs: Bool = false, entry: (Int) -> RAREntry) {
-        var counts = InlineArray<16, UInt32>(repeating: 0)
-        for symbol in 0..<symbolCount {
-            // Unsafe: reads within the caller's `symbolCount` lengths.
-            counts[Int(unsafe lengths[symbol] & 15)] &+= 1
-        }
-        counts[0] = 0
-        // unrar's `DecodeLen` (the limits, left-aligned to 16 bits, more when over-subscribed) and `DecodePos`. (At most
-        // 306 symbols: the limits stay below 2^24, increasing.)
-        var code: UInt32 = 0
-        var position: UInt32 = 0
-        unsafe limits[0] = 0
-        unsafe positions[0] = 0
-        for length in 1..<16 {
-            unsafe positions[length] = position
-            code &+= counts[length]
-            unsafe limits[length] = code &<< UInt32(16 &- length)
-            position &+= counts[length]
-            code &<<= 1
-        }
-        // The symbols in code order (`DecodeNum`, zeros past them), and each one's entry.
-        var next = InlineArray<16, UInt32>(repeating: 0)
-        for length in 0..<16 {
-            next[length] = unsafe positions[length]
-        }
-        for symbol in 0..<symbolCount {
-            unsafe sorted[symbol] = 0
-        }
-        for symbol in 0..<symbolCount {
-            unsafe symbolEntries[symbol] = entry(symbol).raw
-            let length = Int(unsafe lengths[symbol] & 15)
-            guard length > 0 else { continue }
-            unsafe sorted[Int(next[length])] = UInt16(truncatingIfNeeded: symbol)
-            next[length] &+= 1
-        }
-        // The primary lookup: each length's range of indices, the rest long codes.
-        let size = 1 &<< bits
-        let shift = UInt32(16 &- bits)
-        var index = 0
-        for length in 1...bits {
-            let end = min(Int(unsafe limits[length] &>> shift), size)
-            let step = bits &- length
-            let base = index
-            while index < end {
-                let position = Int(unsafe positions[length]) &+ (index &- base) &>> step
-                let symbol = position < symbolCount ? Int(unsafe sorted[position]) : 0
-                unsafe primary[index] = unsafe symbolEntries[symbol] | UInt32(length)
-                index &+= 1
-            }
-        }
-        let long = RAREntry(kind: .long, length: 0, payload: 0).raw
-        while index < size {
-            unsafe primary[index] = long
-            index &+= 1
-        }
+        // Unsafe: the canonical code's build. Safe: `lengths` holds `symbolCount` lengths of 0–15 (the decoder's
+        // table reader makes no others), and the lookup has `1 << bits` entries.
+        unsafe canonical.build(
+            lengths: lengths, primary: primary, primaryBits: bits, long: RAREntry(kind: .long, length: 0, payload: 0).raw,
+            entry: { entry($0).raw }, withLength: { $0 | UInt32(truncatingIfNeeded: $1) }
+        )
         if pairs { addPairs() }
     }
 
@@ -196,80 +135,12 @@ struct RARCodeTable {
         }
     }
 
-    /// The entry of a code longer than the lookup, from the next 16 bits (left-aligned): unrar's `DecodeNumber`, whose
-    /// codes past every limit are 15 bits, and whose positions past the symbols give the first sorted symbol
-    /// (`DecodeNum[0]`: an incomplete code's unused codes).
+    /// The entry of a code longer than the lookup, from the next bits (`window`, the first at bit 63, at least 15
+    /// valid): unrar's `DecodeNumber`, whose codes past every limit are 15 bits, and whose places past the symbols give
+    /// symbol 0 within the alphabet and the first place past it (its zero-filled `DecodeNum`).
     @inline(__always)
-    func decodeLong(_ next16: UInt32) -> RAREntry {
-        var length = bits &+ 1
-        while length < 15, unsafe next16 >= limits[length] {
-            length &+= 1
-        }
-        let offset = unsafe (next16 &- limits[length &- 1]) &>> UInt32(16 &- length)
-        let position = Int(unsafe positions[length]) &+ Int(offset)
-        let symbol = Int(unsafe sorted[position < symbolCount ? position : 0])
-        return RAREntry(raw: unsafe symbolEntries[symbol] | UInt32(length))
-    }
-}
-
-/// RAR's bits, most significant first, from a buffer with at least 16 readable bytes past its data (the decoders keep
-/// that slack, zeros past the input's end).
-struct RARBits {
-    /// The next bit in bit 63; `count` of them valid (at least 56 after a refill).
-    var bits: UInt64 = 0
-    var count = 0
-    /// The next byte to load, as an offset from the buffer's start.
-    var next = 0
-
-    /// Fills `bits` to at least 56 valid bits.
-    ///
-    /// - Precondition: 8 bytes are readable at `next` (the buffer's slack).
-    @inline(__always)
-    mutating func refill(_ buffer: UnsafeRawPointer) {
-        // Unsafe: an 8-byte load. Safe: the caller keeps `next` within the data plus its slack.
-        let word = UInt64(bigEndian: unsafe buffer.loadUnaligned(fromByteOffset: next, as: UInt64.self))
-        bits |= word &>> UInt64(truncatingIfNeeded: count)
-        next &+= (63 &- count) &>> 3
-        count |= 56
-    }
-
-    /// The next `n` bits (1–32) without consuming them.
-    @inline(__always)
-    func peek(_ n: Int) -> UInt64 { bits &>> UInt64(truncatingIfNeeded: 64 &- n) }
-
-    @inline(__always)
-    mutating func consume(_ n: Int) {
-        bits &<<= UInt64(truncatingIfNeeded: n)
-        count &-= n
-    }
-
-    /// Reads `n` bits (0–32): 0 reads nothing.
-    @inline(__always)
-    mutating func read(_ n: Int) -> UInt64 {
-        // A shift by 64 is 0 in Swift's `&>>` only for the masked count: guard the 0 case without a branch.
-        let value = (bits &>> 1) &>> UInt64(truncatingIfNeeded: 63 &- n)
-        consume(n)
-        return value
-    }
-
-    /// The bit position: bits consumed from the buffer's start.
-    @inline(__always) var position: Int { next &* 8 &- count }
-
-    /// Moves to bit `position` and refills.
-    ///
-    /// - Precondition: 8 bytes are readable at `position / 8`.
-    @inline(__always)
-    mutating func seek(to position: Int, _ buffer: UnsafeRawPointer) {
-        next = position &>> 3
-        bits = 0
-        count = 0
-        unsafe refill(buffer)
-        consume(position & 7)
-    }
-
-    /// Skips to the next byte boundary.
-    @inline(__always)
-    mutating func alignToByte() {
-        consume(count & 7)
+    func decodeLong(_ window: UInt64) -> RAREntry {
+        let (entry, length, _) = canonical.decode(window, from: bits &+ 1, outOfRange: .firstPlace)
+        return RAREntry(raw: entry | UInt32(truncatingIfNeeded: length))
     }
 }

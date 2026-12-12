@@ -1,32 +1,28 @@
 internal import Bytes
 internal import BytesCompression
 
-/// A coder BytesCompression decodes: LZMA, LZMA2, Deflate, Deflate64, bzip2, each through its streaming decoder.
-///
-/// 7z's LZMA2 coder stores raw LZMA2 chunks, a format `Decompressor` takes only inside an `.xz` stream: the coder
-/// feeds the decoder a stream header and a block header it makes (the block's filter the LZMA2 dictionary from the
-/// coder's property), then the chunks, and stops once it has the coder's output size, never reaching the index and
-/// footer an xz file would have. (A raw `DecompressionFormat.lzma2` would remove the 24 bytes and their CRCs:
-/// RESULTS.md's proposals.)
+/// A coder BytesCompression decodes: LZMA, LZMA2 (raw chunks, `DecompressionFormat.lzma2`), Deflate, Deflate64, bzip2,
+/// each through its streaming decoder.
 final class DecoderStream: ByteStream {
     let input = StreamInput()
-    private var decompressor = Decompressor()
+    private var decompressor: Decompressor
     /// Output still to come: the coder's unpack size, less what's been produced.
     private var remaining = 0
-    /// Bytes fed to the decoder before the input (LZMA2's xz framing), and how many it has taken.
-    private var prefix: [UInt8] = []
-    private var prefixConsumed = 0
+
+    /// A stream whose LZMA and LZMA2 windows start at `minimumWindowSize` at least (capped by each stream's dictionary):
+    /// a decoder reused across folders of several sizes allocates its window once.
+    init(minimumWindowSize: Int = 0) {
+        decompressor = Decompressor(minimumWindowSize: minimumWindowSize)
+    }
 
     /// Starts a stream of `format` with `size` bytes of output.
-    func reset(format: DecompressionFormat, size: Int, prefix: [UInt8] = []) throws(SevenZipError) {
+    func reset(format: DecompressionFormat, size: Int) throws(SevenZipError) {
         do throws(BytesError) {
             try decompressor.reset(for: format)
         } catch {
             throw .unsupportedFeature("the coder's properties")
         }
         remaining = size
-        self.prefix = prefix
-        prefixConsumed = 0
     }
 
     /// Frees the decoders' windows (after a large folder).
@@ -38,17 +34,9 @@ final class DecoderStream: ByteStream {
         guard remaining > 0 else { return false }
         guard output.freeCapacity > 0 else { return true }
         while true {
-            let progress: TransformProgress
-            if prefixConsumed < prefix.count {
-                let prefix = prefix
-                let start = prefixConsumed
-                progress = try decode(prefix.span.bytes.extracting(start..<prefix.count), into: &output)
-                prefixConsumed += progress.consumed
-            } else {
-                progress = try input.consume { span throws(SevenZipError) -> (consumed: Int, result: TransformProgress) in
-                    let progress = try self.decode(span, into: &output)
-                    return (progress.consumed, progress)
-                }
+            let progress = try input.consume { span throws(SevenZipError) -> (consumed: Int, result: TransformProgress) in
+                let progress = try self.decode(span, into: &output)
+                return (progress.consumed, progress)
             }
             if progress.produced > 0 {
                 guard progress.produced <= remaining else {
@@ -64,10 +52,6 @@ final class DecoderStream: ByteStream {
             case .needsOutput:
                 return true
             case .needsInput:
-                if prefixConsumed < prefix.count {
-                    guard progress.consumed > 0 else { throw .decoding(.invalidValue, "") }
-                    continue
-                }
                 if progress.consumed > 0, input.availableCount > 0 { continue }
                 guard try input.fill() else { throw .decoding(.insufficientData, "") }
             }
@@ -81,27 +65,6 @@ final class DecoderStream: ByteStream {
             throw .unsupportedFeature("a feature of the coder's stream")
         } catch {
             throw .decoding(error, "")
-        }
-    }
-
-    // MARK: Formats
-
-    /// The xz framing that carries raw LZMA2 chunks: a stream header (no check) and a block header whose one filter is
-    /// LZMA2 with `dictionaryByte`.
-    static func xzPrefix(dictionaryByte: UInt8) -> [UInt8] {
-        var bytes: [UInt8] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x00]
-        appendLittleEndian(CRC32.checksum([UInt8](arrayLiteral: 0x00, 0x00).span.bytes), to: &bytes)
-        // Block header: size (3 + 1) × 4 = 12 bytes, flags (one filter, no sizes), LZMA2 (0x21) with one property
-        // byte, padding, CRC-32.
-        let header: [UInt8] = [0x02, 0x00, 0x21, 0x01, dictionaryByte, 0x00, 0x00, 0x00]
-        bytes.append(contentsOf: header)
-        appendLittleEndian(CRC32.checksum(header.span.bytes), to: &bytes)
-        return bytes
-    }
-
-    private static func appendLittleEndian(_ value: UInt32, to bytes: inout [UInt8]) {
-        for shift in stride(from: 0, to: 32, by: 8) {
-            bytes.append(UInt8(truncatingIfNeeded: value >> UInt32(shift)))
         }
     }
 }

@@ -3,6 +3,7 @@
 // finding 8).
 import Bytes
 import BytesTestSupport
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
@@ -124,5 +125,16 @@ import Testing
             try open(Self.xarHeader(magic: "XAR!", version: 2, tocCompressedSize: 0))
         }
         #expect(throws: AEAError.invalidArchive("XAR version 2, header size 28")) { try open(Self.xarHeader(version: 2, tocCompressedSize: 0)) }
+    }
+
+    /// A decoder's limit (a dictionary or window larger than it allows) reads as memory, not damage: the data may be
+    /// valid. Other decoding failures still say what failed.
+    @Test func decoderLimitsReadAsMemory() {
+        #expect(AEAError.decompressionFailed(segment: 3, .limitExceeded).description == "segment 3 needs more memory to decompress than allowed")
+        #expect(AEAError.blockDecompressionFailed(block: 2, .limitExceeded).description == "block 2 needs more memory to decompress than allowed")
+        #expect(AEAError.streamDecompressionFailed(block: 1, .limitExceeded).description == "the compressed stream needs more memory to decompress than allowed")
+        #expect(AEAError.decompressionFailed(segment: 3, .invalidValue).description == "segment 3 failed to decompress: \(BytesError.invalidValue)")
+        #expect(AEAError.streamDecompressionFailed(block: 1, .checksumMismatch).description
+            == "the compressed stream failed to decompress: \(BytesError.checksumMismatch)")
     }
 }

@@ -11,6 +11,10 @@ public struct ExtractionSettings: Sendable {
     /// Writer tasks: each takes jobs, compresses (and decodes, in its source's ``ContentSource/write(_:to:)``), then
     /// writes. Default: one per performance core.
     public var writers = DiskDefaults.writers
+    /// What the source holds, when its headers say before the run: ``Extraction/run(into:source:settings:_:)`` starts
+    /// no more ``writers`` than it can use (one per entry and per MiB of file bytes), so a small archive doesn't pay
+    /// for a writer per core. `nil`: unknown, all of them. A count too low costs only parallelism.
+    public var expectedWork: ExpectedWork?
     /// File system calls at once: the extraction's file system lanes, which the writers hand their calls to (each
     /// blocks a dispatch thread in the call). APFS contends beyond a few, so CPU work stays on the writers and the calls
     /// go to the lanes.
@@ -20,6 +24,12 @@ public struct ExtractionSettings: Sendable {
     package var queueCapacity = 16_384
     /// Bytes of queued jobs' paths.
     package var queuePathBytes = 4 << 20
+    /// Small whole files a writer prepares at most before it makes them, in one file system lane's job
+    /// (``PreparedFiles``).
+    package var preparedFiles = 16
+    /// Bytes of prepared files (their stored forms and paths) from which a writer makes them at once. Each writer has
+    /// two arenas of this and the largest prepared file (1 MiB): with 512 KiB, 3 MiB a writer at most.
+    package var preparedBytes = 512 << 10
     /// The largest file a writer gathers from several writes before writing it (bigger ones stream): its staging
     /// buffer's size. Pages past 2 MiB are given back after each use.
     package var stagingCapacity = 1 << 20
@@ -37,6 +47,11 @@ public struct ExtractionSettings: Sendable {
     public var progress: ExtractionProgress?
     /// Measure time per kind of work (``ExtractionReport/phaseSeconds``, ``ExtractionReport/writerSeconds``).
     public var collectsTimings = false
+    /// Tests' observer: called with the job's sequence number when a writer or the planner starts waiting for an
+    /// earlier job at the same item (``DuplicatePolicy/keepLast``), after the waiter is registered and before it
+    /// suspends, so a test can release the earlier job then. It runs under the job states' lock: it may resume tasks
+    /// but must not call back into the extraction. `nil` (the default) costs one check on the waiting path only.
+    package var onJobWait: (@Sendable (Int) -> Void)?
 }
 
 /// What an extraction does with entries that are one item on the destination's volume: one path named twice, or two
@@ -189,8 +204,10 @@ public struct ExtractionReport<SourceFailure: Error> {
 public enum ExtractionPhase: Sendable, Hashable, CaseIterable {
     /// The plan (the caller's walk): directories made, files queued, the rest recorded. The writers run alongside.
     case planning
-    /// The passes after the writers, in the order they run.
-    case hardLinks, specialFiles, symbolicLinks, deferred, directories
+    /// The passes after the writers, in the order they run: file copies (``Planner/fileCopy(_:ofPath:metadata:tag:)``),
+    /// hard links, special files, symbolic links (and hard links to them), deferred metadata, the copies made for hard
+    /// links the volume refused, and directories' metadata.
+    case fileCopies, hardLinks, specialFiles, symbolicLinks, deferred, refusedLinkCopies, directories
 }
 
 /// A kind of writer work, timed in ``ExtractionReport/writerSeconds`` (with ``ExtractionSettings/collectsTimings``).
@@ -293,6 +310,8 @@ public enum Extraction {
         let started = MonotonicClock.now
         let shortfallsBefore = destination.shortfalls
         if settings.writers > 0, destination.options.directoryResolution == .descriptors { DiskDefaults.raiseDescriptorLimit() }
+        var settings = settings
+        settings.writers = usefulWriters(settings)
         let context = ExtractionContext(destination: destination, source: source, options: settings)
         settings.progress?.setStage(.extracting)
         var planner = Planner(context)
@@ -354,10 +373,20 @@ public enum Extraction {
         report.shortfalls = destination.shortfalls - shortfallsBefore
         report.seconds = MonotonicClock.seconds(since: started)
         report.phaseSeconds = planner.phases
-        report.writerSeconds = context.timings.seconds
+        report.writerSeconds = context.timings?.seconds ?? [:]
         report.plannerWaitSeconds = Double(context.queue.pushWaitNanoseconds.load(ordering: .relaxed)) / 1e9
         report.plannerWaits = context.queue.pushWaits.load(ordering: .relaxed)
         return report
+    }
+
+    /// The writers worth starting: ``ExtractionSettings/writers``, at most one per expected entry and per MiB of
+    /// expected bytes (a large file's pieces keep several busy), at least one. Each writer started costs its task and
+    /// state (One file: 32 KB with 24 writers: 233 allocations).
+    package static func usefulWriters(_ settings: ExtractionSettings) -> Int {
+        let writers = max(1, settings.writers)
+        guard let work = settings.expectedWork else { return writers }
+        let (units, overflow) = work.entries.addingReportingOverflow(work.bytes >> 20)
+        return overflow ? writers : min(writers, max(1, units))
     }
 }
 
@@ -501,13 +530,15 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     let options: ExtractionSettings
     let queue: JobQueue<WriteJob<Source.Contents>>
     let counters = WriterCounters()
-    let timings = WorkTimings()
+    /// Writers' seconds by kind (``ExtractionSettings/collectsTimings``; `nil` otherwise).
+    let timings: WorkTimings?
     let failures = Mutex<[EntryFailure<Source.Failure>]>([])
     private let stopping = Mutex<EntryError<Source.Failure>?>(nil)
     let stopped = Atomic<Bool>(false)
-    /// Large files' slots, each made when first used.
-    let largeFiles: LargeFileTable
-    let freeLargeFiles: AsyncIndexPool
+    /// Large files' slots and their indexes, made by the planner before its first large file
+    /// (``makeLargeFileTables()``): an extraction with none makes neither. Set once, before any job names a large file
+    /// (the queue's lock orders it before a writer's read).
+    private var largeFileTables: (slots: LargeFileTable, free: AsyncIndexPool)?
     /// Every writer's path buffer, one allocation (``WriterCore/pathCapacity`` bytes a writer).
     let writerPaths: RawStorage
     /// The jobs' states, under ``DuplicatePolicy/keepLast`` (`nil` otherwise).
@@ -531,10 +562,9 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         self.options = options
         let writers = max(1, options.writers)
         queue = JobQueue(capacity: max(1, options.queueCapacity), pathBytes: options.queuePathBytes, waiters: writers)
-        largeFiles = LargeFileTable(count: max(1, options.largeFileSlots), writers: writers)
-        freeLargeFiles = AsyncIndexPool(count: max(1, options.largeFileSlots))
+        timings = options.collectsTimings ? WorkTimings() : nil
         writerPaths = RawStorage(byteCount: writers * WriterCore.pathCapacity, alignment: RawStorage.small)
-        jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1) : nil
+        jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1, onWait: options.onJobWait) : nil
         offers = jobStates != nil ? PreparedOffers(writers: writers) : nil
         lanes = FileSystemLanes(count: max(1, options.fileSystemWidth), destination: destination)
     }
@@ -542,6 +572,25 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     deinit {
         // Closed after the writers already; this covers any path that didn't get there.
         lanes.close()
+    }
+
+    /// Makes the large files' slots and index pool, if they aren't yet: the planner's alone, before it takes an index.
+    func makeLargeFileTables() {
+        guard largeFileTables == nil else { return }
+        let count = max(1, options.largeFileSlots)
+        largeFileTables = (LargeFileTable(count: count, writers: max(1, options.writers)), AsyncIndexPool(count: count))
+    }
+
+    /// The large files' slots: only once a job (or the planner's own claim) names one, after ``makeLargeFileTables()``.
+    var largeFiles: LargeFileTable {
+        guard let tables = largeFileTables else { preconditionFailure("a large file before its slots were made") }
+        return tables.slots
+    }
+
+    /// Their free indexes: as ``largeFiles``.
+    var freeLargeFiles: AsyncIndexPool {
+        guard let tables = largeFileTables else { preconditionFailure("a large file before its slots were made") }
+        return tables.free
     }
 
     var stoppingFailure: EntryError<Source.Failure>? { stopping.withLock { $0 } }

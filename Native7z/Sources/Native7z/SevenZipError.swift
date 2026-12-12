@@ -18,8 +18,13 @@ public enum SevenZipError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The named header structure is damaged: a CRC that doesn't match, or a field that can't be right (a count or
     /// size past what the archive holds, a coder graph that loops or names streams that don't exist).
     case invalidHeader(String)
-    /// The named entry (or the header) uses a coder this reader doesn't have: the method ID as 7-Zip writes it (hex)
-    /// and its name if 7-Zip has one.
+    /// An entry (or the header) uses a coder this reader doesn't have.
+    ///
+    /// The payload is the method first, then what uses it (the order other formats' `unsupportedMethod` follow):
+    /// - the coder's method ID, as the archive stores it (big-endian bytes read as one number: 0x030101 for LZMA,
+    ///   0x06F10701 for 7zAES); the description shows it in hex, with 7-Zip's name for it when 7-Zip has one
+    ///   (`Coder.name(of:)`: "LZMA", "PPMD", "ARM64", …);
+    /// - the name of the entry whose folder uses it, as the archive stores it, or `"header"` for an encoded header.
     case unsupportedMethod(UInt64, String)
     /// The named entry (or the header) uses a feature 7z defines but this reader doesn't support: external header
     /// data, coders with several outputs, a coder's properties it doesn't know.
@@ -35,7 +40,8 @@ public enum SevenZipError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The named entry's (or folder's) data isn't its recorded size.
     case sizeMismatch(String, expected: UInt64, actual: UInt64)
     /// The named entry's compressed data didn't decode: the decoder's error (`invalidValue` for corrupt data,
-    /// `insufficientData` for a stream that ends early, …).
+    /// `insufficientData` for a stream that ends early, `limitExceeded` for a dictionary larger than the decoder may
+    /// keep: not damage, a limit).
     case decoding(BytesError, String)
     /// Opening the archive, or writing what's in it, failed: Disk's error as it threw it.
     case disk(DiskError)
@@ -57,6 +63,7 @@ public enum SevenZipError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .crcMismatch(name, expected, actual):
             "CRC mismatch for '\(name)': expected \(String(expected, radix: 16)), got \(String(actual, radix: 16))."
         case let .sizeMismatch(name, expected, actual): "Size mismatch for '\(name)': expected \(expected) bytes, got \(actual)."
+        case let .decoding(.limitExceeded, name): "'\(name)' needs more memory to decompress than allowed."
         case let .decoding(error, name): "Compressed data for '\(name)' is corrupt (\(error))."
         case let .disk(error): "\(error.description.prefix(1).uppercased())\(error.description.dropFirst())."
         case .cancelled: "Cancelled."

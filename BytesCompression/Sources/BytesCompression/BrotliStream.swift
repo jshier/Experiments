@@ -128,17 +128,23 @@ struct BrotliPrefixCodes: ~Copyable {
                 &bits, skip: skip, alphabetSize: alphabetSize, symbols: &symbols, lengths: &lengths, counts: &counts
             )
             // A counting sort of the used symbols, read in value order, into canonical order.
+            // `while` loops, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per
+            // symbol (`LESSONS.md`, "Debug test time is `for … in` over ranges").
             var offsets = InlineArray<17, Int>(repeating: 0)
-            for length in 1..<16 {
+            var length = 1
+            while length < 16 {
                 offsets[length &+ 1] = offsets[length] &+ counts[length]
+                length &+= 1
             }
             let readSymbols = readSymbols.span
             let readLengths = readLengths.span
             var sorted = sortedSymbols.mutableSpan
-            for index in 0..<symbolCount {
+            var index = 0
+            while index < symbolCount {
                 let length = Int(readLengths[index]) & 0xF
                 sorted[offsets[length]] = readSymbols[index]
                 offsets[length] &+= 1
+                index &+= 1
             }
         }
         if bits.isOverrun {

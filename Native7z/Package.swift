@@ -16,8 +16,7 @@ let testSettings: [SwiftSetting] = [
 ]
 
 // 7z archives (Writeups/Archives-Plan-2026-11-27.md, step 6): the container, every coder 7-Zip writes but the
-// experimental ones, and extraction through Disk. All Swift on Bytes' tools; `CNative7z` holds only ARM's AES
-// decryption instructions (AES decryption isn't in BytesCrypto yet: RESULTS.md proposes moving it there).
+// experimental ones, and extraction through Disk. All Swift on Bytes' tools (7zAES's AES-256-CBC is BytesCrypto's).
 let package = Package(
     name: "Native7z",
     platforms: [.macOS(.v27)],
@@ -36,18 +35,15 @@ let package = Package(
         .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
     ],
     targets: [
-        // `aesd`/`aesimc` (and `aese` for the key schedule) as `static inline` wrappers: Swift has no intrinsics.
-        .target(name: "CNative7z"),
         .target(
             name: "Native7z",
             dependencies: [
-                "CNative7z",
                 .product(name: "Bytes", package: "Bytes"),
                 // `@BinaryRecord` and `@BitFields` for the fixed records: the signature header, a coder's flags.
                 .product(name: "BytesMacros", package: "Bytes"),
                 // LZMA, LZMA2 (through xz framing), Deflate, Deflate64, bzip2.
                 .product(name: "BytesCompression", package: "BytesCompression"),
-                // SHA-256 for 7zAES's key derivation.
+                // 7zAES: AES-256-CBC decryption, and SHA-256 for its key derivation.
                 .product(name: "BytesCrypto", package: "Bytes"),
                 // Waits between the folder decoders and the writers.
                 .product(name: "BytesAsync", package: "Bytes"),
@@ -62,6 +58,8 @@ let package = Package(
                 "Native7z",
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "DiskTestSupport", package: "Disk"),
+                // `.diskLifetimes`.
+                .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),

@@ -54,36 +54,40 @@ public nonisolated(nonsending) func wait<Value, State: ~Copyable>(
     }
 }
 
-/// Suspended tasks' continuations (and what they carry), first in, first out, in storage reserved up front: it grows
-/// (doubling) only past its capacity, so a steady state allocates nothing. Noncopyable, as its elements may be.
+/// Suspended tasks' continuations (and what they carry), first in, first out. The oldest waits in a slot of its own,
+/// the rest in a ring made the first time two wait at once, with the capacity `init` reserved (it doubles only past
+/// it): a queue that never holds two allocates nothing, and a steady state allocates nothing. Noncopyable, as its
+/// elements may be.
 ///
-/// Not synchronized: state inside its owner's lock.
+/// Not synchronized: state inside its owner's lock (so the ring's one malloc, when it's made, happens under that lock).
 @frozen
 public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
-    /// The ring: `head..<head + count`, wrapping, holds the elements; the other slots are `nil`.
+    /// The oldest element, while `_count > ringCount`. Only an append to an empty queue fills it, so it's older than
+    /// everything in the ring.
+    @export(implementation) var first: Element?
+    /// The ring behind `first`: `head..<head + ringCount`, wrapping, holds the elements; the other slots are `nil`.
+    /// No storage until it's first needed.
     @export(implementation) var slots: UniqueArray<Element?>
     @export(implementation) var head = 0
+    @export(implementation) var ringCount = 0
+    /// The elements: the ring's, plus `first`'s.
     @export(implementation) var _count = 0
+    /// The ring's capacity when it's made.
+    @export(implementation) var reserved: Int
 
-    /// A queue with room for `capacity` elements before it grows.
+    /// A queue with room for `capacity` elements before it grows. Allocates nothing: the room is made when two
+    /// elements first wait at once.
     @export(implementation)
     public init(capacity: Int) {
-        slots = Self.emptySlots(max(1, capacity))
+        first = nil
+        slots = UniqueArray()
+        reserved = max(1, capacity)
     }
 
-    /// A queue with no storage: what ``removeAll()`` returns when nothing waits (it allocates nothing).
+    /// An empty queue for results (what ``removeAll()`` returns when nothing waits).
     @export(implementation)
     init() {
-        slots = UniqueArray()
-    }
-
-    @export(implementation)
-    static func emptySlots(_ capacity: Int) -> UniqueArray<Element?> {
-        UniqueArray(capacity: capacity) { output in
-            for _ in 0..<capacity {
-                output.append(nil)
-            }
-        }
+        self.init(capacity: 1)
     }
 
     /// The elements waiting.
@@ -94,7 +98,10 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     @export(implementation)
     public var isEmpty: Bool { _count == 0 }
 
-    /// The slot `offset` places after the head, wrapped by a compare (no division).
+    /// The ring's slots: 0 until two elements first wait at once (for tests of when it allocates).
+    package var ringCapacity: Int { slots.count }
+
+    /// The ring's slot `offset` places after its head, wrapped by a compare (no division).
     @export(implementation) @inline(__always)
     func slot(_ offset: Int) -> Int {
         let index = head &+ offset
@@ -104,21 +111,27 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     /// Adds `element` at the end.
     @export(implementation)
     public mutating func append(_ element: consuming Element) {
-        if _count == slots.count { grow() }
-        slots[slot(_count)] = consume element
+        if _count == 0 {
+            first = consume element
+        } else {
+            if ringCount == slots.count { grow() }
+            slots[slot(ringCount)] = consume element
+            ringCount &+= 1
+        }
         _count &+= 1
     }
 
-    /// Past the reserved capacity: the elements moved, oldest first, into a ring twice as large.
+    /// The ring is full (or not made yet): the elements moved, oldest first, into a ring of the reserved capacity, or
+    /// twice as large as the last.
     @usableFromInline
     mutating func grow() {
         let old = slots.count
-        let capacity = max(1, old &* 2)
+        let capacity = old == 0 ? max(1, reserved) : old &* 2
         var grown = UniqueArray<Element?>(capacity: capacity)
-        for offset in 0..<_count {
+        for offset in 0..<ringCount {
             grown.append(slots[slot(offset)].take())
         }
-        for _ in _count..<capacity {
+        for _ in ringCount..<capacity {
             grown.append(nil)
         }
         slots = grown
@@ -128,10 +141,16 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     /// Removes and returns the oldest element, or `nil` if there's none.
     @export(implementation)
     public mutating func popFirst() -> Element? {
+        // Empty first: the commonest answer (a release with nobody waiting) is one compare, as before the own slot.
         guard _count > 0 else { return nil }
+        if _count != ringCount {
+            _count &-= 1
+            return first.take()
+        }
         let element = slots[head].take()
         head &+= 1
         if head == slots.count { head = 0 }
+        ringCount &-= 1
         _count &-= 1
         return element
     }
@@ -139,8 +158,18 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
     /// Removes and returns the oldest element matching `predicate`, keeping the others in order.
     @export(implementation)
     public mutating func removeFirst(where predicate: (borrowing Element) -> Bool) -> Element? {
+        if _count != ringCount {
+            let matched = switch first {
+            case let .some(element): predicate(element)
+            case .none: false
+            }
+            if matched {
+                _count &-= 1
+                return first.take()
+            }
+        }
         var found = -1
-        for offset in 0..<_count {
+        for offset in 0..<ringCount {
             let matched = switch slots[slot(offset)] {
             case let .some(element): predicate(element)
             case .none: false
@@ -153,25 +182,39 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
         guard found >= 0 else { return nil }
         let element = slots[slot(found)].take()
         // The later elements move up one, in order.
-        for offset in found..<(_count &- 1) {
+        for offset in found..<(ringCount &- 1) {
             slots[slot(offset)] = slots[slot(offset &+ 1)].take()
         }
+        ringCount &-= 1
         _count &-= 1
         return element
     }
 
-    /// Removes every element matching `predicate`, to resume outside the lock: those in a queue of their own, oldest
-    /// first, and the others kept in order. Allocates only when one matches.
+    /// Removes every element matching `predicate` (called once per element), to resume outside the lock: those in a
+    /// queue of their own, oldest first, and the others kept in order. One match allocates nothing (it's the result's
+    /// own slot); more allocate the result's ring once, sized for every element from the second match on.
     @export(implementation)
     public mutating func removeAll(where predicate: (borrowing Element) -> Bool) -> WaiterQueue<Element> {
         var removed = WaiterQueue()
+        if _count != ringCount {
+            let matched = switch first {
+            case let .some(element): predicate(element)
+            case .none: false
+            }
+            if matched {
+                removed.append(first.take()!)
+                _count &-= 1
+            }
+        }
         var kept = 0
-        for offset in 0..<_count {
+        for offset in 0..<ringCount {
             let matched = switch slots[slot(offset)] {
             case let .some(element): predicate(element)
             case .none: false
             }
             if matched {
+                // The second match makes the result's ring: room for every element left, so it's made once.
+                if removed._count == 1 { removed.reserved = ringCount &- offset }
                 removed.append(slots[slot(offset)].take()!)
             } else {
                 // Moves up over the removed ones; the slots past the kept ones end empty.
@@ -179,16 +222,21 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
                 kept &+= 1
             }
         }
-        _count = kept
+        _count &-= ringCount &- kept
+        ringCount = kept
         return removed
     }
 
     /// Removes everything, to resume outside the lock: the elements in a queue of their own, oldest first, and this
-    /// queue empty with the same capacity. Allocates only when something waits (for closing, once).
+    /// queue empty. Allocates nothing: one element moves to the result's own slot, more take this queue's ring with
+    /// them (this queue makes a ring of the same capacity again if two wait at once later; after a close, none do).
     @export(implementation)
     public mutating func removeAll() -> WaiterQueue<Element> {
-        guard _count > 0 else { return WaiterQueue() }
-        var all = WaiterQueue(capacity: slots.count)
+        var all = WaiterQueue(capacity: max(reserved, slots.count))
+        if _count <= 1 {
+            if let only = popFirst() { all.append(only) }
+            return all
+        }
         swap(&self, &all)
         return all
     }

@@ -15,15 +15,13 @@ import Synchronization
 /// options.progress = progress
 /// // A timer: progressView.value = progress.fractionCompleted ?? 0
 /// ```
-public final class ExtractionProgress: Sendable {
-    /// One worker's counters: five `Atomic<Int>`s padded to 256 bytes, so workers don't share lines.
-    ///
-    /// Two of Apple silicon's 128-byte lines, not one: a slot is a heap object (a 16-byte header, then these fields)
-    /// aligned to 16 bytes, not 128, and its 40 bytes of counters can end in the line after the one they start in. In
-    /// a 144-byte object two slots' counters are 104 bytes apart and share a line at 2 of the 8 alignments (two
-    /// counters, 16 bytes, never did); 256 bytes leave more than a line between one slot's counters and the next
-    /// slot's header and counters.
-    public final class Slot: Sendable {
+@safe
+public final class ExtractionProgress: @unchecked Sendable {
+    // Unchecked: `counters` is written only at `init` and `deinit`; in between, only through the atomics in it.
+
+    /// One worker's counters: five `Atomic<Int>`s padded to 128 bytes, Apple silicon's line. The progress makes the 64
+    /// in one block aligned to 128 bytes (one allocation, not an object each), so each has a line of its own.
+    struct Counters: ~Copyable {
         let entries = Atomic<Int>(0)
         let bytes = Atomic<Int>(0)
         /// The finished files' sizes (``ExtractionProgress/finishedBytes``).
@@ -33,15 +31,32 @@ public final class ExtractionProgress: Sendable {
         let storedLessFinished = Atomic<Int>(0)
         /// The codecs of the files stored compressed, a bit each (``DiskCodec/progressBit``).
         let codecBits = Atomic<Int>(0)
-        // Padding: 27 words, so no line these counters touch holds another slot's counters or header.
-        private let padding = InlineArray<27, Int>(repeating: 0)
+        // Padding: 11 words, to the line's 128 bytes.
+        private let padding = InlineArray<11, Int>(repeating: 0)
+    }
+
+    /// One worker's counters (``slot(_:)``), in the progress's block, which the slot keeps alive.
+    @safe
+    public struct Slot: @unchecked Sendable {
+        // Unchecked: `counters` points into `owner`'s block, freed only when `owner` (kept here) goes; the counters
+        // are atomics.
+        private let owner: ExtractionProgress
+        private let counters: UnsafeMutablePointer<Counters>
+
+        init(_ owner: ExtractionProgress, _ counters: UnsafeMutablePointer<Counters>) {
+            self.owner = owner
+            // Unsafe: keeps a pointer into `owner`'s block. Safe: `owner` is kept with it.
+            unsafe self.counters = counters
+        }
 
         // Wrapping adds: one `stadd` each, where a checked `add` is a compare-and-swap loop with an overflow check (7
         // instructions). The counts are sums of sizes and entries: they don't come near `Int.max`.
+        // Unsafe (each `counters.pointee` below): the slot's counters. Safe: initialized in `owner`'s block, which
+        // lives as long as this slot (above); only their atomics are used.
         @inline(__always)
         public func add(entries count: Int, bytes byteCount: Int) {
-            if count != 0 { entries.wrappingAdd(count, ordering: .relaxed) }
-            if byteCount != 0 { bytes.wrappingAdd(byteCount, ordering: .relaxed) }
+            if count != 0 { unsafe counters.pointee.entries.wrappingAdd(count, ordering: .relaxed) }
+            if byteCount != 0 { unsafe counters.pointee.bytes.wrappingAdd(byteCount, ordering: .relaxed) }
         }
 
         /// A regular file finished, its stored form final: its entry, `byteCount` bytes of contents not counted yet
@@ -50,19 +65,19 @@ public final class ExtractionProgress: Sendable {
         /// only the first time).
         @inline(__always)
         func addFile(bytes byteCount: Int, size: Int, stored: StoredSize) {
-            entries.wrappingAdd(1, ordering: .relaxed)
-            if byteCount != 0 { bytes.wrappingAdd(byteCount, ordering: .relaxed) }
-            if size != 0 { finished.wrappingAdd(size, ordering: .relaxed) }
+            unsafe counters.pointee.entries.wrappingAdd(1, ordering: .relaxed)
+            if byteCount != 0 { unsafe counters.pointee.bytes.wrappingAdd(byteCount, ordering: .relaxed) }
+            if size != 0 { unsafe counters.pointee.finished.wrappingAdd(size, ordering: .relaxed) }
             let extra = stored.bytes &- size
-            if extra != 0 { storedLessFinished.wrappingAdd(extra, ordering: .relaxed) }
-            if stored.codecBit != 0, codecBits.load(ordering: .relaxed) & stored.codecBit == 0 {
-                codecBits.bitwiseOr(stored.codecBit, ordering: .relaxed)
+            if extra != 0 { unsafe counters.pointee.storedLessFinished.wrappingAdd(extra, ordering: .relaxed) }
+            if stored.codecBit != 0, unsafe counters.pointee.codecBits.load(ordering: .relaxed) & stored.codecBit == 0 {
+                unsafe counters.pointee.codecBits.bitwiseOr(stored.codecBit, ordering: .relaxed)
             }
         }
 
         /// A finished file's stored bytes changed by `delta` (the kernel decompressed it).
         func addStored(_ delta: Int) {
-            if delta != 0 { storedLessFinished.wrappingAdd(delta, ordering: .relaxed) }
+            if delta != 0 { unsafe counters.pointee.storedLessFinished.wrappingAdd(delta, ordering: .relaxed) }
         }
     }
 
@@ -84,14 +99,45 @@ public final class ExtractionProgress: Sendable {
     }
 
     /// Slots handed to workers by index (wrapping).
-    let slots: [Slot]
+    static var slotCount: Int { 64 }
+    /// Apple silicon's cache line: the counters' alignment and stride.
+    package static var lineBytes: Int { 128 }
+    /// One slot's counters' stride in the block.
+    package static var countersStride: Int { MemoryLayout<Counters>.stride }
+    /// The slots' counters, ``slotCount`` of them, a line each.
+    private let counters: UnsafeMutablePointer<Counters>
     private let expected: Mutex<(entries: Int, bytes: Int)>
     private let stageValue = Atomic<UInt8>(Stage.preparing.rawValue)
 
     /// Progress against `expectedEntries` and `expectedBytes` (0: unknown).
     public init(expectedEntries: Int = 0, expectedBytes: Int = 0) {
-        slots = (0..<64).map { _ in Slot() }
+        let block = UnsafeMutableRawPointer.allocate(byteCount: Self.slotCount * Self.countersStride, alignment: Self.lineBytes)
+        // Unsafe: binds the block to the counters. Safe: `slotCount` counters' bytes at the line's alignment (their
+        // stride is the line), just allocated, owned by the progress and freed in `deinit`.
+        unsafe counters = block.bindMemory(to: Counters.self, capacity: Self.slotCount)
+        for index in 0..<Self.slotCount {
+            // Unsafe: initializes counters `index`. Safe: within the block, each once.
+            unsafe (counters + index).initialize(to: Counters())
+        }
         expected = Mutex((expectedEntries, expectedBytes))
+    }
+
+    deinit {
+        // Unsafe: deinitializes the counters and frees the block. Safe: `init`'s, every one initialized there; no slot
+        // outlives the progress (each keeps it).
+        unsafe counters.deinitialize(count: Self.slotCount)
+        unsafe counters.deallocate()
+    }
+
+    /// `body`'s value for every slot's counters, combined with `combine`.
+    @inline(__always)
+    private func sum(_ combine: (Int, Int) -> Int = (+), _ body: (borrowing Counters) -> Int) -> Int {
+        var total = 0
+        for index in 0..<Self.slotCount {
+            // Unsafe: reads counters `index`. Safe: initialized in `init`, alive until `deinit`.
+            total = combine(total, body(unsafe counters[index]))
+        }
+        return total
     }
 
     /// What the extraction is doing now. Acquiring: a reading that sees a stage sees the counts made before it was set.
@@ -124,10 +170,10 @@ public final class ExtractionProgress: Sendable {
     }
 
     /// Entries made so far: directories, files, links, and special files.
-    public var entries: Int { slots.reduce(0) { $0 + $1.entries.load(ordering: .relaxed) } }
+    public var entries: Int { sum { $0.entries.load(ordering: .relaxed) } }
 
     /// Bytes of file contents written so far (before compression).
-    public var bytes: Int { slots.reduce(0) { $0 + $1.bytes.load(ordering: .relaxed) } }
+    public var bytes: Int { sum { $0.bytes.load(ordering: .relaxed) } }
 
     /// Bytes of the files finished so far, at their own sizes (the files counted in ``storedBytes``).
     ///
@@ -135,7 +181,7 @@ public final class ExtractionProgress: Sendable {
     /// or prepared with others. Not counted: files not written (skipped, superseded, dropped, failed), and hard links,
     /// even those a volume without them gets as copies. A file a later one replaces (``DuplicatePolicy/keepLast``)
     /// stays counted, as in ``bytes``.
-    public var finishedBytes: Int { slots.reduce(0) { $0 + $1.finished.load(ordering: .relaxed) } }
+    public var finishedBytes: Int { sum { $0.finished.load(ordering: .relaxed) } }
 
     /// The same files' bytes as stored: a plain file's size, an APFS-compressed file's `com.apple.decmpfs` attribute
     /// (header and inline data) plus its resource fork. Not allocation blocks.
@@ -143,22 +189,24 @@ public final class ExtractionProgress: Sendable {
     /// A compressed file the kernel decompresses afterwards (a resource fork among its attachments) counts at its size
     /// from then on. A one-chunk file stored inline can take more bytes than its own (the 16-byte header).
     public var storedBytes: Int {
-        slots.reduce(0) { $0 + $1.finished.load(ordering: .relaxed) + $1.storedLessFinished.load(ordering: .relaxed) }
+        sum { $0.finished.load(ordering: .relaxed) + $0.storedLessFinished.load(ordering: .relaxed) }
     }
 
     /// The codecs of the files stored compressed so far (one decompressed afterwards by the kernel leaves its codec here).
-    public var codecs: Set<DiskCodec> { DiskCodec.codecs(bits: slots.reduce(0) { $0 | $1.codecBits.load(ordering: .relaxed) }) }
+    public var codecs: Set<DiskCodec> { DiskCodec.codecs(bits: sum(|) { $0.codecBits.load(ordering: .relaxed) }) }
 
     /// Every slot's counters summed, in one pass.
     private func totals() -> (entries: Int, bytes: Int, finished: Int, stored: Int, codecBits: Int) {
         var totals = (entries: 0, bytes: 0, finished: 0, stored: 0, codecBits: 0)
-        for slot in slots {
-            let finished = slot.finished.load(ordering: .relaxed)
-            totals.entries += slot.entries.load(ordering: .relaxed)
-            totals.bytes += slot.bytes.load(ordering: .relaxed)
+        for index in 0..<Self.slotCount {
+            // Unsafe: reads counters `index`. Safe: initialized in `init`, alive until `deinit`.
+            let slot = unsafe counters + index
+            let finished = unsafe slot.pointee.finished.load(ordering: .relaxed)
+            totals.entries += unsafe slot.pointee.entries.load(ordering: .relaxed)
+            totals.bytes += unsafe slot.pointee.bytes.load(ordering: .relaxed)
             totals.finished += finished
-            totals.stored += finished + slot.storedLessFinished.load(ordering: .relaxed)
-            totals.codecBits |= slot.codecBits.load(ordering: .relaxed)
+            totals.stored += unsafe finished + slot.pointee.storedLessFinished.load(ordering: .relaxed)
+            totals.codecBits |= unsafe slot.pointee.codecBits.load(ordering: .relaxed)
         }
         return totals
     }
@@ -324,7 +372,11 @@ public final class ExtractionProgress: Sendable {
 
     /// Worker `index`'s slot.
     @inline(__always)
-    public func slot(_ index: Int) -> Slot { slots[index & 63] }
+    public func slot(_ index: Int) -> Slot {
+        // Unsafe: counters `index` (wrapping), for the slot. Safe: within the block (`slotCount` is 64), alive as long
+        // as the slot, which keeps the progress.
+        unsafe Slot(self, counters + (index & (Self.slotCount - 1)))
+    }
 }
 
 /// Defaults derived from the machine.

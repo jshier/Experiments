@@ -1,7 +1,7 @@
 # ``BytesCrypto``
 
-Cryptography in Swift on Bytes' spans: authenticated ciphers on ARM's AES and PMULL instructions, hashes and key
-derivation, elliptic-curve and RSA signatures, HPKE, TLS 1.3's key schedule and record layer, and DER, PEM, and X.509.
+Cryptography in Swift on Bytes' spans: authenticated ciphers on ARM's AES and PMULL instructions, archives' AES-CBC
+decryption, hashes and key derivation, elliptic-curve and RSA signatures, HPKE, TLS 1.3's key schedule and record layer, and DER, PEM, and X.509.
 
 ## Overview
 
@@ -18,6 +18,11 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``AES``
 - ``HPKE``
 
+### Archive encryption
+
+- ``AES/CBCDecryptor``
+- ``PBKDF2/Chain``
+
 ### Hashes and key derivation
 
 - ``HashFunction``
@@ -25,6 +30,8 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``SHA256``
 - ``SHA384``
 - ``SHA512``
+- ``BLAKE2s``
+- ``BLAKE2sp``
 - ``HMAC``
 - ``HKDF``
 - ``PBKDF2``

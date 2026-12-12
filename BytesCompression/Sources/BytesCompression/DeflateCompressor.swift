@@ -547,9 +547,17 @@ struct DeflateCompressor: ~Copyable {
 
     /// Moves the window's base 32 KB forward: every entry drops by 32,768, and those that fall out of the
     /// window become empty. A loop the vectorizer turns into `smax` and `add` on eight lanes at a time.
+    ///
+    /// A `while` over an index, not `for … in indices` or `max`: unoptimized, those are the standard library's
+    /// unspecialized generics, one tuple-metadata lookup per entry (~90 ns against ~14), and rebasing was a third of
+    /// the debug test suite's CPU.
     static func rebase(_ table: inout MutableSpan<Int16>) {
-        for index in table.indices {
-            table[index] = max(table[index], 0) &+ Int16.min
+        let count = table.count
+        var index = 0
+        while index < count {
+            let entry = table[index]
+            table[index] = (entry < 0 ? 0 : entry) &+ Int16.min
+            index &+= 1
         }
     }
 
@@ -640,7 +648,9 @@ struct DeflateCompressor: ~Copyable {
                         run = 0
                         var inserted = position &+ 1
                         var current = current &+ 1
-                        for _ in 1..<length {
+                        var remaining = length &- 1
+                        while remaining > 0 { // Not `for … in`: see `rebase`.
+                            remaining &-= 1
                             let bucket = (nextHash & hashMask) &<< 1
                             table[bucket | 1] = table[bucket]
                             table[bucket] = Int16(truncatingIfNeeded: current)
@@ -892,7 +902,9 @@ struct DeflateCompressor: ~Copyable {
         var inserted = position
         var h3 = state.nextHash3
         var h4 = state.nextHash4
-        for _ in 0..<count {
+        var remaining = count
+        while remaining > 0 { // Not `for … in`: see `rebase`.
+            remaining &-= 1
             while current >= windowSize {
                 rebase(&hash3)
                 rebase(&hash4)
@@ -1158,16 +1170,22 @@ struct DeflateCompressor: ~Copyable {
         precondition(literalCodewords.count == 288 && literalLengths.count == 288 && distanceCodewords.count == 32
             && distanceLengths.count == 32 && lengthCodes.count == 259 && lengthBits.count == 259)
         var position = start
-        for index in sequences.indices {
-            let sequence = sequences[index]
+        // `while` loops, not `for … in`: see `rebase`.
+        let sequenceCount = sequences.count
+        var nextIndex = 0
+        while nextIndex < sequenceCount {
+            let sequence = sequences[nextIndex]
+            nextIndex &+= 1
             var run = Int(truncatingIfNeeded: sequence & 0xFFFF_FFFF)
             let length = Int(truncatingIfNeeded: sequence &>> 32 & 0x1FF)
             let distance = Int(truncatingIfNeeded: sequence &>> 48)
             // Literals, four per flush (14 bits each at most).
             while run >= 4 {
-                for offset in 0..<4 {
+                var offset = 0
+                while offset < 4 {
                     let literal = Int(byte(buffer, position &+ offset))
                     writer.add(UInt64(literalCodewords[literal]), bitCount: Int(literalLengths[literal]))
+                    offset &+= 1
                 }
                 unsafe writer.unsafeFlush()
                 position &+= 4

@@ -530,10 +530,16 @@ struct InflateDelivery {
     /// segment's (each starts where the one accepted before it ends).
     static func deliverReady(
         _ state: borrowing Mutex<InflateDelivery>, segments: UnsafeLanes<InflateSegment>, count segmentCount: Int,
-        format: DeflateFormat, into target: LentMutableBytes
+        format: DeflateFormat, into target: LentMutableBytes, publishing published: Int? = nil
     ) {
+        var published = published
         while true {
+            let publishing = published
+            published = nil
             let claimed: (segment: Int, offset: Int)? = state.withLock { state in
+                // The worker's own segment, decoded, published in the critical section of its first claim (one lock for
+                // what was two: R8, 2026-12-11).
+                if let publishing { unsafe segments.buffer[publishing].isDecoded = true }
                 let j = state.next
                 guard state.trailer < 0, j < segmentCount, unsafe segments.buffer[j].isDecoded else { return nil }
                 let length = unsafe segments.buffer[j].produced
@@ -541,7 +547,7 @@ struct InflateDelivery {
                 let offset = state.produced
                 state.produced &+= length
                 state.accepted &+= 1
-                state.checksum = unsafe format.combine(state.checksum, segments.buffer[j].checksum, secondLength: length)
+                state.checksum = unsafe format.combine(state.checksum, segments.buffer[j].checksum, shift: segments.buffer[j].shift, secondLength: length)
                 switch unsafe segments.buffer[j].outcome {
                 case let .boundary(k): state.next = k
                 case let .finished(end): state.trailer = end
@@ -600,8 +606,7 @@ final class InflateScheduler: Sendable {
             let j = next.wrappingAdd(1, ordering: .relaxed).oldValue
             guard j < points.count, stop?.isStopped != true else { break }
             unsafe segments.buffer[j].decode(input, segment: j, points: points, checksum: format, budget: budget, with: &lanes.buffer[w].stream)
-            delivery.withLock { _ in unsafe segments.buffer[j].isDecoded = true }
-            unsafe InflateDelivery.deliverReady(delivery, segments: segments, count: points.count, format: format, into: target)
+            unsafe InflateDelivery.deliverReady(delivery, segments: segments, count: points.count, format: format, into: target, publishing: j)
         }
     }
 }
@@ -648,6 +653,8 @@ struct InflateSegment: ~Copyable {
     var produced = 0
     var outcome = SegmentOutcome.failed
     var checksum: UInt32 = 0
+    /// Its length's checksum shift (`DeflateFormat.shift(forLength:)`), computed by its worker outside the delivery lock.
+    var shift: UInt32 = 0
     /// Whether the segment's decode is done: set and read under a decode's delivery lock.
     var isDecoded = false
     /// Whether the segment's window had a split point, and where it is.
@@ -721,6 +728,7 @@ struct InflateSegment: ~Copyable {
             break
         }
         checksum = format.checksum(buffer.span.bytes.extracting(0..<produced))
+        shift = format.shift(forLength: produced)
     }
 
     /// Copies the segment's bytes into `output` at `offset`.

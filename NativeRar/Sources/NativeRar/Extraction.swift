@@ -8,6 +8,7 @@ public import System
 /// Something that happened while planning an extraction, for progress reporting: events arrive in archive order, as
 /// each entry is planned, before its file is written.
 public enum RarExtractionEvent: Sendable {
+    /// A directory will be made at `path`, relative to the destination.
     case creatingDirectory(RarEntry, path: FilePath)
     /// A file (or a file copy) will be written (files are written in parallel after planning: this precedes the write).
     case extracting(RarEntry, path: FilePath)
@@ -18,7 +19,7 @@ public enum RarExtractionEvent: Sendable {
     /// The entry isn't extracted: an older version of a file (`rar a -ver`), a symbolic link whose target leaves the
     /// destination (unrar's rule: absolute, or more `..` than the link has directories above it), or a directory whose
     /// name has nothing left once cleaned.
-    case skipped(RarEntry, reason: RarSkipReason)
+    case skipped(RarSkippedEntry)
     /// The entry's name was absolute or had `..` components, which were removed: it's extracted to `path`.
     case pathAdjusted(RarEntry, path: FilePath)
 }
@@ -33,10 +34,26 @@ public enum RarSkipReason: Sendable, Hashable {
     case emptyName
 }
 
+/// An entry extraction skipped, and why (``RarExtractionEvent/skipped(_:)``, ``RarSummary/skipped``).
+public struct RarSkippedEntry: Sendable, Hashable {
+    /// The entry not extracted.
+    public let entry: RarEntry
+    /// Why.
+    public let reason: RarSkipReason
+
+    /// `entry`, skipped for `reason`.
+    public init(entry: RarEntry, reason: RarSkipReason) {
+        self.entry = entry
+        self.reason = reason
+    }
+}
+
 /// What planning tells its caller: each entry's event. Called serially, in archive order, on the planning task.
 public struct RarExtractionObserver {
+    /// Called with each event.
     public var onEvent: ((RarExtractionEvent) -> Void)?
 
+    /// An observer calling `onEvent` (`nil`: none).
     public init(onEvent: ((RarExtractionEvent) -> Void)? = nil) {
         self.onEvent = onEvent
     }
@@ -47,27 +64,32 @@ public struct RarExtractionOptions: Sendable {
     /// Creates options with the defaults below.
     public init() {}
 
+    /// Disk's settings: the writers (``ExtractionSettings/writers``: the most files written at once; Disk's machine
+    /// default), the file-system width (at most the writers), stopping at the first failure (on by default: throw it)
+    /// or recording failures and going on, duplicates (an entry that's the same item as an earlier one on the
+    /// destination's volume; the default, `.keepLast`, is `unrar x -o+`'s), progress (entries and bytes counted as
+    /// they're written, for a client to poll, its totals set from the headers first), and timings.
+    public var disk = ExtractionSettings()
     /// What to do when an item already exists at an entry's path: Disk's policy (fail, replace, skip). Items an earlier
-    /// entry made are ``duplicates``' to decide.
+    /// entry made are ``disk``'s `duplicates` to decide.
     public var existingItems = ExistingItemPolicy.fail
-    /// What to do with an entry that's the same item as an earlier one on the destination's volume. The default,
-    /// `.keepLast`, is `unrar x -o+`'s.
-    public var duplicates = DuplicatePolicy.keepLast
     /// Apply the archive's times (modification; creation and access when stored) to files and directories.
     public var restoresTimestamps = true
     /// Apply the archive's times to symbolic links themselves, as `unar` does.
     public var restoresLinkTimestamps = true
-    /// Apply a Unix archive's modes (less the umask), as unrar does. Off by default, as `unar` leaves RAR entries:
-    /// files 0666 and directories 0777 less the umask, whatever the archive says (executable bits included).
-    public var appliesUnixModes = false
+    /// Apply a Unix archive's modes (less the umask), as unrar does, and as Native7z and NativeZipArchive apply
+    /// theirs. Off: files 0666 and directories 0777 less the umask whatever the archive says (executable bits
+    /// included), as `unar` leaves RAR entries. A Windows archive's entries get those either way.
+    public var appliesUnixModes = true
     /// With ``appliesUnixModes``, keep setuid, setgid, and sticky bits (stripped by default).
     public var keepsSpecialBits = false
+    /// Restore owners and groups (as unrar's `-ow`: a stored name that exists here, else the stored ID). Only as root,
+    /// as Disk restores owners; otherwise ignored.
+    public var restoresOwnership = false
     /// The password for encrypted data, instead of the one the archive was opened with.
     public var password: String?
-    /// The most files written at once (Disk's writers). `nil`: Disk's machine defaults.
-    public var maxConcurrency: Int?
-    /// The most streams (solid streams and large files) decoded at once by the stream workers. `nil`: the writers'
-    /// default.
+    /// The most streams (solid streams and large files) decoded at once by the stream workers. `nil`: Disk's default
+    /// writers (`DiskDefaults.writers`).
     public var maxDecoders: Int?
     /// The most memory the stream workers' chunks take (decoded data waiting for its writers). Default 768 MiB. Under 8
     /// MiB (two chunks), the chunks are made smaller to fit, down to 8 KiB in all.
@@ -77,7 +99,7 @@ public struct RarExtractionOptions: Sendable {
     /// Default 1 GiB.
     ///
     /// Outside it: a compressed file of 8 MiB or less that's alone in its stream is decoded by its writer (one at a time
-    /// per writer, ``maxConcurrency``), whose decoder touches no more than the file, its last write-outs, and the
+    /// per writer, ``disk``'s `writers`), whose decoder touches no more than the file, its last write-outs, and the
     /// decoder's own buffers: under 26 MiB per writer, whatever its dictionary. (Files of unknown size decoded by
     /// writers take their whole window from a budget of this size of their own.)
     public var decoderMemory = 1 << 30
@@ -85,11 +107,6 @@ public struct RarExtractionOptions: Sendable {
     /// ``RarError/dictionaryTooLarge(_:_:)`` before anything is allocated. Default 4 GiB, unrar's default limit (it
     /// asks beyond it; RAR7 archives may need up to 64 GiB).
     public var maximumDictionarySize: UInt64 = 4 << 30
-    /// Where entries and bytes are counted as they're written, for a client to poll. Its totals are set from the
-    /// headers before anything is written.
-    public var progress: ExtractionProgress?
-    /// Stop at the first entry that fails (and throw it), or record failures and go on.
-    public var stopsOnFirstFailure = true
     /// The stream workers' chunks: the unit decoded data is handed to the writers in. (For tests: many chunks from
     /// small archives.)
     package var chunkSize = 4 << 20
@@ -106,11 +123,14 @@ public struct RarExtractionOptions: Sendable {
 
 /// An entry that failed to extract, and why.
 public struct RarExtractionFailure: Error, Sendable, CustomStringConvertible {
+    /// The entry that failed.
     public let entry: RarEntry
     /// Where it was to be written, relative to the destination.
     public let path: FilePath
+    /// Why.
     public let error: RarError
 
+    /// `path: error`.
     public var description: String { "\(path): \(error)" }
 }
 
@@ -119,11 +139,12 @@ public struct RarSummary: Sendable {
     /// Every failure, in archive order (empty if everything was extracted).
     public var failures: [RarExtractionFailure]
     /// The entries not extracted, and why, in archive order.
-    public var skipped: [(entry: RarEntry, reason: RarSkipReason)]
+    public var skipped: [RarSkippedEntry]
     /// Disk's report of the extraction.
     public var report: ExtractionReport<RarError>
 
-    public init(failures: [RarExtractionFailure] = [], skipped: [(entry: RarEntry, reason: RarSkipReason)] = [], report: ExtractionReport<RarError> = .init()) {
+    /// A summary of `failures`, `skipped`, and Disk's `report`.
+    public init(failures: [RarExtractionFailure] = [], skipped: [RarSkippedEntry] = [], report: ExtractionReport<RarError> = .init()) {
         self.failures = failures
         self.skipped = skipped
         self.report = report
@@ -144,9 +165,9 @@ public extension RarArchive {
     /// skipped, hard links are made as hard links and file copies as copies. Modes are the archived Unix mode less the
     /// umask; a Windows archive's files get 0666 and directories 0777 less the umask (as `unar` leaves them).
     ///
-    /// - Throws: The first failure, with ``RarExtractionOptions/stopsOnFirstFailure`` (files extracted before it stay;
-    ///   a file that failed is removed); ``RarError/cancelled`` if the task is cancelled; ``RarError/disk(_:)`` if the
-    ///   destination can't be used.
+    /// - Throws: The first failure, with ``RarExtractionOptions/disk``'s `stopsOnFirstFailure` (files extracted before
+    ///   it stay; a file that failed is removed); ``RarError/cancelled`` if the task is cancelled; ``RarError/disk(_:)``
+    ///   if the destination can't be used.
     @concurrent @discardableResult
     func extract(
         into destination: Destination, options: RarExtractionOptions = .init(), observer: RarExtractionObserver = .init()
@@ -179,7 +200,10 @@ public extension RarArchive {
     /// Decodes every file and checks its checksum, writing nothing (`unrar t`): the failures (empty if the archive is
     /// intact). Streams are verified in parallel, each by one task.
     ///
-    /// - Throws: ``RarError/cancelled`` if the task is cancelled.
+    /// Cancellation isn't a failure of the entries being checked: they aren't listed, and the call throws instead.
+    ///
+    /// - Throws: ``RarError/cancelled`` if the task is cancelled before the call returns (a partial list of failures
+    ///   would read as an archive that's intact past them).
     @concurrent
     func verify(password: String? = nil) async throws(RarError) -> [RarExtractionFailure] {
         var options = RarExtractionOptions()
@@ -197,9 +221,10 @@ public extension RarArchive {
     internal static func destinationOptions(_ options: RarExtractionOptions, quarantine: Quarantine?) -> DestinationOptions {
         var destination = DestinationOptions()
         destination.existingItems = options.existingItems
-        // The modes planning computes (the archived mode less the umask) set as they are.
-        destination.permissions = .exact
+        // The archived mode (or 0666/0777) less the process's umask, as unrar sets it: Disk applies the umask.
+        destination.permissions = .umask
         destination.keepsSpecialBits = options.keepsSpecialBits
+        destination.restoresOwnership = options.restoresOwnership
         destination.quarantine = quarantine
         // Links whose targets leave the destination are skipped by planning (unrar's rules); Disk refuses the rest
         // (through other links).
@@ -226,8 +251,11 @@ enum EntryPlan {
 struct ExtractionLayout {
     var plans: [EntryPlan]
     var tables: [StreamTable] = []
-    var pool: ChunkPool?
-    var budget: DecoderBudget?
+    /// The stream workers' chunks: a segment per stream, in stream order.
+    var pool: AsyncSegmentBufferPool?
+    /// The decoder memory the stream workers' windows take at once (``RarExtractionOptions/decoderMemory``), granted
+    /// to streams in their order (a ticket per stream: its segment), as the pool's reservations go.
+    var budget: AsyncOrderedByteBudget?
 
     init(_ archive: ArchiveStorage, options: RarExtractionOptions) {
         let catalog = archive.catalog
@@ -235,10 +263,10 @@ struct ExtractionLayout {
         // under two of the usual size, so the pool stays within it (down to 4 KiB chunks).
         let chunkSize = max(min(options.chunkSize, options.decodingMemory / 2), 1 << 12)
         plans = [EntryPlan](repeating: .none, count: catalog.count)
-        // Each stream's files, in order.
-        var streams: [Int: [Int]] = [:]
-        var order: [Int] = []
-        for index in 0..<catalog.count where catalog.kind(index) == .file {
+        // Each stream's files, in order (stored files and links are streams of their own: planned here, then skipped).
+        let groups = StreamGroups(archive)
+        for stream in 0..<groups.count {
+            let index = groups.files(stream).first!
             let data = catalog.data(index)
             // A redirection of a type unrar doesn't know: its data isn't extracted (nor part of a stream).
             if data.isRedirection {
@@ -249,13 +277,11 @@ struct ExtractionLayout {
                 plans[index] = data.isEncrypted ? .failed(archive.failure(of: index)!) : .stored
                 continue
             }
-            let start = archive.streamStart(of: index)
-            if streams[start] == nil { order.append(start) }
-            streams[start, default: []].append(index)
         }
         var pending: [(files: [Int], sizes: [Int])] = []
-        for start in order {
-            let files = streams[start]!
+        for stream in 0..<groups.count {
+            let files = groups.files(stream)
+            guard let head = files.first, !catalog.data(head).isRedirection, !catalog.data(head).isStored else { continue }
             // The files that can be decoded: those before the first that can't (the stream breaks there).
             var decodable = 0
             var broken: RarError?
@@ -266,22 +292,21 @@ struct ExtractionLayout {
                 }
                 decodable += 1
             }
-            for index in files[decodable...] {
+            for index in files.dropFirst(decodable) {
                 let own = Self.failure(archive, index, options: options, alone: files.count == 1)
                 plans[index] = .failed(own?.named(catalog.path(index)) ?? broken ?? .cancelled)
             }
             // Older versions at the end aren't decoded at all.
-            while decodable > 0, catalog.version(files[decodable - 1]) != nil {
-                plans[files[decodable - 1]] = .none
+            while decodable > 0, catalog.version(files[files.startIndex + decodable - 1]) != nil {
+                plans[files[files.startIndex + decodable - 1]] = .none
                 decodable -= 1
             }
             guard decodable > 0 else { continue }
-            let first = files[0]
-            if decodable == 1, catalog.size(first).map({ $0 <= UInt64(options.writerDecodedLimit) }) ?? true {
-                plans[first] = .decoded
+            if decodable == 1, catalog.size(head).map({ $0 <= UInt64(options.writerDecodedLimit) }) ?? true {
+                plans[head] = .decoded
                 continue
             }
-            let used = Array(files[..<decodable])
+            let used = Array(files.prefix(decodable))
             let sizes = used.map { Int(clamping: catalog.size($0) ?? 0) }
             var total = 0
             var overflow = false
@@ -301,9 +326,11 @@ struct ExtractionLayout {
         guard !pending.isEmpty else { return }
         let decoders = max(1, options.maxDecoders ?? DiskDefaults.writers)
         let capacity = max(options.decodingMemory / chunkSize, 2)
-        let pool = ChunkPool(segments: pending.count, chunkSize: chunkSize, capacity: capacity, maximumReservation: max(2, min(16, capacity / decoders)))
+        let pool = AsyncSegmentBufferPool(
+            segments: pending.count, bufferSize: chunkSize, capacity: capacity, maximumReservation: max(2, min(StreamTable.maximumLiveChunks, capacity / decoders))
+        )
         self.pool = pool
-        budget = DecoderBudget(capacity: options.decoderMemory, probe: options.probe)
+        budget = AsyncOrderedByteBudget(capacity: options.decoderMemory)
         for (segment, stream) in pending.enumerated() {
             let table = StreamTable(
                 segment: segment, files: stream.files, sizes: stream.sizes, chunkSize: chunkSize,
@@ -332,7 +359,7 @@ struct ExtractionLayout {
         if record.redirection != 0 { return unknownRedirection(catalog, index) }
         if record.flags.contains(.encrypted) { return Decryption.unavailable("", hasPassword: archive.password != nil) }
         let dictionary = Catalog.dictionary(record)
-        if let unsupported = dictionary.unsupported { return .unsupportedMethod("", unsupported) }
+        if let unsupported = dictionary.unsupported { return .unsupportedMethod(unsupported, "") }
         if dictionary.size > options.maximumDictionarySize { return .dictionaryTooLarge("", dictionary.size) }
         if catalog.size(record) == nil, !alone { return .unsupportedFeature("a file of unknown size in a solid stream") }
         return nil
@@ -351,7 +378,7 @@ struct ExtractionLayout {
     /// window is touched as it's filled: the files' sizes, and each file's overrun past its size, ``overrunPerFile``,
     /// which data that decodes more than its header says builds up across a solid stream's files), at most the whole
     /// window, plus ``decoderOverhead``. A file of unknown size may fill the whole window.
-    static func window(_ archive: ArchiveStorage, files: [Int]) -> Int {
+    static func window(_ archive: ArchiveStorage, files: some Collection<Int>) -> Int {
         let catalog = archive.catalog
         var dictionary = 0
         var reach = 0
@@ -378,31 +405,27 @@ enum StreamWorkers {
     /// ``ExtractionLayout/decoderOverhead``: the window's part.)
     static let keptWindow = 8 << 20
 
+    /// Decodes every table's stream on up to `count` workers, each claiming the next stream in order (they keep claiming
+    /// after cancellation, failing each stream's waiters: writers wait in waits cancellation can't reach).
     @concurrent
     static func run(
-        _ archive: ArchiveStorage, tables: [StreamTable], pool: ChunkPool, budget: DecoderBudget, count: Int, probe: ExtractionProbe?
+        _ archive: ArchiveStorage, tables: [StreamTable], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, count: Int,
+        maximumDictionarySize: UInt64, probe: ExtractionProbe?
     ) async {
-        let next = RelaxedCounter()
-        await withTaskCancellationHandler {
-            await withDiscardingTaskGroup { group in
-                for _ in 0..<max(1, min(count, tables.count)) {
-                    group.addTask {
-                        var reader = DataReader(archive: archive, probe: probe)
-                        while let index = next.claim(below: tables.count) {
-                            await decode(tables[index], reader: &reader, pool: pool, budget: budget)
-                        }
-                    }
-                }
-            }
+        await forEachClaimed(tables.count, workers: count) {
+            DataReader(archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe)
         } onCancel: {
             pool.close()
             budget.close()
+        } _: { @concurrent index, reader in
+            await decode(tables[index], reader: &reader, pool: pool, budget: budget)
         }
     }
 
-    /// Decodes one stream's files into its chunks.
+    /// Decodes one stream's files into its chunks. Every return before the stream asks the budget passes its ticket
+    /// (later streams wait for it); a closed budget needs none.
     private nonisolated(nonsending) static func decode(
-        _ table: StreamTable, reader: inout DataReader, pool: ChunkPool, budget: DecoderBudget
+        _ table: StreamTable, reader: inout DataReader, pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget
     ) async {
         let chunkCount = table.chunkCount
         // Its turn for buffers and for decoder memory, even when no file needs it any more: later streams wait for both.
@@ -425,7 +448,7 @@ enum StreamWorkers {
         defer {
             budget.release(table.window)
             // The window this stream made goes with its budget.
-            if table.window - ExtractionLayout.decoderOverhead > keptWindow { reader = DataReader(archive: reader.archive, probe: reader.probe) }
+            if table.window - ExtractionLayout.decoderOverhead > keptWindow { reader.releaseMemory() }
         }
         let files = table.files.count
         var file = 0
@@ -442,8 +465,8 @@ enum StreamWorkers {
             }
             let chunkEnd = table.chunkStart(chunk + 1)
             let chunkStart = table.chunkStart(chunk)
+            // Pool buffers are never given back (`giveBack`), so they need no `reuse` (a `madvise` per chunk) either.
             let storage = pool.storage(buffer)
-            storage.reuse(chunkEnd - chunkStart)
             while failure == nil {
                 let fileEnd = table.fileStarts[file + 1]
                 if position < fileEnd {
@@ -481,6 +504,8 @@ enum StreamWorkers {
                 // An empty file's data is decoded here too.
                 do throws(RarError) {
                     try reader.drain()
+                    // What it decoded past the file's size, for its writer's checksum (before the chunk is published).
+                    if reader.overrun.count > 0 { table.fileOverran(file, reader.overrun) }
                 } catch {
                     failure = error
                     table.streamFailed(from: file, error)

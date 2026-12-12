@@ -1,10 +1,13 @@
 internal import Bytes
+internal import BytesAsync
 internal import Disk
 
 /// Where Disk's writers get entries' bytes.
 ///
 /// - A small file alone in its folder is decoded by its writer, whole, into the writer's buffer (its own coder objects,
-///   reused for every such file), then written in one call: no copy, and nothing allocated per file.
+///   reused for every such file), then written in one call: no copy, and nothing allocated per file. A folder whose
+///   model is too large to keep (a PPMd model over 16 MiB) takes a share of the writers' decoder budget first, and
+///   frees the model after.
 /// - A file stored with the Copy coder alone is written straight from the mapped archive, in 8 MiB pieces, each
 ///   checksummed just before it's written.
 /// - A file in a segmented folder (a solid folder's, or a large file's) is written from its folder's chunks as the
@@ -45,8 +48,8 @@ struct SevenZipContentSource: ContentSource {
 
     let state: SourceState
 
-    init(archive: ArchiveStorage, writers: Int, beforeWrite: (@Sendable (Int) async -> Void)? = nil) {
-        state = SourceState(archive: archive, writers: writers, beforeWrite: beforeWrite)
+    init(archive: ArchiveStorage, writers: Int, options: SevenZipExtractionOptions) {
+        state = SourceState(archive: archive, writers: writers, options: options)
     }
 
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<SevenZipError>) {
@@ -58,7 +61,7 @@ struct SevenZipContentSource: ContentSource {
             case .empty:
                 return
             case .decoded:
-                try await writeDecoded(entry, writer: output.writerIndex, to: &output)
+                try await writeDecoded(entry, to: &output)
             case .stored:
                 try await writeStored(entry, offset: contents.offset, to: &output)
             case .segmented:
@@ -80,13 +83,27 @@ struct SevenZipContentSource: ContentSource {
     // MARK: The three ways
 
     /// A small file alone in its folder: decoded whole into the writer's buffer, then written.
-    private nonisolated(nonsending) func writeDecoded(_ entry: SevenZipEntry, writer: Int, to output: inout FileOutput) async throws(EntryError<SevenZipError>) {
-        let slot = state.slot(writer)
+    private nonisolated(nonsending) func writeDecoded(_ entry: SevenZipEntry, to output: inout FileOutput) async throws(EntryError<SevenZipError>) {
+        let slot = state.kits.slot(for: output)
+        let decoder = slot.value.decoder
+        let buffer = slot.value.buffer()
         let size = Int(entry.size)
-        let buffer = slot.buffer(size)
+        // A model too large to keep (PPMd's is allocated whole, whatever the file's size): its share of the writers'
+        // budget first, its memory given back with it after the file.
+        let memory = FolderDecoder.memory(of: state.archive.database.folders[entry.folder], in: state.archive.database)
+        let budgeted = memory.model > state.keptMemory ? memory.total : 0
+        if budgeted > 0 {
+            guard await state.writersBudget.acquire(bytes: budgeted) else { throw .source(.cancelled) }
+        }
+        defer {
+            if budgeted > 0 {
+                decoder.releaseMemory()
+                state.writersBudget.release(budgeted)
+            }
+        }
         let decoded: Int
         do throws(SevenZipError) {
-            let stream = try slot.decoder.start(entry.folder)
+            let stream = try decoder.start(entry.folder)
             buffer.reuse(size)
             decoded = try unsafe buffer.withOutputRawSpan(overwriting: 0..<size) { space throws(SevenZipError) -> Int in
                 while space.freeCapacity > 0, try stream.read(into: &space) {}
@@ -165,11 +182,9 @@ struct SevenZipContentSource: ContentSource {
     }
 }
 
-/// A writer's decoding kit: its coder objects, and a buffer made on its first decoded file.
-///
-/// `@unchecked Sendable`: shared through ``SourceState``, but used only by its writer (Disk's `FileOutput.writerIndex`),
-/// one job at a time.
-final class WriterSlot: @unchecked Sendable {
+/// A writer's decoding kit, made on its first decoded file (Disk's `WriterLocal`: used only by its writer): its coder
+/// objects, and a buffer.
+struct WriterKit {
     let decoder: FolderDecoder
     private var storage: RawStorage?
 
@@ -178,7 +193,7 @@ final class WriterSlot: @unchecked Sendable {
     }
 
     /// The writer's buffer, made (at its full size, touched only as far as files reach) on first use.
-    func buffer(_ size: Int) -> RawStorage {
+    mutating func buffer() -> RawStorage {
         if let storage { return storage }
         let made = RawStorage(byteCount: SevenZipContentSource.writerBufferSize)
         storage = made
@@ -186,24 +201,25 @@ final class WriterSlot: @unchecked Sendable {
     }
 }
 
-/// What the source's writers share: the archive, and a decoding kit per writer. (Entries that are one item are Disk's
-/// to order: a later one waits for or supersedes the earlier.)
+/// What the source's writers share: the archive, a decoding kit per writer, and their budget for large models. (Entries
+/// that are one item are Disk's to order: a later one waits for or supersedes the earlier.)
 final class SourceState: Sendable {
     let archive: ArchiveStorage
-    /// A kit per writer (its coder objects are made on its first decoded file).
-    private let slots: [WriterSlot]
+    /// A kit per writer, made on its first decoded file.
+    let kits: WriterLocal<WriterKit>
+    /// The writers' decoder memory for models over ``FolderDecoder/keptMemory`` (``SevenZipExtractionOptions/decoderMemory``;
+    /// the folder workers have their own, granted in segment order).
+    let writersBudget: AsyncByteBudget
+    /// ``SevenZipExtractionOptions/keptMemory``.
+    let keptMemory: Int
     /// ``SevenZipExtractionOptions/beforeWrite``.
     let beforeWrite: (@Sendable (Int) async -> Void)?
 
-    init(archive: ArchiveStorage, writers: Int, beforeWrite: (@Sendable (Int) async -> Void)? = nil) {
+    init(archive: ArchiveStorage, writers: Int, options: SevenZipExtractionOptions) {
         self.archive = archive
-        slots = (0..<max(1, writers)).map { _ in WriterSlot(archive: archive) }
-        self.beforeWrite = beforeWrite
-    }
-
-    /// Writer `index`'s kit.
-    func slot(_ index: Int) -> WriterSlot {
-        precondition(index >= 0 && index < slots.count, "a writer index beyond the extraction's writers")
-        return slots[index]
+        kits = WriterLocal(writers: writers) { WriterKit(archive: archive) }
+        writersBudget = AsyncByteBudget(capacity: options.decoderMemory)
+        keptMemory = options.keptMemory
+        beforeWrite = options.beforeWrite
     }
 }

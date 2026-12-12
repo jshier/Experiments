@@ -1,6 +1,8 @@
+import Bytes
 import BytesCompression
 import BytesTestSupport
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeArchives
@@ -422,6 +424,129 @@ import Testing
         #expect(error?.message == "“\(name)”, an encrypted RAR archive, can’t be read.")
     }
 
+    /// RAR 1.4, RAR 1.5–4.x, and formats newer than RAR5 are recognized and can't be read yet: unsupported, as a XAR
+    /// archive is, not damage.
+    @Test(arguments: [
+        ("old14.rar", Array("RE~^".utf8), "a RAR 1.4 archive"),
+        ("old15.rar", Array("Rar!".utf8) + [0x1A, 0x07, 0x00], "a RAR 1.5–4.x archive"),
+        ("newer.rar", Array("Rar!".utf8) + [0x1A, 0x07, 0x02], "a RAR format newer than 5 (signature version 2)"),
+    ])
+    func olderRarIsUnsupported(name: String, signature: [UInt8], what: String) throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let path = directory.path(name)
+        try Data(signature + [UInt8](repeating: 0, count: 64)).write(to: path)
+        let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(FilePath(path.path(percentEncoded: false))) }
+        guard case .unsupported? = error else { Issue.record("\(String(describing: error))"); return }
+        #expect(error?.message == "“\(name)”, \(what), can’t be read.")
+    }
+
+    /// A real RAR 4 archive (libarchive's): unsupported.
+    @Test(.enabled(if: (try? TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar.rar")) != nil, "run `Tools/test-data fetch rar-samples`"))
+    func rar4IsUnsupported() throws {
+        let path = try FilePath(TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar.rar").path(percentEncoded: false))
+        let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(path) }
+        #expect(error?.message == "“test_read_format_rar.rar”, a RAR 1.5–4.x archive, can’t be read.")
+    }
+
+    /// ``ArchiveOptions/disk`` reaches ZIP whole: with `stopsOnFirstFailure` off a damaged entry is a failure in the
+    /// summary and the rest is extracted (on, the default, it's thrown), whatever `zip.disk` says; so is an item already
+    /// there under `.fail`.
+    @Test func zipFollowsTheArchiveDiskSettings() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let path = try Self.archive("Tree.zip", in: directory.url)
+        // Damage the long file's data in the middle of the archive: its CRC no longer matches.
+        var bytes = try [UInt8](Data(contentsOf: URL(filePath: path.string)))
+        bytes[bytes.count / 2] ^= 0xFF
+        bytes[bytes.count / 2 + 1] ^= 0xFF
+        try Data(bytes).write(to: URL(filePath: path.string))
+        let archive = try Archive.open(path)
+        defer { archive.close() }
+        await #expect(throws: ArchiveError.self) { _ = try await archive.extract(to: FilePath(directory.path("stopped").path(percentEncoded: false))) }
+
+        var options = ArchiveOptions()
+        options.disk.stopsOnFirstFailure = false
+        options.disk.writers = 1
+        // ZIP's own Disk settings are replaced by the archive layer's.
+        options.zip.disk.stopsOnFirstFailure = true
+        let out = directory.path("out")
+        let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)), options: options)
+        #expect(summary.failures.map(\.path) == ["Project/inner/long.txt"], "\(summary.failures)")
+        #expect(try readItem(at: out.appending(path: "Project/hello.txt")).contents == Array("hello\n".utf8))
+        #expect(!summary.phaseSeconds.isEmpty)
+
+        // Items already there under `.fail`: everything else extracted, then each is a failure rather than thrown.
+        try FileManager.default.removeItem(at: out.appending(path: "Project/inner"))
+        let again = try await archive.extract(to: FilePath(out.path(percentEncoded: false)), options: options)
+        #expect(Set(again.failures.map(\.path)) == ["Project/hello.txt", "Project/inner/long.txt"], "\(again.failures)")
+        let existing = again.failures.first { $0.path == "Project/hello.txt" }?.error
+        guard case .disk(.exists)? = existing else { Issue.record("\(String(describing: existing))"); return }
+    }
+
+    /// ``ArchiveOptions/disk`` reaches 7z and RAR: their progress counts into it (and the summary is Disk's report).
+    @Test(
+        .enabled(if: (try? TestData.file(set: "native7z-formats", name: "lzma2.7z")) != nil, "run `Tools/test-data fetch native7z-formats`"),
+        .enabled(if: (try? TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar5_multiple_files_solid.rar")) != nil, "run `Tools/test-data fetch rar-samples`"),
+        arguments: [("native7z-formats", "lzma2.7z"), ("rar-samples", "libarchive-test/test_read_format_rar5_multiple_files_solid.rar")]
+    )
+    func diskSettingsReachEveryFormat(set: String, name: String) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let archive = try Archive.open(FilePath(TestData.file(set: set, name: name).path(percentEncoded: false)))
+        defer { archive.close() }
+        var options = ArchiveOptions()
+        let progress = ExtractionProgress()
+        options.disk.progress = progress
+        options.disk.writers = 1
+        let summary = try await archive.extract(to: FilePath(directory.path("out").path(percentEncoded: false)), options: options)
+        #expect(summary.files > 0 && summary.failures.isEmpty)
+        #expect(progress.entries == summary.entries && progress.entries > 0, "\(progress.entries) of \(summary.entries)")
+        #expect(!summary.phaseSeconds.isEmpty)
+    }
+
+    /// A verification cancelled before it checked everything throws a cancellation, whatever the format: the entries
+    /// it didn't check never read as intact.
+    @Test func cancelledZipVerificationThrows() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        try await Self.expectCancelledVerification(of: Self.archive("Tree.zip", in: directory.url))
+    }
+
+    @Test(
+        .enabled(if: (try? TestData.file(set: "native7z-formats", name: "lzma2.7z")) != nil, "run `Tools/test-data fetch native7z-formats`"),
+        .enabled(if: (try? TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar5_multiple_files_solid.rar")) != nil, "run `Tools/test-data fetch rar-samples`"),
+        arguments: [("native7z-formats", "lzma2.7z"), ("rar-samples", "libarchive-test/test_read_format_rar5_multiple_files_solid.rar")]
+    )
+    func cancelledVerificationThrows(set: String, name: String) async throws {
+        try await Self.expectCancelledVerification(of: FilePath(TestData.file(set: set, name: name).path(percentEncoded: false)))
+    }
+
+    /// Verifies `path` in a task cancelled before it starts.
+    private static func expectCancelledVerification(of path: FilePath) async throws {
+        let archive = try Archive.open(path)
+        defer { archive.close() }
+        let verification = Task {
+            // Cancelled at once (below): the verification then starts cancelled.
+            try? await Task.sleep(for: .seconds(60))
+            return try await archive.verify()
+        }
+        verification.cancel()
+        let error = await #expect(throws: ArchiveError.self) { _ = try await verification.value }
+        #expect(error?.isCancellation == true, "\(String(describing: error))")
+    }
+
+    /// A ZIP decoder's memory limit is said as itself, never asked about as a wrong password (its data may be valid):
+    /// the same failure as damage would be.
+    @Test func aMemoryLimitIsntAWrongPassword() throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let zip = try ZipArchive(path: Self.archive("One.zip", in: directory.url, password: "sesame", only: "Project/inner/long.txt"))
+        #expect(zip.mayBeWrongPassword(.decoding(.invalidValue, "Project/inner/long.txt"), password: "sesame"))
+        #expect(!zip.mayBeWrongPassword(.decoding(.limitExceeded, "Project/inner/long.txt"), password: "sesame"))
+        #expect(ArchiveError.zip(.decoding(.limitExceeded, "a")).message == "'a' needs more memory to decompress than allowed.")
+    }
+
     @Test func unrecognizedFilesSaySo() throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
         defer { directory.remove() }
@@ -443,6 +568,13 @@ import Testing
         #expect(ArchiveExpansion.folderName(for: "/a/backup.rar") == "backup")
         #expect(ArchiveExpansion.folderName(for: "/a/backup.partial.rar") == "backup.partial")
         #expect(ArchiveExpansion.folderName(for: "/a/.part1.rar") == ".part1.rar")
+        #expect(ArchiveExpansion.folderName(for: "/a/backup.r07") == "backup")
+        // Volumes of one set share a key; a plain `.rar` is old numbering's first.
+        #expect(ArchiveExpansion.volumeSet(of: "/a/Backup.part03.rar") == ArchiveExpansion.volumeSet(of: "/a/backup.PART1.RAR"))
+        #expect(ArchiveExpansion.volumeSet(of: "/a/backup.r07") == ArchiveExpansion.volumeSet(of: "/a/backup.rar"))
+        #expect(ArchiveExpansion.volumeSet(of: "/a/backup.r07") != ArchiveExpansion.volumeSet(of: "/a/backup.part1.rar"))
+        #expect(ArchiveExpansion.volumeSet(of: "/b/backup.r07") != ArchiveExpansion.volumeSet(of: "/a/backup.r07"))
+        #expect(ArchiveExpansion.volumeSet(of: "/a/backup.zip") == nil)
         // A stem that can't name an item: the whole name.
         #expect(ArchiveExpansion.folderName(for: "/a/..zip") == "..zip")
         #expect(ArchiveExpansion.folderName(for: "/a/...tar.gz") == "...tar.gz")

@@ -10,6 +10,10 @@
 # round so none always runs first (cold caches) or after the same neighbour. A command that exits non-zero stops the
 # tool (exit 1) with its output on stderr. Default rounds: 3.
 #
+# A simple command runs as bash itself (bash execs it), so every column is the program's. A compound one (`cd D &&
+# tool`, a pipeline) keeps bash as the measured process: times are still the whole tree's, but instructions, cycles,
+# and peak memory are bash's own (~21 M, 1.9 MiB for every command). End it with `exec tool …` to measure the tool.
+#
 # Output, tab-separated, one line per command in the order given:
 #   name  rounds  wall min  wall max  cpu min (user+sys)  instructions min  cycles min  peak memory max
 # Times in seconds (3 decimals), counts in G (billions, 3 significant digits) when at least 1 G, else M; memory in MiB

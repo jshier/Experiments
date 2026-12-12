@@ -46,3 +46,8 @@ when made and not again.
 - ``AppleArchiveCompression``
 - ``PBZ``
 - ``PBZError``
+
+### RAR
+
+- ``RAR5Decoder``
+- ``RAR5Parameters``

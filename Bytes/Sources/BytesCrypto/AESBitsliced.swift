@@ -248,4 +248,87 @@ package enum AESBitsliced {
         blocks[2] = bytes(interleaveOut(q.q2, q.q6))
         blocks[3] = bytes(interleaveOut(q.q3, q.q7))
     }
+
+    // MARK: The inverse cipher (after BearSSL's `aes_ct64_dec.c`)
+
+    /// The S-box's affine map inverted on the planes, A⁻¹(y) = L⁻¹(y ⊕ 0x63): the complements are the constant.
+    @inline(__always)
+    static func inverseAffine(_ q: inout BitPlanes) {
+        let q0 = ~q.q0, q1 = ~q.q1, q2 = q.q2, q3 = q.q3, q4 = q.q4, q5 = ~q.q5, q6 = ~q.q6, q7 = q.q7
+        q = BitPlanes(q0: q2 ^ q5 ^ q7, q1: q3 ^ q6 ^ q0, q2: q4 ^ q7 ^ q1, q3: q5 ^ q0 ^ q2,
+                      q4: q6 ^ q1 ^ q3, q5: q7 ^ q2 ^ q4, q6: q0 ^ q3 ^ q5, q7: q1 ^ q4 ^ q6)
+    }
+
+    /// The inverse S-box on all 64 bytes: S = A ∘ inversion, so S⁻¹ = A⁻¹ ∘ S ∘ A⁻¹ (the field inversion is its own
+    /// inverse), the forward circuit between two inverse affine maps.
+    @inline(__always)
+    static func inverseSubstitute(_ q: inout BitPlanes) {
+        inverseAffine(&q)
+        substitute(&q)
+        inverseAffine(&q)
+    }
+
+    /// InvShiftRows on one plane.
+    @inline(__always)
+    static func inverseShiftRows(_ x: UInt64) -> UInt64 {
+        x & 0x0000_0000_0000_FFFF
+            | (x & 0x0000_0000_0FFF_0000) &<< 4 | (x & 0x0000_0000_F000_0000) &>> 12
+            | (x & 0x0000_00FF_0000_0000) &<< 8 | (x & 0x0000_FF00_0000_0000) &>> 8
+            | (x & 0x000F_0000_0000_0000) &<< 12 | (x & 0xFFF0_0000_0000_0000) &>> 4
+    }
+
+    @inline(__always)
+    static func inverseShiftRows(_ q: inout BitPlanes) {
+        q = BitPlanes(q0: inverseShiftRows(q.q0), q1: inverseShiftRows(q.q1), q2: inverseShiftRows(q.q2),
+                      q3: inverseShiftRows(q.q3), q4: inverseShiftRows(q.q4), q5: inverseShiftRows(q.q5),
+                      q6: inverseShiftRows(q.q6), q7: inverseShiftRows(q.q7))
+    }
+
+    /// InvMixColumns: each column times the {0e, 0b, 0d, 09} circulant, on the planes.
+    @inline(__always)
+    static func inverseMixColumns(_ q: inout BitPlanes) {
+        @inline(__always) func rotate16(_ x: UInt64) -> UInt64 { x &>> 16 | x &<< 48 }
+        @inline(__always) func rotate32(_ x: UInt64) -> UInt64 { x &<< 32 | x &>> 32 }
+        let q0 = q.q0, q1 = q.q1, q2 = q.q2, q3 = q.q3, q4 = q.q4, q5 = q.q5, q6 = q.q6, q7 = q.q7
+        let r0 = rotate16(q0), r1 = rotate16(q1), r2 = rotate16(q2), r3 = rotate16(q3)
+        let r4 = rotate16(q4), r5 = rotate16(q5), r6 = rotate16(q6), r7 = rotate16(q7)
+        q = BitPlanes(
+            q0: q5 ^ q6 ^ q7 ^ r0 ^ r5 ^ r7 ^ rotate32(q0 ^ q5 ^ q6 ^ r0 ^ r5),
+            q1: q0 ^ q5 ^ r0 ^ r1 ^ r5 ^ r6 ^ r7 ^ rotate32(q1 ^ q5 ^ q7 ^ r1 ^ r5 ^ r6),
+            q2: q0 ^ q1 ^ q6 ^ r1 ^ r2 ^ r6 ^ r7 ^ rotate32(q0 ^ q2 ^ q6 ^ r2 ^ r6 ^ r7),
+            q3: q0 ^ q1 ^ q2 ^ q5 ^ q6 ^ r0 ^ r2 ^ r3 ^ r5 ^ rotate32(q0 ^ q1 ^ q3 ^ q5 ^ q6 ^ q7 ^ r0 ^ r3 ^ r5 ^ r7),
+            q4: q1 ^ q2 ^ q3 ^ q5 ^ r1 ^ r3 ^ r4 ^ r5 ^ r6 ^ r7 ^ rotate32(q1 ^ q2 ^ q4 ^ q5 ^ q7 ^ r1 ^ r4 ^ r5 ^ r6),
+            q5: q2 ^ q3 ^ q4 ^ q6 ^ r2 ^ r4 ^ r5 ^ r6 ^ r7 ^ rotate32(q2 ^ q3 ^ q5 ^ q6 ^ r2 ^ r5 ^ r6 ^ r7),
+            q6: q3 ^ q4 ^ q5 ^ q7 ^ r3 ^ r5 ^ r6 ^ r7 ^ rotate32(q3 ^ q4 ^ q6 ^ q7 ^ r3 ^ r6 ^ r7),
+            q7: q4 ^ q5 ^ q6 ^ r4 ^ r6 ^ r7 ^ rotate32(q4 ^ q5 ^ q7 ^ r4 ^ r7)
+        )
+    }
+
+    /// Decrypts four blocks with the bitsliced round keys at `keys`: the encryption keys (``roundKeys(_:rounds:)``)
+    /// taken from the last round to the first.
+    @unsafe @inline(__always)
+    package static func decrypt(_ blocks: inout InlineArray<4, SIMD16<UInt8>>, keys: UnsafePointer<UInt64>, rounds: Int) {
+        let (a0, b0) = interleaveIn(words(blocks[0])), (a1, b1) = interleaveIn(words(blocks[1]))
+        let (a2, b2) = interleaveIn(words(blocks[2])), (a3, b3) = interleaveIn(words(blocks[3]))
+        var q = BitPlanes(q0: a0, q1: a1, q2: a2, q3: a3, q4: b0, q5: b1, q6: b2, q7: b3)
+        ortho(&q)
+        // Unsafe (throughout): round keys 0…rounds, within the caller's words.
+        unsafe addRoundKey(&q, keys, rounds)
+        var round = rounds &- 1
+        while round > 0 {
+            inverseShiftRows(&q)
+            inverseSubstitute(&q)
+            unsafe addRoundKey(&q, keys, round)
+            inverseMixColumns(&q)
+            round &-= 1
+        }
+        inverseShiftRows(&q)
+        inverseSubstitute(&q)
+        unsafe addRoundKey(&q, keys, 0)
+        ortho(&q)
+        blocks[0] = bytes(interleaveOut(q.q0, q.q4))
+        blocks[1] = bytes(interleaveOut(q.q1, q.q5))
+        blocks[2] = bytes(interleaveOut(q.q2, q.q6))
+        blocks[3] = bytes(interleaveOut(q.q3, q.q7))
+    }
 }

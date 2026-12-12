@@ -5,37 +5,119 @@ internal import Disk
 
 /// A running checksum of an entry's data: its BLAKE2sp hash when it has one (unrar checks that instead of the CRC-32),
 /// else its CRC-32, else nothing.
-struct DataChecksum {
-    private var crc = CRC32()
-    private var blake: BLAKE2sp?
-    private let expectedCRC: UInt32?
-    private let expectedHash: [UInt8]?
+///
+/// An encrypted entry whose record says so (`FHEXTRA_CRYPT_HASHMAC`) stores its checksum MAC'd with the hash key the
+/// password derives: given the key, the checksum computed is converted the same way before it's compared (unrar's
+/// `ConvertHashToMAC`). Nothing passes a key until decryption exists.
+enum DataChecksum {
+    case none
+    case crc(CRC32, expected: UInt32, hashKey: Digest32?)
+    case blake2sp(BLAKE2sp, expected: Digest32, hashKey: Digest32?)
 
-    init(_ catalog: Catalog, _ index: Int) {
-        (expectedCRC, expectedHash) = catalog.checksum(catalog.records[index])
-        if expectedHash != nil { blake = BLAKE2sp() }
+    /// Entry `index`'s checksum, MAC'd with `hashKey` when given (an encrypted entry's, its record saying so).
+    init(_ catalog: Catalog, _ index: Int, hashKey: Digest32? = nil) {
+        switch catalog.checksum(catalog.records[index]) {
+        case let (_, hash?): self = .blake2sp(BLAKE2sp(), expected: hash, hashKey: hashKey)
+        case let (crc?, nil): self = .crc(CRC32(), expected: crc, hashKey: hashKey)
+        case (nil, nil): self = .none
+        }
     }
 
     /// Whether there's anything to check.
-    var isChecked: Bool { expectedHash != nil || expectedCRC != nil }
+    var isChecked: Bool {
+        if case .none = self { return false }
+        return true
+    }
 
     mutating func update(_ bytes: RawSpan) {
-        if expectedCRC != nil {
+        switch self {
+        case .none:
+            break
+        case .crc(var crc, let expected, let key):
             crc.update(bytes)
-        } else if expectedHash != nil {
-            blake!.update(bytes)
+            self = .crc(crc, expected: expected, hashKey: key)
+        case .blake2sp(var hash, let expected, let key):
+            hash.update(bytes)
+            self = .blake2sp(hash, expected: expected, hashKey: key)
         }
     }
 
-    /// Throws if the data doesn't match (the entry's name is filled in by the caller).
-    mutating func check() throws(RarError) {
-        if let expectedCRC, crc.value != expectedCRC { throw .crcMismatch("", expected: expectedCRC, actual: crc.value) }
-        if let expectedHash {
-            let digest = blake!.finalize()
-            for index in 0..<32 where digest[index] != expectedHash[index] {
-                throw .hashMismatch("")
-            }
+    /// Throws if the data, followed by what the decoder produced past the entry's size (`overrun`, which unrar writes
+    /// and checksums), doesn't match (the entry's name is filled in by the caller).
+    func check(overrun: borrowing Overrun = Overrun()) throws(RarError) {
+        switch self {
+        case .none:
+            return
+        case .crc(var crc, let expected, let key):
+            if overrun.count > 0 { crc.update(overrun.bytes.span.bytes) }
+            var actual = crc.value
+            if let key { actual = Self.mac(crc: actual, key: key) }
+            if actual != expected { throw .crcMismatch("", expected: expected, actual: actual) }
+        case .blake2sp(var hash, let expected, let key):
+            if overrun.count > 0 { hash.update(overrun.bytes.span.bytes) }
+            var digest = Digest32(hash.finalize())
+            if let key { digest = Self.mac(digest, key: key) }
+            if digest != expected { throw .hashMismatch("") }
         }
+    }
+
+    /// A CRC-32 as an encrypted entry stores it: HMAC-SHA256 of its 4 little-endian bytes under the hash key, the MAC's
+    /// 32 bytes folded into 4 by XOR (unrar's `ConvertHashToMAC`).
+    static func mac(crc: UInt32, key: Digest32) -> UInt32 {
+        var message = InlineArray<4, UInt8>(repeating: 0)
+        for index in 0..<4 {
+            message[index] = UInt8(truncatingIfNeeded: crc >> (index * 8))
+        }
+        let mac = hmac(message.span.bytes, key: key)
+        var folded: UInt32 = 0
+        for index in 0..<32 {
+            folded ^= UInt32(mac.bytes[index]) << ((index & 3) * 8)
+        }
+        return folded
+    }
+
+    /// A BLAKE2sp hash as an encrypted entry stores it: HMAC-SHA256 of the hash under the hash key.
+    static func mac(_ digest: Digest32, key: Digest32) -> Digest32 {
+        hmac(digest.bytes.span.bytes, key: key)
+    }
+
+    private static func hmac(_ message: RawSpan, key: Digest32) -> Digest32 {
+        var mac = InlineArray<32, UInt8>(repeating: 0)
+        var span = mac.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        HMAC<SHA256>.authenticationCode(for: message, key: key.bytes.span.bytes, into: &bytes)
+        return Digest32(mac)
+    }
+}
+
+/// What the decoder produced for an entry past its size: the rest of a filtered block, which it writes whole, as unrar
+/// does (`unpack50.cpp`'s `UnpWriteBuf` writes a filter's block whole; `rdwrfn.cpp`'s `UnpWrite` writes and hashes all
+/// it's given). unrar's file is then longer than its header says, and its checksum covers the whole: an archive whose
+/// header understates a file's size (damaged, or crafted) verifies, and `unrar p`/`x` give the longer data.
+///
+/// NativeRar's readers give what they check, so the checksum never vouches for bytes the caller doesn't get: every check
+/// covers the overrun (``DataChecksum/check(overrun:)``), `contents(of:)` returns it after the size's bytes (as `unrar
+/// p`), and extraction writes it after them once the checksum matches. Disk takes it for a file planned without a size
+/// (one with no checksum, so unrar's file); it refuses it (`invalidMetadata`) for a checksummed file, held to its
+/// header's size, which then fails instead of being written short (unrar writes it whole: the one divergence).
+///
+/// The bytes, at most ``maximumKept``.
+struct Overrun: Sendable {
+    var bytes: [UInt8] = []
+
+    var count: Int { bytes.count }
+
+    /// The most bytes kept. The decoder stops a file at its first write-out past the size, so its overrun is a
+    /// write-out's filtered blocks at most (under 8 MiB, ``ExtractionLayout/overrunPerFile``): only an overrun the decoder
+    /// can't produce reaches it.
+    static let maximumKept = 16 << 20
+
+    mutating func add(_ span: RawSpan) throws(RarError) {
+        guard span.byteCount > 0 else { return }
+        guard bytes.count + span.byteCount <= Self.maximumKept else {
+            throw .unsupportedFeature("more than \(Self.maximumKept >> 20) MiB decoded past a file's size")
+        }
+        bytes.append(copying: span)
     }
 }
 
@@ -43,15 +125,19 @@ struct DataChecksum {
 /// stream's files in turn, its window carried across them). Input is the mapped volumes, read in place; a split file's
 /// parts are checked against their recorded packed checksums as they're passed.
 ///
-/// A file's data is what unrar writes of it (`Unpack::UnpWriteData`): the decoder's output up to the declared size,
-/// anything past it (the rest of a filtered block, which the decoder writes whole) dropped and not checksummed. The
-/// decoder is still run to the file's end (it stops at the first write point past the size), so a solid stream's next
-/// file continues where unrar's would.
+/// ``read(into:)`` gives the decoder's output up to the declared size. What it produces past the size (the rest of a
+/// filtered block, which it writes whole, as unrar does) goes into ``overrun`` instead, which the caller checks and gives
+/// after the size's bytes (``Overrun``). The decoder is run to the file's end (it stops at the first write point past
+/// the size), so a solid stream's next file continues where unrar's would.
 ///
-/// One per worker, reused for every entry it reads: the decoder's memory is made once.
+/// Input goes to the decoder at most ``inputSlice`` at a time, so each call's work is bounded and a caller can check
+/// for cancellation between them.
+///
+/// One per worker, reused for every entry it reads: the decoder's memory is made once (``releaseMemory()`` gives a large
+/// window back).
 struct DataReader: ~Copyable {
     let archive: ArchiveStorage
-    private var decoder = RAR5Decoder()
+    private var decoder: RAR5Decoder
     /// The entry being read.
     private var entry = -1
     private var stored = false
@@ -62,47 +148,64 @@ struct DataReader: ~Copyable {
     /// The bytes the entry may still give: its size less what's given (or all of its packed data for a stored file of
     /// unknown size; `Int.max` for a compressed one).
     private var left = 0
-    /// Calls in a row that moved nothing: the decoder needs input it won't get.
-    private var stalls = 0
     private var finished = true
+    /// What the decoder produced for the entry past its size: checked and given after the size's bytes (``Overrun``).
+    private(set) var overrun = Overrun()
     /// The entry's bytes produced so far (given to the caller).
     private(set) var produced = 0
     /// Pieces before this have been checked.
     private var checkedThrough = 0
     /// Room for output that's dropped (past a file's size, or a file drained).
     private var scratch: RawStorage?
-    /// The volume and the offset in it that read-ahead has asked for up to.
-    private var aheadVolume = -1
-    private var aheadEnd = 0
+    /// Keeps the volume being read asked for ahead of the reader: a cold archive's pages arrive while the decoder works
+    /// instead of each stalling it on a fault (a solid stream decoded on one thread: 1.6 s → 1.05 s cold). Disk's
+    /// defaults: 32 MiB ahead, pieces under 1 MiB not at all (a small file's few pages cost less than the call).
+    private var readAhead = MappedFile.ReadAhead()
 
-    /// How far ahead of the reader its volume's pages are asked for: a cold archive's pages arrive while the decoder
-    /// works instead of each stalling it on a fault (a solid stream decoded on one thread: 1.6 s → 1.05 s cold).
-    static let readAhead = 32 << 20
-    /// Pieces left shorter than this aren't read ahead: a small file's few pages cost less than the call.
-    static let readAheadMinimum = 1 << 20
+    /// The most input given to the decoder in one call: its work per call is bounded by this and the output's room.
+    static let inputSlice = 4 << 20
 
     /// Counts what the decoder produces, for tests.
     let probe: ExtractionProbe?
 
-    init(archive: ArchiveStorage, probe: ExtractionProbe? = nil) {
+    /// A reader of `archive`'s entries.
+    ///
+    /// - Parameters:
+    ///   - maximumDictionarySize: The largest dictionary a file may need: one past it fails with
+    ///     ``RarError/dictionaryTooLarge(_:_:)`` before its window is made (``RarExtractionOptions/maximumDictionarySize``,
+    ///     4 GiB by default).
+    ///   - probe: Counts what the decoder produces, for tests.
+    init(archive: ArchiveStorage, maximumDictionarySize: UInt64 = 4 << 30, probe: ExtractionProbe? = nil) {
         self.archive = archive
         self.probe = probe
+        // The decoder's own ceiling is 64 GiB (larger dictionaries are an unsupported method, found before decoding).
+        decoder = RAR5Decoder(maximumDictionarySize: Int(min(maximumDictionarySize, UInt64(RAR5Parameters.maximumDictionarySize))))
+    }
+
+    /// Gives back the decoder's window and filter memory (a large window goes back to the system at once): after a
+    /// stream with a large dictionary. The next entry must start a stream (not continue one).
+    mutating func releaseMemory() {
+        decoder.releaseMemory()
     }
 
     /// Starts `index`'s data. A compressed entry continues the decoder's stream when `continuing` (a solid stream's
     /// file after its first); otherwise the decoder starts afresh.
+    ///
+    /// - Throws: ``RarError/dictionaryTooLarge(_:_:)`` for a dictionary over the reader's limit;
+    ///   ``RarError/decoding(_:_:)`` for a solid file's dictionary larger than its stream's window (`invalidValue`).
     mutating func start(_ index: Int, continuing: Bool) throws(RarError) {
-        let data = archive.catalog.data(index)
+        let catalog = archive.catalog
+        let data = catalog.data(index)
         entry = index
         produced = 0
-        stalls = 0
         piece = data.pieces.lowerBound
         pieceEnd = data.pieces.upperBound
         offset = 0
         checkedThrough = data.pieces.lowerBound
         stored = data.isStored
         finished = false
-        let size = archive.catalog.size(index).map { Int(clamping: $0) }
+        overrun = Overrun()
+        let size = catalog.size(index).map { Int(clamping: $0) }
         if stored {
             left = size ?? data.packedSize
             if data.pieces.isEmpty { left = 0 }
@@ -111,10 +214,14 @@ struct DataReader: ~Copyable {
         }
         left = size ?? .max
         do throws(BytesError) {
-            try decoder.start(dictionarySize: data.dictionarySize, extendedDistances: data.extendedDistances, solid: continuing, unpackedSize: size)
+            let parameters = RAR5Parameters(dictionarySize: data.dictionarySize, algorithm: data.extendedDistances ? .rar7 : .rar5)
+            try decoder.reset(for: parameters, solid: continuing, decodedSize: size)
+        } catch .limitExceeded {
+            finished = true
+            throw .dictionaryTooLarge("", UInt64(data.dictionarySize))
         } catch {
             finished = true
-            // A dictionary over 64 GiB, or a solid file's larger than its stream's window.
+            // A solid file's dictionary larger than its stream's window, or a stream continued after the memory went.
             throw .decoding(error, "")
         }
     }
@@ -138,7 +245,7 @@ struct DataReader: ~Copyable {
     }
 
     /// Reads the rest of the entry, dropping it: a file whose place is full (a solid stream's file read past, the end of
-    /// a file decoded past its size).
+    /// a file decoded past its size, which goes into ``overrun``).
     mutating func drain() throws(RarError) {
         if finished { return }
         if stored {
@@ -149,15 +256,12 @@ struct DataReader: ~Copyable {
         }
         let room = scratch ?? RawStorage(byteCount: 1 << 16)
         scratch = room
-        let savedLeft = left
-        left = .max
-        defer { left = savedLeft }
         while !finished {
             // Unsafe: an output span over the reader's own scratch. Safe: only this reader uses it; what's written there
             // is dropped.
             try unsafe room.withOutputRawSpan(overwriting: 0..<room.byteCount) { output throws(RarError) in
                 while output.freeCapacity > 0, !finished {
-                    try readDecoded(into: &output)
+                    try readDecoded(into: &output, stopsAtSize: false)
                 }
             }
         }
@@ -179,8 +283,9 @@ struct DataReader: ~Copyable {
             }
             let count = min(left, output.freeCapacity, range.count - offset)
             let start = range.lowerBound + offset
-            readAhead(volume: Int(archive.catalog.pieces[piece].volume), from: start, to: range.upperBound)
-            archive.withBytes(volume: Int(archive.catalog.pieces[piece].volume), start..<(start + count)) { bytes in
+            let volume = Int(archive.catalog.pieces[piece].volume)
+            readAhead.advance(archive.volumes[volume].file, from: start, to: range.upperBound)
+            archive.withBytes(volume: volume, start..<(start + count)) { bytes in
                 output.append(copying: bytes)
             }
             offset += count
@@ -192,12 +297,12 @@ struct DataReader: ~Copyable {
         }
     }
 
-    /// Decodes into `output` until it's full or the file is done; what's past the file's size is taken back out.
-    private mutating func readDecoded(into output: inout OutputRawSpan) throws(RarError) {
-        while output.freeCapacity > 0, !decoder.isFinished {
+    /// Decodes into `output` until it's full or the file is done (or, `stopsAtSize`, its size is reached); what's past
+    /// the file's size goes into ``overrun`` instead.
+    private mutating func readDecoded(into output: inout OutputRawSpan, stopsAtSize: Bool = true) throws(RarError) {
+        while output.freeCapacity > 0, !finished {
             let before = output.byteCount
-            let consumed: Int
-            let moved: Int
+            let progress: TransformProgress
             if piece < pieceEnd {
                 let current = archive.catalog.pieces[piece]
                 if offset == current.range.count, piece + 1 < pieceEnd {
@@ -206,12 +311,15 @@ struct DataReader: ~Copyable {
                     offset = 0
                     continue
                 }
+                let volume = Int(current.volume)
                 let start = current.range.lowerBound + offset
-                let ended = piece + 1 == pieceEnd
-                readAhead(volume: Int(current.volume), from: start, to: current.range.upperBound)
+                // A slice at a time: the decoder's work per call is bounded by it, as by the output's room.
+                let end = min(current.range.upperBound, start + Self.inputSlice)
+                let flush: TransformFlush = piece + 1 == pieceEnd && end == current.range.upperBound ? .finish : .none
+                readAhead.advance(archive.volumes[volume].file, from: start, to: current.range.upperBound)
                 do throws(BytesError) {
-                    consumed = try archive.withBytes(volume: Int(current.volume), start..<current.range.upperBound) { bytes throws(BytesError) in
-                        try decoder.decode(bytes, inputEnded: ended, into: &output)
+                    progress = try archive.withBytes(volume: volume, start..<end) { bytes throws(BytesError) in
+                        try decoder.transform(bytes, into: &output, flush: flush)
                     }
                 } catch {
                     finished = true
@@ -221,77 +329,47 @@ struct DataReader: ~Copyable {
                 // No packed data at all (a header without a data area): the decoder is told the input ended, and
                 // finishes the file (empty) as unrar does.
                 do throws(BytesError) {
-                    consumed = try decoder.decode(RawSpan(), inputEnded: true, into: &output)
+                    progress = try decoder.transform(RawSpan(), into: &output, flush: .finish)
                 } catch {
                     finished = true
                     throw .decoding(error, "")
                 }
             }
-            offset += consumed
-            moved = output.byteCount - before
+            offset += progress.consumed
+            let moved = output.byteCount - before
             probe?.decoded(moved)
-            // Past the size: dropped (unrar writes a file up to its size).
             if moved > left {
-                output.removeLast(moved - left)
+                // Past the size: held apart, for the caller to check and give after the size's bytes (unrar writes it).
+                let extra = moved - left
+                do throws(RarError) {
+                    try overrun.add(output.bytes.extracting(last: extra))
+                } catch {
+                    finished = true
+                    throw error
+                }
+                output.removeLast(extra)
                 left = 0
             } else if left != .max {
                 left -= moved
             }
-            stalls = consumed == 0 && moved == 0 ? stalls + 1 : 0
-            if stalls >= 3 {
+            if progress.status == .finished {
                 finished = true
-                throw .decoding(.insufficientData, "")
+                try checkPieces(through: pieceEnd - 1)
+                return
             }
-            if left == 0, !decoder.isFinished { break }
+            if stopsAtSize, left == 0 { return }
         }
-        if decoder.isFinished {
-            finished = true
-            try checkPieces(through: pieceEnd - 1)
-        }
-    }
-
-    /// Keeps ``readAhead`` bytes of `volume` asked for ahead of `start`, within the piece (which ends at `end`): asked
-    /// again once the reader is within half a window of where the last ask ended.
-    private mutating func readAhead(volume: Int, from start: Int, to end: Int) {
-        let from: Int
-        if volume == aheadVolume, start < aheadEnd {
-            guard aheadEnd - start < Self.readAhead / 2 else { return }
-            from = aheadEnd
-        } else {
-            guard end - start >= Self.readAheadMinimum else { return }
-            from = start
-        }
-        let to = min(end, start + Self.readAhead)
-        guard to > from else { return }
-        archive.willNeed(volume: volume, from..<to)
-        aheadVolume = volume
-        aheadEnd = to
     }
 
     /// Checks every piece up to `last` whose checksum hasn't been: each part of a split file but the last.
     private mutating func checkPieces(through last: Int) throws(RarError) {
-        let catalog = archive.catalog
         var index = checkedThrough
         while index <= last, index < pieceEnd - 1 {
-            let piece = catalog.pieces[index]
-            index += 1
-            guard piece.check >= 0 else { continue }
-            let check = catalog.checks[Int(piece.check)]
-            let matches = archive.withBytes(volume: Int(piece.volume), piece.range) { bytes -> Bool in
-                switch check {
-                case let .crc(expected): return CRC32.checksum(bytes) == expected
-                case let .blake2sp(expected):
-                    let digest = BLAKE2sp.hash(bytes)
-                    for byte in 0..<32 where digest[byte] != expected[byte] {
-                        return false
-                    }
-                    return true
-                }
-            }
-            guard matches else {
+            guard archive.pieceMatches(index) else {
                 finished = true
-                throw .packedChecksumMismatch("", volume: archive.volumePaths[Int(piece.volume)].string)
+                throw .packedChecksumMismatch("", volume: archive.volumes[Int(archive.catalog.pieces[index].volume)].path.string)
             }
+            index += 1
         }
         checkedThrough = max(checkedThrough, last + 1)
     }

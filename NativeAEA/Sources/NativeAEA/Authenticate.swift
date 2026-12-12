@@ -85,8 +85,8 @@ public extension AEAArchive {
     ) -> (segment: Int, error: AEAError)? {
         let firstJob = stage.block(index)
         let secondJob = paired ? stage.block(index + 1) : nil
-        var first = AEAKeys.startSegmentMAC(stage.archive.segmentKeys[index].mac)
-        var second = paired ? AEAKeys.startSegmentMAC(stage.archive.segmentKeys[index + 1].mac) : nil
+        var first = AEAKeys.startSegmentMAC(stage.archive.segmentSecrets[index].key.mac)
+        var second = paired ? AEAKeys.startSegmentMAC(stage.archive.segmentSecrets[index + 1].key.mac) : nil
         var secondFailure: AEAError?
         let end = max(firstJob.storedSize, secondJob?.storedSize ?? 0)
         var offset = 0

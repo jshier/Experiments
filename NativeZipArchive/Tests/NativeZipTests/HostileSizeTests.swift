@@ -1,6 +1,8 @@
+import Bytes
 import BytesReferenceCodecs
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import NativeZip
 import System
@@ -39,9 +41,13 @@ import zlib
         return "central directory entry \(entry) at byte \(starts[entry])"
     }
 
-    static func le16(_ value: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: value), UInt8(truncatingIfNeeded: value >> 8)] }
-    static func le32(_ value: UInt64) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) } }
-    static func le64(_ value: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) } }
+    /// An extra field: its ID, its payload's length, and the payload.
+    static func extraField(_ id: UInt16, _ payload: [UInt8]) -> [UInt8] {
+        var field: [UInt8] = []
+        field.append(id, as: Byte2.self, .littleEndian)
+        field.append(UInt16(payload.count), as: Byte2.self, .littleEndian)
+        return field + payload
+    }
 
     /// A stored archive of `entries` (CRC-32s of their data), after `leading` bytes that its offsets don't count (a
     /// self-extractor's program), written to `directory`.
@@ -49,29 +55,60 @@ import zlib
         var output = [UInt8](repeating: 0x5A, count: leading)
         var central: [UInt8] = []
         for entry in entries {
-            let offset = UInt64(output.count - leading)
+            let offset = UInt32(output.count - leading)
             let name = Array(entry.name.utf8)
-            let crc = UInt64(entry.data.withUnsafeBufferPointer { crc32(0, $0.baseAddress, uInt($0.count)) })
-            let count = UInt64(entry.data.count)
+            let crc = UInt32(entry.data.withUnsafeBufferPointer { crc32(0, $0.baseAddress, uInt($0.count)) })
+            let count = UInt32(entry.data.count)
             let stored = entry.payload ?? entry.data
-            let storedCount = UInt64(stored.count)
-            output += le32(0x0403_4B50) + le16(20) + le16(entry.flags) + le16(entry.method) + le16(entry.dosTime) + le16(entry.dosDate) + le32(crc)
-                + le32(storedCount) + le32(count) + le16(name.count) + le16(0) + name + stored
-            // ZIP64's extra field holds only the saturated fields, in this order.
-            var extra: [UInt8] = []
-            for value in [entry.uncompressedSize, entry.compressedSize, entry.localHeaderOffset] {
-                if let value { extra += le64(value) }
+            let storedCount = UInt32(stored.count)
+            // The local header: signature, version needed, flags, method, time, date; CRC-32, sizes; name and extra
+            // lengths.
+            output.append(0x0403_4B50, as: Byte4.self, .littleEndian)
+            for field in [20, entry.flags, entry.method, entry.dosTime, entry.dosDate] {
+                output.append(UInt16(field), as: Byte2.self, .littleEndian)
             }
-            if !extra.isEmpty { extra = le16(1) + le16(extra.count) + extra }
-            extra += entry.extra
-            central += le32(0x0201_4B50) + le16(0x031E) + le16(45) + le16(entry.flags) + le16(entry.method) + le16(entry.dosTime) + le16(entry.dosDate)
-                + le32(crc) + le32(entry.compressedSize == nil ? storedCount : 0xFFFF_FFFF) + le32(entry.uncompressedSize == nil ? count : 0xFFFF_FFFF)
-                + le16(name.count) + le16(extra.count) + le16(0) + le16(0) + le16(0) + le32(UInt64(entry.mode) << 16)
-                + le32(entry.localHeaderOffset == nil ? offset : 0xFFFF_FFFF) + name + extra
+            for field in [crc, storedCount, count] {
+                output.append(field, as: Byte4.self, .littleEndian)
+            }
+            for field in [name.count, 0] {
+                output.append(UInt16(field), as: Byte2.self, .littleEndian)
+            }
+            output += name + stored
+            // ZIP64's extra field holds only the saturated fields, in this order.
+            var zip64: [UInt8] = []
+            for value in [entry.uncompressedSize, entry.compressedSize, entry.localHeaderOffset] {
+                if let value { zip64.append(value, as: Byte8.self, .littleEndian) }
+            }
+            let extra = (zip64.isEmpty ? [] : extraField(1, zip64)) + entry.extra
+            // The central directory's header: signature, versions made by and needed, flags, method, time, date;
+            // CRC-32, sizes; name, extra, and comment lengths, disk, internal attributes; external attributes, offset.
+            central.append(0x0201_4B50, as: Byte4.self, .littleEndian)
+            for field in [0x031E, 45, entry.flags, entry.method, entry.dosTime, entry.dosDate] {
+                central.append(UInt16(field), as: Byte2.self, .littleEndian)
+            }
+            for field in [crc, entry.compressedSize == nil ? storedCount : 0xFFFF_FFFF, entry.uncompressedSize == nil ? count : 0xFFFF_FFFF] {
+                central.append(field, as: Byte4.self, .littleEndian)
+            }
+            for field in [name.count, extra.count, 0, 0, 0] {
+                central.append(UInt16(field), as: Byte2.self, .littleEndian)
+            }
+            for field in [entry.mode << 16, entry.localHeaderOffset == nil ? offset : 0xFFFF_FFFF] {
+                central.append(field, as: Byte4.self, .littleEndian)
+            }
+            central += name + extra
         }
-        let directoryOffset = UInt64(output.count - leading)
-        output += central + le32(0x0605_4B50) + le16(0) + le16(0) + le16(entries.count) + le16(entries.count)
-            + le32(UInt64(central.count)) + le32(directoryOffset) + le16(0)
+        // The end record: disk numbers, entries on this disk and in all, the directory's size and offset, the comment's
+        // length.
+        let directoryOffset = UInt32(output.count - leading)
+        output += central
+        output.append(0x0605_4B50, as: Byte4.self, .littleEndian)
+        for field in [0, 0, entries.count, entries.count] {
+            output.append(UInt16(field), as: Byte2.self, .littleEndian)
+        }
+        for field in [UInt32(central.count), directoryOffset] {
+            output.append(field, as: Byte4.self, .littleEndian)
+        }
+        output.append(0, as: Byte2.self, .littleEndian)
         let url = directory.appending(path: "hostile-\(UUID().uuidString).zip")
         try Data(output).write(to: url)
         return url
@@ -138,7 +175,9 @@ import zlib
         let archive = try ZipArchive(url: Self.archive(entries, in: temporary.url))
         let progress = ExtractionProgress()
         let output = temporary.url.appending(path: "out")
-        let failures = try await ZipExtractor.extract(into: FilePath(output.path), progress: progress) { extractor async throws(ZipError) in
+        var disk = ZipExtractor.defaultSettings
+        disk.progress = progress
+        let failures = try await ZipExtractor.extract(into: FilePath(output.path), disk: disk) { extractor async throws(ZipError) in
             try await extractor.add(archive, into: FilePath("1"))
             try await extractor.add(archive, into: FilePath("2"))
         }.failures

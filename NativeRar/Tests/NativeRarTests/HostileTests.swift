@@ -1,5 +1,7 @@
+import Bytes
 import BytesTesting
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeRar
 import System
@@ -31,7 +33,9 @@ struct HostileTests {
     ///
     /// - Returns: Whether it opened.
     @discardableResult
-    static func check(_ bytes: [UInt8], in directory: TemporaryDirectory, original: [String: [UInt8]], extract: Bool) async throws -> Bool {
+    static func check(
+        _ bytes: [UInt8], in directory: TemporaryDirectory, original: [String: [UInt8]], extract: Bool, label: String = ""
+    ) async throws -> Bool {
         let url = directory.path("damaged.rar")
         try Data(bytes).write(to: url)
         guard let archive = try? RarArchive(path: FilePath(url.path(percentEncoded: false))) else { return false }
@@ -40,12 +44,12 @@ struct HostileTests {
         for entry in archive.entries where entry.kind == .file && !failed.contains(entry.index) {
             guard entry.crc != nil || entry.blake2sp != nil, let expected = original[entry.path] else { continue }
             let data = try archive.contents(of: entry)
-            #expect(data == expected, "\(entry.path)")
+            #expect(data == expected, "\(entry.path) (\(label))")
         }
         if extract {
             let root = directory.path("out-\(UUID().uuidString)")
             var options = RarExtractionOptions()
-            options.stopsOnFirstFailure = false
+            options.disk.stopsOnFirstFailure = false
             _ = try? await archive.extract(to: FilePath(root.path(percentEncoded: false)), options: options)
             try? FileManager.default.removeItem(at: root)
         }
@@ -59,9 +63,19 @@ struct HostileTests {
         let original = try contents(of: RarArchive(path: Samples.path(name)))
         let start = ContinuousClock.now
         for cut in 0..<bytes.count {
-            try await check(Array(bytes[..<cut]), in: directory, original: original, extract: cut % 16 == 0)
+            try await check(Array(bytes[..<cut]), in: directory, original: original, extract: cut % 16 == 0, label: "cut at \(cut)")
         }
         #expect(ContinuousClock.now - start < .seconds(60))
+    }
+
+    /// `bytes` with byte `index` flipped by `random`'s next value; a byte in a header gets the header's CRC made right
+    /// again, so the header itself is what's read.
+    static func flipped(_ bytes: [UInt8], at index: Int, headers: [(start: Int, end: Int)], random: inout SplitMix64) -> (bytes: [UInt8], inHeader: Bool) {
+        var damaged = bytes
+        damaged[index] ^= UInt8(truncatingIfNeeded: random.next() | 1)
+        let header = headers.first { $0.start + 4 <= index && index < $0.end }
+        if let header { RarBuilder.fixCRC(&damaged, header: header.start) }
+        return (damaged, header != nil)
     }
 
     static func flips(_ name: String, seed: UInt64) async throws {
@@ -70,17 +84,13 @@ struct HostileTests {
         let bytes = try [UInt8](Data(contentsOf: Samples.root.appending(path: name)))
         let original = try contents(of: RarArchive(path: Samples.path(name)))
         var random = SplitMix64(seed: seed)
-        // A byte in a header is flipped with the header's CRC made right again: the header itself is what's read.
         let headers = RarBuilder.headers(of: bytes)
         #expect(headers.count >= 3, "\(name): its headers")
         var headerFlips = 0, opened = 0
         for index in 0..<bytes.count {
-            var damaged = bytes
-            damaged[index] ^= UInt8(truncatingIfNeeded: random.next() | 1)
-            let header = headers.first { $0.start + 4 <= index && index < $0.end }
-            if let header { RarBuilder.fixCRC(&damaged, header: header.start) }
-            let didOpen = try await check(damaged, in: directory, original: original, extract: index % 8 == 0)
-            if header != nil {
+            let (damaged, inHeader) = flipped(bytes, at: index, headers: headers, random: &random)
+            let didOpen = try await check(damaged, in: directory, original: original, extract: index % 8 == 0, label: "byte \(index), seed \(seed)")
+            if inHeader {
                 headerFlips += 1
                 if didOpen { opened += 1 }
             }
@@ -99,17 +109,47 @@ struct HostileTests {
         try await Self.flips(name, seed: 1)
     }
 
-    /// RAR 1.5–4.x archives are recognized and refused.
-    @Test func olderVersions() throws {
-        #expect(throws: RarError.self) { _ = try RarArchive(path: Samples.path("rarfile/rar3-solid.rar")) }
-        do {
-            _ = try RarArchive(path: Samples.path("rarfile/rar3-solid.rar"))
-        } catch {
-            guard case .unsupportedVersion = error else {
-                Issue.record("\(error)")
-                return
-            }
+    /// The bulk flips' seed 2, byte 36 of `multiple_files_solid`: `test1.bin`'s size, 4096, becomes 3712 (its header's
+    /// CRC fixed). Its last 384 bytes come out of a filtered block, which the decoder writes whole past the size, so the
+    /// checksum, which covers them as unrar's does, still matches. unrar 7.30 beta 2 (`t`, `t -mt1`) says "All OK", and
+    /// `p` and `x` write all 4096 bytes: verify passes, and `contents(of:)` gives the 4096. Extraction holds a checksummed
+    /// file to its header's size (Disk), so that file fails instead of being written short; the others are written.
+    @Test func shrunkSizeInASolidStream() async throws {
+        let name = "libarchive-test/test_read_format_rar5_multiple_files_solid.rar"
+        let bytes = try [UInt8](Data(contentsOf: Samples.root.appending(path: name)))
+        let original = try Self.contents(of: RarArchive(path: Samples.path(name)))
+        var random = SplitMix64(seed: 2)
+        for _ in 0..<36 {
+            _ = random.next()
         }
+        let damaged = Self.flipped(bytes, at: 36, headers: RarBuilder.headers(of: bytes), random: &random).bytes
+        let directory = try TemporaryDirectory(prefix: "NativeRarHostile")
+        defer { directory.remove() }
+        let url = directory.path("shrunk.rar")
+        try Data(damaged).write(to: url)
+        let archive = try RarArchive(path: FilePath(url.path(percentEncoded: false)))
+        defer { archive.close() }
+        let shrunk = try #require(archive.entries.first { $0.path == "test1.bin" })
+        #expect(shrunk.size == 3712)
+        #expect(try await archive.verify().isEmpty)
+        for entry in archive.entries where entry.kind == .file {
+            #expect(try archive.contents(of: entry) == original[entry.path], "\(entry.path)")
+        }
+        let out = FilePath(directory.path("out").path(percentEncoded: false))
+        var options = RarExtractionOptions()
+        options.disk.stopsOnFirstFailure = false
+        let summary = try await archive.extract(to: out, options: options)
+        #expect(summary.failures.map(\.entry.path) == ["test1.bin"], "\(summary.failures)")
+        #expect(!FileManager.default.fileExists(atPath: out.appending("test1.bin").string))
+        for path in ["test2.bin", "test3.bin", "test4.bin"] {
+            #expect(try [UInt8](Data(contentsOf: URL(filePath: out.appending(path).string))) == original[path], "\(path)")
+        }
+    }
+
+    /// RAR 1.5–4.x archives are recognized and refused, by version.
+    @Test func olderVersions() {
+        #expect(throws: RarError.unsupportedVersion(.rar15)) { _ = try RarArchive(path: Samples.path("rarfile/rar3-solid.rar")) }
+        #expect(RarError.unsupportedVersion(.rar15).description == "Unsupported archive format: RAR 1.5–4.x.")
     }
 
     /// Self-extractors: the archive after the stub.
@@ -141,7 +181,7 @@ struct HostileTests {
             let name = [UInt8(ascii: "a")] + sequence
             // The longest prefix Swift's validator accepts that our scan could end at.
             let expected = (0...name.count).last { String(validating: name[..<$0], as: UTF8.self) != nil } ?? 0
-            #expect(RarNames.validUTF8Prefix(name) == expected, "\(name)")
+            #expect(name.span.bytes.utf8ValidPrefixByteCount == expected, "\(name)")
         }
     }
 
@@ -161,9 +201,17 @@ struct HostileTests {
             try Data(bytes).write(to: url)
             #expect(throws: error) { _ = try RarArchive(path: FilePath(url.path(percentEncoded: false))) }
         }
-        let url = directory.path("future.rar")
-        try Data([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x02, 0x00]).write(to: url)
-        #expect(throws: RarError.self) { _ = try RarArchive(path: FilePath(url.path(percentEncoded: false))) }
+        // Older and newer formats, by their signatures: refused by version.
+        let versions: [([UInt8], RarFormatVersion)] = [
+            ([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x02, 0x00], .future(2)),
+            ([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00, 0x00], .rar15),
+            ([0x52, 0x45, 0x7E, 0x5E, 0, 0, 0, 0], .rar14),
+        ]
+        for (bytes, version) in versions {
+            let url = directory.path("version.rar")
+            try Data(bytes).write(to: url)
+            #expect(throws: RarError.unsupportedVersion(version)) { _ = try RarArchive(path: FilePath(url.path(percentEncoded: false))) }
+        }
         let magic = RarArchive.hasMagic(signature.span.bytes)
         #expect(magic)
         let zip: [UInt8] = [0x50, 0x4B, 0x03, 0x04, 0, 0, 0, 0]

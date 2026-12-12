@@ -544,7 +544,11 @@ struct ZstdBlockEncoder: ~Copyable {
         let matchCodes = unsafe workspace.pointer(layout.matchCodes).assumingMemoryBound(to: UInt8.self)
         let offsetCodes = unsafe workspace.pointer(layout.offsetCodes).assumingMemoryBound(to: UInt8.self)
         let tables = unsafe UnsafeRawPointer(workspace.pointer(layout.codeTables))
-        for index in 0..<store.count {
+        let sequenceCount = store.count
+        var index = 0
+        // A `while`, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per sequence
+        // (`LESSONS.md`, "Debug test time is `for … in` over ranges").
+        while index < sequenceCount {
             let sequence = unsafe store.sequences[index]
             let offBase = UInt32(truncatingIfNeeded: sequence)
             let literalLength = Int(truncatingIfNeeded: (sequence &>> 32) & 0xFFFF)
@@ -556,6 +560,7 @@ struct ZstdBlockEncoder: ~Copyable {
             unsafe matchCodes[index] = matchBase > 127
                 ? UInt8(truncatingIfNeeded: ZstdFSEEncoding.highBit(matchBase) &+ 36)
                 : tables.load(fromByteOffset: ZstdEncoderLayout.matchCodeTable &+ matchBase, as: UInt8.self)
+            index &+= 1
         }
         if store.longLengthPosition >= 0 {
             if store.longLengthIsMatch {
@@ -942,8 +947,10 @@ enum ZstdBlockSplitter {
         while position <= blockSize &- chunkSize {
             let newCount = unsafe record(new, at: position)
             if unsafe differs(past, pastCount, new, newCount, penalty: penalty, hashLog: hashLog) { return position }
-            for index in 0..<1024 {
+            var index = 0
+            while index < 1024 { // Not `for … in`: see `computeCodes`.
                 unsafe past[index] &+= new[index]
+                index &+= 1
             }
             pastCount &+= newCount
             if penalty > 0 { penalty &-= 1 }

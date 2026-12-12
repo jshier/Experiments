@@ -6,6 +6,7 @@ import BytesTestSupport
 import Compression
 import CryptoKit
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA

@@ -1,6 +1,7 @@
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import ObjectiveC
@@ -199,20 +200,18 @@ import Testing
         #expect(reading.entries == 2 && reading.bytes == 10 && reading.finishedBytes == 0 && reading.storedBytes == 0)
     }
 
-    /// A slot's fields fill 256 bytes after the object's 16-byte header: its five counters (40 bytes) and padding, so
-    /// whatever 16-byte boundary the object starts on, no 128-byte line its counters touch holds another slot's
-    /// counters or header (with 128 bytes, two slots' counters were 104 bytes apart).
+    /// The slots' counters are a 128-byte line each: one block aligned to a line, the counters' stride a line, so no two
+    /// slots' counters share one.
     @Test func slotsKeepTheirLinesToThemselves() {
-        #expect(MemoryLayout<Atomic<Int>>.size == 8 && MemoryLayout<InlineArray<27, Int>>.size == 27 * 8)
-        let objectSize = class_getInstanceSize(ExtractionProgress.Slot.self)
-        #expect(objectSize == 16 + 256)
-        // Every 16-byte alignment, the counters at 16..<56 in each object, objects back to back.
-        let counters = 16..<56
-        for start in stride(from: 0, to: 128, by: 16) {
-            let lines = Set(counters.map { (start + $0) / 128 })
-            let neighbours = (counters.map { start + objectSize + $0 } + (0..<16).map { start + objectSize + $0 }
-                + counters.map { start - objectSize + $0 }).map { $0 >= 0 ? $0 / 128 : ($0 - 127) / 128 }
-            #expect(lines.isDisjoint(with: neighbours), "at \(start)")
+        #expect(MemoryLayout<Atomic<Int>>.size == 8 && MemoryLayout<InlineArray<11, Int>>.size == 11 * 8)
+        #expect(ExtractionProgress.lineBytes == 128)
+        #expect(ExtractionProgress.countersStride == ExtractionProgress.lineBytes)
+        // Every slot's counts its own.
+        let progress = ExtractionProgress()
+        for index in 0..<64 {
+            progress.slot(index).add(entries: 1, bytes: index)
         }
+        progress.slot(64).add(entries: 1, bytes: 0)
+        #expect(progress.entries == 65 && progress.bytes == 64 * 63 / 2)
     }
 }

@@ -35,7 +35,12 @@ enum Fixtures {
     static let output = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeAEABenchmarks.noindex")
 
     static func open(_ url: URL, key: URL?) throws -> AEAArchive {
-        try AEAArchive(url: url, signingKey: key.map { try AEASigningKey.publicKey(contentsOf: $0) } ?? .certificateChain)
+        try AEAArchive(url: url, signingKey: signingKey(key))
+    }
+
+    /// The public key in `key`, or the certificate chain when there's none.
+    static func signingKey(_ key: URL?) -> AEASigningKey {
+        key.map { try! AEASigningKey.publicKey(contentsOf: $0) } ?? .certificateChain
     }
 
     static var archives: [ArchiveFixture] {
@@ -83,6 +88,9 @@ final class ArchiveFixture: @unchecked Sendable {
         self.key = key
         self.isReal = isReal
     }
+
+    /// The signing key, loaded and PEM-decoded on first use (from a setup, never inside a measurement).
+    lazy var signingKey: AEASigningKey = Fixtures.signingKey(key)
 
     private var opened: AEAArchive?
 
@@ -170,9 +178,11 @@ let benchmarks: @Sendable () -> Void = {
 
         // MARK: Container
 
-        Benchmark("Open and verify: \(name)") { benchmark in
+        // The key is loaded in setup: only the archive's opening and verification are measured.
+        Benchmark("Open and verify: \(name)", configuration: .init(setup: { _ = fixture.signingKey })) { benchmark in
+            let signingKey = fixture.signingKey
             for _ in benchmark.scaledIterations {
-                let opened = try Fixtures.open(fixture.url, key: fixture.key)
+                let opened = try AEAArchive(url: fixture.url, signingKey: signingKey)
                 blackHole(opened)
                 opened.close()
             }
@@ -194,22 +204,24 @@ let benchmarks: @Sendable () -> Void = {
                     maxIterations: 10,
                     setup: {
                         let segment = fixture.firstSegment
-                        let decoder = SegmentDecoder(fixture.archive, kind: kind)
+                        var decoder = SegmentDecoder(fixture.archive, kind: kind)
                         var output = [UInt8](repeating: 0, count: segment.decoded.count)
                         try decoder.decode(segment.stored, into: &output)
                         precondition(output == segment.decoded)
-                        state.decoder = decoder
+                        state.decoder = consume decoder
                         state.output = output
                     },
                     teardown: { fixture.close() }
                 )
             ) { benchmark in
-                let decoder = state.decoder!
+                // Taken out for the iterations (a noncopyable value), put back after.
+                var decoder = state.decoder.take()!
                 let stored = fixture.firstSegment.stored
                 benchmark.startMeasurement()
                 for _ in benchmark.scaledIterations {
                     try decoder.decode(stored, into: &state.output)
                 }
+                state.decoder = consume decoder
             }
         }
 
@@ -222,7 +234,7 @@ let benchmarks: @Sendable () -> Void = {
                 let archive = fixture.archive
                 benchmark.startMeasurement()
                 for _ in benchmark.scaledIterations {
-                    blackHole(SegmentDecoder(archive, kind: kind))
+                    keep(SegmentDecoder(archive, kind: kind))
                 }
             }
         }
@@ -263,7 +275,7 @@ let benchmarks: @Sendable () -> Void = {
             configuration: .init(
                 metrics: threadedMetrics,
                 warmupIterations: 0,
-                maxDuration: .seconds(10),
+                maxDuration: .seconds(5),
                 maxIterations: fixture.isReal ? 1 : 3,
                 setup: { fixture.warmPageCache() },
                 teardown: { fixture.close() }
@@ -288,7 +300,7 @@ let benchmarks: @Sendable () -> Void = {
                 configuration: .init(
                     metrics: threadedMetrics,
                     warmupIterations: 0,
-                    maxDuration: .seconds(10),
+                    maxDuration: .seconds(5),
                     maxIterations: fixture.isReal ? 1 : 2,
                     setup: {
                         Fixtures.removeOutput()
@@ -458,7 +470,7 @@ let benchmarks: @Sendable () -> Void = {
             configuration: .init(
                 metrics: threadedMetrics,
                 warmupIterations: 1,
-                maxDuration: .seconds(10),
+                maxDuration: .seconds(5),
                 maxIterations: 3,
                 // The counts vary by up to a few dozen between processes (tens of thousands: the archives' extended
                 // attributes, every item's `com.apple.provenance`, cost mallocs each); one more per entry (6,649, 9–24%)
@@ -625,4 +637,10 @@ enum CompressedFixtures {
         try? FileManager.default.removeItem(at: plain)
         return FilePath(packed.path)
     }
+}
+
+/// Takes a decoder and drops it, out of line (made, so measured, not optimized away).
+@inline(never)
+func keep(_ decoder: consuming SegmentDecoder) {
+    _ = consume decoder
 }

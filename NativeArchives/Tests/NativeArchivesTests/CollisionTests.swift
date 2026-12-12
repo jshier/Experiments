@@ -1,5 +1,6 @@
 import BytesTesting
 import BytesTestSupport
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import Testing

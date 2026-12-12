@@ -209,20 +209,44 @@ public struct AppleDouble: Sendable {
 
     /// The path of the item an entry named `path` would describe, if the name is an AppleDouble file's: `a/._b` and
     /// `__MACOSX/a/._b` both name `a/b`.
+    /// By bytes (``target(ofBytes:)``), not characters: a combining mark after `._` belongs to the name.
     public static func target(of path: String) -> String? {
-        let directory: Substring, leaf: Substring
-        if let slash = path.utf8.lastIndex(of: UInt8(ascii: "/")) {
-            directory = path[..<slash]
-            leaf = path[path.utf8.index(after: slash)...]
-        } else {
-            directory = ""
-            leaf = path[...]
+        var path = path
+        return path.withUTF8 { utf8 in
+            // Unsafe (the span and the slices decoded below): the string's UTF-8 bytes. Safe: its own, valid inside
+            // `withUTF8`; the ranges are within them (`target(ofBytes:)`'s).
+            let bytes = UnsafeRawBufferPointer(utf8)
+            guard let (parent, name) = unsafe target(ofBytes: RawSpan(_unsafeBytes: bytes)) else { return nil }
+            let leaf = unsafe String(decoding: utf8[name], as: UTF8.self)
+            return parent.isEmpty ? leaf : unsafe String(decoding: utf8[parent], as: UTF8.self) + "/" + leaf
         }
-        guard leaf.utf8.count > 2, leaf.utf8.starts(with: "._".utf8) else { return nil }
-        let name = leaf.dropFirst(2)
-        var parent = directory
-        if parent == "__MACOSX" { parent = "" } else if parent.hasPrefix("__MACOSX/") { parent = parent.dropFirst(9) }
-        return parent.isEmpty ? String(name) : "\(parent)/\(name)"
+    }
+
+    /// ``target(of:)`` on a path's bytes, without making a string: the target's parent (empty for the top level) and
+    /// name, as ranges of `path`; the target is `parent + "/" + name`, or `name` alone. `nil` if the name isn't an
+    /// AppleDouble file's.
+    public static func target(ofBytes path: RawSpan) -> (parent: Range<Int>, name: Range<Int>)? {
+        let count = path.byteCount
+        // Unsafe (each load below): a byte (or 8) of `path`. Safe: every offset is checked within `count` first.
+        var slash = -1
+        for index in stride(from: count - 1, through: 0, by: -1) where unsafe path.unsafeLoad(fromByteOffset: index, as: UInt8.self) == 0x2F {
+            slash = index
+            break
+        }
+        let leaf = slash + 1
+        guard count - leaf > 2, unsafe path.unsafeLoad(fromByteOffset: leaf, as: UInt8.self) == 0x2E,
+              unsafe path.unsafeLoad(fromByteOffset: leaf + 1, as: UInt8.self) == 0x5F else { return nil }
+        var parent = 0..<max(0, slash)
+        // `__MACOSX` (its 8 bytes, little-endian) alone, or as the first component: dropped.
+        let sequester: UInt64 = 0x5853_4F43_414D_5F5F
+        if parent.count >= 8, unsafe UInt64(littleEndian: path.unsafeLoadUnaligned(fromByteOffset: 0, as: UInt64.self)) == sequester {
+            if parent.count == 8 {
+                parent = 0..<0
+            } else if unsafe path.unsafeLoad(fromByteOffset: 8, as: UInt8.self) == 0x2F {
+                parent = 9..<parent.upperBound
+            }
+        }
+        return (parent, leaf + 2..<count)
     }
 
     /// Whether `path` is the `__MACOSX` directory or one beneath it.

@@ -29,20 +29,28 @@ public struct SevenZipExtractionObserver {
     }
 }
 
-/// Settings for ``SevenZipArchive/extract(into:options:observer:)``.
+/// Settings for ``SevenZipArchive/extract(into:options:observer:)`` and ``SevenZipArchive/verify(password:)``.
 public struct SevenZipExtractionOptions: Sendable {
     /// Creates options with the defaults below.
     public init() {}
 
+    /// Disk's settings for the extraction, used as they are but for `fileSystemWidth`, which is at most `writers`:
+    ///
+    /// - `writers`: the most files written at once (at least 1; default one per performance core).
+    /// - `duplicates`: what to do with an entry that's the same item as an earlier one on the destination's volume: one
+    ///   path named twice, or names the volume folds together (case, NFC and NFD). The default, `.keepLast`, is `7zz x
+    ///   -y`'s: the later entry wins (without `-y` 7-Zip asks, and an answer of "skip all", `-aos`, is `.keepFirst`).
+    ///   Archive Utility keeps the first. Unlike 7-Zip, a file never replaces a directory or a directory a file: the
+    ///   later fails without stopping the extraction (`7zz -y` replaces an empty directory with the file).
+    /// - `stopsOnFirstFailure`: stop at the first entry that fails (and throw it), the default, or record failures and
+    ///   go on.
+    /// - `progress`: where entries and bytes are counted as they're written, for a client to poll. Its totals are set
+    ///   from the header before anything is written.
+    /// - `collectsTimings`: Disk's time per kind of work, in the summary's report.
+    public var disk = ExtractionSettings()
     /// What to do when an item already exists at an entry's path: Disk's policy (fail, replace, skip). Items an earlier
-    /// entry made are ``duplicates``' to decide.
+    /// entry made are `disk.duplicates`' to decide.
     public var existingItems = ExistingItemPolicy.fail
-    /// What to do with an entry that's the same item as an earlier one on the destination's volume: one path named
-    /// twice, or names the volume folds together (case, NFC and NFD). Disk's policy. The default, `.keepLast`, is
-    /// `7zz x -y`'s: the later entry wins (without `-y` 7-Zip asks, and an answer of "skip all", `-aos`, is
-    /// `.keepFirst`). Archive Utility keeps the first. Unlike 7-Zip, a file never replaces a directory or a directory a
-    /// file: the later fails without stopping the extraction (`7zz -y` replaces an empty directory with the file).
-    public var duplicates = DuplicatePolicy.keepLast
     /// Apply the archive's times (modification; access and creation when stored) to files and directories.
     public var restoresTimestamps = true
     /// Apply the archive's times to symbolic links themselves, as `7zz x` does.
@@ -51,25 +59,39 @@ public struct SevenZipExtractionOptions: Sendable {
     public var keepsSpecialBits = false
     /// The password for encrypted data, instead of the one the archive was opened with.
     public var password: String?
-    /// The most files written at once (Disk's writers). `nil`: Disk's machine defaults.
-    public var maxConcurrency: Int?
-    /// The most folders (and LZMA2 blocks) decoded at once by the folder workers. `nil`: the performance cores.
+    /// The most folders (and LZMA2 blocks) decoded at once by the folder workers, and by verification. `nil`: the
+    /// performance cores.
     public var maxDecoders: Int?
     /// The most memory the folder workers' chunks take (decoded data waiting for its writers). Default 768 MiB.
     public var decodingMemory = 768 << 20
-    /// Where entries and bytes are counted as they're written, for a client to poll. Its totals are set from the
-    /// header before anything is written.
-    public var progress: ExtractionProgress?
-    /// Stop at the first entry that fails (and throw it), or record failures and go on.
-    public var stopsOnFirstFailure = true
+    /// The most memory the decoders' windows and models take at once (LZMA's and LZMA2's dictionaries, each capped at
+    /// what its folder or block decodes to; PPMd's model, whole; bzip2's workspace), estimated from the header before a
+    /// folder is decoded. Default 1 GiB.
+    ///
+    /// The folder workers take their folders' and blocks' shares in archive order, so the earliest is never starved; a
+    /// folder needing more than all of it decodes alone. The writers, which decode folders holding one small file, take
+    /// a share from a budget of this size of their own for a model over 20 MiB (a PPMd model or LZMA window larger
+    /// than 7-Zip's defaults), and give its memory back after the file; so does verification. Models up to 20 MiB are
+    /// counted while they decode but kept by their decoder afterwards (one per writer, two per folder worker), outside
+    /// the budget, so archives at the defaults don't make them again. Lower it to decode fewer large-dictionary folders
+    /// at once.
+    public var decoderMemory = 1 << 30
     /// The folder workers' chunks: the unit decoded data is handed to the writers in. (For tests: many chunks from
     /// small archives.)
     package var chunkSize = 4 << 20
     /// LZMA2 blocks are merged into segments of at least this much output (one worker decodes a segment).
     package var minimumSegment = 16 << 20
+    /// The largest model (``FolderDecoder/Memory/model``) a decoder keeps across folders; the writers and verification
+    /// budget only models larger than this. (For tests: 0 budgets every folder.)
+    package var keptMemory = FolderDecoder.keptMemory
     /// Called by a writer before it writes a file, with the entry's index (for tests: delaying one entry forces an
     /// order on writers that would otherwise race).
     package var beforeWrite: (@Sendable (_ entry: Int) async -> Void)?
+    /// Called by verification before it decodes a folder, with the folder's index (for tests: cancelling mid-way).
+    package var beforeVerify: (@Sendable (_ folder: Int) async -> Void)?
+    /// Called once the extraction's or verification's decoders are done, with the most decoder memory their budgets
+    /// granted at once (the larger of the folder workers' and the writers'): for tests of ``decoderMemory``.
+    package var decoderMemoryHeld: (@Sendable (_ largest: Int) -> Void)?
 }
 
 /// An entry that failed to extract, and why.
@@ -107,18 +129,15 @@ public extension SevenZipArchive {
     /// as its bytes arrive. Directories are made as planned, files written in parallel, links made after the files,
     /// directories' metadata last.
     ///
-    /// - Throws: The first failure, with ``SevenZipExtractionOptions/stopsOnFirstFailure`` (files extracted before it
-    ///   stay; a file that failed is removed); ``SevenZipError/cancelled`` if the task is cancelled;
-    ///   ``SevenZipError/disk(_:)`` if the destination can't be used.
+    /// - Throws: The first failure, with the options' `disk.stopsOnFirstFailure` (files extracted before it stay; a file
+    ///   that failed is removed); ``SevenZipError/cancelled`` if the task is cancelled; ``SevenZipError/disk(_:)`` if
+    ///   the destination can't be used.
     @concurrent @discardableResult
     func extract(
         into destination: Destination, options: SevenZipExtractionOptions = .init(), observer: SevenZipExtractionObserver = .init()
     ) async throws(SevenZipError) -> SevenZipSummary {
-        let target: Destination
-        do throws(DiskError) {
-            target = try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
-        } catch {
-            throw SevenZipError(error)
+        let target = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in
+            try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
         }
         return try await SevenZipExtractor.extract(
             storage(for: options), into: target, unnamed: Self.unnamedEntryName(for: path), options: options, observer: observer
@@ -133,11 +152,8 @@ public extension SevenZipArchive {
         to path: FilePath, options: SevenZipExtractionOptions = .init(), observer: SevenZipExtractionObserver = .init()
     ) async throws(SevenZipError) -> SevenZipSummary {
         let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
-        let target: Destination
-        do throws(DiskError) {
-            target = try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
-        } catch {
-            throw SevenZipError(error)
+        let target = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in
+            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await SevenZipExtractor.extract(
             storage(for: options), into: target, unnamed: Self.unnamedEntryName(for: self.path), options: options, observer: observer
@@ -152,13 +168,23 @@ public extension SevenZipArchive {
         return name + "~"
     }
 
-    /// Decodes every entry and checks its CRC, writing nothing: the failures (empty if the archive is intact).
+    /// Decodes every entry and checks its CRC, writing nothing (`7zz t`): the failures, in archive order (empty if the
+    /// archive is intact).
+    ///
+    /// - Parameter password: The password for encrypted data, instead of the one the archive was opened with.
+    /// - Throws: ``SevenZipError/cancelled`` if the task is cancelled before every folder was checked (the failures
+    ///   found until then would make the unchecked ones look intact).
     @concurrent
-    func verify(password: String? = nil) async -> [SevenZipExtractionFailure] {
+    func verify(password: String? = nil) async throws(SevenZipError) -> [SevenZipExtractionFailure] {
         var options = SevenZipExtractionOptions()
         options.password = password
-        options.stopsOnFirstFailure = false
-        return await SevenZipVerifier.verify(storage(for: options), options: options)
+        return try await verify(options: options)
+    }
+
+    /// ``verify(password:)`` with the options' password, `maxDecoders` and `decoderMemory` (and their hooks, for tests).
+    @concurrent
+    package func verify(options: SevenZipExtractionOptions) async throws(SevenZipError) -> [SevenZipExtractionFailure] {
+        try await SevenZipVerifier.verify(storage(for: options), options: options)
     }
 
     /// The storage for an extraction: this archive's (with whether its password is verified), or one with the options'
@@ -204,16 +230,20 @@ struct Segment: Sendable {
     let index: Int
     /// Its chunks in the table.
     let chunks: Range<Int>
-    /// For an LZMA2 block: its packed bytes in the file and the dictionary byte. `nil`: the folder's coder graph.
+    /// For an LZMA2 block run: its packed bytes in the file and the dictionary's size. `nil`: the folder's coder graph.
     let block: Range<Int>?
-    let dictionaryByte: UInt8
+    let dictionarySize: Int
+    /// The decoder memory it takes (``FolderDecoder/memory(of:in:output:)``): its share of the budget.
+    let memory: FolderDecoder.Memory
 }
 
 /// Decides how each folder is extracted, and cuts the segmented ones into segments.
 struct ExtractionLayout {
     var folders: [FolderPlan] = []
     var segments: [Segment] = []
-    var pool: ChunkPool?
+    var pool: AsyncSegmentBufferPool?
+    /// The folder workers' decoder memory (``SevenZipExtractionOptions/decoderMemory``), granted by segment.
+    var budget: AsyncOrderedByteBudget?
 
     /// Folders with one substream at most this large are decoded by their writer (whole, in its buffer).
     static let decodedLimit = SevenZipContentSource.writerBufferSize
@@ -232,7 +262,8 @@ struct ExtractionLayout {
             var folder: Int
             var chunkStarts: [Int]
             var chunkSegments: [Int32]
-            var blocks: [(chunks: Range<Int>, block: Range<Int>?, dictionary: UInt8)]
+            var blocks: [(chunks: Range<Int>, block: Range<Int>?, memory: FolderDecoder.Memory)]
+            var dictionarySize: Int
         }
         var pending: [Pending] = []
         var segmentCount = 0
@@ -263,18 +294,18 @@ struct ExtractionLayout {
             }
             // Segmented: LZMA2 alone over one pack stream splits at its dictionary resets.
             var blocks: [(start: Int, unpacked: Int)] = []
-            var dictionary: UInt8 = 0
+            var dictionary = 0
             var packed = 0..<0
             if folder.coders.count == 1, coder.method == Coder.Method.lzma2, folder.packedInputs.count == 1,
                let byte = database.properties[coder.properties].first {
-                dictionary = byte
+                dictionary = FolderDecoder.lzma2DictionarySize(byte)
                 packed = database.packOffsets[stream]..<database.packOffsets[stream + 1]
                 // Unsafe: the mapping's bytes of the pack stream (checked against the file's size with the header).
                 // Safe: `archive.file` keeps the mapping alive for the scan, and the span doesn't outlive it.
                 let span = unsafe RawSpan(_unsafeBytes: archive.file.buffer(packed))
                 blocks = Self.lzma2Blocks(span, size: size) ?? []
             }
-            var plan = Pending(folder: index, chunkStarts: [], chunkSegments: [], blocks: [])
+            var plan = Pending(folder: index, chunkStarts: [], chunkSegments: [], blocks: [], dictionarySize: dictionary)
             plan.chunkStarts.reserveCapacity(size / chunkSize + 2)
             // Segments: the blocks merged to at least `minimumSegment`, or the whole folder.
             var runs: [(start: Int, end: Int, packedStart: Int, packedEnd: Int)] = []
@@ -300,7 +331,9 @@ struct ExtractionLayout {
                     offset += chunkSize
                 } while offset < run.end
                 let block: Range<Int>? = runs.count > 1 ? (packed.lowerBound + run.packedStart)..<(packed.lowerBound + run.packedEnd) : nil
-                plan.blocks.append((first..<plan.chunkStarts.count, block, dictionary))
+                // A block run's dictionary is capped at what it decodes to; the whole folder's coders at theirs.
+                let memory = FolderDecoder.memory(of: folder, in: database, output: block == nil ? nil : run.end - run.start)
+                plan.blocks.append((first..<plan.chunkStarts.count, block, memory))
                 segmentCount += 1
             }
             plan.chunkStarts.append(size)
@@ -310,11 +343,12 @@ struct ExtractionLayout {
         guard !pending.isEmpty else { return }
         let decoders = max(1, options.maxDecoders ?? DiskDefaults.writers)
         let capacity = max(options.decodingMemory / chunkSize, 2)
-        let pool = ChunkPool(
-            segments: segmentCount, chunkSize: chunkSize, capacity: capacity,
+        let pool = AsyncSegmentBufferPool(
+            segments: segmentCount, bufferSize: chunkSize, capacity: capacity,
             maximumReservation: max(2, min(16, capacity / decoders))
         )
         self.pool = pool
+        budget = AsyncOrderedByteBudget(capacity: options.decoderMemory)
         var segmentIndex = 0
         for plan in pending {
             let folder = database.folders[plan.folder]
@@ -334,9 +368,22 @@ struct ExtractionLayout {
             )
             folders[plan.folder] = .segmented(table)
             for block in plan.blocks {
-                segments.append(Segment(table: table, index: segmentIndex, chunks: block.chunks, block: block.block, dictionaryByte: block.dictionary))
+                segments.append(Segment(
+                    table: table, index: segmentIndex, chunks: block.chunks, block: block.block, dictionarySize: plan.dictionarySize,
+                    memory: block.memory
+                ))
                 segmentIndex += 1
             }
+        }
+    }
+
+    /// Stops the folder workers (planning failed: nothing more will be written): every wait in the pool and the budget
+    /// ends, and every segment's chunks fail for the writers waiting on them.
+    func stop() {
+        pool?.close()
+        budget?.close()
+        for segment in segments {
+            segment.table.fail(segment.chunks, .cancelled)
         }
     }
 
@@ -373,52 +420,69 @@ struct ExtractionLayout {
     }
 }
 
-/// The folder workers: each takes the next segment, reserves its buffers, decodes it chunk by chunk into its table.
+/// The folder workers: each takes the next segment, reserves its buffers and its decoder memory, decodes it chunk by
+/// chunk into its table.
 enum FolderWorkers {
-    /// Runs `count` workers over `segments` until they're all decoded (or the pool closes).
+    /// A worker's decoders, kept across its segments: a folder's coder graph, and a raw LZMA2 decoder for block runs.
+    struct Decoders {
+        let folder: FolderDecoder
+        let block = DecoderStream()
+
+        /// Frees the coders' memory (a large segment's: it went back with its share of the budget).
+        func releaseMemory() {
+            folder.releaseMemory()
+            block.releaseMemory()
+        }
+    }
+
+    /// Runs `count` workers over `segments` until they're all decoded (or the pool and budget close). Every segment is
+    /// claimed, after cancellation too: a worker fails a segment it won't decode, which wakes its writers.
     @concurrent
-    static func run(_ archive: ArchiveStorage, segments: [Segment], pool: ChunkPool, count: Int) async {
-        let next = RelaxedCounter()
-        await withTaskCancellationHandler {
-            await withDiscardingTaskGroup { group in
-                for _ in 0..<max(1, min(count, segments.count)) {
-                    group.addTask {
-                        let decoder = FolderDecoder(archive: archive)
-                        let block = DecoderStream()
-                        while let index = next.claim(below: segments.count) {
-                            await decode(segments[index], archive: archive, decoder: decoder, block: block, pool: pool)
-                        }
-                    }
-                }
-            }
-        } onCancel: {
+    static func run(
+        _ archive: ArchiveStorage, segments: [Segment], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, count: Int, keptMemory: Int
+    ) async {
+        await forEachClaimed(segments.count, workers: count, state: { Decoders(folder: FolderDecoder(archive: archive)) }, onCancel: {
             pool.close()
+            budget.close()
+        }) { index, decoders in
+            await decode(segments[index], archive: archive, decoders: decoders, pool: pool, budget: budget, keptMemory: keptMemory)
         }
     }
 
     private nonisolated(nonsending) static func decode(
-        _ segment: Segment, archive: ArchiveStorage, decoder: FolderDecoder, block: DecoderStream, pool: ChunkPool
+        _ segment: Segment, archive: ArchiveStorage, decoders: Decoders, pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget,
+        keptMemory: Int
     ) async {
         let table = segment.table
         let chunkCount = segment.chunks.count
         let segmentEnd = table.chunkStarts[segment.chunks.upperBound]
+        // Its turn for buffers, then for decoder memory: both in segment order (the same order, so neither waits on a
+        // later segment holding the other). A segment that won't decode passes its ticket, or later ones wait forever.
         guard await pool.reserve(segment.index, count: min(chunkCount, pool.maximumReservation)) else {
+            budget.pass(segment.index)
             table.fail(segment.chunks, .cancelled)
             return
         }
         defer { pool.finish(segment.index) }
+        guard await budget.acquire(segment.index, bytes: segment.memory.total) else {
+            table.fail(segment.chunks, .cancelled)
+            return
+        }
+        defer {
+            // A large window or model goes with its share of the budget: freed first, so the next share isn't granted
+            // while this one is still held.
+            if segment.memory.model > keptMemory { decoders.releaseMemory() }
+            budget.release(segment.memory.total)
+        }
         let stream: any ByteStream
         do throws(SevenZipError) {
             if let packed = segment.block {
-                try block.reset(
-                    format: .xz(sizeHint: segmentEnd - table.chunkStarts[segment.chunks.lowerBound]),
-                    size: segmentEnd - table.chunkStarts[segment.chunks.lowerBound],
-                    prefix: archive.xzPrefix(dictionaryByte: segment.dictionaryByte)
-                )
-                block.input.reset(file: archive.file, range: packed)
-                stream = block
+                let size = segmentEnd - table.chunkStarts[segment.chunks.lowerBound]
+                try decoders.block.reset(format: .lzma2(dictionarySize: segment.dictionarySize, sizeHint: size), size: size)
+                decoders.block.input.reset(file: archive.file, range: packed)
+                stream = decoders.block
             } else {
-                stream = try decoder.start(table.folder)
+                stream = try decoders.folder.start(table.folder)
             }
         } catch {
             table.fail(segment.chunks, error)
@@ -495,67 +559,58 @@ struct SevenZipExtractor: ~Copyable {
         observer: SevenZipExtractionObserver
     ) async throws(SevenZipError) -> SevenZipSummary {
         let layout = ExtractionLayout(archive, options: options)
-        let writers = max(1, options.maxConcurrency ?? DiskDefaults.writers)
-        var settings = ExtractionSettings()
-        settings.writers = writers
-        settings.fileSystemWidth = min(DiskDefaults.fileSystemWidth, writers)
-        settings.stopsOnFirstFailure = options.stopsOnFirstFailure
-        settings.progress = options.progress
-        settings.duplicates = options.duplicates
-        let source = SevenZipContentSource(archive: archive, writers: writers, beforeWrite: options.beforeWrite)
+        var settings = options.disk
         let record = PlanRecord()
         // The totals, from the header, before anything is written.
-        var expected = (entries: 0, bytes: 0)
+        var expected = ExpectedWork()
+        var segmentedLinks = 0
         for entry in archive.entries where !entry.isAnti {
-            expected.entries += 1
-            if entry.kind == .file { expected.bytes = Self.adding(entry.size, to: expected.bytes) }
+            expected.addEntry(fileBytes: entry.kind == .file ? entry.size : nil)
+            if entry.kind == .symbolicLink, entry.folder >= 0, case .segmented = layout.folders[entry.folder] { segmentedLinks += 1 }
         }
-        options.progress?.addExpected(entries: expected.entries, bytes: expected.bytes)
+        settings.progress?.addExpected(expected)
+        record.links.reserveCapacity(segmentedLinks)
+        // Disk sizes its writers and tables by it: at most one writer per entry and per MiB (as Disk clamps them), so
+        // the source's per-writer slots match.
+        settings.expectedWork = expected
+        let (units, overflow) = expected.entries.addingReportingOverflow(expected.bytes >> 20)
+        settings.writers = max(1, overflow ? settings.writers : min(settings.writers, units))
+        // The writers' file system lanes: no more than the writers.
+        settings.fileSystemWidth = min(settings.fileSystemWidth, settings.writers)
+        let source = SevenZipContentSource(archive: archive, writers: settings.writers, options: options)
 
-        let report: ExtractionReport<SevenZipError>
-        do throws(ExtractionError<SevenZipError, SevenZipError>) {
-            report = try await Extraction.run(into: target, source: source, settings: settings) {
-                (planner: inout Planner<SevenZipContentSource>) async throws(SevenZipError) in
-                var extractor = SevenZipExtractor(
-                    planner: planner, archive: archive, layout: layout, options: options, observer: observer, record: record, source: source,
-                    unnamed: unnamed
-                )
+        let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: { SevenZipError($0) }) {
+            (planner: inout Planner<SevenZipContentSource>) async throws(SevenZipError) in
+            var extractor = SevenZipExtractor(
+                planner: planner, archive: archive, layout: layout, options: options, observer: observer, record: record, source: source,
+                unnamed: unnamed
+            )
+            var failure: SevenZipError?
+            do throws(SevenZipError) {
                 // The workers decode while the entries are planned (and the writers write).
-                async let workers: Void = {
-                    if let pool = layout.pool {
-                        await FolderWorkers.run(archive, segments: layout.segments, pool: pool, count: options.maxDecoders ?? DiskDefaults.writers)
+                try await withBackgroundWork {
+                    if let pool = layout.pool, let budget = layout.budget {
+                        await FolderWorkers.run(
+                            archive, segments: layout.segments, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
+                            keptMemory: options.keptMemory
+                        )
                     }
-                }()
-                var failure: SevenZipError?
-                do throws(SevenZipError) {
+                } stoppingWith: {
+                    layout.stop()
+                    // Writers waiting for a large model's share give up (`cancelled`) instead of decoding it.
+                    source.state.writersBudget.close()
+                } _: { () async throws(SevenZipError) in
                     try await extractor.planEntries()
-                } catch {
-                    failure = error
-                    // Stop the workers: nothing more will be written.
-                    layout.pool?.close()
-                    for segment in layout.segments {
-                        segment.table.fail(segment.chunks, .cancelled)
-                    }
                 }
-                await workers
-                if failure == nil {
-                    do throws(SevenZipError) {
-                        try extractor.fillLinks()
-                    } catch {
-                        failure = error
-                    }
-                }
-                planner = extractor.finish()
-                if let failure { throw failure }
+                // The segmented folders' links, now that their folders are decoded.
+                try extractor.fillLinks()
+            } catch {
+                failure = error
             }
-        } catch {
-            target.close()
-            switch error {
-            case let .plan(error), let .source(error): throw error
-            case let .disk(error): throw SevenZipError(error)
-            }
+            planner = extractor.finish()
+            if let failure { throw failure }
         }
-        target.close()
+        options.decoderMemoryHeld?(max(layout.budget?.largestHeld ?? 0, source.state.writersBudget.largestHeld))
 
         // Disk's failures (writing, making directories and links), with the source's own errors for what it failed.
         var failures = record.failures
@@ -564,23 +619,13 @@ struct SevenZipExtractor: ~Copyable {
             // A reserved link whose target failed: its own failure is recorded, not Disk's (no target).
             if record.failedLinks.contains(failure.tag) { continue }
             let entry = archive.entries[failure.tag]
-            let error: SevenZipError = switch failure.error {
-            case let .disk(error): SevenZipError(error)
-            case let .source(error): error
-            }
-            failures.append(SevenZipExtractionFailure(entry: entry, path: FilePath(failure.path), error: error))
+            failures.append(SevenZipExtractionFailure(entry: entry, path: FilePath(failure.path), error: failure.error.flattened { SevenZipError($0) }))
         }
         failures.sort { $0.entry.index < $1.entry.index }
         var summary = SevenZipSummary(failures: failures, report: report)
         // Archive Utility counts a 7z's names decomposed (Disk counted them as planned: as stored).
         summary.report.topLevelNames = record.topLevel.names
         return summary
-    }
-
-    /// `total` plus `size`, saturating.
-    private static func adding(_ size: UInt64, to total: Int) -> Int {
-        let (sum, overflow) = total.addingReportingOverflow(Int(clamping: size))
-        return overflow ? .max : sum
     }
 
     // MARK: Planning
@@ -591,7 +636,7 @@ struct SevenZipExtractor: ~Copyable {
             do throws(SevenZipError) {
                 try await plan(entry)
             } catch {
-                if error.isCancellation || error == .disk(.stopped) || options.stopsOnFirstFailure { throw error }
+                if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
                 record.failures.append(SevenZipExtractionFailure(entry: entry, path: FilePath(entry.path), error: error))
                 // Its chunks aren't needed.
                 if entry.folder >= 0 { releaseChunks(entry, entry.substream - archive.database.folders[entry.folder].substreams.lowerBound) }
@@ -617,13 +662,10 @@ struct SevenZipExtractor: ~Copyable {
         let name = isUnnamed ? unnamed : entry.path
         let nameBytes = name.utf8.span.bytes
         if path.count < nameBytes.byteCount { path = [UInt8](repeating: 0, count: nameBytes.byteCount * 2) }
-        let sanitized: EntryPath.Sanitized
-        do throws(DiskError) {
-            sanitized = try path.withOutputRawSpan(overwritingFrom: 0) { output throws(DiskError) in
+        let sanitized = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in
+            try path.withOutputRawSpan(overwritingFrom: 0) { output throws(DiskError) in
                 try EntryPath.sanitize(nameBytes, into: &output)
             }
-        } catch {
-            throw SevenZipError(error)
         }
         let count = sanitized.count
         guard count > 0 else {
@@ -633,6 +675,8 @@ struct SevenZipExtractor: ~Copyable {
             return
         }
         if sanitized.adjusted || isUnnamed { observer.onEvent?(.pathAdjusted(entry, path: relativePath(count))) }
+        // Not `rethrowing`, here and below: an `EntryPath` borrows `path` (it's non-escapable), so `rethrowing` can't
+        // return one, and its closures can't capture one.
         let entryPath: EntryPath
         do throws(DiskError) {
             entryPath = try EntryPath(validating: path.span.bytes.extracting(0..<count))
@@ -670,7 +714,7 @@ struct SevenZipExtractor: ~Copyable {
             if case .segmented = folderPlan(entry) {
                 do throws(DiskError) {
                     let reservation = try planner.reserveSymbolicLink(entryPath, metadata: linkMetadata, tag: tag)
-                    record.links.append(PlanRecord.Link(entry: entry.index, path: Array(path[0..<count]), reservation: reservation))
+                    record.links.append(PlanRecord.Link(entry: entry.index, reservation: reservation))
                 } catch {
                     throw SevenZipError(error)
                 }
@@ -687,7 +731,7 @@ struct SevenZipExtractor: ~Copyable {
         }
 
         // A file. Names that clean to the same path (`a`, `./a`, `d//a`), or that the volume folds together, are one
-        // item: Disk keeps the first or the last, or fails the later (`options.duplicates`).
+        // item: Disk keeps the first or the last, or fails the later (`options.disk.duplicates`).
         observer.onEvent?(.extracting(entry, path: relativePath(count)))
         let contents: SevenZipContentSource.Contents = switch folderPlan(entry) {
         case nil:
@@ -756,22 +800,25 @@ struct SevenZipExtractor: ~Copyable {
             let substream = entry.substream - archive.database.folders[entry.folder].substreams.lowerBound
             // Every segmented link's substream is captured (`ExtractionLayout`): one that isn't stays without a target,
             // which Disk reports.
-            guard let index = table.linkSubstreams.firstIndex(of: substream) else { continue }
+            guard let index = table.link(ofSubstream: substream) else { continue }
             switch table.capture(index) {
-            case let .success(bytes):
-                // Only now known (its folder was being decoded): its event comes late.
-                observer.onEvent?(.linking(entry, path: FilePath(String(decoding: link.path, as: UTF8.self)), destination: String(decoding: bytes, as: UTF8.self)))
-                if let crc = entry.crc, CRC32.checksum(bytes.span.bytes) != crc {
-                    let error = SevenZipError.crcMismatch("", expected: crc, actual: CRC32.checksum(bytes.span.bytes))
-                    try linkFailed(entry, link, error.named(entry.path, encrypted: archive.blamesPassword(entry.isEncrypted)))
-                    continue
+            case .success:
+                let failure: SevenZipError? = try table.withCapture(index) { (bytes: RawSpan) throws(SevenZipError) -> SevenZipError? in
+                    // Only now known (its folder was being decoded): its event comes late.
+                    if let onEvent = observer.onEvent {
+                        onEvent(.linking(entry, path: linkPath(entry), destination: String(decoding: [UInt8](copying: bytes), as: UTF8.self)))
+                    }
+                    if let crc = entry.crc, CRC32.checksum(bytes) != crc {
+                        let error = SevenZipError.crcMismatch("", expected: crc, actual: CRC32.checksum(bytes))
+                        return error.named(entry.path, encrypted: archive.blamesPassword(entry.isEncrypted))
+                    }
+                    // Throws when stopped, or for a target too long with `stopsOnFirstFailure` (Disk recorded it otherwise).
+                    try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in
+                        try planner.fillSymbolicLink(link.reservation, target: bytes)
+                    }
+                    return nil
                 }
-                do throws(DiskError) {
-                    try planner.fillSymbolicLink(link.reservation, target: bytes.span.bytes)
-                } catch {
-                    // Stopped, or a target too long with `stopsOnFirstFailure` (Disk recorded it otherwise).
-                    throw SevenZipError(error)
-                }
+                if let failure { try linkFailed(entry, link, failure) }
             case let .failure(error):
                 try linkFailed(entry, link, error.named(entry.path, encrypted: archive.blamesPassword(entry.isEncrypted)))
             }
@@ -781,9 +828,19 @@ struct SevenZipExtractor: ~Copyable {
     /// A reserved link whose target couldn't be read: its failure, thrown or recorded (Disk's own for it, a reservation
     /// without a target, is left out of the summary).
     private func linkFailed(_ entry: SevenZipEntry, _ link: PlanRecord.Link, _ error: SevenZipError) throws(SevenZipError) {
-        if options.stopsOnFirstFailure || error.isCancellation { throw error }
-        record.failures.append(SevenZipExtractionFailure(entry: entry, path: FilePath(String(decoding: link.path, as: UTF8.self)), error: error))
+        if options.disk.stopsOnFirstFailure || error.isCancellation { throw error }
+        record.failures.append(SevenZipExtractionFailure(entry: entry, path: linkPath(entry), error: error))
         record.failedLinks.insert(link.entry)
+    }
+
+    /// A reserved link's cleaned path, made again from its entry when it's shown (planning kept only the entry).
+    private func linkPath(_ entry: SevenZipEntry) -> FilePath {
+        let name = entry.path.isEmpty ? unnamed : entry.path
+        var bytes = [UInt8](repeating: 0, count: name.utf8.count * 2 + 1)
+        let sanitized = try? bytes.withOutputRawSpan(overwritingFrom: 0) { output throws(DiskError) in
+            try EntryPath.sanitize(name.utf8.span.bytes, into: &output)
+        }
+        return FilePath(String(decoding: bytes[0..<(sanitized?.count ?? 0)], as: UTF8.self))
     }
 }
 
@@ -792,8 +849,8 @@ struct SevenZipExtractor: ~Copyable {
 final class PlanRecord {
     /// A segmented folder's link: its path claimed, its target given once the folder is decoded.
     struct Link {
+        /// The entry (its path is made again from it, only when shown).
         var entry: Int
-        var path: [UInt8]
         var reservation: LinkReservation
     }
 

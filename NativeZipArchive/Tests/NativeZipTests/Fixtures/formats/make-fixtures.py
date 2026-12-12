@@ -301,3 +301,19 @@ with warnings.catch_warnings():
         z.writestr("same.txt", b"second\n")
         z.writestr("Case.txt", b"upper\n")
         z.writestr("case.txt", b"lower\n")
+
+# Dictionaries over the LZMA decoders' old 256 MiB default (2026-12-10): 300 MiB of zeros with a 512 MiB dictionary, as
+# `xz --lzma2=dict=512MiB` and 7-Zip's `-md=512m` write them (the streaming window needed more than the limit once the
+# output passed 260 MiB). The raw `.xz` and `.lzma` files are for BytesCompression's bulk tests; the zip entries (xz,
+# method 95; LZMA, method 14, its stream ending with a marker as zipfile writes it) for NativeZip's.
+zeros = bytes(300 << 20)
+big_xz = lzma.compress(zeros, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
+                       filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 512 << 20}])
+open(os.path.join(out, "zeros-dict512m.xz"), "wb").write(big_xz)
+big_lzma1 = {"id": lzma.FILTER_LZMA1, "dict_size": 512 << 20}
+open(os.path.join(out, "zeros-dict512m.lzma"), "wb").write(lzma.compress(zeros, format=lzma.FORMAT_ALONE, filters=[big_lzma1]))
+patched(os.path.join(out, "xz-dict512m.zip"), "zeros.bin", big_xz, zeros, 95)
+big_properties = lzma._encode_filter_properties(big_lzma1)
+big_raw = lzma.compress(zeros, format=lzma.FORMAT_RAW, filters=[big_lzma1])
+patched(os.path.join(out, "lzma-dict512m.zip"), "zeros.bin",
+        struct.pack("<BBH", 9, 4, len(big_properties)) + big_properties + big_raw, zeros, 14, flags=2)

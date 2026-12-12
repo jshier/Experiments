@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tools/tasks (Instruments; no prompt once attaching is approved): each pool thread keeps its id, so tasks that hop
-# show several threads and thread switches; --keep replaces an earlier recording; an interrupted tool leaves no
-# xctrace or program behind. About 40 s (a Swift build and two short recordings).
+# show several threads and thread switches; --keep replaces an earlier recording; --forest puts the task group's
+# children under main; an interrupted tool leaves no xctrace or program behind. About 40 s (a Swift build and two short
+# recordings).
 set -u
 tool="$(cd "$(dirname "$0")/.." && pwd)/tasks"
 work="$(mktemp -d "${TMPDIR:-/tmp}/check-tasks.XXXXXX")"
@@ -59,6 +60,18 @@ check "each ran on more than one thread" "$(echo "$workers" | perl -ane '$ok++ i
 check "and switched threads" "$(echo "$workers" | perl -ane '$ok++ if $F[1] > 1; END { print $ok + 0 }')" 4
 threads="$(echo "$out" | sed -n '/^== threads/,/^== totals/p' | grep -c ' (0x[0-9a-f]*)'$'\t')"
 check "several threads, each with its id" "$(( threads > 1 ))" 1
+
+# --forest (xctrace show's Task Forest), from the kept recording: main's task group children under it, created in
+# Hops's own closure.
+out="$("$tool" --top 1 --forest --trace "$work/old.trace" 2> "$work/err")"
+rc=$?
+[[ $rc == 0 ]] || { echo "the tool's stderr:"; cat "$work/err"; }
+check "--forest: exit status" "$rc" 0
+forest="$(echo "$out" | sed -n '/^== forest/,$p' | sed 1,2d)"
+check "--forest: main is the root, with four children" "$(echo "$forest" | head -1 | cut -f1,2)" "$(printf 'main (1)\t4')"
+check "--forest: four children, one level down" "$(echo "$forest" | grep -cE '^  closure #1 in static Hops\.main\(\) \([0-9]+\)'$'\t0\t')" 4
+check "--forest: created in the program's closure" \
+    "$(echo "$forest" | sed 1d | cut -f3 | sort -u)" "closure #1 in static Hops.main() (hops-debuggable)"
 
 "$tool" --timeout 120 -- "$work/hops" 2 100000 > /dev/null 2>&1 &
 recorder=$!

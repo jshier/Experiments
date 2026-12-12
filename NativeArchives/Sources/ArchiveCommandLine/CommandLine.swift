@@ -4,7 +4,7 @@ import Dispatch
 import Foundation
 import Synchronization
 
-// What nunarchive and nunzip share: unbuffered output, prompts that Ctrl-C ends cleanly, Ctrl-C cancelling the work
+// What unwrap and nunzip share: unbuffered output, prompts that Ctrl-C ends cleanly, Ctrl-C cancelling the work
 // (a second one exits at once), a progress line, and the notes for what a volume couldn't hold.
 
 /// Unbuffered output, so prompts and progress interleave correctly with input and binary output.

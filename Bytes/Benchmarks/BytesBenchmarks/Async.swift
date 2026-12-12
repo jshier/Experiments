@@ -3,8 +3,9 @@ import Bytes
 import BytesAsync
 
 // BytesAsync's waiting primitives: the uncontended fast paths (no suspension), and contended ones where tasks wait and
-// are resumed. Each iteration makes its own primitive and tasks, so a row is the primitive's work plus a few task
-// starts; mallocs counted (a steady state allocates nothing but the tasks themselves).
+// are resumed. Each contended iteration makes its own primitive and tasks, so a row is the primitive's work plus a few
+// task starts; mallocs counted (a steady state allocates nothing but the tasks themselves). The contended rows' system
+// calls are parks and wakes by design (a waiter resumed while its thread is parked): they're documented, not gated.
 
 /// Acquires and releases an uncontended limiter `count` times: the fast path, under its lock alone.
 @inline(never)
@@ -114,10 +115,12 @@ func registerAsyncBenchmarks() {
     )
     var counted = timed
     counted.metrics = [.wallClock, .instructions, .mallocCountTotal]
+    // Made when registering (one small object, nothing else: waiter storage is made only when two wait), not in the
+    // measured closure, which runs once per iteration: there it was this row's one malloc.
+    let uncontended = AsyncLimiter(4)
     Benchmark("Async: limiter, uncontended (x10,000)", configuration: counted) { benchmark async in
-        let limiter = AsyncLimiter(4)
         for _ in benchmark.scaledIterations {
-            await blackHole(limiterUncontended(limiter, count: 10_000))
+            await blackHole(limiterUncontended(uncontended, count: 10_000))
         }
     }
     Benchmark("Async: limiter, 8 tasks x 1,250 through 2 permits", configuration: timed) { benchmark async in
@@ -165,12 +168,15 @@ func registerAsyncBenchmarks() {
         metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, scalingFactor: .one,
         maxDuration: .seconds(1), maxIterations: 100
     )
+    // Each row's output lives in a box made when registering (an empty array allocates nothing): the measured closure
+    // runs once per iteration, so an array made in it grew from nothing every iteration (1, 5, and 3 mallocs). The
+    // warmup iteration grows the box's array; measured ones reuse its capacity.
+    let copied = AppendOutput(), copiedInPieces = AppendOutput(), expanded = AppendOutput()
     Benchmark("Async append: copy stage, 4 MB in one call", configuration: appended) { benchmark async in
-        var output: [UInt8] = []
         let input = appendInput
         for _ in benchmark.scaledIterations {
-            output.removeAll(keepingCapacity: true)
-            await blackHole(appendThrough(CopyStage(), input.span.bytes, into: &output, pieces: 1))
+            copied.bytes.removeAll(keepingCapacity: true)
+            await blackHole(appendThrough(CopyStage(), input.span.bytes, into: &copied.bytes, pieces: 1))
         }
     } setup: {
         var output: [UInt8] = []
@@ -178,11 +184,12 @@ func registerAsyncBenchmarks() {
         precondition(output == appendInput)
     }
     Benchmark("Async append: copy stage, 1 MB in 64 KB calls", configuration: appended) { benchmark async in
-        var output: [UInt8] = []
         let input = appendInput
         for _ in benchmark.scaledIterations {
-            output.removeAll(keepingCapacity: true)
-            await blackHole(appendThrough(CopyStage(), input.span.bytes.extracting(0..<(1 << 20)), into: &output, pieces: 16))
+            copiedInPieces.bytes.removeAll(keepingCapacity: true)
+            await blackHole(
+                appendThrough(CopyStage(), input.span.bytes.extracting(0..<(1 << 20)), into: &copiedInPieces.bytes, pieces: 16)
+            )
         }
     } setup: {
         var output: [UInt8] = []
@@ -190,17 +197,24 @@ func registerAsyncBenchmarks() {
         precondition(output[...] == appendInput[..<(1 << 20)])
     }
     Benchmark("Async append: 4x stage, 1 MB in one call", configuration: appended) { benchmark async in
-        var output: [UInt8] = []
         let input = appendInput
         for _ in benchmark.scaledIterations {
-            output.removeAll(keepingCapacity: true)
-            await blackHole(appendThrough(ExpandingStage(), input.span.bytes.extracting(0..<(1 << 20)), into: &output, pieces: 1))
+            expanded.bytes.removeAll(keepingCapacity: true)
+            await blackHole(
+                appendThrough(ExpandingStage(), input.span.bytes.extracting(0..<(1 << 20)), into: &expanded.bytes, pieces: 1)
+            )
         }
     } setup: {
         var output: [UInt8] = []
         _ = await appendThrough(ExpandingStage(), appendInput.span.bytes.extracting(0..<(1 << 20)), into: &output, pieces: 1)
         precondition(output.count == 4 << 20 && output[4 * 12_345] == appendInput[12_345])
     }
+}
+
+/// An append row's output, kept across its iterations. `@unchecked Sendable`: one benchmark's closure uses it, one
+/// iteration at a time.
+final class AppendOutput: @unchecked Sendable {
+    var bytes: [UInt8] = []
 }
 
 /// The append rows' input: 4 MB of varied bytes, made on first use.

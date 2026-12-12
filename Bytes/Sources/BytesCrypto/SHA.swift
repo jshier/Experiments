@@ -991,6 +991,29 @@ public struct SHA512: HashFunction {
     ///
     /// - Parameter digest: Room for at least 64 bytes.
     @inlinable public mutating func finalize(into digest: inout MutableRawSpan) { core.finalize(words: 8, into: &digest) }
+
+    /// Finishes the message and returns its digest.
+    ///
+    /// - Returns: The 64-byte digest.
+    @inlinable
+    public mutating func finalize() -> InlineArray<64, UInt8> {
+        var digest = InlineArray<64, UInt8>(repeating: 0)
+        var span = digest.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        finalize(into: &bytes)
+        return digest
+    }
+
+    /// The digest of `bytes`.
+    ///
+    /// - Parameter bytes: The whole message.
+    /// - Returns: The 64-byte digest.
+    @inlinable
+    public static func hash(_ bytes: RawSpan) -> InlineArray<64, UInt8> {
+        var hash = SHA512()
+        hash.update(bytes)
+        return hash.finalize()
+    }
 }
 
 /// SHA-384 (FIPS 180-4): SHA-512 with other initial values, truncated to 48 bytes. TLS 1.3's hash for
@@ -1018,6 +1041,29 @@ public struct SHA384: HashFunction {
     ///
     /// - Parameter digest: Room for at least 48 bytes.
     @inlinable public mutating func finalize(into digest: inout MutableRawSpan) { core.finalize(words: 6, into: &digest) }
+
+    /// Finishes the message and returns its digest.
+    ///
+    /// - Returns: The 48-byte digest.
+    @inlinable
+    public mutating func finalize() -> InlineArray<48, UInt8> {
+        var digest = InlineArray<48, UInt8>(repeating: 0)
+        var span = digest.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        finalize(into: &bytes)
+        return digest
+    }
+
+    /// The digest of `bytes`.
+    ///
+    /// - Parameter bytes: The whole message.
+    /// - Returns: The 48-byte digest.
+    @inlinable
+    public static func hash(_ bytes: RawSpan) -> InlineArray<48, UInt8> {
+        var hash = SHA384()
+        hash.update(bytes)
+        return hash.finalize()
+    }
 }
 
 extension FixedWidthInteger {

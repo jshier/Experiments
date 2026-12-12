@@ -1,5 +1,6 @@
 import BytesTestSupport
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
@@ -55,7 +56,7 @@ enum Duplicates {
         case .laterDelayed: colliding.1 + 1
         case .bothQueued: 0
         }
-        options.maxConcurrency = ordering == .bothQueued ? 1 : 4
+        options.disk.writers = ordering == .bothQueued ? 1 : 4
         options.beforeWrite = { entry in
             if entry == held { try? await Task.sleep(for: .milliseconds(60)) }
         }
@@ -67,10 +68,10 @@ enum Duplicates {
     static func extract(
         _ archive: ZipArchive, to root: URL, policy: DuplicatePolicy, options: ZipExtractionOptions, observer: ZipExtractionObserver = .init()
     ) async throws -> ZipExtractionSummary {
-        try await ZipExtractor.extract(
-            into: FilePath(root.path(percentEncoded: false)), maxConcurrency: options.maxConcurrency, stopOnFirstError: false,
-            progress: options.progress, duplicates: policy
-        ) { extractor async throws(ZipError) in
+        var disk = options.disk
+        disk.stopsOnFirstFailure = false
+        disk.duplicates = policy
+        return try await ZipExtractor.extract(into: FilePath(root.path(percentEncoded: false)), disk: disk) { extractor async throws(ZipError) in
             try await extractor.add(archive, options: options, observer: observer)
         }
     }
@@ -293,20 +294,20 @@ enum Duplicates {
         )
         var options = Duplicates.options(.earlierDelayed, colliding: (0, 1))
         let progress = ExtractionProgress()
-        options.progress = progress
+        options.disk.progress = progress
         _ = try await Duplicates.extract(archive, to: directory.path("out"), policy: policy, options: options)
         #expect(progress.entries == progress.expectedEntries && progress.bytes == progress.expectedBytes, "\(progress.read())")
         #expect(progress.expectedEntries == 8)
     }
 
-    /// `.fail` with `stopOnFirstError` (``ZipArchive/extract(_:to:options:observer:)``): everything else is extracted,
-    /// then the duplicate is thrown.
+    /// `.fail` with `stopsOnFirstFailure` (``ZipArchive/extract(_:to:options:observer:)``): everything else is
+    /// extracted, then the duplicate is thrown.
     @Test func failingDuplicatesThrowAfterEverythingElse() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeZipDuplicates")
         defer { directory.remove() }
         let archive = try Duplicates.archive([.file("x", "first"), .file("X", "second"), .file("y", "after")], in: directory)
         var options = ZipExtractionOptions()
-        options.duplicates = .fail
+        options.disk.duplicates = .fail
         let root = directory.path("out")
         await #expect(throws: ZipError.disk(.exists("X"))) { _ = try await archive.extract(to: FilePath(root.path(percentEncoded: false)), options: options) }
         let listing = try Duplicates.listing(root)

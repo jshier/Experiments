@@ -72,6 +72,7 @@ public struct ZstdDecoder: ~Copyable {
     ///
     /// - Parameter maximumWindowSize: The largest window streaming decoding may allocate.
     public init(maximumWindowSize: Int = ZstdDecoder.defaultMaximumWindowSize) {
+        precondition(maximumWindowSize >= 0, "a negative window limit")
         self.maximumWindowSize = maximumWindowSize
     }
 
@@ -86,7 +87,7 @@ public struct ZstdDecoder: ~Copyable {
     }
 
     /// The window's size in bytes: what streaming has reserved (tests check a size hint bounds it).
-    public var windowCapacity: Int { window.byteCount }
+    package var windowCapacity: Int { window.byteCount }
 
     /// Prepares to decode a new stream (as ``reset()``) whose decoded size is at most `sizeHint`, if the container
     /// records it: no frame's window is larger than the hint, so a frame that doesn't state its content size (its
@@ -479,27 +480,6 @@ public struct ZstdDecoder: ~Copyable {
         return count
     }
 }
-
-extension ZstdDecoder: ByteTransform {
-    public typealias Failure = BytesError
-
-    /// Decodes as ``decompress(_:into:)`` does. At `.finish`, input that ends inside a frame throws
-    /// ``BytesError/insufficientData``; otherwise the end of a frame reads as ``TransformStatus/needsInput``,
-    /// since another may follow.
-    public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
-        var progress = try decompress(input, into: &output)
-        if flush == .finish {
-            if progress.status == .needsInput && progress.consumed == input.byteCount {
-                throw .insufficientData // The input ended inside a frame.
-            }
-        } else if progress.status == .finished {
-            progress.status = .needsInput
-        }
-        return progress
-    }
-}
-
-extension ZstdDecoder: ResettableByteTransform {}
 
 // It owns its memory (no references are shared), and being `~Copyable`, only one owner can use it: a worker
 // can take a decoder to another thread, as `ByteBuffer` can be.

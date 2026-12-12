@@ -5,20 +5,24 @@ import Bytes
 enum RarBuilder {
     static let signature: [UInt8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00]
 
+    /// A vint: LEB128 in the fewest bytes.
     static func vint(_ value: UInt64) -> [UInt8] {
-        var left = value
         var out: [UInt8] = []
-        repeat {
-            var byte = UInt8(left & 0x7F)
-            left >>= 7
-            if left != 0 { byte |= 0x80 }
-            out.append(byte)
-        } while left != 0
+        out.append(value, as: .leb128())
         return out
     }
 
-    static func le32(_ value: UInt32) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
-    static func le64(_ value: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
+    static func le32(_ value: UInt32) -> [UInt8] {
+        var out: [UInt8] = []
+        out.append(value, as: Byte4.self, .littleEndian)
+        return out
+    }
+
+    static func le64(_ value: UInt64) -> [UInt8] {
+        var out: [UInt8] = []
+        out.append(value, as: Byte8.self, .littleEndian)
+        return out
+    }
 
     /// A header: its CRC, size, type, flags, extra and data sizes, fields, extra area, then its data area (`nil`: none).
     static func header(type: UInt64, flags: UInt64 = 0, fields: [UInt8], extra: [UInt8] = [], data: [UInt8]? = nil) -> [UInt8] {
@@ -67,7 +71,7 @@ enum RarBuilder {
     static func fileHeader(
         _ name: String, size: UInt64?, method: UInt64 = 0, solid: Bool = false, dictionaryBits: UInt64 = 0, crc: UInt32? = nil,
         host: UInt64 = 1, attributes: UInt64 = 0o100644, directory: Bool = false, extra: [UInt8] = [], data: [UInt8]?,
-        blockFlags: UInt64 = 0, mtime: UInt32? = nil
+        blockFlags: UInt64 = 0, mtime: UInt32? = nil, algorithm: UInt64 = 0
     ) -> [UInt8] {
         var fileFlags: UInt64 = 0
         if directory { fileFlags |= 1 }
@@ -78,7 +82,7 @@ enum RarBuilder {
         var fields = vint(fileFlags) + vint(size ?? 0) + vint(attributes)
         if let mtime { fields += le32(mtime) }
         if let crc { fields += le32(crc) }
-        let compression = (method << 7) | (solid ? 0x40 : 0) | (dictionaryBits << 10)
+        let compression = algorithm | (method << 7) | (solid ? 0x40 : 0) | (dictionaryBits << 10)
         fields += vint(compression) + vint(host) + vint(UInt64(nameBytes.count)) + nameBytes
         return header(type: 2, flags: blockFlags, fields: fields, extra: extra, data: data)
     }

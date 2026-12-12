@@ -26,6 +26,29 @@ import Testing
         #expect(unsafe storage.pointer(16) - storage.base == 16) // The end is a valid pointer.
     }
 
+    /// Aligned as asked: 16 bytes by default up to the resident floor, a page above it, any power of two when given;
+    /// each byte of the range its own (writes at both ends of neighbouring storages don't collide), and copies share it.
+    @Test(arguments: [nil, 16, 64, 4_096, 16_384] as [Int?])
+    func storageIsAlignedAsAsked(alignment: Int?) {
+        for byteCount in [0, 1, 15, 17, 4_095, 65_536, RawStorage.residentFloor, RawStorage.residentFloor + 1] {
+            let storages = (0..<3).map { _ in RawStorage(byteCount: byteCount, alignment: alignment) }
+            let expected = alignment ?? (byteCount > RawStorage.residentFloor ? RawStorage.pageSize : RawStorage.small)
+            for (index, storage) in storages.enumerated() {
+                #expect(storage.byteCount == max(byteCount, 1))
+                // Unsafe: the storage's own pointer, compared.
+                #expect(unsafe UInt(bitPattern: storage.base) % UInt(expected) == 0)
+                // Unsafe: writes at both ends of the range. Safe: within `byteCount`; this test is the only user.
+                unsafe storage.base.storeBytes(of: UInt8(index), as: UInt8.self)
+                unsafe storage.base.storeBytes(of: UInt8(index + 100), toByteOffset: storage.byteCount - 1, as: UInt8.self)
+            }
+            for (index, storage) in storages.enumerated() {
+                let copy = storage, last = copy.byteCount - 1
+                #expect([UInt8](copying: copy.bytes(0..<1)) == [UInt8(last == 0 ? index + 100 : index)])
+                #expect([UInt8](copying: copy.bytes(last..<(last + 1))) == [UInt8(index + 100)])
+            }
+        }
+    }
+
     @Test func storagePointerPastTheEndStops() async {
         await #expect(processExitsWith: .failure) {
             let storage = RawStorage(byteCount: 16, alignment: RawStorage.small)

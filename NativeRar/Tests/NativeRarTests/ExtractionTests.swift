@@ -2,6 +2,7 @@ import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import NativeRar
 import System
@@ -19,7 +20,7 @@ struct ExtractionTests {
         let archive = try RarArchive(path: Samples.path(name))
         defer { archive.close() }
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         options.writerDecodedLimit = 0
         options.chunkSize = 4096
         options.decodingMemory = 4096 * 8
@@ -53,7 +54,7 @@ struct ExtractionTests {
         let directory = try TemporaryDirectory(prefix: "NativeRarFailures")
         defer { directory.remove() }
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let summary = try await archive.extract(to: FilePath(directory.path("all").path(percentEncoded: false)), options: options)
         #expect(!summary.failures.isEmpty)
         await #expect(throws: RarError.self) {
@@ -69,7 +70,7 @@ struct ExtractionTests {
         let directory = try TemporaryDirectory(prefix: "NativeRarEncrypted")
         defer { directory.remove() }
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let summary = try await archive.extract(to: FilePath(directory.path("out").path(percentEncoded: false)), options: options)
         #expect(!summary.failures.isEmpty && summary.failures.allSatisfy { $0.error.isPasswordFailure })
         // With a password, decrypting isn't supported yet.
@@ -121,18 +122,23 @@ struct ExtractionTests {
 }
 
 /// The large corpora (`Tools/test-data fetch rar-corpora`): verified whole, every file's checksum.
-@Suite(.bulk)
+@Suite(.bulk, .diskLifetimes, .enabled(if: RarCorpora.isAvailable, "the RAR corpora: run Tools/test-data fetch rar-corpora"))
 struct CorpusBulkTests {
-    static func corpus(_ name: String) -> FilePath {
-        FilePath(TestData.directory(set: "rar-corpora").appending(path: name).path(percentEncoded: false))
-    }
-
-    @Test(arguments: ["zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar", "zenodo-rar5-multivolume/sg2.part03.rar"])
+    @Test(arguments: RarCorpora.archives)
     func verify(_ name: String) async throws {
-        try #require(FileManager.default.fileExists(atPath: Self.corpus(name).string), "run Tools/test-data fetch rar-corpora")
-        let archive = try RarArchive(path: Self.corpus(name))
+        let archive = try RarArchive(path: RarCorpora.path(name))
         defer { archive.close() }
         #expect(try await archive.verify().isEmpty)
+    }
+}
+
+/// The corpora's archives, where `Tools/test-data` puts them.
+enum RarCorpora {
+    static let archives = ["zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar", "zenodo-rar5-multivolume/sg2.part03.rar"]
+    static let isAvailable = archives.allSatisfy { FileManager.default.fileExists(atPath: path($0).string) }
+
+    static func path(_ name: String) -> FilePath {
+        FilePath(TestData.directory(set: "rar-corpora").appending(path: name).path(percentEncoded: false))
     }
 }
 

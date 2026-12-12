@@ -470,7 +470,9 @@ struct LZ4FrameDecoder: ~Copyable {
     }
 }
 
-extension LZ4FrameDecoder {
+extension LZ4FrameDecoder: ByteTransform, ResettableByteTransform {
+    typealias Failure = BytesError
+
     /// Decodes as ``decompress(_:into:)`` does: at `.finish`, input that ends inside a frame (or holds none) throws
     /// ``BytesError/insufficientData``; before it, a frame's end reads as ``TransformStatus/needsInput``.
     mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {

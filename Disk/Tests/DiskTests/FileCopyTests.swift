@@ -1,6 +1,8 @@
+import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
@@ -217,9 +219,54 @@ import Testing
         #expect(report.failures.map(\.path).sorted() == ["c", "e"], "\(report.failures)")
     }
 
+    #if DEBUG
+    /// A copy whose check for a later entry fails (the volume's probe of a name that folds like its source's: here,
+    /// the probe directory's `mkdirat`) fails with that error and copies nothing: it would have copied what the later
+    /// entry made (`é` decomposed is `é` composed on every Mac volume). The error was discarded once.
+    @Test func copyWhoseLaterCheckFails() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let out = directory.path("out").path(percentEncoded: false)
+        try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
+        let composed = "\u{E9}", decomposed = "e\u{301}"
+        #expect(FileManager.default.createFile(atPath: out + "/" + composed, contents: Data("user".utf8)))
+        let files = [Array("later".utf8)]
+        var options = DestinationOptions()
+        options.existingItems = .replace
+        let destination = try Destination(directory.filePath("out"), options: options)
+        defer { destination.close() }
+        let steps: [Step] = [.copy("c", of: composed), .file(decomposed, 0)]
+        // The only directory an extraction of top-level files makes is the probe's.
+        let faults = SyscallFaults(failing: [.mkdirat: EIO])
+        let report = try await faults.run {
+            try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(.keepLast))
+        }
+        #expect(faults.injected > 0)
+        let tree = try readTree(directory.path("out"), including: [.contents])
+        #expect(tree["c"] == nil, "\(tree)")
+        #expect(report.failures.count == 1 && report.failures.first?.path == "c", "\(report.failures)")
+        if case let .disk(.system(operation, _, code))? = report.failures.first?.error {
+            #expect(operation == "mkdir" && code.rawValue == EIO, "\(report.failures)")
+        } else {
+            Issue.record("not the probe's error: \(report.failures)")
+        }
+    }
+    #endif
+
+    /// Every pass is timed, the copies' two included, whether or not it had work.
+    @Test func everyPhaseTimed() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let steps: [Step] = [.file("a", 0), .copy("c", of: "a")]
+        let report = try await extract(steps, source: GatedSource([Array("a".utf8)]), into: destination, settings: duplicateSettings(.keepLast))
+        #expect(Set(report.phaseSeconds.keys) == Set(ExtractionPhase.allCases), "\(report.phaseSeconds)")
+    }
+
     /// A FIFO at a copy's source (the user's, kept by `.skip`): the copy fails at once instead of waiting in `open` for
     /// a writer, which cancelling can't end.
-    @Test func copyOfFIFOFails() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func copyOfFIFOFails() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let out = directory.path("out").path(percentEncoded: false)
@@ -230,14 +277,18 @@ import Testing
         let destination = try Destination(directory.filePath("out"), options: options)
         defer { destination.close() }
         let steps: [Step] = [.file("a", 0), .copy("c", of: "f")]
-        let done = Flag()
-        let extraction = Task {
-            defer { done.set() }
+        let done = Watched(false)
+        let extraction = Task(executorPreference: OwnThreads.executor) {
+            defer { done.update { $0 = true } }
             return try await extract(steps, source: GatedSource([Array("x".utf8)]), into: destination, settings: duplicateSettings(.keepLast))
         }
-        // Up to 10 s for the extraction (nothing can cancel an `open` waiting on a FIFO).
-        for _ in 0..<1000 where !done.value {
-            try await Task.sleep(for: .milliseconds(10))
+        // The extraction's end, or 10 s: nothing can cancel an `open` waiting on a FIFO, so a hang needs a rescue of
+        // its own (a passing run waits only for the end).
+        await withTaskGroup { group in
+            group.addTask { await done.until { $0 } }
+            group.addTask { try? await OwnThreads.sleep(for: .seconds(10)) }
+            await group.next()
+            group.cancelAll()
         }
         #expect(done.value, "the copy waited in `open` for the FIFO's writer")
         // A writer releases a stuck `open` (the copy then fails as a FIFO's), so the test ends either way.
@@ -249,11 +300,4 @@ import Testing
     }
 
     /// Set once, read from anywhere.
-    final class Flag: Sendable {
-        private let state = Mutex(false)
-
-        func set() { state.withLock { $0 = true } }
-
-        var value: Bool { state.withLock { $0 } }
-    }
 }

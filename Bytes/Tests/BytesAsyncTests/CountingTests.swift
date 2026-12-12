@@ -1,4 +1,5 @@
 import BytesAsync
+import BytesTesting
 import Dispatch
 import Synchronization
 import Testing
@@ -80,38 +81,86 @@ import Testing
         #expect(seconds >= Double(elapsed) / 1e9 && seconds < 60)
     }
 
-    /// The operation runs at the priority asked for, returns its value, and its typed error passes through.
-    @Test(arguments: [TaskPriority.utility, .userInitiated, .high]) func runsAtPriority(priority: TaskPriority) async {
-        let seen = await withPriority(priority) { Task.basePriority }
-        #expect(seen == priority)
-        // Child tasks of the operation inherit it.
-        let inherited = await withPriority(priority) {
-            await withTaskGroup { group in
-                group.addTask { Task.basePriority }
-                return await group.next()!
+    /// Raised above a lower caller's priority (a command-line tool's main task is `.medium`), the operation and the
+    /// child tasks it starts run there: their current priority, and on Darwin their threads' QoS. (A task group's
+    /// `addTask(priority:)`, the earlier form, reported the base priority asked for and ran at the caller's.)
+    @Test(arguments: [TaskPriority.medium, .high]) func raisesPriority(priority: TaskPriority) async {
+        let seen = await Task(priority: .utility) {
+            await withPriority(priority) { () -> (TaskPriority, TaskPriority, UInt32) in
+                await withTaskGroup { group in
+                    group.addTask { () -> (TaskPriority, UInt32) in
+                        #if canImport(Darwin)
+                        (Task.currentPriority, qos_class_self().rawValue)
+                        #else
+                        (Task.currentPriority, 0)
+                        #endif
+                    }
+                    let child = await group.next()!
+                    return (Task.currentPriority, child.0, child.1)
+                }
             }
-        }
-        #expect(inherited == priority)
+        }.value
+        #expect(seen.0 == priority, "the operation ran at \(seen.0)")
+        #expect(seen.1 == priority, "its child ran at \(seen.1)")
+        #if canImport(Darwin)
+        let expected = priority == .high ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT
+        #expect(seen.2 == expected.rawValue, "its child's thread QoS was \(seen.2), not \(expected.rawValue)")
+        #endif
+    }
 
+    /// A caller already above the priority keeps its own: `withPriority` never lowers one.
+    @Test func neverLowersPriority() async {
+        let seen = await Task(priority: .high) {
+            await withPriority(.utility) { Task.currentPriority }
+        }.value
+        #expect(seen == .high)
+    }
+
+    /// The operation's value is returned, and its typed error passes through.
+    @Test func returnsAndThrows() async {
+        #expect(await withPriority(.high) { 7 } == 7)
         struct Failure: Error, Equatable { let code: Int }
         let thrown = await #expect(throws: Failure.self) {
-            _ = try await withPriority(priority) { () throws(Failure) -> Int in throw Failure(code: 3) }
+            _ = try await withPriority(.high) { () throws(Failure) -> Int in throw Failure(code: 3) }
         }
         #expect(thrown == Failure(code: 3))
     }
 
-    /// The child task sees the caller's cancellation.
-    @Test func priorityTaskKeepsCancellation() async {
-        let task = Task {
-            await withPriority(.utility) {
-                // Waits for cancellation (bounded, so a failure doesn't hang the suite).
-                for _ in 0..<2_000 where !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
+    /// The operation sees the caller's cancellation.
+    @Test(.timeLimit(.minutes(1))) func priorityKeepsCancellation() async {
+        // Opened by the operation's cancellation, or by the time limit's (the operation then reports it wasn't cancelled).
+        let woken = AsyncLatch(count: 1)
+        let task = Task(priority: .utility) {
+            await withPriority(.high) {
+                await withTaskCancellationHandler { await woken.wait() } onCancel: { woken.arrive() }
                 return Task.isCancelled
             }
         }
         task.cancel()
-        #expect(await task.value)
+        #expect(await withTaskCancellationHandler { await task.value } onCancel: { woken.arrive() })
+    }
+
+    @TaskLocal static var label = "none"
+
+    /// The operation sees the caller's task-locals.
+    @Test func priorityKeepsTaskLocals() async {
+        let seen = await Self.$label.withValue("caller") {
+            await withPriority(.high) { Self.label }
+        }
+        #expect(seen == "caller")
+    }
+
+    /// The operation keeps the caller's task executor preference (`.ownThreads` sets one), so tests of code that raises
+    /// its priority stay on their own threads. (An unstructured task, an earlier form, lost it.)
+    @Test(.ownThreads(timeLimit: .minutes(1))) func priorityKeepsExecutorPreference() async {
+        // Unsafe: the current task's handle and an unowned executor reference, only compared. Safe: the task is running
+        // this code, and the executor (the trait's) outlives the test.
+        let caller = unsafe withUnsafeCurrentTask { task in unsafe task?.unownedTaskExecutor }
+        let hasPreference = unsafe caller != nil
+        let keepsIt = await withPriority(.high) {
+            unsafe withUnsafeCurrentTask { task in unsafe task?.unownedTaskExecutor } == caller
+        }
+        #expect(hasPreference)
+        #expect(keepsIt)
     }
 }

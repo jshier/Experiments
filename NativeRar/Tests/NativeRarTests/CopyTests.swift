@@ -2,6 +2,7 @@ import Bytes
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import Foundation
 import NativeRar
 import System
@@ -58,7 +59,7 @@ struct CopyTests {
         let out = FilePath(directory.path("out").path(percentEncoded: false))
         try prepare(out)
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         configure(&options)
         let summary = try await archive.extract(to: out, options: options)
         return (out, summary.failures, archive)
@@ -92,7 +93,7 @@ struct CopyTests {
         let copy = Self.reference("c", kind: 5, to: "a"), link = Self.reference("c", kind: 4, to: "a", mtime: 3_000_000)
         // keepLast: the copy, then the link (the link wins); keepFirst: the link, then the copy (the link stays).
         let files = [Self.file("a", 0x31)] + (policy == .keepLast ? [copy, link] : [link, copy])
-        let made = try await Self.extract(files, in: directory) { $0.duplicates = policy }
+        let made = try await Self.extract(files, in: directory) { $0.disk.duplicates = policy }
         defer { made.archive.close() }
         let a = Self.item(made.out, "a"), c = Self.item(made.out, "c")
         #expect(a?.inode == c?.inode && a?.links == 2 && c?.modification == 1_000_000, "\(String(describing: a)) \(String(describing: c))")
@@ -271,7 +272,7 @@ struct CopyTests {
         let verified = try await archive.verify()
         let out = FilePath(directory.path("out").path(percentEncoded: false))
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let summary = try await archive.extract(to: out, options: options)
         #expect(Self.item(out, "f0")?.data.count == size && Self.item(out, "f2")?.data.count == 4097)
         if type == 0 {
@@ -281,5 +282,91 @@ struct CopyTests {
             #expect(verified.map(\.entry.path) == ["f1"] && summary.failures.map(\.entry.path) == ["f1"], "\(summary.failures)")
             #expect(Self.item(out, "f1") == nil)
         }
+    }
+}
+
+/// Owners restored as unrar's `-ow` finds them: by name, here, the name's stored bytes.
+struct OwnerLookupTests {
+    @Test func namesResolve() {
+        #expect(OwnerLookup.id(of: Array("root".utf8), isGroup: false) == 0)
+        #expect(OwnerLookup.id(of: Array("wheel".utf8), isGroup: true) == 0)
+        #expect(OwnerLookup.id(of: Array("no-such-user-\(UInt32.random(in: 0...UInt32.max))".utf8), isGroup: false) == nil)
+        #expect(OwnerLookup.id(of: Array("no-such-group-\(UInt32.random(in: 0...UInt32.max))".utf8), isGroup: true) == nil)
+        // A name with a NUL in it names nothing (it would name its prefix as a C string).
+        #expect(OwnerLookup.id(of: Array("root".utf8) + [0, 0x78], isGroup: false) == nil)
+        // Bytes that aren't UTF-8 are looked up as they are.
+        #expect(OwnerLookup.id(of: [0x72, 0xFF, 0x6F], isGroup: false) == nil)
+    }
+}
+
+/// Unix owner records read as unrar reads them (`arcread.cpp`'s `FHEXTRA_UOWNER`): names up to a NUL, at most 255 bytes
+/// (a longer one's rest read as the record's next fields), bytes that aren't UTF-8 kept as stored. Each archive is also
+/// listed by unrar 7.30 beta 2 (`TestData/rar-references/unrar lt`, when there): its "Unix owner" line is ours.
+struct OwnerRecordTests {
+    typealias Build = RarBuilder
+
+    /// An owner record: flags (1 user name, 2 group name, 4 user ID, 8 group ID) and the fields they say.
+    static func owner(user: [UInt8]? = nil, group: [UInt8]? = nil, userID: UInt64? = nil, groupID: UInt64? = nil) -> [UInt8] {
+        var flags: UInt64 = 0
+        var body: [UInt8] = []
+        if let user {
+            flags |= 1
+            body += Build.vint(UInt64(user.count)) + user
+        }
+        if let group {
+            flags |= 2
+            body += Build.vint(UInt64(group.count)) + group
+        }
+        if let userID {
+            flags |= 4
+            body += Build.vint(userID)
+        }
+        if let groupID {
+            flags |= 8
+            body += Build.vint(groupID)
+        }
+        return Build.extraRecord(6, Build.vint(flags) + body)
+    }
+
+    static let unrar = TestData.directory(set: "rar-references").appending(path: "unrar").path(percentEncoded: false)
+
+    /// A name 300 bytes long: unrar reads its first 255, then the group name's length (3), the group name, and the IDs
+    /// from inside it; the stated group name after it is never read.
+    static let longName: [UInt8] = .init(repeating: 0x75, count: 255) + [3] + Array("grp".utf8) + [7, 9]
+        + [UInt8](repeating: 0x78, count: 300 - 255 - 6)
+
+    static let cases: [(record: [UInt8], user: [UInt8]?, group: [UInt8]?, userID: UInt32?, groupID: UInt32?)] = [
+        (owner(user: Array("alice".utf8), group: Array("staff".utf8)), Array("alice".utf8), Array("staff".utf8), nil, nil),
+        // Cut at a NUL, as a C string.
+        (owner(user: Array("al\0ice".utf8), group: Array("st".utf8)), Array("al".utf8), Array("st".utf8), nil, nil),
+        // Not UTF-8: kept (unrar lists the valid prefix, as `userName` gives it).
+        (owner(user: [0x61, 0xFF, 0x62], group: [0x67]), [0x61, 0xFF, 0x62], [0x67], nil, nil),
+        // Empty names: none.
+        (owner(user: [], group: [], userID: 501, groupID: 20), nil, nil, 501, 20),
+        (owner(user: longName, group: Array("never".utf8), userID: 1, groupID: 1), [UInt8](repeating: 0x75, count: 255), Array("grp".utf8), 7, 9),
+    ]
+
+    @Test(arguments: cases.indices) func ownerRecords(_ index: Int) throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarOwner")
+        defer { directory.remove() }
+        let test = Self.cases[index]
+        let file = Build.fileHeader("f", size: 0, crc: 0, extra: test.record, data: [])
+        let url = directory.path("owner.rar")
+        try Data(Build.archive([file])).write(to: url)
+        let archive = try RarArchive(path: FilePath(url.path(percentEncoded: false)))
+        defer { archive.close() }
+        let owner = try #require(archive.entries.first?.owner)
+        #expect(owner.userNameBytes == test.user)
+        #expect(owner.groupNameBytes == test.group)
+        #expect(owner.userID == test.userID)
+        #expect(owner.groupID == test.groupID)
+        #expect(owner.userName == test.user.map { String(decoding: $0[..<$0.span.bytes.utf8ValidPrefixByteCount], as: UTF8.self) })
+        guard FileManager.default.isExecutableFile(atPath: Self.unrar) else { return }
+        // unrar's listing: `name:group`, a missing name as `#ID`.
+        let listing = try ExternalTool.run(Self.unrar, ["lt", url.path(percentEncoded: false)])
+        let line = listing.split(separator: "\n").first { $0.contains("Unix owner:") }
+        let listed = line?.split(separator: ":", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces)
+        let ours = "\(owner.userName ?? owner.userID.map { "#\($0)" } ?? ""):\(owner.groupName ?? owner.groupID.map { "#\($0)" } ?? "")"
+        #expect(listed == ours, "\(listing)")
     }
 }

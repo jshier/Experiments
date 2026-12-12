@@ -1,7 +1,9 @@
 import BytesAsync
+import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
@@ -81,13 +83,15 @@ import Testing
 
     /// A small file X, then a small file Y whose source waits (a gate), then a file replacing X (`.keepLast`): the
     /// replacement waits for X's job, which X's writer may hold prepared while Y's source waits. The gate opens once
-    /// the replacement is under way (the planner past `beginLargeFile`, or the small replacement written), or by a
-    /// watchdog after 3 s. The wait used to last until the watchdog: with one writer, every time.
-    @Test(.timeLimit(.minutes(2)), arguments: [(Replacement.large, 1), (.large, 2), (.large, 4), (.largeEarly, 1), (.largeEarly, 2), (.small, 2), (.small, 4)])
+    /// the replacement is under way (the planner past `beginLargeFile`, or the small replacement's write started: its
+    /// writer is past its wait for X); nothing else opens it but the time limit's cancellation, a rescue. The wait used
+    /// to last until a rescue: with one writer, every time. (Until 2026-12-11 a watchdog rescued after 3 s of wall
+    /// clock, which a full run's load outlasted: Writeups/Timing-Tests-Plan-2026-12-11.md.)
+    @Test(.ownThreads(timeLimit: .minutes(2)), arguments: [(Replacement.large, 1), (.large, 2), (.large, 4), (.largeEarly, 1), (.largeEarly, 2), (.small, 2), (.small, 4)])
     func aWaitTakesFilesTheirWriterHoldsPrepared(_ replacement: Replacement, _ writers: Int) async throws {
         var rescues = 0
         let rounds = 8
-        for round in 0..<rounds {
+        for round in 0..<rounds where !Task.isCancelled {
             let directory = try TemporaryDirectory()
             defer { directory.remove() }
             let size = replacement != .small ? 1_500_003 : 300
@@ -107,48 +111,52 @@ import Testing
                 gate.arrive()
             }
             let files = [testBytes(300, seed: 1, compressible: true), testBytes(300, seed: 2, compressible: true), bytes]
-            let source = GatedSource(files, delays: replacement == .largeEarly ? [0: .milliseconds(100)] : [:], gates: [1: gate], pieces: pieces)
+            // The small replacement (file 2) is under way once its write starts.
+            // Under `.largeEarly`, the replaced file is held until the planner waits for it (Disk's observer).
+            let early = AsyncLatch(count: 1)
+            let source = GatedSource(
+                files, gates: replacement == .largeEarly ? [0: early, 1: gate] : [1: gate], pieces: pieces,
+                onStart: { if replacement == .small, $0 == 2 { open(rescue: false) } }
+            )
             let destination = try Destination(directory.filePath("out"))
             defer { destination.close() }
             let target = directory.path("out/x")
-            let watchdog = Task {
-                let deadline = ContinuousClock.now + .seconds(3)
-                while ContinuousClock.now < deadline {
-                    if replacement == .small, (try? readItem(at: target).contents) == bytes { return open(rescue: false) }
-                    try await Task.sleep(for: .milliseconds(2))
-                }
-                // A watchdog kept off the pool past the deadline (a full run's other tests) finds the replacement
-                // written only now: not a rescue.
-                open(rescue: replacement != .small || (try? readItem(at: target).contents) != bytes)
-            }
             var settings = duplicateSettings(.keepLast, writers: writers)
             settings.fileSystemWidth = 4
-            let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<GatedSource>) throws(DiskError) in
-                _ = try await planFile(&planner, "x", index: 0, size: 300)
-                _ = try await planFile(&planner, "y", index: 1, size: 300)
-                while !source.hasStarted(replacement == .largeEarly ? 0 : 1) {
-                    try? await Task.sleep(for: .milliseconds(1))
+            settings.onJobWait = { _ in early.arrive() }
+            // A wait that lasts until the gate opens hangs until the time limit cancels the test: that opens it.
+            let report = try await withTaskCancellationHandler {
+                try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<GatedSource>) throws(DiskError) in
+                    _ = try await planFile(&planner, "x", index: 0, size: 300)
+                    _ = try await planFile(&planner, "y", index: 1, size: 300)
+                    let started = replacement == .largeEarly ? 0 : 1
+                    await source.events.until { $0.started.contains(started) }
+                    guard replacement != .small else {
+                        _ = try await planFile(&planner, "x", index: 2, size: size)
+                        return
+                    }
+                    let file = try await withPathAsync("x") { path async throws(DiskError) in
+                        try await planner.beginLargeFile(path, size: size, metadata: EntryMetadata(mode: 0o644), storage: .plain, first: bytes.span.bytes, minimumPieceSize: pieceSize)
+                    }
+                    open(rescue: false)
+                    var offset = 0
+                    for index in pieces.indices {
+                        try await planner.piece(-1 - index, of: file, at: offset, count: pieces[index].count)
+                        offset += pieces[index].count
+                    }
                 }
-                guard replacement != .small else {
-                    _ = try await planFile(&planner, "x", index: 2, size: size)
-                    return
-                }
-                let file = try await withPathAsync("x") { path async throws(DiskError) in
-                    try await planner.beginLargeFile(path, size: size, metadata: EntryMetadata(mode: 0o644), storage: .plain, first: bytes.span.bytes, minimumPieceSize: pieceSize)
-                }
-                open(rescue: false)
-                var offset = 0
-                for index in pieces.indices {
-                    try await planner.piece(-1 - index, of: file, at: offset, count: pieces[index].count)
-                    offset += pieces[index].count
-                }
+            } onCancel: {
+                early.arrive()
+                open(rescue: true)
             }
-            watchdog.cancel()
-            if rescued.withLock({ $0 }) { rescues += 1 }
+            if rescued.withLock({ $0 }) {
+                rescues += 1
+                continue
+            }
             #expect(report.failures.isEmpty, "\(report.failures)")
             #expect(try readItem(at: target).contents == bytes)
             #expect(try readItem(at: directory.path("out/y")).contents == files[1])
         }
-        #expect(rescues == 0, "the wait for a prepared file lasted until the watchdog in \(rescues) of \(rounds) rounds")
+        #expect(rescues == 0, "the wait for a prepared file lasted until the time limit (the gate opened only then)")
     }
 }

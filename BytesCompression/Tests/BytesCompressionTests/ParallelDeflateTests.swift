@@ -169,6 +169,14 @@ func largePrefix() -> [UInt8] { Array(largeSample().prefix(1 << 20)) }
             let second = bytes.span.bytes.extracting(split..<bytes.count)
             #expect(CRC32.combine(CRC32.checksum(first), CRC32.checksum(second), secondLength: second.byteCount) == CRC32.checksum(bytes.span.bytes))
             #expect(Adler32.combine(Adler32.checksum(first), Adler32.checksum(second), secondLength: second.byteCount) == Adler32.checksum(bytes.span.bytes))
+            // In two halves, as the parallel coders combine under their locks: the shift made apart.
+            let shift = CRC32Shift.power(byteCount: second.byteCount)
+            #expect(CRC32Shift.multiply(shift, CRC32.checksum(first)) ^ CRC32.checksum(second) == CRC32.checksum(bytes.span.bytes))
+        }
+        // Lengths past what a buffer here holds: the two halves agree with the whole combine.
+        for length in [0, 1, 255, 65_536, 1 << 20, (1 << 32) + 3, Int.max >> 1] {
+            let (a, b) = (UInt32.random(in: 0...UInt32.max, using: &rng), UInt32.random(in: 0...UInt32.max, using: &rng))
+            #expect(CRC32Shift.multiply(CRC32Shift.power(byteCount: length), a) ^ b == CRC32.combine(a, b, secondLength: length), "\(length)")
         }
     }
 }

@@ -287,6 +287,31 @@ public extension [UInt8] {
         }
     }
 
+    /// Appends `value` in `encoding`, in the fewest bytes it allows: variable-length integers in test data and small
+    /// headers, as ``GenericBytesWriter/write(_:as:)`` writes them.
+    ///
+    /// ```swift
+    /// var header: [UInt8] = []
+    /// header.append(UInt64(fields.count), as: .leb128())
+    /// header.append(UInt64(payload.count), as: .quic)
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - value: The integer to append.
+    ///   - encoding: How to store it.
+    /// - Precondition: `encoding` can store `value` (``IntegerEncoding/byteCount(of:)`` isn't `nil`).
+    @export(implementation)
+    mutating func append<E: IntegerEncoding>(_ value: UInt64, as encoding: E) {
+        guard let byteCount = encoding.byteCount(of: value) else { preconditionFailure("\(value) can't be stored in \(encoding)") }
+        // Checked, not trusted: a conformer's count is what's appended and written.
+        precondition(byteCount > 0, "An IntegerEncoding's byteCount(of:) must be positive")
+        let start = count
+        append(contentsOf: repeatElement(0, count: byteCount))
+        var elements = mutableSpan
+        var bytes = elements.mutableBytes
+        encoding.encode(value, byteCount: byteCount, to: &bytes, at: start)
+    }
+
     /// Runs `body` with an empty output span over the array's bytes from `offset`: what it appends overwrites
     /// them, and the array's count doesn't change. For streaming into a reused buffer.
     ///

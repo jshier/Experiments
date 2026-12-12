@@ -1,5 +1,52 @@
 public import Bytes
+internal import BytesCompression
 public import Disk
+
+/// A RAR format this reader doesn't read (``RarError/unsupportedVersion(_:)``), as its signature says.
+public enum RarFormatVersion: Sendable, Hashable, CustomStringConvertible {
+    /// RAR 1.4 (`RE~^`).
+    case rar14
+    /// RAR 1.5–4.x (`Rar!\x1A\x07\x00`).
+    case rar15
+    /// A format newer than RAR5 (`Rar!\x1A\x07` and its version byte, 2–4: unrar recognizes these as future versions).
+    case future(UInt8)
+
+    /// `"RAR 1.4"`, `"RAR 1.5–4.x"`, or `"a RAR format newer than 5 (signature version N)"`.
+    public var description: String {
+        switch self {
+        case .rar14: "RAR 1.4"
+        case .rar15: "RAR 1.5–4.x"
+        case let .future(version): "a RAR format newer than 5 (signature version \(version))"
+        }
+    }
+}
+
+/// An entry's compression as its file header states it: what ``RarError/unsupportedMethod(_:_:)`` reports.
+public struct RarCompression: Sendable, Hashable, CustomStringConvertible {
+    /// The compression information as stored (the file header's field: RAR 5.0's technote).
+    public let information: UInt64
+
+    /// The compression `information` states.
+    public init(information: UInt64) {
+        self.information = information
+    }
+
+    /// The algorithm version (bits 0–5): 0 for RAR 5.0–6.x, 1 for RAR 7; later ones aren't decoded.
+    public var algorithm: Int { Int(information & 0x3F) }
+    /// The method (bits 7–9): 0 stored, 1 (fastest) to 5 (best).
+    public var method: Int { Int((information >> 7) & 7) }
+    /// Whether the data continues the previous file's stream (bit 6).
+    public var isSolid: Bool { information & 0x40 != 0 }
+    /// The dictionary size it states, whatever its algorithm: up to 2^48 bytes for algorithm 1's largest (one past
+    /// 64 GiB, unrar's `UNPACK_MAX_DICT`, isn't decoded).
+    public var dictionarySize: UInt64 { RAR5Parameters.dictionarySize(compressionInfo: information) }
+
+    /// What can't be decoded in it: `"compression algorithm N"` for an algorithm past 1, else `"a dictionary of N
+    /// bytes"`.
+    public var description: String {
+        algorithm > 1 ? "compression algorithm \(algorithm)" : "a dictionary of \(dictionarySize) bytes"
+    }
+}
 
 /// An error from opening, listing, verifying, or extracting a RAR archive.
 ///
@@ -10,9 +57,8 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
     /// No RAR signature at the file's start or, for a self-extracting archive, within its first 4 MiB (unrar's
     /// `MAXSFXSIZE`).
     case notARarArchive
-    /// A RAR archive this reader doesn't read yet: `"RAR 1.5–4.x"`, `"RAR 1.4"`, or a format newer than RAR5 (unrar
-    /// recognizes signature bytes 2–4 as future versions).
-    case unsupportedVersion(String)
+    /// A RAR archive this reader doesn't read yet: RAR 1.4, RAR 1.5–4.x, or a format newer than RAR5.
+    case unsupportedVersion(RarFormatVersion)
     /// The archive (or the named volume) ends before the named structure does.
     case truncated(String)
     /// The named header structure is damaged: a CRC that doesn't match, or a field that can't be right (a size past
@@ -23,9 +69,10 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The volume at this path isn't the set's next: its volume number is another, it's another archive's, or a file
     /// split across it doesn't continue.
     case wrongVolume(String)
-    /// The named entry uses a compression this reader doesn't have: an algorithm version past 1, a method past 5, or a
-    /// dictionary past 64 GiB (the second string says which).
-    case unsupportedMethod(String, String)
+    /// The named entry (the second payload) uses a compression this reader doesn't have: an algorithm version past 1,
+    /// or a dictionary past 64 GiB (``RarCompression/description`` says which). The method comes first, then the
+    /// name, as Native7z's and NativeZipArchive's errors order them.
+    case unsupportedMethod(RarCompression, String)
     /// The named entry's dictionary is larger than ``RarExtractionOptions/maximumDictionarySize`` allows: its size.
     case dictionaryTooLarge(String, UInt64)
     /// The named entry (or the archive) uses a feature RAR defines that this reader doesn't support yet: decrypting
@@ -54,12 +101,12 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
     public var description: String {
         switch self {
         case .notARarArchive: "Not a RAR archive (no RAR signature)."
-        case let .unsupportedVersion(what): "Unsupported archive format: \(what)."
+        case let .unsupportedVersion(version): "Unsupported archive format: \(version)."
         case let .truncated(what): "Archive is truncated while reading \(what)."
         case let .invalidHeader(what): "Invalid \(what): the archive is damaged."
         case let .missingVolume(path): "Volume '\(path)' is missing."
         case let .wrongVolume(path): "'\(path)' isn't the next volume of this archive."
-        case let .unsupportedMethod(name, what): "'\(name)' uses unsupported RAR compression (\(what))."
+        case let .unsupportedMethod(compression, name): "'\(name)' uses unsupported RAR compression (\(compression))."
         case let .dictionaryTooLarge(name, size): "'\(name)' needs a \(size >> 20) MiB dictionary, more than allowed."
         case let .unsupportedFeature(what): "Unsupported RAR feature: \(what)."
         case let .passwordRequired(name): "'\(name)' is encrypted; a password is required."
@@ -103,7 +150,7 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .crcMismatch(_, expected, actual): .crcMismatch(name, expected: expected, actual: actual)
         case .hashMismatch: .hashMismatch(name)
         case let .packedChecksumMismatch(_, volume): .packedChecksumMismatch(name, volume: volume)
-        case let .unsupportedMethod(_, what): .unsupportedMethod(name, what)
+        case let .unsupportedMethod(compression, _): .unsupportedMethod(compression, name)
         case let .dictionaryTooLarge(_, size): .dictionaryTooLarge(name, size)
         case .passwordRequired: .passwordRequired(name)
         default: self

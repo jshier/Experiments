@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tools/allocations (Instruments and LLDB attach; no prompt once approved): categories count allocations, not events,
-# with Instruments' "All …" rows apart; --history reads its own process even with another of the same name running, and
-# passes malloc_history's error on; --timeout stops the recorded program and nothing else.
+# with Instruments' "All …" rows apart; --live-only records no freed allocations; --history reads its own process
+# even with another of the same name running, and passes malloc_history's error on; --timeout stops the recorded
+# program and nothing else.
 set -u
 tool="$(cd "$(dirname "$0")/.." && pwd)/allocations"
 work="$(mktemp -d "${TMPDIR:-/tmp}/check-allocations.XXXXXX")"
@@ -39,6 +40,28 @@ check "48-byte allocations counted once each (3000 and a few)" "$(echo "$row" | 
 check "with their bytes" "$(echo "$row" | perl -ane 'print $F[2] == 48 * $F[0] ? "yes" : "no"')" yes
 check "no All rows among the categories" "$(echo "$out" | sed -n '/^== categories/,/^== callers/p' | grep -c $'\tAll ')" 0
 check "All rows in the totals" "$(echo "$out" | sed -n '/^== totals/,/^== categories/p' | grep -c $'\tAll Heap Allocations$')" 1
+
+# --live-only (Allocations' recording options, xctrace 27.3): the freed 48-byte churn isn't recorded at all, and every
+# count is a live count.
+out="$("$tool" --top 50 --live-only -- "$work/churn" 3000 2> "$work/err")"
+rc=$?
+[[ $rc == 0 ]] || { echo "the tool's stderr:"; cat "$work/err"; }
+check "--live-only: exit status" "$rc" 0
+check "--live-only: the freed churn isn't counted" \
+    "$(echo "$out" | sed -n '/^== categories/,/^== callers/p' | grep $'\tMalloc 48 Bytes$' | perl -ane 'print $F[0] < 1000 ? "no churn" : "churn: $F[0]"')" "no churn"
+check "--live-only: allocations equal live" \
+    "$(echo "$out" | sed -n '/^== totals/,/^== callers/p' | grep -v '^==' | perl -ane '$bad++ if $F[0] != $F[1]; END { print $bad ? "differ" : "equal" }')" equal
+"$tool" --history --live-only -- "$work/churn" 0 > /dev/null 2>&1
+check "--live-only with --history: exit 2" "$?" 2
+# From Tools/ itself, where xctrace would read `--template Allocations` as the tool's own file (case-insensitively).
+(cd "$(dirname "$tool")" && "$tool" --top 1 -- "$work/churn" 3000 > /dev/null 2> "$work/err")
+rc=$?
+[[ $rc == 0 ]] || { echo "the tool's stderr:"; cat "$work/err"; }
+check "run from the directory holding allocations: exit status" "$rc" 0
+# A program that ends before Instruments has attached (it injects after the launch) is told apart from a prompt.
+"$tool" -- "$work/churn" 0 > /dev/null 2> "$work/err"
+check "a program that ends at once: exit 1" "$?" 1
+check "  saying it ended first" "$(grep -c 'ended before Instruments could attach' "$work/err")" 1
 
 "$tool" --history --top 3 -- "$work/churn" 0 > /dev/null 2>&1 # makes churn-debuggable for the bystander
 "$work/churn-debuggable" 0 60 &

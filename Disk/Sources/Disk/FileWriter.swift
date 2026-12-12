@@ -125,14 +125,21 @@ struct WriterCore: ~Copyable {
     }
 
     /// Scratch whose path buffer is ``pathCapacity`` bytes at `path`, in `storage` (which the core keeps alive).
-    init(_ destination: Destination, stagingCapacity: Int, path: UnsafeMutableRawPointer, in storage: RawStorage) {
+    /// Its prepared files (``PreparedFiles``) up to `preparedFiles` files and `preparedBytes` bytes (a writer's
+    /// settings; a lane's core and `FileWriter`'s prepare none).
+    init(
+        _ destination: Destination, stagingCapacity: Int, path: UnsafeMutableRawPointer, in storage: RawStorage,
+        preparedFiles: Int = 1, preparedBytes: Int = 0
+    ) {
         self.destination = destination
         pathStorage = storage
         // Unsafe: stores the caller's pointer. Safe: `pathCapacity` bytes within `storage` (the caller's contract),
         // which `pathStorage`, set above, keeps allocated as long as the core.
         unsafe self.path = path
         self.stagingCapacity = stagingCapacity
-        prepared = PreparedFiles(largestFile: Self.largestPreparedFile(stagingCapacity: stagingCapacity))
+        prepared = PreparedFiles(
+            largestFile: Self.largestPreparedFile(stagingCapacity: stagingCapacity), fileLimit: preparedFiles, byteLimit: preparedBytes
+        )
     }
 
     /// The largest file prepared to be made with others: one that always ends in one whole write (gathered, at most, in

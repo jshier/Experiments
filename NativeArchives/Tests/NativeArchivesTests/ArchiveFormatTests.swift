@@ -1,4 +1,5 @@
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeArchives
 import System

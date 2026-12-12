@@ -3,6 +3,7 @@ import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import System
@@ -373,6 +374,11 @@ import Testing
 
 /// Mappings on a volume where a truncated mapping faults (an exFAT disk image: `hdiutil`, about 2 s).
 @Suite(.bulk, .diskLifetimes) struct MappingBulkTests {
+    /// ``FilesTests/mapsACopyOfAFileCutShortMeanwhile()`` with the cut delayed, to catch the copy at other points.
+    @Test func mapsACopyOfAFileCutShortAfterADelay() throws {
+        try FilesTests.mapCopiesCutShort(delays: [200, 1_000, 4_000])
+    }
+
     /// On exFAT, `.automatic` maps a private copy: the file truncated under it, every page still reads its bytes (the
     /// file itself mapped would raise `SIGBUS` on 675 of 676 pages past the new end: RESULTS.md, 2026-11-23).
     @Test(.timeLimit(.minutes(1))) func mapsACopyWhereTruncationFaults() throws {
@@ -386,7 +392,7 @@ import Testing
         let file = volume.path("archive")
         try Data(bytes).write(to: file)
         let mapped = try MappedFile(path: FilePath(file.path), access: .sequential)
-        #expect(mapped.isCopy)
+        #expect(mapped.isPrivateCopy)
         #expect(truncate(file.path, 4_096) == 0)
         #expect(Array(mapped.buffer(0..<mapped.count)) == bytes)
     }
@@ -668,12 +674,18 @@ import Testing
 
     /// A file cut short while its private copy is made: the mapping took the size from before the copy, past the copy's
     /// end, and reading its last byte raised `SIGBUS` (the review's probe: with the cut 200 µs into a 64 MB copy). It
-    /// maps what the copy holds now. (A race: it caught the old code at one delay or another, not each time.)
+    /// maps what the copy holds now. (A race: it caught the old code at one delay or another, not each time; the cut
+    /// delayed 200 µs to 4 ms is in ``MappingBulkTests``, since the regular set runs without real-time delays.)
     @Test func mapsACopyOfAFileCutShortMeanwhile() throws {
+        try Self.mapCopiesCutShort(delays: [0])
+    }
+
+    /// Maps a private copy of a 64 MB file cut to 4 KiB by another thread after each of `delays` (microseconds).
+    static func mapCopiesCutShort(delays: [Int]) throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let path = directory.path("big").path(percentEncoded: false)
-        for delay in [0, 200, 1_000, 4_000] {
+        for delay in delays {
             FileManager.default.createFile(atPath: path, contents: Data(count: 64 << 20))
             let cut = DispatchSemaphore(value: 0)
             let thread = Thread {
@@ -701,7 +713,7 @@ import Testing
         let path = directory.filePath("file")
         let copy = try MappedFile(path: path, source: .copy)
         let direct = try MappedFile(path: path)
-        #expect(copy.isCopy && !direct.isCopy)
+        #expect(copy.isPrivateCopy && !direct.isPrivateCopy)
         #expect(truncate(path.string, 10) == 0)
         #expect(Array(copy.buffer(0..<copy.count)) == bytes)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path) == ["file"])

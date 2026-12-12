@@ -32,7 +32,8 @@ public enum AEAError: Error, Sendable, Equatable, CustomStringConvertible {
     /// A segment didn't decompress to its recorded size: the decoder's error (`BytesError/mismatch` for another size,
     /// `trailingData` for a stream that ended before its stored bytes did, `checksumMismatch` for a check inside the
     /// compressed data that fails, `unsupported` for valid data this reader can't decode: an xz filter other than
-    /// LZMA2).
+    /// LZMA2; `limitExceeded` for data needing more memory than the decoder allows, a dictionary or window over its
+    /// limit: the data may be valid).
     case decompressionFailed(segment: Int, BytesError)
     /// A `pbz` block (an `.aar`'s, a `.xip`'s content's, or one of a `pbz` stream inside an archive's segments) didn't
     /// decompress to its recorded size: the decoder's error, as for ``decompressionFailed(segment:_:)``.
@@ -68,9 +69,13 @@ public enum AEAError: Error, Sendable, Equatable, CustomStringConvertible {
             "segment \(segment) uses a feature of its compression this reader doesn't support"
         case let .blockDecompressionFailed(block, .unsupported):
             "block \(block) uses a feature of its compression this reader doesn't support"
+        // A decoder's limit (a dictionary or window larger than allowed): the data may be valid.
+        case let .decompressionFailed(segment, .limitExceeded): "segment \(segment) needs more memory to decompress than allowed"
+        case let .blockDecompressionFailed(block, .limitExceeded): "block \(block) needs more memory to decompress than allowed"
         case let .decompressionFailed(segment, why): "segment \(segment) failed to decompress: \(why)"
         case let .blockDecompressionFailed(block, why): "block \(block) failed to decompress: \(why)"
         case .streamDecompressionFailed(_, .unsupported): "the compressed stream uses a feature this reader doesn't support"
+        case .streamDecompressionFailed(_, .limitExceeded): "the compressed stream needs more memory to decompress than allowed"
         case let .streamDecompressionFailed(_, why): "the compressed stream failed to decompress: \(why)"
         case let .unsupportedCompression(byte): "unsupported segment compression '\(Unicode.Scalar(byte))'"
         // (The reason names the format: an Apple Archive's, a tar's, or a cpio's.)

@@ -5,6 +5,7 @@ import Bytes
 import BytesTesting
 import BytesTestSupport
 import Darwin
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA

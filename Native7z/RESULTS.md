@@ -13,7 +13,7 @@ output are what this record stands on; the times are to be taken again on an idl
 | Part | Files | Notes |
 |---|---|---|
 | Container | `HeaderParser.swift`, `Database.swift`, `SevenZipArchive.swift` | Signature header (its CRC), the next header (its CRC), plain or encoded (any coder chain, encrypted with 7zAES too); archive properties skipped; streams info (pack, unpack: folders, coders, bindings, packed inputs; substreams: counts, sizes, CRCs); files info (empty streams, empty files, anti items, UTF-16LE names, three times, attributes with the Unix extension, `kDummy` and unknown properties skipped) |
-| Coders | `CodecStreams.swift`, `PPMd.swift`, `Filters.swift`, `BCJ2.swift`, `AES.swift`, `Streams.swift`, `FolderDecoder.swift` | Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2 (BytesCompression's decoders), PPMd (variant H with 7-Zip's range coder, ported from `Ppmd7.c`/`Ppmd7Dec.c`), BCJ (x86), BCJ2, ARM, ARMT, ARM64, PPC, SPARC, IA64, RISCV, Delta, Swap2, Swap4, 7zAES (SHA-256 key derivation, AES-256-CBC with ARM's `aesd`/`aesimc`) |
+| Coders | `CodecStreams.swift`, `PPMd.swift`, `Filters.swift`, `BCJ2.swift`, `AES.swift`, `Streams.swift`, `FolderDecoder.swift` | Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2 (BytesCompression's decoders), PPMd (variant H with 7-Zip's range coder, ported from `Ppmd7.c`/`Ppmd7Dec.c`), BCJ (x86), BCJ2, ARM, ARMT, ARM64, PPC, SPARC, IA64, RISCV, Delta, Swap2, Swap4, 7zAES (SHA-256 key derivation, AES-256-CBC by BytesCrypto's `AES.CBCDecryptor`) |
 | Extraction | `Extraction.swift`, `ContentSource.swift`, `Segments.swift`, `Verification.swift` | Disk's `Extraction.run`: small single-file folders decoded by the writers; solid folders and large files' folders by folder workers, each folder (and each LZMA2 block) in parallel, into chunks the writers write as they arrive; stored (Copy) folders written from the mapping |
 
 Refused, each with an error naming it: multi-volume archives (`.7z.001`: `multiVolumeUnsupported`), coders 7-Zip itself
@@ -48,7 +48,6 @@ and filter, solid, non-solid, and `-ms=e`, headers plain, compressed, and encryp
 | `ExtractionTests` | Every fixture against 7-Zip's tree; few writers and decoders with a pool of two chunks; segments reserving in order (64 KiB chunks, a segment per LZMA2 block, pools of 2–8 chunks); no password and a wrong one (every entry a password failure); a damaged stored file (its CRC fails, it's removed, the rest extracted; stopping at it throws); cancellation at 0, 2, and 10 ms; anti items skipped; every fixture verified |
 | `HostileTests` | Headers made by hand: a valid one; coder loops (left unreachable: refused); bindings to inputs and coders that don't exist; 2^30 folders and files, a 1 TiB pack stream, a 2^62 Copy folder, a 2^50 LZMA folder, 65 coders, a million inputs, an unknown method (named) |
 | `DamageTests` | Every 300th cut of five small archives fails to open; every byte of them flipped: it fails to open, or verifying finds the damage, or every entry reads the same (padding) |
-| `AESTests` | FIPS 197's vectors (128-, 192-, 256-bit keys), hardware and portable; CBC over 1–40 blocks against BytesCrypto's encryption |
 | `Native7zBulkTests` (`.bulk`) | A 4.5 GiB file (`7zz a -si`): extracted, its SHA-256 checked, verified; 3,000 small files solid and not; every writer count 1–10 × decoder counts with pools of 2–16 chunks; every cut of the small archives; data damaged at 64 places in six archives, all caught |
 
 Release: 31 tests in 7 s (bulk: 18 s more, 4.5 GiB written). Debug: the PPMd and bzip2 fixtures (tens of seconds each
@@ -114,7 +113,7 @@ ordered with `a`) is in LESSONS.md, "7z extraction".
 | Verify-ppmd | 4.58 G | 19 | 7zz: 3.64 G |
 | Verify-bzip2 | 286 M | 16 | 7zz: 428 M |
 | Verify-deflate | 16 M | 18 | 7zz: 87 M |
-| Verify-aes | 166 M | 22 | LZMA2 and AES-256-CBC, the key derived once (7zz: 166 M) |
+| Verify-aes | 166 M | 22 | LZMA2 and AES-256-CBC, the key derived once (7zz: 166 M; 162 M on BytesCrypto's CBC, 2026-12-10) |
 | Verify-filter-bcj2 | 35 M | 35 | 7zz: 49 M |
 | Verify-filter-bcj / arm64 / delta4 | 33 / 24 / 38 M | 20–21 | |
 
@@ -206,16 +205,205 @@ Opening no longer allocates per entry (a name's array was the one per file). The
 +0.6% in instructions and up to +5 mallocs, except the SDK-shaped row's +1.9% (not traced: its extraction is mostly
 Disk's and the codecs', which changed in the same plan). Times weren't compared across runs.
 
+## 7zAES on BytesCrypto's `AES.CBCDecryptor` (2026-12-10, M3 Ultra, Swift 6.4.4; baselines `n7z-before` → `n7z-after`)
+
+`AESDecryptor` (its key schedule, the table-based portable inverse cipher, the CBC loop) and the `CNative7z` target
+are gone: `AESStream` keeps an `AES.CBCDecryptor` (its chain carried between reads, `reset(iv:)` on a restart) and
+decrypts the last partial block into a 16-byte `pending` through the same decryptor. The portable path is now
+BytesCrypto's bitsliced inverse cipher, constant-time (`Tools/calls --loads` found 16 table-indexed loads in the old
+`decryptPortably` and 8 in its key schedule).
+
+| Row | Before | After |
+|---|---:|---:|
+| AES-256-CBC 1 MB (a probe, both in one run) | 5.02 M instr, 336 µs | 1.97 M instr, 71 µs |
+| Verify-aes | 166.3 M instr | 161.7 M instr (−2.8%) |
+
+The old loop read `keys[round]` from a stored `InlineArray` with the loop's variable (copied per access, LESSONS.md
+2026-11-29). Verify-aes's times (12.8 and 13.2 ms) were taken on a loaded machine: not compared. Tests: 50 in 9 suites
+pass, debug and release (the `AESTests` suite moved to BytesCrypto's `AESDecryptionTests`).
+
+## Shared primitives, a decoder budget, raw LZMA2 (2026-12-10, M3 Ultra, macOS 27.2.1, Swift 6.4.4; baselines `c2-before` → `c2-after`)
+
+`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase C2. Native7z's own copies gave way to the shared ones:
+`ChunkPool` → BytesAsync's `AsyncSegmentBufferPool`, the claim loops → `forEachClaimed`, planning beside the workers →
+`withBackgroundWork`, writer slots → Disk's `WriterLocal`, the driver → `Extraction.run(…mappingDisk:)` with
+`ExpectedWork` and `EntryError.flattened`, the header primitives' do/catch → `rethrowing(as:)`, the number reader →
+`SevenZipNumber: IntegerEncoding` (the tests' builders write with `append(_:as: .sevenZip)`), FILETIME →
+`Timestamp(windowsFileTime:)`. LZMA2 is decoded raw (`.lzma2(dictionarySize:sizeHint:)`), with no synthesized xz header.
+New: `decoderMemory` (1 GiB), the decoders' windows and models estimated from the header (`FolderDecoder.memory`): the
+folder workers take an `AsyncOrderedByteBudget` share per segment in segment order (after the pool's reservation,
+in the same order); writers and verification take an arrival-order share for models over 20 MiB. `verify` throws
+`cancelled` instead of returning partial results. Options embed Disk's `ExtractionSettings` as `disk` (defaults
+unchanged; `collectsTimings` is now honoured).
+
+| Row | Instructions | Mallocs |
+|---|---:|---:|
+| Open-1000files | 3.633 M → 3.635 M (+0.06%) | 45 → 45 |
+| Open-4000files | 13.83 M → 13.84 M (+0.06%) | 45 → 45 |
+| Verify-* (13 rows) | −0.33% to −0.00%; copy −1.33% | +1 each; copy +24, lzma2-nonsolid +24 |
+| Verify-large-lzma (new) | 7.46 G (613 ms: 192 MiB at 330 MB/s) | — |
+| Extract-solid-off-1000files | 1.203 G → 1.199 G (−0.36%) | 1,054 → 1,040 |
+| Extract-solid-off-4000files | 4.658 G → 4.674 G (+0.34%) | 1,600 → 1,600 |
+| Extract-solid-on-1000files | 1.104 G → 1.102 G (−0.19%) | 859 → 816 |
+| Extract-solid-on-4000files | 4.235 G → 4.226 G (−0.20%) | 1,427 → 1,381 |
+| Extract-sdk-shaped | 10.30 G → 9.73 G (−5.6%) | 2,926 → 2,843 |
+
+Minimums of each row. Raw LZMA2 saved little here (Verify-lzma2 −0.03%, -blocks −0.01%, -nonsolid −0.07%: one header
+and CRC per folder). The Verify rows' extra mallocs are one per call (the budget) and one per worker (24 on this
+machine for archives of many folders); not traced: `forEachClaimed`'s body is a nested async call where the old loop was
+inline, likely a second task-allocator slab per child task. Times weren't compared (load averages 9–17).
+
+A first after-run measured Extract +0.8% to +3.6% instructions: `MappedFile.ReadAhead` in `StreamInput.consume`
+(`madvise` per window), and every -mx5 LZMA2 segment's 20 MiB window freed and faulted in again (the kept-memory limit
+was 16 MiB, below a 16 MiB dictionary's window; the review found it). Both gone in the table above.
+
+Read-ahead, measured cold before deciding (plan: adopt only at ≥5% on a cold `-t`): `native7z-large` (new,
+`Benchmarks/Fixtures/make-large.sh`: 192 MiB of rar-corpora's VTK mesh from its 256th MiB, one LZMA folder from `7zz a
+-m0=LZMA:d=32m -mmt=1`, 16.1 MB packed), verified from a fresh APFS clone (`COPYFILE_CLONE`: a new vnode, nothing
+cached) then again warm, 8 interleaved rounds per build, load 9–12:
+
+| Build | Cold median (min) | Warm median (min) |
+|---|---:|---:|
+| With read-ahead | 0.604 s (0.599) | 0.597 s (0.581) |
+| Without | 0.622 s (0.598) | 0.595 s (0.579) |
+
+−2.8% cold by median and nothing by minimum: the packed stream arrives far faster than LZMA decodes it (16 MB at about
+26 MB/s consumed). Not adopted; `StreamInput` is unchanged.
+
+The malloc thresholds (`Thresholds/`, 258–872) fail before and after alike (c2-before: 859–2,926): they were recorded
+with fewer cores (the counts scale with the workers). Not re-recorded here.
+
+Review (an adversarial read-only agent with probes: 216 random-time cancellations, 300 runs with a flipped byte in
+block segments, verification cancelled at 10 delays, every one ending without a hang or a clean partial result):
+fixed the kept-memory limit (16 MiB + `lzmaRoom`, so -mx5 windows stay), the folder workers' release order (memory
+freed before its share goes back), the writers' budget closed when planning fails (a waiting writer gives up), and
+verification's share for folders with no entries (none taken); documented that models up to 20 MiB stay with their
+decoders outside the budget. Tests: 54 in 9 suites (new: `decoderMemoryIsBounded` ×3, `verificationThrowsWhenCancelled`
+×3, `diskSettingsReachTheExtraction`, `aLimitIsNotCorruption`; `numbersAtEveryWidth` now round-trips through the
+parser against the old writer); the cancellation check broken once failed all three of its cases.
+
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (the section above, with Bytes', Disk's, and BytesCompression's
+changes): the full suite in a worktree at 26c0059 and in a frozen copy of the working tree, one after the other.
+Judged by instructions and mallocs only (Spotlight and another agent's tests were running).
+
+| Row (p50s, `Tools/bench-table`) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| Extract-sdk-shaped | 10 G | 10 G | 0% | 2,925 | 2,865 |
+| Extract-solid-off-1000files | 1.189 G | 1.19 G | +0.1% | 1,061 | 1,067 |
+| Extract-solid-off-4000files | 4.626 G | 4.618 G | -0.2% | 1,622 | 1,631 |
+| Extract-solid-on-1000files | 1.087 G | 1.071 G | -1.5% | 861 | 817 |
+| Extract-solid-on-4000files | 4.198 G | 4.194 G | -0.1% | 1,430 | 1,386 |
+| Open-1000files | 3.629 M | 3.631 M | +0.1% | 45 | 45 |
+| Open-4000files | 14 M | 14 M | 0% | 45 | 45 |
+| Verify-aes | 166 M | 162 M | -2.4% | 22 | 23 |
+| Verify-bzip2 | 285 M | 285 M | 0% | 16 | 17 |
+| Verify-copy | 3.146 M | 2.879 M | -8.5% | 151 | 172 |
+| Verify-deflate | 16 M | 16 M | 0% | 18 | 19 |
+| Verify-deflate64 | 16 M | 16 M | 0% | 18 | 19 |
+| Verify-filter-arm64 | 24 M | 24 M | 0% | 20 | 21 |
+| Verify-filter-bcj | 33 M | 33 M | 0% | 20 | 21 |
+| Verify-filter-bcj2 | 34 M | 34 M | 0% | 36 | 37 |
+| Verify-filter-delta4 | 38 M | 38 M | 0% | 21 | 22 |
+| Verify-large-lzma | - | 7.465 G |  | - | - |
+| Verify-lzma | 403 M | 403 M | 0% | 17 | 18 |
+| Verify-lzma2 | 159 M | 159 M | 0% | 17 | 18 |
+| Verify-lzma2-blocks | 452 M | 452 M | 0% | 13 | 14 |
+| Verify-lzma2-nonsolid | 152 M | 151 M | -0.7% | 162 | 186 |
+| Verify-ppmd | 4.576 G | 4.576 G | 0% | 19 | 20 |
+
+No instruction count rose more than 0.3% (minimums); AES −2.8% and the copy coder −8.2% (minimums). Verification gained
+one malloc per worker, as expected from `forEachClaimed`: +1 for the one-folder archives, and +15 to +24 (minimums 148
+→ 163 and 162 → 186) for `copy` and `lzma2-nonsolid`, whose 22 folders start 22 workers (`DiskDefaults.writers`, 24
+here). The extractions' mallocs are flat or down (solid-on −44 to −45, sdk-shaped −71 at the minimum).
+
+**Thresholds re-taken for this machine** (they were recorded with fewer cores and failed here before this change set,
+2026-12-10 above): `thresholds update sweep-after`, `mallocCountTotal` kept. solid-on 258 → 821 (1,000 files) and 264
+→ 1,388 (4,000), solid-off 290 → 1,080 and 291 → 1,645, sdk-shaped 872 → 2,922. The counts follow Disk's writers (24
+by default here: the performance cores), so these are for an **M3 Ultra (24 performance cores, 32 in all)**; another
+Mac needs its own `thresholds update`. sdk-shaped's p90 read 2,890, 2,913, 2,951, and 2,955 in four runs of the after
+tree: 2,922 is their middle (the update's single run gave 2,890). **The tolerances (±8, ±32) are narrower than this
+machine's spread** (the 1,000-file rows' samples span about 40 in one run; sdk-shaped's p90 65 across runs), so
+`thresholds check` fails now and then on one row: of two checks after the update, the first failed sdk-shaped (2,955
+against 2,890 ± 32, before it was centered) and the second `Extract-solid-off-1000files` (1,069 against 1,080 ± 8, an
+improvement). So the tolerances are now ±32 for the file rows and ±64 for sdk-shaped, wider than the spread and far
+below a malloc per entry (1,000–6,649). (Both trees' rows grow by about 570 from 1,000 to 4,000 files: not from this change set, not attributed here.)
+
+## Malloc/syscall round, phase B (2026-12-11, baselines `b-before` → `b-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+On top of phase A (Bytes' lazy `WaiterQueue` and lazy `forEachClaimed` state, one-malloc `RawStorage`, Disk's
+allocation-free lanes; `b-before` already has them: sdk-shaped 2,865 → 1,414 against `sweep-after`):
+
+- Verification sizes its workers by the work: at most the folders with data and one per MiB they decode to (each
+  worker makes its coders and a 1 MiB buffer); the folders' entries in one flat index (`FolderEntries`: starts and
+  entries, two arrays) instead of an array per folder; the decoder budget made only when a folder's model needs it;
+  failures concatenated and sorted only with several workers.
+- Extraction: reserved links keep their entry, not a copy of their path (made again only for an event or a failure);
+  `record.links` reserved; `settings.expectedWork` set, and the writers clamped as Disk clamps them (one per entry and
+  per MiB) before the source's per-writer slots are made.
+- `FolderTable`: the links' targets in one zeroed `RawStorage` arena instead of an array per link, copied by the
+  publishing worker before it takes the lock (while it still owns the chunk's buffer; each byte is one chunk's), and
+  only for the links overlapping the chunk (a binary search), where every link was scanned per chunk under the lock.
+  `fillLinks` finds a link by binary search (was `firstIndex`, quadratic in a folder's links). `publish`'s
+  `removeAll(where:)` needed no change: phase A made one match allocation-free.
+- LZMA/LZMA2 decoders start with `Decompressor(minimumWindowSize:)` at the largest LZMA output among folders a writer
+  decodes whole, capped at `ExtractionLayout.decodedLimit` (8 MiB; a review found a hostile inner coder could claim
+  any size, and the window isn't charged to `decoderMemory`).
+- Benchmarks: the extraction targets' names (UUID, path) made before `startMeasurement()`; sdk-shaped's `maxDuration`
+  10 → 5 s.
+
+| Row (p50) | Mallocs before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| Extract-sdk-shaped | 1,414 | 1,092 | 9.471 G | 9.672 G |
+| Extract-solid-off-1000files | 820 | 779 | 1.204 G | 1.199 G |
+| Extract-solid-off-4000files | 822 | 782 | 4.752 G | 4.685 G |
+| Extract-solid-on-1000files | 613 | 599 | 1.096 G | 1.099 G |
+| Extract-solid-on-4000files | 620 | 605 | 4.289 G | 4.257 G |
+| Open-1000files / 4000files | 45 / 45 | 45 / 45 | 3.639 M / 14 M | same |
+| Verify-copy | 113 | 36 | 2.726 M | 2.466 M |
+| Verify-lzma2-nonsolid | 129 | 56 | 151 M | 151 M |
+| Verify-aes, bzip2, deflate(64), lzma, lzma2, ppmd | 15–20 | 11–16 (−4 each) | | ±0% |
+| Verify-filter-arm64, bcj, bcj2, delta4 | 17–31 | 16–30 (−1 each) | | ±0% |
+| Verify-lzma2-blocks | 12 | 12 | 452 M | 452 M |
+
+Syscalls (process totals) didn't move beyond their run-to-run spread: solid-on-1000 read 4,543 before, 5,387 after,
+and 5,331 in `sweep-after`; sdk-shaped 34 K both. sdk-shaped's +2.1% instructions is within its row's spread across
+runs (file-system work); judge it in the quiet-machine timing. The verify rows' fewer workers need a quiet timing too
+(Verify-copy and lzma2-nonsolid: 22 workers → 1 + their MiB, about 6, for 5 MB).
+
 ## Open
 
 - Times on an idle machine, and Archive Utility on the same archives.
 - The SDK-shaped row's 10 K mallocs (about 1.6 per item, where the small-file rows have none per entry): attribute them.
-- A raw LZMA2 format in BytesCompression (`DecompressionFormat.lzma2(dictionarySize:)`): the xz framing costs two CRCs
-  and a header parse per folder (A without solid mode: 19,443 of them, part of its +8% instructions), and whole-buffer
-  decoding of blocks straight into chunks would save the window's copy.
+- Whole-buffer decoding of LZMA2 blocks straight into chunks would save the window's copy (raw LZMA2 is in, 2026-12-10).
+- Malloc thresholds per machine, or scaled by the workers (the extraction rows' values are an M3 Ultra's, with 24
+  writers; 2026-12-11 sweep).
 - PPMd at 1.26x 7-Zip's instructions; raw LZMA's streaming decoder at 1.3x on random bytes (BytesCompression's).
 - x86's BCJ scan: a vector search for E8/E9.
 - Large files are written through Disk's streamed writes, not `beginLargeFile` pieces: a piece source has no way to
   fail its file after the last piece (the CRC), which a whole-file job's `write` has.
 - The pool's reservation order has no test that fails without it (the race needs a preemption between a worker's claim
   and its reservation).
+
+## Malloc/syscall round total (2026-12-11; `sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+Phase B above plus Disk's allocation-free lane jobs and writer clamp, BytesCompression's LZMA window floor, Bytes'
+`RawStorage` and waiter queues.
+
+| Row | sweep-after mallocs | round-after mallocs |
+|---|---:|---:|
+| Extract-sdk-shaped | 2,865 | 1,088 |
+| Extract-solid-off-1000files / 4000files | 1,067 / 1,631 | 779 / 782 |
+| Extract-solid-on-1000files / 4000files | 817 / 1,386 | 599 / 605 |
+| Verify-copy | 172 | 41 |
+| Verify-lzma2-nonsolid | 186 | 56 |
+| Verify-lzma, lzma2, deflate, bzip2, ppmd | 17–20 | 11–13 |
+| Verify-filter-arm64 / bcj / bcj2 / delta4 | 21 / 21 / 37 / 22 | 16 / 16 / 30 / 17 |
+| Open-1000files / 4000files | 45 | 45 |
+
+Thresholds re-taken (tolerances ±32/±64 kept): sdk-shaped 2,922 → 1,102, solid-off 1,080/1,645 → 781/784, solid-on
+821/1,388 → 601/609. Syscalls moved within their run-to-run spread (sdk-shaped 32 K → 34 K; this row varied ~18%
+between runs). One real-time delay remains in the tests (`DuplicateTests.swift:89`, 60 ms in `beforeWrite`): a gate on
+Disk's `onJobWait` deadlocks where the planner drops or refuses the later duplicate with no event; it needs Disk to
+report each planning decision. Fast tests 54 pass, bulk 7.

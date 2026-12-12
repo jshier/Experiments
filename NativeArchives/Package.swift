@@ -15,15 +15,17 @@ let testSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
 ]
 
-// One archive layer over the format packages (Writeups/Archives-Plan-2026-11-27.md): what nunarchive, nunzip, and the
-// Nunarchiver app share.
+// One archive layer over the format packages (Writeups/Archives-Plan-2026-11-27.md): what unwrap, nunzip, and the
+// Unwrap app share.
 let package = Package(
     name: "NativeArchives",
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeArchives", targets: ["NativeArchives"]),
+        // `unwrap`'s command, for the Unwrap app's embedded copy (its own Xcode target, an `@main` type calling it).
+        .library(name: "UnwrapCommand", targets: ["UnwrapCommand"]),
         // ArchiveCommandLine is the two tools' own (`package`): no product.
-        .executable(name: "nunarchive", targets: ["nunarchive"]),
+        .executable(name: "unwrap", targets: ["unwrap"]),
         .executable(name: "nunzip", targets: ["nunzip"]),
     ],
     dependencies: [
@@ -61,8 +63,8 @@ let package = Package(
             ],
             swiftSettings: strictSettings
         ),
-        .executableTarget(
-            name: "nunarchive",
+        .target(
+            name: "UnwrapCommand",
             dependencies: [
                 "NativeArchives", "ArchiveCommandLine",
                 .product(name: "Bytes", package: "Bytes"),
@@ -71,6 +73,11 @@ let package = Package(
                 .product(name: "NativeAEA", package: "NativeAEA"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
+            swiftSettings: strictSettings
+        ),
+        .executableTarget(
+            name: "unwrap",
+            dependencies: ["UnwrapCommand"],
             swiftSettings: strictSettings
         ),
         .executableTarget(
@@ -90,6 +97,7 @@ let package = Package(
                 "NativeArchives", "ArchiveCommandLine",
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "DiskTestSupport", package: "Disk"),
+                .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
                 .product(name: "NativeZip", package: "NativeZipArchive"),
                 .product(name: "Bytes", package: "Bytes"),

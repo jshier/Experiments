@@ -1,6 +1,7 @@
 import Bytes
 import BytesTestSupport
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import Native7z
@@ -76,14 +77,14 @@ enum Duplicates {
     /// the blocker) of the earlier and later colliding files.
     static func options(_ policy: DuplicatePolicy, _ ordering: Ordering, colliding: (Int, Int) = (0, 1)) -> SevenZipExtractionOptions {
         var options = SevenZipExtractionOptions()
-        options.duplicates = policy
-        options.stopsOnFirstFailure = false
+        options.disk.duplicates = policy
+        options.disk.stopsOnFirstFailure = false
         let held = switch ordering {
         case .earlierDelayed: colliding.0 + 1
         case .laterDelayed: colliding.1 + 1
         case .bothQueued: 0
         }
-        options.maxConcurrency = ordering == .bothQueued ? 1 : 4
+        options.disk.writers = ordering == .bothQueued ? 1 : 4
         options.beforeWrite = { entry in
             if entry == held { try? await Task.sleep(for: .milliseconds(60)) }
         }
@@ -234,7 +235,7 @@ enum Duplicates {
         )
         let archive = try Crafted.open(Crafted.archive([folder], [.file("blocker.txt"), .link("l")]), named: "bad-link.7z", in: directory)
         var options = SevenZipExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let (summary, root) = try await Fixtures.extract(archive, into: directory, options: options)
         #expect(summary.failures.count == 1, "\(summary.failures)")
         if case .crcMismatch = summary.failures.first?.error {} else { Issue.record("\(summary.failures)") }
@@ -252,7 +253,7 @@ enum Duplicates {
         )
         var options = Duplicates.options(policy, .earlierDelayed)
         let progress = ExtractionProgress()
-        options.progress = progress
+        options.disk.progress = progress
         _ = try await Fixtures.extract(archive, into: directory, options: options)
         #expect(progress.entries == progress.expectedEntries && progress.bytes == progress.expectedBytes, "\(progress.read())")
         #expect(progress.expectedEntries == 8)
@@ -264,7 +265,7 @@ enum Duplicates {
         defer { directory.remove() }
         let archive = try Duplicates.archive([.file("x", "first"), .file("X", "second"), .file("y", "after")], layout: .stored, in: directory)
         var options = SevenZipExtractionOptions()
-        options.duplicates = .fail
+        options.disk.duplicates = .fail
         await #expect(throws: SevenZipError.disk(.exists("X"))) { _ = try await Fixtures.extract(archive, into: directory, options: options) }
         let listing = try Duplicates.listing(directory.path("out"))
         #expect(Duplicates.text(Duplicates.item("x", in: listing)) == "first" && Duplicates.text(Duplicates.item("y", in: listing)) == "after")

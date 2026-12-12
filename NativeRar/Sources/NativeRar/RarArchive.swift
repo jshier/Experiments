@@ -40,6 +40,19 @@ public struct RarArchive: Sendable {
         }
     }
 
+    /// The volume set a file's name says it belongs to, without opening it, as unrar names volumes: new numbering's
+    /// `name.partN.rar` (`backup.part03.rar`: first volume `backup.part01.rar`, set `backup`), old numbering's
+    /// `name.rar` and `name.r00` … `name.z99` (`backup.r07`: first volume `backup.rar`). A plain `name.rar` is its own
+    /// first volume. Volumes of one set give the same first volume: use it to recognize them.
+    ///
+    /// - Parameter fileName: A file's name (its last path component).
+    /// - Returns: The set's first volume's name and the set's name, or `nil` if the name isn't a RAR volume's.
+    public static func volumeSet(ofFileNamed fileName: String) -> RarVolumeSetName? {
+        guard let set = VolumeNames.set(of: Array(fileName.utf8)) else { return nil }
+        let name = String(decoding: set.name, as: UTF8.self)
+        return RarVolumeSetName(firstVolume: String(decoding: set.first, as: UTF8.self), name: name, isNewNumbering: set.isNew)
+    }
+
     /// Opens the archive at `path`: maps it and every other volume of its set, and reads their headers.
     ///
     /// - Parameters:
@@ -63,7 +76,7 @@ public struct RarArchive: Sendable {
     public var entries: RarEntries { RarEntries(catalog: storage.catalog) }
 
     /// The volumes' paths, the first first (one for an archive that isn't a volume set).
-    public var volumePaths: [FilePath] { storage.volumePaths }
+    public var volumePaths: [FilePath] { storage.volumes.map(\.path) }
 
     /// Whether the main header says the archive is solid (files compressed as one stream; each file says it too).
     public var isSolid: Bool { storage.isSolid }
@@ -93,10 +106,11 @@ public struct RarArchive: Sendable {
         // unrar's `MAXCMTSIZE`: a larger comment isn't read.
         guard let size = storage.catalog.size(comment), size <= 0x40000 else { return nil }
         let single = ArchiveStorage(single: comment, of: storage)
-        let bytes = try single.readEntry(0, limit: 0x40000)
+        // What the decoder writes past the size is checked but not shown: unrar reads a comment into a buffer of its size.
+        let bytes = try Array(single.readEntry(0, limit: 0x40000 + Overrun.maximumKept).prefix(Int(size)))
         // unrar shows it up to a Ctrl-Z, and as UTF-8.
         let end = bytes.firstIndex(of: 0x1A) ?? bytes.count
-        return String(decoding: bytes[..<RarNames.validUTF8Prefix(bytes.span.bytes.extracting(0..<end))], as: UTF8.self)
+        return String(decoding: bytes[..<bytes.span.bytes.extracting(0..<end).utf8ValidPrefixByteCount], as: UTF8.self)
     }
 
     /// The data of `entry` (a file's contents, or a file copy's: its source's), checked against its checksum.
@@ -104,8 +118,13 @@ public struct RarArchive: Sendable {
     /// Decodes the entry's solid stream from its start up to the entry: in a solid archive, every file before it too.
     /// For many entries, extraction decodes each stream once.
     ///
-    /// - Throws: As extraction does for the entry's data; ``RarError/unsupportedFeature(_:)`` for a file over 4 GiB.
-    public func contents(of entry: RarEntry) throws(RarError) -> [UInt8] {
+    /// - Parameters:
+    ///   - entry: The entry.
+    ///   - maximumDictionarySize: The largest dictionary its stream may need (as
+    ///     ``RarExtractionOptions/maximumDictionarySize``, 4 GiB by default).
+    /// - Throws: As extraction does for the entry's data (``RarError/dictionaryTooLarge(_:_:)`` past
+    ///   `maximumDictionarySize`); ``RarError/unsupportedFeature(_:)`` for a file over 4 GiB.
+    public func contents(of entry: RarEntry, maximumDictionarySize: UInt64 = 4 << 30) throws(RarError) -> [UInt8] {
         guard entry.index < storage.catalog.count else { return [] }
         var index = entry.index
         if entry.kind == .fileCopy {
@@ -114,14 +133,19 @@ public struct RarArchive: Sendable {
             index = source
         }
         guard storage.catalog.kind(index) == .file else { return [] }
-        return try storage.readEntry(index, limit: 1 << 32)
+        return try storage.readEntry(index, limit: 1 << 32, maximumDictionarySize: maximumDictionarySize)
     }
 }
 
 /// What every copy of an archive shares: the volumes' mappings, the catalog, and the password.
 final class ArchiveStorage: Sendable {
-    let volumes: [MappedFile]
-    let volumePaths: [FilePath]
+    /// A volume's mapping and its path (one array for both: one allocation).
+    struct Volume: Sendable {
+        let file: MappedFile
+        let path: FilePath
+    }
+
+    let volumes: [Volume]
     let catalog: Catalog
     let password: String?
     let isSolid: Bool
@@ -131,8 +155,7 @@ final class ArchiveStorage: Sendable {
     let streamStarts: [Int]
 
     init(volumes: [OpenedVolume], password: String?) throws(RarError) {
-        self.volumes = volumes.map(\.file)
-        volumePaths = volumes.map(\.path)
+        self.volumes = volumes.map { Volume(file: $0.file, path: $0.path) }
         catalog = try Catalog(volumes)
         self.password = password
         isSolid = volumes[0].headers.main.isSolid
@@ -231,15 +254,19 @@ final class ArchiveStorage: Sendable {
     /// Calls `body` with bytes of volume `volume`'s mapping.
     @inline(__always)
     func withBytes<R, E: Error>(volume: Int, _ range: Range<Int>, _ body: (RawSpan) throws(E) -> R) throws(E) -> R {
-        // Unsafe: the mapping's bytes in `range`. Safe: every piece's range was checked against its volume's size when
-        // its header was read, and `self` keeps the mapping alive past the call (the span doesn't escape it).
-        let span = unsafe RawSpan(_unsafeBytes: volumes[volume].buffer(range))
-        return try body(span)
+        // The span borrows the mapping (`file`, kept alive by `self` too); every piece's range was checked against its
+        // volume's size when its header was read.
+        let file = volumes[volume].file
+        return try body(file.bytes.extracting(range))
     }
 
-    /// Asks for volume `volume`'s bytes in `range` to be read in ahead of use (Disk's `MappedFile.willNeed`).
-    func willNeed(volume: Int, _ range: Range<Int>) {
-        volumes[volume].willNeed(range)
+    /// Whether piece `index`'s packed bytes match the checksum its volume recorded for them (`true` when none was:
+    /// the last part of a split file, whose data's own checksum covers it).
+    func pieceMatches(_ index: Int) -> Bool {
+        let piece = catalog.pieces[index]
+        guard piece.check >= 0 else { return true }
+        let check = catalog.checks[Int(piece.check)]
+        return withBytes(volume: Int(piece.volume), piece.range) { bytes in check.matches(bytes) }
     }
 
     /// Why `index`'s data can't be read before anything is decoded (encryption, an unsupported compression, a stream
@@ -260,16 +287,16 @@ final class ArchiveStorage: Sendable {
         let record = catalog.records[index]
         let name = named ? catalog.path(index) : ""
         if record.flags.contains(.encrypted) { return Decryption.unavailable(name, hasPassword: password != nil) }
-        if let unsupported = Catalog.dictionary(record).unsupported { return .unsupportedMethod(name, unsupported) }
+        if let unsupported = Catalog.dictionary(record).unsupported { return .unsupportedMethod(unsupported, name) }
         return nil
     }
 
     /// Entry `index`'s data whole (a file for `contents(of:)`, the comment), at most `limit` bytes: its stream decoded
-    /// from its start.
-    func readEntry(_ index: Int, limit: Int) throws(RarError) -> [UInt8] {
+    /// from its start, its dictionary at most `maximumDictionarySize`.
+    func readEntry(_ index: Int, limit: Int, maximumDictionarySize: UInt64 = 4 << 30) throws(RarError) -> [UInt8] {
         let path = catalog.path(index)
         if let error = failure(of: index) { throw error.named(path) }
-        var reader = DataReader(archive: self)
+        var reader = DataReader(archive: self, maximumDictionarySize: maximumDictionarySize)
         do throws(RarError) {
             let stream = streamStart(of: index)
             if isInStream(index), stream != index {
@@ -299,7 +326,14 @@ final class ArchiveStorage: Sendable {
                 guard bytes.count <= limit else { throw .unsupportedFeature("a file of more than \(limit) bytes read whole") }
                 if !more { break }
             }
-            try checksum.check()
+            try checksum.check(overrun: reader.overrun)
+            // What the decoder wrote past the size, which the checksum covers: unrar's `p` gives it too.
+            if reader.overrun.count > 0 {
+                guard bytes.count + reader.overrun.count <= limit else {
+                    throw .unsupportedFeature("a file of more than \(limit) bytes read whole")
+                }
+                bytes.append(contentsOf: reader.overrun.bytes)
+            }
             return bytes
         } catch {
             throw error.named(path)
@@ -309,7 +343,6 @@ final class ArchiveStorage: Sendable {
     /// `other` with another password.
     fileprivate init(sharing other: ArchiveStorage, password: String) {
         volumes = other.volumes
-        volumePaths = other.volumePaths
         catalog = other.catalog
         self.password = password
         isSolid = other.isSolid
@@ -320,7 +353,6 @@ final class ArchiveStorage: Sendable {
     /// A storage for one record of `other`'s volumes (the comment's data, read as a file).
     init(single record: EntryRecord, of other: ArchiveStorage) {
         volumes = other.volumes
-        volumePaths = other.volumePaths
         catalog = Catalog(single: record, of: other.catalog)
         password = other.password
         isSolid = false
@@ -334,5 +366,62 @@ extension ArchiveStorage {
     func with(password other: String?) -> ArchiveStorage {
         guard let other, other != password else { return self }
         return ArchiveStorage(sharing: self, password: other)
+    }
+}
+
+/// A volume set as a file's name shows it (``RarArchive/volumeSet(ofFileNamed:)``).
+public struct RarVolumeSetName: Sendable, Hashable {
+    /// The set's first volume's name: `backup.part01.rar`, `backup.rar`.
+    public let firstVolume: String
+    /// The set's name: its first volume's less the volume number and extension (`backup`).
+    public let name: String
+    /// Whether the name is new numbering's (`name.partN.rar`) rather than old's (`name.rar`, `name.r00`, …): sets of
+    /// both kinds can share a name.
+    public let isNewNumbering: Bool
+}
+
+/// The files of each decoding stream (a stored file or a link is a stream of its own), streams in the order of their
+/// first files: a counting sort over ``ArchiveStorage/streamStart(of:)``, a few allocations whatever the number of
+/// streams (not an array per stream: a multi-volume set of 6,714 one-file streams made 6,714 of them).
+struct StreamGroups {
+    /// Stream `k`'s files are `files[offsets[k]..<offsets[k + 1]]`.
+    private let offsets: [Int]
+    private let files: [Int]
+
+    var count: Int { offsets.count - 1 }
+
+    /// Stream `stream`'s files, in archive order.
+    func files(_ stream: Int) -> ArraySlice<Int> { files[offsets[stream]..<offsets[stream + 1]] }
+
+    init(_ archive: ArchiveStorage) {
+        let catalog = archive.catalog
+        // Each stream's number, at its first file.
+        var number = [Int32](repeating: -1, count: catalog.count)
+        var streams = 0, fileCount = 0
+        for index in 0..<catalog.count where catalog.kind(index) == .file {
+            fileCount += 1
+            if archive.streamStart(of: index) == index {
+                number[index] = Int32(truncatingIfNeeded: streams)
+                streams += 1
+            }
+        }
+        // Each stream's file count at `offsets[k + 1]`, then summed: where each stream's files start.
+        var offsets = [Int](repeating: 0, count: streams + 1)
+        for index in 0..<catalog.count where catalog.kind(index) == .file {
+            offsets[Int(number[archive.streamStart(of: index)]) + 1] += 1
+        }
+        for stream in 0..<streams {
+            offsets[stream + 1] += offsets[stream]
+        }
+        // Placed in archive order: `next[k]` is where stream `k`'s next file goes.
+        var files = [Int](repeating: 0, count: fileCount)
+        var next = offsets
+        for index in 0..<catalog.count where catalog.kind(index) == .file {
+            let stream = Int(number[archive.streamStart(of: index)])
+            files[next[stream]] = index
+            next[stream] += 1
+        }
+        self.offsets = offsets
+        self.files = files
     }
 }

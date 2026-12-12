@@ -47,7 +47,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     var deferred: [DeferredEntry] = []
     var fixes: [DirectoryFix] = []
     var report = ExtractionReport<Source.Failure>()
-    var phases: [ExtractionPhase: Double] = [:]
+    /// Room for every phase at once: one allocation, not one per growth (8 phases outgrew the default's 6).
+    var phases = [ExtractionPhase: Double](minimumCapacity: ExtractionPhase.allCases.count)
     /// The blob last appended to: its entry, kind, and where it ended in the arena.
     private var lastBlob: (entry: Int, isACL: Bool, end: Int) = (-1, false, -1)
     // The large file being planned.
@@ -140,7 +141,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         /// destination, but not one a later entry makes there (checked before the copies are made).
         var sourceUnplanned = false
 
-        var isCopy: Bool { copy >= 0 }
+        /// A file copy (``Planner/fileCopy(_:ofPath:metadata:tag:)``), not a hard link.
+        var isFileCopy: Bool { copy >= 0 }
     }
 
     struct SpecialRecord {
@@ -487,6 +489,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         if descriptor >= 0 {
             code = quarantine.apply(descriptor)
         } else if prefix.count + count < Int(PATH_MAX) {
+            // At most `PATH_MAX` (1,024) bytes with the NUL: on the stack (`withUnsafeTemporaryAllocation`'s limit).
             code = withUnsafeTemporaryAllocation(byteCount: prefix.count + count + 1, alignment: 1) { buffer -> Int32? in
                 // Unsafe: the prefix, the path's `count` bytes, and a NUL into the buffer, then the buffer as a C string. Safe:
                 // the buffer holds exactly those bytes (its size); the path buffer has `count` bytes; read only during
@@ -739,7 +742,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         case .directory: .directory
         case .file, .largeFile: .file
         case .symbolicLink: .symbolicLink
-        case .hardLink: hardLinks[Int(claim.index)].isCopy ? .file : .hardLink
+        case .hardLink: hardLinks[Int(claim.index)].isFileCopy ? .file : .hardLink
         case .special, .vacant, .dropped: .other
         }
         return PlannedItem(kind: kind, modification: claim.modification)
@@ -1221,7 +1224,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                 claims[targetClaim].flags |= Claim.linked
                 targetOffset = linkTarget(claim.start)
                 if claim.deferred >= 0 { targetIdentity = deferred[Int(claim.deferred)].identity }
-            case .hardLink where hardLinks[Int(claim.index)].isCopy:
+            case .hardLink where hardLinks[Int(claim.index)].isFileCopy:
                 // A link to a copy: the copy (made before the links).
                 targetOffset = claim.start
                 linkedCopy = Int(claim.index)
@@ -1306,7 +1309,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                 return (linkTarget(claim.start), false, claim.deferred >= 0 ? deferred[Int(claim.deferred)].identity : -1)
             case .hardLink:
                 let record = hardLinks[Int(claim.index)]
-                guard !record.isCopy, record.linkedCopy >= 0 else { return (record.target, record.toLink, record.targetIdentity) }
+                guard !record.isFileCopy, record.linkedCopy >= 0 else { return (record.target, record.toLink, record.targetIdentity) }
                 let copy = hardLinks[record.linkedCopy]
                 if !copy.struck { return (copy.target, copy.toLink, copy.targetIdentity) }
                 let count = setPath(stored: copy.path)
@@ -1508,6 +1511,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             }
             token = EntryToken(deferred: deferredIndex, path: hardLinked ? stored : -1, identity: identity)
         }
+        context.makeLargeFileTables()
         // `nil` only from a closed pool, and this one is never closed.
         guard let index = await context.freeLargeFiles.acquire() else { preconditionFailure("the large-file slots were closed") }
         let state = context.largeFiles.make(index)

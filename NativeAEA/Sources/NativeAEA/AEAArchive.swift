@@ -18,15 +18,12 @@ public final class AEAArchive: Sendable {
     /// Who signed it, verified: `nil` on the unsigned profiles (1, 3, 5).
     public let signer: AEASigner?
     /// SHA-256 of the prologue as stored: what `aea id` prints.
-    public let identifier: [UInt8]
+    public let identifier: InlineArray<32, UInt8>
     /// The archive file.
     public let path: FilePath
 
-    /// Each segment's checksum, `rootHeader.checksum.byteCount` bytes apiece.
-    let checksums: [UInt8]
-    /// Each segment's stored MAC, 32 bytes apiece, and its keys.
-    let segmentMACs: [UInt8]
-    let segmentKeys: [DataKey]
+    /// Each segment's keys, stored MAC, and checksum: one table, so opening allocates one rather than three.
+    let segmentSecrets: [SegmentSecrets]
     /// Whether segments (and headers) are encrypted: every profile but 0.
     public let isEncrypted: Bool
     /// The archive file, open for reading (Disk's `InputFile`).
@@ -45,9 +42,7 @@ public final class AEAArchive: Sendable {
     public static func profile(at path: FilePath) throws(AEAError) -> AEAProfile {
         let file = try open(path)
         defer { file.close() }
-        guard file.count >= AEAPrologue.fixedByteCount else { throw .notAnAEAFile }
-        let fixed = try read(file, at: 0, count: AEAPrologue.fixedByteCount)
-        return try AEAPrologue.Head(parsing: fixed.span.bytes).profile
+        return try readHead(file).profile
     }
 
     /// Opens and verifies an archive.
@@ -65,15 +60,9 @@ public final class AEAArchive: Sendable {
         self.path = path
         do throws(AEAError) {
             let fileSize = file.count
-            guard fileSize >= AEAPrologue.fixedByteCount else { throw AEAError.notAnAEAFile }
-            let fixed = try Self.read(file, at: 0, count: AEAPrologue.fixedByteCount)
-            let head = try AEAPrologue.Head(parsing: fixed.span.bytes)
-            // The auth data's size is a u32 from the file: no allocation past what the file holds.
-            guard head.prologueByteCount <= fileSize else { throw AEAError.truncated }
-            let prologueBytes = try Self.read(file, at: 0, count: head.prologueByteCount)
-            let prologue = try AEAPrologue(head, parsing: prologueBytes.span.bytes)
+            let prologue = try Self.readPrologue(file)
             self.prologue = prologue
-            identifier = [UInt8](copying: SHA256.hash(prologueBytes.span.bytes).span.bytes)
+            identifier = SHA256.hash(prologue.bytes.span.bytes)
             let encrypted = prologue.profile != .signed
             isEncrypted = encrypted
 
@@ -90,23 +79,31 @@ public final class AEAArchive: Sendable {
             let signing = prologue.profile.isSigned ? try AEASignature.signer(prologue, signingKey) : nil
             let mainKey = try AEAKeys.mainKey(prologue, signingPublicKey: signing?.publicKey ?? [], decryptionKey: decryptionKey)
             if let signing {
-                try AEASignature.verify(prologue, bytes: prologueBytes, signer: signing, mainKey: mainKey)
+                try AEASignature.verify(prologue, signer: signing, mainKey: mainKey)
             }
             signer = signing
 
             let rootKey = AEAKeys.deriveDataKey(mainKey, KeyInfo("AEA_RHEK"))
             let rootMAC = AEAKeys.mac(
                 rootKey.mac,
-                associatedData: prologue.firstClusterMAC.span.bytes, prologue.authData.span.bytes,
-                data: prologue.rootHeaderBytes.span.bytes
+                associatedData: prologue.firstClusterMAC, prologue.authData,
+                data: prologue.rootHeaderBytes
             )
-            guard AEAKeys.equal(rootMAC, prologue.rootHeaderMAC.span.bytes) else {
+            guard AEAKeys.equal(rootMAC, prologue.rootHeaderMAC) else {
                 // On an encrypted profile, a wrong key fails here first.
                 throw encrypted ? AEAError.incorrectKey("root header") : AEAError.authenticationFailed("root header")
             }
-            var rootBytes = prologue.rootHeaderBytes
-            if encrypted { rootKey.crypt(&rootBytes) }
-            let root = try AEARootHeader(parsing: rootBytes.span.bytes)
+            let root: AEARootHeader
+            if encrypted {
+                // Decrypted on the stack (its 48 bytes), the prologue's bytes left as stored.
+                var rootBytes = InlineArray<48, UInt8>(repeating: 0)
+                var rootSpan = rootBytes.mutableSpan
+                var output = MutableRawSpan(mutating: &rootSpan)
+                rootKey.crypt(prologue.rootHeaderBytes, into: &output)
+                root = try AEARootHeader(parsing: rootBytes.span.bytes)
+            } else {
+                root = try AEARootHeader(parsing: prologue.rootHeaderBytes)
+            }
             rootHeader = root
             guard root.containerSize == fileSize else {
                 throw fileSize < root.containerSize ? AEAError.truncated : AEAError.invalidHeader("container size \(root.containerSize), file size \(fileSize)")
@@ -121,15 +118,11 @@ public final class AEAArchive: Sendable {
             let segmentCount = min(promised, fileSize / (8 + checksumCount + 32 + 1))
             var segments: [AEASegment] = []
             segments.reserveCapacity(segmentCount)
-            var checksums: [UInt8] = []
-            checksums.reserveCapacity(segmentCount * checksumCount)
-            var segmentMACs: [UInt8] = []
-            segmentMACs.reserveCapacity(segmentCount * 32)
-            var segmentKeys: [DataKey] = []
-            segmentKeys.reserveCapacity(segmentCount)
+            var secrets: [SegmentSecrets] = []
+            secrets.reserveCapacity(segmentCount)
             var expectedMAC = Key32(repeating: 0)
             for index in 0..<32 {
-                expectedMAC[index] = prologue.firstClusterMAC[index]
+                expectedMAC[index] = prologue.firstClusterMAC.load(fromByteOffset: index, as: UInt8.self)
             }
             var offset = prologue.byteCount
             var rawOffset = 0
@@ -182,9 +175,10 @@ public final class AEAArchive: Sendable {
                         index: segments.count, cluster: cluster, indexInCluster: index, fileOffset: offset,
                         compressedSize: compressed, rawOffset: rawOffset, rawSize: raw
                     ))
-                    checksums.append(copying: checksum)
-                    segmentMACs.append(copying: macs.extracting((index * 32)..<(index * 32 + 32)))
-                    segmentKeys.append(AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_SK", index: UInt32(index))))
+                    secrets.append(SegmentSecrets(
+                        key: AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_SK", index: UInt32(index))),
+                        mac: macs.extracting((index * 32)..<(index * 32 + 32)), checksum: checksum
+                    ))
                     // Read buffers hold compressed segments only: a stored one (its sizes equal) goes to its output.
                     if compressed != raw { largest = max(largest, compressed) }
                     offset += compressed
@@ -208,9 +202,7 @@ public final class AEAArchive: Sendable {
                 }
             }
             self.segments = segments
-            self.checksums = checksums
-            self.segmentMACs = segmentMACs
-            self.segmentKeys = segmentKeys
+            segmentSecrets = secrets
             largestCompressedSegment = largest
         } catch {
             file.close()
@@ -243,6 +235,30 @@ public final class AEAArchive: Sendable {
         } catch {
             throw AEAError(error)
         }
+    }
+
+    /// The prologue: its fixed part read onto the stack, then the whole of it into one buffer its fields are ranges
+    /// of.
+    static func readPrologue(_ file: InputFile) throws(AEAError) -> AEAPrologue {
+        let head = try readHead(file)
+        // The auth data's size is a u32 from the file: no allocation past what the file holds.
+        guard head.prologueByteCount <= file.count else { throw .truncated }
+        let bytes = try read(file, at: 0, count: head.prologueByteCount)
+        return try AEAPrologue(head, parsing: bytes)
+    }
+
+    /// The prologue's fixed part, read onto the stack and decoded.
+    static func readHead(_ file: InputFile) throws(AEAError) -> AEAPrologue.Head {
+        guard file.count >= AEAPrologue.fixedByteCount else { throw .notAnAEAFile }
+        var fixed = InlineArray<12, UInt8>(repeating: 0)
+        var span = fixed.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        do throws(DiskError) {
+            try file.read(at: 0, into: &bytes)
+        } catch {
+            throw AEAError(error)
+        }
+        return try AEAPrologue.Head(parsing: fixed.span.bytes)
     }
 
     /// `count` bytes from `offset`, checked against the file's size before anything is allocated.
@@ -283,14 +299,34 @@ public final class AEAArchive: Sendable {
     /// Whether `checksum` is the one recorded for `segment` (compared in constant time).
     func checksumMatches(_ segment: Int, _ checksum: RawSpan) -> Bool {
         let count = rootHeader.checksum.byteCount
-        let checksums = checksums // Bound to a local, so its span lives for the comparison.
-        return checksum.byteCount == count
-            && constantTimeEquals(checksums.span.bytes.extracting((segment * count)..<(segment * count + count)), checksum)
+        let recorded = segmentSecrets[segment].checksum // Bound to a local, so its span lives for the comparison.
+        return checksum.byteCount == count && constantTimeEquals(recorded.span.bytes.extracting(0..<count), checksum)
     }
 
     /// Whether `mac` is the one recorded for `segment` (compared in constant time).
     func macMatches(_ segment: Int, _ mac: Key32) -> Bool {
-        let macs = segmentMACs // Bound to a local, so its span lives for the comparison.
-        return AEAKeys.equal(mac, macs.span.bytes.extracting((segment * 32)..<(segment * 32 + 32)))
+        let recorded = segmentSecrets[segment].mac // Bound to a local, so its span lives for the comparison.
+        return AEAKeys.equal(mac, recorded.span.bytes)
+    }
+}
+
+/// A segment's keys and what its bytes must match, kept together: an archive's one table for all three.
+struct SegmentSecrets: Sendable {
+    var key: DataKey
+    /// The MAC stored in its cluster's header.
+    var mac: Key32
+    /// Its checksum, in the first `rootHeader.checksum.byteCount` bytes (at most 32: SHA-256's).
+    var checksum: InlineArray<32, UInt8>
+
+    init(key: DataKey, mac: RawSpan, checksum: RawSpan) {
+        self.key = key
+        self.mac = Key32(repeating: 0)
+        self.checksum = InlineArray(repeating: 0)
+        for index in 0..<32 {
+            self.mac[index] = mac.load(fromByteOffset: index, as: UInt8.self)
+        }
+        for index in 0..<checksum.byteCount {
+            self.checksum[index] = checksum.load(fromByteOffset: index, as: UInt8.self)
+        }
     }
 }

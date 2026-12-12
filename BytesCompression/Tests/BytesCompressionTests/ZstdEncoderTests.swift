@@ -81,10 +81,15 @@ func expectZstdDecodes(_ frame: [UInt8], to data: [UInt8], _ comment: String, so
 
 /// The index of the first byte where `a` and `b` differ, or `nil`.
 func firstDifference(_ a: [UInt8], _ b: [UInt8]) -> Int? {
-    for index in 0..<min(a.count, b.count) where a[index] != b[index] {
-        return index
+    // A `while`, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per byte
+    // (`LESSONS.md`, "Debug test time is `for … in` over ranges").
+    let common = min(a.count, b.count)
+    var index = 0
+    while index < common {
+        if a[index] != b[index] { return index }
+        index &+= 1
     }
-    return a.count == b.count ? nil : min(a.count, b.count)
+    return a.count == b.count ? nil : common
 }
 
 enum ZstdEncoderSamples {

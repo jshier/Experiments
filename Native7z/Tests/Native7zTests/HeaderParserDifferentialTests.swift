@@ -1,5 +1,6 @@
 import Bytes
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import Native7z
 import System
@@ -51,8 +52,10 @@ import Testing
             let new = Self.newNumber(input)
             #expect((new.hasPrefix("error") ? "error" : new) == Old7z.number(input), "\(input)")
         }
-        // A cut number's error is at the byte after its first.
-        #expect(Self.newNumber([0xC0, 1]) == "error: \(SevenZipError.invalidHeader("decoded header (at its byte 1)"))")
+        // A cut number's error is at its first byte (an `IntegerEncoding` read consumes nothing when it fails; until
+        // 2026-12-10 it was the byte after the first).
+        #expect(Self.newNumber([0xC0, 1]) == "error: \(SevenZipError.invalidHeader("decoded header (at its byte 0)"))")
+        #expect(Self.newNumber([0x01, 0xC0, 1]) == "1 1")
         #expect(Self.newNumber([]) == "error: \(SevenZipError.invalidHeader("decoded header (at its byte 0)"))")
     }
 
@@ -180,6 +183,23 @@ import Testing
 
 /// Native7z's header parsing before 2026-12-06 (`HeaderParser.swift`, `AES.swift`), on arrays.
 enum Old7z {
+    /// The tests' number writer before `append(_:as: .sevenZip)` (2026-12-10): the fewest bytes.
+    static func numberBytes(_ value: UInt64) -> [UInt8] {
+        if value < 0x80 { return [UInt8(value)] }
+        for extra in 1...8 {
+            let limit: UInt64 = extra == 8 ? .max : 1 << UInt64(7 * (extra + 1))
+            if extra < 8, value >= limit { continue }
+            var first = UInt8(truncatingIfNeeded: 0xFF00 >> extra)
+            if extra < 8 { first |= UInt8(truncatingIfNeeded: value >> UInt64(8 * extra)) }
+            var bytes = [first]
+            for index in 0..<extra {
+                bytes.append(UInt8(truncatingIfNeeded: value >> UInt64(8 * index)))
+            }
+            return bytes
+        }
+        return []
+    }
+
     /// The number at the start of `bytes`, and the bytes it took.
     static func number(_ bytes: [UInt8]) -> String {
         var index = 0

@@ -165,25 +165,93 @@ public enum PBKDF2 {
     ) {
         precondition(iterations >= 1, "PBKDF2 needs at least one iteration")
         let keyed = HMAC<H>(key: password)
-        let digestByteCount = H.digestByteCount
         var block: UInt32 = 1
         var offset = 0
         while offset < key.byteCount {
-            // U1 = HMAC(password, salt ‖ INT(block)); Uj = HMAC(password, Uj-1); T = U1 ⊕ … ⊕ Uc.
-            var u = InlineArray<64, UInt8>(repeating: 0)
-            var t = InlineArray<64, UInt8>(repeating: 0)
+            var chain = Chain(keyed: keyed, salt: salt, blockIndex: block)
+            chain.iterate(iterations &- 1)
+            let take = min(H.digestByteCount, key.byteCount &- offset)
+            key.copyBytes(from: chain.t.span.bytes.extracting(first: take), toByteOffset: offset)
+            offset &+= take
+            block &+= 1
+        }
+    }
+
+    /// One block of PBKDF2 (RFC 8018, 5.2: Tᵢ = U₁ ⊕ … ⊕ U_c), advanced any number of iterations at a time, its value
+    /// readable at every count along the way: several keys from one chain (RAR5's key, hash key, and password check
+    /// at N, N + 16, and N + 32 iterations cost N + 32 HMACs, not 3N + 48), and long derivations in steps, with a
+    /// cancellation check or progress between them.
+    ///
+    /// ```swift
+    /// var chain = PBKDF2.Chain<SHA256>(password: password, salt: salt)   // 1 iteration
+    /// chain.iterate(n - 1)
+    /// chain.value(into: &key)                                            // n iterations
+    /// chain.iterate(16)
+    /// chain.value(into: &hashKey)                                        // n + 16
+    /// ```
+    ///
+    /// Each chain is one block of output (at most one digest); a longer key is several chains, block indices 1, 2, …,
+    /// as ``deriveKey(_:password:salt:iterations:into:)`` makes them. The chain holds the password-keyed HMAC and the
+    /// running values: ``wipe()`` clears them.
+    public struct Chain<H: HashFunction>: Sendable {
+        /// The HMAC keyed with the password.
+        @export(implementation) var keyed: HMAC<H>
+        /// U_c, the last HMAC (its first `H.digestByteCount` bytes).
+        @export(implementation) var u: InlineArray<64, UInt8>
+        /// T at `iterationCount`: U₁ ⊕ … ⊕ U_c.
+        @export(implementation) var t: InlineArray<64, UInt8>
+        /// The iterations so far.
+        @export(implementation) var count: Int
+
+        /// The iterations so far, c: 1 once made.
+        @export(implementation)
+        public var iterationCount: Int { count }
+
+        /// The chain for block `blockIndex` of the key from `password` and `salt`, after its first iteration
+        /// (U₁ = HMAC(password, salt ‖ INT(blockIndex))).
+        ///
+        /// - Parameters:
+        ///   - password: The password's bytes (UTF-8, by convention).
+        ///   - salt: The salt.
+        ///   - blockIndex: Which block of the key, from 1.
+        /// - Precondition: `blockIndex` is at least 1 (RFC 8018 has no block 0).
+        @export(implementation)
+        public init(password: RawSpan, salt: RawSpan, blockIndex: UInt32 = 1) {
+            precondition(blockIndex >= 1, "PBKDF2's blocks are numbered from 1")
+            self.init(keyed: HMAC(key: password), salt: salt, blockIndex: blockIndex)
+        }
+
+        /// The chain from an HMAC already keyed with the password: one per block of a long key.
+        @export(implementation)
+        init(keyed: HMAC<H>, salt: RawSpan, blockIndex: UInt32) {
+            var first = InlineArray<64, UInt8>(repeating: 0)
             var mac = keyed
             mac.update(salt)
-            let index: InlineArray<4, UInt8> = [UInt8(block >> 24), UInt8(truncatingIfNeeded: block >> 16),
-                                                UInt8(truncatingIfNeeded: block >> 8), UInt8(truncatingIfNeeded: block)]
+            let index: InlineArray<4, UInt8> = [UInt8(blockIndex >> 24), UInt8(truncatingIfNeeded: blockIndex >> 16),
+                                                UInt8(truncatingIfNeeded: blockIndex >> 8), UInt8(truncatingIfNeeded: blockIndex)]
             mac.update(index.span.bytes)
             do {
-                var span = u.mutableSpan
+                var span = first.mutableSpan
                 var bytes = MutableRawSpan(mutating: &span)
                 mac.finalize(into: &bytes)
             }
-            t = u
-            for _ in 1..<iterations {
+            self.keyed = keyed
+            u = first
+            t = first
+            count = 1
+        }
+
+        /// Advances the chain `count` iterations: Uⱼ = HMAC(password, Uⱼ₋₁), each XORed into T.
+        ///
+        /// - Parameter count: The iterations to add, 0 or more.
+        /// - Precondition: `count` is at least 0.
+        @export(implementation)
+        public mutating func iterate(_ count: Int) {
+            precondition(count >= 0, "A chain can't go back")
+            let digestByteCount = H.digestByteCount
+            // U and T in locals for the loop (stored, they'd be written back through `self` every iteration).
+            var u = u, t = t
+            for _ in 0..<count {
                 var next = keyed
                 next.update(u.span.bytes.extracting(first: digestByteCount))
                 var span = u.mutableSpan
@@ -193,10 +261,37 @@ public enum PBKDF2 {
                     t[byte] ^= u[byte]
                 }
             }
-            let take = min(digestByteCount, key.byteCount &- offset)
-            key.copyBytes(from: t.span.bytes.extracting(first: take), toByteOffset: offset)
-            offset &+= take
-            block &+= 1
+            self.u = u
+            self.t = t
+            self.count &+= count
+        }
+
+        /// Writes the start of T at ``iterationCount`` iterations (the block's whole value is `H.digestByteCount`
+        /// bytes) to `output`, filling it.
+        ///
+        /// - Parameter output: Room for the value's first `output.byteCount` bytes, at most `H.digestByteCount`.
+        /// - Precondition: `output.byteCount` is at most `H.digestByteCount`.
+        @export(implementation)
+        public func value(into output: inout MutableRawSpan) {
+            precondition(output.byteCount <= H.digestByteCount, "A PBKDF2 block is one digest long")
+            output.copyBytes(from: t.span.bytes.extracting(first: output.byteCount), toByteOffset: 0)
+        }
+
+        /// Clears the keyed HMAC and the chain's values, with stores the optimizer keeps: for a chain kept after its
+        /// last use. The chain can't be used afterwards.
+        ///
+        /// Not inlinable (it calls the package's `HMAC.wipe()`): a generic call, made once per chain.
+        ///
+        /// - Precondition: `H` is a plain value (no references), as every hash function here is: its state's bytes are
+        ///   all it holds.
+        public mutating func wipe() {
+            keyed.wipe()
+            var uSpan = u.mutableSpan
+            var uBytes = MutableRawSpan(mutating: &uSpan)
+            secureZero(&uBytes)
+            var tSpan = t.mutableSpan
+            var tBytes = MutableRawSpan(mutating: &tSpan)
+            secureZero(&tBytes)
         }
     }
 }

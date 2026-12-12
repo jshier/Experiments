@@ -81,7 +81,8 @@ public struct BitField<Value>: Hashable, Sendable {
     /// - Parameter bits: The field's lowest through highest bit.
     @export(implementation) @inline(__always)
     public init(bits: ClosedRange<Int>) {
-        self.init(offset: bits.lowerBound, width: bits.count)
+        // The width by arithmetic, not `bits.count`: unoptimized, that's an unspecialized generic call per field.
+        self.init(offset: bits.lowerBound, width: bits.upperBound &- bits.lowerBound &+ 1)
     }
 
     /// A field covering `bits`, counting from the most significant bit of a `width`-bit value: bit 0 is
@@ -92,7 +93,7 @@ public struct BitField<Value>: Hashable, Sendable {
     ///   - width: The width of the value the field is in: 8 for a ``Byte``.
     @export(implementation) @inline(__always)
     public init(bitsFromMostSignificant bits: ClosedRange<Int>, of width: Int = 8) {
-        self.init(offset: width &- 1 &- bits.upperBound, width: bits.count)
+        self.init(offset: width &- 1 &- bits.upperBound, width: bits.upperBound &- bits.lowerBound &+ 1)
     }
 
     /// The field's bits, right-aligned: `(1 << width) - 1`.

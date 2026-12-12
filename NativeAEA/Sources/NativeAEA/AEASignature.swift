@@ -85,28 +85,44 @@ public enum AEASignature {
     /// The signature covers the whole prologue as stored with the field (all of it) zeroed.
     ///
     /// - Parameters:
-    ///   - prologue: The parsed prologue.
-    ///   - bytes: The prologue's bytes as stored.
-    static func verify(_ prologue: AEAPrologue, bytes: [UInt8], signer: AEASigner, mainKey: Key32) throws(AEAError) {
+    ///   - prologue: The parsed prologue (its bytes as stored).
+    static func verify(_ prologue: AEAPrologue, signer: AEASigner, mainKey: Key32) throws(AEAError) {
         guard let key = try? P256.PublicKey(x963Representation: signer.publicKey.span.bytes) else {
             throw .untrustedSigningKey("not a P-256 public key")
         }
-        var field = Array(prologue.signature.prefix(128))
+        let stored = prologue.signature
+        // DER, zero-padded to the field's size: parsed where it's stored, or (encrypted profiles) decrypted on the stack.
+        let parsed: P256.Signature?
         if prologue.profile != .signed {
             let signatureKey = AEAKeys.deriveDataKey(AEAKeys.derive(mainKey, KeyInfo("AEA_SEK")), KeyInfo("AEA_SEK2"))
-            let stored = prologue.signature
-            let mac = AEAKeys.mac(signatureKey.mac, data: stored.span.bytes.extracting(0..<128))
-            guard AEAKeys.equal(mac, stored.span.bytes.extracting(128..<160)) else {
+            let mac = AEAKeys.mac(signatureKey.mac, data: stored.extracting(0..<128))
+            guard AEAKeys.equal(mac, stored.extracting(128..<160)) else {
                 throw .incorrectKey("signature")
             }
-            signatureKey.crypt(&field)
+            var field = InlineArray<128, UInt8>(repeating: 0)
+            var fieldSpan = field.mutableSpan
+            var output = MutableRawSpan(mutating: &fieldSpan)
+            signatureKey.crypt(stored.extracting(0..<128), into: &output)
+            parsed = try? P256.Signature(derRepresentation: field.span.bytes, allowingZeroPadding: true)
+        } else {
+            parsed = try? P256.Signature(derRepresentation: stored.extracting(0..<128), allowingZeroPadding: true)
         }
-        // DER, zero-padded to the field's size.
-        guard let signature = try? P256.Signature(derRepresentation: field.span.bytes, allowingZeroPadding: true) else {
-            throw .invalidSignature
-        }
-        let signed = prologue.signedBytes(bytes)
-        guard key.isValidSignature(signature, for: signed.span.bytes) else { throw .invalidSignature }
+        guard let signature = parsed else { throw .invalidSignature }
+        let digest = signedDigest(prologue)
+        guard key.isValidSignature(signature, digest: digest.span.bytes) else { throw .invalidSignature }
+    }
+
+    /// The SHA-256 digest of the prologue as signed: its bytes with the signature field (all of it) zeroed, hashed in
+    /// three pieces rather than from a copy.
+    static func signedDigest(_ prologue: AEAPrologue) -> InlineArray<32, UInt8> {
+        let zeros = InlineArray<160, UInt8>(repeating: 0)
+        let all = prologue.bytes.span.bytes
+        let start = prologue.signatureOffset, end = prologue.keyMaterialOffset
+        var hash = SHA256()
+        hash.update(all.extracting(0..<start))
+        hash.update(zeros.span.bytes.extracting(0..<(end - start)))
+        hash.update(all.extracting(end...))
+        return hash.finalize()
     }
 
     /// The signer, from the given key or the auth data's certificate chain (verified or not).

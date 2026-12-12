@@ -7,7 +7,7 @@ import CryptoKit
 import Foundation
 
 // BytesCrypto's primitives against Apple's: SHA-1, SHA-256, and SHA-512 (CryptoKit), HMAC-SHA1 and HMAC-SHA256
-// (CryptoKit), HKDF-SHA256 (CryptoKit), AES-128 and AES-256 in counter mode (CommonCrypto), and PBKDF2-HMAC-SHA1 with
+// (CryptoKit), HKDF-SHA256 (CryptoKit), AES-128 and AES-256 in counter mode and CBC decryption (CommonCrypto), and PBKDF2-HMAC-SHA1 with
 // WinZip's 1,000 iterations (CommonCrypto). 1 MB per iteration for the bulk ones; 64-byte messages 16,384 times (1 MB
 // too), where per-call costs show.
 
@@ -191,6 +191,68 @@ func registerPrimitiveBenchmarks() {
             blackHole(output[0])
         } setup: { output = [UInt8](repeating: 0, count: fixture.value.message.count) }
     }
+
+    // CBC decryption (7z's and RAR's): 1 MB, and 64-byte messages 16,384 times, each from its own IV (the decryptor
+    // reset, CommonCrypto's cryptor reset), against CommonCrypto's CBC without padding.
+    let iv = [UInt8](repeating: 0x17, count: 16)
+    for (bits, key) in [(128, \PrimitiveFixture.key), (256, \PrimitiveFixture.key256)] {
+        let aes = bits == 128 ? \PrimitiveFixture.aes : \PrimitiveFixture.aes256
+        Benchmark("AES-\(bits)-CBC decrypt 1 MB: Bytes") { benchmark in
+            let f = fixture.value
+            let cipher = f[keyPath: aes]
+            for _ in benchmark.scaledIterations {
+                var decryptor = BytesCrypto.AES.CBCDecryptor(cipher, iv: iv.span.bytes)
+                var span = output.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                decryptor.decrypt(f.message.span.bytes, into: &raw)
+            }
+            blackHole(output[0])
+        } setup: { output = [UInt8](repeating: 0, count: fixture.value.message.count) }
+        Benchmark("AES-\(bits)-CBC decrypt 1 MB: CommonCrypto") { benchmark in
+            let f = fixture.value
+            let keyBytes = f[keyPath: key]
+            for _ in benchmark.scaledIterations {
+                var moved = 0
+                // CommonCrypto's pointers and lengths, each describing an array valid for the call.
+                _ = f.message.withUnsafeBytes { input in output.withUnsafeMutableBytes { out in
+                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0, keyBytes, keyBytes.count, iv,
+                            input.baseAddress, input.count, out.baseAddress, out.count, &moved)
+                } }
+            }
+            blackHole(output[0])
+        } setup: { output = [UInt8](repeating: 0, count: fixture.value.message.count) }
+    }
+    Benchmark("AES-256-CBC decrypt 64 B x16384: Bytes") { benchmark in
+        let f = fixture.value
+        var decryptor = BytesCrypto.AES.CBCDecryptor(f.aes256, iv: iv.span.bytes)
+        let ivBlock = SIMD16<UInt8>(iv)
+        for _ in benchmark.scaledIterations {
+            for start in stride(from: 0, to: f.message.count, by: 64) {
+                decryptor.reset(iv: ivBlock)
+                var span = output.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                decryptor.decrypt(f.message.span.bytes.extracting(start..<(start + 64)), into: &raw)
+            }
+        }
+        blackHole(output[0])
+    } setup: { output = [UInt8](repeating: 0, count: 64) }
+    Benchmark("AES-256-CBC decrypt 64 B x16384: CommonCrypto") { benchmark in
+        let f = fixture.value
+        var cryptor: CCCryptorRef?
+        // CommonCrypto's pointers and lengths, each describing an array valid for the call.
+        _ = CCCryptorCreate(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0, f.key256, f.key256.count, iv, &cryptor)
+        for _ in benchmark.scaledIterations {
+            f.message.withUnsafeBytes { input in output.withUnsafeMutableBytes { out in
+                for start in stride(from: 0, to: input.count, by: 64) {
+                    var moved = 0
+                    CCCryptorReset(cryptor, iv)
+                    CCCryptorUpdate(cryptor, input.baseAddress! + start, 64, out.baseAddress, out.count, &moved)
+                }
+            } }
+        }
+        CCCryptorRelease(cryptor)
+        blackHole(output[0])
+    } setup: { output = [UInt8](repeating: 0, count: 64) }
 
     // Made by setup, not in the measured closure.
     var derived: [UInt8] = []

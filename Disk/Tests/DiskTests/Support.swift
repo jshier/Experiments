@@ -10,15 +10,7 @@ import Testing
 
 // Temporary directories (`TemporaryDirectory`, removed with read-only files and ACLs) and `ExternalTool.run` are Bytes'
 // `BytesTestSupport`; the bulk trait is `BytesTesting`'s. Reading what an extraction wrote (`readTree`, `readItem`,
-// extended attributes, ACLs, `decmpfs`) is `DiskTestSupport`.
-
-extension Trait where Self == LifetimeChecks {
-    /// Every Disk suite's: nothing left open under a test's directories, and no descriptor closed by its owner's
-    /// `deinit` instead of an explicit close (``DescriptorAudit``).
-    static var diskLifetimes: Self {
-        .lifetimeChecked(audit: "descriptors closed at deinit") { try await DiskLifetimes.dropped(during: $0) }
-    }
-}
+// extended attributes, ACLs, `decmpfs`) is `DiskTestSupport`; the suites' `.diskLifetimes` trait is `DiskTesting`'s.
 
 extension TemporaryDirectory {
     convenience init() throws {
@@ -65,21 +57,23 @@ final class ArraySource: ContentSource, PieceSource, @unchecked Sendable {
     let failing: Int?
     /// Fail the files with these indexes after writing all their bytes (a checksum that comes out wrong).
     let failingAfterWriting: Set<Int>
-    let released = Atomic<Int>(0)
+    /// Contents released so far: tests wait on it with `released.until`.
+    let released = Watched(0)
     let retained = Atomic<Int>(0)
-    /// A delay per file, for cancellation tests.
-    let delay: Duration?
+    /// `Task.yield()`s at the start of each file's write, for cancellation tests: other work runs meanwhile, with no
+    /// real-time delay.
+    let yields: Int
 
     /// Pieces of large files: copies the writers may overwrite.
     let pieces = Mutex<[[UInt8]]>([])
     let pieceStorage: [UnsafeMutableRawBufferPointer]
 
-    init(_ files: [[UInt8]], writesPerFile: Int = 1, failing: Int? = nil, failingAfterWriting: Set<Int> = [], delay: Duration? = nil, pieces: [[UInt8]] = []) {
+    init(_ files: [[UInt8]], writesPerFile: Int = 1, failing: Int? = nil, failingAfterWriting: Set<Int> = [], yields: Int = 0, pieces: [[UInt8]] = []) {
         self.files = files
         self.writesPerFile = writesPerFile
         self.failing = failing
         self.failingAfterWriting = failingAfterWriting
-        self.delay = delay
+        self.yields = yields
         pieceStorage = pieces.map { piece in
             let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(1, piece.count), alignment: 16)
             piece.withUnsafeBytes { buffer.copyMemory(from: $0) }
@@ -97,7 +91,9 @@ final class ArraySource: ContentSource, PieceSource, @unchecked Sendable {
     typealias Contents = Int
 
     func write(_ contents: Int, to output: inout FileOutput) async throws(EntryError<DecodingFailure>) {
-        if let delay { try? await Task.sleep(for: delay) }
+        for _ in 0..<yields {
+            await Task.yield()
+        }
         if contents == failing { throw .source(DecodingFailure(file: contents)) }
         let bytes = files[contents]
         let writes = max(1, writesPerFile)
@@ -115,11 +111,11 @@ final class ArraySource: ContentSource, PieceSource, @unchecked Sendable {
         if failingAfterWriting.contains(contents) { throw .source(DecodingFailure(file: contents)) }
     }
 
-    var releaseCount: Int { released.load(ordering: .relaxed) }
+    var releaseCount: Int { released.value }
     var retainCount: Int { retained.load(ordering: .relaxed) }
 
     func release(_ contents: Int) {
-        released.add(1, ordering: .relaxed)
+        released.update { $0 += 1 }
     }
 
     func retain(_ contents: Int) {

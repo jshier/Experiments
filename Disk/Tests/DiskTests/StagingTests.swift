@@ -1,7 +1,9 @@
+import BytesAsync
 import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
@@ -221,16 +223,19 @@ import Testing
     }
 
     /// A readings stream ends when the task iterating it is cancelled.
-    @Test(.timeLimit(.minutes(1))) func readingsEndWithTheirTask() async {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func readingsEndWithTheirTask() async {
         let progress = ExtractionProgress()
-        let readings = Task {
+        // Cancelled once the first reading (given at once) has come, while the stream waits for the next.
+        let first = AsyncLatch(count: 1)
+        let readings = Task(executorPreference: OwnThreads.executor) {
             var count = 0
             for await _ in progress.readings(every: .seconds(60)) {
                 count += 1
+                if count == 1 { first.arrive() }
             }
             return count
         }
-        try? await Task.sleep(for: .milliseconds(50))
+        await first.wait()
         readings.cancel()
         #expect(await readings.value == 1)
     }

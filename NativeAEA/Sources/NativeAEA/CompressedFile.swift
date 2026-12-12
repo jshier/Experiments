@@ -8,7 +8,7 @@ public import System
 /// A single compressed file (`.gz`, `.bz2`, `.xz`, `.zst`, `.lzma`, `.Z`, `.lz4`, `.lzfse`): one stream, decoded in order by BytesCompression's
 /// streaming decoders (`StreamBlockSource`) and written as one file by Disk's writers, in pieces as they're decoded
 /// (`Planner.beginStreamedFile`: the size is known only at the end), plain. Archive Utility's single-file formats;
-/// what NativeArchives expands and `nunarchive` extracts.
+/// what NativeArchives expands and `unwrap` extracts.
 ///
 /// gzip members, Zstandard frames, xz streams, and bzip2 streams that follow one another are one file, as `gunzip`,
 /// `zstd -d`, `xz -d`, and `bzip2 -d` decode them.

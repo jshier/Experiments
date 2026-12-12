@@ -70,7 +70,8 @@ ceiling. `Benchmarks/RESULTS.md` has the measurements.
 
 Beyond the types below, `Bytes` extends the standard library (DocC can't link these extension members):
 `[UInt8](byteCapacity:writing:)`, `[UInt8](alignedByteCapacity:writing:)`, `[UInt8](byteCapacity:mode:writing:)`,
-`append(byteCapacity:writing:)`, `append(alignedByteCapacity:writing:)`, `append(byteCapacity:mode:writing:)`, `[UInt8](copying:)`, `append(copying:)`, and
+`append(byteCapacity:writing:)`, `append(alignedByteCapacity:writing:)`, `append(byteCapacity:mode:writing:)`, `[UInt8](copying:)`, `append(copying:)`,
+`append(_:as:)` (an integer in an ``IntegerEncoding``, for test data), and
 `withOutputRawSpan(overwritingFrom:_:)` on `Array` (the last also on `MutableSpan<UInt8>` and
 `MutableRawSpan`); `[UInt8](hexadecimal:)` and `String(hexadecimal:uppercase:)` for hexadecimal text;
 `String(utf8Capacity:writing:)`, which passes an ``AlignedBytesWriter``;
@@ -86,7 +87,8 @@ and its unchecked form `unsafeCommonPrefixLength` on `RawSpan`; `byteBlock(at:)`
 (see ``ByteBlock``); `chunks(of:)` on `RawSpan`, its whole fixed-size chunks as a typed view (`InlineArray<n, UInt8>`
 elements, which ``ByteBlock/init(_:)`` takes for 64); `UTF8Span(validating:)` and
 `UTF8Span(validating:excluding:)` (ASCII inline, anything else with SIMD table lookups, about 16 GB/s against the
-standard library's 2); and bit
+standard library's 2), and `utf8ValidPrefixByteCount` on `RawSpan` (how many leading bytes are whole, valid
+characters); and bit
 helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bits(from:upTo:)`,
 `bits(from:count:)`, `keepingLowBits(_:)`, `lowBitMask(_:)`, `signedBits(_:as:)`, and `matches(_:mask:)`, and
 `init(asciiDigits:)` for a number already delimited.
@@ -111,6 +113,8 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``GenericBytesReader/located(_:)``
 - ``GenericBytesReader/located(_:in:)``
 - ``GenericBytesReader/atomically(_:)``
+- ``rethrowing(as:_:)``
+- ``rethrowingAsync(as:_:)``
 
 ### Streams, regions, and alignment
 
@@ -178,7 +182,7 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``GenericBytesReader/read(bytesPaddedTo:padding:)``
 - ``GenericBytesReader/read(utf8PaddedTo:padding:)``
 - ``GenericBytesReader/read(utf16TerminatedBy:_:)``
-- ``GenericBytesReader/forEachRecord(tag:length:_:paddedTo:_:)``
+- ``GenericBytesReader/forEachRecord(tag:length:_:paddedTo:stoppingAtIncompleteRecord:_:)``
 - ``GenericBytesReader/forEachRecord(prefixedBy:_:includingPrefix:_:)``
 - ``GenericBytesReader/read(_:byteCount:_:)``
 - ``GenericBytesReader/read(_:signedByteCount:_:)``
@@ -232,8 +236,10 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 ### Decoders, encoders, and checksums
 
 - ``BitBuffer``
+- ``BitRegister``
 - ``BitWriter``
 - ``HuffmanTable``
+- ``HuffmanTable/CanonicalCode``
 - ``CRC32``
 - ``Adler32``
 - ``RunningChecksum``
@@ -255,6 +261,9 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 ### Order and cursor modes
 
 - ``BitOrder``
+- ``StaticBitOrder``
+- ``MostSignificantFirst``
+- ``LeastSignificantFirst``
 - ``BytesCursorMode``
 - ``BitAddressable``
 - ``ByteAligned``

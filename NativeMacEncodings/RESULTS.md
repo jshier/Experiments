@@ -181,6 +181,93 @@ volume (`a.txt`, then `A.txt`) keep the first (`.keepFirst`), the last under its
 destination meets the first's file and `existingItems` decides (fail, replace, skip) under every duplicates policy.
 Each broken once (the policy forced to `.keepLast`; `existingItems` forced to `.replace`): both failed.
 
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (Bytes' and Disk's shared primitives, the archive packages'
+adoption): the full suite in a worktree at 26c0059 and in a frozen copy of the working tree, one after the other.
+Judged by instructions and mallocs only (Spotlight and another agent's tests were running). No row regressed: by each
+row's minimum every instruction count is within +0.3% (`Extract-base64-8MiB`'s p50 +2.2% is its spread: minimum
+46.35 → 46.40 M), and the extractions take 2–3 fewer mallocs.
+
+| Row (p50s, `Tools/bench-table`) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| Extract-appleSingle-32MiB | 32 M | 31 M | -3.1% | 106 | 103 |
+| Extract-appleSingle-8MiB | 10 M | 9.88 M | -1.2% | 105 | 103 |
+| Extract-base64-32MiB | 182 M | 182 M | 0% | 252 | 250 |
+| Extract-base64-8MiB | 46 M | 47 M | +2.2% | 132 | 130 |
+| Extract-binHex-32MiB | 324 M | 324 M | 0% | 268 | 267 |
+| Extract-binHex-8MiB | 83 M | 83 M | 0% | 148 | 146 |
+| Extract-macBinary-32MiB | 31 M | 31 M | 0% | 106 | 103 |
+| Extract-macBinary-8MiB | 10 M | 9.961 M | -0.4% | 105 | 103 |
+| Extract-uuencode-32MiB | 162 M | 163 M | +0.6% | 252 | 251 |
+| Extract-uuencode-8MiB | 42 M | 42 M | 0% | 133 | 130 |
+| Verify-base64-32MiB | 157 M | 157 M | 0% | 4 | 4 |
+| Verify-base64-8MiB | 39 M | 39 M | 0% | 4 | 4 |
+| Verify-binHex-32MiB | 298 M | 298 M | 0% | 8 | 8 |
+| Verify-binHex-8MiB | 74 M | 74 M | 0% | 8 | 8 |
+| Verify-uuencode-32MiB | 137 M | 137 M | 0% | 4 | 4 |
+| Verify-uuencode-8MiB | 34 M | 34 M | 0% | 4 | 4 |
+
+**Thresholds re-taken for this machine** (`thresholds update sweep-after`; they were the M1 Max's: Extract 81–102,
+failing here before this change set too). The text formats' extractions aren't flat in the size on the M3 Ultra (Base64
+130 at 8 MiB, 250 at 32 MiB; the binary formats 103 at both): each 1 MiB piece goes to a Disk writer, and the mallocs
+follow the writers that start, at most one per piece and up to the performance cores (24 here, 10 on the M1 Max, where
+8 and 32 pieces both used every writer). So the `Extract-*` values are for an **M3 Ultra (24 performance cores, 32 in
+all)**; another Mac needs its own (`thresholds update`). Values: appleSingle 103/104, macBinary 104/105, Base64 253/133,
+BinHex 269/147, uuencode 252/131 (32/8 MiB); `Verify-binHex-*` 10 → 8, the rest 4 as before. The files now hold
+`mallocCountTotal` alone, as every other package's: they held every metric, and the times and peak memory (with no
+tolerance) failed every check. Tolerances unchanged (±4 extraction, 0 verification). `thresholds check` passes.
+
+## 2026-12-11 malloc round: decoders' staging from the caller (baselines `b-before` → `b-after`, under load)
+
+The decoders allocated their own staging (`UUDecoder` one 64 KiB `RawStorage`, `BinHexStream` two), verification a
+1 MiB scratch array, BinHex's header an 85-byte array, its name a copy, its resource fork an array only to CRC it.
+Now `UUDecoder(input:section:staging:)` and `BinHexDecoder(text:staging:)` take the caller's memory: extraction's is
+the tail of `PiecePool`'s one allocation (112 KiB for BinHex, 64 KiB for uuencode/Base64); verification's a
+48 KiB `InlineArray` on the stack of synchronous helpers (an async frame's comes from the task allocator, which
+mallocs), 32 KiB staging and 16 KiB scratch; opening reads the header through 1 KiB on the stack. The header is an
+`InlineArray<85, UInt8>`, the name inline (`InlineArray<63, UInt8>`), and verification CRCs the resource fork as it
+streams (`checkResourceFork(through:)`). MacBinary and AppleSingle get no `PiecePool` (written from the mapping), and
+`ExpectedWork` goes to Disk (`settings.expectedWork`; uuencode's bytes estimated).
+
+| Row (p50s, `Tools/bench-table`) | Mallocs before | after | Instructions change |
+|---|---:|---:|---:|
+| Verify-binHex-8MiB / 32MiB | 6 | 0 | +1.4% / +1.0% |
+| Verify-uuencode-8MiB / 32MiB | 3 | 1 | 0% / +0.7% |
+| Verify-base64-8MiB / 32MiB | 3 | 1 | 0% |
+| Extract-binHex-8MiB / 32MiB | 91 | 87 | 0% / −0.3% |
+| Extract-uuencode-8MiB / 32MiB | 74 | 73 | +2.4% / 0% |
+| Extract-base64-8MiB / 32MiB | 74 | 73 / 74 | 0% / −0.5% |
+| Extract-macBinary-8MiB / 32MiB | 80 / 81 | 77 | 0% / +3.1% |
+| Extract-appleSingle-8MiB / 32MiB | 80 / 81 | 76 | 0% |
+
+Verify-binHex's +1% is its smaller staging (16 KiB of characters a pass, not 64 KiB) and zeroing 48 KiB; extraction's
+instruction changes are within its spread (counts at the M granularity). uuencode's and Base64's last verify malloc is
+the copy of `files` that carries the decoded sizes back (`verify()`'s `[MacEncodedItem]`): removing it needs a
+different return shape. Times need a quiet machine.
+
+## 2026-12-11 malloc round, follow-up: `verify()` returns counts, names as spans (baselines `f-before` → `f-after`, under load)
+
+`verify()` returns `MacVerification` (`fileCount`, `dataForkBytes`) instead of a copy of `files` with the decoded
+sizes; NativeArchives discarded the result. `planMapped`/`planBinHex`/`planStreamed` read the name's bytes from the
+`String` itself (`name.utf8.span.bytes` where each path is made) rather than `Array(name.utf8)`. New `StagingTests`:
+BinHex at staging sizes 7, 8, 13, 128, 1031, 64 KiB and uuencode/Base64 at 128, 129, 1031, 64 KiB (their minimum is
+a line's 128), each against the 64 KiB decode and the original (rounding a pass to 8 characters instead of 4 fails
+the 7, 8, 13 cases).
+
+| Row (p50s) | Mallocs before | after | Instructions |
+|---|---:|---:|---:|
+| Verify-uuencode-8MiB / 32MiB | 1 | 0 | 0% |
+| Verify-base64-8MiB / 32MiB | 1 | 0 | 0% |
+| Verify-binHex-8MiB / 32MiB | 0 | 0 | 0% |
+| Extract-uuencode-8MiB / 32MiB | 74 | 72 / 73 | −2.4% / 0% |
+| Extract-base64-8MiB / 32MiB | 73 | 72 | 0% |
+| Extract-binHex-8MiB / 32MiB | 87 | 86 / 87 | 0% |
+| Extract-macBinary-8MiB / 32MiB | 76 / 77 | 75 / 76 | 0% |
+| Extract-appleSingle-8MiB / 32MiB | 76 | 75 / 76 | 0% |
+
+Extraction's −1 is the name copy (counts vary by one or two between processes). Every Verify row now reaches 0.
+
 ## Found on the way
 
 - **Swift 6.4.4's optimizer crashed** (CopyPropagation, the ownership verifier: "Found ownership error", a
@@ -189,3 +276,21 @@ Each broken once (the policy forced to `.keepLast`; `existingItems` forced to `.
   to a local first compiled (`BinHexStream.gather`, `UUDecoder.readUU`/`readBase64`). The crashing file is in
   `~/Scratch/step6-mac.noindex/compiler-crash`; not reduced or reported yet.
 - An `ArraySlice` compared with `==` to an `Array` inside `#expect` compiled and always failed: compare `Array`s.
+
+## 2026-12-11 malloc round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The two sections above plus Disk's allocation-free lane jobs and writer clamp (`expectedWork`), and Bytes' `RawStorage`.
+
+| Row | sweep-after mallocs | round-after mallocs |
+|---|---:|---:|
+| Verify-binHex-8MiB / 32MiB | 8 / 8 | 0 / 0 |
+| Verify-uuencode-8MiB / 32MiB | 4 / 4 | 0 / 0 |
+| Verify-base64-8MiB / 32MiB | 4 / 4 | 0 / 0 |
+| Extract-binHex-8MiB / 32MiB | 146 / 267 | 84 / 84 |
+| Extract-uuencode-8MiB / 32MiB | 130 / 251 | 72 / 72 |
+| Extract-base64-8MiB / 32MiB | 130 / 250 | 72 / 72 |
+| Extract-macBinary-8MiB / 32MiB | 103 / 103 | 73 / 74 |
+| Extract-appleSingle-8MiB / 32MiB | 103 / 103 | 73 / 74 |
+
+Thresholds re-taken: every Verify gate 0 (was 4–8), Extract gates 73–86 (were 103–269: the text formats no longer
+grow with the input). Fast tests 38 pass (with the staging-size differential), bulk 5.

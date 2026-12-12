@@ -208,8 +208,8 @@ enum LZMAOutcome: Equatable {
     }
 
     /// A stream ending with its marker (flag bit 1) that decodes past its recorded size: the decoder stops at the first
-    /// byte past it (BytesCompression's `.lzma(maximumSize:)`), a size mismatch one byte past. (Decoded whole here, as a
-    /// small unencrypted entry is; `StagedInputTests` streams one.)
+    /// byte past it (BytesCompression's `.lzma(endsWithMarker:)`: `mismatch`), a size mismatch one byte past. (Decoded
+    /// whole here, as a small unencrypted entry is; `StagedInputTests` streams one.)
     @Test func endMarkerStreamPastItsSizeStopsThere() {
         for name in ["text-marker", "records-lc0-lp4-pb0", "sentences-1m-dict4k"] {
             let vector = LZMAVector.named(name)

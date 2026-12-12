@@ -1,7 +1,9 @@
 import BytesAsync
+import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import System
@@ -10,27 +12,32 @@ import Testing
 /// Cancelling midway: the extraction stops promptly, every content is released once, no descriptor is left open, and
 /// nothing is left half-written (finished files stay; a file being written is removed).
 @Suite(.diskLifetimes) struct CancellationTests {
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 50, 400])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [1, 50, 400])
     func cancellingStopsEverything(_ cancelAfter: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let files = (0..<2_000).map { testBytes(2_000 + $0 % 7_000, seed: UInt64($0), compressible: $0 % 2 == 0) }
-        let source = ArraySource(files, delay: .microseconds(200))
+        let source = ArraySource(files, yields: 4)
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let planned = RelaxedCounter()
-        let task = Task {
+        // The planner stops after `cancelAfter` files until the cancellation is sent: cancelled midway, every time.
+        let reached = AsyncLatch(count: 1), cancelled = AsyncLatch(count: 1)
+        let task = Task(executorPreference: OwnThreads.executor) {
             try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
                 for index in files.indices {
                     planned.add()
                     _ = try await planFile(&planner, "d\(index % 10)/f\(index)", index: index, size: files[index].count, storage: .compressed(.appleArchive))
+                    if index + 1 == cancelAfter {
+                        reached.arrive()
+                        await cancelled.wait()
+                    }
                 }
             }
         }
-        while planned.value < cancelAfter {
-            try await Task.sleep(for: .milliseconds(1))
-        }
+        await reached.wait()
         task.cancel()
+        cancelled.arrive()
         let result = await task.result
         guard case let .failure(error) = result, case .disk(.cancelled)? = error as? ExtractionError<DiskError, DecodingFailure> else {
             Issue.record("expected cancellation, got \(result)")
@@ -49,7 +56,7 @@ import Testing
     }
 
     /// Cancelled with a large file's pieces outstanding: the half-written file is removed.
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.ownThreads(timeLimit: .minutes(1)))
     func cancellingMidFileRemovesIt() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -60,7 +67,9 @@ import Testing
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let queued = RelaxedCounter()
-        let task = Task {
+        // The planner stops after five pieces until the cancellation is sent: the file is cut midway, every time.
+        let reached = AsyncLatch(count: 1), cancelled = AsyncLatch(count: 1)
+        let task = Task(executorPreference: OwnThreads.executor) {
             try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
                 let file = try await withPathAsync("big") { path async throws(DiskError) in
                     try await planner.beginLargeFile(path, size: size, storage: .compressed(.appleArchive), first: bytes.span.bytes, minimumPieceSize: 100_000)
@@ -68,14 +77,16 @@ import Testing
                 for index in pieces.indices {
                     try await planner.piece(-1 - index, of: file, at: index * 100_000, count: pieces[index].count)
                     queued.add()
-                    try? await Task.sleep(for: .milliseconds(2))
+                    if index == 4 {
+                        reached.arrive()
+                        await cancelled.wait()
+                    }
                 }
             }
         }
-        while queued.value < 5 {
-            try await Task.sleep(for: .milliseconds(1))
-        }
+        await reached.wait()
         task.cancel()
+        cancelled.arrive()
         _ = await task.result
         #expect(source.releaseCount == queued.value + source.retainCount || source.releaseCount == queued.value + 1 + source.retainCount)
         #expect(!FileManager.default.fileExists(atPath: directory.path("out/big").path))

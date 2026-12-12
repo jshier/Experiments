@@ -96,6 +96,113 @@ import Testing
         #expect(destroyed.value.load(ordering: .relaxed) == 13)
     }
 
+    /// Pops everything, oldest first.
+    private static func drain(_ queue: inout WaiterQueue<Int>) -> [Int] {
+        var values: [Int] = []
+        while let value = queue.popFirst() {
+            values.append(value)
+        }
+        return values
+    }
+
+    /// The ring is made the first time two elements wait at once, at the reserved capacity (not doubling up from 1),
+    /// and grows only past it: a queue holding one at a time never makes it, and one holding up to its capacity in a
+    /// sliding window (the oldest in its own slot or not) never grows.
+    @Test func waiterQueueMakesItsRingOnDemand() {
+        // Capacities that aren't powers of two: doubling from 1 would give 8, not 6 (or 5).
+        var queue = WaiterQueue<Int>(capacity: 6)
+        #expect(queue.ringCapacity == 0)
+        for value in 0..<100 {
+            queue.append(value)
+            #expect(queue.popFirst() == value)
+        }
+        #expect(queue.ringCapacity == 0)
+        queue.append(0)
+        queue.append(1)
+        #expect(queue.ringCapacity == 6)
+        for value in 2..<7 { // The oldest in its slot, six in the ring.
+            queue.append(value)
+        }
+        #expect(queue.ringCapacity == 6)
+        queue.append(7)
+        #expect(queue.ringCapacity == 12)
+        #expect(Self.drain(&queue) == Array(0..<8))
+        #expect(queue.ringCapacity == 12) // Kept: a steady state allocates nothing.
+
+        var window = WaiterQueue<Int>(capacity: 5)
+        var popped: [Int] = []
+        for value in 0..<5 {
+            window.append(value)
+        }
+        for value in 5..<100 {
+            if let oldest = window.popFirst() { popped.append(oldest) }
+            window.append(value)
+        }
+        popped += Self.drain(&window)
+        #expect(popped == Array(0..<100))
+        #expect(window.ringCapacity == 5)
+    }
+
+    /// `removeAll(where:)` with no match, one, and many, in the oldest's own slot and in the ring: one goes to the
+    /// result's own slot (no ring made), many make the result's ring once; both sides keep their order.
+    @Test func waiterQueueRemovesMatchesIntoItsOwnSlot() {
+        var queue = WaiterQueue<Int>(capacity: 8)
+        for value in 0..<6 {
+            queue.append(value)
+        }
+        var none = queue.removeAll { _ in false }
+        #expect(none.isEmpty && none.ringCapacity == 0 && none.popFirst() == nil)
+        #expect(queue.count == 6)
+
+        var inRing = queue.removeAll { $0 == 3 }
+        #expect(inRing.count == 1 && inRing.ringCapacity == 0)
+        #expect(Self.drain(&inRing) == [3])
+        var oldest = queue.removeAll { $0 == 0 }
+        #expect(oldest.count == 1 && oldest.ringCapacity == 0)
+        #expect(Self.drain(&oldest) == [0])
+        #expect(queue.count == 4)
+
+        queue.append(6)
+        queue.append(7)
+        var even = queue.removeAll { $0.isMultiple(of: 2) }
+        // Ring [1, 2, 4, 5, 6, 7]: 2 to the result's slot; at 4 (offset 2) its ring is made for the 4 left.
+        #expect(even.count == 3 && even.ringCapacity == 4)
+        #expect(Self.drain(&even) == [2, 4, 6])
+        queue.append(8)
+        #expect(queue.count == 4)
+
+        // Every element, the oldest's slot included; then the queue starts over in its own slot.
+        var all = queue.removeAll { _ in true }
+        #expect(Self.drain(&all) == [1, 5, 7, 8])
+        #expect(queue.isEmpty && queue.popFirst() == nil)
+        queue.append(9)
+        #expect(Self.drain(&queue) == [9])
+    }
+
+    /// `removeAll()`: one element moves to the result's own slot (the queue keeps its ring), more take the ring with
+    /// them (the queue makes one of the same capacity again when two wait).
+    @Test func waiterQueueRemoveAllMovesTheRing() {
+        var queue = WaiterQueue<Int>(capacity: 4)
+        queue.append(0)
+        queue.append(1)
+        _ = queue.popFirst()
+        #expect(queue.ringCapacity == 4)
+        var one = queue.removeAll()
+        #expect(one.ringCapacity == 0 && queue.ringCapacity == 4 && queue.isEmpty)
+        #expect(Self.drain(&one) == [1])
+
+        for value in 0..<3 {
+            queue.append(value)
+        }
+        var three = queue.removeAll()
+        #expect(three.ringCapacity == 4 && queue.ringCapacity == 0 && queue.isEmpty)
+        #expect(Self.drain(&three) == [0, 1, 2])
+        queue.append(3)
+        queue.append(4)
+        #expect(queue.ringCapacity == 4)
+        #expect(Self.drain(&queue) == [3, 4])
+    }
+
     /// `wait(in:)` answers at once when `decide` does (no suspension), and suspends until a resume when it keeps the
     /// continuation.
     @Test func waitAnswersOrKeeps() async {

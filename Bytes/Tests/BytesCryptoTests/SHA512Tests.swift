@@ -57,6 +57,19 @@ import Testing
         }
     }
 
+    /// `hash(_:)` and `finalize()` return what `finalize(into:)` writes.
+    @Test func inlineDigests() {
+        var rng = SplitMix64(seed: 516)
+        let message = rng.bytes(200)
+        let sha512 = BytesCrypto.SHA512.hash(message.span.bytes), sha384 = BytesCrypto.SHA384.hash(message.span.bytes)
+        #expect((0..<64).map { sha512[$0] } == digest(BytesCrypto.SHA512.self, message))
+        #expect((0..<48).map { sha384[$0] } == digest(BytesCrypto.SHA384.self, message))
+        var hash = BytesCrypto.SHA384()
+        hash.update(message.span.bytes)
+        let finalized = hash.finalize()
+        #expect((0..<48).map { finalized[$0] } == Array(CryptoKit.SHA384.hash(data: message)))
+    }
+
     @Test func matchesCryptoKitOnALargeMessageInPieces() {
         var rng = SplitMix64(seed: 513)
         let bytes = rng.bytes((1 << 20) + 77)

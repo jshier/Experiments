@@ -1,4 +1,5 @@
 import BytesAsync
+import BytesTesting
 import Darwin
 import Disk
 import DiskTestSupport
@@ -7,23 +8,30 @@ import Synchronization
 import System
 import Testing
 
-/// Files in memory whose writes can be held at a gate or delayed, each start and release recorded: to force which of
+/// Files in memory whose writes can be held at a gate or made to yield, each start and release recorded: to force which of
 /// two entries at one item is under way when the later is planned, and to watch a waiting writer.
 final class GatedSource: ContentSource, PieceSource, @unchecked Sendable {
     // Unchecked: the arrays are set before the extraction and only read during it; the records are `Mutex`es.
     let files: [[UInt8]]
-    let delays: [Int: Duration]
+    /// Yields before each listed file's write (stress without real-time delays).
+    let yields: [Int: Int]
     let gates: [Int: AsyncLatch]
     let failing: Set<Int>
-    let started = Mutex<[Int]>([])
-    let released = Mutex<[Int]>([])
+    /// Called as each file's write starts (its writer is past any wait), before its gate.
+    let onStart: (@Sendable (Int) -> Void)?
+    /// Each file's start and release, in order: tests wait on them with `events.until`.
+    let events = Watched(Events())
     let pieceStorage: [UnsafeMutableRawBufferPointer]
 
-    init(_ files: [[UInt8]], delays: [Int: Duration] = [:], gates: [Int: AsyncLatch] = [:], failing: Set<Int> = [], pieces: [[UInt8]] = []) {
+    init(
+        _ files: [[UInt8]], yields: [Int: Int] = [:], gates: [Int: AsyncLatch] = [:], failing: Set<Int> = [], pieces: [[UInt8]] = [],
+        onStart: (@Sendable (Int) -> Void)? = nil
+    ) {
         self.files = files
-        self.delays = delays
+        self.yields = yields
         self.gates = gates
         self.failing = failing
+        self.onStart = onStart
         pieceStorage = pieces.map { piece in
             let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(1, piece.count), alignment: 16)
             piece.withUnsafeBytes { buffer.copyMemory(from: $0) }
@@ -41,9 +49,12 @@ final class GatedSource: ContentSource, PieceSource, @unchecked Sendable {
     typealias Contents = Int
 
     func write(_ contents: Int, to output: inout FileOutput) async throws(EntryError<DecodingFailure>) {
-        started.withLock { $0.append(contents) }
+        events.update { $0.started.append(contents) }
+        onStart?(contents)
         if let gate = gates[contents] { await gate.wait() }
-        if let delay = delays[contents] { try? await Task.sleep(for: delay) }
+        for _ in 0..<(yields[contents] ?? 0) {
+            await Task.yield()
+        }
         if failing.contains(contents) { throw .source(DecodingFailure(file: contents)) }
         let bytes = files[contents]
         do throws(DiskError) {
@@ -54,7 +65,7 @@ final class GatedSource: ContentSource, PieceSource, @unchecked Sendable {
     }
 
     func release(_ contents: Int) {
-        released.withLock { $0.append(contents) }
+        events.update { $0.released.append(contents) }
     }
 
     func withPiece<R>(_ contents: Int, _ body: (inout MutableRawSpan) throws(DiskError) -> R) throws(DiskError) -> R {
@@ -62,8 +73,73 @@ final class GatedSource: ContentSource, PieceSource, @unchecked Sendable {
         return try body(&span)
     }
 
-    func hasStarted(_ index: Int) -> Bool { started.withLock { $0.contains(index) } }
-    func wasReleased(_ index: Int) -> Bool { released.withLock { $0.contains(index) } }
+    func hasStarted(_ index: Int) -> Bool { events.value.started.contains(index) }
+    func wasReleased(_ index: Int) -> Bool { events.value.released.contains(index) }
+
+    /// What a ``GatedSource`` has seen.
+    struct Events: Sendable {
+        var started: [Int] = []
+        var released: [Int] = []
+    }
+}
+
+/// A value tests wait on without polling: ``until(_:)`` returns once the value satisfies a condition, woken by the
+/// ``update(_:)`` that made it so, or once the waiting task is cancelled (a time limit's cancellation ends the wait, and
+/// the test's expectations then fail).
+final class Watched<Value: Sendable>: Sendable {
+    private struct Waiter {
+        let condition: @Sendable (Value) -> Bool
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private struct State {
+        var value: Value
+        var waiters: [Int: Waiter] = [:]
+        var next = 0
+    }
+
+    private let state: Mutex<State>
+
+    init(_ value: Value) { state = Mutex(State(value: value)) }
+
+    var value: Value { state.withLock { $0.value } }
+
+    /// Changes the value and resumes every waiter whose condition now holds.
+    func update(_ body: (inout Value) -> Void) {
+        let ready = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            body(&state.value)
+            var ready: [CheckedContinuation<Void, Never>] = []
+            for (id, waiter) in state.waiters where waiter.condition(state.value) {
+                ready.append(waiter.continuation)
+                state.waiters[id] = nil
+            }
+            return ready
+        }
+        for continuation in ready {
+            continuation.resume()
+        }
+    }
+
+    /// Suspends until `condition` holds for the value (at once if it does), or the task is cancelled.
+    func until(_ condition: @escaping @Sendable (Value) -> Bool) async {
+        let id = state.withLock { state in
+            defer { state.next += 1 }
+            return state.next
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                // Cancelled before this registers: the handler found nothing to resume, so resume here.
+                let now = state.withLock { state -> Bool in
+                    if condition(state.value) || Task.isCancelled { return true }
+                    state.waiters[id] = Waiter(condition: condition, continuation: continuation)
+                    return false
+                }
+                if now { continuation.resume() }
+            }
+        } onCancel: {
+            state.withLock { $0.waiters.removeValue(forKey: id) }?.continuation.resume()
+        }
+    }
 }
 
 /// One entry of a test's plan, in archive order.
@@ -162,7 +238,8 @@ func extract(_ steps: [Step], source: GatedSource, into destination: Destination
 enum Ordering: Sendable, CaseIterable, CustomTestStringConvertible {
     /// Still queued: every writer is held by a file at a gate until the whole plan is queued (the later supersedes it).
     case queued
-    /// Being written: each file is planned once the one before it has started, and takes 20 ms (the later waits).
+    /// Being written: each file is planned once the one before it has started, which is held until the next file
+    /// waits for an earlier job (Disk's ``ExtractionSettings/onJobWait``), starts, or is dropped (the later waits).
     case underWay
     /// Written: each file is planned once the one before it is done (the later's wait returns at once).
     case done
@@ -178,7 +255,6 @@ func extract(
 ) async throws -> ExtractionReport<DecodingFailure> {
     var all = files
     var gates: [Int: AsyncLatch] = [:]
-    var delays: [Int: Duration] = [:]
     var blockers: [Step] = []
     // One gate per blocker: a latch has one waiter.
     switch ordering {
@@ -190,29 +266,43 @@ func extract(
         }
     case .underWay:
         for index in files.indices {
-            delays[index] = .milliseconds(20)
+            gates[index] = AsyncLatch(count: 1)
         }
     case .done:
         break
     }
-    let source = GatedSource(all, delays: delays, gates: gates)
+    // Under `.underWay`, the file last planned is held at its gate until the next one has gone somewhere: a wait for an
+    // earlier job (this observer: the held file is released, so the waiter sees it under way), a start, or a drop.
+    let held = Mutex<Int?>(nil)
+    let gateTable = gates
+    let releaseHeld = { @Sendable in
+        if let index = held.withLock({ $0.take() }) { gateTable[index]?.arrive() }
+    }
+    var settings = settings
+    if ordering == .underWay {
+        settings.onJobWait = { _ in releaseHeld() }
+    }
+    let source = GatedSource(all, gates: gates)
     let planned = all
+    let writers = settings.writers
     return try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<GatedSource>) throws(DiskError) in
         try await plan(blockers, files: planned, &planner)
         try await plan(steps, files: planned, &planner) { index in
             switch ordering {
             case .queued: return
             case .underWay:
-                // (A file dropped or failing in the planner is released without starting.)
-                while !source.hasStarted(index), !source.wasReleased(index) {
-                    try? await Task.sleep(for: .milliseconds(1))
-                }
+                // One writer: nothing can wait for the held file while it holds that writer.
+                if writers <= 1 { releaseHeld() }
+                // This file under way (or gone: a file dropped or failing in the planner is released without starting)
+                // before the next is planned, and held until then. Any wait has released the held file already.
+                await source.events.until { $0.started.contains(index) || $0.released.contains(index) }
+                releaseHeld()
+                held.withLock { $0 = source.wasReleased(index) ? nil : index }
             case .done:
-                while !source.wasReleased(index) {
-                    try? await Task.sleep(for: .milliseconds(1))
-                }
+                await source.events.until { $0.released.contains(index) }
             }
         }
+        releaseHeld()
         for gate in gates.values {
             gate.arrive()
         }

@@ -1,6 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeAEA
 import System

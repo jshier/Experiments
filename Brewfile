@@ -11,7 +11,7 @@ brew "xz"          # test-data's nativezip-lzma generator
 brew "python"      # python3 3.14 or later: test-data's nativezip-formats and archive-coverage generators
 brew "gh"          # GitHub: compiler bug searches, PRs
 brew "shellcheck"  # linting the Tools
-brew "mise"        # Nunarchiver's tasks (Nunarchiver/mise.toml): build, test, archive, bench, icons
+brew "mise"        # Unwrap's tasks (Unwrap/mise.toml): build, test, archive, bench, icons
 
 # Unarchivers and decompressors the archive work compares against (Writeups/Archives-Plan-2026-11-27.md): output
 # item by item, then time.

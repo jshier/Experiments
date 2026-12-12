@@ -1,6 +1,7 @@
 import Bytes
 import BytesCompression
 import BytesCompressionAsync
+import BytesTesting
 import BytesTestSupport
 import Synchronization
 import Testing
@@ -93,10 +94,10 @@ import Testing
     }
 
     /// Cancelling the consumer's task stops the decoding and throws the cancellation failure, with every buffer back.
-    @Test(.timeLimit(.minutes(1))) func cancellationStopsIt() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func cancellationStopsIt() async throws {
         let big = SampleBytes.mixed(4_000_000, seed: 22)
         let source = try Self.source(compressed(big, .deflate(.gzip, level: 1)), .deflate(.gzip), blockSize: 65_536)
-        let failure: TestFailure? = await Task {
+        let failure: TestFailure? = await Task(executorPreference: OwnThreads.executor) {
             await source.withDecoding { _ in
                 do throws(TestFailure) {
                     var taken = 0

@@ -9,191 +9,18 @@ internal import Synchronization
 // - A *segment* is what one worker decodes from start to end: a whole folder (its coder graph), or one of its LZMA2
 //   blocks (a run of chunks that starts with a dictionary reset: 7-Zip's multithreaded encoder writes one every few
 //   dictionaries' worth), each decoded on its own.
-// - A segment's output is cut into *chunks* of ``ChunkPool/chunkSize`` (its last shorter), each in a pool buffer, published
-//   in its folder's ``FolderTable`` for the files that overlap it, and given back when the last of them has written its
-//   part.
+// - A segment's output is cut into *chunks* of the pool's `bufferSize` (its last shorter), each in a buffer of
+//   BytesAsync's `AsyncSegmentBufferPool`, published in its folder's ``FolderTable`` for the files that overlap it, and
+//   given back when the last of them has written its part.
 //
-// Memory is bounded by the pool: a segment reserves its buffers before it decodes (up to `maximumReservation` chunks,
-// its whole output when that's smaller), in segment order, and cycles them (a chunk's buffer freed once written makes
-// room for its next). Reserving in order means the earliest segment that isn't written always has its buffers, and its
-// files come first in the writers' queue: there's always progress (Segments.swift's tests cover a pool of one
-// reservation).
-
-/// The chunk buffers every segment decodes into, and the reservations that bound them.
-final class ChunkPool: Sendable {
-    /// The size of every chunk but a segment's last: big enough that a chunk's overhead (a wait, a wake-up, a write)
-    /// is noise, small enough that a writer starts soon after its folder's decoding does.
-    let chunkSize: Int
-    /// The most buffers that exist: the memory budget in chunks.
-    let capacity: Int
-    /// The most buffers one segment reserves: its whole output up to this many chunks, more then cycled.
-    let maximumReservation: Int
-    private let state: Mutex<State>
-
-    struct Waiter: ~Copyable {
-        /// The segment waiting: to reserve (its turn), or for one of its own buffers.
-        let segment: Int
-        /// Resumed with ``retry`` (look again) or ``closed``.
-        let continuation: Continuation<Int, Never>
-    }
-
-    // What a wait ends with: a buffer's index (≥ 0), or one of these.
-    /// Make a buffer (one is reserved, none is free).
-    private static let make = -1
-    private static let closed = -2
-    /// Woken: look again.
-    private static let retry = -3
-    private static let granted = -4
-
-    struct State: ~Copyable {
-        var buffers: [RawStorage] = []
-        var free: [Int32] = []
-        /// Buffers no segment has reserved.
-        var unreserved: Int
-        /// The next segment allowed to reserve.
-        var nextTicket = 0
-        /// Per segment: buffers reserved, buffers in use (published, not yet given back), and whether it's still decoding.
-        var reserved: [Int32]
-        var inUse: [Int32]
-        var decoding: [Bool]
-        var closed = false
-        var reservationWaiters = WaiterQueue<Waiter>(capacity: 4)
-        var bufferWaiters = WaiterQueue<Waiter>(capacity: 4)
-    }
-
-    init(segments: Int, chunkSize: Int, capacity: Int, maximumReservation: Int) {
-        self.chunkSize = chunkSize
-        self.capacity = max(capacity, 1)
-        self.maximumReservation = max(1, min(maximumReservation, self.capacity))
-        state = Mutex(State(
-            unreserved: self.capacity, reserved: [Int32](repeating: 0, count: segments), inUse: [Int32](repeating: 0, count: segments),
-            decoding: [Bool](repeating: false, count: segments)
-        ))
-    }
-
-    /// Buffer `index`.
-    func storage(_ index: Int32) -> RawStorage {
-        state.withLock { $0.buffers[Int(index)] }
-    }
-
-    /// Waits for segment `segment`'s turn and room, then reserves `count` buffers for it.
-    ///
-    /// - Returns: `false` if the pool closed (the extraction stopped).
-    func reserve(_ segment: Int, count: Int) async -> Bool {
-        let count = min(count, capacity)
-        while true {
-            let outcome = await wait(in: state) { state, continuation -> Int? in
-                if state.closed { return Self.closed }
-                if state.nextTicket == segment, state.unreserved >= count {
-                    state.unreserved -= count
-                    state.reserved[segment] = Int32(count)
-                    state.decoding[segment] = true
-                    state.nextTicket = segment + 1
-                    return Self.granted
-                }
-                state.reservationWaiters.append(Waiter(segment: segment, continuation: continuation.take()!))
-                return nil
-            }
-            if outcome == Self.closed { return false }
-            if outcome == Self.granted {
-                // The next segment may be waiting for its turn.
-                wakeReservation()
-                return true
-            }
-        }
-    }
-
-    /// Wakes the reservation waiter whose turn it is, to look again.
-    private func wakeReservation() {
-        let woken: Continuation<Int, Never>? = state.withLock { state in Self.turn(&state) }
-        if let woken { woken.resume(returning: Self.retry) }
-    }
-
-    /// The reservation waiter whose turn it is, taken out of the queue.
-    private static func turn(_ state: inout State) -> Continuation<Int, Never>? {
-        let ticket = state.nextTicket
-        if let waiter = state.reservationWaiters.removeFirst(where: { $0.segment == ticket }) { return waiter.continuation }
-        return nil
-    }
-
-    /// A buffer for segment `segment`'s next chunk: one of its reservation, waiting while all of them hold chunks not
-    /// yet written.
-    ///
-    /// - Returns: The buffer's index, or `nil` if the pool closed.
-    func acquire(_ segment: Int) async -> Int32? {
-        while true {
-            let step = await wait(in: state) { state, continuation -> Int? in
-                if state.closed { return Self.closed }
-                if state.inUse[segment] < state.reserved[segment] {
-                    state.inUse[segment] += 1
-                    if let index = state.free.popLast() { return Int(index) }
-                    return Self.make
-                }
-                state.bufferWaiters.append(Waiter(segment: segment, continuation: continuation.take()!))
-                return nil
-            }
-            switch step {
-            case Self.closed:
-                return nil
-            case Self.make:
-                // A reserved buffer not made yet: made outside the lock (its pages are touched only as it's filled).
-                let buffer = RawStorage(byteCount: chunkSize)
-                return state.withLock { state in
-                    state.buffers.append(buffer)
-                    return Int32(state.buffers.count - 1)
-                }
-            case 0...:
-                return Int32(step)
-            default:
-                // Woken by a release: look again.
-                continue
-            }
-        }
-    }
-
-    /// Gives back a chunk's buffer (its last file has written it, or it failed): to its segment while the segment is
-    /// decoding, to the pool after.
-    func release(_ index: Int32, segment: Int) {
-        let woken: Continuation<Int, Never>? = state.withLock { state in
-            state.free.append(index)
-            state.inUse[segment] -= 1
-            if state.decoding[segment] {
-                if let waiter = state.bufferWaiters.removeFirst(where: { $0.segment == segment }) { return waiter.continuation }
-                return nil
-            }
-            state.reserved[segment] -= 1
-            state.unreserved += 1
-            return Self.turn(&state)
-        }
-        if let woken { woken.resume(returning: Self.retry) }
-    }
-
-    /// Segment `segment` has decoded everything: what it reserved and isn't using goes back to the pool.
-    func finish(_ segment: Int) {
-        state.withLock { state in
-            state.decoding[segment] = false
-            let unused = state.reserved[segment] - state.inUse[segment]
-            state.reserved[segment] -= unused
-            state.unreserved += Int(unused)
-        }
-        wakeReservation()
-    }
-
-    /// Stops everything: every waiter wakes, and every later call fails at once.
-    func close() {
-        var reservations = state.withLock { state in
-            state.closed = true
-            return state.reservationWaiters.removeAll()
-        }
-        var buffers = state.withLock { $0.bufferWaiters.removeAll() }
-        while let waiter = reservations.popFirst() {
-            waiter.continuation.resume(returning: Self.closed)
-        }
-        while let waiter = buffers.popFirst() {
-            waiter.continuation.resume(returning: Self.closed)
-        }
-    }
-}
+// Memory is bounded twice, both in segment order:
+// - The chunks, by the pool: a segment reserves its buffers before it decodes (up to `maximumReservation` chunks, its
+//   whole output when that's smaller), and cycles them (a chunk's buffer freed once written makes room for its next).
+//   Reserving in order means the earliest segment that isn't written always has its buffers, and its files come first
+//   in the writers' queue: there's always progress (ExtractionTests' `segmentsReserveInOrder` covers small pools).
+// - The decoders' windows and models, by an `AsyncOrderedByteBudget` (`SevenZipExtractionOptions.decoderMemory`): a
+//   segment takes its estimate (`FolderDecoder.memory`) once it has its buffers, with the segment's number as its
+//   ticket, so the earliest segment is never starved by later ones; one that won't decode passes its ticket.
 
 /// One segmented folder's chunks: which are decoded, which buffer holds each, and how many of the folder's files still
 /// need each one.
@@ -208,7 +35,14 @@ final class FolderTable: Sendable {
     let fileStarts: [Int]
     /// The substreams that are symbolic links: their targets are copied out as their chunks are decoded.
     let linkSubstreams: [Int]
-    let pool: ChunkPool
+    let pool: AsyncSegmentBufferPool
+    /// The links' targets, back to back in `linkSubstreams`' order (link `k`'s start is `fileStarts[linkSubstreams[k]]
+    /// - captureBase[k]`), or `nil` without links. Written outside the lock by the worker publishing each chunk, each
+    /// byte by the one chunk holding it (chunks are published once, and the bytes are copied before the chunk is
+    /// published, while its worker still owns its buffer); read only once every worker has finished (`withCapture`).
+    private let captures: RawStorage?
+    /// Per link: what to subtract from a folder offset in its target to get its offset in `captures`.
+    private let captureBase: [Int]
     private let state: Mutex<State>
 
     struct Waiter: ~Copyable {
@@ -226,8 +60,6 @@ final class FolderTable: Sendable {
         /// The first chunk that failed, and why (every chunk from it in its segment fails).
         var failures: [(range: Range<Int>, error: SevenZipError)] = []
         var waiters = WaiterQueue<Waiter>(capacity: 8)
-        /// The links' targets, by their index in `linkSubstreams`.
-        var captures: [[UInt8]]
     }
 
     /// A chunk as a writer gets it.
@@ -236,7 +68,7 @@ final class FolderTable: Sendable {
         case failed(SevenZipError)
     }
 
-    init(folder: Int, isEncrypted: Bool, chunkStarts: [Int], chunkSegments: [Int32], fileStarts: [Int], linkSubstreams: [Int], pool: ChunkPool) {
+    init(folder: Int, isEncrypted: Bool, chunkStarts: [Int], chunkSegments: [Int32], fileStarts: [Int], linkSubstreams: [Int], pool: AsyncSegmentBufferPool) {
         self.folder = folder
         self.isEncrypted = isEncrypted
         self.chunkStarts = chunkStarts
@@ -272,10 +104,24 @@ final class FolderTable: Sendable {
                 k += 1
             }
         }
-        state = Mutex(State(
-            buffers: [Int32](repeating: -1, count: chunkCount), users: users, nextRelease: nextRelease,
-            captures: linkSubstreams.map { [UInt8](repeating: 0, count: fileStarts[$0 + 1] - fileStarts[$0]) }
-        ))
+        var captureBase = [Int]()
+        captureBase.reserveCapacity(linkSubstreams.count)
+        var captureBytes = 0
+        for substream in linkSubstreams {
+            captureBase.append(fileStarts[substream] - captureBytes)
+            captureBytes += fileStarts[substream + 1] - fileStarts[substream]
+        }
+        self.captureBase = captureBase
+        if linkSubstreams.isEmpty {
+            captures = nil
+        } else {
+            let storage = RawStorage(byteCount: captureBytes, alignment: RawStorage.small)
+            // Unsafe: the storage's bytes, initialized. Safe: `captureBytes` is within it (its size), and no one else
+            // has it yet. Zeros: a chunk that never comes (stopped) leaves no uninitialized bytes to read.
+            unsafe storage.base.initializeMemory(as: UInt8.self, repeating: 0, count: captureBytes)
+            captures = storage
+        }
+        state = Mutex(State(buffers: [Int32](repeating: -1, count: chunkCount), users: users, nextRelease: nextRelease))
     }
 
     var chunkCount: Int { chunkStarts.count - 1 }
@@ -295,21 +141,32 @@ final class FolderTable: Sendable {
     /// Chunk `index` is decoded into buffer `buffer`: wakes the writers waiting for it, and copies out the link
     /// targets it holds.
     func publish(_ index: Int, buffer: Int32) {
-        let storage = pool.storage(buffer)
         let chunkStart = chunkStarts[index], chunkEnd = chunkStarts[index + 1]
+        // The links overlapping the chunk, copied before it's published (the worker still owns the buffer, and each
+        // byte is this chunk's alone): no lock.
+        if let captures {
+            let storage = pool.storage(buffer)
+            var link = firstLink(endingAfter: chunkStart)
+            while link < linkSubstreams.count {
+                let substream = linkSubstreams[link]
+                let start = max(fileStarts[substream], chunkStart), end = min(fileStarts[substream + 1], chunkEnd)
+                guard start < end else {
+                    if fileStarts[substream] >= chunkEnd { break }
+                    link += 1
+                    continue
+                }
+                // Unsafe: copies the chunk's bytes into the link's place in `captures`. Safe: `start..<end` is within
+                // the chunk (its buffer holds `chunkStart..<chunkEnd`) and within the link's target (its place, from
+                // `captureBase`, within `captures`); no other chunk holds these bytes, and they're read only after
+                // every worker has finished.
+                unsafe captures.pointer(start - captureBase[link])
+                    .copyMemory(from: storage.pointer(start - chunkStart), byteCount: end - start)
+                link += 1
+            }
+        }
         // Whether no file needs the chunk (every one of them was given back already): its buffer goes back at once.
         var unused = false
         var woken: WaiterQueue<Waiter> = state.withLock { state in
-            for (link, substream) in linkSubstreams.enumerated() {
-                let start = max(fileStarts[substream], chunkStart), end = min(fileStarts[substream + 1], chunkEnd)
-                guard start < end else { continue }
-                let source = storage.bytes((start - chunkStart)..<(end - chunkStart))
-                let offset = start - fileStarts[substream]
-                // A link's target: a few bytes, copied one at a time.
-                for index in 0..<source.byteCount {
-                    state.captures[link][offset + index] = source.load(fromByteOffset: index, as: UInt8.self)
-                }
-            }
             if state.users[index] <= 0 {
                 state.buffers[index] = -2
                 unused = true
@@ -336,8 +193,28 @@ final class FolderTable: Sendable {
         }
     }
 
-    /// The link targets, once every chunk is decoded: `nil` for one whose chunks failed.
-    func capture(_ link: Int) -> Result<[UInt8], SevenZipError> {
+    /// The first link whose target ends after folder offset `offset` (`linkSubstreams.count` if none).
+    private func firstLink(endingAfter offset: Int) -> Int {
+        var low = 0, high = linkSubstreams.count
+        while low < high {
+            let middle = (low + high) / 2
+            if fileStarts[linkSubstreams[middle] + 1] <= offset { low = middle + 1 } else { high = middle }
+        }
+        return low
+    }
+
+    /// The index in `linkSubstreams` of `substream` (sorted: a binary search), or `nil` if it isn't a captured link.
+    func link(ofSubstream substream: Int) -> Int? {
+        var low = 0, high = linkSubstreams.count
+        while low < high {
+            let middle = (low + high) / 2
+            if linkSubstreams[middle] < substream { low = middle + 1 } else { high = middle }
+        }
+        return low < linkSubstreams.count && linkSubstreams[low] == substream ? low : nil
+    }
+
+    /// Whether link `link`'s target came, once every chunk is decoded: its chunks' failure if they failed.
+    func capture(_ link: Int) -> Result<Void, SevenZipError> {
         state.withLock { state in
             let substream = linkSubstreams[link]
             let start = fileStarts[substream], end = fileStarts[substream + 1]
@@ -345,8 +222,16 @@ final class FolderTable: Sendable {
                 let first = chunk(containing: start), last = chunk(containing: max(start, end - 1))
                 if failure.range.overlaps(first..<(last + 1)) { return .failure(failure.error) }
             }
-            return .success(state.captures[link])
+            return .success(())
         }
+    }
+
+    /// Link `link`'s target, once every folder worker has finished (a captured one: ``capture(_:)`` succeeded).
+    func withCapture<R, E: Error>(_ link: Int, _ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+        let substream = linkSubstreams[link]
+        let start = fileStarts[substream], end = fileStarts[substream + 1]
+        guard let captures else { return try body(RawSpan()) }
+        return try body(captures.bytes((start - captureBase[link])..<(end - captureBase[link])))
     }
 
     // MARK: The writers' side

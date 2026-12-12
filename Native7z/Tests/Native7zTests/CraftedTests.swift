@@ -1,6 +1,7 @@
 import Bytes
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import Native7z
 import System
@@ -185,8 +186,9 @@ struct CraftedTests {
         }
     }
 
-    /// LZMA2's dictionary byte past 40 indexed past the xz framings when its folder was split at its blocks: refused
-    /// as unsupported properties for the folder's entries, however it's read.
+    /// LZMA2's dictionary byte past 40 names no size (it once indexed past the xz framings LZMA2 was decoded behind,
+    /// when its folder was split at its blocks): refused as unsupported properties for the folder's entries, however
+    /// it's read.
     @Test
     func lzma2DictionaryPastForty() async throws {
         let directory = try TemporaryDirectory(prefix: "Native7zTests")
@@ -196,7 +198,7 @@ struct CraftedTests {
         var options = SevenZipExtractionOptions()
         // A segment per block: the split path.
         options.minimumSegment = 0
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         for dictionary: UInt8 in [16, 40, 41, 0xFF] {
             let folder = Crafted.Folder(
                 method: [0x21], properties: [dictionary], packed: Crafted.lzma2([first, second]), size: 500, substreams: [300, 200],
@@ -204,7 +206,7 @@ struct CraftedTests {
             )
             let archive = try Crafted.open(Crafted.archive([folder], entries), named: "dictionary-\(dictionary).7z", in: directory)
             let (summary, root) = try await Fixtures.extract(archive, into: directory, name: "out-\(dictionary)", options: options)
-            let failures = await archive.verify()
+            let failures = try await archive.verify()
             if dictionary <= 40 {
                 #expect(summary.failures.isEmpty, "\(dictionary): \(summary.failures)")
                 #expect(failures.isEmpty)
@@ -224,7 +226,7 @@ struct CraftedTests {
         let directory = try TemporaryDirectory(prefix: "Native7zTests")
         defer { directory.remove() }
         var options = SevenZipExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         // A solid Copy folder claiming 64 MiB from 64 bytes: a link of all but its last byte, then a file.
         let claimed: UInt64 = 64 << 20
         let solid = Crafted.Folder(packed: Array(repeating: 0x4C, count: 64), size: claimed, substreams: [claimed - 1, 1], crcs: .some(nil))
@@ -278,7 +280,7 @@ struct CraftedTests {
         ]
         var options = SevenZipExtractionOptions()
         options.existingItems = policy
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         for (name, items) in cases {
             let folders = items.filter { !$0.0.isDirectory }.map { Crafted.Folder(packed: Array($0.1.utf8)) }
             let archive = try Crafted.open(Crafted.archive(folders, items.map(\.0)), named: "\(name).7z", in: directory)
@@ -312,7 +314,7 @@ struct CraftedTests {
         let folders = items.filter { !$0.0.isDirectory }.map { Crafted.Folder(packed: Array($0.1.utf8)) }
         let archive = try Crafted.open(Crafted.archive(folders, items.map(\.0)), named: "dots.7z", in: directory)
         var options = SevenZipExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
         let (summary, root) = try await Fixtures.extract(archive, into: directory, name: "dots", options: options)
         #expect(summary.failures.map(\.error) == [.disk(.unsafePath("..")), .disk(.unsafePath("."))])
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.path(percentEncoded: false)) == ["x"])

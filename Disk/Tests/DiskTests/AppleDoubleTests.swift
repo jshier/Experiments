@@ -1,6 +1,7 @@
 import Bytes
 import BytesTestSupport
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Testing
 
@@ -24,6 +25,25 @@ import Testing
         LegacyAppleDouble(bytes, skippingQuarantine: skippingQuarantine, keepsResourceFork: keepsResourceFork).map {
             Parsed(attributes: $0.attributes.bytes, accessControlList: $0.accessControlList)
         }
+    }
+
+    /// The targets AppleDouble names give, by bytes and as strings alike: `__MACOSX` dropped only as the first
+    /// component, combining marks part of the name (by bytes, never characters).
+    @Test(arguments: [
+        ("._a", "a"), ("a/._b", "a/b"), ("__MACOSX/._a", "a"), ("__MACOSX/x/._b", "x/b"), ("__MACOSX", nil),
+        ("__MACOSXy/._a", "__MACOSXy/a"), ("x/__MACOSX/._a", "x/__MACOSX/a"), ("._", nil), ("a/._", nil), ("a/b", nil),
+        (".a", nil), ("a/.b", nil), ("/._a", "a"), ("__MACOSX//._a", "a"), ("__MACOS/._a", "__MACOS/a"),
+        ("d/e/f/._name.txt", "d/e/f/name.txt"), ("", nil), ("a/._\u{301}x", "a/\u{301}x"), ("._\u{301}", "\u{301}"),
+        ("__MACOSX/\u{301}d/._a", "\u{301}d/a"),
+    ] as [(String, String?)])
+    func targets(_ path: String, _ expected: String?) {
+        let bytes = Array(path.utf8)
+        let byBytes = AppleDouble.target(ofBytes: bytes.span.bytes).map { parent, name in
+            let name = String(decoding: bytes[name], as: UTF8.self)
+            return parent.isEmpty ? name : String(decoding: bytes[parent], as: UTF8.self) + "/" + name
+        }
+        #expect(byBytes.map { Array($0.utf8) } == expected.map { Array($0.utf8) }, "\(path)")
+        #expect(AppleDouble.target(of: path).map { Array($0.utf8) } == expected.map { Array($0.utf8) }, "\(path)")
     }
 
     /// Both parsers, every combination of options.

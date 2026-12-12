@@ -13,6 +13,130 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-11 malloc round (baselines `a2-before` → `a2-step2` → `a2-after` under load; round total `sweep-after` → `round-after` on a quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+Plan: `Writeups/Malloc-Syscall-Plan-2026-12-11.md`; lessons: `LESSONS.md`, "Mallocs and system calls toward zero".
+
+- **Lane jobs without allocations** (`Lanes.swift`): a job's values and a capture-free body go into a reused
+  `LaneJob` node from a free list under the lanes' Mutex (224 bytes: 160 for the call, 64 for the result), the call
+  through an `any LaneCallable.Type`, the submitter waiting on an `UnsafeContinuation`; lanes start with
+  `dispatch_async_f` (found with `dlsym`; `queue.async` the fallback). DEBUG nodes carry `SyscallFaults.current` and
+  `DescriptorAudit.scope`. `Tools/calls --callee 'swift_allocObject|_Block_copy|swift_task_create'` finds nothing on
+  `run`/`submit`/`drain`/`perform`. Persistent parked lanes not adopted (they trade Dispatch's 4 syscalls per job for
+  semaphore traps).
+- **Writers by the work**: public `ExtractionSettings.expectedWork: ExpectedWork?`; `Extraction.run` starts
+  `min(writers, entries + bytes/1 MiB)` (one 32 KB file no longer starts 24 writers: 233 → 50 mallocs). Drivers set it
+  (NativeZip, Native7z, NativeRar, NativeMacEncodings).
+- `JobQueue.tryPop` skips the lock on an atomic count of 0; the progress slots are one 128-byte-aligned block; large-file
+  tables are made at the first large file and `WorkTimings` only with `collectsTimings`.
+- **Directories by name**: a directory needing only attributes gets one `setattrlistat(root, "path/", FSOPT_NOFOLLOW |
+  FSOPT_NOFOLLOW_ANY [| FSOPT_RESOLVE_BENEATH])` instead of `openat` + `fsetattrlist` + `close`. The trailing `/` came
+  from the review: without it, a hard link to a file outside the destination swapped in at the directory's name got the
+  directory's mode and times (confirmed by a probe and `directoryMetadataNeverLandsOnAHardLinkedFile`). No benchmark tree
+  has directory metadata to set, so no row shows it (1 syscall instead of 3 per such directory).
+- `AppleDouble.target(ofBytes:)` (ZIP's byte keys; `target(of:)` built on it no longer splits names by grapheme
+  cluster); `ExtendedAttributeBlob.append(name: RawSpan, value: RawSpan)`, `removeAll(keepingCapacity:)`, one geometric
+  reservation per attribute (NativeAEA's tar walker uses it instead of its own copy of the encoding).
+- Prepared batches of 64 files saved ~3,000 of 84,000 syscalls on the 20,000-file rows but single-writer extraction was
+  8–10% slower in two loaded runs: defaults kept at 16 files / 512 KiB, now `package` settings.
+- Tests: `LaneJobTests` (every kind of job through the nodes, faults following jobs to lanes, cancellation, idle close),
+  `WriterSizingTests`, two containment tests; a `package` `ExtractionSettings.onJobWait` hook replaced the gated tests'
+  20–100 ms delays (removing the call makes `.underWay` hang); the 0–4 ms `truncate` race moved to
+  `MappingBulkTests`. 215 tests pass; bulk 12.
+- Thresholds: `FileWriter-1000-small-files` 0; `Non-ASCII-names-2000-small-files` keeps its 0–1,050 range (measured 75
+  in `round-after`, 249 in the thresholds run).
+
+| Row | sweep-after mallocs | round-after mallocs |
+|---|---:|---:|
+| One file: 32 KB | 233 | 50 |
+| Single writer: 2,000 small files | 696 | 68 |
+| Single writer: 20,000 small files | 6,343 | 85 |
+| Small files: 2,000 x 1-8 KB | 939 | 478 |
+| Small files: 20,000 x 1-8 KB | 4,323 | 496 |
+| Workers: 20,000 small files: 4 writers, width 4 | 6,419 | 147 |
+| Workers: 20,000 small files: 24 writers, width 6 | 4,339 | 499 |
+| Compressed: 2,000 x 1-64 KB: LZBITMAP (aa) | 989 | 551 |
+| Extended attributes: 2,000 files x 3 | 993 | 529 |
+| Hard links: 2,000 files + 2,000 links | 983 | 522 |
+| Large file: 1 GB, 8 MiB writes | 987 | 205 |
+| Large file: 1 GB, LZBITMAP | 6,383 | 217 |
+| Non-ASCII-names-2000-small-files | 711 | 75 |
+| Xcode-like: 5,000 files, LZBITMAP | 4,029 | 702 |
+| Xcode-like: 5,000 files, plain | 2,413 | 577 |
+
+Syscalls didn't change (Dispatch's 4 per job remain) except One file 31 → 17 (one writer) and "Large file: 1 GB, one
+write" 31 → 61 (not investigated). Times on the quiet machine: two reruns of "Large file: 1 GB, 8 MiB writes" read
+157/159 ms against 156 (the `round-after` run's 253 was an outlier); the earlier loaded runs showed single writer
+20,000 files −7–10%.
+
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (phase B below, and the formats' adoption): the full suite in a
+worktree at 26c0059 and in a frozen copy of the working tree, one after the other (`Tools/bench-table Disk --metric
+'Instructions|Malloc|yscall' sweep-before sweep-after`). Judged by mallocs, system calls, and instructions (Spotlight and
+another agent's tests were running). **Mallocs and system calls: no change beyond each row's spread** (every row
+within ±1%, ±11 mallocs at most). **Instructions** moved −9.5% to +13.7% across the 59 rows, both ways, as this
+suite's file-system rows do (the kernel's instructions are counted). Two more rounds of the six rows that rose most,
+before and after alternated, overlap everywhere (minimums of the rounds):
+
+| Row | sweep p50 before → after | Rounds' minimums before | after |
+|---|---|---|---|
+| FileWriter-1000-small-files | 1.237 G → 1.377 G (+11.3%) | 1.202–1.224 G | 1.215–1.221 G |
+| Non-ASCII-names-2000-small-files | +7.7% (minimum) | 2.029–2.344 G | 2.121–2.384 G |
+| Queue: 20,000 small files, 1,024 jobs | +13.7% (minimum) | 22.18–23.11 G | 22.37–22.95 G |
+| Workers: 20,000 small files: 1 writers, width 1 | +4.0% (minimum) | 21.35–21.96 G | 21.25–21.60 G |
+| Compressed: 2,000 x 1-64 KB: LZFSE | 7.323 G → 7.768 G (+6.1%) | 6.924–7.105 G | 6.944–7.117 G |
+| Small files: 20,000 x 1-8 KB, quarantined | +3.4% (minimum) | 26.62–27.06 G | 26.16–26.64 G |
+
+`FileWriter.writeFile`'s call sites are the same in both binaries (`Tools/calls`). Not a regression; times weren't
+compared.
+
+Thresholds: `FileWriter-1000-small-files` stays 0 (0 measured). `Non-ASCII-names-2000-small-files` was a range of
+0–250 mallocs, set on the M1 Max at 84; on this machine the row measures 709 (and 886–890 for the p90, its first
+iteration) in six runs of both trees, so it failed before this change set too. It is now 0–1,050: the same 166 above
+the measured p90 as the M1 Max's range had, still far under the +2,000 a second allocation per name would add. The
+single-writer ASCII row measures about the same (694–877), so the growth from 84 is the extraction's own, not the
+names'; it predates this change set and isn't attributed here. `thresholds check` passes.
+
+## 2026-12-10, later: the formats' shared pieces and the consistency fixes (phase B of Writeups/Archive-Shared-Plan-2026-12-10.md)
+
+M3 Ultra (24 performance and 8 efficiency cores), macOS 27.2.1, Swift 6.4.4 (Xcode 27.3), load 10–14 (other agents
+building): counts are the numbers, times aren't. Baselines `phaseb-before`/`phaseb-after` (plain) and
+`phaseb-syscalls-before`/`phaseb-syscalls-after` (`SyscallCounting`), p90 of each run:
+
+| Benchmark | Metric | before | after |
+|---|---|---|---|
+| FileWriter-1000-small-files | Mallocs | 0 | 0 |
+| | Disk syscalls | 5,000 | 5,000 |
+| | Instructions | 1.438 G | 1.372 G |
+| Non-ASCII-names-2000-small-files | Mallocs | 711 (713 in the syscalls build) | 711 (714) |
+| | Disk syscalls | 8,026 | 8,026 |
+| | Instructions | 2.420 G | 2.403 G |
+
+Instructions move ±5% between runs here (the kernel's included). The first "after" run read 714 mallocs for 2,000
+non-ASCII names: the two new phases took `ExtractionReport.phaseSeconds` from 6 keys to 8, past a dictionary's first
+8 buckets, so it grew once more. The planner's `phases` now reserves every phase at once (one allocation, where the
+growth from empty had taken four): 711 again.
+
+What changed:
+- **New (public):** `WriterLocal<Value: ~Copyable>` (a slot per writer by `FileOutput.writerIndex`, made on first use:
+  a fixed table each writer writes only at its own index, no lock; members `@export(implementation)`);
+  `ExpectedWork` and `ExtractionProgress.addExpected(_:)`; `Extraction.run(into:source:settings:mappingDisk:_:)` (the
+  format's own error, the target closed on every path); `EntryError.flattened(_:)`; `MappedFile.ReadAhead` (NativeRar's
+  rule, its step `package` and tested without the advice); `Timestamp(windowsFileTime:)` (RAR's conversion,
+  checked against 7z's on 30,009 values); the `DiskTesting` product with `.diskLifetimes`.
+- **Renamed:** `MappedFile.isCopy` → `isPrivateCopy`; the internal `HardLinkRecord.isCopy` → `isFileCopy`, `copyPass` →
+  `refusedLinkCopyPass`. `ExtractionPhase` gained `fileCopies` and `refusedLinkCopies` (timed apart from `hardLinks` and
+  `directories`). `makeFileCopy`, `openCopySource`, `copyRefusedHardLink` and `copyRefusedLinkToLink` moved to
+  Destination.swift beside `makeHardLink`.
+- **Fixed:** the file-copy pass's check for a later entry at a copy's source discarded the volume probe's error (`try?`)
+  and went on to copy, which could copy what that later entry made. The error now fails the copy
+  (`FileCopyTests.copyWhoseLaterCheckFails`: the probe directory's `mkdirat` failed; with the fix taken out, the copy
+  was made).
+
+Not measured: `Tools/calls --callee swift_allocObject` on `WriterLocal`'s accessors needs a client release build, and
+none uses it yet (NativeRar and Native7z adopt it in phase C).
+
 ## 2026-12-10: `MappedFile.willNeed`, read-ahead for a mapped cold file (M3 Ultra, load 4–7)
 
 `madvise(MADV_WILLNEED)` on a page-aligned range of a mapping: advice, no wait. NativeRar's `DataReader` keeps 32 MiB

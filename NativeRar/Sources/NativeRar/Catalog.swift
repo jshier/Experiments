@@ -1,11 +1,15 @@
 internal import Bytes
+internal import BytesCompression
+internal import BytesCrypto
 public import Disk
 
 /// A file, directory, or link in a RAR archive.
 public struct RarEntry: Sendable, Hashable {
     /// What an entry is.
     public enum Kind: UInt8, Sendable, Hashable {
+        /// A file with data (or an unknown redirection's: its data isn't extracted).
         case file
+        /// A directory.
         case directory
         /// A symbolic link: a Unix one, or a Windows symbolic link or junction (its target converted as unrar converts
         /// it on Unix: `\??\` dropped, `\` made `/`).
@@ -18,8 +22,11 @@ public struct RarEntry: Sendable, Hashable {
 
     /// The system the archive was made on: it says how ``attributes`` read.
     public enum HostSystem: Sendable, Hashable {
+        /// Windows (0): ``RarEntry/attributes`` are Windows' attribute bits.
         case windows
+        /// Unix (1): ``RarEntry/attributes`` are an `st_mode`.
         case unix
+        /// A host RAR5 doesn't define, as stored.
         case other(UInt64)
     }
 
@@ -28,6 +35,7 @@ public struct RarEntry: Sendable, Hashable {
     /// The name as stored: components separated by `/`, ended at a NUL or at the first byte that isn't UTF-8 (as unrar
     /// on macOS reads it). A Windows archive's `\` is `_` (unrar's rule on Unix: it can't be a separator there).
     public let path: String
+    /// What the entry is.
     public let kind: Kind
     /// The data's size (`nil`: the archive says it's unknown). 0 for directories and links.
     public let size: UInt64?
@@ -35,13 +43,17 @@ public struct RarEntry: Sendable, Hashable {
     public let packedSize: UInt64
     /// The CRC-32 of the data, if recorded (and not replaced by a BLAKE2sp hash, which unrar checks instead).
     public let crc: UInt32?
-    /// The BLAKE2sp hash of the data, if recorded.
-    public let blake2sp: [UInt8]?
+    /// The BLAKE2sp hash, kept as a `Hashable` value (``blake2sp`` is its bytes).
+    let hash: Digest32?
+    /// The last modification time, if stored.
     public let modificationTime: Timestamp?
+    /// The creation time, if stored (the high-precision times record).
     public let creationTime: Timestamp?
+    /// The last access time, if stored (the high-precision times record).
     public let accessTime: Timestamp?
     /// The attributes as stored: Windows' attribute bits, or a Unix `st_mode` (``host``).
     public let attributes: UInt64
+    /// The system the archive was made on.
     public let host: HostSystem
     /// Whether the data is encrypted.
     public let isEncrypted: Bool
@@ -58,6 +70,9 @@ public struct RarEntry: Sendable, Hashable {
     /// The Unix owner record, when stored.
     public let owner: RarOwner?
 
+    /// The BLAKE2sp hash of the data, if recorded (32 bytes).
+    public var blake2sp: InlineArray<32, UInt8>? { hash?.bytes }
+
     /// The Unix permissions (`st_mode`'s low 12 bits) of an entry archived on Unix.
     public var mode: UInt16? {
         guard host == .unix else { return nil }
@@ -65,13 +80,52 @@ public struct RarEntry: Sendable, Hashable {
     }
 }
 
+/// 32 bytes (a BLAKE2sp hash) as a value: equal and hashed by their bytes (`InlineArray` is neither `Equatable` nor
+/// `Hashable`).
+struct Digest32: Sendable, Hashable {
+    var bytes: InlineArray<32, UInt8>
+
+    init(_ bytes: InlineArray<32, UInt8>) {
+        self.bytes = bytes
+    }
+
+    /// The first 32 bytes of `span`.
+    ///
+    /// - Precondition: `span` holds at least 32 bytes.
+    init(copying span: RawSpan) {
+        var bytes = InlineArray<32, UInt8>(repeating: 0)
+        for index in 0..<32 {
+            bytes[index] = span.load(fromByteOffset: index, as: UInt8.self)
+        }
+        self.bytes = bytes
+    }
+
+    static func ==(a: Self, b: Self) -> Bool {
+        a.bytes.span.bytes.bytesEqual(b.bytes.span.bytes)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        for index in 0..<32 {
+            hasher.combine(bytes[index])
+        }
+    }
+
+    /// Whether `bytes` hash to this digest.
+    func isBLAKE2sp(of data: RawSpan) -> Bool {
+        BLAKE2sp.hash(data).span.bytes.bytesEqual(bytes.span.bytes)
+    }
+}
+
 /// An archive's entries, in order: each ``RarEntry`` is made when it's read (the archive keeps them compact).
 public struct RarEntries: RandomAccessCollection, Sendable {
     let catalog: Catalog
 
+    /// 0.
     public var startIndex: Int { 0 }
+    /// The number of entries.
     public var endIndex: Int { catalog.count }
 
+    /// The entry at `position`, made from the catalog's record.
     public subscript(position: Int) -> RarEntry {
         catalog.entry(position)
     }
@@ -80,9 +134,18 @@ public struct RarEntries: RandomAccessCollection, Sendable {
 /// A part of an entry's packed data: a range of a volume, and for a part another follows, the checksum that volume
 /// records for its packed bytes (an index in ``Catalog/checks``).
 struct Piece: Sendable {
+    /// The checksum a volume records for its part of a split file's packed data.
     enum Check: Sendable {
         case crc(UInt32)
-        case blake2sp([UInt8])
+        case blake2sp(Digest32)
+
+        /// Whether `bytes` (the part's packed data) match it.
+        func matches(_ bytes: RawSpan) -> Bool {
+            switch self {
+            case let .crc(expected): CRC32.checksum(bytes) == expected
+            case let .blake2sp(expected): expected.isBLAKE2sp(of: bytes)
+            }
+        }
     }
 
     var volume: Int32
@@ -149,8 +212,8 @@ struct EntryData {
     var dictionarySize: Int
     var extendedDistances: Bool
     var solid: Bool
-    /// Why the data can't be decoded (an unknown algorithm, a dictionary past 64 GiB), or `nil`.
-    var unsupported: String?
+    /// The compression, when the data can't be decoded (an unknown algorithm, a dictionary past 64 GiB), or `nil`.
+    var unsupported: RarCompression?
     var isEncrypted: Bool
     /// A link or a copy: no data of its own.
     var isRedirection: Bool
@@ -175,9 +238,6 @@ struct Catalog: Sendable {
     /// How many service headers this reader skips (`QO`, `RR`, `ACL`, `STM`, …).
     private(set) var skippedServices = 0
 
-    /// unrar's `UNPACK_MAX_DICT`: 64 GiB.
-    static let maximumDictionary: UInt64 = 0x10_0000_0000
-
     var count: Int { records.count }
 
     init() {}
@@ -191,7 +251,7 @@ struct Catalog: Sendable {
             headers += volume.headers.fileCount
             nameBytes += volume.headers.nameBytes
         }
-        builder.catalog.reserve(entries: headers, nameBytes: nameBytes)
+        builder.catalog.reserve(entries: headers, nameBytes: nameBytes, volumes: volumes.count)
         for (index, volume) in volumes.enumerated() {
             _ = try HeaderParser.volume(volume.file.bytes, index: index, into: &builder)
         }
@@ -199,11 +259,17 @@ struct Catalog: Sendable {
         self = builder.catalog
     }
 
-    private mutating func reserve(entries: Int, nameBytes: Int) {
+    private mutating func reserve(entries: Int, nameBytes: Int, volumes: Int) {
         records.reserveCapacity(entries)
         pieces.reserveCapacity(entries)
         names.reserveCapacity(nameBytes)
+        // A packed checksum per part before a volume's end: at most one split header crosses each boundary.
+        checks.reserveCapacity(max(volumes - 1, 0))
+        hashesReservation = entries * 32
     }
+
+    /// The hashes' room, taken on the first hash (an archive has a hash for every file or for none, mostly).
+    private var hashesReservation = 0
 
     /// A catalog of one record of `other`'s (the comment's data, read as a file): the arrays shared.
     init(single record: EntryRecord, of other: Catalog) {
@@ -225,10 +291,10 @@ struct Catalog: Sendable {
         case 1: .unix
         default: .other(UInt64(record.hostOS))
         }
-        let hash: [UInt8]? = record.hash >= 0 ? Array(hashes[(Int(record.hash) * 32)..<(Int(record.hash) * 32 + 32)]) : nil
+        let hash = digest(record)
         return RarEntry(
             index: index, path: path(record), kind: record.kind, size: size(record), packedSize: UInt64(record.packedSize),
-            crc: hash == nil && record.flags.contains(.hasCRC) ? record.crc : nil, blake2sp: hash,
+            crc: hash == nil && record.flags.contains(.hasCRC) ? record.crc : nil, hash: hash,
             modificationTime: modificationTime(record), creationTime: rare?.creation, accessTime: rare?.access,
             attributes: record.attributes, host: host, isEncrypted: record.flags.contains(.encrypted),
             isSolid: record.compression & 0x40 != 0, method: Int((record.compression >> 7) & 7),
@@ -255,10 +321,10 @@ struct Catalog: Sendable {
         return Timestamp(seconds: record.modificationSeconds, nanoseconds: record.modificationNanoseconds)
     }
 
-    func times(_ index: Int) -> (modification: Timestamp?, creation: Timestamp?, access: Timestamp?) {
+    func times(_ index: Int) -> EntryTimes {
         let record = records[index]
         let rare = record.rare >= 0 ? rare[Int(record.rare)] : nil
-        return (modificationTime(record), rare?.creation, rare?.access)
+        return EntryTimes(modification: modificationTime(record), creation: rare?.creation, access: rare?.access)
     }
 
     func path(_ index: Int) -> String { path(records[index]) }
@@ -275,7 +341,7 @@ struct Catalog: Sendable {
 
     /// Whether an entry's path is `bytes`.
     func pathEquals(_ index: Int, _ bytes: RawSpan) -> Bool {
-        withPath(index) { path in path.byteCount == bytes.byteCount && Self.equal(path, bytes) }
+        withPath(index) { path in path.bytesEqual(bytes) }
     }
 
     func linkTarget(_ index: Int) -> String? { linkTarget(records[index]) }
@@ -286,12 +352,15 @@ struct Catalog: Sendable {
         return String(decoding: names[start..<(start + Int(record.targetCount))], as: UTF8.self)
     }
 
-    /// An entry's expected checksums: its BLAKE2sp hash (32 bytes) if it has one, else its CRC-32.
-    func checksum(_ record: EntryRecord) -> (crc: UInt32?, hash: [UInt8]?) {
-        if record.hash >= 0 {
-            let start = Int(record.hash) * 32
-            return (nil, Array(hashes[start..<(start + 32)]))
-        }
+    /// An entry's BLAKE2sp hash, if it has one.
+    func digest(_ record: EntryRecord) -> Digest32? {
+        guard record.hash >= 0 else { return nil }
+        return Digest32(copying: hashes.span.bytes.extracting((Int(record.hash) * 32)..<(Int(record.hash) * 32 + 32)))
+    }
+
+    /// An entry's expected checksums: its BLAKE2sp hash if it has one, else its CRC-32.
+    func checksum(_ record: EntryRecord) -> (crc: UInt32?, hash: Digest32?) {
+        if let digest = digest(record) { return (nil, digest) }
         return (record.flags.contains(.hasCRC) ? record.crc : nil, nil)
     }
 
@@ -311,35 +380,26 @@ struct Catalog: Sendable {
         )
     }
 
-    /// The dictionary a record's compression information gives (0 for a directory), and why it can't be decoded.
-    static func dictionary(_ record: EntryRecord) -> (size: UInt64, extendedDistances: Bool, unsupported: String?) {
+    /// The dictionary a record's compression information gives (0 for a directory), and the compression when it can't
+    /// be decoded (BytesCompression's `RAR5Parameters` reads it).
+    static func dictionary(_ record: EntryRecord) -> (size: UInt64, extendedDistances: Bool, unsupported: RarCompression?) {
         let compression = UInt64(record.compression)
-        let algorithm = compression & 0x3F
-        if algorithm > 1 { return (0, false, "compression algorithm \(algorithm)") }
+        if compression & 0x3F > 1 { return (0, false, RarCompression(information: compression)) }
         guard !record.flags.contains(.directory) else { return (0, false, nil) }
-        var dictionary: UInt64 = 0x20000 << ((compression >> 10) & (algorithm == 0 ? 0x0F : 0x1F))
-        var extendedDistances = false
-        if algorithm == 1 {
-            dictionary += dictionary / 32 * ((compression >> 15) & 0x1F)
+        do throws(BytesError) {
             // RAR7's header over RAR5's algorithm (appended to a RAR5 solid stream) has 64 distance codes.
-            extendedDistances = compression & 0x10_0000 == 0
-            if dictionary > maximumDictionary { return (dictionary, extendedDistances, "a dictionary of \(dictionary) bytes") }
+            let parameters = try RAR5Parameters(compressionInfo: compression)
+            return (UInt64(parameters.dictionarySize), parameters.algorithm == .rar7, nil)
+        } catch {
+            // Past unrar's `UNPACK_MAX_DICT`, 64 GiB.
+            return (RAR5Parameters.dictionarySize(compressionInfo: compression), false, RarCompression(information: compression))
         }
-        return (dictionary, extendedDistances, nil)
     }
 
     /// The memory the catalog holds: its arrays' capacities (what opening an archive keeps per entry).
     var footprint: Int {
         records.capacity * MemoryLayout<EntryRecord>.stride + names.capacity + pieces.capacity * MemoryLayout<Piece>.stride
             + checks.capacity * MemoryLayout<Piece.Check>.stride + hashes.capacity + rare.capacity * MemoryLayout<RareFields>.stride
-    }
-
-    static func equal(_ a: RawSpan, _ b: RawSpan) -> Bool {
-        guard a.byteCount == b.byteCount else { return false }
-        for offset in 0..<a.byteCount where a.load(fromByteOffset: offset, as: UInt8.self) != b.load(fromByteOffset: offset, as: UInt8.self) {
-            return false
-        }
-        return true
     }
 
     // MARK: Adding entries
@@ -358,7 +418,7 @@ struct Catalog: Sendable {
                 if let blake = part.blake2sp {
                     check = Int32(checks.count)
                     let file = volumes[part.volume].file
-                    checks.append(.blake2sp([UInt8](copying: file.bytes.extracting(blake))))
+                    checks.append(.blake2sp(Digest32(copying: file.bytes.extracting(blake))))
                 } else if let crc = part.crc {
                     check = Int32(checks.count)
                     checks.append(.crc(crc))
@@ -390,7 +450,8 @@ struct Catalog: Sendable {
         if let range = last.blake2sp {
             guard hashes.count / 32 < Int(Int32.max) else { throw .invalidHeader("archive (too many entries)") }
             hash = Int32(hashes.count / 32)
-            Self.appendBytes(lastFile.bytes.extracting(range), into: &hashes)
+            if hashes.capacity == 0 { hashes.reserveCapacity(hashesReservation) }
+            hashes.append(copying: lastFile.bytes.extracting(range))
         }
         var rareIndex: Int32 = -1
         let fields = RareFields(
@@ -471,21 +532,12 @@ struct Catalog: Sendable {
         }
     }
 
-    /// `bytes` up to a NUL and then their valid UTF-8 prefix, appended.
+    /// `bytes` up to a NUL and then their valid UTF-8 prefix (what Swift's decoder accepts: an overlong form, a
+    /// surrogate, or a code point past U+10FFFF ends them, as unrar's `UtfToWide` stops), appended.
     private static func append(_ bytes: RawSpan, into names: inout [UInt8]) {
-        var end = 0
-        while end < bytes.byteCount, bytes.load(fromByteOffset: end, as: UInt8.self) != 0 {
-            end += 1
-        }
-        let valid = RarNames.validUTF8Prefix(bytes.extracting(0..<end))
-        appendBytes(bytes.extracting(0..<valid), into: &names)
-    }
-
-    /// `bytes` appended (no array made for them).
-    static func appendBytes(_ bytes: RawSpan, into array: inout [UInt8]) {
-        for offset in 0..<bytes.byteCount {
-            array.append(bytes.load(fromByteOffset: offset, as: UInt8.self))
-        }
+        let end = bytes.firstByteOffset { $0.matching(0) } ?? bytes.byteCount
+        let name = bytes.extracting(0..<end)
+        names.append(copying: name.extracting(0..<name.utf8ValidPrefixByteCount))
     }
 }
 
@@ -513,7 +565,7 @@ private struct CatalogBuilder: HeaderVisitor {
             // the first; a split-before header anywhere else is damage).
             let previous = open.last.map { volumes[$0.volume].file }, current = volumes[header.volume].file
             guard let last = open.last, last.splitAfter, last.isService == header.isService, last.volume != header.volume,
-                  let previous, Catalog.equal(previous.bytes.extracting(last.name), current.bytes.extracting(header.name))
+                  let previous, previous.bytes.extracting(last.name).bytesEqual(current.bytes.extracting(header.name))
             else {
                 throw .invalidHeader("file header of '\(name(header))' (continues nothing)")
             }
@@ -548,52 +600,12 @@ private struct CatalogBuilder: HeaderVisitor {
     }
 }
 
-/// Names' bytes as unrar reads them.
-package enum RarNames {
-    /// How many leading bytes of `bytes` are whole UTF-8 sequences, as unrar's `UtfToWide` decodes them, and as Swift's
-    /// decoder accepts them (an overlong form, a surrogate, or a code point past U+10FFFF ends them).
-    package static func validUTF8Prefix(_ bytes: [UInt8]) -> Int {
-        validUTF8Prefix(bytes.span.bytes)
-    }
-
-    package static func validUTF8Prefix(_ bytes: RawSpan) -> Int {
-        let count = bytes.byteCount
-        var index = 0
-        while index < count {
-            let lead = bytes.load(fromByteOffset: index, as: UInt8.self)
-            if lead < 0x80 {
-                index += 1
-                continue
-            }
-            let length = lead >> 5 == 6 ? 2 : lead >> 4 == 14 ? 3 : lead >> 3 == 30 ? 4 : 0
-            guard length > 0, index + length <= count else { return index }
-            for next in (index + 1)..<(index + length) where bytes.load(fromByteOffset: next, as: UInt8.self) & 0xC0 != 0x80 {
-                return index
-            }
-            // What Swift's decoder would replace ends the name too: the second byte's range after E0, ED, F0, F4
-            // (Unicode's table 3-7), no C0, C1, or F5 and above.
-            let second = bytes.load(fromByteOffset: index + 1, as: UInt8.self)
-            let valid = switch lead {
-            case 0xC0, 0xC1, 0xF5...: false
-            case 0xE0: second >= 0xA0
-            case 0xED: second < 0xA0
-            case 0xF0: second >= 0x90
-            case 0xF4: second < 0x90
-            default: true
-            }
-            guard valid else { return index }
-            index += length
-        }
-        return index
-    }
-}
-
 /// Paths as unrar makes them on Unix: an entry's name, and a hard link's or file copy's target.
-package enum RarPaths {
+enum RarPaths {
     /// Where unrar's `ConvertPath` starts the path on Unix (its only separator `/`, no drive letters): past the last
     /// `/../` (or a final `/..`), then past a `//server/share/` prefix and leading runs of `.` and `/`, repeatedly.
     /// What's left is what unrar extracts to (`d/../a` is `a`, not `d/a`).
-    package static func convertedStart(_ bytes: RawSpan) -> Int {
+    static func convertedStart(_ bytes: RawSpan) -> Int {
         let count = bytes.byteCount
         func at(_ index: Int) -> UInt8 { index < count ? bytes.load(fromByteOffset: index, as: UInt8.self) : 0 }
         let slash = UInt8(ascii: "/"), dot = UInt8(ascii: ".")
@@ -637,7 +649,7 @@ package enum RarPaths {
     }
 
     /// Whether the bytes `ConvertPath` removed are only `./` steps (nothing worth reporting).
-    package static func removedOnlyCurrentDirectories(_ bytes: RawSpan, upTo start: Int) -> Bool {
+    static func removedOnlyCurrentDirectories(_ bytes: RawSpan, upTo start: Int) -> Bool {
         var index = 0
         while index < start {
             guard index + 1 < start, bytes.load(fromByteOffset: index, as: UInt8.self) == UInt8(ascii: "."),
@@ -651,7 +663,7 @@ package enum RarPaths {
     /// A hard link's or file copy's target as unrar resolves it (`SlashToNative`: every `\` a `/`, whatever the host;
     /// then `ConvertPath`), then cleaned as an entry's name is: the destination path it names, or `nil` if nothing's
     /// left.
-    package static func target(_ text: String) -> [UInt8]? {
+    static func target(_ text: String) -> [UInt8]? {
         var bytes = Array(text.utf8)
         for index in bytes.indices where bytes[index] == UInt8(ascii: "\\") {
             bytes[index] = UInt8(ascii: "/")
@@ -661,7 +673,7 @@ package enum RarPaths {
 
     /// An entry's name as unrar converts it (`ConvertPath`), then cleaned by Disk (empty and `.` components): its path in
     /// the destination, or `nil` if nothing's left.
-    package static func destination(_ bytes: RawSpan) -> [UInt8]? {
+    static func destination(_ bytes: RawSpan) -> [UInt8]? {
         let start = convertedStart(bytes)
         let rest = bytes.extracting(start..<bytes.byteCount)
         var output = [UInt8](repeating: 0, count: rest.byteCount)

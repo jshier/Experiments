@@ -18,7 +18,8 @@
 #   swift-binary-parsing  apple/swift-binary-parsing's Sources/TestData/Data (PNG, QOI, ELF, PCAPNG, binary plist
 #                         samples), at the revision BinaryParsingComparison's Package.resolved pins. Used by
 #                         BinaryParsingComparison's tests and benchmarks.
-#   wycheproof            Project Wycheproof's (C2SP/wycheproof) test vectors for AES-GCM, ChaCha20-Poly1305,
+#   wycheproof            Project Wycheproof's (C2SP/wycheproof) test vectors for AES-GCM, AES-CBC (PKCS #5
+#                         padding), ChaCha20-Poly1305,
 #                         HMAC-SHA1/SHA256, HKDF-SHA256/SHA384, ECDSA P-256/SHA-256 and P-384/SHA-384 (DER and
 #                         P1363 signatures), ECDH P-256 and P-384, and RSA PKCS #1 v1.5 signatures (2048, 3072,
 #                         and 4096 bits with SHA-256/384/512, and the signature-generation sets' 1024–4096-bit
@@ -115,6 +116,10 @@
 #   native7z-formats      7z archives from 7-Zip (7zz) with every coder and filter Native7z reads (LZMA, LZMA2, PPMd,
 #                         BCJ/BCJ2/ARM64/…, Delta, Deflate, bzip2, AES with encrypted headers), solid and not, with
 #                         7zz's listing and extracted tree as manifests, for Native7z's tests.
+#   native7z-large        One 192 MiB file (the start of rar-corpora's VTK mesh) as a single LZMA folder from `7zz a
+#                         -mmt=1` (about 50 MB packed: one stream no worker splits), for Native7z's large-folder
+#                         benchmarks and cold reads (Native7z/Benchmarks/Fixtures; needs rar-corpora and
+#                         rar-references, so fetched only by name; about a minute).
 #   swift-crypto-boring   The swift-crypto set made to build on BoringSSL on Darwin (where it is otherwise CryptoKit):
 #                         its CryptoKit and CommonCrypto gates forced off, BoringSSL linked, `CCryptoBoringSSL` a product,
 #                         a `NoAsm` trait for BoringSSL's portable C; the package CryptoComparison measures against
@@ -126,8 +131,8 @@
 #                         `7zz x` make of each, for the archive packages' bulk tests and benchmarks
 #                         (NativeArchives/Fixtures/sdk-shaped; about 150 MB, a minute; made again for a new SDK).
 #   sdk-compressed        sdk-shaped's tar as one single compressed file per codec (bzip2, xz, .lzma, zstd, lz4,
-#                         LZFSE, compress's .Z) and plain, each checked to decompress to the same tar, for the Nunarchiver
-#                         app's baseline (Nunarchiver's `mise run bench`) and the single-file decoders
+#                         LZFSE, compress's .Z) and plain, each checked to decompress to the same tar, for the Unwrap
+#                         app's baseline (Unwrap's `mise run bench`) and the single-file decoders
 #                         (NativeArchives/Fixtures/sdk-compressed; needs sdk-shaped, Homebrew's xz, zstd, lz4; about 250 MB).
 #   rar-references        unrar 7.30 beta 2 (`unrar`) and 7-Zip 26.06 with its RAR codecs (`7zz`; Homebrew's has none),
 #                         built from rar-reference-sources with Xcode's clang: the reference decoders for verdicts,
@@ -189,6 +194,7 @@ swift-binary-parsing $SBP/PCAP/sample.pcap 0b8b4d49296eef69bf7ed921bb327321572a3
 swift-binary-parsing $SBP/PList/sample.plist 84c0c06d6e77cc750bf0dffd5f282fe97ddc58d6396610eb010cd3669b6dfe6a sample.plist
 swift-binary-parsing $SBP/QOI/antelope.qoi f5fd4d31e810037d9bf1486def2feecfa4fa1469873cfdb2a7a624d1986aaf19 antelope.qoi
 wycheproof $WP/aes_gcm_test.json 985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7 aes_gcm_test.json
+wycheproof $WP/aes_cbc_pkcs5_test.json e45234427e10cf91f27324e52afe8c00906f294dbae061535e2ae13dd300a46a aes_cbc_pkcs5_test.json
 wycheproof $WP/chacha20_poly1305_test.json fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d chacha20_poly1305_test.json
 wycheproof $WP/hmac_sha1_test.json b521c6180a862247986392d3cb49b511fc7fe790e75bee236f84e36ca290c7c0 hmac_sha1_test.json
 wycheproof $WP/hmac_sha224_test.json 9b3a2470fe5bc8aa2d3e55f19772dc1f88fda897863ed4eaa4d8536c244c320b hmac_sha224_test.json
@@ -286,7 +292,7 @@ for list in $DOWNLOAD_LISTS; do
     DOWNLOADS="$DOWNLOADS$(perl -ne 'print unless /^\s*(#|$)/' "$EXPERIMENTS_DIR/$list")"$'\n'
 done
 # Sets a `fetch` naming no set leaves out (space-separated): large downloads, fetched only by name.
-ON_REQUEST="rar-corpora"
+ON_REQUEST="rar-corpora native7z-large"
 GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
@@ -303,6 +309,7 @@ http-top1k HTTPBytes/Fixtures/top1k/make-top1k.sh cursed-http -
 archive-coverage Disk/Fixtures/archive-coverage/make-archives.sh - python3,openssl,macos
 mac-encodings NativeMacEncodings/Tests/NativeMacEncodingsTests/Fixtures/make-fixtures.sh - unar,perl,macos
 native7z-formats Native7z/Tests/Native7zTests/Fixtures/make-fixtures.sh - 7zz,macos
+native7z-large Native7z/Benchmarks/Fixtures/make-large.sh rar-corpora,rar-references 7zz
 sdk-shaped NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh,Disk/Fixtures/archive-coverage/manifest.py - python3,7zz,macos,sdk
 sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk-shaped xz,zstd,lz4,macos
 swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring.sh swift-crypto -

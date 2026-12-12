@@ -90,7 +90,15 @@ package enum XZBlockIndex {
             end = streamStart
         }
         guard !streams.isEmpty else { return nil }
-        return Array(streams.reversed().joined())
+        // Most files are one stream: its blocks as they are. Several: in file order, in one array of their total (joined
+        // lazily, it grew as it went).
+        if streams.count == 1 { return streams[0] }
+        var all: [XZBlockLocation] = []
+        all.reserveCapacity(streams.reduce(0) { $0 &+ $1.count })
+        for blocks in streams.reversed() {
+            all.append(contentsOf: blocks)
+        }
+        return all
     }
 
     /// A stream footer's check type and index size, if its magic, CRC, and reserved flags check out.

@@ -56,6 +56,19 @@ public struct LZMAProperties: Hashable, Sendable {
         try self.init(byte: byte, dictionarySize: dictionarySize)
         guard literalContextBits &+ literalPositionBits <= 4 else { throw .invalidValue }
     }
+
+    /// The dictionary size an LZMA2 properties byte gives (an xz block's filter properties, 7z's LZMA2 coder property):
+    /// `(2 | code & 1) << (code / 2 + 11)`, and 4 GiB − 1 for 40.
+    ///
+    /// ```swift
+    /// try decompressor.reset(for: .lzma2(dictionarySize: LZMAProperties.lzma2DictionarySize(property)))
+    /// ```
+    ///
+    /// - Throws: ``BytesError/unsupported`` for bits 6–7 set (reserved); ``BytesError/invalidValue`` for a size code
+    ///   above 40.
+    public static func lzma2DictionarySize(_ byte: UInt8) throws(BytesError) -> Int {
+        try XZ.dictionarySize(Byte(byte))
+    }
 }
 
 /// An LZMA2 chunk's header: its control byte, then the sizes (and properties) the control byte says follow. Raw
@@ -309,23 +322,24 @@ package struct LZMA2Decoder: ~Copyable {
     ///   - output: Where to append the decompressed bytes; it needs room for all of them.
     ///   - decodedSize: The decompressed size, if the container states it; the stream may then end with an end
     ///     marker or without one. With `nil`, it must end with an end marker.
-    ///   - maximumSize: Without `decodedSize`, the most the stream may decode to (as `LZMADecoder`'s).
+    ///   - endsWithMarker: The stream ends with an end marker though `decodedSize` is stated (as `LZMADecoder`'s): it
+    ///     decodes to the marker, and more than `decodedSize` bytes is ``BytesError/mismatch``.
     /// - Returns: The number of input bytes decoded.
     /// - Throws: ``BytesError/insufficientData`` if the input ends early; ``BytesError/insufficientCapacity`` if
-    ///   the output doesn't fit; ``BytesError/limitExceeded`` for more than `maximumSize` bytes (when it's within
-    ///   the output's room); ``BytesError/invalidValue`` for corrupt data, or an end marker before `decodedSize`
-    ///   bytes.
+    ///   the output doesn't fit; ``BytesError/mismatch`` for more than `decodedSize` bytes from a stream that
+    ///   `endsWithMarker` (when they're within the output's room); ``BytesError/invalidValue`` for corrupt data, or an
+    ///   end marker before `decodedSize` bytes (without `endsWithMarker`).
     package mutating func decompressAll(
         _ input: RawSpan, properties: LZMAProperties, into output: inout OutputRawSpan, decodedSize: Int? = nil,
-        maximumSize: Int? = nil
+        endsWithMarker: Bool = false
     ) throws(BytesError) -> Int {
-        let uncompressedSize = decodedSize
+        if let decodedSize, decodedSize < 0 { throw .invalidValue }
+        let uncompressedSize = endsWithMarker ? nil : decodedSize
+        let markerSize = endsWithMarker ? decodedSize : nil
         guard input.byteCount >= 5 else { throw .insufficientData }
         if let uncompressedSize {
-            guard uncompressedSize >= 0 else { throw .invalidValue }
             guard uncompressedSize <= output.freeCapacity else { throw .insufficientCapacity }
         }
-        if let maximumSize, maximumSize < 0 { throw .invalidValue }
         let model = LZMAModel(properties: properties)
         workspace.reserve(LZMAProbabilities.count(lc: properties.literalContextBits, lp: properties.literalPositionBits))
         return try output.withFreeCapacity { span, written throws(BytesError) -> Int in
@@ -336,7 +350,7 @@ package struct LZMA2Decoder: ~Copyable {
                         inputBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self), count: inputBuffer.count,
                         output: (outputBuffer.baseAddress ?? UnsafeMutableRawPointer(bitPattern: 1)!).assumingMemoryBound(to: UInt8.self),
                         capacity: outputBuffer.count, model: model, uncompressedSize: uncompressedSize,
-                        maximumSize: uncompressedSize == nil ? maximumSize : nil
+                        markerSize: markerSize
                     )
                     written = result.end
                     return result.consumed
@@ -347,7 +361,7 @@ package struct LZMA2Decoder: ~Copyable {
 
     private func decodeLZMA(
         _ input: UnsafePointer<UInt8>, count: Int, output: UnsafeMutablePointer<UInt8>, capacity: Int, model: LZMAModel,
-        uncompressedSize: Int?, maximumSize: Int?
+        uncompressedSize: Int?, markerSize: Int?
     ) throws(BytesError) -> (consumed: Int, end: Int) {
         var registers = LZMARegisters()
         resetState(&registers, model)
@@ -357,11 +371,11 @@ package struct LZMA2Decoder: ~Copyable {
         var decoder = unsafe LZMARangeDecoder(
             range: 0xFFFF_FFFF, code: code, input: input + 5, end: input + count, probabilities: workspace.base, careful: true
         )
-        // Without a stated size, the output's room or the maximum ends it, whichever is first: past the room, the
-        // output is too small; past the maximum, the stream is larger than allowed.
-        let atMaximum = maximumSize.map { $0 <= capacity } ?? false
-        let full: BytesError = atMaximum ? .limitExceeded : .insufficientCapacity
-        let limit = uncompressedSize ?? min(capacity, maximumSize ?? capacity)
+        // Without an exact size, the output's room or a marker-ended stream's size ends it, whichever is first: past the
+        // room, the output is too small; past the size, the stream is larger than its container states.
+        let atMaximum = markerSize.map { $0 <= capacity } ?? false
+        let full: BytesError = atMaximum ? .mismatch : .insufficientCapacity
+        let limit = uncompressedSize ?? min(capacity, markerSize ?? capacity)
         let endMarker = try unsafe LZMALoop.decode(
             &registers, &decoder, dictionary: output, limit: limit, model: model, allowsEndMarker: true,
             overrun: uncompressedSize == nil ? full : .invalidValue

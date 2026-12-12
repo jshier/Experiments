@@ -190,13 +190,7 @@ struct TarWalker: ~Copyable {
         var creationTime: (seconds: Int64, nanoseconds: UInt32)?
         var uid: Int?
         var gid: Int?
-        /// Extended attributes, in Disk's blob form (Apple Archive's `XAT`).
-        var attributes = ExtendedAttributeBlob()
-
-        var isEmpty: Bool {
-            path == nil && linkPath == nil && size == nil && modificationTime == nil && creationTime == nil && uid == nil && gid == nil
-                && attributes.bytes.isEmpty
-        }
+        // (Its extended attributes are the walker's `pendingAttributes`: a buffer kept from entry to entry.)
     }
 
     /// The most a GNU long name or link target may be (a path is at most `PATH_MAX`; padding and a NUL more).
@@ -209,6 +203,13 @@ struct TarWalker: ~Copyable {
     static let gatherReservation = 1 << 20
 
     var pending = Pending()
+    /// The next entry's extended attributes from pax records, in Disk's blob form (Apple Archive's `XAT`, as
+    /// `ExtendedAttributeBlob` encodes it), written in place (no String per name, no copy per value). Reused: emptied,
+    /// capacity kept, with `pending`.
+    var pendingAttributes = ExtendedAttributeBlob()
+    /// The attributes of the entry last made (`emitted`'s): swapped with `pendingAttributes` (no copy), so both
+    /// buffers keep their capacity.
+    var entryAttributes = ExtendedAttributeBlob()
     /// An AppleDouble entry's attributes and ACL, and the path of the entry they belong to (its `._` removed).
     var appleDouble: (target: [UInt8], attributes: [UInt8], accessControlList: [UInt8])?
     /// The bytes a gathered body is read into.
@@ -454,6 +455,7 @@ struct TarWalker: ~Copyable {
                 try attachUnmatched(into: &sink)
                 appleDouble = (targetBuffer, [], [])
                 pending = Pending()
+                pendingAttributes.removeAll(keepingCapacity: true)
                 gathered.reserveCapacity(min(size, Self.gatherReservation))
                 body = .appleDouble
                 return size
@@ -492,21 +494,31 @@ struct TarWalker: ~Copyable {
             break
         }
         // The attributes: pax's, then an AppleDouble entry's for this path.
-        var attributes = pending.attributes.bytes
+        // (Built in `pendingAttributes`, then swapped into `entryAttributes`: the previous entry's buffer, which no one
+        // holds any more, becomes the next one's, emptied with its capacity kept.)
         var accessControlList: [UInt8] = []
         if let appleDouble, appleDouble.target.elementsEqual(path) {
-            attributes += appleDouble.attributes
+            // Re-encoded attribute by attribute (the blob takes only what it encodes): a well-formed blob of Disk's.
+            do throws(BytesError) {
+                try ExtendedAttributeBlob.forEach(in: appleDouble.attributes.span.bytes) { name, value throws(BytesError) in
+                    pendingAttributes.append(name: name, value: value)
+                }
+            } catch {
+                throw .invalidArchive("an AppleDouble entry's attributes that don't parse")
+            }
             accessControlList = appleDouble.accessControlList
             self.appleDouble = nil
         } else {
             try attachUnmatched(into: &sink)
         }
-        if !attributes.isEmpty { entry.extendedAttributes = AAHeaderRange(offset: 0, count: attributes.count) }
+        swap(&entryAttributes, &pendingAttributes)
+        pendingAttributes.removeAll(keepingCapacity: true)
+        if !entryAttributes.isEmpty { entry.extendedAttributes = AAHeaderRange(offset: 0, count: entryAttributes.bytes.count) }
         if !accessControlList.isEmpty { entry.accessControlList = AAHeaderRange(offset: 0, count: accessControlList.count) }
         pending = Pending()
 
         // The sink's calls are async; this one isn't: the walk gives the entry to the sink (`emit`) right after.
-        emitted = (entry, attributes, accessControlList, buffer)
+        emitted = (entry, entryAttributes.bytes, accessControlList, buffer)
         body = entryType == .regularFile && entry.hardLinkTarget == nil ? .contents : .skipped
         return size
     }
@@ -643,15 +655,14 @@ struct TarWalker: ~Copyable {
             // Provenance is the system's, never restored (macOS `tar` writes it for every item): left out before
             // anything is made of it.
             guard !key.dropFirst(13).elementsEqual("com.apple.provenance".utf8) else { return }
-            let name = String(decoding: key.dropFirst(13), as: UTF8.self)
-            let bytes = Array(value)
-            pending.attributes.append(name: name, value: bytes.span.bytes)
+            let name = key.dropFirst(13)
+            pendingAttributes.append(name: name.span.bytes, value: value.span.bytes)
         } else if key.starts(with: "LIBARCHIVE.xattr.".utf8) {
             // The name percent-encoded, the value Base64: written beside `SCHILY.xattr.` by libarchive, so only when
             // that one is missing.
             guard !hasRawAttributes, !key.dropFirst(17).elementsEqual("com.apple.provenance".utf8) else { return }
             guard let name = Self.percentDecoded(key.dropFirst(17)) else { throw .invalidArchive("a pax attribute name that isn't encoded") }
-            guard !pending.attributes.contains(name: name) else { return }
+            guard !pendingAttributes.contains(name: name) else { return }
             let text = Array(value)
             let decoded: [UInt8]
             do throws(LocatedBytesError) {
@@ -659,7 +670,7 @@ struct TarWalker: ~Copyable {
             } catch {
                 throw .invalidArchive("a pax attribute value that isn't Base64")
             }
-            pending.attributes.append(name: name, value: decoded.span.bytes)
+            pendingAttributes.append(name: name, value: decoded.span.bytes)
         } else if key.starts(with: "GNU.sparse.".utf8) {
             throw .invalidArchive("sparse files (pax GNU.sparse) aren't supported")
         }

@@ -22,12 +22,12 @@ public struct ZipDecoder: ~Copyable {
     /// The current encrypted entry's decryption, and its payload (in the mapped file), which it reads.
     private var decryptor: PayloadDecryptor?
     private var payload = unsafe UnsafeRawBufferPointer(start: nil, count: 0)
-    /// For an LZMA entry whose flags say it ends with an end marker: its recorded size, the decoder's maximum (the
-    /// decoder stops at the first byte past it, which is reported as ``ZipError/sizeMismatch(_:expected:actual:)``).
-    /// `nil` otherwise.
-    private var lzmaMaximumSize: UInt64?
+    /// For an LZMA entry whose flags say it ends with an end marker: its recorded size (the decoder stops at the first
+    /// byte past it with `mismatch`, which is reported as ``ZipError/sizeMismatch(_:expected:actual:)``). `nil`
+    /// otherwise.
+    private var lzmaMarkerSize: UInt64?
     /// The entry ``nextChunk(into:)`` hands out: its name (for errors), and whether it's a stored entry being decrypted.
-    private var entryPath = ""
+    private var entryName = ZipEntry.Name("")
     private var decryptsStored = false
 
     /// Creates a decoder and allocates its buffers (about 2 MB; the second buffer's pages are touched only by
@@ -45,8 +45,8 @@ public struct ZipDecoder: ~Copyable {
     /// - Throws: ``ZipError/decoding(_:_:)`` for invalid or truncated data; whatever `body` throws.
     mutating func inflate(_ payload: RawSpan, path: String, _ body: (RawSpan) throws(ZipError) -> Void) throws(ZipError) {
         try payload.withUnsafeBytes { input throws(ZipError) in
-            try unsafe begin(input, method: ZipArchive.Method.deflated, size: nil, endMarker: false, path: path)
-            try run(path: path, body)
+            try unsafe begin(input, method: ZipArchive.Method.deflated, size: nil, endMarker: false, name: ZipEntry.Name(path))
+            try run(name: ZipEntry.Name(path), body)
         }
     }
 
@@ -73,8 +73,8 @@ public struct ZipDecoder: ~Copyable {
         let path = "payload"
         var written: UInt64 = 0
         try payload.withUnsafeBytes { input throws(ZipError) in
-            try unsafe begin(input, method: method, size: uncompressedSize, endMarker: hasEndMarker, path: path)
-            try run(path: path) { piece throws(ZipError) in
+            try unsafe begin(input, method: method, size: uncompressedSize, endMarker: hasEndMarker, name: ZipEntry.Name(path))
+            try run(name: ZipEntry.Name(path)) { piece throws(ZipError) in
                 written += UInt64(piece.byteCount)
                 guard written <= uncompressedSize else {
                     throw .sizeMismatch(path, expected: uncompressedSize, actual: written)
@@ -117,15 +117,15 @@ public struct ZipDecoder: ~Copyable {
                 }
                 return
             }
-            try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], path: entry.path)
-            try run(path: entry.path, body)
+            try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name)
+            try run(name: entry.name, body)
         }
     }
 
     /// Steps the current stream to its end, calling `body` with each chunk.
-    private mutating func run(path: String, _ body: (RawSpan) throws(ZipError) -> Void) throws(ZipError) {
+    private mutating func run(name: ZipEntry.Name, _ body: (RawSpan) throws(ZipError) -> Void) throws(ZipError) {
         while true {
-            let (chunk, finished) = try unsafe step(into: 0, path: path)
+            let (chunk, finished) = try unsafe step(into: 0, name: name)
             if unsafe !chunk.isEmpty { try body(unsafe chunk.bytes) }
             if finished { return }
         }
@@ -160,14 +160,14 @@ public struct ZipDecoder: ~Copyable {
     mutating func beginEntry(_ payload: UnsafeRawBufferPointer, entry: ZipEntry, password: String?) throws(ZipError) {
         endEntry()
         let input = try unsafe prepareInput(payload, entry: entry, password: password)
-        entryPath = entry.path
+        entryName = entry.name
         if entry.method == ZipArchive.Method.stored {
             precondition(decryptor != nil, "an unencrypted stored entry is its payload")
             decryptsStored = true
             return
         }
         decryptsStored = false
-        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], path: entry.path)
+        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name)
     }
 
     /// The entry's next chunk of output, decoded (or decrypted) into buffer `index` (0 or 1), and whether it's the last.
@@ -184,7 +184,7 @@ public struct ZipDecoder: ~Copyable {
             let chunk = unsafe decryptStored(into: index)
             return unsafe (chunk, decryptor?.isFinished ?? true)
         }
-        let (output, finished) = try unsafe step(into: index, path: entryPath)
+        let (output, finished) = try unsafe step(into: index, name: entryName)
         return unsafe (Chunk(bytes: output), finished)
     }
 
@@ -255,7 +255,7 @@ public struct ZipDecoder: ~Copyable {
     /// - Returns: The number of bytes decrypted: 0 for an unencrypted entry (its whole payload is the input), or once
     ///   all the ciphertext has been (the staged input has then ended: the stream must finish with what's staged).
     /// - Throws: ``ZipError/decoding(_:_:)`` when the staged input is full (the decoder holds more than it takes).
-    private mutating func refillInput(path: String) throws(ZipError) -> Int {
+    private mutating func refillInput(name: ZipEntry.Name) throws(ZipError) -> Int {
         guard var decryptor, !decryptor.isFinished else {
             if decryptor != nil { chunks.endInput() }
             return 0
@@ -266,7 +266,7 @@ public struct ZipDecoder: ~Copyable {
         do throws(BytesError) {
             count = try chunks.fillInput { span in decryptor.decryptNext(from: source, into: &span) }
         } catch {
-            throw ZipError(decoding: error, path)
+            throw ZipError(decoding: error, name.string)
         }
         self.decryptor = decryptor
         return count
@@ -289,17 +289,17 @@ public struct ZipDecoder: ~Copyable {
     ///
     /// - Throws: ``ZipError/unsupportedMethod(_:_:)``; ``ZipError/decoding(_:_:)`` when the decoder can't start.
     private mutating func begin(
-        _ input: UnsafeRawBufferPointer, method: UInt16, size: UInt64?, endMarker: Bool, path: String
+        _ input: UnsafeRawBufferPointer, method: UInt16, size: UInt64?, endMarker: Bool, name: ZipEntry.Name
     ) throws(ZipError) {
-        lzmaMaximumSize = nil
+        lzmaMarkerSize = nil
         if decryptor != nil { chunks.stageInput() } else { unsafe chunks.borrowInput(input) }
         let format: DecompressionFormat
         if method == ZipArchive.Method.lzma {
-            format = try lzmaFormat(size: size, endMarker: endMarker, path: path)
+            format = try lzmaFormat(size: size, endMarker: endMarker, name: name)
         } else {
             // Zip method 95 stores a whole `.xz` stream; the recorded size keeps a small entry's window small.
             guard let mapped = DecompressionFormat(zipMethod: method, uncompressedSize: size.flatMap { Int(exactly: $0) }) else {
-                throw .unsupportedMethod(method, path)
+                throw .unsupportedMethod(method, name.string)
             }
             format = mapped
         }
@@ -308,7 +308,7 @@ public struct ZipDecoder: ~Copyable {
             // header makes it throw, as corrupt data.
             try chunks.start(format, decodedSize: size.flatMap { Int(exactly: $0) })
         } catch {
-            throw ZipError(decoding: error, path)
+            throw ZipError(decoding: error, name.string)
         }
     }
 
@@ -321,22 +321,22 @@ public struct ZipDecoder: ~Copyable {
     /// - Throws: ``ZipError/unsupportedMethod(_:_:)`` for a header or properties this decoder can't read;
     ///   ``ZipError/truncated(_:)`` for a payload too short to hold them; ``ZipError/decoding(_:_:)``
     ///   (`invalidValue`) for an entry of no size, or one larger than memory can hold.
-    private mutating func lzmaFormat(size: UInt64?, endMarker: Bool, path: String) throws(ZipError) -> DecompressionFormat {
+    private mutating func lzmaFormat(size: UInt64?, endMarker: Bool, name: ZipEntry.Name) throws(ZipError) -> DecompressionFormat {
         let headerSize = LZMAProperties.zipHeaderSize
         // An encrypted entry's header is in its first decrypted bytes.
-        while unsafe chunks.pendingInput.count < headerSize, try refillInput(path: path) > 0 {}
+        while unsafe chunks.pendingInput.count < headerSize, try refillInput(name: name) > 0 {}
         // Unsafe: the pending input, read before it's consumed or refilled (see `ChunkedDecompressor.pendingInput`).
         let header = unsafe RawSpan(_unsafeBytes: chunks.pendingInput)
-        guard header.byteCount >= headerSize else { throw .truncated("LZMA header for '\(path)'") }
+        guard header.byteCount >= headerSize else { throw .truncated("LZMA header for '\(name.string)'") }
         let properties: LZMAProperties
         do throws(BytesError) {
             properties = try LZMAProperties(zipHeader: header)
         } catch {
-            throw .unsupportedMethod(ZipArchive.Method.lzma, path)
+            throw .unsupportedMethod(ZipArchive.Method.lzma, name.string)
         }
         chunks.consumeInput(headerSize)
-        guard let size, let count = Int(exactly: size) else { throw .decoding(.invalidValue, path) }
-        if endMarker { lzmaMaximumSize = size }
+        guard let size, let count = Int(exactly: size) else { throw .decoding(.invalidValue, name.string) }
+        if endMarker { lzmaMarkerSize = size }
         return .zipLZMA(properties, uncompressedSize: count, hasEndMarker: endMarker)
     }
 
@@ -344,24 +344,24 @@ public struct ZipDecoder: ~Copyable {
     ///
     /// - Parameters:
     ///   - index: Which of the two buffers to decode into.
-    ///   - path: The entry's name, for errors.
+    ///   - name: The entry's name, for errors.
     /// - Returns: The chunk (excluding history) and whether the stream ended.
     /// - Throws: ``ZipError/decoding(_:_:)`` with the decoder's error for invalid or truncated data
     ///   (``ZipError/cancelled`` for a cancelled one); ``ZipError/sizeMismatch(_:expected:actual:)`` for an LZMA stream
     ///   with an end marker that runs past the entry's size.
-    private mutating func step(into index: Int, path: String) throws(ZipError) -> (chunk: UnsafeRawBufferPointer, finished: Bool) {
+    private mutating func step(into index: Int, name: ZipEntry.Name) throws(ZipError) -> (chunk: UnsafeRawBufferPointer, finished: Bool) {
         while true {
             let next: ChunkedDecompressor.Step
             do throws(BytesError) {
                 // Unsafe: a chunk is a pointer into the decompressor's buffer, valid until the next call into it.
                 unsafe next = try chunks.nextChunk(into: index)
             } catch {
-                if error == .limitExceeded, let lzmaMaximumSize {
+                if error == .mismatch, let lzmaMarkerSize {
                     // An LZMA stream ending with an end marker ran past the entry's size: the decoder stopped at the
                     // first byte past it.
-                    throw .sizeMismatch(path, expected: lzmaMaximumSize, actual: lzmaMaximumSize &+ 1)
+                    throw .sizeMismatch(name.string, expected: lzmaMarkerSize, actual: lzmaMarkerSize &+ 1)
                 }
-                throw ZipError(decoding: error, path)
+                throw ZipError(decoding: error, name.string)
             }
             switch unsafe next {
             case let .chunk(chunk, finished):
@@ -369,7 +369,7 @@ public struct ZipDecoder: ~Copyable {
             case .needsInput:
                 // Decrypt more; when there's none, the input has ended, and the next step finishes the stream or
                 // throws that it was cut short.
-                _ = try refillInput(path: path)
+                _ = try refillInput(name: name)
             }
         }
     }

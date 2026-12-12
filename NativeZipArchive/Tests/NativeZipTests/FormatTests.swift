@@ -1,5 +1,6 @@
 import BytesTestSupport
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
@@ -44,7 +45,7 @@ private let largeFixtures = [
                       "bsdtar-aes128.zip", "bsdtar-aes256.zip", "prefixed.zip", "prefixed-adjusted.zip"] + largeFixtures)
     func decodesAndVerifies(name: String) async throws {
         let archive = try fixture(name)
-        let failures = await archive.verify(password: "secret")
+        let failures = try await archive.verify(password: "secret")
         #expect(failures.isEmpty, "\(name): \(failures.map(\.error))")
     }
 
@@ -98,11 +99,11 @@ private let largeFixtures = [
         #expect(archive.passwordMatches("secret", for: entry))
         #expect(!archive.passwordMatches("wrong!", for: entry))
 
-        let missing = await archive.verify()
+        let missing = try await archive.verify()
         #expect(missing.count == 1)
         #expect(missing.first?.error == .passwordRequired(entry.path))
         // A wrong password fails its check (or, once in 256 tries for the traditional cipher, the CRC-32).
-        let wrong = await archive.verify(password: "wrong!")
+        let wrong = try await archive.verify(password: "wrong!")
         #expect(wrong.count == 1)
     }
 
@@ -403,5 +404,16 @@ private let largeFixtures = [
         }
         // The subdirectory the archive went into was made on the way too.
         #expect(attribute(pooled.appending(path: "x")) == quarantine.value && attribute(pooled.appending(path: "x/y")) == quarantine.value)
+    }
+}
+
+/// Entries whose LZMA (method 14) and xz (method 95) streams have a 512 MiB dictionary over 300 MiB of zeros: past the
+/// decoders' old 256 MiB default limit, which failed them once the output passed 260 MiB (2026-12-10).
+@Suite(.bulk, .diskLifetimes) struct FormatBulkTests {
+    @Test(arguments: ["lzma-dict512m.zip", "xz-dict512m.zip"])
+    func decodesDictionariesOverTheOldLimit(name: String) async throws {
+        let archive = try fixture(name)
+        let failures = try await archive.verify(password: nil)
+        #expect(failures.isEmpty, "\(name): \(failures.map(\.error))")
     }
 }

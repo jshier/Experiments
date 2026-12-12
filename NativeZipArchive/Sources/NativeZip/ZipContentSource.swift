@@ -49,17 +49,18 @@ struct ZipContentSource: ContentSource {
     /// Unencrypted stored entries bigger than this are written in pieces of this size, each checksummed first.
     static var storedPieceSize: Int { 8 << 20 }
 
-    let state: SourceState
+    /// A decoder per writer, made on its first compressed or encrypted entry.
+    let decoders: WriterLocal<ZipDecoder>
 
     init(writers: Int) {
-        state = SourceState(writers: writers)
+        decoders = WriterLocal(writers: writers) { ZipDecoder() }
     }
 
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<ZipError>) {
         let job = contents.job
         let entry = job.entries[Int(contents.entry)]
         if let beforeWrite = job.beforeWrite { await beforeWrite(Int(contents.entry)) }
-        try await Self.write(entry, of: job, to: &output, state: state)
+        try await Self.write(entry, of: job, to: &output, decoders: decoders)
     }
 
     /// Nothing to give back: a job holds its archive, released with it. (Entries that are one item are Disk's to
@@ -69,7 +70,7 @@ struct ZipContentSource: ContentSource {
     // MARK: Writing an entry
 
     private nonisolated(nonsending) static func write(
-        _ entry: ZipEntry, of job: ArchiveJob, to output: inout FileOutput, state: SourceState
+        _ entry: ZipEntry, of job: ArchiveJob, to output: inout FileOutput, decoders: WriterLocal<ZipDecoder>
     ) async throws(EntryError<ZipError>) {
         let archive = job.archive
         let range: Range<Int>
@@ -88,19 +89,19 @@ struct ZipContentSource: ContentSource {
             try await unsafe writeStored(entry, payload: payload, size: size, to: &output)
             return
         }
-        let decoder = unsafe state.decoder(output.writerIndex)
+        // The writer's own decoder (`WriterLocal`: no other writer touches its slot).
+        let decoder = decoders.slot(for: output)
         do throws(ZipError) {
-            // Unsafe: the writer's own decoder slot (no other writer uses this index while it writes), at a stable
-            // address.
-            try unsafe decoder.pointee!.beginEntry(payload, entry: entry, password: job.password)
+            // Unsafe: the payload, a pointer into the mapping (above), valid until `endEntry`.
+            try unsafe decoder.value.beginEntry(payload, entry: entry, password: job.password)
         } catch {
             throw .source(error)
         }
-        defer { unsafe decoder.pointee!.endEntry() }
+        defer { decoder.value.endEntry() }
         if entry.method != ZipArchive.Method.stored, entry.uncompressedSize >= overlapThreshold {
-            try await unsafe writeOverlapped(entry, decoder: decoder, size: size, to: &output)
+            try await writeOverlapped(entry, decoder: decoder, size: size, to: &output)
         } else {
-            try await unsafe writeInline(entry, decoder: decoder, size: size, to: &output)
+            try await writeInline(entry, decoder: decoder, size: size, to: &output)
         }
     }
 
@@ -147,18 +148,17 @@ struct ZipContentSource: ContentSource {
     }
 
     /// Decodes a chunk, writes it, then decodes the next, on the writer's task.
-    @unsafe
     private nonisolated(nonsending) static func writeInline(
-        _ entry: ZipEntry, decoder: UnsafeMutablePointer<ZipDecoder?>, size: Int, to output: inout FileOutput
+        _ entry: ZipEntry, decoder: WriterLocal<ZipDecoder>.Slot, size: Int, to output: inout FileOutput
     ) async throws(EntryError<ZipError>) {
-        // Unsafe: the writer's decoder (see `write`); chunks point into its buffers, which nothing else writes until
+        // Unsafe (the chunks below): chunks point into the writer's decoder's buffers, which nothing else writes until
         // the next `nextChunk` into the same buffer.
         var crc: UInt = 0
         var written = 0
         while true {
             let next: (chunk: ZipDecoder.Chunk, finished: Bool)
             do throws(ZipError) {
-                try unsafe next = decoder.pointee!.nextChunk(into: 0)
+                try unsafe next = decoder.value.nextChunk(into: 0)
             } catch {
                 throw .source(error)
             }
@@ -178,16 +178,15 @@ struct ZipContentSource: ContentSource {
 
     /// Decodes in a child task while the writer writes the previous chunk: two buffers alternate (see
     /// ``ZipDecoder/nextChunk(into:)``), handed over by a ``ChunkHandoff``.
-    @unsafe
+    ///
+    /// The writer's decoder is lent to the child task, which alone uses it while the writer waits for its chunks (the
+    /// group ends before `write` ends the entry).
     private nonisolated(nonsending) static func writeOverlapped(
-        _ entry: ZipEntry, decoder: UnsafeMutablePointer<ZipDecoder?>, size: Int, to output: inout FileOutput
+        _ entry: ZipEntry, decoder: WriterLocal<ZipDecoder>.Slot, size: Int, to output: inout FileOutput
     ) async throws(EntryError<ZipError>) {
         // Unsafe (here and at `close` and `fail` below): a handoff of `Chunk`s, which are pointers into the decoder's
         // buffers. Safe: these calls move no chunk; `send` and `receive` say why theirs stay valid.
         let handoff = unsafe ChunkHandoff()
-        // Unsafe: the writer's decoder, used by the child task alone while the writer waits for its chunks (the group
-        // ends before `write` ends the entry).
-        let slot = unsafe DecoderSlot(pointer: decoder)
         var crc: UInt = 0
         var written = 0
         // The child returns its error, as a value (a child that threw would type it `any Error`). The throwing group,
@@ -202,7 +201,7 @@ struct ZipContentSource: ContentSource {
                     if Task.isCancelled { return .cancelled }
                     let next: (chunk: ZipDecoder.Chunk, finished: Bool)
                     do throws(ZipError) {
-                        try unsafe next = slot.pointer.pointee!.nextChunk(into: target)
+                        try unsafe next = decoder.value.nextChunk(into: target)
                     } catch {
                         return error
                     }
@@ -240,44 +239,5 @@ struct ZipContentSource: ContentSource {
         if let failure { throw failure }
         // After the last write: a failed check removes the file.
         try check(entry, written: written, crc: crc)
-    }
-}
-
-/// A writer's decoder, lent to the child task that decodes a large entry for it.
-@unsafe
-struct DecoderSlot: @unchecked Sendable {
-    let pointer: UnsafeMutablePointer<ZipDecoder?>
-}
-
-/// What the source's writers share: a decoder per writer (made on first use).
-@safe
-final class SourceState: Sendable {
-    // Unchecked state below: raw slots, each used by one writer at a time (Disk's `FileOutput.writerIndex`).
-    private let writers: Int
-    private nonisolated(unsafe) let decoders: UnsafeMutablePointer<ZipDecoder?>
-
-    init(writers: Int) {
-        self.writers = max(1, writers)
-        // Unsafe: slots allocated and initialized here (to `nil`), deinitialized and freed in `deinit`.
-        unsafe decoders = .allocate(capacity: self.writers)
-        for index in 0..<self.writers {
-            unsafe (decoders + index).initialize(to: nil)
-        }
-    }
-
-    deinit {
-        // Unsafe: the slots `init` made; no writer is left (the extraction has ended).
-        unsafe decoders.deinitialize(count: writers)
-        unsafe decoders.deallocate()
-    }
-
-    /// Writer `index`'s decoder, made on its first entry.
-    @unsafe
-    func decoder(_ index: Int) -> UnsafeMutablePointer<ZipDecoder?> {
-        precondition(index >= 0 && index < writers, "a writer index beyond the extraction's writers")
-        // Unsafe: within the slots (checked above), used only by this writer.
-        let slot = unsafe decoders + index
-        if unsafe slot.pointee == nil { unsafe slot.pointee = ZipDecoder() }
-        return unsafe slot
     }
 }

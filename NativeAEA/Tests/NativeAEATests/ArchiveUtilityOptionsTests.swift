@@ -1,11 +1,12 @@
 import BytesTestSupport
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
 import System
 import Testing
 
-/// What Nunarchiver asks for to match Archive Utility (off by default, as `aa extract` and `xip --expand` behave), and
+/// What the Unwrap app asks for to match Archive Utility (off by default, as `aa extract` and `xip --expand` behave), and
 /// the helpers it opens encrypted archives with. Measured against Archive Utility in NativeAEA/RESULTS.md, 2026-11-21.
 @Suite(.diskLifetimes) struct ArchiveUtilityOptionsTests {
     /// `aa archive -d DIR` writes an entry for the root: with the option, the destination gets its mode and time.

@@ -2,6 +2,7 @@ import Bytes
 import BytesTesting
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import Native7z
 import System
@@ -13,21 +14,11 @@ import Testing
 struct HostileTests {
     // MARK: A header writer
 
-    /// 7z's variable-length number.
+    /// 7z's variable-length number, in the fewest bytes.
     static func number(_ value: UInt64) -> [UInt8] {
-        if value < 0x80 { return [UInt8(value)] }
-        for extra in 1...8 {
-            let limit: UInt64 = extra == 8 ? .max : 1 << UInt64(7 * (extra + 1))
-            if extra < 8, value >= limit { continue }
-            var first = UInt8(truncatingIfNeeded: 0xFF00 >> extra)
-            if extra < 8 { first |= UInt8(truncatingIfNeeded: value >> UInt64(8 * extra)) }
-            var bytes = [first]
-            for index in 0..<extra {
-                bytes.append(UInt8(truncatingIfNeeded: value >> UInt64(8 * index)))
-            }
-            return bytes
-        }
-        return []
+        var bytes: [UInt8] = []
+        bytes.append(value, as: .sevenZip)
+        return bytes
     }
 
     static func little32(_ value: UInt32) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> UInt32(8 * $0)) } }
@@ -87,7 +78,7 @@ struct HostileTests {
         try? Data(bytes).write(to: url)
         do throws(SevenZipError) {
             let archive = try SevenZipArchive(path: FilePath(url.path(percentEncoded: false)))
-            _ = await archive.verify()
+            _ = try await archive.verify()
             let output = directory.path("\(name)-out")
             var options = SevenZipExtractionOptions()
             options.existingItems = .replace
@@ -171,12 +162,27 @@ struct HostileTests {
         #expect(error?.description.contains("ZSTD") == true)
     }
 
+    /// A decoder's limit isn't damage: its message says so (LZMA's dictionary past the decoder's limit).
+    @Test
+    func aLimitIsNotCorruption() {
+        #expect(SevenZipError.decoding(.limitExceeded, "a").description == "'a' needs more memory to decompress than allowed.")
+        #expect(SevenZipError.decoding(.invalidValue, "a").description.contains("corrupt"))
+    }
+
+    /// The builder's numbers (`append(_:as: .sevenZip)`) at every width's edges: the bytes the hand-written writer made
+    /// (`Old7z.numberBytes`), read back whole by the parser.
     @Test
     func numbersAtEveryWidth() {
-        // The writer's numbers read back by an archive whose pack size uses each width.
-        for value: UInt64 in [0, 0x7F, 0x80, 0x3FFF, 0x4000, 0x1F_FFFF, 0x20_0000, 1 << 40, UInt64.max] {
+        var values: [UInt64] = [0, UInt64.max]
+        for bits in stride(from: 7, through: 63, by: 7) {
+            values += [(1 << UInt64(bits)) - 1, 1 << UInt64(bits)]
+        }
+        values += [1 << 63, (1 << 63) - 1]
+        for value in values {
             let bytes = Self.number(value)
-            #expect(!bytes.isEmpty)
+            #expect(bytes == Old7z.numberBytes(value), "\(value)")
+            #expect(bytes.count == SevenZipNumber().byteCount(of: value), "\(value)")
+            #expect(HeaderParserDifferentialTests.newNumber(bytes) == "\(value) \(bytes.count)", "\(value)")
         }
     }
 }
@@ -218,7 +224,7 @@ struct DamageTests {
             guard let archive = try? SevenZipArchive(path: FilePath(url.path(percentEncoded: false)), password: Fixtures.password) else {
                 continue
             }
-            let failures = await archive.verify()
+            let failures = try await archive.verify()
             if failures.isEmpty {
                 // Nothing read differs: every entry's data is the same as the original's.
                 for (entry, original) in zip(archive.entries, reference.entries) where entry.kind != .directory {

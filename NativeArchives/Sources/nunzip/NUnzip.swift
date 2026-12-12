@@ -1,6 +1,5 @@
 import ArchiveCommandLine
 import ArgumentParser
-import BytesAsync
 import Disk
 import Foundation
 import NativeZip
@@ -162,13 +161,13 @@ struct NUnzip: AsyncParsableCommand {
     // MARK: Run
 
     func run() async throws {
-        // The main task runs at the default priority; the work runs in a child at `.userInitiated` (the user waits
-        // for it), which the extraction's and verification's worker tasks inherit. Ctrl-C cancels it (the file being
-        // written is removed, as a failed one is; what's done stays, as Info-ZIP leaves it); a second exits at once.
+        // The main task runs at the default priority; the work runs in a task of its own at `.userInitiated` (the user
+        // waits for it), which the extraction's and verification's worker tasks inherit. Ctrl-C cancels it (the file
+        // being written is removed, as a failed one is; what's done stays, as Info-ZIP leaves it); a second exits at once.
         let command = self
-        let work = Task { () async -> Int32 in
+        let work = Task(priority: .userInitiated) { () async -> Int32 in
             do throws(ExitCode) {
-                try await withPriority(.userInitiated) { () async throws(ExitCode) in try await command.work() }
+                try await command.work()
                 return 0
             } catch {
                 return error.rawValue
@@ -287,12 +286,14 @@ struct NUnzip: AsyncParsableCommand {
 
         var unmatched = Set(patterns)
         let selected = entries.filter { entry in
+            // Made once per entry: `ZipEntry.path` builds a string on each use.
+            let path = entry.path
             if !patterns.isEmpty {
-                let hits = patterns.filter { matches($0, entry.path) }
+                let hits = patterns.filter { matches($0, path) }
                 guard !hits.isEmpty else { return false }
                 unmatched.subtract(hits)
             }
-            return !exclude.contains { matches($0, entry.path) }
+            return !exclude.contains { matches($0, path) }
         }
 
         for pattern in patterns where unmatched.contains(pattern) {
@@ -348,10 +349,12 @@ struct NUnzip: AsyncParsableCommand {
         do throws(ZipError) {
             // An archive's own duplicates as unzip treats them: `-n` keeps the first silently; `-o` and the prompt
             // (whose answer is asked of the plan first) let the later replace the earlier.
-            let duplicates: DuplicatePolicy = overwrite == .never ? .keepFirst : .keepLast
-            summary = try await ZipExtractor.extract(
-                into: target, maxConcurrency: jobs, progress: showsProgress ? progress : nil, duplicates: duplicates
-            ) { extractor async throws(ZipError) in
+            // Failures are collected, not thrown (the extractor's default: unzip goes on past a failing entry).
+            var settings = ZipExtractor.defaultSettings
+            if let jobs { settings.writers = jobs }
+            settings.progress = showsProgress ? progress : nil
+            settings.duplicates = overwrite == .never ? .keepFirst : .keepLast
+            summary = try await ZipExtractor.extract(into: target, disk: settings) { extractor async throws(ZipError) in
                 for (index, path) in paths.enumerated() {
                     if index > 0, quiet < 2 { Console.out("") }
                     guard let zip = open(path, status: &status) else { continue }
@@ -574,10 +577,17 @@ struct NUnzip: AsyncParsableCommand {
     private func test(_ entries: [ZipEntry], in zip: ZipArchive, at path: String) async throws(ExitCode) {
         if quiet < 2 { Console.out("Archive:  \(path)") }
         // Entries are verified in parallel; results are reported afterwards, in archive order.
-        let checked = await zip.verify(entries, maxConcurrency: jobs ?? ProcessInfo.processInfo.activeProcessorCount, password: password(for: zip, entries: entries, at: path))
-        // Interrupted: exit 130 without a report, whose unchecked entries would read as failures.
+        let failed: [ZipExtractionFailure]
+        do throws(ZipError) {
+            failed = try await zip.verify(entries, maxConcurrency: jobs ?? ProcessInfo.processInfo.activeProcessorCount, password: password(for: zip, entries: entries, at: path))
+        } catch {
+            // Cancelled (Ctrl-C) before every entry was checked: no report, whose unchecked entries would read as intact.
+            if error.isCancellation { throw ExitCode(130) }
+            Console.error("nunzip: \(Self.message(for: error))")
+            throw ExitCode(Self.exitCode(for: error))
+        }
+        // Interrupted after the last check: still 130, as for any interruption.
         if Interrupts.wasInterrupted { throw ExitCode(130) }
-        let failed = checked
         let errors = Dictionary(failed.map { ($0.entry.localHeaderOffset, $0.error) }, uniquingKeysWith: { first, _ in first })
         let width = min(entries.map(\.path.count).max() ?? 0, 60)
         for entry in entries where entry.kind != .directory {

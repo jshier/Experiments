@@ -543,7 +543,12 @@ struct BrotliMatcher {
     @inline(__always)
     func lastDistanceMatch(_ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, checks: Int) -> (length: Int, distance: Int, score: Int) {
         var best = (length: 0, distance: 0, score: 0)
-        for index in 0..<checks {
+        // A `while`, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per check, and
+        // this runs per position (`LESSONS.md`, "Debug test time is `for … in` over ranges").
+        var nextIndex = 0
+        while nextIndex < checks {
+            let index = nextIndex
+            nextIndex &+= 1
             let distance = distanceCache[index]
             guard distance <= maxDistance else { continue }
             let length = DeflateCompressor.extend(buffer, position, position &- distance, from: 0, maxLength: maxLength)

@@ -3,6 +3,7 @@ import enum Disk.DiskError
 
 // Only what's needed: Disk has an `ZipExtractionOptions` of its own.
 import class Disk.ExtractionProgress
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
@@ -95,7 +96,9 @@ import Testing
         defer { temporary.remove() }
         let progress = ExtractionProgress()
         let archives = try ["symlink.zip", "zstd-large.zip", "bzip2-large.zip"].map(Self.fixture)
-        let failures = try await ZipExtractor.extract(into: FilePath(temporary.url.path), progress: progress) { extractor async throws(ZipError) in
+        var disk = ZipExtractor.defaultSettings
+        disk.progress = progress
+        let failures = try await ZipExtractor.extract(into: FilePath(temporary.url.path), disk: disk) { extractor async throws(ZipError) in
             for (index, archive) in archives.enumerated() {
                 try await extractor.add(archive, into: FilePath("\(index)"))
             }
@@ -117,7 +120,7 @@ import Testing
         let progress = ExtractionProgress()
         var options = ZipExtractionOptions()
         options.overwrite = .never
-        options.progress = progress
+        options.disk.progress = progress
         try await Self.fixture("duplicates.zip").extract(to: FilePath(temporary.url.path), options: options)
         #expect(progress.entries == progress.expectedEntries)
         #expect(progress.bytes == progress.expectedBytes)

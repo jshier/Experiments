@@ -5,6 +5,146 @@ Each step is saved as a named baseline in `.benchmarkBaselines/` and can be re-c
 `../Tools/bench-table . --metric 'Time \(wall clock\)|Instructions|Malloc' <a> <b>`.
 The 2026-11-19 section below compares this machine's numbers with an M1 Max's (baseline `m1max`).
 
+## 2026-12-11 malloc round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+Both ZIP batches below plus Disk's allocation-free lane jobs and writer clamp, Bytes' `RawStorage` and waiter queues.
+
+| Row | sweep-after mallocs | round-after mallocs |
+|---|---:|---:|
+| Parse central directory (2,000 entries) | 2,290 | 3 |
+| Inflate/Zstd/Stored + CRC rows (all) | 1–4 | 0 |
+| Verify 2,000 small files (parallel): Bytes | 341 | 169 |
+| Extract 2,000 small files (1 worker) | 760 | 122 |
+| Extract 2,000 small files: Bytes | 1,312 | 724 |
+| Extract 20,000 small files | 4,583 | 705 |
+| Extract 32 MB text: Bytes | 280 | 77 |
+| Extract 8 archives of 64 MB text (one pool) | 2,981 | 427 |
+| Extract SDK-shaped: ditto | 4,511 | 1,447 |
+| Extract SDK-shaped: zip -ry | 2,821 | 1,141 |
+| Extract coverage tree: ditto AppleDouble | 1,830 | 1,040 |
+
+Syscalls −6.5% on the 2,000-file rows, −1% at 20,000. "Floor: create + write 2,000 files (no decoding)" rose 6,000 →
+8,000 because it read the now-computed `ZipEntry.path` inside the measured loop; its paths are now made before
+measuring (0 mallocs: the row is the kernel's cost alone). No thresholds in this package. Times: two quiet reruns of
+the 8-archive row read 66/71 ms against 71 (`round-after`'s 91 was an outlier).
+
+## 2026-12-11 malloc round: names as bytes (baselines `b-before` → `b-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+`ZipEntry`'s name is no longer a stored `String`: an internal `ZipEntry.Name` is a byte range in the mapped central
+directory (the entry holds the `MappedFile`), or an owned `String` only where the name was converted (code page 437,
+the Unicode path extra field, MS-DOS backslashes). `path` is computed; the decoder carries the `Name` for its errors;
+planning sanitizes from the bytes; AppleDouble merging finds targets with Disk's `AppleDouble.target(ofBytes:)` in a
+byte-keyed `NameTable` (one `[Int32]`, FNV-1a), counts candidates before collecting them (none: nothing allocated),
+reuses one buffer, and reserves its set and dictionary. `ExtractionSettings.expectedWork` is set from the entries by
+both `extract` entry points. Benchmarks: the parse rows build their path outside the loop and use `init(path:)`;
+the decoding rows (one iteration a sample) decode once before measuring; the SDK-shaped and 20,000-file configs are
+capped at 5 s. `b-before` is the same tree with names forced back to owned `String`s and the old String-keyed merging
+(the code before this change, by its allocations).
+
+| Row | Mallocs before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| Parse central directory (2,000 entries) | 2,290 | 3 | 5.78 M | 1.77 M |
+| Parse (2,000 entries, DOS times only) | 2,294 | 5 | 5.73 M | 1.72 M |
+| Extract SDK-shaped: ditto | 3,203 | 1,912 | 7.68 G | 7.44 G |
+| Extract SDK-shaped: zip -ry | 1,302 | 1,301 | 7.46 G | 7.46 G |
+| Extract coverage tree: ditto AppleDouble | 1,155 | 1,069 | 2.15 G | 2.17 G |
+| Extract 2,000 small files (1 worker) | 132 | 132 | 2.73 G | 2.80 G |
+| Extract 2,000 small files: Bytes | 735 | 735 | | |
+| Extract 32 MB text: Bytes | 78 | 77 | 169 M | 169 M |
+| Verify 2,000 small files (parallel) | 189 | 193 | 162 M | 161 M |
+
+Syscalls unchanged (±0.4%). Extract and Verify don't rise: Verify's ±4 is which of its 32 workers claim work; the
+2,000-file rows' instructions are file system work (±9% between runs, comment in the benchmarks). Matching is by bytes
+now, not String's canonical equivalence: an AppleDouble `._café` in NFD no longer attaches to a `café` in NFC (ditto
+writes both from one name; Disk folds the forms on the volume anyway). Not timed: the shared `MappedFile`'s retains on
+every entry copy (one refcount for all writers) want a quiet-machine timing of the extraction rows.
+
+## 2026-12-11 malloc round, batch 2: verify by the work, link scratch, tags (baselines `b2-before` → `b2-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+`verify` sizes its workers as Disk sizes writers: `min(maxConcurrency, entries with data, 1 + MiB decoded)` (sum
+saturated), with no clamp of its own beyond that (`forEachClaimed` starts no worker past the items and makes state at
+the first claim). Its selection is one reserved `[Int]` of indices into the entries, sorted in place for largest-first,
+instead of a `filter`ed `[ZipEntry]` plus a `sorted` index array. Planning decodes symbolic links' destinations into one
+scratch buffer kept by the extractor (was a new `[UInt8]` per link), and reserves the plan tags once per archive.
+
+| Row | Mallocs before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| Verify 2,000 small files (parallel) | 265 | 169 | 162 M | 161 M |
+| Extract SDK-shaped: ditto | 1,908 | 1,748 | 7.94 G | 7.80 G |
+| Extract SDK-shaped: zip -ry | 1,296 | 1,136 | 7.84 G | 7.55 G |
+| Extract coverage tree: ditto AppleDouble | 1,071 | 1,055 | 2.20 G | 2.19 G |
+| Extract 2,000 small files (1 worker) | 132 | 122 | 3.00 G | 2.64 G |
+| Extract 2,000 small files (8 workers) | 348 | 337 | 2.96 G | 2.83 G |
+| Extract 2,000 small files: Bytes | 735 | 724 | 2.91 G | 2.88 G |
+| Extract 32 MB text: Bytes | 77 | 77 | 169 M | 169 M |
+
+Syscalls unchanged (±0.7%). The SDK-shaped rows' −160 are the per-link buffers; the 2,000-file rows' −10/−11 are
+`record.tags` growth; their instruction changes are file system noise (±9%). Verify's −96: fewer workers (tasks,
+slabs, decoders) and no growth in the selection. Not timed: Verify on fewer workers wants a quiet-machine timing
+against the old 32.
+
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (the 2026-12-10 section's change, with Bytes', Disk's, and
+BytesCompression's): the full suite in a worktree at 26c0059 and in a frozen copy of the working tree, one after the
+other. Judged by instructions and mallocs only (Spotlight and another agent's tests were running). The rows below moved
+more than 1% at the p50 or more than 2 mallocs; the other 38 didn't (`Tools/bench-table . sweep-before sweep-after`).
+
+| Row (p50s) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| Extract 2,000 small files (1 worker) | 3.456 G | 2.682 G | -22.4% | 761 | 760 |
+| Extract 2,000 small files (1 worker), progress | 2.959 G | 3.681 G | +24.4% | 761 | 760 |
+| Extract 2,000 small files (2 workers) | 3.41 G | 3.049 G | -10.6% | 801 | 802 |
+| Extract 2,000 small files (4 workers) | 3.32 G | 3.301 G | -0.6% | 887 | 890 |
+| Extract 2,000 small files (8 workers) | 3.582 G | 3.787 G | +5.7% | 787 | 795 |
+| Extract 2,000 small files: Bytes | 3.815 G | 3.695 G | -3.1% | 1,281 | 1,312 |
+| Extract 2,000 small files: Bytes, progress | 3.569 G | 2.982 G | -16.4% | 1,292 | 1,310 |
+| Extract 20,000 small files | 22 G | 22 G | 0% | 4,547 | 4,583 |
+| Extract 20,000 small files, progress | 22 G | 23 G | +4.5% | 4,559 | 4,579 |
+| Extract 20,000 small files, quarantined | 27 G | 27 G | 0% | 4,555 | 4,571 |
+| Extract 8 archives of 64 MB text (one pool) | 2.68 G | 2.68 G | 0% | 3,083 | 2,981 |
+| Extract SDK-shaped: ditto | 8.011 G | 8.007 G | 0% | 4,507 | 4,511 |
+| Extract SDK-shaped: zip -ry | 7.579 G | 7.999 G | +5.5% | 2,803 | 2,821 |
+| Extract coverage tree: ditto AppleDouble | 2.173 G | 2.173 G | 0% | 1,808 | 1,830 |
+| Floor: create + write 2,000 files (no decoding) | 2.754 G | 2.615 G | -5.0% | 6,000 | 6,000 |
+| Floor: create + write 2,000 files via openat | 2 G | 2.51 G | +25.5% | 2,000 | 2,000 |
+| Parse central directory (2,000 entries) | 4.379 M | 4.28 M | -2.3% | 2,290 | 2,290 |
+| Verify 2,000 small files (parallel): Bytes | 197 M | 171 M | -13.2% | 350 | 341 |
+
+The extraction rows' instructions are the kernel's spread, not the change's: the `Floor` rows (no NativeZip code)
+moved −5% and +25%, and two more rounds of the suspect rows, before and after alternated, overlap (minimums: `Extract
+SDK-shaped: zip -ry` 7.70–7.81 G before, 7.58–7.94 G after; `1 worker, progress` 2.59–2.87 G and 2.64–2.76 G). The
+decoding rows (`Inflate`, `Extract 32 MB`, CRC) are within 0.5%. Mallocs: the extraction rows gained about one per
+writer (`WriterLocal`'s slot; +18 to +31 with Disk's 24 writers by default, −1 to +8 with 1–8 workers), as expected;
+verification lost 17 at the minimum (346 → 329). No `Thresholds/` here.
+
+## 2026-12-10: shared worker loop, writer-local decoders, record loops, Disk's settings (baselines `phasec3-before` → `phasec3-after`, M3 Ultra, under load)
+
+`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase C3. Verification claims entries through BytesAsync's
+`forEachClaimed` (NativeZip's own `Concurrency.swift` is gone; one worker keeps archive order) and returns
+`[ZipExtractionFailure]`, throwing `.cancelled` only when entries went unchecked; the writers' decoders are Disk's
+`WriterLocal` slots instead of raw pointers; the extra-field loops are Bytes' `forEachRecord(…stoppingAtIncompleteRecord:
+true)`; NTFS times go through Disk's `Timestamp(windowsFileTime:)` (exact; the old `Double` route was up to 0.8 µs off);
+options carry `disk: ExtractionSettings`. M3 Ultra (24P+8E), macOS 27.2.1, Swift 6.4.4; load average 18–37 (other
+agents building): instructions and mallocs only.
+
+| Row | Instructions before | after | Mallocs before | after |
+|---|---:|---:|---:|---:|
+| Parse central directory (2,000 entries) | 4.391 M | 4.293 M (−2.2%) | 2,290 | 2,290 |
+| Verify 2,000 small files (parallel): Bytes | 198 M | 170 M (−14%) | 342 | 309 |
+| Extract 2,000 small files (1 worker) | 3,009 M | 3,171 M | 759 | 760 |
+| Extract 2,000 small files (1 worker), progress | 2,886 M | 2,693 M | 759 | 760 |
+| Extract 2,000 small files (2 workers) | 3,146 M | 3,121 M | 801 | 804 |
+| Extract 2,000 small files (4 workers) | 3,236 M | 3,307 M | 885 | 889 |
+| Extract 2,000 small files (8 workers) | 3,230 M | 3,251 M | 788 | 798 |
+| Extract 2,000 small files: Bytes | 3,100 M | 3,546 M | 1,290 | 1,294 |
+| Extract 2,000 small files: Bytes, progress | 3,137 M | 3,456 M | 1,283 | 1,303 |
+
+The extraction rows' instructions are the load's, not the change's: the two 1-worker rows do the same work and moved
++5.4% and −6.7%; their syscalls (9,831 → 9,855) and mallocs (+1 to +20) barely moved. Verification runs a worker per core (32 here,
+10 on the M1 Max that measured 137), which most likely explains the two machines' malloc counts; not measured by
+worker count.
+
 ## 2026-11-28 (step 8): records inlined for certain, signatures as `@Magic` (baselines `macro-before` → `macro-p1` → `macro-p1b` → `macro-p3`, M1 Max)
 
 Writeups/Macros-Plan-2026-11-28.md.

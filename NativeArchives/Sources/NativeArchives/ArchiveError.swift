@@ -16,8 +16,9 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// A system call on the archive file itself failed (it can't be opened or read): the call, the file, the `errno`,
     /// named by the file's name in the message.
     case archiveFile(call: String, path: FilePath, code: Int32)
-    /// A format recognized and not read (a XAR archive that isn't a `.xip`), or an encryption that can't be asked for
-    /// (an `.aea` for a recipient's private key): what it is.
+    /// A format recognized and not read (a XAR archive that isn't a `.xip`; RAR 1.4, RAR 1.5–4.x, or a RAR format newer
+    /// than RAR5), or an encryption that can't be asked for (an `.aea` for a recipient's private key, an encrypted
+    /// RAR): what it is.
     case unsupported(String)
     /// NativeZip's.
     case zip(ZipError)

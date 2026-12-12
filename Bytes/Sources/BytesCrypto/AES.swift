@@ -5,8 +5,8 @@ internal import CBytesCrypto
 
 // AES (FIPS 197) encryption with 128-, 192-, and 256-bit keys, and counter mode (NIST SP 800-38A) in the three
 // counter layouts formats use (`Counter.Layout`): a 128-bit little-endian counter (WinZip AES), a 64-bit big-endian
-// one, and a 32-bit big-endian one in the last four bytes (GCM). Only encryption: counter mode and GCM never run the
-// inverse cipher.
+// one, and a 32-bit big-endian one in the last four bytes (GCM). Counter mode and GCM never run the inverse cipher;
+// decryption and CBC are in AESDecryption.swift, for archives.
 //
 // On Apple silicon (the `HardwareCrypto` trait, the default) each round is one `aese` + `aesmc` pair through
 // `CBytesCrypto`, twelve blocks interleaved in counter mode (`counterModeBatches12`, then eight, then one) so the
@@ -16,7 +16,8 @@ internal import CBytesCrypto
 // (the field inversion and affine map on sixteen lanes) runs only in the portable builds' key schedule and in
 // `encryptPortably`, the tests' second reference; with the instructions the key schedule's SubWord is an `aese`.
 
-/// An AES key schedule, for encrypting blocks: counter mode and GCM. 128-, 192-, or 256-bit keys.
+/// An AES key schedule, for encrypting blocks (counter mode and GCM) and decrypting them (``CBCDecryptor``). 128-,
+/// 192-, or 256-bit keys.
 ///
 /// ```swift
 /// let aes = AES(key: key)                                // 16, 24, or 32 bytes

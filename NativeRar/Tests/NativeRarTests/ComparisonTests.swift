@@ -1,5 +1,6 @@
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import NativeRar
 import System
@@ -21,7 +22,9 @@ struct ComparisonTests {
         let archive = try RarArchive(path: Samples.path(name))
         defer { archive.close() }
         var options = RarExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
+        // unar's modes (0666 and 0777 less the umask), which it compares with.
+        options.appliesUnixModes = false
         let root = directory.path("out")
         let summary = try await archive.extract(to: FilePath(root.path(percentEncoded: false)), options: options)
         return try (summary, TreeItem.items(of: root))

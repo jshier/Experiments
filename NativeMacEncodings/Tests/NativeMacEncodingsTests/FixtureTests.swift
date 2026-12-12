@@ -1,5 +1,6 @@
 import BytesTestSupport
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeMacEncodings
@@ -116,7 +117,8 @@ struct FixtureTests {
         #expect(extracted.items["tool.sh"].map { $0.mode & 0o777 } == tool.mode)
         #expect(extracted.items["empty.txt"]?.contents == [])
         let verified = try await file.verify()
-        #expect(verified.map(\.dataForkSize) == [5566, 18, 5566, 0])
+        #expect(verified.fileCount == 4)
+        #expect(verified.dataForkBytes == 5566 + 18 + 5566 + 0)
     }
 
     /// Archive Utility's naming: a uuencoded input's one file after the input, its mode not applied (Archive Utility

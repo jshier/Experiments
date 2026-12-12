@@ -2,11 +2,14 @@
 # syscalls — which system calls a program made, how long they took, and who made them: Instruments' System Trace
 # template, recorded with xctrace (no sudo). package-benchmark's `.syscalls` metric only counts them.
 #
-# usage: Tools/syscalls [--threads] [--callers N] [--call REGEX] [--all-processes] [--keep DIR] [--time-limit T]
+# usage: Tools/syscalls [--summary] [--threads] [--callers N] [--call REGEX] [--all-processes] [--keep DIR] [--time-limit T]
 #                       [--timeout S] -- PROGRAM [ARGS...]
 #        Tools/syscalls [options] --attach PID|NAME [--duration T]
 #        Tools/syscalls [options] --input FILE.trace
 #
+#   --summary          read xctrace show's per-syscall summary instead of exporting every call (Xcode 27.3 or
+#                      later): faster on a large recording (200,000 calls: 5 s, not 16 s; the summary alone 1.8 s),
+#                      with each syscall's min, average, and max duration, but no wait, cpu, errors, or --callers
 #   --threads          also break the calls down per thread
 #   --callers N        also list, per syscall, the N most frequent callers: the first frame of the backtrace that
 #                      isn't in libsystem_kernel, libsystem_pthread, or libdispatch (the syscall shims), demangled
@@ -26,6 +29,8 @@
 # --callers each table is under a "==" header: `== syscalls`, `== threads` (thread, syscall, count, …; a `total`
 # row per thread first, busiest thread first), `== callers` (syscall, count, caller, binary). Thread names
 # carry their id, `NAME (0x1a2b3c)`. A caller with no symbol is its address, with the binary it's in.
+# With --summary the columns after count are total µs, min µs, avg µs, max µs (the `total` row's min and max over
+# every call), in the same tables.
 #
 # System Trace needs no get-task-allow (it's a kernel trace, nothing attaches), so PROGRAM runs as it is. It records
 # every call with a backtrace, which costs time per call: read counts, not the timings of a program that makes
@@ -36,9 +41,10 @@
 # it's interrupted 60 s later, and only the processes it started are stopped.
 source "$(dirname "$0")/lib/common.sh" || exit 2
 
-threads='' callers=0 call='' all='' attach='' duration='' input='' keep='' limit='' timeout=300
+summary='' threads='' callers=0 call='' all='' attach='' duration='' input='' keep='' limit='' timeout=300
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --summary) summary=1 ;;
         --threads) threads=1 ;;
         --callers) need_value "$@"; need_number "$1" "$2"; callers="$2"; shift ;;
         --call) need_value "$@"; call="$2"; shift ;;
@@ -96,6 +102,8 @@ ended() {
 }
 
 [[ -z "$input" || -z "$attach" ]] || die "--input and --attach don't go together"
+[[ -z "$summary" || "$callers" == 0 ]] || die "--callers needs every call's backtrace: not with --summary"
+[[ -z "$summary" ]] || need_xctrace_show
 [[ -z "$duration" || -n "$attach$all" ]] || die "--duration is for --attach or --all-processes (a launched PROGRAM has --time-limit)"
 scratch_dir
 trace=''
@@ -149,6 +157,7 @@ else
     with_timeout $((backstop + 60)) xctrace record --template 'System Trace' --output "$trace" \
         --time-limit "$recording" "${target[@]}" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
     [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"
+    kperf_busy "$SCRATCH/record.log"
     [[ -d "$trace" ]] || { tail -5 "$SCRATCH/record.log" >&2; die "xctrace record failed ($AUTH_HINT)"; }
     if [[ -z "$limit$duration" && -z "$all$attach" ]] && grep -q 'Reached specified time limit' "$SCRATCH/record.log"; then
         fail "$(basename "$program") didn't finish in ${timeout} s (--timeout) and was stopped${keep:+; the recording is in $trace}"
@@ -162,6 +171,74 @@ if [[ -z "$all" ]]; then
     toc="$(xctrace export --input "$trace" --toc 2> /dev/null)" || toc=''
     found="$(printf '%s\n' "$toc" | perl -ne 'if (m{<process\b[^>]*\btype="(?:launched|attached)"[^>]*\bpid="(\d+)"} || m{<process\b[^>]*\bpid="(\d+)"[^>]*\btype="(?:launched|attached)"}) { print $1; exit }')"
     [[ -z "$found" ]] || pid="$found"
+fi
+
+if [[ -n "$summary" ]]; then
+    # xctrace's own "By System Call" summary (Call / Process / Thread): one row per thread under each process under
+    # each call, with count and durations in ns. Each thread row becomes a line (call, pid, thread, count, total, min,
+    # max), then kept and summed as the export's rows are.
+    if ! xctrace show "$trace" --track 'System Call Trace' --summary 'By System Call' --format json \
+        > "$SCRATCH/summary.json" 2> "$SCRATCH/show.err"; then
+        tail -3 "$SCRATCH/show.err" >&2
+        die "xctrace show couldn't read the system calls from $trace (is it a System Trace recording?)"
+    fi
+    jq -r '.nodes // [] | . as $n
+        | reduce range(0; length) as $i ([]; . + [if $n[$i].parentIndex == null then 0 else .[$n[$i].parentIndex] + 1 end])
+        | . as $depth
+        | range(0; $n | length) as $i | select($depth[$i] == 3) | $n[$i] as $t | $n[$t.parentIndex] as $p
+        | [$n[$p.parentIndex].name, ($p.name | capture("\\((?<pid>[0-9]+)\\)$").pid // ""),
+           $t.name, $t.columns.Count.value // 0, $t.columns.Duration.value // 0,
+           $t.columns["Min Duration"].value // 0, $t.columns["Max Duration"].value // 0] | @tsv' \
+        "$SCRATCH/summary.json" > "$SCRATCH/summary.tsv" || die "couldn't read xctrace's syscall summary"
+    status=0
+    perl -e '
+        use strict; use warnings;
+        my ($want_pid, $call_re, $by_thread) = splice @ARGV, 0, 3;
+        $call_re = $call_re eq "-" ? undef : qr/$call_re/;
+        my (%call, %thr, %total);
+        my ($rows, $kept) = (0, 0);
+        sub add { my ($h, $n, $d, $lo, $hi) = @_; $h->{n} += $n; $h->{d} += $d;
+                  $h->{lo} = $lo if !defined $h->{lo} || $lo < $h->{lo}; $h->{hi} = $hi if !defined $h->{hi} || $hi > $h->{hi} }
+        while (<>) {
+            chomp;
+            my ($name, $pid, $thread, $n, $d, $lo, $hi) = split /\t/;
+            $rows += $n;
+            next if $want_pid ne "-" && $pid ne $want_pid;
+            next if $call_re && $name !~ $call_re;
+            $kept += $n;
+            add($call{$name} //= {}, $n, $d, $lo, $hi);
+            add(\%total, $n, $d, $lo, $hi);
+            add($thr{$thread}{$name} //= {}, $n, $d, $lo, $hi) if $by_thread;
+        }
+        sub us { sprintf("%.1f", $_[0] / 1000) }
+        sub line { my ($label, $h) = @_; my $n = $h->{n} // 0;
+                   join("\t", @$label, $n, us($h->{d} // 0), us($h->{lo} // 0), us($n ? $h->{d} / $n : 0), us($h->{hi} // 0)) . "\n" }
+        my @head = ("count", "total µs", "min µs", "avg µs", "max µs");
+        print "== syscalls\n" if $by_thread;
+        print join("\t", "syscall", @head) . "\n";
+        print line([$_], $call{$_}) for sort { $call{$b}{n} <=> $call{$a}{n} || $a cmp $b } keys %call;
+        print line(["total"], \%total);
+        if ($by_thread) {
+            print "== threads\n" . join("\t", "thread", "syscall", @head) . "\n";
+            my %all;
+            for my $t (keys %thr) { add($all{$t} //= {}, @{$_}{qw(n d lo hi)}) for values %{$thr{$t}} }
+            for my $t (sort { $all{$b}{n} <=> $all{$a}{n} || $a cmp $b } keys %thr) {
+                print line([$t, "total"], $all{$t});
+                print line([$t, $_], $thr{$t}{$_}) for sort { $thr{$t}{$b}{n} <=> $thr{$t}{$a}{n} || $a cmp $b } keys %{$thr{$t}};
+            }
+        }
+        print STDERR "$rows\t$kept\n";' "$pid" "${call:--}" "${threads:+1}" "$SCRATCH/summary.tsv" \
+        > "$SCRATCH/result.txt" 2> "$SCRATCH/stats" || status=$?
+    [[ $status == 0 ]] || { cat "$SCRATCH/stats" >&2; die "couldn't sum xctrace's syscall summary from $trace"; }
+    IFS=$'\t' read -r rows kept < "$SCRATCH/stats"
+    [[ "$rows" != 0 ]] || die "no system calls in $trace$(ended): a failed recording, or not a System Trace"
+    [[ -z "$keep" ]] || note "recording kept in $trace"
+    cat "$SCRATCH/result.txt"
+    if [[ "$kept" == 0 ]]; then
+        note "no system calls of ${pid/#-/any process}${call:+ matching '$call'} among $rows recorded"
+        exit 1
+    fi
+    exit 0
 fi
 
 if ! xctrace export --input "$trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="syscall"]' \

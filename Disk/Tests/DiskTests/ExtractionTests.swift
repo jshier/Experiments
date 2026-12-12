@@ -3,6 +3,7 @@ import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
@@ -494,7 +495,7 @@ extension ExtractionTests {
 
     /// A planner call after a source's failure stopped the extraction throws `.stopped` (the plan's closure can't
     /// carry the source's type); the extraction's error is the source's own.
-    @Test func plannerCallsAfterASourceFailureThrowStopped() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func plannerCallsAfterASourceFailureThrowStopped() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let destination = try Destination(directory.filePath("out"))
@@ -503,10 +504,12 @@ extension ExtractionTests {
         let seen = Mutex<DiskError?>(nil)
         await #expect(throws: ExtractionError<DiskError, DecodingFailure>.source(DecodingFailure(file: 0))) {
             try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                // The rest planned once the failing file is released (its failure handled), however long that takes.
                 do throws(DiskError) {
-                    for index in 0..<50 {
+                    _ = try await planFile(&planner, "f0", index: 0, size: 1)
+                    await source.released.until { $0 >= 1 }
+                    for index in 1..<50 {
                         _ = try await planFile(&planner, "f\(index)", index: index, size: 1)
-                        try? await Task.sleep(for: .milliseconds(2))
                     }
                 } catch {
                     seen.withLock { $0 = error }

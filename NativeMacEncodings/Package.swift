@@ -62,6 +62,8 @@ let package = Package(
                 .product(name: "Disk", package: "Disk"),
                 // Reading extracted trees: items, extended attributes.
                 .product(name: "DiskTestSupport", package: "Disk"),
+                // `.diskLifetimes`.
+                .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
             ],

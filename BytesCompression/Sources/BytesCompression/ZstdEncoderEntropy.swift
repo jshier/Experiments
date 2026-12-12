@@ -585,18 +585,25 @@ enum ZstdHistogram {
             maximumSymbol = 0
             return 0
         }
+        // `while` loops, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per byte
+        // (`LESSONS.md`, "Debug test time is `for … in` over ranges").
+        let byteCount = source.count
+        var index = 0
         if counts.count >= 256 {
-            for index in source.indices {
+            while index < byteCount {
                 counts[Int(source[index])] &+= 1
+                index &+= 1
             }
         } else {
-            for index in source.indices {
+            while index < byteCount {
                 counts[Int(source[index])] &+= 1
+                index &+= 1
             }
         }
         while counts[maximumSymbol] == 0 {
             maximumSymbol &-= 1
         }
+        // At most 256 symbols: kept as `for … in`, whose release code (vectorized differently) a `while` changed.
         var largest: UInt32 = 0
         for symbol in 0...maximumSymbol {
             largest = max(largest, counts[symbol])
@@ -621,8 +628,11 @@ enum ZstdHistogram {
         // 13x libzstd's store misses on 4 KB bodies).
         precondition(scratch.count == 1024 && counts.count >= 256)
         let words = Span<InlineArray<8, UInt8>>(viewing: source.bytes.extracting(first: source.count & ~15))
-        for index in words.indices {
-            let word = UInt64(littleEndianBytes: words[index])
+        let wordCount = words.count
+        var wordIndex = 0
+        while wordIndex < wordCount { // Not `for … in`: see `count`.
+            let word = UInt64(littleEndianBytes: words[wordIndex])
+            wordIndex &+= 1
             scratch[Int(truncatingIfNeeded: word & 0xFF)] &+= 1
             scratch[256 &+ Int(truncatingIfNeeded: (word &>> 8) & 0xFF)] &+= 1
             scratch[512 &+ Int(truncatingIfNeeded: (word &>> 16) & 0xFF)] &+= 1

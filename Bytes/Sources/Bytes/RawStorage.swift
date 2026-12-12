@@ -2,9 +2,15 @@
 internal import Darwin
 #endif
 
-/// Memory allocated once and freed on deinit: scratch for a worker, read buffers, a pool's storage. For buffers that
-/// outlive a call and are shared by reference (what a span can't be), each used by one task at a time or in disjoint
-/// ranges.
+/// Memory allocated once and freed when the last copy goes: scratch for a worker, read buffers, a pool's storage. For
+/// buffers that outlive a call and are shared by reference (what a span can't be), each used by one task at a time or
+/// in disjoint ranges. Copies share the memory (a copy is a retain).
+///
+/// One allocation: the bytes are the tail of the object that owns them (a `ManagedBuffer`), so a storage costs one
+/// malloc, not two. A page-aligned storage (above ``residentFloor``) allocates a page more, to align within it, and
+/// that first page, holding only the object's header (its reference count), stays resident: 16 KiB per large buffer.
+/// A small storage's reference count shares a cache line with its first 112 bytes, written by every copy made or
+/// dropped (a copy per lookup, not per byte).
 ///
 /// Large buffers used at varying sizes can keep only a floor resident between uses: ``giveBack(_:)`` after a use,
 /// ``reuse(_:)`` before the next (32 read buffers of 16 MiB used mostly for small blocks: 170–230 MB less footprint,
@@ -18,11 +24,16 @@ internal import Darwin
 /// scratch.giveBack(count)
 /// ```
 ///
-/// Unsafe to use, by design: ``base`` is a pointer, valid while the object lives, and nothing here synchronizes its
-/// users (hence `@unchecked Sendable`: the object is immutable; who writes which bytes is its owner's rule).
-@safe
-public final class RawStorage: @unchecked Sendable {
-    /// The start of the memory: valid while the object lives.
+/// Unsafe to use, by design: ``base`` is a pointer, valid while a copy of the storage lives, and nothing here
+/// synchronizes its users (hence `@unchecked Sendable`: the storage is immutable; who writes which bytes is its owner's
+/// rule).
+@frozen @safe
+public struct RawStorage: @unchecked Sendable {
+    /// The object whose tail is the memory. Not `Sendable` (a `ManagedBuffer`), and never used but to keep the memory
+    /// alive: its header is empty, and nothing reads its elements as elements. Its elements' 16-byte alignment makes
+    /// the tail start 16-byte aligned.
+    @export(implementation) let owner: ManagedBuffer<Void, SIMD16<UInt8>>
+    /// The start of the memory: valid while a copy of the storage lives.
     public let base: UnsafeMutableRawPointer
     /// Its size in bytes (at least 1).
     public let byteCount: Int
@@ -39,23 +50,31 @@ public final class RawStorage: @unchecked Sendable {
     /// unchanged; 0 and 1 MiB saved 15–35 MB more and cost 0.1 s of system time; 4 and 8 MiB saved less.
     public static var residentFloor: Int { 2 << 20 }
 
-    /// Allocates `byteCount` bytes (at least 1), uninitialized.
+    /// Allocates `byteCount` bytes (at least 1), uninitialized, in one allocation with the object that owns them.
     ///
     /// - Parameters:
     ///   - byteCount: The bytes to allocate; 0 allocates 1.
-    ///   - alignment: Page-aligned by default, for large buffers (whose pages can be given back); ``small`` for small
-    ///     ones.
+    ///   - alignment: A power of two. By default ``pageSize`` above ``residentFloor`` (the buffers whose pages
+    ///     ``giveBack(_:)`` can return: one page more is allocated, to align within it) and ``small`` up to it (no
+    ///     padding). Any alignment above ``small`` costs up to `alignment - 16` bytes more.
     @inlinable
-    public init(byteCount: Int, alignment: Int = RawStorage.pageSize) {
-        self.byteCount = max(byteCount, 1)
-        // Unsafe: a raw allocation. Safe: this object owns it, and frees it once, in `deinit`.
-        unsafe base = UnsafeMutableRawPointer.allocate(byteCount: self.byteCount, alignment: alignment)
-    }
-
-    @inlinable
-    deinit {
-        // Unsafe: frees the allocation `init` made. Safe: once, when the last reference goes.
-        unsafe base.deallocate()
+    public init(byteCount: Int, alignment: Int? = nil) {
+        let byteCount = max(byteCount, 1)
+        let alignment = alignment ?? (byteCount > Self.residentFloor ? Self.pageSize : Self.small)
+        precondition(alignment > 0 && alignment & (alignment &- 1) == 0, "A storage's alignment is a power of two")
+        // The tail starts 16-byte aligned: a larger alignment rounds up within padding allocated for it.
+        let padding = alignment > Self.small ? alignment &- Self.small : 0
+        let owner = ManagedBuffer<Void, SIMD16<UInt8>>.create(minimumCapacity: (byteCount + padding + 15) / 16) { _ in }
+        // Unsafe: the tail's address, kept past the closure. Safe: the tail lives as long as `owner`, which every copy
+        // of this storage holds; its elements are never initialized or read as elements (raw bytes only).
+        let tail = unsafe owner.withUnsafeMutablePointerToElements { UnsafeMutableRawPointer($0) }
+        // The bytes to the next multiple of `alignment`: 0 through `padding` (the tail is 16-byte aligned).
+        let skip = (0 &- Int(bitPattern: tail)) & (alignment &- 1)
+        self.owner = owner
+        // Unsafe: pointer arithmetic. Safe: `skip` is at most `padding`, so `byteCount` bytes from there are within the
+        // tail.
+        unsafe base = tail + skip
+        self.byteCount = byteCount
     }
 
     /// A pointer `offset` bytes in.
@@ -71,15 +90,16 @@ public final class RawStorage: @unchecked Sendable {
     /// The bytes in `range`, to read. Nothing synchronizes them: their owner's rule says no one writes them while the
     /// span lives.
     ///
-    /// The span borrows the reference it's read through: from a stored property, copy the reference to a local first
+    /// The span borrows the storage it's read through: from a stored property, copy the storage to a local first
     /// (`let storage = self.storage`), or the span can't outlive the property's access.
     ///
     /// - Precondition: `range` is within the storage.
     @inlinable @inline(__always) @_lifetime(borrow self)
     public func bytes(_ range: Range<Int>) -> RawSpan {
         checkRange(range)
-        // Unsafe (the next two): a span over the allocation, its lifetime set by hand to a borrow of the object. Safe:
-        // within it (checked above), in memory the object frees only in `deinit`, which the borrow outlasts.
+        // Unsafe (the next two): a span over the allocation, its lifetime set by hand to a borrow of this storage.
+        // Safe: within it (checked above), in memory freed only when the owner object's last reference (held by this
+        // storage and its copies) goes, which the borrow outlasts.
         let span = unsafe RawSpan(_unsafeStart: base + range.lowerBound, byteCount: range.count)
         return unsafe _overrideLifetime(span, borrowing: self)
     }

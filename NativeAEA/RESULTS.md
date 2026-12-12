@@ -7,6 +7,147 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-11 malloc round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The two sections below plus Disk's allocation-free lane jobs, BytesCompression's stream sources and one-reader slices,
+the tar walker on Disk's `ExtendedAttributeBlob.append(name:value:)` (its own copy of the encoding removed: SDK-tar-gz
+1,084 → 1,077), and Bytes' `RawStorage`.
+
+| Row | sweep-after mallocs | round-after mallocs |
+|---|---:|---:|
+| Open and verify: synthetic | 30 | 9 |
+| Extract: synthetic: none / archived / lzfse | 12,000 / 15,000 / 16,000 | 910 / 1,088 / 1,129 |
+| Extract: coverage tree | 1,712 | 1,022 |
+| SDK-tar-gz | 3,587 | 1,077 |
+| SDK-cpgz | 2,945 | 1,072 |
+| SDK-aar | 2,635 | 1,224 |
+| StreamArchive-tar-1000files / 4000files | 1,009 / 1,594 | 547 / 558 |
+| StreamArchive-cpio-1000files / 4000files | 1,034 / 1,606 | 537 / 547 |
+| CompressedFile-gz-8MiB / 32MiB | 283 / 404 | 230 / 231 |
+| CompressedFile-bz2-8MiB / 32MiB | 549 / 716 | 449 / 476 |
+
+Thresholds re-taken from `round-after` (15 gates, e.g. SDK-tar-gz 3,598 → 1,078, StreamArchive-tar-4000files 1,598 →
+559, CompressedFile-gz-32MiB 406 → 232). Times: two quiet reruns of CompressedFile-gz-32MiB read 11 ms against 11
+(`round-after`'s 15 was an outlier). List is unchanged (~31,000: a String per entry; the borrowed entry view wasn't
+done).
+
+## 2026-12-11 malloc round, follow-up: one segment table (baselines `f-before` → `f-after`, M3 Ultra, Swift 6.4.4, under load)
+
+`AEAArchive`'s three per-segment tables (checksums, stored MACs, keys) are one `[SegmentSecrets]` (key, MAC, and
+checksum inline, 32 bytes at most), reserved once; `identifier` is an `InlineArray<32, UInt8>` (the hash as returned);
+the signature field is parsed where it's stored on the signed profile and decrypted into an `InlineArray<128, UInt8>`
+on the encrypted ones. `segments` stays a public `[AEASegment]`.
+
+| Row | Mallocs before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| Open and verify: synthetic | 13 | 9 | 1.377 M | 1.335 M (−3.1%) |
+
+The benchmark's `SegmentDecoder` as a `~Copyable` struct (it crashed in release in `_swift_release_dealloc`) didn't
+reproduce standalone: the same struct over `Decompressor?` and `RawStorage?`, made and dropped through a `consuming`
+function, kept in a class's optional between async closures (`take()!`, decode, `= consume`), runs clean in release
+(`~/Scratch/malloc-round.noindex/noncopyable-crash`). Not reduced further.
+
+## 2026-12-11 malloc round: walker buffers, the prologue in one buffer (baselines `b-before` → `b-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+Judged by mallocs and instructions only (two other agents were building and testing); times need a quiet machine.
+
+- **Tar**: pax `SCHILY.xattr.` attributes are written straight into a reused blob in Disk's `XAT` form (no String
+  per name, no `Array(value)`, no `ExtendedAttributeBlob` growing three times per attribute); the pending and emitted
+  entries' blobs are swapped, not copied (the old `pending.attributes.bytes` + AppleDouble's was a COW copy per entry).
+- **cpio**: the AppleDouble target and its bytes are reused from entry to entry (were new per `._` entry).
+- **Open and verify**: `AEAPrologue` keeps the prologue's bytes once and its fields are `RawSpan` ranges of them (were
+  seven copies; public API: `bytes` added, the fields' type changed, no client used them); the fixed head and the
+  decrypted root header are on the stack; the signature is checked against a SHA-256 digest taken in three pieces
+  (before the field, zeros, after) instead of a zeroed copy; the main key's info is sized once. The benchmark loads
+  and PEM-decodes its key in setup (about 8 of the 17).
+- **StreamArchive**: the uncompressed tar's decoders were already one (BytesCompression's `FileBlocks` without
+  `decoders:`, landed before `b-before`): the rows are unchanged here.
+- `JSON.swift`'s exact reserve per run (quadratic in a string of escaped quotes) grows by doubling; the three
+  `maxDuration: .seconds(10)` configs are 5 s.
+- Not done: the benchmark's `SegmentDecoder` as a `~Copyable` struct crashed in release builds (`_swift_release_dealloc`,
+  both decoder kinds; the class doesn't): kept as a class, not yet reduced.
+
+| Row (p50) | Mallocs before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| SDK-tar-gz | 1,971 | 1,079 | 7.797 G | 7.697 G (−1.3%) |
+| SDK-cpgz | 1,446 | 1,075 | 7.621 G | 7.508 G (−1.5%) |
+| SDK-aar | 1,228 | 1,224 | 7.860 G | 8.003 G (+1.8%, file-system row) |
+| Open and verify: synthetic | 30 | 13 | 1.585 M | 1.377 M (−13.1%) |
+| StreamArchive-tar-1000files | 546 | 546 | 997 M | 996 M |
+| Extract: synthetic: archived | 1,093 | 1,095 | 410 G | 410 G |
+| List: synthetic | 31,000 | 31,000 | 270 G | 270 G |
+
+Every other row is unchanged within its spread (`Tools/bench-table NativeAEA b-before b-after`).
+
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (Bytes' and Disk's shared primitives, BytesCompression's decoder
+shape, the archive packages' adoption): the full suite in a worktree at 26c0059 and in a frozen copy of the working
+tree, one after the other. Judged by instructions and mallocs only (Spotlight and another agent's tests were running).
+No row regressed: by each row's minimum, no instruction count rose more than 0.5% (`SDK-cpgz`'s p50 +1.2% is a
+file-system row's spread), and mallocs are within each row's run-to-run spread (`SDK-aar` 2,650 → 2,630 at the minimum).
+
+| Row (p50s, `Tools/bench-table`) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| CompressedFile-bz2-32MiB | 3.213 G | 3.211 G | -0.1% | 720 | 716 |
+| CompressedFile-bz2-8MiB | 807 M | 806 M | -0.1% | 551 | 549 |
+| CompressedFile-gz-32MiB | 127 M | 127 M | 0% | 406 | 404 |
+| CompressedFile-gz-8MiB | 33 M | 33 M | 0% | 286 | 283 |
+| CompressedFile-xz-32MiB | 748 M | 747 M | -0.1% | 413 | 411 |
+| CompressedFile-xz-8MiB | 205 M | 205 M | 0% | 292 | 291 |
+| CompressedFile-zst-32MiB | 233 M | 233 M | 0% | 409 | 407 |
+| CompressedFile-zst-8MiB | 59 M | 59 M | 0% | 288 | 287 |
+| Decode segment 0: synthetic: bytes | 1.19 G | 1.19 G | 0% | 0 | 0 |
+| Decode segment 0: synthetic: system | 929 M | 929 M | 0% | 0 | 0 |
+| Extract: coverage tree | 2.248 G | 2.246 G | -0.1% | 1,706 | 1,712 |
+| Extract: synthetic: archived | 410 G | 411 G | +0.2% | 15 K | 15 K |
+| Extract: synthetic: archived: progress | 410 G | 411 G | +0.2% | 15 K | 15 K |
+| Extract: synthetic: lzfse | 538 G | 540 G | +0.4% | 15 K | 16 K |
+| Extract: synthetic: none | 301 G | 301 G | 0% | 12 K | 12 K |
+| List (decode, verify, parse): synthetic: bytes | 270 G | 270 G | 0% | 31 K | 31 K |
+| Make segment decoder: synthetic: bytes | 8,027 | 7,963 | -0.8% | 1 | 1 |
+| Make segment decoder: synthetic: system | 7,483 | 7,323 | -2.1% | 3 | 3 |
+| Open and verify: synthetic | 1.572 M | 1.572 M | 0% | 30 | 30 |
+| Parse headers: cpio newc 4,000 | 2.501 M | 2.501 M | 0% | 0 | 0 |
+| Parse headers: cpio odc 4,000 | 1.053 M | 1.053 M | 0% | 0 | 0 |
+| Parse headers: synthetic segment 0 | 75 K | 75 K | 0% | 0 | 0 |
+| SDK-aar | 8.447 G | 8.439 G | -0.1% | 2,653 | 2,635 |
+| SDK-cpgz | 7.969 G | 8.061 G | +1.2% | 2,941 | 2,945 |
+| SDK-tar-gz | 8.141 G | 8.145 G | 0% | 3,593 | 3,587 |
+| StreamArchive-cpio-1000files | 973 M | 976 M | +0.3% | 1,034 | 1,034 |
+| StreamArchive-cpio-4000files | 3.907 G | 3.905 G | -0.1% | 1,610 | 1,606 |
+| StreamArchive-tar-1000files | 972 M | 969 M | -0.3% | 1,016 | 1,009 |
+| StreamArchive-tar-4000files | 3.863 G | 3.848 G | -0.4% | 1,594 | 1,594 |
+
+**Thresholds re-taken for this machine** (`thresholds update sweep-after`, `mallocCountTotal` kept), all of them stale
+before this change set (above, 2026-12-10). The counts follow the workers that start, which follow the cores: the
+`CompressedFile-*` rows aren't flat in the size here (gz 286 at 8 MiB, 406 at 32 MiB: 8 pieces start fewer of the 32
+decode threads than 32 do; flat on the M1 Max's 10), and the extraction rows carry Disk's 24 writers. So these values
+are for an **M3 Ultra (24 performance cores, 32 in all)**; another Mac needs its own `thresholds update`. Old → new:
+CompressedFile bz2 287 → 551/720 (8/32 MiB), gz 139 → 286/406, xz 145 → 294/412, zst 142 → 287/409; SDK-aar 656 →
+2,647, SDK-cpgz 17,918 → 2,956, SDK-tar-gz 40,444 → 3,598 (both left from before the post-pass fixes, far above);
+StreamArchive cpio 274 → 1,038 (1,000 files) and 284 → 1,609 (4,000), tar 279 → 1,014 and 293 → 1,598. Tolerances
+unchanged (±4, ±6, SDK ±1%). `thresholds check` passes. (The StreamArchive and Native7z rows grow by about 570 from
+1,000 to 4,000 files in both trees: not from this change set, and not attributed here.)
+
+## 2026-12-10: expected work through Disk (baselines `phasec3-aea-before` → `phasec3-aea-after`, under load)
+
+`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase C3: the walker's planned totals are Disk's `ExpectedWork`;
+`limitExceeded` reads "needs more memory to decompress than allowed"; tests take `.diskLifetimes` from `DiskTesting`.
+M3 Ultra, macOS 27.2.1, load average 18–37: instructions and mallocs only.
+
+| Row | Instructions before | after | Mallocs before | after |
+|---|---:|---:|---:|---:|
+| SDK-aar | 8,850 M | 8,959 M | 2,643 | 2,651 |
+| StreamArchive-cpio-1000files | 999 M | 1,010 M | 961 | 966 |
+| StreamArchive-cpio-4000files | 4,033 M | 4,033 M | 1,542 | 1,533 |
+| StreamArchive-tar-1000files | 999 M | 1,005 M | 960 | 1,013 |
+| StreamArchive-tar-4000files | 3,982 M | 3,991 M | 1,593 | 1,592 |
+
+No change beyond the noise of multi-threaded rows. `Thresholds/` is stale for these rows before and after this change
+(`SDK-aar` 656 against ~2,650 measured, `StreamArchive-*` ~280 against 960–1,600, `SDK-cpgz`/`SDK-tar-gz` far above
+what they measure now): not updated here.
+
 ## 2026-12-05 (later still): choosing how extracted files are stored
 
 `--disk-compression` (and `ArchiveOptions.diskCompression`, the app's Settings picker) now takes a codec as well as

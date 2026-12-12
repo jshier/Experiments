@@ -165,8 +165,17 @@ public final class Removal: Sendable {
     /// Whether the tree is gone.
     public var isFinished: Bool { state.withLock { $0.finished } }
 
-    /// Waits until the tree is gone.
+    /// Waits until the tree is gone, raising the removal queue to the waiting task's priority meanwhile.
     public func wait() async {
+        guard !isFinished else { return }
+        // Someone is waiting (a full volume's failure reported after its removal, a quit or an interrupt finishing the
+        // removals): the queue's utility QoS, and the work queued ahead (a launch's sweep), would hold them up. A block at
+        // the waiter's QoS with `.enforceQoS` raises the queue, the removal running included, until it has run (a
+        // removal measured at thread priority 20 went to 31: Unwrap/RESULTS.md, 2026-12-11, "priority").
+        let qos = DispatchQoS(qosClass: FileSystemLanes.currentQualityOfService, relativePriority: 0)
+        if qos.qosClass.rawValue.rawValue > DispatchQoS.QoSClass.utility.rawValue.rawValue {
+            Self.queue.async(qos: qos, flags: .enforceQoS) {}
+        }
         await withCheckedContinuation { continuation in
             let resumeNow = state.withLock { state in
                 if state.finished { return true }

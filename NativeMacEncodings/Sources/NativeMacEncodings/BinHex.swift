@@ -26,8 +26,16 @@ enum BinHex {
 
     /// A decoded header.
     struct Header {
-        var name: [UInt8]
+        /// The name's bytes, the first `nameCount` of these (held inline: decoding a header allocates nothing).
+        var nameStorage: InlineArray<63, UInt8>
+        var nameCount: Int
         var finderInfo: FinderInfo
+
+        /// A copy of the name's bytes.
+        var name: [UInt8] {
+            [UInt8](copying: nameStorage.span.bytes.extracting(first: nameCount))
+        }
+
         var dataLength: Int
         var resourceLength: Int
     }
@@ -48,10 +56,10 @@ enum BinHex {
 /// The run-length-decoded bytes of a BinHex file's text, read a part at a time: characters gathered (line breaks and
 /// spaces dropped) into a staging buffer, decoded 64 at a time by ``SixBit``'s kernel, then expanded.
 ///
-/// No allocation after `init`: the staging and decoded buffers are made once.
+/// No allocation: the staging and decoded buffers are the caller's (``init(text:staging:)``).
 ///
-/// `@safe`: it holds a buffer over the caller's mapping, read only through spans made inside each call; the caller keeps
-/// the mapping alive while the stream is used (``init(text:)``'s contract).
+/// `@safe`: it holds buffers over the caller's mapping and staging memory, read and written only through spans made inside
+/// each call; the caller keeps both alive while the stream is used (``init(text:staging:)``'s contract).
 @safe
 struct BinHexStream: ~Copyable {
     /// The encoded text, from after the opening colon to the end of the input: a mapping the caller keeps alive.
@@ -62,11 +70,13 @@ struct BinHexStream: ~Copyable {
     private var gatheredAll = false
     private var sawClosingColon = false
 
-    /// Characters gathered: up to `stagingCapacity`, the last 0–3 of a pass carried to the front for the next.
-    private let characters: RawStorage
+    /// Characters gathered: up to `charactersCapacity`, the last 0–3 of a pass carried to the front for the next.
+    private let characters: UnsafeMutableRawPointer
+    private let charactersCapacity: Int
     private var characterCount = 0
     /// Decoded bytes, before the run-length expansion: `decoded[decodedStart..<decodedEnd]` not yet expanded.
-    private let decoded: RawStorage
+    private let decoded: UnsafeMutableRawPointer
+    private let decodedCapacity: Int
     private var decodedStart = 0
     private var decodedEnd = 0
 
@@ -78,13 +88,23 @@ struct BinHexStream: ~Copyable {
     /// A 0x90 was the last decoded byte: its count is the next.
     private var markerPending = false
 
-    static let stagingCapacity = 64 << 10
+    /// The staging bytes extraction gives a stream: 64 KiB of characters and the 48 KiB they decode to.
+    static let stagingByteCount = (64 << 10) / 4 * 7
 
-    init(text: UnsafeRawBufferPointer) {
-        // Unsafe: stores the caller's buffer. Safe: a mapping the caller keeps alive while this reads it.
+    /// - Parameters:
+    ///   - text: The encoded text: a mapping the caller keeps alive.
+    ///   - staging: Memory for the characters gathered (four sevenths of it, in whole groups) and the bytes they decode
+    ///     to (the rest): at least 7 bytes, the caller's alone, alive while the stream is used.
+    init(text: UnsafeRawBufferPointer, staging: UnsafeMutableRawBufferPointer) {
+        // Unsafe: stores the caller's buffers. Safe: a mapping and staging memory the caller keeps alive while this
+        // uses them (this initializer's contract); the two staging parts don't overlap.
         unsafe self.text = text
-        characters = RawStorage(byteCount: Self.stagingCapacity)
-        decoded = RawStorage(byteCount: Self.stagingCapacity / 4 * 3)
+        let groups = staging.count / 7
+        precondition(groups > 0, "BinHex staging under 7 bytes")
+        charactersCapacity = groups &* 4
+        decodedCapacity = groups &* 3
+        unsafe characters = staging.baseAddress!
+        unsafe decoded = staging.baseAddress! + groups &* 4
     }
 
     /// The most bytes what's left can expand to: a run (`x 0x90 0xFF`) turns 3 bytes (4 characters) into 255, so at
@@ -122,7 +142,7 @@ struct BinHexStream: ~Copyable {
             // Unsafe: a span over the decoded bytes not yet expanded. Safe: within the storage (`decodedEnd` is at
             // most its size), written by `refill`; the storage lives as long as `self`, and nothing writes it while
             // the span is used (it ends with this iteration).
-            let pending = unsafe RawSpan(_unsafeStart: decoded.base + decodedStart, byteCount: decodedEnd &- decodedStart)
+            let pending = unsafe RawSpan(_unsafeStart: decoded + decodedStart, byteCount: decodedEnd &- decodedStart)
             if markerPending {
                 markerPending = false
                 try marker(count: pending.load(fromByteOffset: 0, as: UInt8.self), output: &output, produced: &produced)
@@ -180,8 +200,8 @@ struct BinHexStream: ~Copyable {
         // Unsafe: spans over the staging buffers. Safe: within each (`usable` characters gathered; their bytes are at
         // most three quarters of that, the decoded buffer's size); both live as long as `self`, and nothing else
         // touches them during this call.
-        let gathered = unsafe RawSpan(_unsafeStart: characters.base, byteCount: usable)
-        var writer = AlignedBytesWriter(unsafe MutableRawSpan(_unsafeStart: decoded.base, byteCount: decoded.byteCount))
+        let gathered = unsafe RawSpan(_unsafeStart: characters, byteCount: usable)
+        var writer = AlignedBytesWriter(unsafe MutableRawSpan(_unsafeStart: decoded, byteCount: decodedCapacity))
         guard SixBit.decode(gathered, .binHex, into: &writer) else {
             throw .invalid("BinHex data (a character outside BinHex's alphabet)")
         }
@@ -189,7 +209,7 @@ struct BinHexStream: ~Copyable {
         // The 0–3 characters of a group cut by the pass, to the front.
         let rest = characterCount &- usable
         // Unsafe: moves up to 3 bytes within the staging buffer. Safe: both ranges are within its gathered bytes.
-        if rest > 0 { unsafe characters.base.copyMemory(from: characters.base + usable, byteCount: rest) }
+        if rest > 0 { unsafe characters.copyMemory(from: characters + usable, byteCount: rest) }
         characterCount = rest
         return decodedEnd > 0 || !gatheredAll
     }
@@ -200,15 +220,15 @@ struct BinHexStream: ~Copyable {
         // Unsafe: spans over the mapping and the staging buffer. Safe: the mapping is the caller's, alive while this
         // reads it; the staging buffer is `self`'s; both spans end with this call.
         let input = unsafe RawSpan(_unsafeBytes: text)
-        // The pointer bound first: a span made from `characters.base` directly crashed Swift 6.4.4's optimizer
-        // (CopyPropagation's ownership check: the span's dependence outlived the borrow of `characters`).
-        let base = unsafe characters.base
-        var staging = unsafe MutableRawSpan(_unsafeStart: base, byteCount: Self.stagingCapacity)
+        // The pointer bound first: a span made from a stored `RawStorage`'s `base` directly crashed Swift 6.4.4's
+        // optimizer (CopyPropagation's ownership check); kept now that the staging is the caller's.
+        let base = unsafe characters
+        var staging = unsafe MutableRawSpan(_unsafeStart: base, byteCount: charactersCapacity)
         let count = input.byteCount
         var offset = position
-        while offset < count, characterCount < Self.stagingCapacity {
+        while offset < count, characterCount < charactersCapacity {
             // A run of characters up to the next space, line break, or colon.
-            let room = Self.stagingCapacity &- characterCount
+            let room = charactersCapacity &- characterCount
             let window = input.extracting(offset..<min(count, offset &+ room))
             let run = window.firstByteOffset(where: { Self.isBreak($0) }) ?? window.byteCount
             if run > 0 {
@@ -251,20 +271,21 @@ struct BinHexDecoder: ~Copyable {
     ///   a mapping the caller keeps alive.
     /// - Throws: ``MacEncodingError/truncated(_:)``, ``MacEncodingError/invalid(_:)``, or
     ///   ``MacEncodingError/checksumMismatch(_:expected:actual:)`` for the header.
-    init(text: UnsafeRawBufferPointer) throws(MacEncodingError) {
-        // Unsafe: passes the caller's buffer on. Safe: the caller keeps the mapping alive (this initializer's
-        // contract).
-        var stream = unsafe BinHexStream(text: text)
+    init(text: UnsafeRawBufferPointer, staging: UnsafeMutableRawBufferPointer) throws(MacEncodingError) {
+        // Unsafe: passes the caller's buffers on. Safe: the caller keeps the mapping and the staging memory alive (this
+        // initializer's contract).
+        var stream = unsafe BinHexStream(text: text, staging: staging)
         // Name length, name (1–63 bytes), then 19 bytes of fields (version 1, type 4, creator 4, flags 2, lengths 8) and
         // the CRC.
-        var bytes = [UInt8](repeating: 0, count: 1 + 63 + 19 + 2)
-        let nameLength = try bytes.withOutputRawSpan { output throws(MacEncodingError) -> Int in
+        var bytes = InlineArray<85, UInt8>(repeating: 0)
+        var output = bytes.mutableSpan
+        let nameLength = try output.withOutputRawSpan { output throws(MacEncodingError) -> Int in
             guard try stream.read(into: &output, count: 1) == 1 else { throw .truncated("BinHex header") }
             return Int(output.bytes.load(fromByteOffset: 0, as: UInt8.self))
         }
         guard nameLength >= 1, nameLength <= 63 else { throw .invalid("BinHex header (a name of \(nameLength) bytes)") }
         let rest = nameLength + 19 + 2
-        try bytes.withOutputRawSpan(overwritingFrom: 1) { output throws(MacEncodingError) in
+        try output.withOutputRawSpan(overwritingFrom: 1) { output throws(MacEncodingError) in
             guard try stream.read(into: &output, count: rest) == rest else { throw .truncated("BinHex header") }
         }
         // The name's length, the name, the fields; the CRC of all three after them.
@@ -291,8 +312,13 @@ struct BinHexDecoder: ~Copyable {
         guard fields.dataLength + fields.resourceLength <= stream.mostRemaining else {
             throw .truncated("BinHex data (the forks it claims can't fit in what's left)")
         }
+        var name = InlineArray<63, UInt8>(repeating: 0)
+        for index in 0..<nameLength {
+            name[index] = bytes[1 + index]
+        }
         header = BinHex.Header(
-            name: Array(bytes[1..<(1 + nameLength)]), finderInfo: finderInfo, dataLength: fields.dataLength, resourceLength: fields.resourceLength
+            nameStorage: name, nameCount: nameLength, finderInfo: finderInfo, dataLength: fields.dataLength,
+            resourceLength: fields.resourceLength
         )
         dataRemaining = fields.dataLength
         self.stream = stream
@@ -343,6 +369,26 @@ struct BinHexDecoder: ~Copyable {
         let resourceCRC = CRC16.checksum(fork.span.bytes)
         guard expected == resourceCRC else { throw .checksumMismatch("BinHex resource fork", expected: expected, actual: resourceCRC) }
         return fork
+    }
+
+    /// After the data fork's CRC: the resource fork read through `scratch` (any size) and dropped, its CRC kept as it
+    /// streams and checked.
+    ///
+    /// - Throws: ``MacEncodingError/truncated(_:)``, ``MacEncodingError/checksumMismatch(_:expected:actual:)``, the
+    ///   stream's errors.
+    mutating func checkResourceFork(through scratch: inout MutableRawSpan) throws(MacEncodingError) {
+        var crc = CRC16()
+        var remaining = header.resourceLength
+        while remaining > 0 {
+            let piece = min(remaining, scratch.byteCount)
+            try scratch.withOutputRawSpan { output throws(MacEncodingError) in
+                guard try stream.read(into: &output, count: piece) == piece else { throw .truncated("BinHex resource fork") }
+                crc.update(output.bytes)
+            }
+            remaining -= piece
+        }
+        let expected = try readCRC("resource fork")
+        guard expected == crc.value else { throw .checksumMismatch("BinHex resource fork", expected: expected, actual: crc.value) }
     }
 
     /// Whether the text ended at its closing colon.

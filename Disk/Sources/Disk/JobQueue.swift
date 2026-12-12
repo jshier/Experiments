@@ -103,6 +103,10 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     private let capacity: Int
     private let paths: RawStorage
     private let pathCapacity: Int
+    /// The state's `count`, stored under the lock after every change, read without it by ``tryPop(pathInto:)``: a
+    /// writer with prepared files asks after every file, and finds nothing more often than not (with many writers, the
+    /// lock's contention). A stale zero only defers a job to the next `pop` (which locks); a stale count only locks.
+    private let queued = Atomic<Int>(0)
     /// Nanoseconds producers waited for room.
     let pushWaitNanoseconds = Atomic<Int>(0)
     /// Times a producer suspended for room (each one a wake-up).
@@ -178,6 +182,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         state.pathHead = start + pathCount
         state.pathUsed += pathCount
         state.count += 1
+        queued.store(state.count, ordering: .relaxed)
         consumer = state.consumers.popFirst()
         return .added
     }
@@ -238,6 +243,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     /// The oldest job, as ``pop(pathInto:)`` takes it, if one is queued now; `nil` (never suspending) if none is, closed
     /// or not. A writer holding prepared files takes its next job this way, and writes them before it waits.
     func tryPop(pathInto pathBuffer: UnsafeMutableRawPointer) -> (job: Job, pathCount: Int)? {
+        if queued.load(ordering: .relaxed) == 0 { return nil }
         // Unsafe: the caller's buffer to `take`. Safe: the caller's contract, as `take` needs.
         let take: Take = state.withLock { unsafe self.take(pathInto: pathBuffer, &$0) }
         switch consume take {
@@ -267,6 +273,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         let job = slot.job
         state.head = (state.head + 1) % capacity
         state.count -= 1
+        queued.store(state.count, ordering: .relaxed)
         state.pathTail = start + count
         state.pathUsed -= count
         // A waiting producer is woken at the low-water mark. Some pop reaches it: an empty queue meets it.

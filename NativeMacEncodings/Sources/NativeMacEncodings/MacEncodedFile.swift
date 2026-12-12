@@ -82,6 +82,20 @@ public struct MacEncodedItem: Sendable, Hashable {
     public var creator: FourCharacterCode? { finderInfo?.creator }
 }
 
+/// What ``MacEncodedFile/verify()`` checked: counts, so verifying copies nothing (the files are ``MacEncodedFile/files``).
+public struct MacVerification: Sendable, Hashable {
+    /// The files checked: one, or (uuencode, Base64) one per `begin` line.
+    public var fileCount: Int
+    /// Their data forks' bytes together, decoded (uuencode's and Base64's sizes are known only now).
+    public var dataForkBytes: Int
+}
+
+/// A file's forks, decoded whole: the staging tests' answers.
+package struct DecodedForks: Sendable, Hashable {
+    package var data: [UInt8]
+    package var resourceFork: [UInt8]
+}
+
 /// A MacBinary, BinHex, uuencoded, AppleSingle, or AppleDouble file, opened: its format recognized and its headers
 /// read. Extract it into a ``Destination`` (``extract(into:options:)``), check it (``verify()``), and close it when done
 /// (``close()``).
@@ -149,11 +163,17 @@ public final class MacEncodedFile: Sendable {
             guard let start = BinHex.textStart(in: bytes) else { throw .notRecognized }
             // Unsafe: a buffer over the mapping, to the decoder. Safe: `mapped` is alive for this call, and the
             // decoder ends with it.
-            let decoder = try unsafe BinHexDecoder(text: mapped.buffer(start..<bytes.byteCount))
-            let header = decoder.header
+            // Staging on the stack: the header is the first 85 bytes or fewer.
+            var staging = InlineArray<1024, UInt8>(repeating: 0)
+            var stagingSpan = staging.mutableSpan
+            let header = try stagingSpan.withUnsafeMutableBytes { buffer throws(MacEncodingError) in
+                // Unsafe: the decoder over the mapping and the staging buffer. Safe: both outlive it (it ends here).
+                try unsafe BinHexDecoder(text: mapped.buffer(start..<bytes.byteCount), staging: buffer).header
+            }
             layout = .binHex(textStart: start, header: header)
+            let name = header.name
             files.append(MacEncodedItem(
-                name: Names.macRoman(header.name.span.bytes) ?? fallback, storedName: header.name, dataForkSize: header.dataLength,
+                name: Names.macRoman(name.span.bytes) ?? fallback, storedName: name, dataForkSize: header.dataLength,
                 resourceForkSize: header.resourceLength, finderInfo: header.finderInfo, creationDate: nil, modificationDate: nil, mode: nil
             ))
         case .uuencode, .base64:

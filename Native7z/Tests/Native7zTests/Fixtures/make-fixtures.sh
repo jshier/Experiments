@@ -138,6 +138,13 @@ for count in 1000 4000; do
     done
 done
 
+# Dictionaries over the LZMA decoders' old 256 MiB default (2026-12-10): 300 MiB of zeros (about 45 KB packed) with a
+# 512 MiB dictionary; decoding needed more window than the limit once the output passed 260 MiB.
+mkdir -p "$work/zeros"
+head -c $((300 << 20)) /dev/zero > "$work/zeros/zeros.bin"
+make lzma-md512m zeros "" -- -m0=LZMA -md=512m
+make lzma2-md512m zeros "" -- -m0=LZMA2 -md=512m
+
 # The bulk tests' archives: many small files, solid and not.
 make many many "" --
 make many-nonsolid many "" -- -ms=off

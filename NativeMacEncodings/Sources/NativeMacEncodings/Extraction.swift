@@ -44,10 +44,22 @@ final class PiecePool: Sendable {
     static let pieceSize = 1 << 20
     let storage: RawStorage
     let indexes: AsyncIndexPool
+    let count: Int
+    let stagingByteCount: Int
 
-    init(count: Int) {
-        storage = RawStorage(byteCount: count * Self.pieceSize)
+    /// `count` buffers, and `stagingByteCount` bytes after them for the decoders' staging (one allocation).
+    init(count: Int, stagingByteCount: Int) {
+        self.count = count
+        self.stagingByteCount = stagingByteCount
+        storage = RawStorage(byteCount: count * Self.pieceSize + stagingByteCount)
         indexes = AsyncIndexPool(count: count)
+    }
+
+    /// The staging memory after the buffers: one decoder's at a time.
+    var staging: UnsafeMutableRawBufferPointer {
+        // Unsafe: a buffer over the storage's tail. Safe: within the storage, which lives as long as the pool; no
+        // buffer index reaches it.
+        unsafe UnsafeMutableRawBufferPointer(start: storage.base + count * Self.pieceSize, count: stagingByteCount)
     }
 
     /// A free buffer's index, waiting for one if all are being written.
@@ -81,7 +93,8 @@ struct MacContents: PieceSource {
     }
 
     let mapping: MappedFile
-    let pool: PiecePool
+    /// The decoded formats' buffers (none for MacBinary and AppleSingle, written from the mapping).
+    let pool: PiecePool?
 
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<Never>) {
         switch contents {
@@ -89,7 +102,7 @@ struct MacContents: PieceSource {
             let mapping = mapping
             try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(mapping.bytes.extracting(range)) }
         case let .piece(index, count):
-            let storage = pool.storage
+            let storage = pool!.storage
             let start = index * PiecePool.pieceSize
             try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(storage.bytes(start..<(start + count))) }
         case .empty:
@@ -98,7 +111,7 @@ struct MacContents: PieceSource {
     }
 
     func release(_ contents: Contents) {
-        if case let .piece(index, _) = contents { pool.release(index) }
+        if case let .piece(index, _) = contents { pool?.release(index) }
     }
 
     func retain(_ contents: Contents) {
@@ -107,7 +120,7 @@ struct MacContents: PieceSource {
     }
 
     func withPiece<R>(_ contents: Contents, _ body: (inout MutableRawSpan) throws(DiskError) -> R) throws(DiskError) -> R {
-        guard case let .piece(index, count) = contents else { throw .invalidMetadata("a Mac-encoded file's contents that aren't a piece") }
+        guard case let .piece(index, count) = contents, let pool else { throw .invalidMetadata("a Mac-encoded file's contents that aren't a piece") }
         let start = index * PiecePool.pieceSize
         // Unsafe: the piece's bytes, to the writer. Safe: buffer `index` belongs to this job until its release, and
         // stays at this address (the pool's storage lives as long as the source).
@@ -149,16 +162,29 @@ extension MacEncodedFile {
             throw MacEncodingError(error)
         }
         let names = names(options)
-        // Decoding is one task ahead of the writers: a few buffers keep both busy.
-        let pool = PiecePool(count: 8)
+        // Decoding is one task ahead of the writers: a few buffers keep both busy. MacBinary and AppleSingle are written
+        // from the mapping: no buffers.
+        let pool: PiecePool? = switch layout {
+        case .macBinary, .appleSingle: nil
+        case .binHex: PiecePool(count: 8, stagingByteCount: BinHexStream.stagingByteCount)
+        case .uuencode: PiecePool(count: 8, stagingByteCount: UUDecoder.stagingByteCount)
+        }
         let source = MacContents(mapping: mapped, pool: pool)
         var settings = options.disk
         settings.writers = max(1, min(settings.writers, 4))
         let progress = settings.progress
-        let known = files.reduce(0) { $0 + ($1.dataForkSize ?? 0) }
+        // The headers' data fork sizes (saturating: they're the file's claims), a size not yet known counted as none.
+        var known = ExpectedWork()
+        for file in files {
+            known.addEntry(fileBytes: UInt64(max(0, file.dataForkSize ?? 0)))
+        }
         // uuencode's lines hold 45 bytes in 62 characters; Base64's 57 in 77: about 3 in 4 either way, until decoded.
-        let estimate = if case .uuencode = layout { size / 4 * 3 } else { known }
-        progress?.setExpected(entries: files.count, bytes: estimate)
+        let estimate = if case .uuencode = layout { size / 4 * 3 } else { known.bytes }
+        // Disk starts no more writers than the entries and the megabytes use (uuencode's estimated, its sizes unknown).
+        var expected = known
+        if case .uuencode = layout { expected.addEntry(fileBytes: UInt64(max(0, estimate))) }
+        settings.expectedWork = expected
+        progress?.setExpected(entries: known.entries, bytes: estimate)
         var summary = MacEncodingSummary()
         summary.names = names
         let report: ExtractionReport<Never>
@@ -184,7 +210,7 @@ extension MacEncodedFile {
 
     /// The plan: each file in order, its data fork queued (decoded pieces as they're made), its attributes added.
     private nonisolated(nonsending) func plan(
-        _ planner: inout Planner<MacContents>, mapped: MappedFile, pool: PiecePool, names: [String], options: MacEncodingOptions,
+        _ planner: inout Planner<MacContents>, mapped: MappedFile, pool: PiecePool?, names: [String], options: MacEncodingOptions,
         summary: inout MacEncodingSummary
     ) async throws(MacEncodingError) {
         switch layout {
@@ -224,8 +250,10 @@ extension MacEncodedFile {
             summary.dataForkBytes = header.data?.count ?? 0
             summary.resourceForkBytes = header.resource?.count ?? 0
         case let .binHex(textStart, _):
-            // Unsafe: a buffer over the mapping, to the decoder. Safe: `mapped` is held for the whole extraction.
-            var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count))
+            let pool = pool!
+            // Unsafe: buffers over the mapping and the pool's staging, to the decoder. Safe: `mapped` and `pool` are
+            // held for the whole extraction, and this decoder is the staging's only user.
+            var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count), staging: pool.staging)
             let resourceBytes = try await Self.planBinHex(
                 &decoder, &planner, name: names[0], metadata: Self.metadata(files[0]), finderInfo: files[0].finderInfo,
                 pool: pool, options: options
@@ -233,10 +261,13 @@ extension MacEncodedFile {
             summary.dataForkBytes = decoder.header.dataLength
             summary.resourceForkBytes = resourceBytes
         case let .uuencode(sections):
+            let pool = pool!
             for (index, section) in sections.enumerated() {
                 try Self.checkCancellation()
-                // Unsafe: a buffer over the mapping, to the decoder. Safe: `mapped` is held for the whole extraction.
-                var decoder = unsafe UUDecoder(input: mapped.buffer(0..<mapped.count), section: section)
+                // Unsafe: buffers over the mapping and the pool's staging, to the decoder. Safe: `mapped` and `pool`
+                // are held for the whole extraction, and one decoder at a time uses the staging (each ends with its
+                // turn).
+                var decoder = unsafe UUDecoder(input: mapped.buffer(0..<mapped.count), section: section, staging: pool.staging)
                 var metadata = EntryMetadata()
                 if !options.archiveUtility { metadata.mode = section.mode & 0o777 }
                 summary.dataForkBytes += try await Self.planStreamed(&decoder, &planner, name: names[index], metadata: metadata, pool: pool)
@@ -276,11 +307,10 @@ extension MacEncodedFile {
         _ planner: inout Planner<MacContents>, name: String, data: Range<Int>, metadata: EntryMetadata, attributes: Attributes,
         mapped: MappedFile, options: MacEncodingOptions
     ) async throws(MacEncodingError) {
-        let nameBytes = Array(name.utf8)
         let contents: MacContents.Contents = data.isEmpty ? .empty : .mapped(data)
         try await onDisk { () async throws(DiskError) in
             let token = try await planner.file(
-                EntryPath(validating: nameBytes.span.bytes), size: data.count, contents: contents, metadata: metadata,
+                EntryPath(validating: name.utf8.span.bytes), size: data.count, contents: contents, metadata: metadata,
                 attachments: !attributes.isEmpty
             )
             guard !attributes.isEmpty else { return }
@@ -299,7 +329,6 @@ extension MacEncodedFile {
         _ decoder: inout BinHexDecoder, _ planner: inout Planner<MacContents>, name: String, metadata: EntryMetadata,
         finderInfo: FinderInfo?, pool: PiecePool, options: MacEncodingOptions
     ) async throws(MacEncodingError) -> Int {
-        let nameBytes = Array(name.utf8)
         let size = decoder.header.dataLength
         guard decoder.header.resourceLength <= options.maximumResourceForkSize else {
             throw .tooLarge("resource fork", limit: options.maximumResourceForkSize)
@@ -322,7 +351,7 @@ extension MacEncodedFile {
                 if large == nil {
                     large = try await onDisk { () async throws(DiskError) in
                         try await planner.beginLargeFile(
-                            EntryPath(validating: nameBytes.span.bytes), size: size, metadata: metadata, storage: .plain, first: RawSpan(),
+                            EntryPath(validating: name.utf8.span.bytes), size: size, metadata: metadata, storage: .plain, first: RawSpan(),
                             minimumPieceSize: 0, attachments: true
                         )
                     }
@@ -349,7 +378,7 @@ extension MacEncodedFile {
                     token = file.entry
                 } else {
                     token = try await planner.file(
-                        EntryPath(validating: nameBytes.span.bytes), size: size, contents: contents, metadata: metadata, attachments: true
+                        EntryPath(validating: name.utf8.span.bytes), size: size, contents: contents, metadata: metadata, attachments: true
                     )
                 }
                 try addFinderInfo(finderInfo, to: token, &planner)
@@ -369,7 +398,6 @@ extension MacEncodedFile {
     private nonisolated(nonsending) static func planStreamed(
         _ decoder: inout UUDecoder, _ planner: inout Planner<MacContents>, name: String, metadata: EntryMetadata, pool: PiecePool
     ) async throws(MacEncodingError) -> Int {
-        let nameBytes = Array(name.utf8)
         var pending: (index: Int, count: Int)?
         var file: LargeFileToken?
         var offset = 0
@@ -397,7 +425,7 @@ extension MacEncodedFile {
                 if let previous = pending.take() {
                     if file == nil {
                         file = try await onDisk { () async throws(DiskError) in
-                            try await planner.beginStreamedFile(EntryPath(validating: nameBytes.span.bytes), metadata: metadata)
+                            try await planner.beginStreamedFile(EntryPath(validating: name.utf8.span.bytes), metadata: metadata)
                         }
                     }
                     let token = file!
@@ -411,7 +439,7 @@ extension MacEncodedFile {
             guard let last = pending.take() else {
                 // Nothing decoded: an empty file.
                 _ = try await onDisk { () async throws(DiskError) in
-                    try await planner.file(EntryPath(validating: nameBytes.span.bytes), size: 0, contents: .empty, metadata: metadata)
+                    try await planner.file(EntryPath(validating: name.utf8.span.bytes), size: 0, contents: .empty, metadata: metadata)
                 }
                 return 0
             }
@@ -420,7 +448,7 @@ extension MacEncodedFile {
                     try await planner.piece(.piece(last.index, count: last.count), of: file, at: offset, count: last.count, isLast: true)
                 } else {
                     _ = try await planner.file(
-                        EntryPath(validating: nameBytes.span.bytes), size: last.count, contents: .piece(last.index, count: last.count),
+                        EntryPath(validating: name.utf8.span.bytes), size: last.count, contents: .piece(last.index, count: last.count),
                         metadata: metadata
                     )
                 }
@@ -471,42 +499,126 @@ extension MacEncodedFile {
     /// Decodes everything, writing nothing: BinHex's three CRCs, uuencode's and Base64's characters and end lines, every
     /// format's sizes against the file's.
     ///
-    /// - Returns: The files, with their data forks' sizes (uuencode's and Base64's known now).
+    /// - Returns: The files checked and their data forks' bytes (uuencode's and Base64's known now): counts, not a copy
+    ///   of ``files``.
     @concurrent
-    public func verify() async throws(MacEncodingError) -> [MacEncodedItem] {
+    public func verify() async throws(MacEncodingError) -> MacVerification {
         let mapped = try mapped()
-        var verified = files
         switch layout {
         case .macBinary, .appleSingle:
             // Every part was checked to lie within the file when it was opened; there's nothing else to check.
-            break
-        case let .binHex(textStart, _):
-            // Unsafe: a buffer over the mapping, to the decoder. Safe: `mapped` is held for this call.
-            var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count))
-            var scratch = [UInt8](repeating: 0, count: PiecePool.pieceSize)
+            return MacVerification(fileCount: files.count, dataForkBytes: files.reduce(0) { $0 + ($1.dataForkSize ?? 0) })
+        case let .binHex(textStart, header):
+            try Self.verifyBinHex(mapped, textStart: textStart)
+            return MacVerification(fileCount: 1, dataForkBytes: header.dataLength)
+        case let .uuencode(sections):
+            var total = 0
+            for section in sections {
+                total += try Self.verifyStreamed(mapped, section: section)
+            }
+            return MacVerification(fileCount: sections.count, dataForkBytes: total)
+        }
+    }
+
+    /// A BinHex file's forks decoded through `stagingByteCount` bytes of staging (at least 7): the tests' check that
+    /// the decoder's answers don't depend on its staging's size.
+    package static func decodeBinHex(_ encoded: [UInt8], stagingByteCount: Int) throws(MacEncodingError) -> DecodedForks {
+        guard let start = BinHex.textStart(in: encoded.span.bytes) else { throw .notRecognized }
+        // Unsafe: copies of the input and staging memory this call owns, freed at its end, after the decoder's.
+        let input = UnsafeMutableRawBufferPointer.allocate(byteCount: encoded.count - start, alignment: 16)
+        defer { unsafe input.deallocate() }
+        encoded[start...].withUnsafeBytes { unsafe input.copyMemory(from: $0) }
+        let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: stagingByteCount, alignment: 16)
+        defer { unsafe staging.deallocate() }
+        var decoder = try unsafe BinHexDecoder(text: UnsafeRawBufferPointer(input), staging: staging)
+        var forks = DecodedForks(data: [], resourceFork: [])
+        var chunk = [UInt8](repeating: 0, count: 1000)
+        while decoder.dataRemaining > 0 {
+            var span = chunk.mutableSpan
+            var bytes = MutableRawSpan(mutating: &span)
+            let read = try bytes.withOutputRawSpan { output throws(MacEncodingError) -> Int in
+                try decoder.readData(into: &output, count: 1000)
+            }
+            forks.data += chunk[..<read]
+        }
+        try decoder.finishData()
+        forks.resourceFork = try decoder.readResourceFork(limit: .max)
+        return forks
+    }
+
+    /// A uuencoded or Base64 file's sections decoded through `stagingByteCount` bytes of staging (at least 128), as
+    /// ``decodeBinHex(_:stagingByteCount:)`` decodes BinHex.
+    package static func decodeStreamed(_ encoded: [UInt8], stagingByteCount: Int) throws(MacEncodingError) -> [[UInt8]] {
+        // Unsafe: as in `decodeBinHex`.
+        let input = UnsafeMutableRawBufferPointer.allocate(byteCount: encoded.count, alignment: 16)
+        defer { unsafe input.deallocate() }
+        encoded.withUnsafeBytes { unsafe input.copyMemory(from: $0) }
+        let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: stagingByteCount, alignment: 16)
+        defer { unsafe staging.deallocate() }
+        var files: [[UInt8]] = []
+        var chunk = [UInt8](repeating: 0, count: 1000)
+        for section in UUEncode.sections(in: encoded.span.bytes) {
+            var decoder = unsafe UUDecoder(input: UnsafeRawBufferPointer(input), section: section, staging: staging)
+            var data: [UInt8] = []
+            while !decoder.finished {
+                var span = chunk.mutableSpan
+                var bytes = MutableRawSpan(mutating: &span)
+                let read = try bytes.withOutputRawSpan { output throws(MacEncodingError) -> Int in
+                    try decoder.read(into: &output)
+                }
+                data += chunk[..<read]
+            }
+            files.append(data)
+        }
+        return files
+    }
+
+    /// The memory a verification decodes through, on the stack of a synchronous call (an async frame's would come from
+    /// the task allocator, which mallocs past its first slab): staging, then scratch output.
+    private typealias VerifyMemory = InlineArray<49152, UInt8>
+    private static let verifyScratch = 16 << 10
+
+    /// A BinHex file's forks decoded and dropped, each CRC checked.
+    private static func verifyBinHex(_ mapped: MappedFile, textStart: Int) throws(MacEncodingError) {
+        var memory = VerifyMemory(repeating: 0)
+        var span = memory.mutableSpan
+        try span.withUnsafeMutableBytes { buffer throws(MacEncodingError) in
+            // Unsafe: buffers over the mapping and this frame's memory (staging first, then scratch), to the decoder
+            // and the reads. Safe: `mapped` and `memory` outlive the decoder, which ends with this closure; the parts
+            // don't overlap.
+            let staging = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[..<(buffer.count - verifyScratch)])
+            var scratch = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: buffer[(buffer.count - verifyScratch)...]))
+            var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count), staging: staging)
             while decoder.dataRemaining > 0 {
-                try Self.checkCancellation()
+                try checkCancellation()
                 _ = try scratch.withOutputRawSpan { output throws(MacEncodingError) -> Int in
-                    try decoder.readData(into: &output, count: PiecePool.pieceSize)
+                    try decoder.readData(into: &output, count: verifyScratch)
                 }
             }
             try decoder.finishData()
-            _ = try decoder.readResourceFork(limit: Int.max)
-        case let .uuencode(sections):
-            var scratch = [UInt8](repeating: 0, count: PiecePool.pieceSize)
-            for (index, section) in sections.enumerated() {
-                // Unsafe: as above.
-                var decoder = unsafe UUDecoder(input: mapped.buffer(0..<mapped.count), section: section)
-                var total = 0
-                while !decoder.finished {
-                    try Self.checkCancellation()
-                    total += try scratch.withOutputRawSpan { output throws(MacEncodingError) -> Int in
-                        try decoder.read(into: &output)
-                    }
-                }
-                verified[index].dataForkSize = total
-            }
+            try decoder.checkResourceFork(through: &scratch)
         }
-        return verified
+    }
+
+    /// A uuencoded or Base64 file decoded and dropped.
+    ///
+    /// - Returns: The bytes decoded.
+    private static func verifyStreamed(_ mapped: MappedFile, section: UUEncode.Section) throws(MacEncodingError) -> Int {
+        var memory = VerifyMemory(repeating: 0)
+        var span = memory.mutableSpan
+        return try span.withUnsafeMutableBytes { buffer throws(MacEncodingError) -> Int in
+            // Unsafe: as in `verifyBinHex`.
+            let staging = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[..<(buffer.count - verifyScratch)])
+            var scratch = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: buffer[(buffer.count - verifyScratch)...]))
+            var decoder = unsafe UUDecoder(input: mapped.buffer(0..<mapped.count), section: section, staging: staging)
+            var total = 0
+            while !decoder.finished {
+                try checkCancellation()
+                total += try scratch.withOutputRawSpan { output throws(MacEncodingError) -> Int in
+                    try decoder.read(into: &output)
+                }
+            }
+            return total
+        }
     }
 }

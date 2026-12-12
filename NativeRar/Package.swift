@@ -57,6 +57,8 @@ let package = Package(
                 "NativeRar",
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "DiskTestSupport", package: "Disk"),
+                // `.diskLifetimes`.
+                .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),

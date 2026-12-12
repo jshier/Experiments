@@ -7,9 +7,10 @@ import System
 
 /// The corpora (`TestData/rar-corpora`, `Tools/test-data fetch rar-corpora`) and where extractions go.
 enum Corpora {
-    /// 189 MB holding 1.78 GB: one solid file (a VTK mesh), a 4 MiB dictionary.
+    /// 189 MB holding 1.78 GB: one solid file (a VTK mesh), a 32 MiB dictionary.
     static let solid = "zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar"
-    /// 7 volumes, 640 MB holding 437 MB: 1,103 files (most already compressed), non-solid, files split across volumes.
+    /// 7 volumes, 640 MB holding 2.66 GB: 6,714 files of ~396 KB and a folder, non-solid (a stream per file), a 512 KiB
+    /// dictionary, CRC-32, 6 files split across volumes.
     static let volumes = "zenodo-rar5-multivolume/sg2.part01.rar"
 
     static let output = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeRarBenchmarks.noindex")
@@ -93,7 +94,7 @@ let benchmarks: @Sendable () -> Void = {
 
     // MARK: Extraction
 
-    // The solid file written as its stream worker decodes it (chunks to the writer), and the 1,103 files of the volume
+    // The solid file written as its stream worker decodes it (chunks to the writer), and the 6,714 files of the volume
     // set decoded by the writers in parallel (stored ones written from the mappings). Each iteration extracts into its
     // own directory, removed in the teardown.
     // No malloc thresholds: the writers' and workers' interleaving changes the counts by thousands between runs.

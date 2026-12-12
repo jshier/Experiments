@@ -33,6 +33,9 @@ let package = Package(
         // Reading extracted trees in tests (items, extended attributes, ACLs, APFS compression): Disk's, NativeAEA's,
         // and NativeZip's. No Swift Testing, like Bytes' BytesTestSupport.
         .library(name: "DiskTestSupport", targets: ["DiskTestSupport"]),
+        // Swift Testing's side: the `.diskLifetimes` trait every suite that touches Disk carries, like Bytes'
+        // BytesTesting.
+        .library(name: "DiskTesting", targets: ["DiskTesting"]),
     ],
     traits: [
         .trait(
@@ -69,11 +72,18 @@ let package = Package(
             dependencies: ["Disk", .product(name: "Bytes", package: "Bytes"), .product(name: "BytesTestSupport", package: "Bytes")],
             swiftSettings: commonSettings + [.strictMemorySafety()]
         ),
+        .target(
+            name: "DiskTesting",
+            // DiskTestSupport: `DiskLifetimes`; BytesTesting: `LifetimeChecks`.
+            dependencies: ["DiskTestSupport", .product(name: "BytesTesting", package: "Bytes")],
+            swiftSettings: commonSettings + [.strictMemorySafety()]
+        ),
         .testTarget(
             name: "DiskTests",
             dependencies: [
                 "Disk",
                 "DiskTestSupport",
+                "DiskTesting",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),

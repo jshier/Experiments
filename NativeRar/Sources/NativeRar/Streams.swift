@@ -7,165 +7,15 @@ internal import Synchronization
 // into chunk buffers, and each file's writer reads the chunks it overlaps as they arrive (Native7z's segments, a stream
 // a segment: RAR5 has no points to split one at).
 //
-// - A stream's output is its files' data end to end, at their declared sizes, cut into chunks of `ChunkPool.chunkSize`
-//   (the last shorter), each in a pool buffer, published in the stream's `StreamTable` for the files that overlap it,
-//   and given back when the last of them has written its part.
+// - A stream's output is its files' data end to end, at their declared sizes, cut into chunks of the pool's
+//   `bufferSize` (BytesAsync's `AsyncSegmentBufferPool`; the last shorter), each in a pool buffer, published in the
+//   stream's `StreamTable` for the files that overlap it, and given back when the last of them has written its part.
 // - Memory is bounded by the pool: a stream reserves its buffers before it decodes (up to `maximumReservation`
 //   chunks), in stream order, and cycles them; the earliest stream not written always has its buffers, and its files
 //   come first in the writers' queue: there's always progress.
 // - A file whose data ends before its declared size is written as far as it goes (`fileEnded`): the stream goes on
 //   (its window is right), the chunks wholly in the rest of its place skipped. A decoding error fails the file and every
 //   later one (`streamFailed`), and every chunk after the current one.
-
-/// The chunk buffers every stream decodes into, and the reservations that bound them (Native7z's, unchanged).
-final class ChunkPool: Sendable {
-    let chunkSize: Int
-    let capacity: Int
-    let maximumReservation: Int
-    private let state: Mutex<State>
-
-    struct Waiter: ~Copyable {
-        let segment: Int
-        let continuation: Continuation<Int, Never>
-    }
-
-    private static let make = -1
-    private static let closed = -2
-    private static let retry = -3
-    private static let granted = -4
-
-    struct State: ~Copyable {
-        var buffers: [RawStorage] = []
-        var free: [Int32] = []
-        var unreserved: Int
-        var nextTicket = 0
-        var reserved: [Int32]
-        var inUse: [Int32]
-        var decoding: [Bool]
-        var closed = false
-        var reservationWaiters = WaiterQueue<Waiter>(capacity: 4)
-        var bufferWaiters = WaiterQueue<Waiter>(capacity: 4)
-    }
-
-    init(segments: Int, chunkSize: Int, capacity: Int, maximumReservation: Int) {
-        self.chunkSize = chunkSize
-        self.capacity = max(capacity, 1)
-        self.maximumReservation = max(1, min(maximumReservation, self.capacity))
-        state = Mutex(State(
-            unreserved: self.capacity, reserved: [Int32](repeating: 0, count: segments), inUse: [Int32](repeating: 0, count: segments),
-            decoding: [Bool](repeating: false, count: segments)
-        ))
-    }
-
-    func storage(_ index: Int32) -> RawStorage {
-        state.withLock { $0.buffers[Int(index)] }
-    }
-
-    /// Waits for stream `segment`'s turn and room, then reserves `count` buffers for it: `false` if the pool closed.
-    func reserve(_ segment: Int, count: Int) async -> Bool {
-        let count = min(count, capacity)
-        while true {
-            let outcome = await wait(in: state) { state, continuation -> Int? in
-                if state.closed { return Self.closed }
-                if state.nextTicket == segment, state.unreserved >= count {
-                    state.unreserved -= count
-                    state.reserved[segment] = Int32(count)
-                    state.decoding[segment] = true
-                    state.nextTicket = segment + 1
-                    return Self.granted
-                }
-                state.reservationWaiters.append(Waiter(segment: segment, continuation: continuation.take()!))
-                return nil
-            }
-            if outcome == Self.closed { return false }
-            if outcome == Self.granted {
-                wakeReservation()
-                return true
-            }
-        }
-    }
-
-    private func wakeReservation() {
-        let woken: Continuation<Int, Never>? = state.withLock { state in Self.turn(&state) }
-        if let woken { woken.resume(returning: Self.retry) }
-    }
-
-    private static func turn(_ state: inout State) -> Continuation<Int, Never>? {
-        let ticket = state.nextTicket
-        if let waiter = state.reservationWaiters.removeFirst(where: { $0.segment == ticket }) { return waiter.continuation }
-        return nil
-    }
-
-    /// A buffer for stream `segment`'s next chunk, waiting while all of its reservation holds chunks not yet written:
-    /// `nil` if the pool closed.
-    func acquire(_ segment: Int) async -> Int32? {
-        while true {
-            let step = await wait(in: state) { state, continuation -> Int? in
-                if state.closed { return Self.closed }
-                if state.inUse[segment] < state.reserved[segment] {
-                    state.inUse[segment] += 1
-                    if let index = state.free.popLast() { return Int(index) }
-                    return Self.make
-                }
-                state.bufferWaiters.append(Waiter(segment: segment, continuation: continuation.take()!))
-                return nil
-            }
-            switch step {
-            case Self.closed:
-                return nil
-            case Self.make:
-                let buffer = RawStorage(byteCount: chunkSize)
-                return state.withLock { state in
-                    state.buffers.append(buffer)
-                    return Int32(state.buffers.count - 1)
-                }
-            case 0...:
-                return Int32(step)
-            default:
-                continue
-            }
-        }
-    }
-
-    func release(_ index: Int32, segment: Int) {
-        let woken: Continuation<Int, Never>? = state.withLock { state in
-            state.free.append(index)
-            state.inUse[segment] -= 1
-            if state.decoding[segment] {
-                if let waiter = state.bufferWaiters.removeFirst(where: { $0.segment == segment }) { return waiter.continuation }
-                return nil
-            }
-            state.reserved[segment] -= 1
-            state.unreserved += 1
-            return Self.turn(&state)
-        }
-        if let woken { woken.resume(returning: Self.retry) }
-    }
-
-    func finish(_ segment: Int) {
-        state.withLock { state in
-            state.decoding[segment] = false
-            let unused = state.reserved[segment] - state.inUse[segment]
-            state.reserved[segment] -= unused
-            state.unreserved += Int(unused)
-        }
-        wakeReservation()
-    }
-
-    func close() {
-        var reservations = state.withLock { state in
-            state.closed = true
-            return state.reservationWaiters.removeAll()
-        }
-        var buffers = state.withLock { $0.bufferWaiters.removeAll() }
-        while let waiter = reservations.popFirst() {
-            waiter.continuation.resume(returning: Self.closed)
-        }
-        while let waiter = buffers.popFirst() {
-            waiter.continuation.resume(returning: Self.closed)
-        }
-    }
-}
 
 /// One stream's chunks: which are decoded, which buffer holds each, and which of its files still need each one.
 ///
@@ -174,6 +24,10 @@ final class ChunkPool: Sendable {
 /// sizes they claim. Chunks are resolved in order: published, or skipped (wholly in a short file's missing part), or
 /// failed from some chunk on.
 final class StreamTable: Sendable {
+    /// The most chunks one stream holds at once: the pool's `maximumReservation` is at most this, and a segment uses at
+    /// most its reservation at once, so a table's live chunks (and the buffers one release frees) fit inline.
+    static let maximumLiveChunks = 16
+
     /// The stream's number in the pool (its order among the streams decoded by workers).
     let segment: Int
     /// Its files (entry indices), in stream order.
@@ -182,9 +36,9 @@ final class StreamTable: Sendable {
     let fileStarts: [Int]
     let chunkSize: Int
     let chunkCount: Int
-    /// The decoder memory decoding the stream takes (``DecoderBudget``).
+    /// The decoder memory decoding the stream takes (its share of the workers' `AsyncOrderedByteBudget`).
     let window: Int
-    let pool: ChunkPool
+    let pool: AsyncSegmentBufferPool
     private let probe: ExtractionProbe?
     private let state: Mutex<State>
 
@@ -216,6 +70,8 @@ final class StreamTable: Sendable {
         var streamFailure = RarError.cancelled
         /// Files whose data ended before their size: how much there is.
         var produced: [Int: Int] = [:]
+        /// Files the decoder took past their size: what it produced past it, for their checksums.
+        var overruns: [Int: Overrun] = [:]
         var waiters = WaiterQueue<Waiter>(capacity: 8)
     }
 
@@ -227,7 +83,7 @@ final class StreamTable: Sendable {
         case failed(RarError)
     }
 
-    init(segment: Int, files: [Int], sizes: [Int], chunkSize: Int, window: Int, pool: ChunkPool, probe: ExtractionProbe? = nil) {
+    init(segment: Int, files: [Int], sizes: [Int], chunkSize: Int, window: Int, pool: AsyncSegmentBufferPool, probe: ExtractionProbe? = nil) {
         self.probe = probe
         self.segment = segment
         self.files = files
@@ -249,7 +105,9 @@ final class StreamTable: Sendable {
         for file in files.indices {
             nextRelease[file] = min(fileStarts[file] / chunkSize, chunkCount - 1)
         }
-        state = Mutex(State(nextRelease: nextRelease, liveFiles: files.count))
+        var initial = State(nextRelease: nextRelease, liveFiles: files.count)
+        initial.live.reserveCapacity(min(chunkCount, Self.maximumLiveChunks))
+        state = Mutex(initial)
     }
 
     /// Where chunk `index` starts in the stream's output (`chunkCount`: the end).
@@ -353,6 +211,12 @@ final class StreamTable: Sendable {
         }
     }
 
+    /// File `file`'s decoder output went past its size: `overrun`, which its checksum covers. Called before the chunk
+    /// where the file ends is published.
+    func fileOverran(_ file: Int, _ overrun: Overrun) {
+        state.withLock { $0.overruns[file] = overrun }
+    }
+
     // MARK: The writers' side
 
     /// Waits for chunk `index`.
@@ -391,6 +255,11 @@ final class StreamTable: Sendable {
         return produced.map { fileStarts[file] + $0 } ?? fileStarts[file + 1]
     }
 
+    /// What the decoder produced past file `file`'s size (known once the chunk where it ends is published), taken once.
+    func overrun(of file: Int) -> Overrun {
+        state.withLock { $0.overruns.removeValue(forKey: file) } ?? Overrun()
+    }
+
     /// The stream's failure from a file at or before `file`, or `nil`.
     func failure(of file: Int) -> RarError? {
         state.withLock { state in
@@ -403,14 +272,14 @@ final class StreamTable: Sendable {
         // Only the chunks it overlaps counted it (none, for an empty file).
         let start = fileStarts[file], end = fileStarts[file + 1]
         let last = start < end ? min(index, chunk(containing: end - 1)) : -1
-        let freed: [Int32] = state.withLock { state in
+        let freed: Freed = state.withLock { state in
             let first = state.nextRelease[file]
-            guard first <= index, first != .max else { return [] }
+            guard first <= index, first != .max else { return Freed() }
             state.nextRelease[file] = index + 1
-            return first <= last ? Self.drop(&state, file: file, chunks: first...last) : []
+            return first <= last ? Self.drop(&state, file: file, chunks: first...last) : Freed()
         }
-        for buffer in freed {
-            pool.release(buffer, segment: segment)
+        for slot in 0..<freed.count {
+            pool.release(freed.buffers[slot], segment: segment)
         }
     }
 
@@ -419,27 +288,34 @@ final class StreamTable: Sendable {
     func releaseAll(file: Int) {
         let start = fileStarts[file], end = fileStarts[file + 1]
         let last = start < end ? chunk(containing: end - 1) : -1
-        let freed: [Int32] = state.withLock { state in
+        let freed: Freed = state.withLock { state in
             let first = state.nextRelease[file]
-            guard first != .max else { return [] }
+            guard first != .max else { return Freed() }
             state.nextRelease[file] = .max
             state.liveFiles -= 1
-            return first <= last ? Self.drop(&state, file: file, chunks: first...last) : []
+            return first <= last ? Self.drop(&state, file: file, chunks: first...last) : Freed()
         }
-        for buffer in freed {
-            pool.release(buffer, segment: segment)
+        for slot in 0..<freed.count {
+            pool.release(freed.buffers[slot], segment: segment)
         }
     }
 
+    /// The buffers one release frees, inline (at most a table's live chunks, ``maximumLiveChunks``).
+    struct Freed {
+        var buffers = InlineArray<16, Int32>(repeating: -1)
+        var count = 0
+    }
+
     /// The live chunks in `chunks` lose a user; the buffers of those that lose their last.
-    private static func drop(_ state: inout State, file: Int, chunks: ClosedRange<Int>) -> [Int32] {
-        var freed: [Int32] = []
+    private static func drop(_ state: inout State, file: Int, chunks: ClosedRange<Int>) -> Freed {
+        var freed = Freed()
         var index = 0
         while index < state.live.count {
             if chunks.contains(state.live[index].chunk) {
                 state.live[index].users -= 1
                 if state.live[index].users == 0 {
-                    freed.append(state.live[index].buffer)
+                    freed.buffers[freed.count] = state.live[index].buffer
+                    freed.count += 1
                     state.live.remove(at: index)
                     continue
                 }
@@ -464,138 +340,6 @@ final class StreamTable: Sendable {
     }
 }
 
-/// The memory decoders' windows take at once (``RarExtractionOptions/decoderMemory``), granted to streams in their
-/// order (tickets: the earliest stream not decoded always gets its share first, as ``ChunkPool``'s reservations go).
-/// A stream needing more than all of it gets all of it, alone.
-final class DecoderBudget: Sendable {
-    let capacity: Int
-    private let probe: ExtractionProbe?
-    private let state: Mutex<State>
-
-    struct Waiter: ~Copyable {
-        let ticket: Int
-        let bytes: Int
-        let continuation: Continuation<Bool, Never>
-    }
-
-    struct State: ~Copyable {
-        var available: Int
-        var nextTicket = 0
-        /// The next ticket ``acquire(bytes:)`` issues (callers in arrival order).
-        var issued = 0
-        /// Tickets given up before their turn.
-        var passed: Set<Int> = []
-        var closed = false
-        var waiters = WaiterQueue<Waiter>(capacity: 4)
-    }
-
-    init(capacity: Int, probe: ExtractionProbe?) {
-        self.capacity = max(capacity, 1)
-        self.probe = probe
-        state = Mutex(State(available: self.capacity))
-    }
-
-    /// Waits for ticket `ticket`'s turn and `bytes` of room, then takes them: `false` if the budget closed.
-    func acquire(_ ticket: Int, bytes: Int) async -> Bool {
-        let granted = await wait(in: state) { state, continuation -> Bool? in
-            if state.closed { return false }
-            if state.nextTicket == ticket, Self.fits(bytes, state.available, self.capacity) {
-                state.available -= bytes
-                Self.advance(&state)
-                return true
-            }
-            state.waiters.append(Waiter(ticket: ticket, bytes: bytes, continuation: continuation.take()!))
-            return nil
-        }
-        if granted {
-            probe?.held(capacity - state.withLock { $0.available })
-            wake()
-        }
-        return granted
-    }
-
-    /// Waits for `bytes` of room, after every earlier caller of this method: `false` if the budget closed. (For a
-    /// budget whose callers have no order of their own; don't mix with the ticketed calls.)
-    func acquire(bytes: Int) async -> Bool {
-        let granted = await wait(in: state) { state, continuation -> Bool? in
-            if state.closed { return false }
-            let ticket = state.issued
-            state.issued += 1
-            if state.nextTicket == ticket, Self.fits(bytes, state.available, self.capacity) {
-                state.available -= bytes
-                Self.advance(&state)
-                return true
-            }
-            state.waiters.append(Waiter(ticket: ticket, bytes: bytes, continuation: continuation.take()!))
-            return nil
-        }
-        if granted {
-            probe?.held(capacity - state.withLock { $0.available })
-            wake()
-        }
-        return granted
-    }
-
-    /// Gives ticket `ticket` up (its stream needs nothing): without waiting for its turn.
-    func pass(_ ticket: Int) {
-        state.withLock { state in
-            if ticket == state.nextTicket {
-                Self.advance(&state)
-            } else if ticket > state.nextTicket {
-                state.passed.insert(ticket)
-            }
-        }
-        wake()
-    }
-
-    func release(_ bytes: Int) {
-        guard bytes > 0 else { return }
-        state.withLock { $0.available += bytes }
-        wake()
-    }
-
-    func close() {
-        var waiters = state.withLock { state in
-            state.closed = true
-            return state.waiters.removeAll()
-        }
-        while let waiter = waiters.popFirst() {
-            waiter.continuation.resume(returning: false)
-        }
-    }
-
-    private static func fits(_ bytes: Int, _ available: Int, _ capacity: Int) -> Bool {
-        bytes <= available || (bytes > capacity && available == capacity)
-    }
-
-    private static func advance(_ state: inout State) {
-        state.nextTicket += 1
-        while state.passed.remove(state.nextTicket) != nil {
-            state.nextTicket += 1
-        }
-    }
-
-    /// Grants the waiting tickets whose turn it is and that fit, in order.
-    private func wake() {
-        while true {
-            let woken: Continuation<Bool, Never>? = state.withLock { state in
-                let ticket = state.nextTicket
-                guard let waiter = state.waiters.removeFirst(where: { $0.ticket == ticket }) else { return nil }
-                guard Self.fits(waiter.bytes, state.available, capacity) else {
-                    state.waiters.append(waiter)
-                    return nil
-                }
-                state.available -= waiter.bytes
-                Self.advance(&state)
-                return waiter.continuation
-            }
-            guard let woken else { return }
-            probe?.held(capacity - state.withLock { $0.available })
-            woken.resume(returning: true)
-        }
-    }
-}
-
 /// What an extraction or verification did inside, for tests: bytes decoded, the most decoder memory granted at once,
 /// and the stream tables' memory.
 package final class ExtractionProbe: Sendable {
@@ -605,7 +349,8 @@ package final class ExtractionProbe: Sendable {
 
     /// Bytes the decoders produced (a file's bytes past its size, and drained files', included).
     package var decodedBytes: Int { state.withLock { $0.decoded } }
-    /// The most decoder memory (``RarExtractionOptions/decoderMemory``) granted at once.
+    /// The most decoder memory granted at once by one of the run's budgets: the stream workers'
+    /// (``RarExtractionOptions/decoderMemory``, in stream order) or the writers' own for files of unknown size.
     package var largestDecoderMemory: Int { state.withLock { $0.largestHeld } }
     /// The stream tables' memory, together.
     package var tableBytes: Int { state.withLock { $0.tables } }
@@ -616,6 +361,7 @@ package final class ExtractionProbe: Sendable {
         state.withLock { $0.decoded += count }
     }
 
+    /// A budget's most held (its `largestHeld`), noted once its run ends: the probe keeps the largest.
     func held(_ bytes: Int) {
         state.withLock { $0.largestHeld = max($0.largestHeld, bytes) }
     }

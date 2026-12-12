@@ -55,7 +55,15 @@ final class Tree: @unchecked Sendable {
         entries = builder.entries
         fileCount = builder.entries.count { $0.kind == .file }
         byteCount = builder.contents.count
+        var expected = ExpectedWork()
+        for entry in builder.entries {
+            expected.addEntry(fileBytes: entry.kind == .file ? UInt64(entry.data.count) : nil)
+        }
+        self.expected = expected
     }
+
+    /// The counts a client's headers give (``ExtractionSettings/expectedWork``).
+    let expected: ExpectedWork
 
     struct Builder {
         var contents: [UInt8] = []
@@ -220,6 +228,9 @@ func extract(
 ) async throws -> ExtractionReport<Never> {
     let destination = try Destination(path, options: destinationOptions)
     defer { destination.close() }
+    // As every client does: the counts from the headers.
+    var options = options
+    if options.expectedWork == nil { options.expectedWork = tree.expected }
     var blob = ExtendedAttributeBlob()
     for name in ["com.example.one", "com.example.two", "com.example.three"] {
         blob.append(name: name, value: SampleBytes.text(40, seed: 1).span.bytes)

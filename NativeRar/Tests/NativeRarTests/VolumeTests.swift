@@ -1,4 +1,5 @@
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeRar
 import System
@@ -155,5 +156,32 @@ struct VolumeTests {
             }
             #expect(failed == volume)
         }
+    }
+}
+
+/// Sets recognized from names alone, as the Unwrap app and `unwrap` group volumes before opening any.
+struct VolumeNameTests {
+    @Test(arguments: [
+        ("backup.part03.rar", "backup.part01.rar", "backup", true),
+        ("backup.part1.rar", "backup.part1.rar", "backup", true),
+        ("Backup.PART10.RAR", "Backup.PART01.RAR", "Backup", true),
+        ("v1.2.part099.rar", "v1.2.part001.rar", "v1.2", true),
+        ("backup.rar", "backup.rar", "backup", false),
+        ("backup.r00", "backup.rar", "backup", false),
+        ("backup.s12", "backup.rar", "backup", false),
+        ("backup.Z99", "backup.rar", "backup", false),
+        ("backup1.rar", "backup1.rar", "backup1", false),
+        ("backup.part.rar", "backup.part.rar", "backup.part", false),
+    ])
+    func recognized(_ name: String, first: String, set: String, isNew: Bool) {
+        let found = RarArchive.volumeSet(ofFileNamed: name)
+        #expect(found?.firstVolume == first)
+        #expect(found?.name == set)
+        #expect(found?.isNewNumbering == isNew)
+    }
+
+    @Test(arguments: ["backup.zip", "backup.a01", "backup.r0", "backup.r000", "rar", ".rar", "backup", "backup.part03.zip"])
+    func notAVolume(_ name: String) {
+        #expect(RarArchive.volumeSet(ofFileNamed: name) == nil)
     }
 }

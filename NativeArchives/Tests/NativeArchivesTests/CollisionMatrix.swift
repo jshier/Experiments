@@ -88,7 +88,7 @@ struct CollisionEntry {
     var contents: [UInt8]?
 }
 
-/// How the extraction is asked for: the three modes `nunarchive` and the app use.
+/// How the extraction is asked for: the three modes `unwrap` and the app use.
 enum CollisionMode: String, CaseIterable, Sendable {
     /// `ArchiveExpansion.expand`: Archive Utility's, the first kept (`.keepFirst`).
     case beside

@@ -35,17 +35,26 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// - Parameters:
     ///   - properties: lc, lp, pb, and the dictionary size, from the container.
     ///   - uncompressedSize: The decompressed size, if the container states it: the stream may then end with an end
-    ///     marker or without one. With `nil`, it must end with an end marker.
-    ///   - maximumSize: The most the stream may decode to, when the container records it but the stream must end
-    ///     with its marker (zip's general-purpose flag bit 1): a stream decoding past it throws
-    ///     ``BytesError/limitExceeded`` at the first byte past, and the streaming window is no larger. Ignored with
-    ///     `uncompressedSize`.
-    case lzma(LZMAProperties, uncompressedSize: Int? = nil, maximumSize: Int? = nil)
+    ///     marker or without one (but see `endsWithMarker`). With `nil`, it must end with an end marker.
+    ///   - endsWithMarker: The stream ends with its end marker though the container states `uncompressedSize` (zip's
+    ///     general-purpose flag bit 1): it decodes to the marker, a stream decoding past the size throws
+    ///     ``BytesError/mismatch`` at the first byte past, and the streaming window is no larger. A stream ending
+    ///     sooner isn't checked (the container compares sizes).
+    case lzma(LZMAProperties, uncompressedSize: Int? = nil, endsWithMarker: Bool = false)
     /// `.xz` files (zip's method 95, and Apple Encrypted Archives' LZMA segments). Streams.
     ///
     /// - Parameter sizeHint: The file's decompressed size, if the container records it (zip does): the streaming
-    ///   window is no larger.
+    ///   window starts no larger. It only sizes memory: a file decoding to more grows the window, and never fails for
+    ///   it (the stream's own sizes, in its block headers and index, are checked: ``BytesError/mismatch``).
     case xz(sizeHint: Int? = nil)
+    /// Raw LZMA2 chunks, through the end marker (a 0 control byte), without xz's framing: 7z's LZMA2 coder. Streams.
+    ///
+    /// - Parameters:
+    ///   - dictionarySize: The dictionary size the stream was made with (7z's property byte:
+    ///     ``LZMAProperties/lzma2DictionarySize(_:)``): matches reaching farther are refused (``BytesError/invalidValue``).
+    ///     The decompressor's ``Decompressor/maximumDictionarySize`` limits the window it keeps.
+    ///   - sizeHint: As ``xz(sizeHint:)``'s: only sizes memory.
+    case lzma2(dictionarySize: Int, sizeHint: Int? = nil)
     /// Apple's LZFSE (`bvx2`, `bvx1`, `bvx-`, `bvxn` blocks, ending with `bvx$`): `.lzfse` files, `compression_tool`'s
     /// output, and Apple Archive's `pbze` blocks. Streams, a block at a time, with a 256 KiB history.
     case lzfse
@@ -75,7 +84,7 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// LZBITMAP, and LZRAVEN, which decode only whole buffers (``Decompressor/decompressAll(_:into:decodedSize:)``).
     public var isStreamable: Bool {
         switch self {
-        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzfse, .lz4(framed: true), .lz4Frame, .lzw: true
+        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzma2, .lzfse, .lz4(framed: true), .lz4Frame, .lzw: true
         case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: false
         }
     }
@@ -139,7 +148,7 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// DEFLATE and Deflate64: 289 bytes (a dynamic block's header); Brotli: 451 (a command tree's prefix code; a
     /// meta-block's header is read a prefix code and context map entry at a time); Zstandard, Apple's LZFSE and LZ4
     /// frames, LZ4 frames, and LZW: 1 (they keep partial units themselves); bzip2: 1,324 (one Huffman table's code
-    /// lengths); raw LZMA: 20; xz: 65,542 (an LZMA2 chunk).
+    /// lengths); raw LZMA: 20; xz and raw LZMA2: 65,542 (an LZMA2 chunk).
     public var maximumUnitByteCount: Int? {
         switch self {
         case .deflate, .deflate64: DeflateDecoder.maximumUnitByteCount
@@ -147,7 +156,7 @@ public enum DecompressionFormat: Hashable, Sendable {
         case .zstd: ZstdDecoder.maximumUnitByteCount
         case .bzip2: BZip2Decoder.maximumUnitByteCount
         case .lzma: LZMADecoder.maximumUnitByteCount
-        case .xz: XZDecoder.maximumUnitByteCount
+        case .xz, .lzma2: XZDecoder.maximumUnitByteCount
         case .lzfse, .lz4(framed: true): 1
         case .lz4Frame: LZ4FrameDecoder.maximumUnitByteCount
         case .lzw: LZWDecoder.maximumUnitByteCount
@@ -217,18 +226,50 @@ public struct Decompressor: ~Copyable {
     private var lz4Frame: LZ4FrameDecoder?
     private var lzw: LZWDecoder?
 
+    /// The default ``maximumDictionarySize``: 4 GiB, more than any raw LZMA or xz header can state (their dictionary
+    /// sizes are 32 bits), so by default no stream is refused for its dictionary: 7-Zip writes LZMA dictionaries up to
+    /// 3.75 GiB, and xz decodes with no limit. A window is mapped, and only the pages a stream's output reaches become
+    /// resident: a large dictionary costs memory only as far as the stream fills it.
+    public static var defaultMaximumDictionarySize: Int { 1 << 32 }
+
+    /// The most dictionary a streaming raw LZMA or xz window keeps: a stream whose dictionary is larger decodes until
+    /// its output outgrows this (plus the window's room), then throws ``BytesError/limitExceeded`` (a small stream with
+    /// a large dictionary in its header decodes). Whole-buffer decoding (``decompressAll(_:into:decodedSize:)``) has no
+    /// window and no limit.
+    public let maximumDictionarySize: Int
+
+    /// The least window a raw LZMA, LZMA2, or xz stream with a known size starts with (never more than its dictionary's
+    /// window): a decompressor reused for streams of several sizes (a 7z extraction's folders) allocates its window once,
+    /// for the largest, rather than reallocating when a later stream is larger. 0, the default: each stream's own size.
+    public let minimumWindowSize: Int
+
     /// Creates a decoder for `format`, making that format's state.
     ///
-    /// - Parameter format: The first format to decode; ``reset(for:)`` changes it.
+    /// - Parameters:
+    ///   - format: The first format to decode; ``reset(for:)`` changes it.
+    ///   - maximumDictionarySize: The most dictionary a raw LZMA or xz stream's window may keep (``maximumDictionarySize``).
+    ///   - minimumWindowSize: The least window an LZMA stream with a known size starts with (``minimumWindowSize``).
     /// - Throws: As ``reset(for:)``.
-    public init(for format: DecompressionFormat) throws(BytesError) {
+    public init(
+        for format: DecompressionFormat, maximumDictionarySize: Int = Decompressor.defaultMaximumDictionarySize, minimumWindowSize: Int = 0
+    ) throws(BytesError) {
+        precondition(maximumDictionarySize >= 0, "a negative dictionary limit")
         codec = .none
+        self.maximumDictionarySize = maximumDictionarySize
+        self.minimumWindowSize = max(minimumWindowSize, 0)
         try reset(for: format)
     }
 
     /// Creates a decoder with no state: ``reset(for:)`` makes each format's on its first stream.
-    public init() {
+    ///
+    /// - Parameters:
+    ///   - maximumDictionarySize: The most dictionary a raw LZMA or xz stream's window may keep (``maximumDictionarySize``).
+    ///   - minimumWindowSize: The least window an LZMA stream with a known size starts with (``minimumWindowSize``).
+    public init(maximumDictionarySize: Int = Decompressor.defaultMaximumDictionarySize, minimumWindowSize: Int = 0) {
+        precondition(maximumDictionarySize >= 0, "a negative dictionary limit")
         codec = .none
+        self.maximumDictionarySize = maximumDictionarySize
+        self.minimumWindowSize = max(minimumWindowSize, 0)
     }
 
     /// Prepares to decode a new stream of `format`, discarding output not yet delivered. Makes the format's state on
@@ -266,14 +307,17 @@ public struct Decompressor: ~Copyable {
         // Raw LZMA and xz: the streaming decoder (its model and window) is made or reset on the first streaming call,
         // so a stream decoded whole (``decompressAll(_:into:decodedSize:)``, with `LZMA2Decoder`) makes only one
         // probability model.
-        case let .lzma(_, uncompressedSize, maximumSize):
+        case let .lzma(_, uncompressedSize, _):
             if let uncompressedSize, uncompressedSize < 0 { throw .invalidValue }
-            if let maximumSize, maximumSize < 0 { throw .invalidValue }
             codec = .lzma
             streamPending = true
         case let .xz(sizeHint):
             if let sizeHint, sizeHint < 0 { throw .invalidValue }
             codec = .xz
+            streamPending = true
+        case let .lzma2(dictionarySize, sizeHint):
+            guard (0...Int(UInt32.max)).contains(dictionarySize), (sizeHint ?? 0) >= 0 else { throw .invalidValue }
+            codec = .xz // The xz decoder decodes raw chunks too.
             streamPending = true
         // LZFSE and framed LZ4: the whole-buffer decoder or the streaming one is made on the first call of its kind.
         case .lzfse:
@@ -299,7 +343,7 @@ public struct Decompressor: ~Copyable {
         }
     }
 
-    /// Frees every format's state, as ``init()`` holds none, keeping ``format``: the next ``reset(for:)``, or
+    /// Frees every format's state, as ``init(maximumDictionarySize:minimumWindowSize:)`` holds none, keeping ``format``: the next ``reset(for:)``, or
     /// ``reset()`` for the same format (a pipeline's next message), makes the format's state again.
     ///
     /// Each format's decoder keeps its memory between streams so that reusing it allocates nothing. Most of that is
@@ -340,14 +384,18 @@ public struct Decompressor: ~Copyable {
     private mutating func startStream() throws(BytesError) {
         streamPending = false
         switch format {
-        case let .lzma(properties, uncompressedSize, maximumSize)?:
-            if lzma == nil { lzma = LZMADecoder() }
+        case let .lzma(properties, uncompressedSize, endsWithMarker)?:
+            if lzma == nil { lzma = LZMADecoder(maximumDictionarySize: maximumDictionarySize, minimumWindowSize: minimumWindowSize) }
             takeWindow(forXZ: false)
-            try lzma!.reset(properties: properties, uncompressedSize: uncompressedSize, maximumSize: maximumSize)
+            try lzma!.reset(properties: properties, uncompressedSize: uncompressedSize, endsWithMarker: endsWithMarker)
         case let .xz(sizeHint)?:
-            if xz == nil { xz = XZDecoder() }
+            if xz == nil { xz = XZDecoder(maximumDictionarySize: maximumDictionarySize, minimumWindowSize: minimumWindowSize) }
             takeWindow(forXZ: true)
             xz!.reset(sizeHint: sizeHint)
+        case let .lzma2(dictionarySize, sizeHint)?:
+            if xz == nil { xz = XZDecoder(maximumDictionarySize: maximumDictionarySize, minimumWindowSize: minimumWindowSize) }
+            takeWindow(forXZ: true)
+            xz!.reset(rawDictionarySize: dictionarySize, sizeHint: sizeHint)
         case .lzfse?:
             if lzfseStream == nil { lzfseStream = AppleFrameStream(family: .lzfse) } else { lzfseStream!.reset() }
         case .lz4(framed: true)?:
@@ -513,16 +561,20 @@ public struct Decompressor: ~Copyable {
         case .zstd:
             consumed = try zstd!.decompressAll(input, into: &output)
         case .lzma:
-            guard case let .lzma(properties, uncompressedSize, maximumSize)? = format else { preconditionFailure("Raw LZMA's format") }
+            guard case let .lzma(properties, uncompressedSize, endsWithMarker)? = format else { preconditionFailure("Raw LZMA's format") }
             if lzma2 == nil { lzma2 = LZMA2Decoder() }
             streamPending = true // A streaming call after this starts the stream over.
             consumed = try lzma2!.decompressAll(
-                input, properties: properties, into: &output, decodedSize: uncompressedSize, maximumSize: maximumSize
+                input, properties: properties, into: &output, decodedSize: uncompressedSize, endsWithMarker: endsWithMarker
             )
         case .xz:
             if lzma2 == nil { lzma2 = LZMA2Decoder() }
             streamPending = true
-            consumed = try lzma2!.decompressAll(input, into: &output)
+            if case let .lzma2(dictionarySize, _)? = format {
+                consumed = try lzma2!.decompressAll(input, dictionarySize: dictionarySize, into: &output)
+            } else {
+                consumed = try lzma2!.decompressAll(input, into: &output)
+            }
         case .lzfse:
             if lzfse == nil { lzfse = LZFSEDecoder() }
             streamPending = true // A streaming call after this starts the stream over.

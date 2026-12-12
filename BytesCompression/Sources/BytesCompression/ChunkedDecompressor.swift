@@ -45,8 +45,13 @@ public import Bytes
 /// first stream. It's `~Copyable` because it owns them.
 @safe
 public struct ChunkedDecompressor: ~Copyable {
-    /// The most output a chunk holds: 1 MiB.
-    static var chunkSize: Int { 1 << 20 }
+    /// The most output a chunk holds unless the decompressor is made with another size: 1 MiB.
+    public static var defaultChunkSize: Int { 1 << 20 }
+    /// The most output a chunk holds: ``defaultChunkSize``, or what ``init(maximumDictionarySize:chunkSize:)`` was given. A
+    /// chunk decoded after its history (DEFLATE, LZFSE) also gets the room its history doesn't use (on the first, all of
+    /// the 64 KB or 256 KiB).
+
+    public let chunkSize: Int
     /// The most history a buffer holds before its chunk: LZFSE's 256 KiB (Deflate64 and LZ4 use 64 KiB of it, DEFLATE
     /// 32 KB).
     static var historyCapacity: Int { 256 << 10 }
@@ -84,10 +89,11 @@ public struct ChunkedDecompressor: ~Copyable {
     }
 
     /// Every format's decoder, each format's state made on its first stream.
-    private var decompressor = Decompressor()
-    /// The two output buffers, each history plus a chunk. Raw allocations rather than arrays because chunks of them
-    /// cross tasks and suspensions (a span or an `Array`'s storage can't); freed in `deinit`, never reallocated.
-    private let buffers: (UnsafeMutableRawBufferPointer, UnsafeMutableRawBufferPointer)
+    private var decompressor: Decompressor
+    /// The two output buffers, each history plus a chunk, one after the other in one allocation (two were a malloc
+    /// each). Raw memory rather than arrays because chunks of it cross tasks and suspensions (a span or an `Array`'s
+    /// storage can't); freed in `deinit`, never reallocated.
+    private let buffers: UnsafeMutableRawBufferPointer
     /// Borrowed input, and how much of it the decoder has consumed.
     private var input = unsafe UnsafeRawBufferPointer(start: nil, count: 0)
     private var consumed = 0
@@ -114,16 +120,24 @@ public struct ChunkedDecompressor: ~Copyable {
     private var openHistory = 0
     private var openEnd = 0
 
-    /// Creates a decompressor and allocates its two buffers (about 2.5 MB; the second's pages are touched only when
-    /// chunks alternate, and the last 192 KiB of each only by LZFSE's larger history).
-    public init() {
-        let size = Self.historyCapacity + Self.chunkSize
-        unsafe buffers = (.allocate(byteCount: size, alignment: 16), .allocate(byteCount: size, alignment: 16))
+    /// Creates a decompressor and allocates its two buffers, in one allocation (with the default chunk size about 2.5 MB;
+    /// the second buffer's pages are touched only when chunks alternate, and the last 192 KiB of each only by LZFSE's
+    /// larger history).
+    ///
+    /// - Parameters:
+    ///   - maximumDictionarySize: The most dictionary a raw LZMA or xz stream's window may keep
+    ///     (``Decompressor/maximumDictionarySize``): a container's limit, 4 GiB by default.
+    ///   - chunkSize: The most output a chunk holds (1 byte to 1 TiB): larger chunks are fewer hand-offs for a consumer that
+    ///     writes each one elsewhere (a large entry written while the next chunk decodes), smaller ones less memory.
+    public init(maximumDictionarySize: Int = Decompressor.defaultMaximumDictionarySize, chunkSize: Int = ChunkedDecompressor.defaultChunkSize) {
+        precondition(chunkSize > 0 && chunkSize <= 1 << 40, "A chunk holds 1 byte to 1 TiB")
+        decompressor = Decompressor(maximumDictionarySize: maximumDictionarySize)
+        self.chunkSize = chunkSize
+        unsafe buffers = .allocate(byteCount: 2 &* Self.bufferSize(chunkSize: chunkSize), alignment: 16)
     }
 
     deinit {
-        unsafe buffers.0.deallocate()
-        unsafe buffers.1.deallocate()
+        unsafe buffers.deallocate()
     }
 
     // MARK: Input
@@ -233,7 +247,7 @@ public struct ChunkedDecompressor: ~Copyable {
         atTentativeEnd = false
         lastEnd = 0
         openBuffer = -1
-        if !isStaged, let decodedSize, decodedSize <= Self.chunkSize {
+        if !isStaged, let decodedSize, decodedSize <= chunkSize {
             mode = .whole(size: decodedSize)
         } else if let history = format.historySize {
             mode = .history(history)
@@ -248,7 +262,7 @@ public struct ChunkedDecompressor: ~Copyable {
     /// Unsafe: the decompressor's memory, valid while it lives, written by the next decoding call into this buffer.
     @unsafe
     public func chunkRoom(_ index: Int) -> UnsafeMutableRawBufferPointer {
-        unsafe UnsafeMutableRawBufferPointer(rebasing: buffer(index)[..<Self.chunkSize])
+        unsafe UnsafeMutableRawBufferPointer(rebasing: buffer(index)[..<chunkSize])
     }
 
     /// Decodes the stream's next chunk into buffer `index` (0 or 1).
@@ -274,7 +288,7 @@ public struct ChunkedDecompressor: ~Copyable {
         case let .history(historySize):
             return try unsafe historyStep(into: index, output, historySize: historySize)
         case .stream:
-            return try unsafe streamStep(into: index, UnsafeMutableRawBufferPointer(rebasing: output[..<Self.chunkSize]))
+            return try unsafe streamStep(into: index, UnsafeMutableRawBufferPointer(rebasing: output[..<chunkSize]))
         }
     }
 
@@ -294,10 +308,17 @@ public struct ChunkedDecompressor: ~Copyable {
         return unsafe inputEnded && pendingInput.count == unconsumedAtEnd
     }
 
+    /// A buffer's bytes, history room and chunk: a multiple of 16, so the second is aligned as the first.
+    private static func bufferSize(chunkSize: Int) -> Int {
+        (historyCapacity &+ chunkSize &+ 15) & ~15
+    }
+
     /// Buffer `index`, history room and chunk.
     @unsafe
     private func buffer(_ index: Int) -> UnsafeMutableRawBufferPointer {
-        unsafe index == 0 ? buffers.0 : buffers.1
+        let size = Self.bufferSize(chunkSize: chunkSize)
+        // Unsafe: one half of the allocation, which holds two buffers of `size`.
+        return unsafe UnsafeMutableRawBufferPointer(rebasing: buffers[(index == 0 ? 0 : size)..<(index == 0 ? size : 2 &* size)])
     }
 
     /// Decodes the next chunk straight into buffer `index`, after the last window of the previous chunk's output,
@@ -321,7 +342,7 @@ public struct ChunkedDecompressor: ~Copyable {
         // A chunk's room is what it was with a 64 KB history region (DEFLATE's chunks unchanged), or LZFSE's 256 KiB
         // history and a chunk. Unsafe: a span over this decompressor's buffer, allocated for its lifetime (`limit` is
         // within it: at most `historyCapacity + chunkSize`); it ends with this call.
-        let limit = max(64 << 10, historySize) &+ Self.chunkSize
+        let limit = max(64 << 10, historySize) &+ chunkSize
         var span = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: output[..<limit]))
         var finished = resumesAtFinalEnd()
         while !finished {

@@ -152,6 +152,58 @@ check "linked, a static name twice: noted" "$(grep -c '^note: _helper is defined
 check "linked, an alias: counted like its function" "$("$calls" "$work/linked2" '^_(alias0|f0)$' 2> /dev/null | tr '\t\n' ' /')" \
     "_alias0 call 1 _ext_a/_alias0 call 1 _ext_b/_f0 call 1 _ext_a/_f0 call 1 _ext_b/"
 
+# --loads: a lookup in an adrp-addressed table by a register (directly, through an `add`, and through a pointer loaded
+# from a global, as a Swift array's storage is), a table at a fixed offset, a buffer walked by a register, and loads
+# that aren't listed (a fixed offset from an argument, a post-increment, a register reused for something else).
+cat > "$work/loads.s" <<'EOF'
+    .text
+    .p2align 2
+    .globl _sbox_lookup
+_sbox_lookup:
+    adrp x8, Ltable@PAGE
+    add x8, x8, Ltable@PAGEOFF
+    ldrb w9, [x8, x0]
+    add x10, x8, x1
+    ldrb w11, [x10]
+    ldr x12, [x8, #8]
+    adrp x13, Lglobal@PAGE
+    ldr x13, [x13, Lglobal@PAGEOFF]
+    ldrb w14, [x13, w9, uxtw]
+    ret
+
+    .globl _buffer_walk
+_buffer_walk:
+    ldr q0, [x0, x2]
+    ldr x9, [x1, #16]
+    ld1 { v1.16b }, [x0], #16
+    adrp x8, Ltable@PAGE
+    mov x8, x3
+    ldrb w10, [x8, x2]
+    ret
+
+    .globl _no_loads
+_no_loads:
+    ldr x9, [x0, #16]
+    ret
+
+    .section __TEXT,__const
+Ltable:
+    .space 256
+    .section __DATA,__data
+    .p2align 3
+Lglobal:
+    .quad 0
+EOF
+xcrun clang -c -arch arm64 -o "$work/loads.o" "$work/loads.s" || { echo "FAIL: couldn't assemble loads.s"; exit 1; }
+want="$(printf '_sbox_lookup\tload\t3\ttable indexed\n_sbox_lookup\tload\t2\ttable')"
+check "--loads: table lookups by a register, and at fixed offsets" "$("$calls" "$work/loads.o" '^_sbox_lookup$' --loads 2> /dev/null)" "$want"
+want="$(printf '_buffer_walk\tload\t2\tindexed')"
+check "--loads: buffers walked by a register; a reused register isn't a table" "$("$calls" "$work/loads.o" '^_buffer_walk$' --loads 2> /dev/null)" "$want"
+"$calls" "$work/loads.o" '^_(buffer_walk|no_loads)$' --loads --callee 'table indexed' > /dev/null 2>&1
+check "--loads --callee 'table indexed' as a gate: none, exit 1" "$?" 1
+"$calls" "$work/loads.o" '^_sbox_lookup$' --loads --branches > /dev/null 2>&1
+check "--loads with --branches: refused" "$?" 2
+
 # Aliases, the matches listed for objdump and the whole file disassembled (CALLS_LIST_MAX=0): the same rows.
 {
     printf '    .text\n    .p2align 2\n'

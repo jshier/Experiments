@@ -7,7 +7,7 @@ import BytesCrypto
 /// The segment checks: MAC over the stored bytes, checksum over the decoded ones.
 enum SegmentChecks {
     static func verifyMAC(_ archive: AEAArchive, segment: Int, stored: RawSpan) throws(AEAError) {
-        let mac = AEAKeys.segmentMAC(archive.segmentKeys[segment].mac, data: stored)
+        let mac = AEAKeys.segmentMAC(archive.segmentSecrets[segment].key.mac, data: stored)
         guard archive.macMatches(segment, mac) else { throw macFailure(segment) }
     }
 

@@ -19,6 +19,94 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-11, mallocs round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+A1's rows held on the quiet machine: Async append 4x stage 3 → 0, copy stage in 64 KB calls 5 → 0, copy stage in one
+call 1 → 0, limiter uncontended 1 → 0. Every `Allocations:` gate re-taken from `round-after` is unchanged (0, and the
+`for-in` canary 1). The hand-off rows remain parks by design and ungated (index pool syscalls 4,065 → 2 and queue
+20,000 → 29,000 in this pair: scheduling). Run through `./bench optimized`: a plain `benchmark` also runs
+`CryptoTiming`, which isn't a benchmark and fails the run. Times drifted 12–20% between the two runs on rows nothing
+touched: no time claims.
+
+## 2026-12-11, mallocs round A1: lazy `WaiterQueue`, `forEachClaimed` by the work, one-allocation `RawStorage` (baselines `a1-before` → `a1-after`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under other agents' load: counts only)
+
+Plan: `Writeups/Malloc-Syscall-Plan-2026-12-11.md` (A1, "Decisions after review").
+
+- **`WaiterQueue`**: the oldest element waits in a slot of its own; the ring behind it is made the first time two
+  wait at once, at the capacity `init` reserved (it doubled up from 1 before the plan's review caught it), and doubles
+  only past it. `removeAll(where:)` puts one match in the result's own slot (no allocation; it was a new queue per
+  match: RAR's 252 and 7z's 47 per run) and makes the result's ring once for more; `removeAll()` moves one element to
+  the result's slot, or gives the ring away (0 mallocs; it allocated a same-size replacement). `popFirst` on an empty
+  queue is still one compare.
+- **`forEachClaimed`**: no worker task (4 mallocs) starts once every item is claimed, and a worker makes its state
+  (and result) at its first claim. The claim stays in the worker, not the parent: an item held by a task that hasn't
+  run would start after later ones, and an ordered ticket's waiter would wait on it (the review's finding).
+- **`RawStorage`** is a struct over a `ManagedBuffer` whose tail is the bytes: one malloc per storage, not two.
+  Page-aligned (by a page of padding) above `residentFloor`, 16 bytes below, any power of two when asked. Clients
+  compile unchanged.
+- Benchmarks: the append rows' output and the uncontended limiter are made when registering, not in the measured
+  closure (which runs once per iteration). The `for-in` row stays at 1: compiler bug 22's canary.
+
+| Row | Mallocs before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| Async: limiter, uncontended (x10,000) | 1 | 0 | 683 K | 681 K |
+| Async append: copy stage, 4 MB in one call | 1 | 0 | 792 K | 790 K |
+| Async append: copy stage, 1 MB in 64 KB calls | 5 | 0 | 445 K | 235 K |
+| Async append: 4x stage, 1 MB in one call | 3 | 0 | 1,325 K | 778 K |
+| Allocations:Read: for-in Bytes (UInt8) | 1 | 1 | | |
+| BytesCompression `Allocations:Stream_bzip2_parallel_8MiB` / `32MiB` | 132 / 137 | 114 / 118 | | |
+| BytesCompression `Allocations:Stream_xz_parallel_8MiB` / `32MiB` | 143 / 145 | 124 / 126 | | |
+| BytesCompression `Allocations:Stream_zstd_parallel_8MiB` / `32MiB` | 140 / 140 | 122 / 122 | | |
+| BytesCompression `Stream source * : in order` (6 rows) | | | | ±0.2% |
+
+The stream rows' −18/−19 come with no change to BytesCompression: one malloc fewer per `RawStorage` (slots, read
+buffers, scratch, pools) and per waiter queue nobody waits in. `--allocation-stacks` on "copy stage, 1 MB in 64 KB
+calls": 5 per iteration, one stack (`Array.reserveCapacity` from `append(receivingUpTo:)`, the array made in the
+measured closure) → 0. Every `Allocations:` gate unchanged.
+
+The contended rows (queue to 4 consumers, index pool, limiters with 8 and 32 tasks, handoff) are parks and wakes by
+design: their instructions and system calls swing by whether tasks happened to run at once (the 32-task limiter read
+1 M and 43 M instructions in two runs of the same code) and say nothing about these changes. They're documented, not
+gated. Codegen: `Tools/loops` on BytesCompressionAsync's `ParallelStreamSource` (decode, `emitBZip2`, `produceFrames`,
+`read`) found the same loops with the same verdicts; `emitBZip2`'s per-block outer loops grew 3–5% (a storage is three
+words, not one), and the in-order rows' instructions didn't move. `RawStorage.init` is now called out of line (it was
+`swift_allocObject` plus `swift_slowAlloc` inline).
+
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, and `-portable`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (the shared primitives, `BitRegister`, `CanonicalCode`,
+BytesCrypto's AES-CBC, BLAKE2, PBKDF2, the UTF-8 prefix): both suites, optimized (`./bench`) and portable (`./bench
+portable`, its subset), in a worktree at 26c0059 and in a frozen copy of the working tree, one after the other.
+Judged by instructions and mallocs only (Spotlight and another agent's tests were running). Of 416 rows (optimized)
+and 206 (portable), these moved more than 1% at the p50; no malloc count changed; the zero-malloc gates pass
+(`thresholds check`).
+
+| Row (p50s, `Tools/bench-table`) | Instructions before | after | change |
+|---|---:|---:|---:|
+| Async: index pool, 8 tasks x 1,250 over 2 indexes | 40 M | 45 M | +12.5% |
+| Async: limiter, 32 tasks x 300 through 1 permit, 2 waiters reserved | 44 M | 47 M | +6.8% |
+| Async: queue, 100,000 elements to 4 consumers | 88 M | 109 M | +23.9% |
+| Portable: Span copies: 32 B, write(_: RawSpan) | 80 K | 81 K | +1.2% |
+
+None is the change's. The contended async rows count every thread's spinning and parking: their minimums didn't move
+(index pool 2.688 M both, limiter 965 K → 984 K) and their system calls range from 2 to 6,700 within one run;
+`AsyncHandoff`, `AsyncQueue`, `AsyncIndexPool`, and `AsyncLimiter` are unchanged (sources, and `Tools/calls`
+identical in both binaries). Two more rounds of the handoff and queue rows, alternated, overlap (handoff minimums 33.3–37.8 M
+before, 39.0–40.5 M after, the same code; queue 54.5–73.7 M and 57.5–70.4 M). The span copy's minimum is unchanged.
+One row moved at its minimum and not its p50: `Hex: String(hexadecimal:), 1 KB (×4 K)`, 21.17 → 21.45 M (+1.3%,
+about 68 instructions a call, none at 32 B); the encoder (`_Hexadecimal.encode`) and its callers are the same machine
+code in both (`Tools/loops`, `Tools/calls`), so the rest is the standard library's string allocation and validation
+of the 2 KB result, which moved with the binary. For an idle-machine look.
+
+## 2026-12-11, M3 Ultra (macOS 27.2.1, Swift 6.4.4): `BitRegister` and `HuffmanTable.CanonicalCode`
+
+New public API for decoders that keep their bits in registers (`BitRegister<Order>`, `StaticBitOrder`,
+`MostSignificantFirst`, `LeastSignificantFirst`) and build canonical codes from any lengths, over-subscribed or
+incomplete (`HuffmanTable.CanonicalCode<Entry>`, `HuffmanTable.OutOfRangeCodes`). They have no benchmarks of their own:
+their users are measured in `BytesCompression/RESULTS.md`, 2026-12-11 (RAR5 −2.7% to −11.8% in instructions, bzip2
+0.0 to −0.04%), with `Tools/calls` showing nothing of either left as a call in the decode loops.
+`Writeups/Bits-Huffman-Plan-2026-12-10.md` ("Outcome").
+
 ## 2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped
 
 Baselines `m3u-1205-before` (the tree before any change, from a snapshot) → `m3u-1205-after`, each in the three builds
@@ -4295,3 +4383,44 @@ Instruction counts, the commit before the work (a worktree of `6f6aee6`) against
 - **Bytes' terminated-name rows**: identical; `read(utf8TerminatedBy:)` doesn't go through the initializers.
 - **NativeZipArchive**: nothing attributable; every row past ±1% is a file-system row, and the floor rows, which
   validate no names, moved 9–10% themselves.
+
+## AES decryption, CBC, and `PBKDF2.Chain` (2026-12-10, M3 Ultra, macOS 27.2.1, Swift 6.4.4; BytesCompression baselines `cbc-before` → `cbc-after`, `cbc-portable`)
+
+Plan and decisions: Writeups/AES-CBC-PBKDF2-Plan-2026-12-10.md. Minimums (instructions; time on a loaded machine):
+
+| Row | Bytes | CommonCrypto |
+|---|---:|---:|
+| AES-128-CBC decrypt 1 MB | 1.45 M, 52 µs | 1.72 M, 55 µs |
+| AES-256-CBC decrypt 1 MB | 1.97 M, 71 µs | 2.29 M, 73 µs |
+| AES-256-CBC decrypt 64 B x16384 (reset per message) | 3.46 M, 119 µs | 9.04 M, 396 µs |
+| Portable build: AES-128 / AES-256-CBC decrypt 1 MB | 70.3 M, 3.62 ms / 95.6 M, 4.99 ms | |
+
+- **Batching** (`Tools/loops`, `Tools/counters`, AES-256 1 MB): no variant spills (keys in registers, 4 `ldp` and 4
+  `stp` per 8 blocks); 8 and 12 blocks with the ciphertexts kept in registers and 12 re-loading them: 397 M cycles over
+  the run; 8 re-loading, stored last to first (in place without saving them), 448 M, processing-bound. Kept: 8 in
+  registers, then 4, then 1.
+- **Portable**: 1.16× (AES-128) and 1.20× (AES-256) counter mode's time (CTR: 3.12 and 4.17 ms).
+- **Regression guard**: the CTR, GCM, and TLS rows' instructions unchanged (largest move +510 of 3.0 M, GCM open
+  16 KB); PBKDF2-HMAC-SHA1 x1000 1.355 M → 1.317 M (−2.8%: U and T in locals in `Chain.iterate`); scrypt N=2^14 and 2^20
+  unchanged (193.6 M, 12.39 G).
+- **Constant time**: `Tools/ct-check` (six secrets) same in the default, `Portable`, and no-C builds for
+  `cbc-decrypt-key`, `cbc-decrypt-data` (16 KiB per operation), `cbc-decryptor-key`, `pbkdf2-chain`; the positive
+  control `p256-verify-control` differs. `Tools/calls --loads --callee 'table indexed'` finds none in the new code (all
+  three builds) and 24 in Native7z's former table decryptor.
+
+## The archive formats' shared layer, phase A (2026-12-10, M3 Ultra, Swift 6.4.4; baselines `leb-before` → `leb-after`)
+
+`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase A: BytesAsync's `AsyncSegmentBufferPool`, `AsyncOrderedByteBudget`,
+`AsyncByteBudget`, `forEachClaimed`, and `withBackgroundWork` (moved from NativeRar and Native7z, measured when they
+adopt them); Bytes' `LEB128.truncatingOverflow`, `forEachRecord(… stoppingAtIncompleteRecord:)`, `rethrowing(as:_:)`,
+`RawSpan.utf8ValidPrefixByteCount`, and `[UInt8].append(_:as:)`.
+
+The only hot path changed is LEB128's out-of-line decode, which now takes the lenient flag (tested only on a tenth
+byte). The strict reads, p50 instructions, same machine, one run each (times drift between runs):
+
+| Row | Before | After | Change |
+|---|---|---|---|
+| LEB128: 1-4 B, read | 1,059 K | 1,041 K | −1.7% |
+| LEB128: 1-4 B, read(requiringMinimal: true) | 1,181 K | 1,170 K | −0.9% |
+| LEB128: 2 B, read | 722 K | 720 K | −0.3% |
+| LEB128: 2 B, read(requiringMinimal: true) | 820 K | 819 K | −0.1% |

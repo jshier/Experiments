@@ -13,7 +13,7 @@ import Testing
 /// files, `.zst` files of several frames, and `.bz2` files' blocks found by scanning. Every test has a time limit: a lost
 /// wake-up then fails its test (the limit's cancellation stops the source) instead of hanging the process (review
 /// 2026-12-05).
-@Suite(.timeLimit(.minutes(3))) struct ParallelStreamSourceTests {
+@Suite(.ownThreads(timeLimit: .minutes(3))) struct ParallelStreamSourceTests {
     // MARK: Fixtures
 
     static let text = SampleBytes.mixed(1_200_000, seed: 41)
@@ -112,7 +112,7 @@ import Testing
     }
 
     /// Takes every block, as a consumer does, checking offsets and that every buffer (and slot) comes back.
-    static func drained<Source: StreamingBlockSource>(_ source: Source) async -> Drained where Source.Failure == TestFailure {
+    static func drained<Source: StreamingBlockSource>(_ source: Source, yieldsPerBlock: Int = 0) async -> Drained where Source.Failure == TestFailure {
         var drained = Drained()
         let failure: TestFailure? = await source.withDecoding { _ in
             do throws(TestFailure) {
@@ -122,6 +122,8 @@ import Testing
                     drained.sizes.append(block.rawSize)
                     drained.bytes.append(copying: source.pool.bytes(block.buffer.index, at: 0, count: block.rawSize))
                     _ = consume block
+                    // A trickling consumer without a clock: other tasks run before the next block is taken.
+                    for _ in 0..<yieldsPerBlock { await Task.yield() }
                 }
                 return nil
             } catch {
@@ -144,7 +146,9 @@ import Testing
         if parallel.failure == nil {
             #expect(parallel.bytes == reference.bytes, "\(name)")
         } else {
-            #expect(parallel.bytes.count <= whole.count && parallel.bytes[...] == whole[..<parallel.bytes.count], "\(name): not a prefix")
+            // `firstDifference`, not slices' `==`: unoptimized, that compares through generic calls per byte.
+            #expect(parallel.bytes.count <= whole.count && firstDifference(parallel.bytes, Array(whole[..<parallel.bytes.count])) == nil,
+                    "\(name): not a prefix")
             if case let .engine(.decoding(_, _, kind)) = parallel.failure { #expect(kind == .stream, "\(name)") }
         }
     }
@@ -231,7 +235,7 @@ import Testing
     }
 
     /// bzip2's block magic inside a block (in its symbol map) is matched, decoded, and dropped: never accepted.
-    @Test(.timeLimit(.minutes(1))) func falseMatchesAreDropped() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func falseMatchesAreDropped() async throws {
         let stream = bzip2Compress(Self.magicText, level: 1)
         var matches = 0, bit = 0
         while let found = BZip2BlockScan.next(in: stream.span.bytes, fromBit: bit) {
@@ -276,7 +280,7 @@ import Testing
     /// The waste budget counts what a false match's decoder read: as far as a block can reach (here, the rest of the
     /// file) once its first try, cut at the next match, failed. (It counted the cut: about a block a match, so the first
     /// false match's read of the whole file passed a budget of half of it unnoticed.)
-    @Test(.timeLimit(.minutes(1))) func wasteCountsTheExtendedRead() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func wasteCountsTheExtendedRead() async throws {
         let stream = bzip2Compress(Self.magicText, level: 1)
         let blocks = (Self.magicText.count + 99_980) / 99_981
         let source = try #require(Self.parallel(stream, .bzip2, blockSize: 4_096))
@@ -512,7 +516,7 @@ import Testing
     // MARK: Pools and cancellation
 
     /// The smallest pools and fewest decoders finish.
-    @Test(.timeLimit(.minutes(1)), arguments: fixtures)
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: fixtures)
     func tinyPoolsFinish(fixture: Fixture) async throws {
         let source = try #require(Self.parallel(fixture.stream, fixture.format, blockSize: 4_096, decoders: 2, extraBuffers: 0))
         let result = await Self.drained(source)
@@ -521,10 +525,10 @@ import Testing
 
     /// Cancelling the consumer's task stops the decoders and throws the cancellation failure, every buffer and slot
     /// back.
-    @Test(.timeLimit(.minutes(1)), arguments: fixtures)
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: fixtures)
     func cancellationStopsIt(fixture: Fixture) async throws {
         let source = try #require(Self.parallel(fixture.stream, fixture.format, blockSize: 4_096))
-        let failure: TestFailure? = await Task {
+        let failure: TestFailure? = await Task(executorPreference: OwnThreads.executor) {
             await source.withDecoding { _ in
                 do throws(TestFailure) {
                     var taken = 0
@@ -545,7 +549,7 @@ import Testing
     }
 
     /// A consumer that stops early (it read what it needed) ends the decoders with every buffer and slot back.
-    @Test(.timeLimit(.minutes(1)), arguments: fixtures)
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: fixtures)
     func consumerStoppingEarly(fixture: Fixture) async throws {
         let source = try #require(Self.parallel(fixture.stream, fixture.format, blockSize: 4_096))
         let taken: Int = await source.withDecoding { _ in
@@ -574,23 +578,24 @@ import Testing
         return (stream, Array(text[..<start]))
     }
 
-    static func pause() async {
-        try? await Task.sleep(for: .microseconds(20))
-    }
-
-    /// Takes every block, waiting a little after each (so decoding runs ahead into a full pool), checking offsets and
-    /// that every buffer and slot comes back.
-    static func drainedSlowly(_ source: ParallelStreamSource<MemoryStage>) async -> Drained {
+    /// Takes every block, lagging after each until decoding has run ahead into a full pool (the next
+    /// min(pool, remaining) blocks published, of the `blocks` the source hands out), checking offsets and that every
+    /// buffer and slot comes back.
+    static func drainedSlowly(_ source: ParallelStreamSource<MemoryStage>, blocks: Int) async -> Drained {
         var drained = Drained()
         let pool = source.pool
+        let published = PublishedBlocks()
+        // The observer only signals: it may run under the source's lock.
+        source.observer = { if case let .published(block) = $0 { published.record(block) } }
         let failure: TestFailure? = await source.withDecoding { _ in
             do throws(TestFailure) {
                 while let block = try await source.nextBlock() {
                     #expect(block.rawOffset == drained.bytes.count && block.index == drained.sizes.count)
                     drained.sizes.append(block.rawSize)
                     drained.bytes.append(copying: pool.bytes(block.buffer.index, at: 0, count: block.rawSize))
+                    let index = block.index
                     _ = consume block
-                    await Self.pause()
+                    await published.wait(above: index, count: min(pool.count, blocks - index - 1))
                 }
                 return nil
             } catch {
@@ -608,7 +613,7 @@ import Testing
     /// filled by the frames that straddle it, at block sizes smaller and larger than the frames, decoders from 2 to
     /// more than the frames, and the smallest pools. (Fewer frames for tiny blocks: each block is a handoff to the
     /// consumer, thousands of them slow on a loaded machine.)
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 7, 64, 129, 4_096])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [1, 7, 64, 129, 4_096])
     func framesStraddleBlocksEverywhere(blockSize: Int) async throws {
         let (stream, expected) = Self.frames(Array(0..<min(130, 2 * blockSize + 16)))
         for (decoders, extraBuffers) in [(2, 0), (5, 0), (16, 2), (200, 1)] {
@@ -623,21 +628,57 @@ import Testing
 
     /// `.xz` blocks of uneven sizes into blocks that divide none of them, a consumer slow enough that the copiers wait
     /// for the pool (in block order) on every block, with every decoder count from 2 to more than the units.
-    @Test(.timeLimit(.minutes(1)), arguments: [2, 3, 8, 40])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [2, 3, 8, 40])
     func copiersWaitForThePoolInOrder(decoders: Int) async throws {
         let text = Array(Self.text[..<400_000])
         let stream = xzCompressBlocks(Array(text[..<200_000]), preset: 1, blockSize: 23_456) + xzCompressBlocks(Array(text[200_000...]), preset: 1, blockSize: 77_777)
         for blockSize in [1_000, 30_011] {
             let source = try #require(Self.parallel(stream, .xz(), blockSize: blockSize, decoders: decoders, extraBuffers: 0))
-            let result = await Self.drainedSlowly(source)
+            let result = await Self.drainedSlowly(source, blocks: (text.count + blockSize - 1) / blockSize)
             #expect(result.failure == nil && result.bytes == text, "\(decoders) decoders, \(blockSize)")
+        }
+    }
+
+    /// A mapped stream of fewer Zstandard frames than decoders starts one decoder per frame (its headers walked in the
+    /// mapping); read, or with at least as many frames, the count stays the decoders asked for. The same bytes either
+    /// way, mapped or read, and cut short (a frame the walk can't finish leaves the count unknown).
+    @Test(.ownThreads(timeLimit: .minutes(1)))
+    func mappedFramesCountTheDecoders() async throws {
+        let (stream, expected) = Self.frames([40_000, 0, 25_000, 60_001])
+        for (decoders, mapped, count) in [(8, true, 4), (8, false, 8), (4, true, 4), (3, true, 3), (2, true, 2)] {
+            let source = try #require(Self.parallel(stream, .zstd(), blockSize: 8_192, decoders: decoders, mapped: mapped))
+            #expect(source.decoderCount == count, "\(decoders), mapped \(mapped)")
+            let result = await Self.drained(source)
+            #expect(result.failure == nil && result.bytes == expected, "\(decoders), mapped \(mapped)")
+        }
+        let cut = Array(stream.dropLast(5))
+        let source = try #require(Self.parallel(cut, .zstd(), blockSize: 8_192, decoders: 8, mapped: true))
+        #expect(source.decoderCount == 8)
+        let result = await Self.drained(source)
+        #expect(result.failure != nil && expected.starts(with: result.bytes))
+    }
+
+    /// The fewest buffers (one per decoder and the consumer's) and a consumer trickling blocks out (yielding after each, no clock), with units
+    /// straddling blocks everywhere: a copier's last write into a block it doesn't finish is counted (and the block
+    /// queued, if that write filled it) before the copier waits for the next block's buffer, which may be freed only
+    /// when the consumer takes that block. (Counted after the wait, the pool runs dry with every block it holds
+    /// unqueued, and nothing moves.)
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [2, 3, 6, 24])
+    func trickledConsumerWithTheFewestBuffers(decoders: Int) async throws {
+        // Frames of sizes no block size here divides, with empty ones between.
+        let sizes = (0..<48).map { [0, 1, 777, 4_099, 12_345, 20_011][$0 % 6] + $0 * 13 }
+        let (stream, expected) = Self.frames(sizes)
+        for blockSize in [1_000, 4_096, 9_999] {
+            let source = try #require(Self.parallel(stream, .zstd(), blockSize: blockSize, decoders: decoders, extraBuffers: 0))
+            let result = await Self.drained(source, yieldsPerBlock: 4)
+            #expect(result.failure == nil && result.bytes == expected, "\(decoders) decoders, \(blockSize): \(String(describing: result.failure))")
         }
     }
 
     /// A unit that fails in the middle of the stream: every block before the one it starts in is handed out (all of
     /// them, the units after it decoded and copied or not), then its failure, naming that block; nothing of it, and
     /// every buffer and slot back. Block sizes put its start at the start of a block, inside one, and in the first.
-    @Test(.timeLimit(.minutes(1)), arguments: [2, 4, 16])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [2, 4, 16])
     func middleUnitFailsAfterTheBlocksBeforeIt(decoders: Int) async throws {
         let stream = xzCompressBlocks(Self.text, preset: 1, blockSize: 50_000, check: LZMA_CHECK_CRC64)
         let read: (Int, Int, inout [UInt8]) -> Bool = { offset, count, buffer in
@@ -655,8 +696,9 @@ import Testing
                 // Slowly where the blocks are few (a slow consumer of hundreds of blocks takes long on a loaded machine).
                 for slow in blockSize < 10_000 ? [false] : [false, true] {
                     let source = try #require(Self.parallel(damaged, .xz(), blockSize: blockSize, decoders: decoders, extraBuffers: 1))
-                    let result = slow ? await Self.drainedSlowly(source) : await Self.drained(source)
                     let block = rawOffset / blockSize
+                    // The blocks before the failing unit's are all the source hands out.
+                    let result = slow ? await Self.drainedSlowly(source, blocks: block) : await Self.drained(source)
                     guard case let .engine(.decoding(_, failedBlock, kind)) = result.failure else {
                         Issue.record("unit \(failing), \(blockSize): \(String(describing: result.failure))")
                         continue
@@ -671,7 +713,7 @@ import Testing
     /// A frame too large for a slot between frames copied in the decoders (the emitter decodes it in order, at the
     /// offset the frames before it end): the same bytes, at block sizes that do and don't divide the frames, through
     /// the smallest pool; and damaged in the middle, both sources fail with a prefix handed out.
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.ownThreads(timeLimit: .minutes(1)))
     func inlineFrameBetweenCopiedFrames() async throws {
         let text = Self.text + Self.text
         let (stream, expected) = Self.frames([30_000, 70_001, 0, 1_500_000, 3, 0, 90_000, 400_000], of: text)
@@ -690,12 +732,12 @@ import Testing
 
     /// Cancelling after each of the first blocks, with copiers waiting for the pool and for each other: the
     /// cancellation failure, every buffer and slot back.
-    @Test(.timeLimit(.minutes(1)), arguments: [2, 8, 32])
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [2, 8, 32])
     func cancellingAtEveryBlock(decoders: Int) async throws {
         let (stream, _) = Self.frames(Array(repeating: 9_000, count: 40) + Array(0..<40))
         for stopAfter in 0..<8 {
             let source = try #require(Self.parallel(stream, .zstd(), blockSize: 3_000, decoders: decoders, extraBuffers: 0))
-            let failure: TestFailure? = await Task {
+            let failure: TestFailure? = await Task(executorPreference: OwnThreads.executor) {
                 await source.withDecoding { _ in
                     do throws(TestFailure) {
                         var taken = 0
@@ -719,7 +761,7 @@ import Testing
 
     /// Two decoders (the fewest the factory makes: one decodes in order) and decoders past the units' count, with a
     /// read failing in a middle unit: the read's failure, after the blocks before that unit.
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.ownThreads(timeLimit: .minutes(1)))
     func fewestAndMostDecoders() async throws {
         let (stream, expected) = Self.frames([100_000, 0, 50_000, 120_000, 7])
         let offsets = Self.unitOffsets(Fixture(name: "frames", stream: stream, format: .zstd(), expected: expected))

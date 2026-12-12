@@ -41,9 +41,11 @@ func physicalFootprint() -> Int {
             (.bzip2, bzip2Compress(data, level: 9), data),
             (.lzma(lzmaProperties), lzma, data),
             (.lzma(lzmaProperties, uncompressedSize: data.count), lzma, data),
-            (.lzma(lzmaProperties, maximumSize: data.count), lzma, data),
+            (.lzma(lzmaProperties, uncompressedSize: data.count, endsWithMarker: true), lzma, data),
             (.xz(), xzCompress(data, preset: 6), data),
             (.xz(sizeHint: data.count), xzCompress(data, preset: 6), data),
+            (.lzma2(dictionarySize: 1 << 23), lzmaRawCompress(data, filter: LZMAFilterID.lzma2, options: lzmaOptions(preset: 6)), data),
+            (.lzma2(dictionarySize: 1 << 23, sizeHint: data.count), lzmaRawCompress(data, filter: LZMAFilterID.lzma2, options: lzmaOptions(preset: 6)), data),
             (.lzfse, AppleCompression.encode(data, COMPRESSION_LZFSE), data),
             (.lzvn, AppleCompression.encode(data, AppleCompression.lzvnRaw), data),
             (.lz4(framed: false), AppleCompression.encode(data, COMPRESSION_LZ4_RAW), data),
@@ -119,17 +121,17 @@ func physicalFootprint() -> Int {
         #expect(failure(negative) == .invalidValue)
     }
 
-    /// Raw LZMA with its end marker and a maximum size (zip's flag bit 1): a stream decoding past the maximum throws
-    /// `limitExceeded` at the symbol that would write the first byte past it, streamed (no byte past the maximum
-    /// delivered: what was decoded since the last delivery isn't, the call throwing) and whole (nothing written past
-    /// the maximum in a buffer with room for more; all but at most the crossing match, 273 bytes, before it); at its
-    /// own size, it decodes.
-    @Test func lzmaMaximumSizeStopsAtTheFirstBytePast() throws {
+    /// Raw LZMA with its end marker and a stated size (zip's flag bit 1): a stream decoding past the size throws
+    /// `mismatch` at the symbol that would write the first byte past it, streamed (no byte past the size delivered:
+    /// what was decoded since the last delivery isn't, the call throwing) and whole (nothing written past the size in a
+    /// buffer with room for more; all but at most the crossing match, 273 bytes, before it); at its own size, it
+    /// decodes.
+    @Test func lzmaMarkerSizeStopsAtTheFirstBytePast() throws {
         let stream = Self.encodings.first { $0.format == .lzma(Self.lzmaProperties) }!.stream
         let data = Self.data
         var decompressor = Decompressor()
         for maximum in [data.count - 1, data.count / 2, 70_000, 1, 0, data.count] {
-            let format = DecompressionFormat.lzma(Self.lzmaProperties, maximumSize: maximum)
+            let format = DecompressionFormat.lzma(Self.lzmaProperties, uncompressedSize: maximum, endsWithMarker: true)
             try decompressor.reset(for: format)
             var streamed: [UInt8] = []
             var consumed = 0
@@ -151,7 +153,7 @@ func physicalFootprint() -> Int {
             if maximum == data.count {
                 #expect(failure == nil && streamed == data)
             } else {
-                #expect(failure == .limitExceeded, "at most \(maximum)")
+                #expect(failure == .mismatch, "at most \(maximum)")
                 #expect(streamed.count <= maximum, "at most \(maximum): \(streamed.count) bytes")
                 #expect(streamed == Array(data.prefix(streamed.count)), "at most \(maximum)")
             }
@@ -168,7 +170,7 @@ func physicalFootprint() -> Int {
             if maximum == data.count {
                 #expect((try? result.get()) == data.count && whole.prefix(data.count).elementsEqual(data))
             } else {
-                #expect(result.map { _ in 0 } == .failure(.limitExceeded), "whole, at most \(maximum)")
+                #expect(result.map { _ in 0 } == .failure(.mismatch), "whole, at most \(maximum)")
                 #expect(whole.prefix(max(maximum - 273, 0)).elementsEqual(data.prefix(max(maximum - 273, 0))), "whole, at most \(maximum)")
                 #expect(whole[maximum...].allSatisfy { $0 == 0xA5 }, "whole, at most \(maximum): written past it")
             }
@@ -196,6 +198,24 @@ func physicalFootprint() -> Int {
                 let finished = decompressor.isFinished // `#expect` doesn't take a `~Copyable` value's property.
                 #expect(finished, "\(format)")
             }
+        }
+    }
+
+    /// Raw LZMA2 (7z's coder) ends at its end marker by itself: `.finished` without `.finish`, bytes after the marker
+    /// left alone, and `reset()` starts the same kind of stream again.
+    @Test func rawLZMA2EndsAtItsMarker() throws {
+        let entry = Self.encodings.first { $0.format == .lzma2(dictionarySize: 1 << 23) }!
+        let input = entry.stream + [0xAA, 0xBB]
+        var decompressor = Decompressor()
+        try decompressor.reset(for: entry.format)
+        for _ in 0..<2 {
+            var output = [UInt8](repeating: 0, count: entry.data.count + 16)
+            let progress = try output.withOutputRawSpan { span throws(BytesError) in
+                try decompressor.transform(input.span.bytes, into: &span, flush: .none)
+            }
+            #expect(progress == TransformProgress(consumed: entry.stream.count, produced: entry.data.count, status: .finished))
+            #expect(output.prefix(entry.data.count).elementsEqual(entry.data))
+            decompressor.reset()
         }
     }
 
@@ -287,7 +307,11 @@ func physicalFootprint() -> Int {
         #expect(Self.decodeAll(lz4.stream, format: lz4.format, decodedSize: nil, capacity: lz4.data.count, with: &decompressor).map(\.consumed) == .failure(.invalidValue))
         #expect(Self.decodeAll(lz4.stream, format: lz4.format, decodedSize: -1, capacity: 16, with: &decompressor).map(\.consumed) == .failure(.invalidValue))
         #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .xz(sizeHint: -1)) }
-        #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .lzma(Self.lzmaProperties, maximumSize: -1)) }
+        #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .lzma(Self.lzmaProperties, uncompressedSize: -1, endsWithMarker: true)) }
+        #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .lzma2(dictionarySize: -1)) }
+        #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .lzma2(dictionarySize: 1 << 32)) }
+        #expect(throws: BytesError.unsupported) { _ = try LZMAProperties.lzma2DictionarySize(0x40) }
+        #expect(try LZMAProperties.lzma2DictionarySize(0x16) == 8 << 20 && LZMAProperties.lzma2DictionarySize(40) == 0xFFFF_FFFF)
     }
 
     /// Raw LZMA and xz taking turns, streamed: each takes the one window (sized for the larger stream) and decodes.

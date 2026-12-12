@@ -59,10 +59,10 @@ struct PreparedFiles: ~Copyable {
         }
     }
 
-    /// Files prepared at most before they're made.
-    static var fileLimit: Int { 16 }
-    /// Arena bytes in use from which the files are made at once.
-    static var byteLimit: Int { 512 * 1024 }
+    /// Files prepared at most before they're made (``ExtractionSettings/preparedFiles``).
+    let fileLimit: Int
+    /// Arena bytes in use from which the files are made at once (``ExtractionSettings/preparedBytes``).
+    let byteLimit: Int
     /// Arena bytes a file of `size` bytes may need: its stored form (its bytes, or an inline attribute of up to
     /// ``Decmpfs/maximumInlineAttribute`` bytes, or a fork smaller than the file) and its path.
     static func need(size: Int) -> Int { max(size, Decmpfs.maximumInlineAttribute) + Int(PATH_MAX) + 1 }
@@ -73,9 +73,11 @@ struct PreparedFiles: ~Copyable {
     /// The arena's size: room for the largest file prepared (`largestFile`) and the byte limit.
     let capacity: Int
 
-    /// Files of up to `largestFile` bytes are prepared.
-    init(largestFile: Int) {
-        capacity = Self.need(size: largestFile) + Self.byteLimit
+    /// Files of up to `largestFile` bytes are prepared, `fileLimit` and `byteLimit` bytes at most before they're made.
+    init(largestFile: Int, fileLimit: Int, byteLimit: Int) {
+        self.fileLimit = max(1, fileLimit)
+        self.byteLimit = max(0, byteLimit)
+        capacity = Self.need(size: largestFile) + self.byteLimit
     }
 
     var isEmpty: Bool { items.isEmpty }
@@ -85,7 +87,7 @@ struct PreparedFiles: ~Copyable {
     func fits(size: Int) -> Bool { used + Self.need(size: size) <= capacity }
 
     /// Whether the files should be made now.
-    var isFull: Bool { items.count >= Self.fileLimit || used >= Self.byteLimit }
+    var isFull: Bool { items.count >= fileLimit || used >= byteLimit }
 
     /// The arena's base, made on first use.
     mutating func base() -> UnsafeMutableRawPointer {
@@ -118,7 +120,7 @@ struct PreparedFiles: ~Copyable {
     }
 
     mutating func append(_ item: Item) {
-        if items.capacity == 0 { items.reserveCapacity(Self.fileLimit) }
+        if items.capacity == 0 { items.reserveCapacity(fileLimit) }
         items.append(item)
     }
 
@@ -262,8 +264,8 @@ final class PreparedBatch: @unchecked Sendable {
     /// The writer's progress slot, which counts the files as they're made (whoever makes them).
     let slot: ExtractionProgress.Slot?
 
-    init(largestFile: Int, slot: ExtractionProgress.Slot?) {
-        files = PreparedFiles(largestFile: largestFile)
+    init(_ files: consuming PreparedFiles, slot: ExtractionProgress.Slot?) {
+        self.files = files
         self.slot = slot
     }
 }

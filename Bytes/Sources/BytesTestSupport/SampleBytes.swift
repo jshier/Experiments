@@ -45,7 +45,15 @@ public enum SampleBytes {
     /// - Returns: The bytes.
     public static func periodic(_ count: Int, period: Int, seed: UInt64) -> [UInt8] {
         let pattern = random(period, seed: seed)
-        return (0..<count).map { pattern[$0 % period] }
+        // A `while`, not `(0..<count).map`: unoptimized, a range's iterator is an unspecialized generic call per byte.
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(count)
+        var index = 0
+        while index < count {
+            bytes.append(pattern[index % period])
+            index &+= 1
+        }
+        return bytes
     }
 
     /// Text, random bytes, runs, and periodic stretches, in pieces of random sizes.

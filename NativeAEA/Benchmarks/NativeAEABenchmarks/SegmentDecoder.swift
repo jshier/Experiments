@@ -20,7 +20,9 @@ enum SegmentDecoderKind: String, CaseIterable, CustomStringConvertible {
 /// segment stage decodes), or Compression's scratch memory. Written against NativeAEA's public API only (`AEAArchive`,
 /// `AppleArchiveCompression`, and `storedBytes(of:)`).
 ///
-/// A class: the decoder's state is made once (in a benchmark's setup) and mutated by every decode.
+/// A class: the decoder's state is made once (in a benchmark's setup) and mutated by every decode. (A `~Copyable`
+/// struct, one allocation fewer in "Make segment decoder", crashed in release builds with Swift 6.4.4 in
+/// `_swift_release_dealloc`, 2026-12-11: not yet reduced.)
 final class SegmentDecoder {
     let kind: SegmentDecoderKind
     let compression: AppleArchiveCompression

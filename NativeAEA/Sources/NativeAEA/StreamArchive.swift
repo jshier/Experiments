@@ -104,7 +104,7 @@ public final class StreamArchive: Sendable {
         let carry = AppleArchive.headerCarryCapacity
         guard let compression else {
             return FileBlocks(
-                stage: stage, slices: blockSize, file: 0..<size, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held),
+                stage: stage, slices: blockSize, file: 0..<size, extraBuffers: options.resolvedExtraBuffers(held: held),
                 heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
             )
         }

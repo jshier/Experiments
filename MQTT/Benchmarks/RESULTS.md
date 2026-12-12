@@ -11,6 +11,37 @@ One core parses the same 1.25 MB again and again, from cache. All 32 cores each 
 (4 per core, 128 in all, 100–150 MB, beyond every cache) and report the machine's total throughput. Numbers
 are M3 Ultra unless a heading says otherwise; the 2026-11-19 section runs the same benchmarks on an M1 Max.
 
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (Bytes' shared primitives, BytesCrypto, BytesCompression's
+decoder shape, the archive packages' adoption): the full suite in a worktree at 26c0059 and in a frozen copy of the
+working tree, one after the other. Judged by instructions and mallocs only (Spotlight and another agent's tests were
+running). Nothing moved: every instruction count within 0.1%, every malloc count the same, the allocation gates at 0.
+`thresholds check` passes.
+
+| Row (p50s, `Tools/bench-table`) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| Encode PUBLISH: Bytes writer | 4.973 M | 4.973 M | 0% | 0 | 0 |
+| Encode PUBLISH: Bytes writer, 32 cores | 638 M | 638 M | 0% | 35 | 35 |
+| Encode PUBLISH: MQTTPublish.write(to:) | 4.973 M | 4.973 M | 0% | 0 | 0 |
+| Encode PUBLISH: MQTTPublish.write(to:), 32 cores | 638 M | 638 M | 0% | 35 | 35 |
+| Encode PUBLISH: conventional ([UInt8] appends) | 62 M | 62 M | 0% | 30 K | 30 K |
+| Encode PUBLISH: conventional ([UInt8] appends), 32 cores | 7.885 G | 7.881 G | -0.1% | 3.84 M | 3.84 M |
+| Parse PUBLISH: Bytes views | 9.568 M | 9.568 M | 0% | 0 | 0 |
+| Parse PUBLISH: Bytes views, 32 cores | 1.226 G | 1.225 G | -0.1% | 35 | 35 |
+| Parse PUBLISH: Bytes views, copying topic, payload, and strings | 32 M | 32 M | 0% | 20 K | 20 K |
+| Parse PUBLISH: Bytes views, copying topic, payload, and strings, 32 cores | 4.157 G | 4.157 G | 0% | 2.56 M | 2.56 M |
+| Parse PUBLISH: Bytes views, properties not iterated | 7.692 M | 7.692 M | 0% | 0 | 0 |
+| Parse PUBLISH: Bytes views, properties not iterated, 32 cores | 986 M | 986 M | 0% | 35 | 35 |
+| Parse PUBLISH: conventional ([UInt8] indexes, owned values) | 85 M | 85 M | 0% | 40 K | 40 K |
+| Parse PUBLISH: conventional ([UInt8] indexes, owned values), 32 cores | 11 G | 11 G | 0% | 5.12 M | 5.12 M |
+| Parse PUBLISH: frames, MQTTPublish(parsing:) | 8.602 M | 8.602 M | 0% | 0 | 0 |
+| Parse PUBLISH: frames, MQTTPublish(parsing:), 32 cores | 1.103 G | 1.102 G | -0.1% | 35 | 35 |
+| Parse PUBLISH: frames, properties visited while parsing | 7.143 M | 7.143 M | 0% | 0 | 0 |
+| Parse PUBLISH: frames, properties visited while parsing, 32 cores | 915 M | 915 M | 0% | 35 | 35 |
+| Parse mixed stream: Bytes views | 4.641 M | 4.641 M | 0% | 0 | 0 |
+| Parse mixed stream: Bytes views, 32 cores | 595 M | 595 M | 0% | 35 | 35 |
+
 ## 2026-11-25: Bytes' `cmeq` matching and unchecked scan loops (baselines `scan-before` → `scan-after`, M1 Max)
 
 No MQTT change: Bytes' `containsByte` (the topic and string checks) now matches with one `cmeq` and loads unchecked in

@@ -1,5 +1,5 @@
 {
-  "mallocCountTotal" : 0,
-  "syscalls" : 0,
-  "contextSwitches" : 0
+  "mallocCountTotal": 0,
+  "syscalls": 0,
+  "contextSwitches": 0
 }

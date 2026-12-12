@@ -151,23 +151,64 @@ public struct AEAPrologue: Sendable {
     public var profile: AEAProfile
     /// The scrypt cost (profile 5 only).
     public var scryptStrength: Int
+    /// The prologue's bytes as stored, signature field and all: its fields below are ranges of them (one buffer, not
+    /// a copy per field).
+    public let bytes: [UInt8]
     /// The auth data, as stored.
-    public var authData: [UInt8]
+    public var authData: RawSpan {
+        @_lifetime(borrow self)
+        get { field(Self.fixedByteCount, signatureOffset - Self.fixedByteCount) }
+    }
+
     /// The signature field: a DER ECDSA signature, zero-padded.
-    public var signature: [UInt8]
+    public var signature: RawSpan {
+        @_lifetime(borrow self)
+        get { field(signatureOffset, profile.signatureByteCount) }
+    }
+
     /// The 32 bytes the main key is derived from (profile 0).
-    public var keyMaterial: [UInt8]
-    public var salt: [UInt8]
-    public var rootHeaderMAC: [UInt8]
+    public var keyMaterial: RawSpan {
+        @_lifetime(borrow self)
+        get { field(keyMaterialOffset, profile.keyMaterialByteCount) }
+    }
+
+    public var salt: RawSpan {
+        @_lifetime(borrow self)
+        get { field(saltOffset, 32) }
+    }
+
+    public var rootHeaderMAC: RawSpan {
+        @_lifetime(borrow self)
+        get { field(saltOffset + 32, 32) }
+    }
+
     /// The root header's 48 bytes (encrypted on profiles other than 0).
-    public var rootHeaderBytes: [UInt8]
-    public var firstClusterMAC: [UInt8]
+    public var rootHeaderBytes: RawSpan {
+        @_lifetime(borrow self)
+        get { field(saltOffset + 64, AEARootHeader.byteCount) }
+    }
+
+    public var firstClusterMAC: RawSpan {
+        @_lifetime(borrow self)
+        get { field(saltOffset + 64 + AEARootHeader.byteCount, 32) }
+    }
+
     /// The header word with the profile and scrypt strength, as the main key's derivation uses it.
     var profileWord: UInt32
     /// The prologue's size: where the first cluster starts.
-    public var byteCount: Int
-    /// Where the signature field starts.
+    public var byteCount: Int { bytes.count }
+    /// Where the signature field starts (the auth data ends).
     var signatureOffset: Int
+    /// Where the key material starts (the signature field ends).
+    var keyMaterialOffset: Int { signatureOffset + profile.signatureByteCount }
+    /// Where the salt starts (the key material ends); the root header's MAC, the root header, and the first cluster's
+    /// MAC follow it.
+    var saltOffset: Int { keyMaterialOffset + profile.keyMaterialByteCount }
+
+    @_lifetime(borrow self)
+    private func field(_ offset: Int, _ count: Int) -> RawSpan {
+        bytes.span.bytes.extracting(offset..<(offset + count))
+    }
 
     /// The fixed part: magic, profile word, auth data size.
     static var fixedByteCount: Int { 12 }
@@ -209,33 +250,19 @@ public struct AEAPrologue: Sendable {
     ///
     /// - Parameters:
     ///   - head: The prologue's fixed part, decoded from the start of `bytes`.
-    ///   - bytes: The file's first bytes: at least `head.prologueByteCount` of them.
-    init(_ head: Head, parsing bytes: RawSpan) throws(AEAError) {
+    ///   - bytes: The prologue's bytes: the file's first `head.prologueByteCount` (kept, not copied).
+    init(_ head: Head, parsing bytes: [UInt8]) throws(AEAError) {
         profile = head.profile
         profileWord = head.profileWord
         scryptStrength = Int(head.profileWord >> 24)
         // N = 2^(14 + 2 × strength): 0 through 3 (16 MiB to 1 GiB of scratch), what `aea` accepts ("Invalid hardness
         // parameter" above). A larger one from a hostile file would allocate 4 GiB to 1 TiB before any key check.
         if profile == .scrypt, scryptStrength > 3 { throw .invalidHeader("scrypt strength \(scryptStrength)") }
-        var reader = AlignedBytesReader(bytes)
-        do throws(BytesError) {
-            try reader.skip(byteCount: Self.fixedByteCount)
-            authData = try Self.bytes(&reader, head.authDataCount)
-            signatureOffset = reader.byteOffset
-            signature = try Self.bytes(&reader, profile.signatureByteCount)
-            keyMaterial = try Self.bytes(&reader, profile.keyMaterialByteCount)
-            salt = try Self.bytes(&reader, 32)
-            rootHeaderMAC = try Self.bytes(&reader, 32)
-            rootHeaderBytes = try Self.bytes(&reader, AEARootHeader.byteCount)
-            firstClusterMAC = try Self.bytes(&reader, 32)
-            byteCount = reader.byteOffset
-        } catch {
-            throw .truncated
-        }
-    }
-
-    private static func bytes(_ reader: inout AlignedBytesReader, _ count: Int) throws(BytesError) -> [UInt8] {
-        try [UInt8](copying: reader.read(byteCount: count))
+        // The fields are ranges of `bytes`, in order: the fixed part, the auth data, the signature, the key material,
+        // the salt, the root header's MAC, the root header, the first cluster's MAC.
+        guard bytes.count == head.prologueByteCount else { throw .truncated }
+        self.bytes = bytes
+        signatureOffset = Self.fixedByteCount + head.authDataCount
     }
 
     /// The auth data as key-value entries, or `nil` when it isn't in that format.
@@ -243,7 +270,7 @@ public struct AEAPrologue: Sendable {
     /// Each entry is a 32-bit size (including itself), a NUL-terminated key, then the value.
     public var authDataEntries: [AEAAuthDataEntry]? {
         var entries: [AEAAuthDataEntry] = []
-        var reader = AlignedBytesReader(authData.span.bytes)
+        var reader = AlignedBytesReader(authData)
         do throws(BytesError) {
             while !reader.isAtEnd {
                 var entry = try reader.read(sectionPrefixedBy: Byte4.self, .littleEndian, includingPrefix: true)
@@ -254,17 +281,6 @@ public struct AEAPrologue: Sendable {
             return nil
         }
         return entries
-    }
-
-    /// The prologue as signed: its bytes with the signature field zeroed.
-    ///
-    /// - Parameter original: The prologue's bytes as stored.
-    func signedBytes(_ original: [UInt8]) -> [UInt8] {
-        var bytes = original
-        for index in signatureOffset..<(signatureOffset + signature.count) {
-            bytes[index] = 0
-        }
-        return bytes
     }
 }
 

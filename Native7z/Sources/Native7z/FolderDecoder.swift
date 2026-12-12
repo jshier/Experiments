@@ -62,6 +62,12 @@ final class FolderDecoder {
         coders.removeAll()
     }
 
+    /// A decoder keeps its coders' memory across folders only while it's this small (``Memory/model``): a larger one is
+    /// made again for each folder, so what it held goes back with its share of the decoder budget. Large enough for
+    /// 7-Zip's default models (16 MiB PPMd and LZMA2 dictionaries at `-mx5`, an LZMA window being its dictionary plus
+    /// ``lzmaRoom``), so archives at the defaults reuse them, and block segments don't fault a new window in each.
+    static let keptMemory = (16 << 20) + lzmaRoom
+
     /// The method's kind of coder object, and the inputs it takes.
     private static func kind(of method: UInt64) -> (Kind, inputs: Int)? {
         switch method {
@@ -84,8 +90,8 @@ final class FolderDecoder {
             let coder = database.coders[index]
             guard let (kind, inputs) = Self.kind(of: coder.method) else { throw .unsupportedMethod(coder.method, "") }
             guard inputs == coder.inputCount else { throw .unsupportedFeature("\(Coder.name(of: coder.method) ?? "a coder") with \(coder.inputCount) inputs") }
-            // LZMA2's dictionary byte (0–40) picks the xz framing it's decoded behind, here and in the folder workers'
-            // block segments: one past it has none.
+            // LZMA2's dictionary byte (0–40, then 4 GiB − 1): one past it names no size. Checked here, before the folder
+            // workers split a folder into blocks by it.
             if coder.method == Coder.Method.lzma2 {
                 guard let dictionary = database.properties[coder.properties].first, dictionary <= 40 else {
                     throw .unsupportedFeature("LZMA2 properties")
@@ -93,6 +99,65 @@ final class FolderDecoder {
             }
             if kind == .aes, !hasPassword { throw .passwordRequired("") }
         }
+    }
+
+    /// The dictionary size LZMA2's property byte gives, which ``check(_:in:hasPassword:)`` has found to be at most 40.
+    static func lzma2DictionarySize(_ byte: UInt8) -> Int {
+        (try? LZMAProperties.lzma2DictionarySize(byte)) ?? 0
+    }
+
+    // MARK: Memory
+
+    /// What decoding a folder (or one of its segments) takes, estimated: what ``SevenZipExtractionOptions/decoderMemory``
+    /// bounds.
+    struct Memory: Hashable {
+        /// The coders' windows and models: LZMA's and LZMA2's dictionaries, capped at what they output; PPMd's whole
+        /// model (allocated at its full size whatever the data); bzip2's workspace.
+        var model = 0
+        /// The coders' buffers.
+        var buffers = 0
+
+        var total: Int { model &+ buffers }
+    }
+
+    /// A coder's buffers, at most: its input's staging (another coder's output) and its own.
+    static let coderBuffers = StreamInput.stagingCapacity + (256 << 10)
+    /// bzip2's workspace (900k blocks).
+    static let bzip2Workspace = 7_800_000
+    /// The most an LZMA window keeps past its dictionary (BytesCompression's room for decoding ahead of it).
+    static let lzmaRoom = 4 << 20
+
+    /// The memory decoding `folder` takes, its coders' outputs capped at `output` bytes if given (a segment of one LZMA2
+    /// block run; otherwise each coder's own unpack size). Run after ``check(_:in:hasPassword:)``.
+    static func memory(of folder: Folder, in database: Database, output: Int? = nil) -> Memory {
+        var memory = Memory()
+        for position in 0..<folder.coders.count {
+            let coder = database.coders[folder.coders.lowerBound + position]
+            let properties = database.properties[coder.properties]
+            let size = min(database.unpackSizes[folder.unpackSizes.lowerBound + position], output ?? .max)
+            memory.buffers &+= coder.method == Coder.Method.bcj2 ? 4 * coderBuffers : coderBuffers
+            switch coder.method {
+            case Coder.Method.lzma where properties.count >= 5:
+                let dictionary = Int(properties[properties.startIndex + 1]) | Int(properties[properties.startIndex + 2]) << 8
+                    | Int(properties[properties.startIndex + 3]) << 16 | Int(properties[properties.startIndex + 4]) << 24
+                memory.model &+= lzmaWindow(dictionary: dictionary, output: size)
+            case Coder.Method.lzma2 where !properties.isEmpty:
+                memory.model &+= lzmaWindow(dictionary: lzma2DictionarySize(properties[properties.startIndex]), output: size)
+            case Coder.Method.ppmd where properties.count >= 5:
+                memory.model &+= Int(properties[properties.startIndex + 1]) | Int(properties[properties.startIndex + 2]) << 8
+                    | Int(properties[properties.startIndex + 3]) << 16 | Int(properties[properties.startIndex + 4]) << 24
+            case Coder.Method.bzip2:
+                memory.model &+= bzip2Workspace
+            default:
+                break
+            }
+        }
+        return memory
+    }
+
+    /// An LZMA or LZMA2 window: the dictionary and room to decode ahead of it, no more than the output.
+    static func lzmaWindow(dictionary: Int, output: Int) -> Int {
+        min(dictionary &+ min(dictionary, lzmaRoom), output)
     }
 
     /// Wires folder `index`'s coders and returns the stream of its data.
@@ -108,7 +173,7 @@ final class FolderDecoder {
             if position < coders.count, Self.kind(of: coders[position]) == kind { continue }
             let object: CoderObject = switch kind {
             case .copy: .copy(CopyStream())
-            case .decoder: .decoder(DecoderStream())
+            case .decoder: .decoder(DecoderStream(minimumWindowSize: archive.lzmaWindowHint))
             case .filter: .filter(FilterStream())
             case .aes: .aes(AESStream())
             case .ppmd: .ppmd(PPMdStream())
@@ -176,7 +241,7 @@ final class FolderDecoder {
                 try stream.reset(format: .lzma(lzma, uncompressedSize: size), size: size)
             case Coder.Method.lzma2:
                 guard properties.count >= 1, byte(0) <= 40 else { throw .unsupportedFeature("LZMA2 properties") }
-                try stream.reset(format: .xz(sizeHint: size), size: size, prefix: archive.xzPrefix(dictionaryByte: byte(0)))
+                try stream.reset(format: .lzma2(dictionarySize: Self.lzma2DictionarySize(byte(0)), sizeHint: size), size: size)
             case Coder.Method.deflate:
                 try stream.reset(format: .deflate(.raw), size: size)
             case Coder.Method.deflate64:

@@ -1,6 +1,7 @@
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import System
@@ -23,10 +24,11 @@ import Testing
             try Data("keep me".utf8).write(to: victim)
         }
 
-        /// Nothing outside changed.
-        func checkOutside(sourceLocation: SourceLocation = #_sourceLocation) throws {
+        /// Nothing outside changed (but for `ignoring`, the test's own).
+        func checkOutside(ignoring: String? = nil, sourceLocation: SourceLocation = #_sourceLocation) throws {
             #expect(try String(contentsOf: victim, encoding: .utf8) == "keep me", sourceLocation: sourceLocation)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path) == ["victim"], sourceLocation: sourceLocation)
+            let names = try FileManager.default.contentsOfDirectory(atPath: outside.path).filter { $0 != ignoring }
+            #expect(names == ["victim"], sourceLocation: sourceLocation)
         }
     }
 
@@ -295,6 +297,91 @@ import Testing
         #expect(extendedAttribute("user.planted", of: kept.string + "/f") == nil)
     }
 
+    /// A directory swapped for a link to `outside` after it was made (before the directory pass sets its metadata, by
+    /// name or through a descriptor): nothing outside changes, and what's beneath the link fails. Both directory
+    /// resolutions, beneath or not.
+    @Test(arguments: [DirectoryResolution.paths, .descriptors], [true, false])
+    func directoryMetadataNeverFollowsASwappedLink(_ resolution: DirectoryResolution, _ beneath: Bool) async throws {
+        let setup = try Setup()
+        defer { setup.directory.remove() }
+        let inner = setup.outside.appending(path: "b")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        #expect(chmod(setup.outside.path, 0o755) == 0 && chmod(inner.path, 0o755) == 0)
+        var destinationOptions = DestinationOptions()
+        destinationOptions.directoryResolution = resolution
+        destinationOptions.resolvesBeneath = beneath
+        let out = setup.directory.filePath("out")
+        let destination = try Destination(out, options: destinationOptions)
+        defer { destination.close() }
+        let outside = setup.outside.path
+        // After the file is written, `a` (and the file in it) moves aside and a link to `outside` takes its name.
+        let source = ActionSource([1, 2, 3]) {
+            _ = rename(out.string + "/a", out.string + "/moved")
+            _ = symlink(outside, out.string + "/a")
+        }
+        var settings = ExtractionSettings()
+        settings.stopsOnFirstFailure = false
+        settings.writers = 1
+        let times = EntryTimes(modification: Timestamp(seconds: 1_000_000_000))
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ActionSource>) throws(DiskError) in
+            try withPath("a") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o750, times: times)) }
+            try withPath("a/b") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o711, times: times)) }
+            _ = try await planFile(&planner, "a/b/f", index: 0, size: 3)
+        }
+        var info = Darwin.stat()
+        #expect(stat(outside, &info) == 0 && info.st_mode & 0o7777 == 0o755 && info.st_mtimespec.tv_sec != 1_000_000_000)
+        #expect(stat(inner.path, &info) == 0 && info.st_mode & 0o7777 == 0o755 && info.st_mtimespec.tv_sec != 1_000_000_000)
+        // By path, what's beneath the link fails; the real ones, moved aside, aren't reached through it either. With
+        // descriptors, the directories made are reached through their own, wherever they moved.
+        let moved = lstat(out.string + "/moved/b", &info) == 0 ? info.st_mtimespec.tv_sec : -1
+        if resolution == .paths {
+            #expect(report.failures.contains { $0.path == "a/b" }, "\(report.failures.map(\.path))")
+            #expect(moved >= 0 && moved != 1_000_000_000)
+        } else {
+            #expect(moved == 1_000_000_000)
+        }
+        try setup.checkOutside(ignoring: "b")
+    }
+
+    /// Directories swapped for hard links to a file outside (directories can't be hard-linked, files can): its mode and
+    /// times stay its own, and the directories fail (by path). Both resolutions, beneath or not.
+    @Test(arguments: [DirectoryResolution.paths, .descriptors], [true, false])
+    func directoryMetadataNeverLandsOnAHardLinkedFile(_ resolution: DirectoryResolution, _ beneath: Bool) async throws {
+        let setup = try Setup()
+        defer { setup.directory.remove() }
+        #expect(chmod(setup.victim.path, 0o600) == 0)
+        var destinationOptions = DestinationOptions()
+        destinationOptions.directoryResolution = resolution
+        destinationOptions.resolvesBeneath = beneath
+        let out = setup.directory.filePath("out")
+        let destination = try Destination(out, options: destinationOptions)
+        defer { destination.close() }
+        let victim = setup.victim.path
+        // After the file is written: `a/b` and `c` move aside, and hard links to the victim take their names.
+        let source = ActionSource([1, 2, 3]) {
+            _ = rename(out.string + "/a/b", out.string + "/moved-b")
+            _ = link(victim, out.string + "/a/b")
+            _ = rename(out.string + "/c", out.string + "/moved-c")
+            _ = link(victim, out.string + "/c")
+        }
+        var settings = ExtractionSettings()
+        settings.stopsOnFirstFailure = false
+        settings.writers = 1
+        let times = EntryTimes(modification: Timestamp(seconds: 1_000_000_000))
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ActionSource>) throws(DiskError) in
+            try withPath("a") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o750, times: times)) }
+            try withPath("a/b") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o711, times: times)) }
+            try withPath("c") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o777, times: times)) }
+            _ = try await planFile(&planner, "a/b/f", index: 0, size: 3)
+        }
+        var info = Darwin.stat()
+        #expect(stat(victim, &info) == 0 && info.st_mode & 0o7777 == 0o600 && info.st_mtimespec.tv_sec != 1_000_000_000)
+        if resolution == .paths {
+            #expect(report.failures.contains { $0.path == "a/b" } && report.failures.contains { $0.path == "c" }, "\(report.failures.map(\.path))")
+        }
+        try setup.checkOutside()
+    }
+
     /// Devices are refused unless allowed (and then made only by root).
     @Test func refusesDevices() async throws {
         let directory = try TemporaryDirectory()
@@ -337,6 +424,29 @@ import Testing
 
 /// One file's contents, after which it plays another user: the file just written is unlinked and a hard link to
 /// `victim` put at its path (its writer still finishes the file it made, through its descriptor).
+/// One file's bytes, and an action run after they're written.
+final class ActionSource: ContentSource, Sendable {
+    let bytes: [UInt8]
+    let action: @Sendable () -> Void
+
+    init(_ bytes: [UInt8], after action: @escaping @Sendable () -> Void) {
+        self.bytes = bytes
+        self.action = action
+    }
+
+    func write(_ contents: Int, to output: inout FileOutput) async throws(EntryError<Never>) {
+        let bytes = bytes
+        do throws(DiskError) {
+            try await output.write(bytes.span.bytes)
+        } catch {
+            throw .disk(error)
+        }
+        action()
+    }
+
+    func release(_ contents: Int) {}
+}
+
 final class SwappingSource: ContentSource, @unchecked Sendable {
     // Unchecked: immutable after `init`.
     let bytes: [UInt8]

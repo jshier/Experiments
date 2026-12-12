@@ -30,6 +30,10 @@ struct LZMAWindow: ~Copyable {
     /// The window's size for the current dictionary, and what it would be with no stated size.
     private var target = 0
     private var fullTarget = 0
+    /// The least window a stream with a known size starts with (never more than its size with none): a decoder reused for
+    /// streams of several sizes allocates once, for the largest, rather than growing (a reallocation and copy) when a
+    /// later one is larger. 0: each stream's own size.
+    var minimumSize = 0
 
     init() {}
 
@@ -60,7 +64,7 @@ struct LZMAWindow: ~Copyable {
         fullTarget = kept &+ max(minimumRoom, min(kept, roomLimit))
         target = fullTarget
         if let knownSize, knownSize < target {
-            target = (knownSize &+ 63) & ~63
+            target = max((knownSize &+ 63) & ~63, min(minimumSize, fullTarget))
         }
     }
 
@@ -83,11 +87,13 @@ struct LZMAWindow: ~Copyable {
     }
 
     /// Makes room for `needed` bytes after `position`, everything before it having been delivered: allocates the
-    /// window at its size for the dictionary, or slides the last `dictionarySize` bytes to the front.
+    /// window at its size for the dictionary, or slides the last `dictionarySize` bytes to the front. A window a known
+    /// size made smaller than the dictionary needs grows when the output outgrows it (an xz size hint that was too
+    /// small: a hint sizes memory, it never fails a stream; a stated size is enforced by the decode loops, which stop
+    /// there).
     ///
     /// - Throws: ``BytesError/limitExceeded`` if keeping the dictionary would take more than `maximumDictionarySize`
-    ///   bytes, or the room needed is past a window a known size made smaller (a stream decoding past it): limits the
-    ///   caller set, not the output's room.
+    ///   bytes: the caller's limit, not the output's room.
     mutating func makeRoom(
         _ needed: Int, position: inout Int, dictionarySize: Int, maximumDictionarySize: Int
     ) throws(BytesError) {
@@ -112,6 +118,13 @@ struct LZMAWindow: ~Copyable {
             delivered &-= shift
             discarded &+= shift
         }
+        if capacity &- position >= needed { return }
+        // The dictionary isn't full yet (nothing slid), and a known size made the window smaller than its size with
+        // none: it doubles, up to that.
+        if capacity < fullTarget {
+            memory.grow(to: min(fullTarget, max(capacity &* 2, position &+ needed)), preserving: position, zeroed: false)
+        }
+        // Never: the full window holds the dictionary (at most the limit, checked above) and at least `needed` more.
         guard capacity &- position >= needed else { throw .limitExceeded }
     }
 
@@ -299,7 +312,7 @@ extension LZMALoop {
 /// size, and the input can be split anywhere: ``decompress(_:into:)`` stops at the start of a symbol whose input
 /// isn't all there. The window is allocated when the stream starts, at the dictionary size (or the stream's size, or
 /// its maximum size, when that's known and smaller) plus room (as large as the dictionary up to
-/// `windowRoomLimit`), and kept across ``reset(properties:uncompressedSize:maximumSize:)``s; only the pages the output
+/// `windowRoomLimit`), and kept across ``reset(properties:uncompressedSize:endsWithMarker:)``s; only the pages the output
 /// reaches become resident. The probability model is allocated at creation (and grows once for lc + lp above 4).
 ///
 /// The decode loops are ``LZMA2Decoder``'s, unchanged; decoding streams costs under 1% more instructions than
@@ -307,8 +320,11 @@ extension LZMALoop {
 /// output.
 @safe
 package struct LZMADecoder: ~Copyable {
-    /// The default ``maximumDictionarySize``: 256 MiB, four times what `xz -9` and 7-Zip's ultra level use.
-    package static var defaultMaximumDictionarySize: Int { 1 << 28 }
+    /// The default ``maximumDictionarySize``: 4 GiB, more than any LZMA header can state (its dictionary size is 32
+    /// bits), so by default no stream is refused for its dictionary: 7-Zip writes dictionaries up to 3.75 GiB, and xz
+    /// decodes with no limit. The window is mapped and only the pages the output reaches become resident, so the limit
+    /// costs nothing until a stream's output needs that much (`Decompressor.defaultMaximumDictionarySize`).
+    package static var defaultMaximumDictionarySize: Int { 1 << 32 }
 
     /// The most dictionary the window keeps. A stream whose dictionary is larger decodes until its output
     /// outgrows this plus the window's room, then throws ``BytesError/limitExceeded`` (a small stream with a large
@@ -328,7 +344,7 @@ package struct LZMADecoder: ~Copyable {
     private var model = LZMAModel(lc: 3, literalPositionMask: 0, positionMask: 3, dictionarySize: 0)
     private var properties: LZMAProperties?
     private var uncompressedSize: Int?
-    private var maximumSize: Int?
+    private var markerSize: Int?
     private var stage = Stage.idle
     private var failure: BytesError?
 
@@ -340,8 +356,8 @@ package struct LZMADecoder: ~Copyable {
         case symbols
         /// At the stated size: an end marker may follow.
         case sizeReached
-        /// At the maximum size: only the end marker may follow.
-        case maximumReached
+        /// At the stated size of a stream that ends with its end marker: only the marker may follow.
+        case markerSizeReached
         case finished
     }
 
@@ -350,25 +366,30 @@ package struct LZMADecoder: ~Copyable {
         case endMarker, sizeReached, windowFull, needsInput
     }
 
-    /// Creates a decoder, allocating its probability model; ``reset(properties:uncompressedSize:maximumSize:)`` starts a
+    /// Creates a decoder, allocating its probability model; ``reset(properties:uncompressedSize:endsWithMarker:)`` starts a
     /// stream.
     ///
-    /// - Parameter maximumDictionarySize: The most dictionary the window may keep.
-    package init(maximumDictionarySize: Int = LZMADecoder.defaultMaximumDictionarySize) {
+    /// - Parameters:
+    ///   - maximumDictionarySize: The most dictionary the window may keep.
+    ///   - minimumWindowSize: The least window a stream with a known size starts with (`LZMAWindow.minimumSize`).
+    package init(maximumDictionarySize: Int = LZMADecoder.defaultMaximumDictionarySize, minimumWindowSize: Int = 0) {
+        precondition(maximumDictionarySize >= 0, "a negative dictionary limit")
         self.maximumDictionarySize = maximumDictionarySize
+        window.minimumSize = max(minimumWindowSize, 0)
     }
 
     /// Creates a decoder for a stream.
     ///
     /// - Parameters:
     ///   - properties: lc, lp, pb, and the dictionary size, from the container.
-    ///   - uncompressedSize: As for ``reset(properties:uncompressedSize:maximumSize:)``.
+    ///   - uncompressedSize: As for ``reset(properties:uncompressedSize:endsWithMarker:)``.
     ///   - maximumDictionarySize: The most dictionary the window may keep.
     /// - Throws: ``BytesError/invalidValue`` for a negative size.
     package init(
         properties: LZMAProperties, uncompressedSize: Int? = nil,
         maximumDictionarySize: Int = LZMADecoder.defaultMaximumDictionarySize
     ) throws(BytesError) {
+        precondition(maximumDictionarySize >= 0, "a negative dictionary limit")
         self.maximumDictionarySize = maximumDictionarySize
         try reset(properties: properties, uncompressedSize: uncompressedSize)
     }
@@ -378,18 +399,16 @@ package struct LZMADecoder: ~Copyable {
     /// - Parameters:
     ///   - properties: lc, lp, pb, and the dictionary size, from the container.
     ///   - uncompressedSize: The decompressed size, if the container states it: the stream may then end with an
-    ///     end marker or without one. With `nil`, it must end with an end marker.
-    ///   - maximumSize: The most the stream may decode to, when the stream must still end with an end marker (a zip
-    ///     entry with general-purpose flag bit 1 records it): a symbol that would write past it throws
-    ///     ``BytesError/limitExceeded``, and the window is made no larger (one an earlier stream made larger stays).
-    ///     Ignored with `uncompressedSize`, which is exact.
+    ///     end marker or without one (but see `endsWithMarker`). With `nil`, it must end with an end marker.
+    ///   - endsWithMarker: The stream ends with an end marker even though `uncompressedSize` is stated (a zip entry
+    ///     with general-purpose flag bit 1): it decodes to the marker, and a symbol that would write past the size
+    ///     throws ``BytesError/mismatch``. A stream ending sooner isn't checked here (the container compares sizes).
     /// - Throws: ``BytesError/invalidValue`` for a negative size.
-    package mutating func reset(properties: LZMAProperties, uncompressedSize: Int? = nil, maximumSize: Int? = nil) throws(BytesError) {
+    package mutating func reset(properties: LZMAProperties, uncompressedSize: Int? = nil, endsWithMarker: Bool = false) throws(BytesError) {
         if let uncompressedSize, uncompressedSize < 0 { throw .invalidValue }
-        if let maximumSize, maximumSize < 0 { throw .invalidValue }
         self.properties = properties
-        self.uncompressedSize = uncompressedSize
-        self.maximumSize = uncompressedSize == nil ? maximumSize : nil
+        self.uncompressedSize = endsWithMarker ? nil : uncompressedSize
+        markerSize = endsWithMarker ? uncompressedSize : nil
         model = LZMAModel(properties: properties)
         workspace.reserve(LZMAProbabilities.count(lc: properties.literalContextBits, lp: properties.literalPositionBits))
         registers = LZMARegisters()
@@ -397,7 +416,7 @@ package struct LZMADecoder: ~Copyable {
         LZMALoop.resetState(&registers, model, workspace: workspace)
         // The whole output fits a window of the stated or maximum size: the decode loops stop there.
         window.start(
-            dictionarySize: model.dictionarySize, knownSize: uncompressedSize ?? maximumSize,
+            dictionarySize: model.dictionarySize, knownSize: uncompressedSize ?? markerSize,
             maximumDictionarySize: maximumDictionarySize, minimumRoom: 1 << 18, roomLimit: windowRoomLimit
         )
         range = 0xFFFF_FFFF
@@ -406,12 +425,12 @@ package struct LZMADecoder: ~Copyable {
         stage = .header
     }
 
-    /// Starts the same stream again: the last ``reset(properties:uncompressedSize:maximumSize:)``'s properties and
+    /// Starts the same stream again: the last ``reset(properties:uncompressedSize:endsWithMarker:)``'s properties and
     /// sizes. Without one, the decoder stays without a stream.
     package mutating func reset() {
         guard let properties else { return }
         // Sizes that were accepted once are accepted again.
-        try? reset(properties: properties, uncompressedSize: uncompressedSize, maximumSize: maximumSize)
+        try? reset(properties: properties, uncompressedSize: uncompressedSize ?? markerSize, endsWithMarker: markerSize != nil)
     }
 
     /// Whether the stream has ended and all its output has been delivered.
@@ -434,8 +453,9 @@ package struct LZMADecoder: ~Copyable {
     /// - Returns: What was consumed and produced, and why it returned: ``TransformStatus/finished`` once the
     ///   stream has ended and all its output is delivered. A stream cut short keeps asking for input.
     /// - Throws: ``BytesError/invalidValue`` for corrupt data, an end marker before the stated size, or no stream
-    ///   (``reset(properties:uncompressedSize:maximumSize:)`` was never called); ``BytesError/limitExceeded`` for a
-    ///   dictionary larger than ``maximumDictionarySize`` once it's needed, or output past `maximumSize`. After an error, every call throws it
+    ///   (``reset(properties:uncompressedSize:endsWithMarker:)`` was never called); ``BytesError/limitExceeded`` for a
+    ///   dictionary larger than ``maximumDictionarySize`` once it's needed; ``BytesError/mismatch`` for output past the
+    ///   size of a stream that `endsWithMarker`. After an error, every call throws it
     ///   until the next reset.
     package mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
         if let failure { throw failure }
@@ -479,9 +499,9 @@ package struct LZMADecoder: ~Copyable {
                 consumed &+= 5
                 stage = .symbols
             case .symbols:
-                let remaining = (uncompressedSize ?? maximumSize).map { $0 &- window.discarded &- registers.position }
+                let remaining = (uncompressedSize ?? markerSize).map { $0 &- window.discarded &- registers.position }
                 if remaining == 0 {
-                    stage = uncompressedSize != nil ? .sizeReached : .maximumReached
+                    stage = uncompressedSize != nil ? .sizeReached : .markerSizeReached
                     continue
                 }
                 guard let input = unsafe input else {
@@ -497,7 +517,7 @@ package struct LZMADecoder: ~Copyable {
                     guard code == 0 else { throw .invalidValue }
                     stage = .finished
                 case .sizeReached:
-                    stage = uncompressedSize != nil ? .sizeReached : .maximumReached
+                    stage = uncompressedSize != nil ? .sizeReached : .markerSizeReached
                 case .windowFull:
                     break
                 case .needsInput:
@@ -527,8 +547,8 @@ package struct LZMADecoder: ~Copyable {
                 guard decoder.code == 0 else { throw .invalidValue }
                 consumed = unsafe decoder.input - input
                 stage = .finished
-            case .maximumReached:
-                // The most the stream may decode to: its end marker must be next. Any other symbol writes past it.
+            case .markerSizeReached:
+                // The stated size of a marker-ended stream: its end marker must be next. Any other symbol writes past it.
                 guard let input = unsafe input, unsafe LZMATrial.symbolFits(
                     registers, range: range, code: code, input: input + consumed, end: input + count,
                     probabilities: workspace.base, dictionary: window.base ?? UnsafeMutablePointer(bitPattern: 64)!, model: model
@@ -542,7 +562,7 @@ package struct LZMADecoder: ~Copyable {
                 do throws(BytesError) {
                     try LZMALoop.decodeEndMarker(&registers, &decoder, model: model)
                 } catch {
-                    throw .limitExceeded
+                    throw .mismatch // More than the container states.
                 }
                 guard decoder.code == 0 else { throw .invalidValue }
                 consumed = unsafe decoder.input - input
@@ -567,12 +587,13 @@ package struct LZMADecoder: ~Copyable {
         var decoder = unsafe LZMARangeDecoder(
             range: range, code: code, input: input + consumed, end: end, probabilities: workspace.base, careful: true
         )
-        let sizeEnd = (uncompressedSize ?? maximumSize).map { $0 &- window.discarded } ?? .max
+        let sizeEnd = (uncompressedSize ?? markerSize).map { $0 &- window.discarded } ?? .max
         let limit = min(window.capacity, sizeEnd)
         let stop = limit == sizeEnd ? limit : limit &- Loop.longestMatch
-        // A match running past the end: past the stated size, corrupt data; past the maximum, more than allowed. (Short
-        // of the window's end, symbols stop a longest match before it, so no match runs past that.)
-        let overrun: BytesError = uncompressedSize == nil && maximumSize != nil ? .limitExceeded : .invalidValue
+        // A match running past the end: past the exact size, corrupt data; past a marker-ended stream's size, more than
+        // the container states. (Short of the window's end, symbols stop a longest match before it, so no match runs
+        // past that.)
+        let overrun: BytesError = uncompressedSize == nil && markerSize != nil ? .mismatch : .invalidValue
         var endMarker = false
         while registers.position < stop {
             let available = unsafe end - decoder.input

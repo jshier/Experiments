@@ -3,6 +3,7 @@ import BytesTesting
 import BytesTestSupport
 import Darwin
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
@@ -160,16 +161,28 @@ import Testing
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let locked = EntryMetadata(mode: 0o444, flags: UInt32(UF_IMMUTABLE))
-        let source = GatedSource(files, delays: [0: .milliseconds(20), 2: .milliseconds(20)])
-        let report = try await Extraction.run(into: destination, source: source, settings: duplicateSettings(.keepLast, writers: writers)) { (planner: inout Planner<GatedSource>) throws(DiskError) in
+        // Each earlier file held until its replacement waits for it (or, with one writer, is planned; or starts, where
+        // the volume tells the names apart).
+        let gates = [0: AsyncLatch(count: 1), 2: AsyncLatch(count: 1)]
+        // The earlier file under way, opened by its replacement's wait (one at a time: the pairs are planned in turn).
+        let held = Mutex<Int?>(nil)
+        let release = { @Sendable (only: Int?) in
+            let index = held.withLock { held -> Int? in only == nil || held == only ? held.take() : nil }
+            if let index { gates[index]?.arrive() }
+        }
+        let source = GatedSource(files, gates: gates, onStart: { if $0 == 1 || $0 == 3 { release($0 - 1) } })
+        var settings = duplicateSettings(.keepLast, writers: writers)
+        settings.onJobWait = { _ in release(nil) }
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<GatedSource>) throws(DiskError) in
             // Each earlier file under way (so waited for, then moved aside) before its replacement is planned.
             for (earlier, later) in [(Step.file("s/f", 0, metadata: locked, attribute: Array("value".utf8)), Step.file("s/F", 1)), (.file("s/g", 2, metadata: locked), .file("s/G", 3))] {
                 try await plan([earlier], files: files, &planner)
-                let index = source.started.withLock { $0.count }
-                while source.started.withLock({ $0.count }) == index {
-                    try? await Task.sleep(for: .milliseconds(1))
-                }
+                guard case let .file(_, contents, _, _, _) = earlier else { continue }
+                await source.events.until { $0.started.contains(contents) }
+                held.withLock { $0 = contents }
                 try await plan([later], files: files, &planner)
+                // One writer: the replacement can't start (or wait) while the earlier file holds it.
+                if writers == 1 { release(nil) }
             }
         }
         let found = try readTree(directory.path("out/s"), including: [.contents, .attributes, .flags])
@@ -355,7 +368,7 @@ import Testing
     /// A replacement waiting for the earlier file (a writer, or the planner for a large file) stops waiting when the
     /// extraction stops (another entry fails) or is cancelled, while that file is still being written.
     ///
-    /// The earlier file stays held until the waiter is done, however long that takes: a deadline only for a hang
+    /// The earlier file stays held until the waiter is done, however long that takes: the time limit only for a hang
     /// (under five packages' test runs at once, 20 s passed, the gate opened, and the replacement went on to be written).
     @Test(.timeLimit(.minutes(4)), arguments: [false, true], [false, true])
     func waitsEndWhenTheExtractionStops(_ plannerWaits: Bool, _ cancels: Bool) async throws {
@@ -364,19 +377,24 @@ import Testing
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let gate = AsyncLatch(count: 1)
+        // The failing file (2) is held until the waiter has begun waiting (Disk's observer); so is the cancellation.
+        let failure = AsyncLatch(count: 1)
+        let waiting = Watched(false)
         let files = (0..<3).map { Array("waits \($0)".utf8) }
-        let source = GatedSource(files, delays: [2: .milliseconds(100)], gates: [0: gate], failing: cancels ? [] : [2], pieces: [files[1]])
-        let planEnded = Atomic<Bool>(false)
+        let source = GatedSource(files, gates: [0: gate, 2: failure], failing: cancels ? [] : [2], pieces: [files[1]])
+        let planEnded = Watched(false)
         var settings = duplicateSettings(.keepLast, writers: 3, stops: true)
+        settings.onJobWait = { _ in
+            failure.arrive()
+            waiting.update { $0 = true }
+        }
         settings.fileSystemWidth = 3
         let task = Task {
             try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<GatedSource>) throws(DiskError) in
-                defer { planEnded.store(true, ordering: .relaxed) }
+                defer { planEnded.update { $0 = true } }
                 try await plan([.file("w/f", 0)], files: files, &planner)
                 // The earlier file under way before the replacement is planned: no superseding, a wait.
-                while !source.hasStarted(0) {
-                    try? await Task.sleep(for: .milliseconds(1))
-                }
+                await source.events.until { $0.started.contains(0) }
                 if plannerWaits {
                     if !cancels { try await plan([.file("w/z", 2)], files: files, &planner) }
                     let file = try await withPathAsync("w/F") { path async throws(DiskError) in
@@ -389,20 +407,19 @@ import Testing
                 }
             }
         }
-        // The waiter gives up while the earlier file is still held at its gate.
-        let deadline = ContinuousClock.now + .seconds(180)
+        // The waiter gives up while the earlier file is still held at its gate (the time limit's cancellation ends
+        // these waits for a hang, and the expectations below fail).
         if cancels {
-            // Cancelled once the replacement is planned (a writer then takes it and waits) or the planner waits.
-            while !source.hasStarted(0) || (!plannerWaits && !planEnded.load(ordering: .relaxed)), ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(5))
-            }
-            try await Task.sleep(for: .milliseconds(100))
+            // Cancelled once the waiter (a writer with the replacement, or the planner) has begun waiting.
+            await waiting.until { $0 }
             task.cancel()
         }
-        let waiterDone = { plannerWaits ? planEnded.load(ordering: .relaxed) : source.wasReleased(1) }
-        while !waiterDone(), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(5))
+        if plannerWaits {
+            await planEnded.until { $0 }
+        } else {
+            await source.events.until { $0.released.contains(1) }
         }
+        let waiterDone = { plannerWaits ? planEnded.value : source.wasReleased(1) }
         #expect(waiterDone(), "the waiter was still waiting")
         #expect(!source.wasReleased(0), "the earlier file finished first")
         gate.arrive()
@@ -417,7 +434,7 @@ import Testing
         #expect(noProbeLeft(directory.path("out")))
     }
 
-    /// Many replacements racing their earlier files (slow, random sources), with one writer and many: every later
+    /// Many replacements racing their earlier files (sources yielding 0–7 times at random), with one writer and many: every later
     /// file wins, nothing hangs (a watchdog cancels after 60 s, which fails the test).
     @Test(.timeLimit(.minutes(2)), arguments: [1, 8, 24])
     func replacementsUnderStress(_ writers: Int) async throws {
@@ -428,9 +445,9 @@ import Testing
         let pairs = 400
         var generator = SplitMix64(seed: UInt64(writers))
         let files = (0..<(2 * pairs)).map { Array("stress \($0)".utf8) }
-        var delays: [Int: Duration] = [:]
+        var yields: [Int: Int] = [:]
         for index in files.indices where generator.next() % 3 != 0 {
-            delays[index] = .microseconds(Int(generator.next() % 400))
+            yields[index] = Int(generator.next() % 8)
         }
         var steps: [Step] = []
         for pair in 0..<pairs {
@@ -438,17 +455,13 @@ import Testing
             if pair % 5 == 0 { steps.append(.file("other/o\(pair)", 2 * pair + 1)) }
             steps.append(.file("s\(pair % 7)/P\(pair)", 2 * pair + 1))
         }
-        let source = GatedSource(files, delays: delays)
+        let source = GatedSource(files, yields: yields)
         let planned = steps
         let task = Task { try await extract(planned, source: source, into: destination, settings: duplicateSettings(.keepLast, writers: writers, stops: true)) }
-        let watchdog = Task {
-            try await Task.sleep(for: .seconds(60))
-            task.cancel()
-        }
-        let report = try await task.value
-        watchdog.cancel()
+        // A hang lasts until the time limit, whose cancellation reaches the extraction (and fails the test).
+        let report = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
         #expect(report.duplicatesDropped == pairs)
-        #expect(source.released.withLock { $0.count } == steps.count)
+        #expect(source.events.value.released.count == steps.count)
         for pair in 0..<pairs {
             let found = try readItem(at: directory.path("out/s\(pair % 7)/p\(pair)"))
             #expect(found.contents == files[2 * pair + 1], "\(pair)")
@@ -457,10 +470,10 @@ import Testing
 
     /// The job states alone: a finish and a wait racing for each of many jobs, every wait ends (no lost wake-up).
     ///
-    /// The watchdog measures progress, not time: only 30 s without a wait ending is a hang (under five packages' test
-    /// runs at once, the whole run passed 30 s, and the stop it then sent failed every wait left, 39,558 issues). A hang
-    /// stops the waits and is reported once, naming a wait it ended.
-    @Test(.timeLimit(.minutes(5)))
+    /// Nothing measures time: a hang lasts until the time limit, whose cancellation stops the waits, and is reported
+    /// once, naming a wait it ended. (A watchdog that stopped after 30 s without a wait ending once failed every wait
+    /// left, 39,558 issues, under five packages' test runs at once.)
+    @Test(.ownThreads(timeLimit: .minutes(5)))
     func jobStatesLoseNoWakeUp() async {
         let jobs = 40_000
         let states = JobStates(waiters: 64)
@@ -470,50 +483,40 @@ import Testing
         let ended = Atomic<Int>(0)
         let stopped = Atomic<Int>(0)
         let firstStopped = Atomic<Int>(.max)
-        let watchdog = Task {
-            var last = -1
-            var still = 0
-            while ended.load(ordering: .relaxed) < jobs {
-                try await Task.sleep(for: .seconds(1))
-                let now = ended.load(ordering: .relaxed)
-                still = now == last ? still + 1 : 0
-                last = now
-                if still >= 30 {
-                    states.stop()
-                    return
-                }
-            }
-        }
-        await withDiscardingTaskGroup { group in
-            for lane in 0..<16 {
-                group.addTask {
-                    var sequence = lane
-                    while sequence < jobs {
-                        #expect(states.start(sequence))
-                        // A little work, so the wait sometimes comes first and sometimes after.
-                        if sequence % 3 == 0 { await Task.yield() }
-                        states.finish(sequence, made: sequence % 2 == 0)
-                        sequence += 16
-                    }
-                }
-                group.addTask {
-                    var sequence = lane
-                    while sequence < jobs {
-                        let outcome = await states.wait(sequence)
-                        if outcome == .stopped {
-                            stopped.add(1, ordering: .relaxed)
-                            firstStopped.min(sequence, ordering: .relaxed)
-                        } else {
-                            #expect(outcome == (sequence % 2 == 0 ? .made : .unmade), "\(sequence)")
+        // A hang lasts until the time limit cancels the test: that stops the waits left.
+        await withTaskCancellationHandler {
+            await withDiscardingTaskGroup { group in
+                for lane in 0..<16 {
+                    group.addTask {
+                        var sequence = lane
+                        while sequence < jobs {
+                            #expect(states.start(sequence))
+                            // A little work, so the wait sometimes comes first and sometimes after.
+                            if sequence % 3 == 0 { await Task.yield() }
+                            states.finish(sequence, made: sequence % 2 == 0)
+                            sequence += 16
                         }
-                        ended.add(1, ordering: .relaxed)
-                        sequence += 16
+                    }
+                    group.addTask {
+                        var sequence = lane
+                        while sequence < jobs {
+                            let outcome = await states.wait(sequence)
+                            if outcome == .stopped {
+                                stopped.add(1, ordering: .relaxed)
+                                firstStopped.min(sequence, ordering: .relaxed)
+                            } else {
+                                #expect(outcome == (sequence % 2 == 0 ? .made : .unmade), "\(sequence)")
+                            }
+                            ended.add(1, ordering: .relaxed)
+                            sequence += 16
+                        }
                     }
                 }
             }
+        } onCancel: {
+            states.stop()
         }
-        watchdog.cancel()
-        #expect(stopped.load(ordering: .relaxed) == 0, "no wait ended for 30 s: \(stopped.load(ordering: .relaxed)) were stopped, the first job \(firstStopped.load(ordering: .relaxed))")
+        #expect(stopped.load(ordering: .relaxed) == 0, "the time limit stopped \(stopped.load(ordering: .relaxed)) waits, the first job \(firstStopped.load(ordering: .relaxed))")
         #expect(ended.load(ordering: .relaxed) == jobs)
     }
 
@@ -697,9 +700,7 @@ import Testing
         let source = GatedSource(files)
         let report = try await Extraction.run(into: destination, source: source, settings: duplicateSettings(.keepLast)) { (planner: inout Planner<GatedSource>) throws(DiskError) in
             try await plan([.file("r/x", 0)], files: files, &planner)
-            while !source.wasReleased(0) {
-                try? await Task.sleep(for: .milliseconds(1))
-            }
+            await source.events.until { $0.released.contains(0) }
             let link = try withPath("r/X") { path throws(DiskError) in try planner.reserveSymbolicLink(path) }
             try planner.fillSymbolicLink(link, target: Array(repeating: 0x61, count: 1_100).span.bytes)
         }

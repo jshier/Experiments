@@ -56,6 +56,10 @@ let package = Package(
                 .product(name: "Disk", package: "Disk"),
                 // Reading extracted trees: items, extended attributes, ACLs.
                 .product(name: "DiskTestSupport", package: "Disk"),
+                // `.diskLifetimes`.
+                .product(name: "DiskTesting", package: "Disk"),
+                // Building archives (`append(_:as:_:)`).
+                .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),

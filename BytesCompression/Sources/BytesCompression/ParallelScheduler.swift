@@ -22,6 +22,9 @@ struct ChunkSlot: ~Copyable {
     /// The chunk's checksum (CRC-32 or Adler-32 of its input, or 0) and input length, for combining.
     var checksum: UInt32 = 0
     var inputLength = 0
+    /// The input length's checksum shift (`DeflateFormat.shift(forLength:)`), set by the worker that fills the slot,
+    /// outside the lock: combining under it is then one multiplication.
+    var shift: UInt32 = 0
     /// The chunk the slot holds, or -1. Read and written only under the scheduler's lock.
     var index = -1
 
@@ -191,8 +194,9 @@ final class ChunkScheduler: Sendable {
             }
             if failed { break }
             unsafe lanes.buffer[w].handOff(into: &slots.buffer[slot])
-            state.withLock { _ in unsafe slots.buffer[slot].index = index }
-            unsafe deliverReady(chunkCount: chunkCount, format: format, slots: slots, output: output)
+            unsafe slots.buffer[slot].shift = format.shift(forLength: slots.buffer[slot].inputLength)
+            // Published (its index set, under the lock) in the critical section of the first claim.
+            unsafe deliverReady(chunkCount: chunkCount, format: format, slots: slots, output: output, publishing: (slot, index))
         }
     }
 
@@ -200,13 +204,17 @@ final class ChunkScheduler: Sendable {
     /// (``InOrderDelivery``); stops at one that doesn't fit (the call fails).
     ///
     /// Unsafe: slots and output are shared pointers. Safe: as in `work`.
-    private func deliverReady(chunkCount: Int, format: DeflateFormat, slots: UnsafeLanes<ChunkSlot>, output: LentMutableBytes) {
+    private func deliverReady(
+        chunkCount: Int, format: DeflateFormat, slots: UnsafeLanes<ChunkSlot>, output: LentMutableBytes, publishing: (slot: Int, index: Int)? = nil
+    ) {
         let slotCount = unsafe slots.buffer.count
-        state.deliverInOrder { state -> (index: Int, offset: Int)? in
+        state.deliverInOrder { _ in
+            if let publishing { unsafe slots.buffer[publishing.slot].index = publishing.index }
+        } claim: { state -> (index: Int, offset: Int)? in
             let index = state.delivered
             guard !state.failed, index < chunkCount, unsafe slots.buffer[index % slotCount].index == index else { return nil }
             return (index, state.produced)
-        } copy: { claimed -> (fits: Bool, length: Int, checksum: UInt32, inputLength: Int) in
+        } copy: { claimed -> (fits: Bool, length: Int, checksum: UInt32, inputLength: Int, shift: UInt32) in
             let slot = claimed.index % slotCount
             let range = unsafe slots.buffer[slot].range
             let fits = unsafe range.count <= output.buffer.count &- claimed.offset
@@ -218,7 +226,7 @@ final class ChunkScheduler: Sendable {
                         .copyMemory(from: source.baseAddress!.advanced(by: range.lowerBound), byteCount: range.count)
                 }
             }
-            return unsafe (fits, range.count, slots.buffer[slot].checksum, slots.buffer[slot].inputLength)
+            return unsafe (fits, range.count, slots.buffer[slot].checksum, slots.buffer[slot].inputLength, slots.buffer[slot].shift)
         } record: { state, claimed, copied in
             guard copied.fits else {
                 state.failed = true
@@ -228,7 +236,7 @@ final class ChunkScheduler: Sendable {
             }
             state.delivered &+= 1
             state.produced &+= copied.length
-            state.checksum = format.combine(state.checksum, copied.checksum, secondLength: copied.inputLength)
+            state.checksum = format.combine(state.checksum, copied.checksum, shift: copied.shift, secondLength: copied.inputLength)
             // The chunk's slot is free: the worker waiting for it (holding the chunk `slotCount` later) goes on.
             self.wake(&state) { $0 == claimed.index }
             return true
@@ -262,15 +270,22 @@ extension Mutex where Value: InOrderDelivery {
     /// and records it under the lock.
     ///
     /// - Parameters:
+    ///   - publish: Under the lock, first, once (whether or not another worker is copying): what the caller makes ready
+    ///     (its own piece), in the critical section of its first claim rather than one of its own.
     ///   - claim: Under the lock, with no worker copying: the next piece in order if it's ready to copy, or `nil`.
     ///   - copy: Outside the lock, by the one copying worker: copies the claimed piece; returns what `record` needs.
     ///   - record: Under the lock, the copy done: records it; returns whether to look for the next piece.
     @inline(__always)
     func deliverInOrder<Claim: Sendable, Copied: Sendable>(
-        claim: (inout Value) -> Claim?, copy: (Claim) -> Copied, record: (inout Value, Claim, Copied) -> Bool
+        publish: (inout Value) -> Void = { _ in }, claim: (inout Value) -> Claim?, copy: (Claim) -> Copied,
+        record: (inout Value, Claim, Copied) -> Bool
     ) {
+        var first = true
         while true {
+            let publishing = first
+            first = false
             let claimed: Claim? = withLock { state in
+                if publishing { publish(&state) }
                 guard !state.delivering, let claimed = claim(&state) else { return nil }
                 state.delivering = true
                 return claimed

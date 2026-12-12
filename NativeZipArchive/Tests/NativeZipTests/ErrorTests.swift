@@ -1,5 +1,6 @@
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import NativeZip
 import System
@@ -41,7 +42,7 @@ import Testing
         func isDecoding(_ error: ZipError?) -> Bool {
             if case .decoding(_, "text.txt")? = error { true } else { false }
         }
-        let verified = await archive.verify()
+        let verified = try await archive.verify()
         #expect(verified.count == 1 && isDecoding(verified.first?.error), "\(verified.map(\.error))")
 
         var decoder = ZipDecoder()

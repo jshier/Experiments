@@ -1,9 +1,10 @@
 public import Disk
 import Foundation
+import NativeRar
 import Synchronization
 public import System
 
-/// Archive Utility's expansion, on Disk's staging directories: what the Nunarchiver app and `nunarchive` (without `-d`)
+/// Archive Utility's expansion, on Disk's staging directories: what the Unwrap app and `unwrap` (without `-d`)
 /// do. (Moved from the app, 2026-11-27.)
 ///
 /// 1. The archive is opened with what the user has entered (``ArchiveError/credential(_:)`` is thrown here, before
@@ -117,14 +118,26 @@ public enum ArchiveExpansion {
     /// `site`); a RAR volume is named for its set (`backup.part03.rar` → `backup`, whichever volume was opened).
     public static func folderName(for archive: FilePath) -> String {
         guard let name = archive.lastComponent else { return "Archive" }
-        if let match = name.string.wholeMatch(of: /(.*)\.part\d+\.rar/.ignoresCase()) {
-            return usable(String(match.1), or: name.string)
+        if let set = RarArchive.volumeSet(ofFileNamed: name.string) {
+            return usable(set.name, or: name.string)
         }
         let lowered = name.string.lowercased()
         for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma", ".tar.z", ".tar.lz4", ".tar.lzfse"] where lowered.hasSuffix(compound) {
             return usable(String(name.string.dropLast(compound.count)), or: name.string)
         }
         return usable(name.stem, or: name.string)
+    }
+
+    /// The multi-volume set `archive` is named as part of (a RAR set's `name.partN.rar`, or `name.rar` and `name.r00` …
+    /// `name.z99`), as a key equal for every volume of the set whatever its number's width or the names' case (the
+    /// folder, the set's name, and its numbering, lowercased), or `nil` if the name isn't a volume's: any volume stands
+    /// for the set, which expands once.
+    ///
+    /// - Parameter archive: An archive's path.
+    /// - Returns: The set's key, or `nil`.
+    public static func volumeSet(of archive: FilePath) -> String? {
+        guard let name = archive.lastComponent, let set = RarArchive.volumeSet(ofFileNamed: name.string) else { return nil }
+        return archive.removingLastComponent().appending(set.name + (set.isNewNumbering ? ".part#.rar" : ".rar")).string.lowercased()
     }
 
     /// `stem`, unless it can't name an item (empty, `.`, `..`: `..gz`, `...tar.gz`): then the whole name, as Archive

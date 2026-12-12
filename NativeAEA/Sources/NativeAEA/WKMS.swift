@@ -60,10 +60,6 @@ public extension AEAArchive {
     static func prologue(at path: FilePath) throws(AEAError) -> AEAPrologue {
         let file = try open(path)
         defer { file.close() }
-        let fixed = try read(file, at: 0, count: AEAPrologue.fixedByteCount)
-        let head = try AEAPrologue.Head(parsing: fixed.span.bytes)
-        // A u32 size from the file: no allocation past what the file holds (`read` checks the file's size first).
-        let bytes = try read(file, at: 0, count: head.prologueByteCount)
-        return try AEAPrologue(head, parsing: bytes.span.bytes)
+        return try readPrologue(file)
     }
 }

@@ -5,29 +5,6 @@ import CryptoKit
 import Darwin
 import Testing
 
-/// Three pages, the outer two inaccessible: a buffer placed flush against either guard page faults on any read or
-/// write outside its bytes. That catches over-reads too, which a guard band of bytes in an array, compared after
-/// the call, can't (review 2026-12-05).
-private final class GuardedRegion {
-    let page = Int(getpagesize())
-    let base: UnsafeMutableRawPointer
-
-    init() {
-        let mapped = mmap(nil, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        precondition(mapped != MAP_FAILED, "mmap failed")
-        // A three-page anonymous mapping: non-nil when not MAP_FAILED.
-        base = mapped!
-        precondition(mprotect(base, page, PROT_NONE) == 0 && mprotect(base + 2 * page, page, PROT_NONE) == 0, "mprotect failed")
-    }
-
-    deinit { munmap(base, 3 * page) }
-
-    /// `count` (at most a page) bytes of the middle page, ending at its end or starting at its start.
-    func buffer(_ count: Int, atEnd: Bool) -> UnsafeMutableRawBufferPointer {
-        UnsafeMutableRawBufferPointer(start: atEnd ? base + 2 * page - count : base + page, count: count)
-    }
-}
-
 /// The AEADs' and counter mode's partial blocks (padded loads, at most four stores, pending keystream) with every
 /// message and AAD flush against a guard page on either side, in place and out of place: CryptoKit's results, and no
 /// access past either end.
@@ -112,6 +89,42 @@ private final class GuardedRegion {
                             #expect(output == expected, "pieces \(first), \(second); in place \(inPlace); at end \(atEnd)")
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// CBC decryption in two pieces of whole blocks (the batches and the single-block tail), each flush against a guard
+    /// page, in place and out of place: CommonCrypto's output, and no access past either end.
+    @Test(arguments: [16, 24, 32])
+    func cbcDecryptionAtPageEdges(keyLength: Int) {
+        var rng = SplitMix64(seed: 0xE0E &+ UInt64(keyLength))
+        let key = rng.bytes(keyLength), iv = rng.bytes(16)
+        let aes = BytesCrypto.AES(key: key.span.bytes)
+        let inputs = GuardedRegion(), outputs = GuardedRegion()
+        let message = rng.bytes(16 * 27)
+        let expected = AESDecryptionTests.reference(key: key, iv: iv, message)
+        for first in [0, 1, 7, 8, 9, 16, 17, 27] {
+            for inPlace in [false, true] {
+                for atEnd in [true, false] {
+                    var decryptor = BytesCrypto.AES.CBCDecryptor(aes, iv: iv.span.bytes)
+                    var output: [UInt8] = []
+                    let cuts = [0, 16 * first, message.count]
+                    for index in 0..<2 {
+                        let piece = Array(message[cuts[index]..<cuts[index + 1]])
+                        let target = outputs.buffer(piece.count, atEnd: atEnd)
+                        var raw = MutableRawSpan(_unsafeBytes: target)
+                        if inPlace {
+                            if !piece.isEmpty { target.copyBytes(from: piece) }
+                            decryptor.decrypt(&raw)
+                        } else {
+                            let source = inputs.buffer(piece.count, atEnd: !atEnd)
+                            if !piece.isEmpty { source.copyBytes(from: piece) }
+                            decryptor.decrypt(RawSpan(_unsafeBytes: UnsafeRawBufferPointer(source)), into: &raw)
+                        }
+                        output += Array(UnsafeRawBufferPointer(target))
+                    }
+                    #expect(output == expected, "first piece \(first) blocks; in place \(inPlace); at end \(atEnd)")
                 }
             }
         }

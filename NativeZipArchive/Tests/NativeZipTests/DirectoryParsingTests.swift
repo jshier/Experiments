@@ -1,6 +1,8 @@
+import Bytes
 import BytesTesting
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import NativeZip
 import Testing
@@ -120,6 +122,25 @@ import Testing
         #expect(zip(expected, actual).allSatisfy { $0 == $1 || $0.isNaN && $1.isNaN })
     }
 
+    /// Names are kept as their bytes in the mapping: each entry's is its own, after extra fields of other lengths, with
+    /// data before the archive or none.
+    @Test func namesAreTheirOwnBytes() throws {
+        let temporary = try TemporaryDirectory(prefix: "NativeZipNames")
+        defer { temporary.remove() }
+        let names = (0..<40).map { index in "dir\(index % 3)/" + String(repeating: "é", count: index) + "-\(index).txt" }
+        let entries = names.enumerated().map { index, name in
+            HostileSizeTests.Entry(
+                name: name, data: [UInt8(truncatingIfNeeded: index)],
+                extra: HostileSizeTests.extraField(0x5455, [UInt8](repeating: 0, count: index % 5))
+            )
+        }
+        for leading in [0, 777] {
+            let archive = try ZipArchive(url: HostileSizeTests.archive(entries, leading: leading, in: temporary.url))
+            #expect(archive.entries.map(\.path) == names)
+            #expect(archive.entries.allSatisfy { $0.kind == .file })
+        }
+    }
+
     // MARK: Info-ZIP's Unix IDs
 
     /// A size byte, then that many little-endian bytes: `readSizedID` before 2026-12-06, over bytes. `.none` if the bytes
@@ -163,7 +184,7 @@ import Testing
         for payload in payloads {
             for cut in 0...payload.count {
                 let field = Array(payload[..<cut])
-                entries.append(HostileSizeTests.Entry(name: "n", data: [0], extra: [0x75, 0x78] + HostileSizeTests.le16(field.count) + field))
+                entries.append(HostileSizeTests.Entry(name: "n", data: [0], extra: HostileSizeTests.extraField(0x7875, field)))
                 expected.append(Self.oldUnixField(field))
             }
         }
@@ -174,6 +195,59 @@ import Testing
                 #expect(read.ownerID == expected.owner && read.groupID == expected.group, "\(entry.extra)")
             } else {
                 try #expect(throws: ZipError.truncated(HostileSizeTests.entryName(0, in: url)), "\(entry.extra)") { _ = try ZipArchive(url: url) }
+            }
+        }
+    }
+
+    /// Extra fields cut at every length: a field that isn't all there ends the list quietly (as Info-ZIP's does), the
+    /// fields before it applied.
+    @Test func incompleteExtraFieldsEndTheList() throws {
+        let temporary = try TemporaryDirectory(prefix: "NativeZipExtraFields")
+        defer { temporary.remove() }
+        // An extended timestamp (its flags: a modification time; 2023-11-14 22:13:20 UTC), then Info-ZIP's Unix IDs
+        // (1000 and 20).
+        var timestamp: [UInt8] = [1]
+        timestamp.append(1_700_000_000, as: Byte4.self, .littleEndian)
+        let unix: [UInt8] = [1, 4, 0xE8, 0x03, 0, 0, 4, 0x14, 0, 0, 0]
+        let list = HostileSizeTests.extraField(0x5455, timestamp) + HostileSizeTests.extraField(0x7875, unix)
+        for cut in 0...list.count {
+            let entry = HostileSizeTests.Entry(name: "n", data: [0], extra: Array(list[..<cut]))
+            let read = try #require(try ZipArchive(url: HostileSizeTests.archive([entry], in: temporary.url)).entries.first)
+            // The timestamp field's 4-byte header and 5-byte payload are there; the Unix field's whole 15.
+            let hasTime = cut >= 9
+            let hasIDs = cut == list.count
+            #expect((read.modificationDate?.timeIntervalSince1970 == 1_700_000_000) == hasTime, "cut \(cut)")
+            #expect(read.ownerID == (hasIDs ? 1000 : nil) && read.groupID == (hasIDs ? 20 : nil), "cut \(cut)")
+        }
+    }
+
+    /// An NTFS field's FILETIME (100 ns since 1601) converted exactly: 2023-11-14 22:13:20.1234568 UTC, whose count of
+    /// ticks a `Double` can't hold (the conversion through one was 0.8 µs off). Its attribute cut at every length ends
+    /// the attribute list quietly (the DOS time is used); a field too short for its 4 reserved bytes is damage.
+    @Test func ntfsTimes() throws {
+        let temporary = try TemporaryDirectory(prefix: "NativeZipNTFS")
+        defer { temporary.remove() }
+        // Attribute 1, 24 bytes: modification, access, and creation times.
+        var attribute: [UInt8] = []
+        attribute.append(1, as: Byte2.self, .littleEndian)
+        attribute.append(24, as: Byte2.self, .littleEndian)
+        let ticks: UInt64 = (1_700_000_000 + 11_644_473_600) * 10_000_000 + 1_234_568
+        for _ in 0..<3 {
+            attribute.append(ticks, as: Byte8.self, .littleEndian)
+        }
+        let payload: [UInt8] = [0, 0, 0, 0] + attribute
+        for cut in 0...payload.count {
+            let entry = HostileSizeTests.Entry(name: "n", data: [0], extra: HostileSizeTests.extraField(0x000A, Array(payload[..<cut])))
+            let url = try HostileSizeTests.archive([entry], in: temporary.url)
+            if cut < 4 {
+                try #expect(throws: ZipError.truncated(HostileSizeTests.entryName(0, in: url)), "cut \(cut)") { _ = try ZipArchive(url: url) }
+                continue
+            }
+            let seconds = try #require(try ZipArchive(url: url).entries.first?.modificationDate?.timeIntervalSince1970)
+            if cut == payload.count {
+                #expect(abs(seconds - 1_700_000_000.123_456_8) < 3e-7, "\(seconds)")
+            } else {
+                #expect(seconds < 1_000_000_000, "cut \(cut): \(seconds)") // The DOS time: 1980.
             }
         }
     }

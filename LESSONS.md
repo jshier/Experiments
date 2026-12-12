@@ -33,7 +33,12 @@ Where to look:
 - RAR5 decoding (a 7-Zip-style fast loop, register pressure from rare calls, `inout` readers, unrar's write schedule
   deciding which filters apply, wide copies clobbering history, `unrar -mt1` as the oracle): "RAR5 in Swift
   (2026-12-10)"; whether to decode one stream on several threads (no: ~1.3× for +55% CPU), pairs at a write border,
-  checksums' cost: "RAR5 multithreading: measured, reviewed, and declined".
+  checksums' cost: "RAR5 multithreading: measured, reviewed, and declined". A shared bit register and lenient canonical
+  Huffman builder (code runs, a slow path's precondition, crafted bzip2 blocks): "One bit register and one lenient
+  Huffman builder…". The decoders' common shape (ending without `.finish`, the
+  progress rule, unrar checksumming a filtered block past the size, giving exactly what the checksum covers, `mismatch`
+  past a stated size, mapped windows):
+  "Decoders in one shape…".
 - Compression codecs: "Compression and crypto", "Apple Encrypted Archives and the LZMA decoder", "Xcode's `.xip`…",
   "Every zip method in Swift", "Zstandard encoding", "One-shot reuse and gzip members", "The fix plan", "Small inputs
   and making coders", "Matching libzstd 1.6.0's encoder cycle for cycle", "Errors that say what failed…".
@@ -44,6 +49,8 @@ Where to look:
   cleanup", "One codec layer", "The fix plan", "Noncopyable continuations and buffer leases", "Growing buffers…"
   (cancellation as `CancellableError`), "A benchmark pass on the M3 Ultra…" (parking workers without lost wake-ups,
   checking a stop before taking work, copying out in parallel), "Against xaea…" (an ordered consumer's decode window).
+  Tests of concurrent code that fail only in a full run (the pool's backlog, `.timeLimit`, `Task.sleep`, wall-clock
+  watchdogs): "Async tests behind a full run's backlog".
 - File systems, extraction, Apple's archive tools, Archive Utility: "Apple Encrypted Archives…", "Xcode's `.xip`…",
   "The Disk package and the Nunarchiver app", "Matching Archive Utility", "The survey's bugs", "The archive-coverage
   set", "exFAT, FAT, and what a volume refuses" (hard links, flags, compression, exclusive renames, AppleDouble),
@@ -51,22 +58,35 @@ Where to look:
   volume, spellings on exFAT/FAT, what each tool keeps), "Disk as a whole, reviewed" (deep trees, re-opens by path,
   link chains, exact bounds), "Against xaea…" (another extractor's syscalls, file-system width re-measured).
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
-- The app (TCA26, SwiftUI, AppKit): "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app",
+- The app (TCA26, SwiftUI, AppKit; Unwrap since 2026-12-11, Nunarchiver before): "Embedding a command-line tool in
+  the app" (targets named apart by case, a tool's derived entitlements, Debug's duplicate packages, `@main` across
+  modules, `Process` arguments decomposed), "Publishing: releases, casks, and measuring against other tools" (a
+  notarization ticket covers embedded binaries, `brew style`'s Casks folder, what the publish review found, timing
+  extractors fairly), "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app",
   "Distributing and measuring the app" (Developer ID export, `mise run bench`), "Separate Debug and Release apps"
   (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments),
   "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`);
   "The app against its command-line tool" (equal spans, `nonisolated async` on the main actor, launch cost, cold header
   walks).
 - Tooling, Instruments, LLDB, the Edit tool's traps: "Every zip method in Swift", "The second cleanup pass", "The
-  survey's bugs", "Masked tables…".
+  survey's bugs", "Masked tables…". xctrace 27.3's `show`, `triage`, and recording options (annotated source of the
+  real function, not an inlined node; stdin without end-of-file; sampling recordings that lock each other out;
+  Allocations' intermittent unsymbolicated saves and its quick-exit attach failure): "xctrace 27.3".
 - Memory footprint, malloc's caching, `mmap`/`madvise`: "Giving memory back, and positions past 2^32".
 - Allocations and system calls per extraction or stream (boxed elements, folding in place, read-ahead windows,
-  `concurrentPerform`): "Allocations and system calls in Disk and the parallel sources".
+  `concurrentPerform`): "Allocations and system calls in Disk and the parallel sources". Growth policy (`Array` never
+  reallocs), stack limits of temporary allocations, allocation-free hand-offs to Dispatch, lazy waiter storage, names
+  as byte ranges, grouping by counting sort, caller-provided staging, test hooks instead of delays: "Mallocs and system
+  calls toward zero".
 - Crypto performance against assembly (carry chains, flags spills, register assignment of destructive instructions,
   latency against throughput at short sizes, bitsliced AES, combining parallel MACs): "Beating BoringSSL: what Swift
   can and can't reach". Stored `InlineArray`s indexed by a variable, header C under `optsize`, Apple's DIT API,
   documenting as a way to find work: "Variable indices into stored arrays, and what writing the docs found".
 - Swift on WebAssembly (toolchain and SDK, JavaScriptKit, PackageToJS under Node): "Swift on WebAssembly…".
+- A macOS app launched to open files without taking focus (`LSBackgroundOnly`, cooperative activation, windows in
+  front of the active app): "An app that doesn't take focus…". Priorities and QoS (a child task can't be raised above
+  its parent, escalating the current task, raising a utility Dispatch queue for a waiter, `ps -M` against `sample`,
+  a stale inlined body after a body-only change): "A child task can't be raised…".
 
 ## Vectorization on ARM64
 
@@ -511,7 +531,9 @@ NativeAEA/RESULTS.md, ARCHITECTURE.md §9.
   handler per await; workers still drain queued jobs after a failure, to release what the jobs hold.
 - **CPU-bound tasks filling the cooperative pool didn't starve the others** (32 decoders, one walker, 24 writers):
   yields and priorities measured no different. Measure before adding an executor.
-- **An async main task runs at priority 21**, not user-initiated: start the work in a child task with a priority.
+- **An async main task runs at priority 21**, not user-initiated: start the work in a `Task(priority:)`, or escalate
+  the current task (`withPriority`), never a child task with a priority (it runs at its parent's: 2026-12-11, "A
+  child task can't be raised").
 - **`sending` closures can't append to a caller's local** that's read afterwards; a plain closure parameter can.
 - **A buffer sized for the largest item stays resident at that size**: `madvise(MADV_FREE_REUSABLE)` past a floor
   after each use, `MADV_FREE_REUSE` before (32 read buffers of 16 MiB: −170 to −230 MB, no system time).
@@ -1400,8 +1422,9 @@ Items 7 and 8; numbers in `Bytes/Benchmarks/RESULTS.md`, plan and review in
   `withUnsafeMutableBufferPointer`'s base past `count`, let the body write it, then `append(addingCapacity: written)`
   setting `initializedCount` without writing (enough capacity: same storage, bytes kept). The array is `inout` for the
   whole call, so nothing moves it. Count `finalize`'s result, not what the body reports.
-- **Exact `reserveCapacity(count + n)` each round reallocates each round** (256 of 256), but macOS's `realloc` grows
-  large blocks in place, so it costs 2x, not a quadratic copy: a time bound didn't catch it. Count capacity changes.
+- **Exact `reserveCapacity(count + n)` each round reallocates each round** (256 of 256). Count capacity changes.
+  (Corrected 2026-12-11: Swift's `Array` never calls `realloc`, so each round is malloc, move, free: quadratic. See
+  "Mallocs and system calls toward zero".)
 
 ## Patterns from registers, complemented tables, and one more fold lane (2026-11-27, later)
 
@@ -2415,7 +2438,7 @@ Numbers in `Bytes/Benchmarks/RESULTS.md` (same date). Prompted by an article on 
 
 ## Called-once closures (SE-0571, `@once` and `@callable(once)`) on the main snapshot (2026-12-07)
 
-Probed with `main-2026-12-01` (`Tools/toolchains.json`; `-enable-experimental-feature OnceFunctions`; release/6.5
+Probed with the 2026-12-01 main snapshot (now `Tools/toolchains.json`'s rolling `main`; `-enable-experimental-feature OnceFunctions`; release/6.5
 doesn't have the feature). Probes and numbers in `~/Scratch/once-functions.noindex`.
 
 - **Where the closure is inlined or specialized, `@once` changes nothing**: an inlined `with…` scope over a span still
@@ -2443,7 +2466,8 @@ doesn't have the feature). Probes and numbers in `~/Scratch/once-functions.noind
   rejected: SILGen copies the function to reabstract it for `Optional`'s generic `inout` method
   (`~/Scratch/swift-bugs/` report 30). Wrap the function in a noncopyable struct and take that. `Optional<@once …>`
   can't be formed (not `Deinitable`). The snapshot's `Task`, `TaskGroup.addTask`, and continuations haven't adopted
-  `@once`, so `[sending x]` in them is an error and `withPriority`'s `nonisolated(unsafe)` hand-off stays.
+  `@once`, so `[sending x]` in them is an error (`withPriority` had a `nonisolated(unsafe)` hand-off for it, until it
+  became an escalation of the calling task on 2026-12-11 and needed none).
 - **The always-boxed context buys a free `withoutActuallyDeiniting`; the alternative was prototyped** (a compiler patch
   on `main` behind environment switches, the measurements, and a discussion draft in
   `~/Scratch/once-functions.noindex/context-tradeoff/`). Letting an `@once` closure adopt a single class capture as
@@ -2566,3 +2590,399 @@ M3 Ultra. Numbers in `Nunarchiver/RESULTS.md` and `NativeRar/RESULTS.md`, 2026-1
   helps.
 - **Archive Utility can't read Deflate64**, and its error alert waits for a click. Compare against it only with archives
   it reads (`ditto -c -k`).
+
+## Decoders in one shape: self-termination, stated sizes, and windows that cost what they touch (2026-12-10)
+
+`Writeups/Decompressor-Design-Plan-2026-12-10.md` ("Decisions after review"), `NativeRar/RESULTS.md` ("The decoder's
+shape").
+
+- **A format that marks its last block can end without `.finish`.** RAR5's last block header says so; the decoder
+  returns `.finished` once that block is staged whole, decoded, and delivered. One header ahead isn't enough: several
+  small blocks can sit in staging, so it walks every staged header until it finds the last one whole (or an incomplete
+  one). A test that cut the input one byte short still decoded (the last bytes were padding): cut ten.
+- **The progress rule replaces stall counters.** Given input or room, a call consumes or produces unless it returns
+  `.needsInput` with less than a unit unconsumed. Checking it in the tests' drive loop needs the "took everything"
+  test made before the next piece is appended, or it flags the switch itself.
+- **unrar checksums what it writes, and it writes a filtered block whole.** `UnpWriteData` caps only the window's
+  bytes at the file's size; a filtered block goes out through `UnpWriteBuf` whole, into `p`'s output and the file's
+  CRC/BLAKE2sp. Crafted archives settled it (`unrar t -mt1`: "All OK" only for checksums over the overrun).
+- **Give exactly what the checksum covers.** NativeRar first wrote only the size and hashed the overrun too, so a
+  header flipped to a smaller size verified while `contents(of:)` returned the file short: the checksum vouched for
+  bytes the caller never got (4 bulk flips of a solid sample; unrar said "All OK" and `p`/`x` wrote the original).
+  When a reference hashes more than a stated size, deliver those bytes as well (NativeRar now does, unrar's way); where
+  the writer can't take them (Disk holds a checksummed file to its planned size), fail the file rather than write it
+  short. The hostile tests' rule, "whatever verifies is the original's data", is what caught it.
+- **Past a stated size is `mismatch`, not `limitExceeded`.** `limitExceeded` is for limits the caller sets (windows,
+  dictionaries, budgets); a container's size disagreeing with the stream is data. Renaming the parameter
+  (`maximumSize` → `endsWithMarker`) made the misuse visible at every call site.
+- **A large dictionary limit is cheap when windows are mapped.** From 9 MiB a window is `mmap`ed: a 512 MiB-dictionary
+  xz stream decoding 8 MiB grows the footprint by under 32 MiB (`phys_footprint` in an exit test), so 4 GiB is a fine
+  default; what the limit guards is the address space a hostile header asks for, refused before allocating.
+- **Enforcing a decoded size inside a streaming decompressor splits the check.** For concatenating formats
+  `.finished` is tentative, so an early end is known only to the caller; the overrun half needs the room capped at
+  what's left plus one byte (DEFLATE at exactly its size reports `.needsOutput` until it has room to read its
+  end-of-block). Dropped: the callers count anyway.
+- **Compare instruction counts interleaved before believing a 1–2% move.** NativeRar's Extract rows read +0.9% and
+  +2.2% against an older baseline; old and new alternated showed 0.0% and −0.1%.
+
+## One bit register and one lenient Huffman builder for RAR5 and bzip2 (2026-12-11)
+
+M3 Ultra. `Writeups/Bits-Huffman-Plan-2026-12-10.md` ("Outcome"), `Bytes/Benchmarks/RESULTS.md` and
+`BytesCompression/RESULTS.md`, 2026-12-11.
+
+- **Filling a primary table by code runs, not by index, is where the gain was.** One `update(repeating:count:)` per
+  code (and one for every long code's slot) instead of a loop over the table's indices: RAR5 −2.7% (VTK) to −12%
+  (Braid, small files: table builds are a larger share) in whole-decode instructions; bzip2 unchanged to −0.14%. RAR
+  could have had it without sharing anything.
+- **A shared builder's shape decides what it costs.** The plan's first per-index version cost RAR5 +1.8% and bzip2's
+  1.6 KB JSON +49%; closures for the entry and its length, specialized (Tools/calls: five specializations, no
+  indirect calls), cost nothing.
+- **A precondition on a runtime count in a slow path still costs.** Viewing bzip2's code with its block's alphabet
+  size put an init precondition in the per-long-code path: +0.06–0.17% on every bzip2 row. Viewing it with the constant
+  258 (the result is the same under `.invalid`: places past the used symbols are rejected whatever the view's size)
+  folded it: −0.02 to −0.10%.
+- **A `switch` over a protocol's static `bitOrder` folds after specialization; `==` on another module's enum doesn't**
+  (a call). `StaticBitOrder` requires only the case; the primitives switch in an extension.
+- **The register's slow refill runs to 56–63 bits, never 64**: a word refill with 64 bits held shifts the word by 64,
+  which a masking shift makes a shift by 0: the whole word ORed over the held bits. A test refills slowly, then by word.
+- **Random bzip2 symbols aren't a block.** A crafted block of random move-to-front values has links that make several
+  cycles; libbzip2 walks one chain from the origin, the decoder walks forward and back at once, so their outputs differ
+  with nothing wrong in either. Crafted bzip2 blocks come from a real sort of generated data
+  (`BZip2CraftedTests.block`), and libbzip2 needs 2–6 tables.
+- **"Both failed" isn't agreement.** A broken `.invalid` check still failed the crafted stream, by its checksum, so the
+  differential passed; it now requires the unassigned code to be rejected where it's read.
+- **`LZRingWindow`: when a second user arrives** (RAR 1.5–4.x is the likely one), extract from both: static copy
+  kernels taking values, `(window, position, length, distance, windowSize, safeWindow, windowDone) -> position`, with
+  the wrap policy (mask or compare) as a type parameter the way `Order` is the register's. Tools/calls on the decode
+  loop must show no copy of the decoder (`outlined copy`, a `memcpy` of its size). One user now; RAR5's rules
+  (fractional windows, zero-filled reads before the first wrap, the 16-byte history) are its own.
+
+## Async tests behind a full run's backlog (2026-12-11)
+
+`Writeups/Timing-Tests-Plan-2026-12-11.md`. BytesCompression's parallel-engine tests and Disk's lane-hazard test
+failed only in full debug runs; neither was a library bug.
+
+- **A full debug run fills the cooperative pool for minutes** (all ~24 threads running synchronous test bodies,
+  `sample`d at 67 s), and the pool is FIFO per priority: an async test that has started and then suspends resumes only
+  after that backlog. `.timeLimit`'s timer runs meanwhile (a `Task.sleep` racing the body in a group), fires, and
+  cancels the body, which then fails its expectations: 2 s alone, "Time limit was exceeded: 60 s" in the run. CPU load
+  from other processes (48 `yes`) changed nothing; pool occupancy did.
+- **Reproduce it on purpose with a pool hog**: a temporary test that, half a second in, blocks more cooperative threads
+  than the pool has (`usleep` in 48 child tasks) for longer than the limit. Every async test in flight fails, every run.
+- **Run such tests on threads of their own**: BytesTesting's `.ownThreads(timeLimit:)` runs each test case under
+  `withTaskExecutorPreference` on a `TaskExecutor` with its own threads, the limit as a sibling on them. Child tasks,
+  `async let`, continuations resumed from Dispatch, `@concurrent` and `nonisolated(nonsending)` calls all stay there;
+  unstructured `Task {}` doesn't inherit the preference (`Task(executorPreference: OwnThreads.executor)`).
+- **`Task.sleep` wakes through the global pool whatever the executor preference** (Swift 6.4: no scheduling task
+  executor): under the hog, 5 ms took 73.5 s on the test's own threads, and so did a `DispatchQueue.global()`
+  `asyncAfter`; a continuation resumed from a private serial queue's `asyncAfter` took 6 ms. The first version of the
+  trait timed with `Task.sleep` and still failed 22 tests. Sleep with `OwnThreads.sleep(for:)`.
+- **A watchdog with a wall-clock deadline is a timing assumption**: Disk's 3 s "rescue" (an earlier lesson's fix only
+  rechecked after it) fired when the replacement got its turn 3.1–8.3 s late in a full run, 20 s late under a 20 s
+  hog, never hung (a probe that kept waiting past the deadline). Open the gate on the code's own ordering signal (the
+  replacement's write starting) and let the time limit's cancellation be the only rescue: a regression then fails by
+  the limit instead of hanging the run (seen with `PreparedOffers.take` broken).
+- To tell a hang from slowness: let the deadline pass without acting and record whether the awaited signal still
+  comes, and `sample` the process (threads idle in waits with work queued elsewhere is starvation; threads idle with
+  nothing queued is a lost wake-up).
+
+## xctrace 27.3 (2026-12-11)
+
+`Tools/README.md`, "xctrace 27.3", has every command's options from `xctrace help` and what the Tools adopted; M3
+Ultra, macOS 27.2.1, Xcode 27.3 (27C47), small C, Objective-C, and Swift programs recorded with the Tools.
+
+- **`xctrace show` is the fast way into a recording**: a call tree or summary in about 1 s as JSON (flat nodes in
+  depth-first order, `parentIndex`, raw values in ns), where exporting the table's XML and reading it through yq and
+  jq takes seconds to minutes. A System Trace of 200,000 writes: `Tools/syscalls --summary` 5 s against 16 s, the
+  counts identical. Start from `xctrace toc` (details per track, with schemas and focus destinations) and `show
+  --overview` (columns, units, the functions a detail takes). Not everything is there: Allocations' details are "not
+  supported by xctrace show" (export them as before), and CPU Counters' `Summary: Metrics` prints its averages as
+  `-922,337,203,685.4776%`, an overflow (`Tools/counters` keeps its export).
+- **Annotated source covers the node, not the function.** `--source ID` on a node of the ordinary call tree shows that
+  call path's samples only (a function called from two places: 300 of its 896 ms); the roots of `--function
+  no-separate-by-thread --function hide-inlined --function invert-calltree` hold each function's whole self time. On an
+  `[inlined]` node it is wrong (every sample on the function's first instruction); with inlined frames hidden, the
+  caller's disassembly carries the inlined loop's cost per instruction (`add` 81.9%, `cmp` 18.1% for an
+  `@inline(__always)` helper), while source mode puts it all on the call's line. Source lines need debug info: a
+  one-step `clang -g` build deletes its object ("Can't find source code"); SwiftPM's objects stay in `.build`.
+- **Symbolication mostly happens at record time now**: a raw Time Profiler recording of a SwiftPM release binary
+  already names its functions and inlined frames (`mixInline(_:) [inlined]`), with the dSYM moved away, from the
+  objects' debug info, and Swift 6.4's SwiftPM release builds make a dSYM besides. `Tools/profile`'s dSYM and
+  `symbolicate` pass (about 1.5 s) is kept for binaries whose objects are gone. `xctrace symbolicate` can't repair
+  an Allocations recording ("No dSYMs were found or relevant"), and its log has ANSI colors.
+- **Allocations is sometimes saved unsymbolicated**: 3 of 13 recordings of a program making 100,000 allocations (none
+  of 5 at 1,000) had every responsible caller as an address, the system libraries' too; the next run of the same
+  binary was named. `Tools/allocations` notes it; rerun.
+- **Allocations attaches after the launch**, by injecting `liboainject.dylib`: a program that ends within a few
+  milliseconds fails with "Failed to attach to target process … likely exited" (consistently, every run), which reads
+  like the authorization prompt but isn't. Give it work; the tool now says which.
+- **`--template NAME` is tried as a path first**, case-insensitively: in `Tools/`, `--template Allocations` opened the
+  `allocations` script ("Incompatible Template Error"). Every earlier `Tools/allocations` run from inside `Tools/`
+  failed so; the tool now passes the template's file there.
+- **Two sampling recordings can't overlap**: a Time Profiler recording started while another ran failed at once
+  ("_lockKPerf: could not lock kperf. Likely another session just started") and still saved an empty recording, which
+  the Tools then reported as "no samples". With agents recording in parallel (Time Profiler, CPU Counters, and the
+  templates that include Time Profiler: System Trace, Swift Concurrency), retry rather than read the empty result;
+  `profile`, `counters`, `tasks`, and `syscalls` now exit 2 saying so. (Only Time Profiler against Time Profiler was
+  seen; the others share the instrument or kperf.)
+- **`--target-stdin FILE` never ends the input**: the program gets the file's bytes through a pipe xctrace keeps
+  open, so one that reads to end-of-file blocks until `--time-limit` (a 3-line file: three lines, then `feof` 0); `-`
+  (xctrace's own input) and `/dev/null` behave the same, and without the option the program's input is also a pipe
+  that never ends. Wrapping the program in an `exec` stub that opens the file breaks Allocations (it injects into the
+  stub's process, which `exec`s away: "Failed to execute loader thread"). Programs to record take their input as a
+  file argument; the Tools don't offer stdin.
+- **Hangs come only from apps**: the Time Profiler template includes Hangs, and `xctrace triage --style hangs` reports
+  them with the main thread's CPU use and call tree; a command-line program, even one whose main thread runs
+  `CFRunLoopRun` and blocks it for a second, has none, while an `NSApplication` (activation policy `.prohibited`: no
+  window or Dock icon) blocked for 0.6 s does. `hangsThreshold` (ms) is a recording option; 100 adds "Brief
+  Unresponsiveness" rows (a 200 ms block). The report's `xctrace show` commands name the recording's path.
+- **The Task Forest holds structured tasks only**: a task group's and `async let`'s children with their parents, never
+  `Task {}` or `Task.detached`; 5 nodes of the 85 tasks a recording had (`Task.sleep`'s own aren't in it). Its JSON
+  gives each node `outgoing`/`incoming` edges and a creation backtrace in `backtraces`.
+- **`--live-only` (`discardEventsForFreedMemory`)** turns every Allocations count into a live count and shrinks the
+  recording: 1 M freed mallocs, 124 MB against 14 MB, saved about 1 s sooner.
+- Exit statuses: `record` 54 when `--time-limit` ended it, 2 when attaching failed; `symbolicate` 55 when no dSYM
+  applied; `show` and `triage` 1 for a missing track or detail. `xctrace toc` and `list runs --verbose` report the core
+  layout (24 Performance and 8 Efficiency here); the export's `<device>` has it as `<cpu><core-type …>`.
+- Other recordings may have been running while these were made: Time Profiler recordings here and other agents' could
+  have failed on kperf. Time figures above are single runs on a busy machine; the counts and formats are what's solid.
+
+## Mallocs and system calls toward zero (2026-12-11)
+
+A round across Bytes, BytesCompression, Disk, and every format (plan and decisions:
+`Writeups/Malloc-Syscall-Plan-2026-12-11.md`; research: `Writeups/Growth-Research-2026-12-11.md`; numbers in each
+package's RESULTS.md, "2026-12-11" sections). Apple M3 Ultra (24P+8E), macOS 27.2.1, Swift 6.4.4.
+
+Growth and the stack:
+- **Swift's `Array` never calls `realloc`**: growth is malloc, move, free (a `malloc_logger` probe counted 0 reallocs).
+  An exact `reserveCapacity(count + n)` in a loop is quadratic in time and page faults: 64 MiB in 4 KiB rounds took
+  4,103 mallocs and 10.0 s against 16 mallocs and 12 ms with ×2 growth. Grow ×2 (or `max(count + n, 2 × capacity)`),
+  or reserve once from a stated total. Only C `realloc` extends xzone blocks in place, and the 1.5× reuse argument
+  doesn't hold under xzone malloc.
+- **`withUnsafeTemporaryAllocation` is on the stack only up to 1,024 bytes** (`_isStackAllocationSafe`; the runtime
+  hook it would ask is a stub returning false): 1,025 bytes is a malloc on every thread. An `InlineArray` local stays on
+  the stack at any size measured (64 KiB), but only in a synchronous frame: in an async frame it comes from the task
+  allocator, which mallocs past its slab. Decode through a stack buffer in a synchronous helper.
+- **A tail-allocated buffer is a struct over a `ManagedBuffer`**, not a subclass (a subclass inherits an unavailable
+  `Sendable`); a 16-byte-aligned element (`SIMD16<UInt8>`) aligns the tail; page alignment pads by `alignment − 16`
+  and keeps one resident page for the header. `RawStorage` went from two mallocs to one (−18/−19 per parallel stream).
+
+Hand-offs and waiting:
+- **A job queued as an escaping closure costs its context, its wrapper, a reabstraction box in a generic queue, and a
+  `_Block_copy` per `DispatchQueue.async`**: per 1,000 jobs 2,004 mallocs; `withoutActuallyEscaping` with an async body
+  3,015 (worse); a capture-free body and its values in a reused node from a free list ~5; `dispatch_async_f` through
+  `dlsym` (Swift marks it unavailable) ~2. Pattern: `run(values, body)` with a body capturing nothing, values and result
+  in the node's raw storage through a metatype conforming to a protocol, the submitter waiting on an
+  `UnsafeContinuation`, the worker moving the call out, writing the result, resuming, touching nothing after. A closure
+  literal in a generic context that names a generic type captures its metadata and allocates. Check sizes before an
+  inline fast path (a size precondition folds away in release). Disk's 20,000-file rows went ~4,300–6,400 → ~100–600
+  mallocs; Dispatch's 4 syscalls per job remain (persistent parked lanes trade them for semaphore traps).
+- **A waiter queue needs storage only when two wait**: the oldest in a slot of its own, a ring made on the second wait at
+  the reserved capacity, a drain of one match into the result's slot, `removeAll()` handing its ring over.
+- **Workers claim only once they run** (`forEachClaimed`): claiming a worker's first item in the parent lets an
+  unstarted task hold an early item while later ones run (ordered tickets then wait on it). Check the counter before
+  `addTask` and make per-worker state at the first claim. Then size workers by the work (`min(maximum, items with data,
+  1 + MiB)`), never `min(workers, count)`: Native7z Verify-copy 113 → 36, ZIP Verify 265 → 169.
+- **Count a deferred write before any wait** (ParallelStreamSource): counting a copier's last write in its next
+  critical section saves lock rounds, but an await while holding an uncounted block-completing write deadlocks with a
+  consumer waiting on that block once the pool is down to decoders + 1. A relaxed counter changed only under the owning
+  lock is a safe skip-the-lock hint. Merge "mine is ready" into a worker's first delivery claim; split gzip's CRC
+  combine into a per-length power of x (outside the lock) and one multiply (inside).
+- ChunkScheduler's `sched_yield` spin is most of the parallel encoders' syscalls; parking or spinning on an atomic cut
+  them 75–92% but didn't time better under load: undecided until an idle-machine timing.
+
+Per-item allocations in formats:
+- **Names as byte ranges into the mapping** (ZIP): `(MappedFile, offset, count)` with an owned String only for converted
+  names and a computed `path`: Parse 2,290 → 3 mallocs, 5.8 → 1.8 M instructions. Carry the bytes through decoders and
+  planners; Strings only in `throw`s. Byte keys aren't canonical equivalence (an NFD `._café` no longer attaches to NFC
+  `café`), and every entry now retains the mapping.
+- **Group by counting sort** (counts, prefix sums, place; hand out `ArraySlice`s), not an array per group: RAR's 6,714
+  one-file streams paid 6,714 (Verify-7volumes 6,947 → 210).
+- **Per-entry metadata buffers belong to the walker**, reused with `removeAll(keepingCapacity:)` and swapped with the
+  emitted entry's (AEA tar.gz 1,971 → 1,079); a parsed header keeps the bytes it read once and exposes `RawSpan` getters
+  (`@_lifetime(borrow self)`); a signature over "bytes with the field zeroed" hashes three pieces; parallel per-item
+  tables read together go in one array of a struct with inline fixed-size fields (AEA Open and verify 30 → 9).
+- **Decoder staging belongs to the caller** (an `UnsafeMutableRawBufferPointer` carved from a pool's allocation, or a
+  stack `InlineArray` in a synchronous helper); CRC a fork as it streams; a result carrying sizes doesn't copy the
+  collection it describes. Every NativeMacEncodings Verify row is 0.
+- `RawStorage.reuse` before every fill is a `madvise` per fill above the resident floor even when nothing was given
+  back: pair it with the last `giveBack` (RAR Extract-7volumes −6,714 syscalls).
+- A per-format writer clamp must equal Disk's `usefulWriters` (entries + bytes >> 20, now `ExtractionSettings.expectedWork`)
+  and run before per-writer state is sized (one output file no longer starts 24 writers: 233 → 61). A window hint is
+  capped by what the decoder will decode, never by a size a header claims.
+- `setattrlistat` with `FSOPT_NOFOLLOW_ANY | FSOPT_RESOLVE_BENEATH` accepts any non-link, including a hard link to a
+  file outside the destination swapped in at a directory's name: a trailing `/` makes it resolve only a directory.
+
+Measuring:
+- **Benchmark closures run once per iteration** (`scalingFactor: .one`): what's made outside `scaledIterations` but
+  inside the closure is measured every iteration (Bytes' append rows 1/5/3 mallocs, all harness).
+- `benchmark baseline update` compiles whatever is in the tree when its release build starts, after the debug "Build
+  complete": two agents broke their "before" baselines by editing then. Take "before" first, or from a COW clone.
+- **Incremental builds miss `@export(implementation)` body changes in dependents**: a test module kept its own emitted
+  copy of the old body, so a deliberate break "passed". Touch dependents' sources after changing such a body.
+- package-benchmark's process-wide syscall totals vary ~18% between runs under contention: judge syscalls by name
+  (`Tools/syscalls`). At load 25–73 time medians spread 3–10×: judge by counts and instructions, time on a quiet machine.
+
+Tests without delays:
+- Waits that depend on "the earlier job is under way when the later one waits" need the library to say when a wait
+  begins: Disk's `ExtractionSettings.onJobWait`, `ParallelBlockDecoder.observer` and `ParallelStreamSource.observer`
+  (`package` closures, nil by default, called under the lock after the waiter registers, signal only). Removing the
+  call made the gated test hang, proving the old 20 ms delays raced a wait. A gate needs a release for every path the
+  later entry can take, including being dropped by the planner (why Native7z's duplicate test keeps one 60 ms sleep
+  until Disk reports each planning decision). A test-side wait must honour cancellation, or a missing signal outlives
+  `.ownThreads(timeLimit:)`.
+- Replacing sleeps with signals moves async tests into the full run's backlog: add `.ownThreads(timeLimit:)` in the
+  same change; don't replace "wait a bit" with "loop until it throws" (it ran 30 s under the backlog). Random
+  microsecond sleeps in stress tests become random `Task.yield()` counts; a race against a thread's `usleep` keeps delay
+  0 in the regular set and moves the rest under `.bulk`.
+- The benchmark's `SegmentDecoder` as a `~Copyable` struct crashed in `_swift_release_dealloc` in release (Swift 6.4.4)
+  but didn't reproduce standalone (`~/Scratch/malloc-round.noindex/noncopyable-crash`): not a confirmed compiler bug.
+
+Running agents: seven at once pushed load to ~50 on 32 cores and made every timing useless; time-boxed agents of
+15–38 minutes with itemized budgets, started only when unblocked and at most three at once, mostly finished in half
+their box (AGENTS.md, "Parallel agents").
+
+## Debug test time is `for … in` over ranges (2026-12-11)
+
+BytesCompression's fast set took 289 s with 7,914 s of CPU (27 of 32 cores busy throughout), while its heaviest suites
+ran in 3–18 s each alone. Sampling the whole run (`Tools/sample-top --pid` on `swiftpm-testing-helper
+--test-bundle-path …BytesCompressionTests --testing-library swift-testing`, with `DYLD_FRAMEWORK_PATH` and
+`DYLD_LIBRARY_PATH` set to the macOS platform's `Developer/Library/Frameworks` and `Developer/usr/lib`: the tool's own
+launcher drops `DYLD_*`) put 85% of busy samples in the runtime's metadata caches
+(`LockingConcurrentMap<TupleCacheEntry>::getOrInsert`, `getGenericContext`). The chain: at `-Onone`, `for i in
+range`/`indices` calls libswiftCore's unspecialized `IndexingIterator.next()` → `Range.formIndex(after:)` →
+`swift_getTupleTypeMetadata2` on every element; generic `max`, `ClosedRange.count` likewise. A probe: 88 ns per
+element against 14 for a `while` loop at one thread, scaling only with core sharing (not a contention collapse).
+Rewriting `DeflateCompressor.rebase` (three 32 K-entry tables per 32 KB window slide) as a `while` loop with a
+ternary halved the suite: 289 → 145 s, CPU 7,914 → 3,855 s; release codegen is unchanged (the same `smax.8h` count
+per function; the add of `Int16.min` is an `orr.8h`). What's left is still 77% runtime overhead, spread over
+`LZMALoop.run`, Bytes' `ByteGroup.init(integerLiteral:)` and `BitField.init`, `DeflateCompressor.skip`,
+`ZstdHistogram.count`, and test helpers (`Collection.map`, `firstDifference`, `RAR5TestEntry.entries`,
+`SplitMix64.bytes`). Finding them: charge each libswiftCore leaf of a kept `sample` report (`--keep`) to its
+innermost frame in the test binary. A loop run per byte or per table entry in a
+debug test is worth a `while`; check the release build kept its vectorization (`Tools/loops`).
+
+Those, as `while` loops (the per-byte, per-sequence, per-entry ones only; 256-iteration loops once per block stay),
+took the suite to 52 s, CPU 1,485 s: 5.6x faster than the start. Checked in release by every function's instruction
+and vector-instruction counts before and after: the rewrites moved 1–21 instructions and no vector counts, except
+`ZstdHistogram.count`'s 256-entry `max` tail, whose `while` form changed the vectorized code of both callers (+36
+and −159 instructions): kept as `for … in`. Instructions retired on DEFLATE/Brotli/Zstd encode and LZMA/bzip2/xxHash
+rows: equal or lower (DEFLATE 6 −2.4%), Zstd L3 +0.3%. `@inline(always)` is the one inlining attribute that works
+unoptimized: `@inline(__always)` leaves a call at `-Onone`, `@inline(always)` inlines it, and a generic body inlined
+into a concrete caller is concrete there (a probe's generic `a &+ b` became a plain add). It helps per-element
+generic helpers of our own (Bytes' `ByteGroup.init(integerLiteral:)` now has it); it can't reach the standard
+library's iterators, so loops still need `while`. The literal initializer's constants still fold: no
+`integerLiteral` call or new `swift_once` in NativeZip or NativeAEA, and Bytes' release object is unchanged.
+
+## Embedding a command-line tool in the app (2026-12-11)
+
+Renaming Nunarchiver to Unwrap and embedding `unwrap` (`Unwrap/RESULTS.md`, 2026-12-11) found five traps, each
+invisible until a build or a run failed in an unhelpful way.
+
+- **Targets whose names differ only in case share a folder.** An app target `Unwrap` and a tool target `unwrap` get
+  intermediates `Unwrap.build/Debug/Unwrap.build` and `…/unwrap.build`: one directory on APFS's default
+  case-insensitive volume. The build failed with "unable to open dependencies file (…/AppDelegate.d)" from a clean
+  DerivedData, and left the compilers' objects in the project folder. Name targets apart (`UnwrapTool`) and give the
+  product the name you want (`PRODUCT_NAME = unwrap`); embed it in `Contents/Helpers`, since `Contents/MacOS/unwrap`
+  and `Contents/MacOS/Unwrap` collide the same way.
+- **A tool target gets `com.apple.application-identifier` from Xcode's derived entitlements** when
+  `CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO` (where the app gets only `get-task-allow`). That's a provisioning profile's
+  entitlement, and a bare executable can't carry one. An explicit empty `CODE_SIGN_ENTITLEMENTS` file leaves the tool
+  with none; the release preflight fails on a profile entitlement under `Contents/Helpers`.
+- **Debug links a shared package twice.** Package products the app and its test bundle both link become dynamic
+  frameworks in Debug (`…_PackageProduct.framework`), and a tool linking a static product whose targets depend on
+  them gets the frameworks *and* static copies: two copies of BytesCompression's types in one process, with `objc`
+  "implemented in both" warnings. The tool needs `LD_RUNPATH_SEARCH_PATHS = @executable_path/../Frameworks` even to
+  start in Debug. Release is fully static. The app's own debug dylib already had the same duplicates.
+- **An async command from another module needs an `@main` type of its own.** `@main extension Unwrap {}` on an
+  imported `AsyncParsableCommand` crashes Swift 6.4.4's IRGen ("While emitting IR SIL function @async_Main"). A
+  top-level `await Unwrap.main()` resolves to argument-parser's synchronous `main()`, which refuses an async command
+  at run time ("needs availability annotation"). What works: `@main enum UnwrapMain { static func main() async {
+  await Unwrap.main() } }`. Under `MemberImportVisibility` that also needs `import ArgumentParser`, unless the command
+  declares its own `public static func main() async` (it does: the Xcode target doesn't link ArgumentParser).
+- **`Process` decomposes its arguments.** Text passed as an argument arrives NFD (`Café` → `65 cc 81`), so a script
+  comparing a path against `readlink`'s raw bytes fails for a link another tool wrote precomposed. Send scripts on
+  standard input (`osascript -`), which keeps the bytes; FileManager's paths are decomposed too, so a test making an
+  NFC link uses `symlink(2)`. Found by the review, which ran the real script through `osascript` without privileges
+  against hostile paths.
+- Two more from the review: `ln -s` onto a path that became a directory, or a link to one, writes the link inside
+  it, so a guard that "makes nothing over an item" must test `-e` and `-L` first. And resolving a relative link
+  with `URL(filePath:relativeTo:)` depends on the directory URL's trailing slash: use `directory.appending(path:)`.
+
+## Publishing: releases, casks, and measuring against other tools (2026-12-11)
+
+`mise run publish` (Unwrap/mise.toml) and the README's comparison (`Unwrap/RESULTS.md`, 2026-12-11, latest).
+
+- **A notarization ticket covers every signed binary in the submission**, by code hash: the app's embedded `unwrap`,
+  copied out on its own, passes `codesign --check-notarization -R=notarized` (online) and runs quarantined from
+  Terminal. Shipping the tool alone needs no second submission; a bare Mach-O can't be stapled anyway.
+- **`brew style` lints a file as a cask only under a `Casks` folder**; elsewhere it applies Homebrew's own-code
+  rules (Sorbet sigils, frozen-string comments). Homebrew 7 writes `depends_on macos: :golden_gate` (">=" is
+  implied) and can't express a minor version: a caveat says 27.2.
+- **The adversarial review of the publish task found what no happy-path run would**: a push that failed after the
+  release left a local commit, and the re-run, seeing the casks unchanged, reported success without pushing (push
+  whenever the branch is ahead of origin's, not when files changed); casks built before the pull reverted edits made
+  upstream (build them from the fetched branch); every git precondition was checked after the irreversible release
+  (check branch, fast-forward, clean casks, `git push --dry-run`, before anything is sent, in dry runs too);
+  `ls -td` chose a stale export after a dry run wrote into it (choose by build number); a re-published release kept
+  stale notes. Its probes stubbed `gh` and `curl` on PATH and used local bare repositories; a pre-receive hook in the
+  bare origin makes a push fail after `--dry-run` succeeded.
+- **Timing extractors**: extract into a new `mktemp -d` folder per command; an `rm -rf` of the last tree inside the
+  timed command doubled every row. `Tools/compare-runs` measures a compound command (`cd D && tool`) as bash: its
+  times are the tree's, its instructions and memory bash's (end it with `exec`). 7-Zip 26 refuses relative symbolic
+  links through other links even with `-snld` (exit 2 on a macOS SDK); `-snld20` extracts it. macOS's bsdtar 3.5.3
+  has no zstd.
+- mise runs tasks in the config's directory: resolve a task's relative path arguments against `MISE_ORIGINAL_CWD`.
+
+## An app that doesn't take focus when launched to open files (2026-12-11)
+
+Unwrap, macOS 27.2.1. Measured by sampling `lsappinfo front` every 50 ms while the app was launched by `open -a` (no
+activation handed over) and by a probe app opening it through `NSWorkspace`, as Finder does (which yields activation
+to it). `RESULTS.md`, 2026-12-11, "last".
+
+- **LaunchServices makes a launched regular app frontmost before any of its code runs**: setting
+  `.prohibited` or `.accessory` in `applicationWillFinishLaunching` still left the app frontmost for one sample. Only
+  launching background-only (`LSBackgroundOnly` in Info.plist) never takes focus; the app then makes itself
+  `.regular` in `applicationDidFinishLaunching` (Dock, menu bar), which doesn't activate it.
+- **Then it can't activate itself the usual way**: `NSApp.activate()` and `activate(ignoringOtherApps: true)` were
+  refused even with Finder-style yielding (the yield was spent on the background-only launch).
+  `NSRunningApplication.current.activate(from: NSWorkspace.shared.frontmostApplication, options: [])` was granted in
+  both kinds of launch.
+- **An inactive app's `orderFront` puts its window behind the active app's**; `orderFrontRegardless()` puts it in front
+  without taking the keyboard (`CGWindowListCopyWindowInfo` order).
+- Test focus with a probe app that launches the target as Finder does; `open` from a terminal hands over no
+  activation and misleads about anything that depends on a yield.
+
+## A child task can't be raised above its parent, and other priority traps (2026-12-11)
+
+Why `unwrap` expanded Xcode 27.3's RC `.aea` slower than the app on the same code path, and the review that followed
+(`Unwrap/RESULTS.md`, 2026-12-11, "priority"). Swift 6.4 (Xcode 27.3), macOS 27.2.1, M3 Ultra.
+
+- **`group.addTask(priority: .userInitiated)` under a `.medium` task runs at `.medium`**: `Task.basePriority` reports
+  `.userInitiated`, but `Task.currentPriority` is `.medium` and the threads run at default QoS (priority 31, not 37).
+  BytesAsync's `withPriority` was built on it, so the tool's decoders and writers ran at default QoS for every
+  release. An unstructured `Task(priority:)` does run at its priority, but drops the caller's task executor preference
+  (`.ownThreads` tests left on the shared pool) and needs cancellation forwarded.
+- **Escalate the calling task instead** (SE-0462, macOS 26): `withUnsafeCurrentTask { $0?.escalatePriority(to:) }`,
+  then run the work inline. Its jobs after the next suspension, and the child tasks it starts, run at the new priority
+  with the matching thread QoS; cancellation, task-locals, and the executor preference stay the caller's, and nothing
+  is allocated. It's permanent for the task and never lowers one; `basePriority` keeps the old value, so test
+  `currentPriority`. A tool's main task can simply start its work in `Task(priority: .userInitiated)`.
+- **A task's thread QoS doesn't follow escalation by a waiter**: a `.utility` task awaited by a `.medium` one reports
+  `currentPriority` medium, but `qos_class_self()` stays utility (the class requested, not the override).
+- **A waiter can't lift a Dispatch queue through a continuation**: work on a serial `.utility` queue that a
+  user-initiated task awaits runs at thread priority 20. `queue.async(qos: waitersQoS, flags: .enforceQoS) {}` behind
+  it raises the queue, the running block included (20 → 31; the class still reads utility). Disk's `Removal.wait()`
+  does this.
+- **`ps -M` priorities lie about pools**: parked workqueue threads (in `__workq_kernreturn`) keep the priority of
+  their last work. `sample`'s per-thread queue names (`com.apple.root.user-initiated-qos.cooperative`) say what ran
+  where.
+- **Raising the priority was worth ~0.3 s of the tool's ~1.6 s gap on the `.aea`**; most of the rest was the
+  comparison: the app's saved "don't quarantine" choice took 1.2–1.5 s off its 167 K items, against the tool's
+  defaults. A measurement of an app reads its saved preferences: `mise run bench` now pins every Settings choice in the
+  argument domain. With both at their defaults the tool still takes ~0.7 s (6%) longer on both Xcode archives, for the
+  same CPU time; not the launch context (the tool launched as an app by LaunchServices measured the same) and not its
+  exit (15 ms).
+- **SwiftPM didn't recompile a client after a body-only change** to an `@export(implementation)` function in another
+  module: the tests ran the old inlined body (an old version passing, a fixed one failing). Touch the clients' files
+  after changing an inlinable body, before believing a test or a measurement.

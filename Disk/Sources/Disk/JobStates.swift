@@ -72,9 +72,14 @@ package final class JobStates: @unchecked Sendable {
     }
 
     private let waiters: Mutex<Waiters>
+    /// Tests' observer of a wait that suspends (``ExtractionSettings/onJobWait``).
+    private let onWait: (@Sendable (Int) -> Void)?
 
-    /// - Parameter waiters: Tasks expected to wait at once (the writers and the planner), reserved for.
-    package init(waiters: Int) {
+    /// - Parameters:
+    ///   - waiters: Tasks expected to wait at once (the writers and the planner), reserved for.
+    ///   - onWait: Called with the job's sequence number once a waiter is registered, under the waiters' lock.
+    package init(waiters: Int, onWait: (@Sendable (Int) -> Void)? = nil) {
+        self.onWait = onWait
         // Unsafe: a zeroed allocation of the directory, bound to its pointer type. Safe: `calloc`'s memory (zero bytes
         // are `nil` pointers), `chunkCount` slots of a pointer each, owned by this object and freed in `deinit`.
         let raw = unsafe calloc(Self.chunkCount, MemoryLayout<UnsafeMutablePointer<Atomic<UInt8>>?>.stride)!
@@ -198,6 +203,7 @@ package final class JobStates: @unchecked Sendable {
             }
             if old & ~Self.waited == State.started.rawValue, take(sequence) { return .taken }
             waiters.queue.append(Waiter(sequence: sequence, continuation: continuation.take()!))
+            onWait?(sequence)
             return nil
         }
         switch end {

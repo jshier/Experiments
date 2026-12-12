@@ -1,6 +1,7 @@
 import BytesAsync
 import BytesCompressionAsync
 import BytesTestSupport
+import DiskTesting
 import Foundation
 import NativeAEA
 import Synchronization

@@ -26,7 +26,7 @@ final class DecompressorFixture {
             streams.append((.deflate(format), Array(encoded.prefix(count))))
         }
         streams.append((.xz(sizeHint: original.count), LZMAFixtures.compress(original, preset: 6)))
-        streams.append((.lzma(try! LZMAProperties(byte: 0x5D, dictionarySize: 1 << 23), maximumSize: original.count), lzma1Encode(original)))
+        streams.append((.lzma(try! LZMAProperties(byte: 0x5D, dictionarySize: 1 << 23), uncompressedSize: original.count, endsWithMarker: true), lzma1Encode(original)))
         var lzfse = LZFSEEncoder()
         var lzvn = LZVNEncoder()
         var lzbitmap = LZBitmapEncoder()
@@ -163,7 +163,7 @@ final class SmallStreamsFixture {
     }
 
     func format(xz: Bool, size: Int) -> DecompressionFormat {
-        xz ? .xz(sizeHint: size) : .lzma(properties, maximumSize: size)
+        xz ? .xz(sizeHint: size) : .lzma(properties, uncompressedSize: size, endsWithMarker: true)
     }
 
     /// Every stream decoded whole into its place in ``output``: the bytes decoded.

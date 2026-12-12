@@ -47,6 +47,7 @@ check "  still reports every section" "$(status "$out" generators aea)" ok
 check "  xcode row" "$(status "$out" swift xcode)" error
 check "  swiftc row" "$(status "$out" swift swiftc)" error
 check "  objdump row" "$(status "$out" xcode objdump)" error
+check "  xctrace-show row: a note (the views need Xcode 27.3)" "$(status "$out" xcode xctrace-show)" note
 
 check "bad usage: exit 2" "$("$repo/Tools/doctor" --bogus > /dev/null 2>&1; echo $?)" 2
 

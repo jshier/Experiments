@@ -1,5 +1,6 @@
 import Bytes
 import Disk
+import DiskTesting
 import Testing
 
 @Suite(.diskLifetimes) struct PathTests {

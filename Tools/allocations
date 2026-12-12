@@ -3,10 +3,14 @@
 # xctrace, summarized by size class and by responsible call site. For when an allocation-count benchmark or
 # threshold (mallocCountTotal) says something allocates and you need to know what.
 #
-# usage: Tools/allocations [--top N] [--timeout SECONDS] [--keep FILE.trace] -- PROGRAM [ARGS...]
+# usage: Tools/allocations [--top N] [--timeout SECONDS] [--keep FILE.trace] [--live-only] -- PROGRAM [ARGS...]
 #        Tools/allocations --history [--top N] [--timeout SECONDS] [--keep FILE.txt] -- PROGRAM [ARGS...]
 #
 #   --top N        rows per table (default 15)
+#   --live-only    record only allocations still live at the end (Allocations' "discard events for freed memory",
+#                  xctrace 27.3's recording options): every count is then a live count (allocations = live, no
+#                  transient ones), and the recording is far smaller and quicker to save (1 M transient mallocs:
+#                  14 MB, not 124 MB). For growth and leaks in long runs; the callers table is the same
 #   --timeout S    PROGRAM's time limit (default 120): xctrace stops it there (or LLDB is stopped, with --history),
 #                  and the tool fails
 #   --keep PATH    keep the recording (a new path ending in .trace, or an earlier recording, which is replaced) or,
@@ -42,13 +46,14 @@ source "$(dirname "$0")/lib/common.sh" || exit 2
 have yq || die "needs yq: brew install yq"
 have jq || die "needs jq: brew install jq"
 
-top=15 timeout=120 keep='' history=0
+top=15 timeout=120 keep='' history=0 live_only=''
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --top) need_value "$@"; need_number "$1" "$2"; top="$2"; shift ;;
         --timeout) need_value "$@"; need_number "$1" "$2"; timeout="$2"; shift ;;
         --keep) need_value "$@"; keep="$2"; shift ;;
         --history) history=1 ;;
+        --live-only) live_only=1 ;;
         -h|--help) usage ;;
         --) shift; break ;;
         *) die "unknown option $1" ;;
@@ -58,6 +63,7 @@ done
 need_xcode_tools # once here, not in every `| demangle` subshell, and before anything is recorded
 [[ $# -ge 1 ]] || usage 2
 (( top > 0 )) || die "--top needs at least 1"
+[[ -z "$live_only" || $history == 0 ]] || die "--live-only is for the Instruments recording, not --history"
 
 # --keep: a path ending in .trace that doesn't exist, or an earlier recording (a .trace directory with Instruments'
 # form.template), which is replaced. Anything else is refused, never removed.
@@ -142,12 +148,35 @@ fi
 [[ -z "$keep" ]] || check_keep "$keep"
 trace="${keep:-$SCRATCH/run.trace}"
 [[ ! -d "$trace" ]] || rm -rf "$trace"
-note "recording $(basename "$program") with Allocations…"
+# xctrace reads --template NAME as a path first: from a directory holding an entry of that name (Tools/ itself, whose
+# `allocations` matches case-insensitively) it fails with "Incompatible Template Error". The template's own file then.
+template=Allocations
+if [[ -e "$template" ]]; then
+    template="$(xcode-select -p)/../Applications/Instruments.app/Contents/Resources/templates/Allocations.tracetemplate"
+    [[ -f "$template" ]] ||
+        die "xctrace would read --template Allocations as ./Allocations in this directory ($PWD): run from another one"
+fi
+options=()
+if [[ -n "$live_only" ]]; then
+    # The template's own options with one changed: xctrace 27.3 takes recording options for Allocations.
+    with_timeout 60 xctrace record --template "$template" --show-recording-options > "$SCRATCH/template.json" 2> /dev/null ||
+        die "xctrace couldn't list the Allocations template's options (--live-only needs Xcode 27.3 or later)"
+    jq -e '.Allocations | has("discardEventsForFreedMemory")' "$SCRATCH/template.json" > /dev/null 2>&1 ||
+        die "this xctrace's Allocations has no discardEventsForFreedMemory option (--live-only needs Xcode 27.3 or later)"
+    jq '.Allocations.discardEventsForFreedMemory = true' "$SCRATCH/template.json" > "$SCRATCH/options.json"
+    options=(--recording-options "$SCRATCH/options.json")
+fi
+note "recording $(basename "$program") with Allocations${live_only:+ (live allocations only)}…"
 status=0
-with_timeout $((timeout + 60)) xctrace record --template Allocations --output "$trace" --time-limit "${timeout}s" \
-    --launch -- "$program" "$@" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
+with_timeout $((timeout + 60)) xctrace record --template "$template" ${options[@]+"${options[@]}"} --output "$trace" \
+    --time-limit "${timeout}s" --launch -- "$program" "$@" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
 if [[ $status == 124 ]]; then
     fail "xctrace didn't finish within $((timeout + 60)) s and was stopped: it may be waiting on a prompt: $AUTH_HINT"
+fi
+# Instruments attaches after the launch, by injecting a library: a program that ends within a few milliseconds is gone
+# first ("Failed to execute loader thread … likely exited"), which isn't a prompt.
+if grep -q "Failed to attach" "$SCRATCH/record.log" && grep -q "likely exited" "$SCRATCH/record.log"; then
+    fail "$(basename "$program") ended before Instruments could attach (xctrace attaches after the launch): give it more work"
 fi
 grep -q "Failed to attach" "$SCRATCH/record.log" && fail "xctrace couldn't attach: $(grep -m1 Error "$SCRATCH/record.log"); $AUTH_HINT"
 grep -q 'Reached specified time limit' "$SCRATCH/record.log" &&
@@ -186,3 +215,12 @@ jq -r --argjson top "$top" '[.["trace-query-result"].node.row // [] | if type ==
     | group_by(.caller) | map({caller: .[0].caller, library: .[0].library, count: length, bytes: (map(.size) | add)})
     | sort_by(-.count) | .[0:$top][]
     | [.count, .bytes, .caller, .library] | @tsv' "$SCRATCH/list.json" | demangle
+# xctrace 27.3 now and then saves an Allocations recording without symbolicating it (3 of 13 runs of a program making
+# 100,000 allocations): every caller is then an address, the system libraries' too, and `xctrace symbolicate` can't
+# repair it ("No dSYMs were found or relevant"). Said on stderr, so addresses aren't read as a finding.
+named="$(jq -r '[.["trace-query-result"].node.row // [] | if type == "array" then .[] else . end
+    | .["+@responsible-caller"] // "" | select(. != "" and (startswith("<") | not))]
+    | [(map(select(test("^0x[0-9a-f]+$") | not)) | length), length] | @tsv' "$SCRATCH/list.json" 2> /dev/null || true)"
+if [[ "$named" =~ ^0$'\t'[1-9] ]]; then
+    note "xctrace left this recording unsymbolicated (it does now and then): the callers are addresses; run it again"
+fi

@@ -154,10 +154,3 @@ extension TreeParts {
     /// compression's `UF_COMPRESSED` among them).
     static let entries: TreeParts = [.contents, .flags]
 }
-
-extension Trait where Self == LifetimeChecks {
-    /// Every test: nothing left open under its temporary directories, and no Disk descriptor closed at deinit.
-    static var diskLifetimes: Self {
-        .lifetimeChecked(audit: "descriptors closed at deinit") { try await DiskLifetimes.dropped(during: $0) }
-    }
-}

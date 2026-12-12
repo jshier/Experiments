@@ -1,8 +1,8 @@
 #!/bin/bash
 # Tools/syscalls (Instruments' System Trace; no sudo, no attach prompt): a program with a known number of calls is
 # counted exactly (a call every thread makes, a rarely used call that always fails), per thread and by caller;
-# --call filters, --keep keeps the recording and --input reads it back, bad options exit 2, an interrupted tool
-# leaves no xctrace or program behind. About 40 s (two short recordings).
+# --call filters, --keep keeps the recording and --input reads it back, --summary counts the same, bad options exit 2,
+# an interrupted tool leaves no xctrace or program behind. About 40 s (two short recordings).
 set -u
 tool="$(cd "$(dirname "$0")/.." && pwd)/syscalls"
 work="$(mktemp -d "${TMPDIR:-/tmp}/check-syscalls.XXXXXX")"
@@ -55,6 +55,22 @@ check "--input and --call: header, one row, the total" "$(echo "$again" | grep -
 check "--input's count" "$(echo "$again" | sed -n 2p | cut -f1,2)" "$(printf 'rmdir\t7')"
 "$tool" --call '^no_such_call$' --input "$work/kept/syscalls.trace" > /dev/null 2>&1
 check "--call matching nothing exits 1" "$?" 1
+
+# --summary (xctrace show's per-syscall summary) counts what the export counts, with min ≤ avg ≤ max.
+out="$("$tool" --summary --threads --input "$work/kept/syscalls.trace" 2> "$work/err")"
+rc=$?
+[[ $rc == 0 ]] || { echo "the tool's stderr:"; cat "$work/err"; }
+check "--summary: exit status" "$rc" 0
+check "--summary: 6000 writes" "$(col syscalls write 2)" 6000
+check "--summary: 7 rmdirs" "$(col syscalls rmdir 2)" 7
+check "--summary: min ≤ avg ≤ max" "$(col syscalls write 4-6 | perl -F'\t' -lane 'print $F[0] <= $F[1] && $F[1] <= $F[2] ? "yes" : "no"')" yes
+check "--summary: two threads wrote 3000 each" "$(echo "$out" | sed -n '/^== threads/,$p' | grep -E $'\twrite\t3000\t' | grep -c .)" 2
+check "--summary: the same total as the export" "$(col syscalls total 2)" \
+    "$("$tool" --input "$work/kept/syscalls.trace" 2> /dev/null | grep '^total'$'\t' | cut -f2)"
+"$tool" --summary --callers 1 --input "$work/kept/syscalls.trace" > /dev/null 2>&1
+check "--summary with --callers: exit 2" "$?" 2
+"$tool" --summary --call '^no_such_call$' --input "$work/kept/syscalls.trace" > /dev/null 2>&1
+check "--summary, --call matching nothing: exit 1" "$?" 1
 
 for bad in "--callers x" "--call (" "--time-limit 0" "--duration 5s" "--all-processes"; do
     # shellcheck disable=SC2086 # Split on purpose.

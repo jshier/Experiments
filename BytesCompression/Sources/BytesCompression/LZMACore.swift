@@ -582,8 +582,12 @@ enum LZMALoop {
             let destination = unsafe dictionary + position
             if careful {
                 guard length <= limit &- position else { throw overrun }
-                for index in 0..<length {
+                // A `while`, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per
+                // byte (`LESSONS.md`, "Debug test time is `for … in` over ranges").
+                var index = 0
+                while index < length {
                     unsafe destination[index] = destination[index &- rep0]
+                    index &+= 1
                 }
             } else if rep0 >= 16 {
                 unsafe ZstdCopy.wild16(UnsafeMutableRawPointer(destination), UnsafeRawPointer(destination - rep0), length)

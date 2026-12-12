@@ -35,8 +35,11 @@ public struct SplitMix64: RandomNumberGenerator, Sendable {
     public mutating func bytes(_ count: Int) -> [UInt8] {
         var bytes: [UInt8] = []
         bytes.reserveCapacity(count)
-        for _ in 0..<count {
+        // A `while`, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per byte.
+        var remaining = count
+        while remaining > 0 {
             bytes.append(UInt8(truncatingIfNeeded: next()))
+            remaining &-= 1
         }
         return bytes
     }

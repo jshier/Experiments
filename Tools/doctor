@@ -104,6 +104,13 @@ if [[ "${templates:-0}" -gt 0 ]]; then
 else
     row xcode xctrace-templates error "xctrace lists no Instruments templates (a stub xctrace, or Command Line Tools selected): select Xcode"
 fi
+# xctrace 27.3's show, toc, and triage: what profile's views, tasks --forest, and syscalls --summary read with.
+xctrace_version="$(xctrace version 2> /dev/null || true)"
+if xctrace help show > /dev/null 2>&1 && xctrace help triage > /dev/null 2>&1; then
+    row xcode xctrace-show ok "${xctrace_version:-xctrace}: show, toc, triage (profile --top-functions/--calltree/--source/--hangs, tasks --forest, syscalls --summary)"
+else
+    row xcode xctrace-show note "${xctrace_version:-no xctrace} has no show or triage (Xcode 27.3 or later): profile's views, tasks --forest, and syscalls --summary exit 2; the rest works"
+fi
 
 # What Tools/test-data's generators run
 required generators lz4 lz4 "brew install lz4 — swift-help-lz4"

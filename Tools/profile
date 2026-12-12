@@ -3,21 +3,43 @@
 # recorded with xctrace and symbolicated from dSYMs, so code inlined into a hot loop is attributed to the
 # function it came from (e.g. a C helper or `@inline(__always)` Swift function), not just its caller.
 #
-# usage: Tools/profile [--top N] [--high-frequency] [--keep FILE.trace] [--time-limit T] [--timeout S] -- PROGRAM [ARGS...]
-#        Tools/profile [--top N] [--keep FILE.trace] --trace FILE.trace --dsym BINARY_OR_DSYM
+# usage: Tools/profile [--top N] [--high-frequency] [--keep FILE.trace] [--time-limit T] [--timeout S]
+#                      [--top-functions] [--calltree PCT] [--source REGEX [--source-mode MODE]]
+#                      [--hangs [--hang-threshold MS]] -- PROGRAM [ARGS...]
+#        Tools/profile [--top N] [--keep FILE.trace] [those views] --trace FILE.trace --dsym BINARY_OR_DSYM
 #
-#   --top N            functions per thread (default 12)
+#   --top N            functions per thread (default 12); with --hangs, how many hangs triage reports
 #   --high-frequency   sample at a higher rate (Time Profiler's high-frequency option)
-#   --keep FILE.trace  keep the symbolicated recording (open in Instruments for call trees and source): a new path
-#                      ending in .trace, or an earlier recording (replaced)
+#   --keep FILE.trace  keep the symbolicated recording (for `xctrace show`, or Instruments): a new path ending in
+#                      .trace, or an earlier recording (replaced)
 #   --time-limit T     stop recording after T (xctrace's units: 500ms, 5s, 2m; plain numbers are seconds) and
 #                      report what was sampled; PROGRAM is ended
 #   --timeout S        without --time-limit, a run longer than S seconds (default 300) is stopped and the tool fails
 #   --dsym             for --trace: the binary (a dSYM is made with dsymutil) or an existing .dSYM
 #
+# Views from `xctrace show` (Xcode 27.3 or later), each a section after the default table:
+#   --top-functions    per thread, the --top N functions by total time (self plus callees, wherever they appear in
+#                      the stack: `== top functions`, thread, total ms, share of the thread, self ms, function)
+#   --calltree PCT     the call tree, branches under PCT percent of the whole pruned (`== calltree`, total ms,
+#                      share, self ms, function indented two spaces per level under process and thread)
+#   --source REGEX     cost-annotated source of each function whose name matches (jq's regex, case-sensitive) and
+#                      that has self time, heaviest first, at most --top N (`== source NAME`, then xctrace's
+#                      annotation: line, weight, share, source). Functions are the real ones, inlined code counted
+#                      in the function it was inlined into (its samples land on the call's line in source mode)
+#   --source-mode M    source (default), disassembly (per instruction: the hot loop's cost by instruction), or
+#                      interleave (source lines with their instructions)
+#   --hangs            the main thread's hangs (an app's run loop unresponsive past the threshold; AppKit/UIKit
+#                      apps only: a command-line program never has one): `== hangs` (start ms, duration ms, type,
+#                      thread), then `== triage`, xctrace triage's report of the --top N longest (main thread's
+#                      CPU use and call tree during each)
+#   --hang-threshold MS  report unresponsiveness from MS milliseconds (Instruments' default 250); recording only
+#
 # Output, per thread, busiest first, tab-separated: thread, samples, share of the thread, function. Samples
-# are the leaf (self) frame of each 1 ms sample. Needs debug info (SwiftPM release builds have it: -g); the
-# dSYM is made from PROGRAM with dsymutil, because xctrace won't symbolicate a SwiftPM binary without one. A recording
+# are the leaf (self) frame of each 1 ms sample. With any view above, this table is under `== self samples`.
+# Needs debug info (SwiftPM release builds have it: -g); the
+# dSYM is made from PROGRAM with dsymutil and the recording symbolicated with it. (Since xctrace 27.3 a recording
+# already names PROGRAM's functions, inlined ones included, from the debug info in its object files while they're
+# still in .build; the dSYM covers a binary whose objects are gone, for about 1.5 s.) A recording
 # with no samples exits 2 ("no samples"). One the dSYM names nothing in (every sample outside PROGRAM's own code, or a
 # --dsym that isn't the recorded program's) is shown, and kept, unsymbolicated, with a note saying so.
 #
@@ -31,10 +53,17 @@ have yq || die "needs yq: brew install yq"
 have jq || die "needs jq: brew install jq"
 
 top=12 high='' keep='' trace='' dsym='' limit='' timeout=300
+top_functions='' calltree='' source_re='' source_mode='' hangs='' hang_threshold=''
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --top) need_value "$@"; need_number "$1" "$2"; top="$2"; shift ;;
         --high-frequency) high=1 ;;
+        --top-functions) top_functions=1 ;;
+        --calltree) need_value "$@"; need_decimal "$1" "$2"; calltree="$2"; shift ;;
+        --source) need_value "$@"; source_re="$2"; shift ;;
+        --source-mode) need_value "$@"; source_mode="$2"; shift ;;
+        --hangs) hangs=1 ;;
+        --hang-threshold) need_value "$@"; need_number "$1" "$2"; hang_threshold="$2"; shift ;;
         --keep) need_value "$@"; keep="$2"; shift ;;
         --trace) need_value "$@"; trace="$2"; shift ;;
         --dsym) need_value "$@"; dsym="$2"; shift ;;
@@ -47,6 +76,23 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 need_xcode_tools # once here, not in every `| demangle` subshell, and before anything is recorded
+case "$source_mode" in
+    '') source_mode=source ;;
+    source|disassembly|interleave) [[ -n "$source_re" ]] || die "--source-mode goes with --source" ;;
+    *) die "--source-mode takes source, disassembly, or interleave, not '$source_mode'" ;;
+esac
+if [[ -n "$source_re" ]]; then
+    # A bad regex is bad usage, not a jq error after the recording.
+    jq -n --arg re "$source_re" '"" | test($re)' > /dev/null 2>&1 || die "--source '$source_re' isn't a valid regular expression (jq's)"
+fi
+if [[ -n "$calltree" ]]; then
+    perl -e 'exit !($ARGV[0] <= 100)' "$calltree" || die "--calltree takes a percentage from 0 to 100, not '$calltree'"
+fi
+[[ -z "$hang_threshold" || -n "$hangs" ]] || die "--hang-threshold goes with --hangs"
+[[ -z "$hang_threshold" || -z "$trace" ]] || die "--hang-threshold is a recording option: --trace's recording has its own"
+[[ -z "$hang_threshold" ]] || (( hang_threshold > 0 )) || die "--hang-threshold needs at least 1 ms"
+views="$top_functions$calltree$source_re$hangs"
+[[ -z "$views" ]] || need_xctrace_show
 
 # xctrace's --time-limit in whole seconds (rounded up), for the backstop; dies on anything else: no leading zeros
 # (bash would read 08 as octal), and at most 10,000,000 s, so the arithmetic can't wrap.
@@ -100,7 +146,9 @@ if [[ -z "$trace" ]]; then
     trace="$SCRATCH/run.trace"
     with_timeout 60 xctrace record --template 'Time Profiler' --show-recording-options > "$SCRATCH/template.json" 2>/dev/null ||
         die "xctrace couldn't list the Time Profiler template's options"
-    jq --argjson h "$([[ -n "$high" ]] && echo true || echo false)" '.["Time Profiler"].highFrequencySampling = $h' \
+    jq --argjson h "$([[ -n "$high" ]] && echo true || echo false)" --arg hang "$hang_threshold" \
+        '.["Time Profiler"].highFrequencySampling = $h
+         | if $hang != "" then .Hangs.hangsThreshold = ($hang | tonumber) else . end' \
         "$SCRATCH/template.json" > "$SCRATCH/options.json"
     note "recording $(basename "$program") with Time Profiler…"
     status=0
@@ -108,6 +156,7 @@ if [[ -z "$trace" ]]; then
         --output "$trace" --time-limit "$recording_limit" --launch -- "$program" "$@" \
         > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
     [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"
+    kperf_busy "$SCRATCH/record.log"
     [[ -d "$trace" ]] || { tail -5 "$SCRATCH/record.log" >&2; die "xctrace record failed ($AUTH_HINT)"; }
     if [[ -z "$limit" ]] && grep -q 'Reached specified time limit' "$SCRATCH/record.log"; then
         fail "$(basename "$program") didn't finish in ${timeout} s (--timeout) and was stopped"
@@ -134,6 +183,7 @@ if [[ "$dsym" != *.dSYM ]]; then
 fi
 symbolicated="${keep:-$SCRATCH/symbolicated.trace}"
 [[ ! -d "$symbolicated" ]] || rm -rf "$symbolicated"
+shown="$symbolicated" # the recording the views read
 if xctrace symbolicate --input "$trace" --dsym "$dsym" --output "$symbolicated" > "$SCRATCH/symbolicate.log" 2>&1; then
     # Exported to files, not through a pipeline: under `set -e` a failing export would end the tool with 1 and no word.
     if ! xctrace export --input "$symbolicated" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]' \
@@ -147,9 +197,11 @@ elif grep -q 'No dSYMs were found or relevant' "$SCRATCH/symbolicate.log"; then
     # recording is shown (and kept) unsymbolicated.
     note "the dSYM names none of the samples: either they're all outside $subject's own code, or the dSYM doesn't match the recorded program (showing them unsymbolicated)"
     cp "$SCRATCH/raw.xml" "$SCRATCH/profile.xml"
+    shown="$trace"
     if [[ -n "$keep" ]]; then
         [[ ! -d "$keep" ]] || rm -rf "$keep"
         cp -R "$trace" "$keep" || die "couldn't copy the recording to $keep"
+        shown="$keep"
     fi
 else
     tail -3 "$SCRATCH/symbolicate.log" >&2
@@ -158,6 +210,7 @@ fi
 yq -p xml -o json '.' "$SCRATCH/profile.xml" > "$SCRATCH/profile.json" || die "couldn't read the exported time profile"
 rows="$(jq '[.["trace-query-result"].node.row // [] | if type == "array" then .[] else . end] | length' "$SCRATCH/profile.json" 2> /dev/null || echo 0)"
 [[ "$rows" != 0 ]] || die "no samples in $trace$(ended)"
+[[ -z "$views" ]] || echo "== self samples (thread, samples, share, function)"
 jq -r --argjson top "$top" '
     ([.. | objects | select(has("+@id"))] | map({key: .["+@id"], value: .}) | from_entries) as $ids
     | def r: if type == "object" and has("+@ref") then $ids[.["+@ref"]] else . end;
@@ -168,3 +221,91 @@ jq -r --argjson top "$top" '
     | sort_by(-.total) | .[]
     | .thread as $t | .total as $total | .frames[0:$top][]
     | [$t, .n, ((.n / $total * 1000 | round / 10 | tostring) + "%"), .frame] | @tsv' "$SCRATCH/profile.json" | demangle
+[[ -n "$views" ]] || exit 0
+
+# The views, from `xctrace show` on the recording the table came from. `show ARGS…` writes its output to
+# $SCRATCH/show.out (files, not a pipeline: under `set -e` a failure would end the tool with 1 and no word) and stops
+# the tool with xctrace's own message when it fails; `try_show` returns the failure instead.
+try_show() { xctrace show "$shown" "$@" > "$SCRATCH/show.out" 2> "$SCRATCH/show.err"; }
+show() {
+    try_show "$@" && return 0
+    tail -3 "$SCRATCH/show.err" >&2
+    die "xctrace show couldn't read the recording ($shown)"
+}
+# Weights are nanoseconds; ms to a tenth, shares to a tenth of a percent.
+jq_defs='def ms: (. // 0) / 1e5 | round / 10; def pct($of): if $of > 0 then ((. // 0) / $of * 1000 | round / 10 | tostring) + "%" else "-" end;'
+status=0
+profile=(--track 'Time Profiler' --calltree Profile)
+
+if [[ -n "$top_functions" ]]; then
+    show "${profile[@]}" --top-functions --format json
+    echo "== top functions (thread, total ms, share of the thread, self ms, function)"
+    # Process and thread nodes have no id; each function's parent is its thread.
+    jq -r --argjson top "$top" "$jq_defs"'
+        .nodes as $n
+        | [$n[] | select(.id != null)] | group_by(.parentIndex)
+        | map({thread: $n[.[0].parentIndex], functions: sort_by(-.columns.Weight.value)})
+        | sort_by(-.thread.columns.Weight.value) | .[]
+        | .thread as $t | .functions[0:$top][]
+        | [$t.name, (.columns.Weight.value | ms), (.columns.Weight.value | pct($t.columns.Weight.value)),
+           (.columns["Self Weight"].value | ms), .name] | @tsv' "$SCRATCH/show.out"
+fi
+
+if [[ -n "$calltree" ]]; then
+    show "${profile[@]}" --function "minimum-threshold:Weight=${calltree}%" --format json
+    echo "== calltree (total ms, share, self ms, function; branches under ${calltree}% pruned)"
+    # Nodes come in depth-first order, each naming its parent's index: depth from the parent's.
+    jq -r "$jq_defs"'
+        .nodes as $n
+        | ([$n[] | select(.parentIndex == null) | .columns.Weight.value // 0] | add // 0) as $whole
+        | reduce range(0; $n | length) as $i ([]; . + [if $n[$i].parentIndex == null then 0 else .[$n[$i].parentIndex] + 1 end])
+        | . as $depth
+        | range(0; $n | length) as $i | $n[$i]
+        | [(.columns.Weight.value | ms), (.columns.Weight.value | pct($whole)), (.columns["Self Weight"].value | ms),
+           ([range(0; $depth[$i])] | map("  ") | join("")) + .name] | @tsv' "$SCRATCH/show.out"
+fi
+
+if [[ -n "$source_re" ]]; then
+    # The inverted tree with threads merged and inlined frames hidden: its roots are the functions with self time,
+    # each holding all of its samples (a node of the ordinary tree holds one call path's), and an inlined function's
+    # samples are its caller's (an [inlined] node's annotation puts them all on the function's first instruction).
+    real=(--function no-separate-by-thread --function hide-inlined --function invert-calltree)
+    show "${profile[@]}" "${real[@]}" --format json
+    jq -r --arg re "$source_re" --argjson top "$top" '
+        .nodes as $n
+        | [$n[] | select(.id != null and .parentIndex != null and $n[.parentIndex].parentIndex == null and (.name | test($re)))]
+        | sort_by(-.columns.Weight.value) | .[0:$top][] | [.id, .name] | @tsv' "$SCRATCH/show.out" > "$SCRATCH/sources"
+    if [[ ! -s "$SCRATCH/sources" ]]; then
+        note "--source: no function with self time matches '$source_re'"
+        status=1
+    fi
+    while IFS=$'\t' read -r id name; do
+        echo "== source $name"
+        if try_show "${profile[@]}" "${real[@]}" --source "$id" --source-mode "$source_mode"; then
+            cat "$SCRATCH/show.out"
+        else
+            note "no $source_mode view of $name: $(head -1 "$SCRATCH/show.err")$([[ $source_mode == source ]] && echo ' (try --source-mode disassembly)')"
+            status=1
+        fi
+    done < "$SCRATCH/sources"
+fi
+
+if [[ -n "$hangs" ]]; then
+    try_show --track Hangs --list Hangs --format json ||
+        die "the recording has no Hangs track (Tools/profile's recordings have one; xctrace: $(head -1 "$SCRATCH/show.err"))"
+    echo "== hangs (start ms, duration ms, type, thread)"
+    jq -r "$jq_defs"'.rows // [] | sort_by(.columns.Start.value) | .[]
+        | [(.columns.Start.value | ms), (.columns.Duration.value | ms), .columns["Hang Type"].formatted,
+           .columns.Thread.formatted] | @tsv' "$SCRATCH/show.out"
+    if [[ "$(jq '.rows // [] | length' "$SCRATCH/show.out")" == 0 ]]; then
+        note "no hangs: Hangs watches an app's main run loop (AppKit or UIKit); a command-line program has none"
+    else
+        echo "== triage"
+        xctrace triage "$shown" --style hangs --limit "$top" > "$SCRATCH/triage.out" 2> "$SCRATCH/triage.err" ||
+            { tail -3 "$SCRATCH/triage.err" >&2; die "xctrace triage failed on $shown"; }
+        cat "$SCRATCH/triage.out"
+        [[ "$shown" != "$SCRATCH"/* ]] ||
+            note "the triage report's \`xctrace show\` commands name a recording deleted on exit: --keep FILE.trace keeps it"
+    fi
+fi
+exit "$status"

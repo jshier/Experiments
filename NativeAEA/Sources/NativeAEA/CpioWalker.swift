@@ -193,8 +193,11 @@ enum CpioWalker {
         var heldOrder: [UInt64] = []
         var current: UInt64? // The cluster of the file whose data is being read, if it's hard-linked.
         // An AppleDouble entry being read (`._NAME`: `ditto` writes them after `NAME`, Archive Utility merges them): its
-        // bytes, and the path of the entry it belongs to. Never a file of its own.
-        var appleDouble: (target: [UInt8], bytes: [UInt8])?
+        // bytes, and the path of the entry it belongs to. Never a file of its own. Both buffers are reused from entry to
+        // entry (`target` is written by every `._NAME` header's check, read only while `gatheringAppleDouble`).
+        var gatheringAppleDouble = false
+        var target: [UInt8] = []
+        var appleDoubleBytes: [UInt8] = []
         let appleDoubleLimit = min(sink.maximumMetadataByteCount, TarWalker.maximumGathered)
         while let chunk = try await source.nextBlock() {
             let buffer = chunk.buffer.index, segment = chunk.index
@@ -277,7 +280,6 @@ enum CpioWalker {
                     let bodyStart = headerStart + count
                     // (`ditto` gives them its files' link counts: hard-linked or not, they're attachments. One that
                     // isn't AppleDouble, by its magic, is the file it is.)
-                    var target: [UInt8] = []
                     if policy == .archive, type == .regularFile, header.fileSize >= 4, header.fileSize <= appleDoubleLimit,
                        let path = entry.path, TarWalker.appleDoubleTarget(headerBytes.extracting(path.offset..<(path.offset + path.count)), into: &target) {
                         let following = pool.bytes(buffer, at: bodyStart - start, count: min(end - bodyStart, 4))
@@ -289,10 +291,11 @@ enum CpioWalker {
                         if AppleDouble.hasMagic(following) {
                             position = bodyStart
                             padded = header.isNewc
-                            var bytes: [UInt8] = []
-                            // Reserved up to a point: the bytes must come before more is.
-                            bytes.reserveCapacity(min(header.fileSize, TarWalker.gatherReservation))
-                            appleDouble = (target, bytes)
+                            // Reserved up to a point: the bytes must come before more is. (A buffer grown past that
+                            // for a large one isn't kept.)
+                            appleDoubleBytes.removeAll(keepingCapacity: appleDoubleBytes.capacity <= TarWalker.gatherReservation)
+                            appleDoubleBytes.reserveCapacity(min(header.fileSize, TarWalker.gatherReservation))
+                            gatheringAppleDouble = true
                             inHeader = false
                             dataStart = position
                             dataEnd = position + header.fileSize
@@ -325,8 +328,8 @@ enum CpioWalker {
                 let stop = min(dataEnd, end)
                 if position < stop {
                     let bytes = pool.bytes(buffer, at: position - start, count: stop - position)
-                    if appleDouble != nil {
-                        appleDouble!.bytes.append(copying: bytes)
+                    if gatheringAppleDouble {
+                        appleDoubleBytes.append(copying: bytes)
                     } else {
                         try await sink.data(bytes, offset: position - start, fileOffset: position - dataStart, buffer: buffer, segment: segment)
                     }
@@ -334,13 +337,13 @@ enum CpioWalker {
                 position = stop
                 guard position == dataEnd else { break }
                 inHeader = true
-                if let gathered = appleDouble {
+                if gatheringAppleDouble {
                     // Its attributes and ACL for the entry it belongs to, wherever that came (before, or after).
-                    appleDouble = nil
-                    if let parsed = AppleDouble(gathered.bytes.span.bytes, skippingQuarantine: true, keepsResourceFork: true), !parsed.isEmpty {
+                    gatheringAppleDouble = false
+                    if let parsed = AppleDouble(appleDoubleBytes.span.bytes, skippingQuarantine: true, keepsResourceFork: true), !parsed.isEmpty {
                         let attributes = parsed.attributes.bytes, accessControlList = parsed.accessControlList
                         try sink.attachments(
-                            attributes: attributes.span.bytes, accessControlList: accessControlList.span.bytes, toPath: gathered.target.span.bytes
+                            attributes: attributes.span.bytes, accessControlList: accessControlList.span.bytes, toPath: target.span.bytes
                         )
                     }
                     continue

@@ -317,7 +317,9 @@ struct LZWDecoder: ~Copyable {
     }
 }
 
-extension LZWDecoder {
+extension LZWDecoder: ByteTransform, ResettableByteTransform {
+    typealias Failure = BytesError
+
     /// Decodes as ``decompress(_:into:)`` does: at `.finish`, a header or first code cut short throws
     /// ``BytesError/insufficientData``; before it, the stream's possible end reads as ``TransformStatus/needsInput``.
     mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {

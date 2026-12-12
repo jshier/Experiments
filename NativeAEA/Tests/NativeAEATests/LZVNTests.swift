@@ -3,6 +3,7 @@
 import AppleArchive
 import BytesTestSupport
 import CryptoKit
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA

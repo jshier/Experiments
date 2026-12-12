@@ -3,6 +3,7 @@ import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import Native7z
 import System
@@ -32,7 +33,21 @@ struct Native7zBulkTests {
         let digest = hash.finalize()
         let hex = (0..<32).map { String(format: "%02x", digest[$0]) }.joined()
         #expect(hex == expected)
-        #expect(await archive.verify().isEmpty)
+        #expect(try await archive.verify().isEmpty)
+    }
+
+    /// LZMA and LZMA2 with a 512 MiB dictionary over 300 MiB of zeros: past BytesCompression's old 256 MiB default
+    /// limit, which failed them once the output passed 260 MiB (2026-12-10).
+    @Test(arguments: ["lzma-md512m", "lzma2-md512m"])
+    func extractsDictionariesOverTheOldLimit(name: String) async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        let archive = try Fixtures.archive(name)
+        #expect(try await archive.verify().isEmpty)
+        let (summary, root) = try await Fixtures.extract(archive, into: directory)
+        #expect(summary.failures.isEmpty)
+        let differences = try Fixtures.differences(Fixtures.items(of: root), Fixtures.manifest(name))
+        #expect(differences.isEmpty, "\(differences.prefix(10))")
     }
 
     @Test(arguments: ["many", "many-nonsolid"])
@@ -55,7 +70,7 @@ struct Native7zBulkTests {
         for writers in 1...ProcessInfo.processInfo.activeProcessorCount {
             for decoders in Set([1, 2, 3, writers]).sorted() {
                 var options = SevenZipExtractionOptions()
-                options.maxConcurrency = writers
+                options.disk.writers = writers
                 options.maxDecoders = decoders
                 options.decodingMemory = (2 << 20) * (2 + writers % 15)
                 let (summary, root) = try await Fixtures.extract(archive, into: directory, name: "out-\(writers)-\(decoders)", options: options)
@@ -95,7 +110,7 @@ struct Native7zBulkTests {
             let url = directory.path("damaged-\(step).7z")
             try Data(damaged).write(to: url)
             guard let opened = try? SevenZipArchive(path: FilePath(url.path(percentEncoded: false))) else { continue }
-            if await !(opened.verify()).isEmpty { failed += 1 }
+            if try await !(opened.verify()).isEmpty { failed += 1 }
         }
         // A flip inside a pack stream is caught (one in a stored LZMA2 chunk too: by the CRC).
         #expect(failed == 64, "\(name): \(failed) of 64 caught")

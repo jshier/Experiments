@@ -80,8 +80,13 @@ package struct XXHash64: Sendable {
     @inline(__always)
     static func rounds(_ lanes: inout (UInt64, UInt64, UInt64, UInt64), _ stripes: Span<InlineArray<32, UInt8>>) {
         var (v1, v2, v3, v4) = lanes
-        for index in stripes.indices {
+        // A `while`, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per stripe
+        // (`LESSONS.md`, "Debug test time is `for … in` over ranges").
+        let stripeCount = stripes.count
+        var index = 0
+        while index < stripeCount {
             let words = bitCast(stripes[index], to: SIMD4<UInt64>.self)
+            index &+= 1
             v1 = round(v1, UInt64(littleEndian: words[0]))
             v2 = round(v2, UInt64(littleEndian: words[1]))
             v3 = round(v3, UInt64(littleEndian: words[2]))

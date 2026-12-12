@@ -46,6 +46,22 @@ BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_aes_round(bytes_crypto_u8x16 state,
     return (bytes_crypto_u8x16)vaesmcq_u8(vaeseq_u8((uint8x16_t)state, (uint8x16_t)key));
 }
 
+/// `aesd`: AddRoundKey with `key`, then InvShiftRows and InvSubBytes.
+BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_aesd(bytes_crypto_u8x16 state, bytes_crypto_u8x16 key) {
+    return (bytes_crypto_u8x16)vaesdq_u8((uint8x16_t)state, (uint8x16_t)key);
+}
+
+/// `aesimc`: InvMixColumns (also the equivalent inverse cipher's middle round keys).
+BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_aesimc(bytes_crypto_u8x16 state) {
+    return (bytes_crypto_u8x16)vaesimcq_u8((uint8x16_t)state);
+}
+
+/// `aesd` then `aesimc`: one middle round of the equivalent inverse cipher but its key addition (which the next
+/// `aesd` does). Apple's cores fuse the pair.
+BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_aesd_round(bytes_crypto_u8x16 state, bytes_crypto_u8x16 key) {
+    return (bytes_crypto_u8x16)vaesimcq_u8(vaesdq_u8((uint8x16_t)state, (uint8x16_t)key));
+}
+
 // MARK: SHA-1
 
 /// `sha1c`: four rounds with the "choose" function.

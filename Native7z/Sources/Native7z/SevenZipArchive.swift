@@ -245,7 +245,24 @@ final class ArchiveStorage: Sendable {
         self.keys = keys
         self.headerEncrypted = headerEncrypted
         self.passwordVerified = Atomic(passwordVerified)
+        // The largest LZMA or LZMA2 output of a folder a writer decodes whole (up to `ExtractionLayout.decodedLimit`):
+        // larger folders are segmented, and a hint past them would give every writer's decoder a large window.
+        var hint = 0
+        for folder in database.folders where folder.unpackSize(in: database) <= ExtractionLayout.decodedLimit {
+            for position in 0..<folder.coders.count {
+                let method = database.coders[folder.coders.lowerBound + position].method
+                guard method == Coder.Method.lzma || method == Coder.Method.lzma2 else { continue }
+                hint = max(hint, database.unpackSizes[folder.unpackSizes.lowerBound + position])
+            }
+        }
+        // Capped: a coder inside a small folder can claim any output size (a hostile header's), and the window isn't
+        // charged to `decoderMemory`.
+        lzmaWindowHint = min(hint, ExtractionLayout.decodedLimit)
     }
+
+    /// The window LZMA and LZMA2 decoders start with (`Decompressor.minimumWindowSize`, capped by each stream's
+    /// dictionary): a decoder reused across folders allocates it once rather than growing it folder by folder.
+    let lzmaWindowHint: Int
 
     var isPasswordVerified: Bool { passwordVerified.load(ordering: .relaxed) }
 
@@ -257,15 +274,6 @@ final class ArchiveStorage: Sendable {
     /// password isn't verified. What `SevenZipError.named(_:encrypted:)` is given.
     func blamesPassword(_ encrypted: Bool) -> Bool {
         encrypted && !isPasswordVerified
-    }
-
-    /// The xz framing for LZMA2 with dictionary byte 0–40, made once.
-    private static let xzPrefixes: [[UInt8]] = (0...40).map { DecoderStream.xzPrefix(dictionaryByte: UInt8($0)) }
-
-    /// The framing for `dictionaryByte`, which `FolderDecoder.check` (run for every folder before it's decoded or
-    /// split into blocks) has found to be at most 40.
-    func xzPrefix(dictionaryByte: UInt8) -> [UInt8] {
-        Self.xzPrefixes[Int(dictionaryByte)]
     }
 
     /// The largest encoded header decoded: 1 GiB (a header for a million files is about 30 MB).

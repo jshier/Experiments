@@ -403,12 +403,12 @@ let benchmarks: @Sendable () -> Void = {
         return
     }
 
-    // The slowest candidates take ~0.4 to 0.7 s per contended sample; 10 s gives them at least ~15 samples while the
-    // fast ones stop at `maxIterations`.
+    // The slowest candidates take ~0.4 to 0.7 s per contended sample; the 5 s cap (AGENTS.md) gives them ~7 samples
+    // while the fast ones stop at `maxIterations`.
     let config = Benchmark.Configuration(
         metrics: [.wallClock, .cpuTotal, .contextSwitches],
         warmupIterations: 2,
-        maxDuration: .seconds(10),
+        maxDuration: .seconds(5),
         maxIterations: 30
     )
 
@@ -431,7 +431,7 @@ let benchmarks: @Sendable () -> Void = {
     let uncontendedConfig = Benchmark.Configuration(
         metrics: [.wallClock, .cpuTotal, .instructions],
         warmupIterations: 2,
-        maxDuration: .seconds(10),
+        maxDuration: .seconds(5),
         maxIterations: 50
     )
     // At ~3 s per sample, the async queue only gets 4 samples in 10 s; give it 30 s for a steadier p50.
@@ -469,7 +469,7 @@ func registerAllocationBenchmarks(_ creationCandidates: [Candidate]) {
     let config = Benchmark.Configuration(
         metrics: [.mallocCountTotal],
         warmupIterations: 1,
-        maxDuration: .seconds(10),
+        maxDuration: .seconds(5),
         maxIterations: 5
     )
     for c in candidates {
@@ -488,7 +488,7 @@ func registerAllocationBenchmarks(_ creationCandidates: [Candidate]) {
     let creationConfig = Benchmark.Configuration(
         metrics: [.mallocCountTotal, .mallocBytesCount, .freeCountTotal],
         warmupIterations: 1,
-        maxDuration: .seconds(10),
+        maxDuration: .seconds(5),
         maxIterations: 5
     )
     for c in creationCandidates {

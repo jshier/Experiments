@@ -1,5 +1,6 @@
 import BytesTesting
 import BytesTestSupport
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
@@ -133,7 +134,7 @@ enum ZipCoverage {
     /// The same with one writer.
     @Test func extractsDittosArchiveWithOneWriter() async throws {
         var options = ZipExtractionOptions()
-        options.maxConcurrency = 1
+        options.disk.writers = 1
         try await ZipCoverage.check("tree-ditto.zip", against: "ditto.json", expected: ZipCoverage.dittoDifferences, options: options)
     }
 }

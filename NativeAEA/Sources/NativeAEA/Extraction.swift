@@ -458,9 +458,9 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     private var accessControlList = 0..<0
     /// Each hard-link cluster's first name.
     private var hardLinkTargets: [UInt64: EntryToken] = [:]
-    /// The exact totals, known once the walk ends: entries to make, bytes to write.
-    private var plannedEntries = 0
-    private var plannedBytes = 0
+    /// The exact totals, known once the walk ends: entries to make, bytes to write (saturating: sizes are the
+    /// archive's claims).
+    private var planned = ExpectedWork()
 
     init(_ planner: consuming Planner<SegmentContents>, pool: BlockBufferPool, options: AEAExtractionOptions, keepsDirectoryTimes: Bool) {
         self.planner = planner
@@ -496,7 +496,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             if pending.secondBuffer >= 0 { pool.release(pending.secondBuffer) }
         }
         if walked, let progress {
-            progress.setExpected(entries: plannedEntries, bytes: plannedBytes)
+            progress.setExpected(entries: planned.entries, bytes: planned.bytes)
         }
         return planner
     }
@@ -552,7 +552,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 let target = entry.hardLinkTarget! // The case's condition.
                 try planner.hardLink(entryPath, toPath: EntryPath(validating: header.extracting(target.offset..<(target.offset + target.count))), tag: tag)
                 skipContents = true
-                plannedEntries += 1
+                planned.addEntry(fileBytes: nil)
             case .regularFile:
                 let size = entry.data?.count ?? 0
                 statistics.files += 1
@@ -565,7 +565,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                         // skipped.
                         skipContents = true
                         try planner.hardLink(entryPath, to: target, tag: tag)
-                        plannedEntries += 1
+                        planned.addEntry(fileBytes: nil)
                         return
                     }
                     cluster = id
@@ -574,8 +574,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 storage = mode.storage(entry.diskCompression)
                 attachments = hasBlobs
                 acceptsBlobs = hasBlobs
-                plannedEntries += 1
-                plannedBytes += size
+                planned.addEntry(fileBytes: UInt64(size))
             case .directory:
                 statistics.directories += 1
                 // The destination itself: left as it is (as before Disk; `aa extract` compares the same) unless asked.
@@ -584,7 +583,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 if !keepsDirectoryTimes { metadata.times = EntryTimes() }
                 token = try planner.directory(entryPath, metadata: metadata, attachments: hasBlobs, tag: tag)
                 acceptsBlobs = hasBlobs
-                plannedEntries += 1
+                planned.addEntry(fileBytes: nil)
             case .symbolicLink:
                 statistics.symbolicLinks += 1
                 let target = entry.linkTarget! // Checked above.
@@ -592,7 +591,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 let targetBytes = header.extracting(target.offset..<(target.offset + target.count))
                 token = try planner.symbolicLink(entryPath, target: targetBytes, metadata: Self.metadata(entry, owner: restoresOwnership), attachments: hasBlobs, tag: tag)
                 acceptsBlobs = hasBlobs
-                plannedEntries += 1
+                planned.addEntry(fileBytes: nil)
             case .fifo, .characterDevice, .blockDevice:
                 statistics.otherEntries += 1
                 let kind: SpecialFileKind = switch type {
@@ -601,7 +600,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 default: .blockDevice(entry.device ?? 0)
                 }
                 try planner.specialFile(entryPath, kind, metadata: Self.metadata(entry, owner: restoresOwnership), tag: tag)
-                plannedEntries += 1
+                planned.addEntry(fileBytes: nil)
             default:
                 // Sockets (a bound socket can't be made from an archive), whiteouts, doors, ports, metadata entries.
                 statistics.otherEntries += 1

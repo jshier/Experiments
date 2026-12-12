@@ -13,6 +13,13 @@ enum Fixtures {
         try FilePath(TestData.file(set: "native7z-formats", name: name).path(percentEncoded: false))
     }
 
+    /// A directory per iteration in `iterations`, under ``output`` (made before `startMeasurement()`: the names'
+    /// strings aren't the extraction's).
+    static func targets(_ prefix: String, _ iterations: Range<Int>) -> [FilePath] {
+        let run = UUID().uuidString
+        return iterations.map { FilePath(output.appending(path: "\(prefix)-\($0)-\(run)").path(percentEncoded: false)) }
+    }
+
     static func removeOutput() {
         guard FileManager.default.fileExists(atPath: output.path) else { return }
         if (try? FileManager.default.removeItem(at: output)) != nil { return }
@@ -61,9 +68,9 @@ let benchmarks: @Sendable () -> Void = {
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
                     maxIterations: 10,
-                    // Counts vary by a few between processes (the cooperative pool's threads): a malloc per entry is
-                    // 1,000 or 4,000 past this.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
+                    // Counts follow the workers and writers that start: one run's samples span about 40 with an M3
+                    // Ultra's 24 writers (2026-12-11 sweep). A malloc per entry is 1,000 or 4,000 past this.
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 32])],
                     setup: { Fixtures.removeOutput() },
                     teardown: { Fixtures.removeOutput() }
                 )
@@ -71,10 +78,11 @@ let benchmarks: @Sendable () -> Void = {
                 let archive = try SevenZipArchive(path: Fixtures.path("bench-\(count)-solid-\(solid).7z"))
                 var options = SevenZipExtractionOptions()
                 options.existingItems = .replace
+                // Each iteration's own directory, named before the measurement.
+                let targets = Fixtures.targets("extract-\(solid)-\(count)", benchmark.scaledIterations)
                 benchmark.startMeasurement()
                 for iteration in benchmark.scaledIterations {
-                    let target = Fixtures.output.appending(path: "extract-\(solid)-\(count)-\(iteration)-\(UUID().uuidString)")
-                    try await blackHole(archive.extract(to: FilePath(target.path(percentEncoded: false)), options: options))
+                    try await blackHole(archive.extract(to: targets[iteration - benchmark.scaledIterations.lowerBound], options: options))
                 }
             }
         }
@@ -88,19 +96,20 @@ let benchmarks: @Sendable () -> Void = {
         configuration: .init(
             metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
             warmupIterations: 1,
-            maxDuration: .seconds(10),
+            maxDuration: .seconds(5),
             maxIterations: 3,
-            // 10,478–10,495 in one run's samples: a few dozen apart between processes.
-            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 32])],
+            // The p90 read 2,890–2,955 in four runs on an M3 Ultra (2026-12-11 sweep); a malloc per item is 6,649 past
+            // this.
+            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 64])],
             setup: { Fixtures.removeOutput() },
             teardown: { Fixtures.removeOutput() }
         )
     ) { benchmark in
         let archive = try SevenZipArchive(path: FilePath(TestData.file(set: "sdk-shaped", name: "sdk.7z").path(percentEncoded: false)))
+        let targets = Fixtures.targets("extract-sdk", benchmark.scaledIterations)
         benchmark.startMeasurement()
         for iteration in benchmark.scaledIterations {
-            let target = Fixtures.output.appending(path: "extract-sdk-\(iteration)-\(UUID().uuidString)")
-            try await blackHole(archive.extract(to: FilePath(target.path(percentEncoded: false))))
+            try await blackHole(archive.extract(to: targets[iteration - benchmark.scaledIterations.lowerBound]))
         }
     }
 
@@ -115,12 +124,23 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark("Verify-\(name)", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput])) { benchmark in
             let archive = try SevenZipArchive(path: Fixtures.path("\(name).7z"), password: name.hasPrefix("aes") ? "secret" : nil)
             // Checked once, outside the measurement.
-            let failures = await archive.verify()
+            let failures = try await archive.verify()
             precondition(failures.isEmpty, "\(name): \(failures)")
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
-                await blackHole(archive.verify())
+                try await blackHole(archive.verify())
             }
+        }
+    }
+
+    // One large LZMA folder no worker splits (`Tools/test-data fetch native7z-large`: 192 MiB of a VTK mesh, 16 MB
+    // packed), verified: one decoder reading a long packed stream (warm: the file is in the cache after the first
+    // iteration).
+    Benchmark("Verify-large-lzma", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .throughput], maxIterations: 3)) { benchmark in
+        let archive = try SevenZipArchive(path: FilePath(TestData.file(set: "native7z-large", name: "vtk.7z").path(percentEncoded: false)))
+        benchmark.startMeasurement()
+        for _ in benchmark.scaledIterations {
+            try await blackHole(archive.verify())
         }
     }
 }

@@ -1,6 +1,7 @@
 import BytesTesting
 import BytesTestSupport
 import Disk
+import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeMacEncodings
@@ -69,7 +70,8 @@ enum RoundTrip {
         }
         #expect(extracted.summary.dataForkBytes == file.data.count)
         let verified = try await opened.verify()
-        #expect(verified.first?.dataForkSize == file.data.count)
+        #expect(verified.fileCount == 1)
+        #expect(verified.dataForkBytes == file.data.count)
     }
 }
 

@@ -8,6 +8,177 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-11 debug test time: `while` loops (baselines `round-after` → `while-loops`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The fast test set went from 289 s (7,914 s CPU) to 52 s (1,485 s CPU): at `-Onone` a `for … in` over a range calls
+the standard library's unspecialized iterator, with a tuple-metadata lookup per element (`LESSONS.md`, "Debug test
+time is `for … in` over ranges"). Rewritten as `while`: `DeflateCompressor.rebase`, `skip`, `parseFastest`'s
+insertion and `writeSequences`; LZMA's careful match copy; `ZstdHistogram.count` and `countBytes`' words;
+`computeCodes`; `splitByChunks`' merge; `BrotliPrefixCodes.read`'s sort; `lastDistanceMatch`; bzip2's
+`linkPadded`; `XXHash64.rounds`; Bytes' `ByteGroup.init(integerLiteral:)` (also `@inline(always)`) and `BitField`'s
+widths; the test helpers `firstDifference`, `SampleBytes.periodic`, `SplitMix64.bytes`, the RAR5 signature scan.
+Release code: the same vector instructions per function, 1–21 instructions moved.
+
+| Row | Instructions round-after | while-loops |
+|---|---:|---:|
+| Deflate 6 dickens (9.7 MB): Bytes | 1,221 M | 1,192 M (−2.4%) |
+| Deflate 9 dickens (9.7 MB): Bytes | 2,099 M | 2,084 M (−0.7%) |
+| Brotli encode q1 dickens (9.7 MB): Bytes | 602 M | 600 M (−0.3%) |
+| Zstd encode L3 dickens (9.7 MB): Bytes | 346 M | 347 M (+0.3%) |
+| Deflate 1, Brotli q5/q9, Zstd L1, LZMA, xz stream, bzip2, XXH64 rows | | equal |
+
+Wall times within the runs' drift (−10% to +4.6%).
+
+## 2026-12-11 malloc round (baselines `a3-before-a1` → `a3-after-a1` under load; round total `sweep-after` → `round-after` on a quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+Plan: `Writeups/Malloc-Syscall-Plan-2026-12-11.md`; lessons: `LESSONS.md`, "Mallocs and system calls toward zero".
+
+- **ParallelStreamSource**: an advisory atomic count (changed only under the lock, read relaxed) lets `copyAssigned`
+  skip the lock when nothing is assigned; `publish` stores, advances, wakes, and takes the next copy in one critical
+  section; a copier's last write is counted in its next critical section and every write is pushed before any await (a
+  deferred write carried across an await deadlocks once the pool is down to decoders + 1: `trickledConsumerWithTheFewestBuffers`);
+  block waiters are resumed outside the lock, 16 per critical section. Codecs are made after a decoder's first job;
+  read buffers come from one `readStorage` (none when the stage maps its input); a mapped stage walks zstd frame headers
+  in the mapping and clamps decoders to the frames.
+- **ParallelInflate and ChunkScheduler**: a worker's "ready" store moves into its first delivery claim (one lock round
+  per piece fewer); gzip's CRC combine splits into a per-length shift (worker) and one multiply (under the lock)
+  (`DeflateFormat.shift(forLength:)`, `CRC32Shift`; proposed for Bytes as `CRC32.shift`/`combine(_:_:shift:)`).
+- `ChunkedDecompressor(maximumDictionarySize:chunkSize:)` (1 byte to 1 TiB) with both buffers in one allocation; the
+  DEFLATE code-length table lives in `tables`; `Decompressor(minimumWindowSize:)` and `LZMAWindow.minimumSize` (Native7z
+  passes its largest LZMA folder, capped); `BlockContext` made lazily; the slices `FileBlocks` init dropped `decoders:`
+  (uncompressed slices use one reader).
+- **Not adopted: R7** (parking or spinning on an atomic in `ChunkScheduler` instead of `sched_yield`): 75–92% fewer
+  syscalls on the 24/32-lane encoder rows, no time win under load. Patch and binaries in
+  `~/Scratch/malloc-round.noindex/impl-compression/` for an idle-machine decision.
+- Tests: `mappedFramesCountTheDecoders`, `trickledConsumerWithTheFewestBuffers`, `chunkSizePerInstance`,
+  `minimumWindowSize`, `checksumsCombine` above 2^32; `package` `observer`s on `ParallelBlockDecoder` and
+  `ParallelStreamSource` (`BlockDecoderEvent`) replaced the block decoders' tests' delays. 553 tests pass; bulk 88.
+- Thresholds re-taken: the six `Allocations:Stream_*` gates 134–146 → 107–120; every other gate stays 0.
+
+| Row | Metric | sweep-after | round-after |
+|---|---|---:|---:|
+| Allocations:Stream_bzip2_parallel_8MiB / 32MiB | mallocs | 132 / 137 | 105 / 109 |
+| Allocations:Stream_xz_parallel_8MiB / 32MiB | mallocs | 143 / 145 | 115 / 117 |
+| Allocations:Stream_zstd_parallel_8MiB / 32MiB | mallocs | 140 / 140 | 117 / 117 |
+| Stream source zstd 8 MiB: parallel | syscalls | 278 | 228 |
+| Stream source zstd 32 MiB: parallel | syscalls | 839 | 363 |
+| Parallel deflate 1 samba (20.6 MB): 24 lanes, sync | syscalls | 123 | 47 |
+| Parallel deflate 6 dickens (9.7 MB): 32 lanes, sync | syscalls | 88 | 52 |
+
+About 18 of the Stream rows' ~28 came from Bytes' one-allocation `RawStorage` and lazy waiter queues; what's left
+(~105–118 per stream) is per-stream decoder setup (tasks, slots, codec state). The parallel rows' syscalls move with
+scheduling (±10–40% between runs, both ways). Inflate instructions −0.3 to −3.7%. Times: `round-after` against
+`sweep-after` drifted 12–20% on rows this round didn't touch (Apple Compression, libdeflate, liblzma, CryptoKit), so no
+time claims from this pair.
+
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (the decoders' shape, the bit register and Huffman builder below,
+BytesCrypto's additions, the parallel sources' adoption of BytesAsync): the full suite (1,095 rows) in a worktree at
+26c0059 and in a frozen copy of the working tree, one after the other. Judged by instructions and mallocs only
+(Spotlight and another agent's tests were running). The rows that moved more than 1% at the p50, or more than 2
+mallocs:
+
+| Row (p50s, `Tools/bench-table`) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| Allocations:Stream_zstd_parallel_8MiB | - | - |  | 131 | 140 |
+| Inflate JSON (1.6 KB): libdeflate | 21 K | 20 K | -4.8% | - | - |
+| LZ4 raw decode JSON (1.6 KB): Compression | 6,300 | 6,195 | -1.7% | - | - |
+| LZRAVEN decode Main.js (3.8 MB): Compression | 63 M | 64 M | +1.6% | - | - |
+| New coder per 64 B stream: LZMADecoder (raw, streamed) | 160 K | 90 K | -43.8% | - | - |
+| PBKDF2-HMAC-SHA1 x1000, 34 bytes: Bytes | 1.356 M | 1.318 M | -2.8% | - | - |
+| RAR5 decode Braid (14.9 MB): Bytes | 208 M | 184 M | -11.5% | - | - |
+| RAR5 decode Braid (14.9 MB): Bytes + CRC-32 | 212 M | 187 M | -11.8% | - | - |
+| RAR5 decode sg2, 7 volumes: Bytes | 36 G | 35 G | -2.8% | - | - |
+| RAR5 decode sg2, 7 volumes: Bytes + CRC-32 | 37 G | 35 G | -5.4% | - | - |
+| RAR5 decode solid VTK (1.78 GB): Bytes | 8.425 G | 8.2 G | -2.7% | - | - |
+| RAR5 decode solid VTK (1.78 GB): Bytes + CRC-32 | 8.871 G | 8.645 G | -2.5% | - | - |
+| RSA public key 2048 parse: Bytes | 4,115 | 4,183 | +1.7% | - | - |
+| Reused coder, 64 B stream: DeflateDecoder | 4,279 | 4,347 | +1.6% | - | - |
+| Reused coder, 64 B stream: LZBitmapDecoder | 1,753 | 1,820 | +3.8% | - | - |
+| Reused coder, 64 B stream: LZMA2Decoder (.xz whole) | 3,195 | 3,298 | +3.2% | - | - |
+| Reused coder, 64 B stream: LZVNEncoder | 5,479 | 5,603 | +2.3% | - | - |
+| SHA-256 64 B (x16384): CryptoKit | 49 M | 53 M | +8.2% | - | - |
+| Zstd decode L19 dickens 4 KB: Bytes | 82 K | 83 K | +1.2% | - | - |
+| Zstd decode L3 mozilla 1 KB: libzstd | 14 K | 15 K | +7.1% | - | - |
+| Zstd encode L1 body Main.js 1 KB: libzstd | 48 K | 49 K | +2.1% | - | - |
+| Zstd encode L3 JSON (1.6 KB): Bytes | 63 K | 64 K | +1.6% | - | - |
+
+The RAR5 gains are the bit register and Huffman builder (below); PBKDF2-HMAC-SHA1 is −2.8% with BytesCrypto's
+PBKDF2 changes. None of the rises is the change's:
+- The 64-byte "Reused coder" rows and RSA's key parse (1,750–4,200 instructions a call) were run twice more, before
+  and after alternated: the ranges overlap (LZMA2 3,268–3,288 before, 3,200–3,268 after; LZBitmap 1,782–1,820 and
+  1,752–1,790; RSA 4,114–4,122 and 4,122–4,182; Zstd 2,265 and 2,055–2,235). Separate processes' counts this small
+  move by up to 10% (2026-12-10, below).
+- `SHA-256 64 B (x16384): CryptoKit` (+7.4% at the minimum, 49.40 → 53.05 M) is CryptoKit's code, its call sites in the
+  benchmark unchanged (`Tools/calls`); the after binary read 53.05 and 51.76 M in two processes, the before 49.40 M
+  each time, so it follows the process, not the code. The Bytes row beside it is unchanged (6.670 M). For an idle look.
+- The other references (libzstd, libdeflate, Compression) aren't this package's code.
+- `Allocations:Stream_*_parallel_*`: within their run-to-run spread (129–139 and 139–140 before for zstd 8 MiB,
+  140 after; two more rounds each read the same in both trees).
+
+Thresholds: the six `Allocations:Stream_*_parallel_*` rows re-taken from `sweep-after` (bzip2 132 → 134 and 135 → 138,
+xz 139 → 143 and 142 → 146, zstd 136 → 140 and 136 → 140, for 8 and 32 MiB; tolerance ±16 unchanged); every zero
+gate stays 0 (`Allocations:RAR5_decode_Braid` keeps its zero syscalls and context switches: one of the sweep's five
+samples saw a context switch, the load's; the check's run saw none). `thresholds check` passes (run in the frozen
+after-tree copy against these files: the working tree's tests were being edited).
+
+## 2026-12-11, M3 Ultra (macOS 27.2.1, Swift 6.4.4): one bit register and one Huffman builder (baselines `bits-before` → `bits-after`)
+
+`Writeups/Bits-Huffman-Plan-2026-12-10.md` ("Outcome"). RAR5's `RARBits` became Bytes' `BitRegister<MostSignificantFirst>`;
+bzip2's `BZip2Bits` keeps its input bounds and wraps one. `RARCodeTable` and `BZip2Tables` build through
+`HuffmanTable.CanonicalCode` (RAR: `.firstPlace`, unrar's rule; bzip2: `.invalid` past the used symbols, libbzip2's
+rejection), which fills the primary lookup by code runs. RAR keeps its pair pass.
+
+Whole decodes in one process (`proc_pid_rusage` instructions, minimum of 3 rounds, before and after alternated twice,
+the planner's driver; outputs' CRCs identical):
+
+| Input | Instructions before | after | Change |
+|---|---|---|---|
+| RAR5 solid VTK (1.78 GB) | 8.4248 G | 8.1996 G | −2.67% |
+| RAR5 sg2, 7 volumes | 36.176 G | 34.785 G | −3.85% |
+| RAR5 Braid (14.9 MB, small files) | 208.23 M | 183.76 M | −11.8% |
+| RAR5 zeros (4.56 GB) | 2.1141 G | 2.1109 G | −0.15% |
+| bzip2 -9 dickens / mozilla / samba / x-ray / xml | 638.63 / 3,094.6 / 1,010.9 / 636.48 / 171.71 M | 638.39 / 3,094.2 / 1,010.7 / 636.37 / 171.68 M | −0.04 / −0.01 / −0.02 / −0.02 / −0.02% |
+| bzip2 -9 JSON 121,857 B | 3,986,453–3,986,503 | 3,985,773–3,985,848 | −0.02% |
+| bzip2 -9 JSON 1,640 B | 90,474–90,500 | 90,438–90,557 | ±0.07% (its spread) |
+
+The benchmarks (`Tools/bench-table . bits-before bits-after`, other agents building: times aren't comparable) agree:
+RAR5 Braid −11.5%, sg2 −2.8%, VTK −2.7%, zeros −0.2% in instructions; every bzip2 row 0.0 to −0.2%; mallocs unchanged
+(0 for the one-shot decodes, 132/137 for the parallel stream sources). The gain is filling the primary by code runs
+(`update(repeating:count:)` per code) instead of by index; Braid's small files make table builds a larger share.
+
+Codegen: `Tools/calls` finds no call into `BitRegister`, `CanonicalCode`, or metadata in `RAR5Decoder.decodeFast` or
+`BZip2Stream.decodeSymbols`; `CanonicalCode.build` is out of line, specialized per closure (5 specializations, no
+indirect calls). `Tools/loops`: `decodeFast` 549 → 531 instructions (`vector128+calls`), bzip2's `decodeSymbols`
+227/181 → 229/177 with the same verdicts. Viewing bzip2's code with the block's alphabet size (a runtime count) put
+the init's precondition in the per-long-code path, +0.06–0.17% on every bzip2 row; the constant 258 folds it.
+
+NativeRar, `Verify-solid` and `Verify-7volumes` (p50, before and after built side by side): 8,947 → 8,720 M
+instructions (−2.5%) and 37 → 36 G; mallocs 12 → 12 and 6,947 → 6,951 (the parallel row varies by thousands).
+
+## 2026-12-10, M3 Ultra (macOS 27.2.1, Swift 6.4.4): the decoders' shape (baselines `decoder-shape-old` → `decoder-shape-new`)
+
+`Writeups/Decompressor-Design-Plan-2026-12-10.md`, "Decisions after review": `RAR5Decoder` as a `ByteTransform`
+(`reset(for: RAR5Parameters, solid:, decodedSize:)`, ends by itself, `maximumDictionarySize`, `releaseMemory()`);
+LZMA/xz dictionaries up to 4 GiB by default through `Decompressor(maximumDictionarySize:)`; zip's marker-ended LZMA past
+its size is `.mismatch` (`.lzma(_, uncompressedSize:, endsWithMarker:)`); `.lzma2(dictionarySize:sizeHint:)`;
+`LZ4FrameDecoder`/`LZWDecoder` conform to `ByteTransform`; `ZstdDecoder`'s conformance moved to `Transforms.swift`
+(`@inlinable`). Entry points only: instructions don't move.
+
+| Benchmark | Instructions before | after |
+|---|---|---|
+| RAR5 decode Braid (Bytes, + CRC-32) | 208 M, 212 M | 208 M, 212 M |
+| RAR5 decode sg2, 7 volumes | 36 G, 37 G | 36 G, 37 G |
+| RAR5 decode solid VTK | 8.425 G, 8.870 G | 8.426 G, 8.871 G |
+| RAR5 decode zeros | 2.114 G, 3.255 G | 2.114 G, 3.255 G |
+| Zstd decode L3, streaming 64 KB (dickens, mozilla, samba, x-ray, xml) | 147 M, 499 M, 166 M, 114 M, 30 M | the same |
+| Reused coder, 64 B stream: ZstdDecoder / XZDecoder | 2,199 / 4,175 | 2,249 / 4,235 |
+
+The 64-byte rows are within what separate processes vary for counts this small (±10%): the untouched LZFSE decoder's
+row moved −8.3% and DEFLATE's +0.8% in the same pair of runs (`zs-old` → `zs-new`, the session's snapshots).
+`Allocations:RAR5_decode_Braid`: 0 mallocs, 0 syscalls, 0 context switches; the zstd allocation rows 0 mallocs.
+
 ## 2026-12-10, M3 Ultra: RAR5 decoding (baselines `rar5-fast` → `rar5-delta` → `rar5-fixes`)
 
 Apple M3 Ultra (32 cores), macOS 27.2.1, Xcode 27.3, Swift 6.4.4. `RAR5Decoder` (RAR 5 and RAR 7: extended distances,

@@ -492,6 +492,22 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     /// last, and finished alone while every other decoder idled: 4.5 s of 32 decoders' time on Xcode 27.3 beta 2's
     /// `.aea` (NativeAEA/RESULTS.md, 2026-12-05).
     @usableFromInline let tailOrder: [Int]
+    /// Tests' observer of the consumer and the decoders (``BlockDecoderEvent``): set before `withDecoding` starts,
+    /// never during. It runs under the source's lock: it may resume tasks but must not call back into the source. `nil`
+    /// (the default) costs a check where the consumer suspends and where a block is published, nothing per byte.
+    package var observer: (@Sendable (BlockDecoderEvent) -> Void)?
+
+    /// Tells the observer, if any, that block `index` is published (under the lock).
+    @usableFromInline
+    func published(_ index: Int) {
+        observer?(.published(block: index))
+    }
+
+    /// Tells the observer, if any, that the consumer suspends for block `index` (under the lock).
+    @usableFromInline
+    func consumerWaits(for index: Int) {
+        observer?(.consumerWaits(block: index))
+    }
 
     /// - Parameter tail: An indexed stream's last blocks to claim largest stored first (at most what decoding can
     ///   hold: ``BlockPoolSizing/decoders`` plus ``BlockPoolSizing/extraBuffers``, so the block the consumer waits for
@@ -630,22 +646,23 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
         )
     }
 
-    /// A plain stream in the stage's input, `file`, read in slices of `size`, into a pool of its own.
+    /// A plain stream in the stage's input, `file`, read in slices of `size`, into a pool of its own, by one reader: a
+    /// slice is a read or a copy, which one task does faster than a consumer uses it (a reader per core was 32 tasks,
+    /// each with its waits, to read a 3.3 MB tar).
     ///
     /// - Parameters:
-    ///   - decoders: Decoder tasks (readers here).
-    ///   - extraBuffers: Slices held at once beyond one per decoder.
+    ///   - extraBuffers: Slices read ahead beyond the one being read.
     ///   - heldBuffers: Buffers the consumer's side holds beyond decoding (writers' references).
     ///   - consumerBuffers: Buffers the consumer holds while it waits for its next slice.
     ///   - carryCapacity: The room before each slice for what the consumer carries into it (as for indexed streams).
     ///   - budget: Bytes for the pool, or `nil` for no limit.
     @inlinable
     public convenience init(
-        stage: Stage, slices size: Int, file: Range<Int>, decoders: Int, extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1,
+        stage: Stage, slices size: Int, file: Range<Int>, extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1,
         carryCapacity: Int = 0, budget: Int? = nil
     ) where Stage: BlockReadingStage {
         let sizing = BlockBufferPool.sizing(
-            blockCapacity: size, carryCapacity: carryCapacity, decoders: decoders, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
+            blockCapacity: size, carryCapacity: carryCapacity, decoders: 1, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
             consumerBuffers: consumerBuffers, budget: budget
         )
         self.init(
@@ -753,6 +770,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
                     precondition(state.consumer == nil, "ParallelBlockDecoder: one task consumes it")
                     state.consumer = continuation.take()
                     state.waitingFor = index
+                    consumerWaits(for: index)
                     return nil
                 }
             }
@@ -949,7 +967,9 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
 
     @inlinable
     nonisolated(nonsending) func decodeTask() async {
-        var context = BlockContext(format: format, kind: kind, scratchCapacity: scratchCapacity, counters: counters)
+        // Made for the task's first block: its codec and read buffer are allocations (the codec's workspace), which a
+        // decoder that gets no block (more decoders than blocks in a framed stream) never needs.
+        var context: BlockContext?
         // An indexed stream's end and its stage's description of each block (`nil`: blocks come from the producer).
         let indexed: (end: Int, describe: DescribeBlock)? = if case let .indexed(range, describe) = source { (range.upperBound, describe) } else { nil }
         while !Task.isCancelled {
@@ -982,9 +1002,10 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
                 }
                 job = next
             }
+            if context == nil { context = BlockContext(format: format, kind: kind, scratchCapacity: scratchCapacity, counters: counters) }
             let started = MonotonicClock.now
             do throws(Failure) {
-                try decode(job, into: buffer.index, context: &context)
+                try decode(job, into: buffer.index, context: &context!)
             } catch {
                 releaseStaging(job)
                 fail(error, at: job.index)
@@ -998,6 +1019,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             let held = buffer.detach()
             let consumer: Continuation<Void, Never>? = state.withLock { state in
                 state.slots[job.index % state.slots.count] = Slot(index: job.index, buffer: held, rawOffset: job.rawOffset, rawSize: job.rawSize)
+                published(job.index)
                 guard state.waitingFor == job.index else { return nil }
                 return state.consumer.take()
             }
@@ -1180,4 +1202,13 @@ struct UpstreamReader<Failure: BlockDecodingFailure>: ~Copyable {
     mutating func release() {
         block = nil
     }
+}
+
+/// What a ``ParallelBlockDecoder``'s (or a ``ParallelStreamSource``'s) tests' observer hears: signals to wait on instead of
+/// delays.
+package enum BlockDecoderEvent: Sendable, Equatable {
+    /// The consumer suspends until this block is published (or the end, a failure, or a stop).
+    case consumerWaits(block: Int)
+    /// A decoder published this block for the consumer.
+    case published(block: Int)
 }

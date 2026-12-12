@@ -44,7 +44,8 @@ struct SharedArena: @unchecked Sendable {
 }
 
 extension Planner {
-    /// The passes after the writers: hard links, special files, symbolic links, deferred metadata, directories.
+    /// The passes after the writers: file copies, hard links, special files, symbolic links, deferred metadata,
+    /// refused hard links' copies, directories (each timed as its ``ExtractionPhase``).
     mutating func finish() async throws(DiskError) {
         // Links leaving the destination are refused first: struck before the passes (what such a link replaced is set
         // aside all the same, as for a link whose target failed).
@@ -70,6 +71,7 @@ extension Planner {
             try setAsideReplaced(shared)
             // Copies before the hard links: a link to a copy links the copy.
             try await fileCopyPass(shared, width: width, progress: progress)
+            phase(.fileCopies, &phases)
             let refused = try await hardLinkPass(shared, width: width, progress: progress)
             phase(.hardLinks, &phases)
             try specialPass(shared, progress: progress)
@@ -81,7 +83,8 @@ extension Planner {
             try await deferredPass(shared, width: width)
             phase(.deferred, &phases)
             // After the deferred pass (the files they copy are finished), before the directories' (their times).
-            try await copyPass(refused + refusedToLinks, shared, width: width, progress: progress)
+            try await refusedLinkCopyPass(refused + refusedToLinks, shared, width: width, progress: progress)
+            phase(.refusedLinkCopies, &phases)
             // Hidden names are linked and copied by now; removed before the directories' times are set (the
             // destination's own included).
             context.probe.remove(from: destination)
@@ -174,7 +177,7 @@ extension Planner {
     // MARK: Hard links
 
     /// - Parameter toLinks: Only the links to symbolic links (made after the symbolic links), or only the others.
-    /// - Returns: The links the volume refused (indexes in `hardLinks`), for ``copyPass(_:_:width:progress:)``.
+    /// - Returns: The links the volume refused (indexes in `hardLinks`), for ``refusedLinkCopyPass(_:_:width:progress:)``.
     private mutating func hardLinkPass(_ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?, toLinks: Bool = false) async throws(DiskError) -> [Int] {
         let links = hardLinks, destination = destination
         let context = context
@@ -195,7 +198,7 @@ extension Planner {
         try await inLanes(links.count, width: width) { index throws(DiskError) in
             let link = links[index]
             // Replaced by a later entry at the same item; not this pass's; or a copy (made before).
-            if link.struck || link.toLink != toLinks || link.isCopy { return }
+            if link.struck || link.toLink != toLinks || link.isFileCopy { return }
             do throws(DiskError) {
                 // Unsafe: two C strings from the arena to `makeHardLink`. Safe: `link.path` and `link.target` are
                 // offsets `storePath` returned (the link's path, and the path of the file it names: from the token
@@ -229,17 +232,25 @@ extension Planner {
         // A copy whose source had nothing planned may copy what was in the destination, not what a later entry made
         // there (unrar refuses a reference to a later entry): those fail.
         var later: Set<Int> = []
+        // Copies whose check failed (the volume's probe of a name that folds like the source's): each fails with that
+        // error, as it might copy what a later entry makes.
+        var unchecked: [Int: DiskError] = [:]
         for index in hardLinks.indices where hardLinks[index].sourceUnplanned && !hardLinks[index].struck {
             let count = setPath(stored: hardLinks[index].target)
-            if ((try? findClaim(count, hash: fold(count))) ?? -1) >= 0 { later.insert(index) }
+            do throws(DiskError) {
+                if try findClaim(count, hash: fold(count)) >= 0 { later.insert(index) }
+            } catch {
+                unchecked[index] = error
+            }
         }
         let links = hardLinks, copies = copies, destination = destination
         let context = context
         let counter = RelaxedCounter(), skipped = RelaxedCounter()
-        try await inLanes(links.count, width: width) { [later] index throws(DiskError) in
+        try await inLanes(links.count, width: width) { [later, unchecked] index throws(DiskError) in
             let link = links[index]
-            if link.struck || !link.isCopy { return }
+            if link.struck || !link.isFileCopy { return }
             do throws(DiskError) {
+                if let error = unchecked[index] { throw error }
                 if later.contains(index) {
                     // Unsafe: the source's path, from the arena. Safe: as below.
                     throw .refused("a copy of \(unsafe PathRef(cString: arena.cString(link.target)).string), which a later entry makes")
@@ -262,7 +273,7 @@ extension Planner {
     }
 
     /// The hard links the volume refused, made as copies of their files (``Destination/copyRefusedHardLink(_:to:)``).
-    private mutating func copyPass(_ refused: [Int], _ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?) async throws(DiskError) {
+    private mutating func refusedLinkCopyPass(_ refused: [Int], _ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?) async throws(DiskError) {
         guard !refused.isEmpty else { return }
         let links = hardLinks, destination = destination
         let context = context
@@ -383,7 +394,7 @@ extension Planner {
         // The names each file may have: itself and the hard links planned to it. One with more isn't the file the
         // extraction made (another name for someone else's file, put at its path since).
         var linksTo: [Int: Int] = [:]
-        for link in hardLinks where !link.struck && !link.isCopy {
+        for link in hardLinks where !link.struck && !link.isFileCopy {
             linksTo[link.target, default: 0] += 1
         }
         var names: [Int] = []
@@ -706,12 +717,34 @@ extension Planner {
         let created = fix.setsMode ? ~final : destination.createdMode(final | 0o700)
         let quarantine = isRoot && !destination.options.quarantinesDestination ? nil : destination.options.quarantine
         // A parent the archive didn't list gets the quarantine and nothing else (its mode is what `mkdir` gave it).
-        if fix.quarantineOnly, quarantine == nil { return }
-        // Every directory through a descriptor opened from the destination's, never by an absolute path: the destination
-        // may have been renamed since it was opened (another directory at its old path then got the quarantine, and
-        // the extraction failed `ENOENT`). Two calls more than `setxattr` by path, for a directory.
+        let quarantines = quarantine != nil && !fix.quarantined
+        if fix.quarantineOnly, !quarantines { return }
+        // Every directory from the destination's descriptor, never by an absolute path: the destination may have been
+        // renamed since it was opened (another directory at its old path then got the quarantine, and the extraction
+        // failed `ENOENT`).
         // Unsafe: `path` for messages. Safe: NUL-terminated in the arena, which outlives the pass.
         let name = unsafe PathRef(cString: path)
+        let attached = attachments.map { !$0.extendedAttributes.isEmpty || !$0.accessControlList.isEmpty } ?? false
+        if fix.descriptor < 0, !isRoot, !quarantines, !attached, fix.count + 2 <= 1_024 {
+            // Only the attributes: by name (one `setattrlistat`, beneath the destination and following no link, as the
+            // `openat` below would), not open, set, close. Several calls (a quarantine, attachments) share a
+            // descriptor, so all of them land on one directory. The name ends in `/`, which only a directory
+            // resolves: a file hard-linked in its place (one outside the destination, say) fails `ENOTDIR` and a
+            // symbolic link `ELOOP`, as `openat` with `O_DIRECTORY | O_NOFOLLOW_ANY` does (without it, `setattrlistat`
+            // takes any item there but a link: a probe set an outside file's mode through a hard link).
+            var attributes = destination.attributes(fix.metadata, mode: final, created: created, compressed: false)
+            // On the stack: at most 1,024 bytes (checked above), `withUnsafeTemporaryAllocation`'s limit.
+            try withUnsafeTemporaryAllocation(byteCount: fix.count + 2, alignment: 1) { buffer throws(DiskError) in
+                // Unsafe (the next three): the path's bytes, a `/`, and a NUL into the buffer, then the buffer as a C
+                // string to `apply`. Safe: `path` has `fix.count` bytes before its NUL (the arena's copy); the buffer
+                // holds exactly those and the two more; read only during the call.
+                let base = buffer.baseAddress!
+                unsafe base.copyMemory(from: path, byteCount: fix.count)
+                unsafe base.storeBytes(of: UInt16(0x002F).littleEndian, toByteOffset: fix.count, as: UInt16.self)
+                try unsafe destination.apply(&attributes, named: base.assumingMemoryBound(to: CChar.self), path: name)
+            }
+            return
+        }
         var descriptor = fix.descriptor
         if descriptor < 0 {
             // Unsafe: C strings passed to `openat`. Safe: a literal, or `path` (NUL-terminated in the arena), valid

@@ -23,7 +23,7 @@ Encryption: AES-256-CBC with PBKDF2-HMAC-SHA256 isn't implemented. Its parameter
 `Decryption.unavailable` is where it slots in, giving `passwordRequired` without a password and
 `unsupportedFeature("encryption (AES-256-CBC) of …")` with one; headers encrypted fail at open.
 
-## Tests (`swift test`: 50 tests in 10 suites pass, the 4 bulk tests skipped; `BULK_TESTS=1 swift test -c release`: all 50 run and pass; one known issue recorded, below)
+## Tests (`swift test`: 59 tests in 15 suites pass, the bulk tests skipped; `BULK_TESTS=1 swift test -c release`: all 59 run and pass; one known issue recorded, below)
 
 `TestData/rar-samples` has 373 RAR5 samples (of every project's test suite) with unrar 7.30's `t` verdict on each.
 Every one is opened, listed against `unrar lt`, and verified against the verdict:
@@ -69,7 +69,8 @@ Every one is opened, listed against `unrar lt`, and verified against the verdict
 ## Benchmarks (`swift package --disable-sandbox benchmark`; baselines `nativerar-initial`, `nativerar-review-fixes`, `nativerar-review2-fixes`)
 
 `TestData/rar-corpora`: `zenodo-rar5-solid` (189 MB holding one 1.78 GB VTK file, solid, 32 MiB dictionary) and
-`zenodo-rar5-multivolume` (7 volumes, 640 MB, 1,103 files in 437 MB, `-m5 -md=512k`). Every row stops at 5 s (1–3
+`zenodo-rar5-multivolume` (7 volumes, 640 MB, 6,714 files and a folder in 2.66 GB, each file ~396 KB, not solid,
+CRC-32, 6 files split across volumes, `-m5 -md=512k`; corrected 2026-12-11: earlier text said 1,103 files in 437 MB). Every row stops at 5 s (1–3
 iterations for the corpora); the codec rows are BytesCompression's. After the review's fixes (2026-12-10, compact
 catalog, decoder budget, new stream tables; times provisional as above):
 
@@ -117,7 +118,7 @@ still latency-bound. Asking for whole volumes at open (`willNeed`) would come cl
 byte even to list the set: left out.
 
 Malloc thresholds (`Thresholds/`): Open-* and Verify-solid, the deterministic rows. Opening allocates nothing per entry
-now (121 mallocs for 1,103 entries: the catalog's arrays, reserved from the first pass's counts). Verify-solid's 16
+now (121 mallocs for 6,715 entries: the catalog's arrays, reserved from the first pass's counts). Verify-solid's 16
 mallocs for 1.78 GB (425 chunks of 4 MiB) is the check that nothing allocates per chunk or per block; the process's first
 verification adds 26 once (the budget's types on first use), so its p90 threshold is 42. The parallel rows' counts move
 by thousands between runs (task interleaving), so they have none.
@@ -146,8 +147,10 @@ operation, peak resident memory of the process):
 Decisions:
 
 - **Output past a file's size** (the decoder writes a filtered block whole, and finishes at a write point): cut at the
-  size, as unrar's `UnpWriteData` writes; the rest is decoded and dropped, not checksummed, so a solid stream's next
-  file continues where unrar's does. A file of unknown size isn't cut.
+  size; the rest is decoded, so a solid stream's next file continues where unrar's does. A file of unknown size isn't
+  cut. (Corrected 2026-12-10, below: unrar's `UnpWriteData` caps only the window's bytes at the size; a filtered block
+  goes out whole through `UnpWriteBuf`, and unrar writes and checksums it. NativeRar now checksums it too, and still
+  writes only the size.)
 - **Copies** (superseded below: Disk's `Planner.fileCopy`): planned as Disk hard links to their source's path (Disk claims the path, settles duplicates and existing
   items, keeps it within the destination, copies where links are refused); after the extraction each one still linked
   to its source, made by this extraction (its ctime after the start), is replaced by a clone (`clonefileat`, else
@@ -257,3 +260,220 @@ A review of Disk's new copy pass found three defects, each fixed in Disk with a 
   entry makes one there (checked before the copy pass); NativeRar fails it earlier, as `missingLinkSource`, when the
   archive has only later entries at the path.
 - Copy sources are opened `O_NONBLOCK` (a regular file reads the same); `copyRefusedHardLink` shares the open.
+
+## The decoder's shape (2026-12-10; Apple M3 Ultra, macOS 27.2.1, Swift 6.4.4)
+
+BytesCompression's `RAR5Decoder` took the decoders' common shape (`Writeups/Decompressor-Design-Plan-2026-12-10.md`,
+"Decisions after review"), and NativeRar's readers moved onto it:
+
+- **One decoder per reader, reset per file.** `RAR5Decoder(maximumDictionarySize:)` once; `reset(for: RAR5Parameters,
+  solid:, decodedSize:)` per file (`RAR5Parameters(compressionInfo:)` reads the header's field, and the catalog's
+  dictionary check uses it); `releaseMemory()` gives the window back where NativeRar used to make a new decoder (three
+  places: a worker's release, a writer slot's end, `verify`'s reader), and a solid file after it throws `invalidValue`.
+- **It ends by itself.** The decoder returns `.finished` at the stream's last block without `.finish`; `DataReader`
+  passes `.finish` only at its input's end. Its stall counters are gone: a call given input or room makes progress
+  unless it returns `.needsInput` with less than a unit left.
+- **Bounded calls.** `DataReader` feeds the decoder 4 MiB slices of a volume's packed data (`inputSlice`), so a
+  cancellation check comes at least that often.
+- **Dictionary limit on every path.** `RarExtractionOptions.maximumDictionarySize` (4 GiB default) reaches `extract`,
+  `verify`, and `contents(of:maximumDictionarySize:)`; the decoder's `limitExceeded` (thrown before any window is made)
+  becomes `dictionaryTooLarge(name, size)`. Test: `DictionaryLimitTests`.
+- **Output past the size is checksummed, not written** (unrar parity, the correction above; the "not written" half
+  was wrong, and is corrected in "Overrun: give what the checksum covers", below). The decoder writes a
+  filtered block whole even past `decodedSize`; `DataReader` moves those bytes out of the file's output into an
+  `Overrun` (CRC-32 combined with `CRC32.combine`; for BLAKE2sp, which can't be combined, the bytes, at most 16 MiB,
+  else `unsupportedFeature`), and the file's check covers size + overrun. Stream workers hand a file's overrun to the
+  writer through the stream table. `OverrunTests` (a 10-byte file whose stream produces 60): unrar 7.30 beta 2 (`t
+  -mt1`) says "All OK" for archives whose stored CRC-32 or BLAKE2sp covers all 60 bytes and "checksum error" for ones
+  covering the 10; NativeRar now agrees on all four (verify, `contents(of:)`, extraction with and without decoding in
+  writers), and writes 10 bytes where `unrar p` writes 60.
+
+Benchmarks, interleaved (old, new, old, new; baselines `ab-old-1`/`ab-new-1`/`ab-old-2`/`ab-new-2` in the session's
+snapshots, `decoder-shape-old` → `decoder-shape-new` here). Instructions don't move; an earlier, non-interleaved run's
++0.9% (Extract-solid) and +2.2% (Extract-7volumes) were run-to-run variation (old 9.924 G and 9.932 G, new 9.924 G and
+9.915 G):
+
+| Benchmark | Instructions, old | new | Mallocs, old | new |
+|---|---|---|---|---|
+| Verify-solid | 8.944 G, 8.942 G | 8.942 G, 8.944 G | 16 | 15 |
+| Verify-7volumes | 37 G | 37 G | 6,987 | 6,991, 6,987 |
+| Extract-solid | 9.924 G, 9.932 G | 9.924 G, 9.915 G | 3,529, 3,549 | 3,545 |
+| Extract-7volumes | 46 G | 46 G | 18,000 | 18,000 |
+
+## Shared primitives and Bytes' cursor (phase C1, 2026-12-10; Apple M3 Ultra, macOS 27.2.1, Swift 6.4.4)
+
+`Writeups/Archive-Shared-Plan-2026-12-10.md`'s NativeRar items: NativeRar's own machinery replaced by the shared kind.
+
+- **BytesAsync**: the chunk pool is `AsyncSegmentBufferPool`; the stream workers' and the verifier's loops are
+  `forEachClaimed` (claiming after cancellation, as before; one stream runs on the calling task); planning beside the
+  workers is `withBackgroundWork`; the decoder budget is `AsyncOrderedByteBudget` (every ticket acquired or passed;
+  a cancelled verifier worker passes the rest), the writers' windows `AsyncByteBudget`. The probe's
+  `largestDecoderMemory` is the larger budget's `largestHeld`, so `RobustnessTests.decoderMemory` is unchanged.
+- **Disk**: `WriterLocal` holds each writer's reader and buffer (made on its first decoded file); `MappedFile.ReadAhead`
+  the read-ahead; `Extraction.run(…mappingDisk:)`, `EntryError.flattened`, `ExpectedWork` the driver's tail; `.umask`
+  permissions (Disk takes the umask; the modes are unchanged); `EntryTimes` and `Timestamp(windowsFileTime:)`; tests
+  take `.diskLifetimes` from `DiskTesting`. Options embed `disk: ExtractionSettings` (no default moved).
+- **Headers on `LittleEndianBytesReader`**: a section per header, vints as `.leb128(truncatingOverflow: true)` (unrar's
+  `GetV`), Bytes' CRC-32; the volume ending inside a header or its data is `truncated`, a field past its header
+  `invalidHeader`, with the old messages. Owner names are their bytes up to a NUL, at most 255 (unrar's
+  `UnixOwnerName`), looked up by bytes.
+- **Checksums**: piece checks and BLAKE2sp hashes are 32-byte inline values (no array per part or per entry);
+  `DataChecksum` is an enum ready for MAC'd checksums (unrar's `ConvertHashToMAC`, unexercised until decryption).
+
+**The same output, old and new**: a dump of everything NativeRar makes of each of the 978 archives in `rar-samples` and
+`rar-corpora` (open errors, every entry's fields, each file's SHA-256 or error, `verify`'s failures, an extraction's tree
+with modes and data), and of every cut and every flipped byte (header CRCs fixed) of 9 small samples: 7,114 cases,
+identical but for the times of entries that have none (the extraction's) and for owners (by design). A reviewer's fuzzer
+comparing the two header parsers over 1.8 M generated volumes found no difference outside owner records.
+
+Instructions, old and new built side by side and run interleaved twice (`proc_pid_rusage`, the fewest of 20 opens or 2
+verifications); mallocs from the benchmarks (`c1-before` → `c1-after`, and a rerun):
+
+| Row | Instructions, old | new | Change | Mallocs, old → new |
+|---|---|---|---|---|
+| Open-solid | 3.245 M, 3.263 M | 3.261 M, 3.243 M | 0% | 11 → 11 |
+| Open-7volumes | 80.85 M, 81.04 M | 76.54 M, 76.51 M | −5.5% (the cursor) | 191 → 191 |
+| Verify-solid | 8.9433 G, 8.9459 G | 8.9458 G, 8.9467 G | +0.02% | 15 → 12 |
+| Verify-7volumes | 37.134 G, 37.135 G | 37.139 G, 37.143 G | +0.02% | 6,991 → 6,955 |
+| Extract-solid | 9.932 G (benchmark) | 9.904–9.926 G | 0% | 3,543 → 3,512–3,721 |
+| Extract-7volumes | 46 G | 46 G | 0% | 18,000 → 18,000 |
+
+`Tools/calls --callee 'swift_allocObject|swift_allocBox|swift_task_alloc'` on the writers' paths (`write`,
+`writeDecoded`, `writeStored`, `writeStreamed`), planning (`plan`, `planEntries`), and `StreamWorkers.decode`: the same
+sites as before; only once-per-run setup moved. Open-7volumes' 191 mallocs were over its threshold (121) before this
+change. Times weren't compared: other agents' builds kept the load at 4–24.
+
+Tests: 58 (owner records against `unrar lt`, typed unsupported payloads, modes with and without special bits added),
+one known issue. The bulk set fails 4 flips of `rar5_multiple_files_solid` (seeds 2 and 3): a flipped size makes a
+file shorter, and the checksum, which covers the decoder's overrun past the size (unrar's rule, the overrun change
+above), still matches, so `contents(of:)` returns the shorter data unflagged. The code before this change does the same
+on those archives (the dump above); it predates C1 and is left for the overrun's owner to decide. (Fixed: the next
+section.)
+
+## Overrun: give what the checksum covers (2026-12-10; Apple M3 Ultra, macOS 27.2.1, Swift 6.4.4)
+
+The 4 bulk flips above, investigated. Committed HEAD (26c0059) passes `HostileBulkTests` (a worktree of it, `BULK_TESTS=1
+swift test -c release`): it hashed only the stated size, so each shrunk file failed `crcMismatch`. Today's overrun
+change (the decoder's shape, above) made them verify, and returned them short.
+
+- **The flips**: `multiple_files_solid` seed 2, bytes 36, 457, 526, and seed 3, byte 36, each shrink one file's size
+  (4096 → 3712, 384, 128, 1408; header CRC fixed). Each file is a filtered block, which the decoder writes whole: the
+  bytes past the shrunk size come out of it.
+- **unrar 7.30 beta 2** (`TestData/rar-references/unrar`): `t` and `t -mt1` say "All OK" for every file of all four;
+  `p` and `x -mt1` write each shrunk file's 4096 bytes, identical to the original's.
+- **Where each stops and what it hashes**: the same. unrar's `Unpack5` decodes these small files to their last block
+  (the `WrittenFileSize > DestUnpSize` check runs only at a write border); `UnpWriteData` writes window bytes up to the
+  size, `UnpWriteBuf` writes the filtered block whole, and `UnpWrite` hashes exactly what it writes. RAR5Decoder stops
+  and emits the same bytes (`writeArea` caps window bytes; `emitPending` doesn't), and NativeRar hashed all of them.
+- **The cause**: what was hashed wasn't what was given. NativeRar gave the size's bytes and vouched for them with a
+  checksum over the size plus the overrun: the checksum matched bytes the caller never got. unrar writes everything it
+  hashes, so its file is the original.
+- **The fix** (NativeRar only; the decoder is unchanged): readers give the overrun after the size's bytes once the
+  checksum over both matches. `Overrun` always keeps its bytes (at most 16 MiB; the decoder can produce under 8 MiB),
+  `DataChecksum.check` hashes them for CRC-32 too (no `CRC32.combine`), `contents(of:)` appends them (as `unrar p`),
+  extraction writes them after the file's data (`RarContentSource.finish`, both decoded paths). Disk takes them for a
+  file planned without a size (one with no checksum: unrar's file, byte for byte); for a checksummed file, held to its
+  header's size, Disk refuses them (`invalidMetadata`: more contents than the file's size) and the file fails and is
+  removed. That is the one remaining divergence from unrar, which writes it whole; matching it needs Disk to take a
+  file longer than planned. A comment shows only its size's bytes (unrar reads it into a buffer of that size).
+- **Verdicts now**: verify and `contents(of:)` agree with unrar's `t` and `p` on the four flips and the crafted
+  archives (`OverrunTests`, now with a third, unchecked case: unrar "All OK", `p`/`x` 60 bytes, NativeRar 60 bytes
+  everywhere). Across every flip of the 9 hostile samples × 3 seeds that NativeRar opens (14,207 file verdicts against
+  `unrar t -mt1`), the 4 overrun files agree; the ~90 remaining disagreements involve no overrun (names unrar prints
+  differently, an unknown method mid-stream, a decoding error that ends NativeRar's stream where unrar's goes on): not
+  investigated here.
+- **Tests**: `HostileTests.shrunkSizeInASolidStream` (fast; the seed-2 byte-36 flip: verify passes, `contents(of:)` is
+  the original, extraction fails `test1.bin` and writes the other three) fails before the fix (3 issues);
+  `OverrunTests.checksumCoversTheOverrun` expects 60 bytes from `contents(of:)`, a failed checksummed extraction, and
+  60 bytes extracted without a checksum. `swift test`: 59 tests in 15 suites pass (one known issue);
+  `BULK_TESTS=1 swift test -c release` passes; BytesCompression's RAR5 suites, fast and bulk, pass.
+
+Instructions (benchmark baselines, the histogram's minimum and maximum; the change is per file, off every loop):
+
+| Row | `c1-before` | `decoder-shape-new` | `overrun-fix` |
+|---|---|---|---|
+| Verify-solid | 8.9448–8.9452 G | 8.9417–8.9440 G | 8.9448–8.9461 G |
+| Verify-7volumes | 37.070–37.079 G | 37.055–37.070 G | 37.064–37.081 G |
+
+BytesCompression's RAR5 rows (the decoder unchanged), minimum instructions `decoder-shape-new` → `overrun-fix`: Braid
+208.23 M → 208.22 M, sg2 36.178 G → 36.185 G, VTK 8.4254 G → 8.4284 G (+0.04%), within noise.
+
+(`c1-after`'s rows read 8.965–8.971 G and 37.64–37.70 G, above all three; the C1 section's interleaved counts show no
+such step, so that baseline's run is the outlier.)
+
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (all of the above plus the shared primitives elsewhere): the full
+suite in a worktree at 26c0059 and in a frozen copy of the working tree, one after the other. Judged by instructions
+and mallocs only (Spotlight and another agent's tests were running). Every row is down: −2.2% to −3.8% decoding (the
+bit register and Huffman builder), −4.8% and −7.8% opening (minimums: 89.43 → 85.13 M, 3.736 → 3.443 M). Mallocs flat
+or down; syscalls −0.4% to −0.7%.
+
+| Row (p50s, `Tools/bench-table`) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| Extract-7volumes | 46 G | 45 G | -2.2% | 18 K | 18 K |
+| Extract-solid | 9.924 G | 9.697 G | -2.3% | 3,555 | 3,509 |
+| Open-7volumes | 90 M | 85 M | -5.6% | 191 | 191 |
+| Open-solid | 3.738 M | 3.445 M | -7.8% | 11 | 11 |
+| Verify-7volumes | 37 G | 36 G | -2.7% | 6,987 | 6,947 |
+| Verify-solid | 8.948 G | 8.721 G | -2.5% | 16 | 12 |
+
+Thresholds re-taken from `sweep-after` (`thresholds update sweep-after`, `mallocCountTotal` kept): `Open-7volumes`
+121 → 191 (it already measured 191 before this change set, above), `Verify-solid` 42 → 25 (12 for a verification, 25
+for the process's first: the budget's types now add 13, not 26); `Open-solid` stays 11. Tolerance ±16 as before.
+`thresholds check` passes.
+
+## Malloc/syscall round, phase B (2026-12-11; baselines `b-before` → `b-after`; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load: counts only)
+
+Attribution: `~/Scratch/malloc-round.noindex/rar/FINDINGS.md`. `b-before` already has phase A (Disk's allocation-free lane
+jobs: Extract-7volumes 17.5 K → 7.4 K mallocs before anything here). It was taken from a clone of the package with the
+original sources (the first attempt compiled edits made during its build).
+
+- **Stream groups without an array per stream** (`StreamGroups`, `RarArchive.swift`): a counting sort over
+  `streamStart(of:)` (an offsets array and a files array, a few allocations whatever the number of streams) replaces
+  verify's `[[Int]]` plus `[Int: Int]` and extraction's `[Int: [Int]]` plus order: sg2's 6,714 one-file streams made
+  6,714 arrays and ~28 growth steps. Verify takes each stream's window when its worker claims it (no `windows` array).
+- **No no-op `madvise`s**: a writer's buffer `reuse`s only what its last fill gave back (`WriterKit.givenBack`; files
+  under the 2 MiB resident floor, all of sg2's, never give any back), and a stream worker's chunk no longer `reuse`s a
+  pool buffer, which is never given back.
+- **`StreamTable.drop` returns freed buffers inline** (`Freed`, an `InlineArray<16, Int32>`: a table holds at most its
+  reservation, `maximumLiveChunks` = 16, the pool's `maximumReservation` cap); `live` reserved once.
+- **Opening**: a continuing file's name compared as spans in the volume check (no two arrays per volume); the
+  candidate names tried without arrays; `volumes`/`volumePaths` one array (`ArchiveStorage.Volume`); the catalog's
+  `checks` reserved (one per volume boundary at most) and `hashes` reserved at the first hash.
+- **Disk clamps writers by the work**: `settings.expectedWork` set from the headers (the totals progress already used).
+  No change on these rows (6,714 entries; 1.78 GB), fewer writers for small archives.
+- The corpus description is corrected (above): sg2 is 6,714 files in 2.66 GB; the VTK file's dictionary is 32 MiB.
+
+| Row | Mallocs before | after | Syscalls before | after | Instructions |
+|---|---:|---:|---:|---:|---:|
+| Open-7volumes | 191 | 168 | | | +1.2% |
+| Open-solid | 11 | 10 | | | 0 |
+| Verify-7volumes | 6,947 | 210 | | | 0 |
+| Verify-solid | 10 | 10 | | | 0 |
+| Extract-7volumes | 7,411 | 728 | 41 K | 30 K | 0 |
+| Extract-solid | 692 | 266 | 3,557 | 2,937 | +3.3% (load; the per-chunk work is unchanged) |
+
+Times aren't comparable (other agents building). Left: volume names derived once into one byte buffer and `fstatat`
+against a directory descriptor (Open-7volumes → ~50), 8 MiB chunks (Extract-solid 266 → ~ −200 mallocs and syscalls;
+needs a quiet-machine timing and solid archives of small files), verify without an output buffer (decoder shape),
+thresholds (phase C).
+
+## Malloc/syscall round total (2026-12-11; `sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+Phase B above plus Disk's allocation-free lane jobs and Bytes' `RawStorage` and waiter queues.
+
+| Row | Metric | sweep-after | round-after |
+|---|---|---:|---:|
+| Open-7volumes | mallocs | 191 | 168 |
+| Open-solid | mallocs | 11 | 10 |
+| Verify-7volumes | mallocs | 6,947 | 206 |
+| Verify-solid | mallocs | 12 | 10 |
+| Extract-7volumes | mallocs | 18,000 | 672 |
+| Extract-7volumes | syscalls | 41,000 | 34,000 |
+| Extract-solid | mallocs | 3,509 | 267 |
+| Extract-solid | syscalls | 3,543 | 3,157 |
+
+Thresholds re-taken: `Open-7volumes` 191 → 168, `Open-solid` 11 → 10, `Verify-solid` 25 (unchanged: the process's first
+verification). Extract-7volumes' time: `round-after` read 1,035 ms against 415 with two samples; two quiet reruns read
+358–544 ms, so no change is claimed. Fast tests 59 pass (one known issue), bulk 4.

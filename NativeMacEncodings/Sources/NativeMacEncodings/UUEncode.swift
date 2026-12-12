@@ -114,10 +114,10 @@ enum UUEncode {
 
 /// One uuencoded or Base64 file's data, decoded as much as fits at a time: lines' characters gathered into a staging
 /// buffer, then decoded together by ``SixBit``'s kernel (uuencode) or BytesBase64 (Base64), so the kernels run over
-/// thousands of characters rather than one line's 60. No allocation after `init`.
+/// thousands of characters rather than one line's 60. No allocation: the staging memory is the caller's.
 ///
-/// `@safe`: it holds a buffer over the caller's mapping, read only through spans made inside each call; the caller keeps
-/// the mapping alive while the decoder is used (``init(input:section:)``'s contract).
+/// `@safe`: it holds buffers over the caller's mapping and staging memory, used only through spans made inside each call;
+/// the caller keeps both alive while the decoder is used (``init(input:section:staging:)``'s contract).
 @safe
 struct UUDecoder: ~Copyable {
     private let input: UnsafeRawBufferPointer
@@ -129,19 +129,27 @@ struct UUDecoder: ~Copyable {
     /// The line being read, counting from the body's first (for errors).
     private var line = 0
 
-    private let staging: RawStorage
+    private let staging: UnsafeMutableRawPointer
+    private let stagingCapacity: Int
     /// Base64 characters gathered and not yet decoded (the last 0–3 of a pass, carried to the front).
     private var carried = 0
 
-    static let stagingCapacity = 64 << 10
+    /// The staging bytes extraction gives a decoder.
+    static let stagingByteCount = 64 << 10
 
-    /// - Parameter input: The whole input: a mapping the caller keeps alive.
-    init(input: UnsafeRawBufferPointer, section: UUEncode.Section) {
-        // Unsafe: stores the caller's buffer. Safe: the caller keeps the mapping alive while this reads it.
+    /// - Parameters:
+    ///   - input: The whole input: a mapping the caller keeps alive.
+    ///   - staging: Memory for characters gathered: at least 128 bytes, the caller's alone, alive while the decoder is
+    ///     used.
+    init(input: UnsafeRawBufferPointer, section: UUEncode.Section, staging: UnsafeMutableRawBufferPointer) {
+        // Unsafe: stores the caller's buffers. Safe: the caller keeps the mapping and the staging memory alive while
+        // this uses them (this initializer's contract).
         unsafe self.input = input
         self.section = section
         position = section.body.lowerBound
-        staging = RawStorage(byteCount: Self.stagingCapacity)
+        precondition(staging.count >= 128, "uuencode staging under 128 bytes")
+        unsafe self.staging = staging.baseAddress!
+        stagingCapacity = staging.count
     }
 
     /// Decodes as much as fits in `output` (at least 64 bytes of room, or a piece's room).
@@ -162,8 +170,8 @@ struct UUDecoder: ~Copyable {
         let text = unsafe RawSpan(_unsafeBytes: input)
         // The pointer bound first: a span made from `staging.base` directly crashed Swift 6.4.4's optimizer
         // (CopyPropagation's ownership check), as in `BinHexStream.gather`.
-        let base = unsafe staging.base
-        var staged = unsafe MutableRawSpan(_unsafeStart: base, byteCount: Self.stagingCapacity)
+        let base = unsafe staging
+        var staged = unsafe MutableRawSpan(_unsafeStart: base, byteCount: stagingCapacity)
         let end = section.body.upperBound
         let start = output.byteCount
         var characters = 0
@@ -172,7 +180,7 @@ struct UUDecoder: ~Copyable {
         while position < end, !finished {
             // Room for the longest line in the staging buffer (84 characters) and in the output (63 bytes) after what's
             // staged: otherwise decode what's staged and return.
-            guard characters &+ 84 <= Self.stagingCapacity, stagedBytes &+ 63 <= output.freeCapacity else { break }
+            guard characters &+ 84 <= stagingCapacity, stagedBytes &+ 63 <= output.freeCapacity else { break }
             let lineEnd = text.extracting(position..<end).firstByteOffset(where: { UUEncode.isLineBreak($0) }).map { position &+ $0 } ?? end
             let lineStart = position
             position = lineEnd &+ 1
@@ -218,12 +226,12 @@ struct UUDecoder: ~Copyable {
     private mutating func readBase64(into output: inout OutputRawSpan) throws(MacEncodingError) -> Int {
         // Unsafe: as in `readUU` (and the pointer bound first, as there).
         let text = unsafe RawSpan(_unsafeBytes: input)
-        let base = unsafe staging.base
-        var staged = unsafe MutableRawSpan(_unsafeStart: base, byteCount: Self.stagingCapacity)
+        let base = unsafe staging
+        var staged = unsafe MutableRawSpan(_unsafeStart: base, byteCount: stagingCapacity)
         let end = section.body.upperBound
         let start = output.byteCount
         // At most as many characters as the output has room for, in whole groups.
-        let capacity = min(Self.stagingCapacity, output.freeCapacity / 3 &* 4)
+        let capacity = min(stagingCapacity, output.freeCapacity / 3 &* 4)
         var characters = carried
         while position < end, characters < capacity {
             let window = text.extracting(position..<min(end, position &+ (capacity &- characters)))

@@ -151,7 +151,7 @@ struct LZMAStreamingTests {
         #expect(streamXZ(blocks, outputChunk: 65_536, split: [100_000], decoder: &decoder) == .success(data))
     }
 
-    @Test func xzDictionaryLimits() {
+    @Test func xzDictionaryLimits() throws {
         let data = Array(lzmaSamples().first { $0.name == "text" }!.bytes.prefix(100_000))
         // A header's 1.5 GiB dictionary on a 100 KB file: the window grows only with the output (a limit of 64 KiB
         // holds the dictionary that's used). The block header's dictionary byte (after its size, flags, filter ID,
@@ -168,18 +168,62 @@ struct LZMAStreamingTests {
         let large = largeSample()
         let far = xzCompress(Array((large + large).prefix(5 << 20)), options: lzmaOptions(preset: 0, dictionary: 8 << 20))
         #expect(streamXZ(far, outputChunk: 1 << 20, decoder: &small) == .failure(.limitExceeded))
+        // The limit through `Decompressor`, and its default: 4 GiB, more than any header states, so no stream is
+        // refused by default (2026-12-10: a 512 MiB dictionary failed once its output passed 260 MiB; the bulk tests
+        // decode such streams).
+        #expect(Decompressor().maximumDictionarySize == 1 << 32)
+        #expect(LZMADecoder.defaultMaximumDictionarySize == Decompressor.defaultMaximumDictionarySize)
+        #expect(XZDecoder.defaultMaximumDictionarySize == Decompressor.defaultMaximumDictionarySize)
+        func stream(limit: Int) throws -> Result<[UInt8], BytesError> {
+            var decompressor = try Decompressor(for: .xz(), maximumDictionarySize: limit)
+            return streamDecode(far, outputChunk: 1 << 20, concatenated: true) { input, output throws(BytesError) in
+                try decompressor.decompress(input, into: &output)
+            }.map(\.output)
+        }
+        #expect(try stream(limit: 64 << 10) == .failure(.limitExceeded))
+        #expect(try stream(limit: Decompressor.defaultMaximumDictionarySize) == .success(Array((large + large).prefix(5 << 20))))
     }
 
     /// Size hints, as zip records every entry's size: a new decoder's window is no larger than the hint, so a stream
     /// decodes with its own size as the hint (input split and whole), and one that outgrows a hint smaller than its
-    /// dictionary fails instead of growing the window. (A window an earlier stream made larger stays.) Smaller rooms
-    /// than the dictionary slide more often and decode the same.
+    /// dictionary grows the window: a hint sizes memory, it never fails a stream. (A window an earlier stream made
+    /// larger stays.) Smaller rooms than the dictionary slide more often and decode the same.
+    /// A minimum window (a 7z extraction's largest folder): a small stream's window starts at it, capped by the
+    /// dictionary's, so a larger stream after it needs no new window; without one, the window is the small stream's size.
+    @Test func minimumWindowSize() {
+        let data = Array(largeSample().prefix(1 << 20))
+        let xz = xzCompress(data, preset: 6) // An 8 MiB dictionary: a 12 MiB window with no size.
+        let small = Array(data.prefix(10_000))
+        let smallXZ = xzCompress(small, preset: 6)
+        var plain = XZDecoder()
+        plain.reset(sizeHint: small.count)
+        #expect(streamXZ(smallXZ, outputChunk: 65_536, decoder: &plain) == .success(small))
+        #expect(plain.windowCapacity < 1 << 20)
+        var floored = XZDecoder(minimumWindowSize: data.count)
+        floored.reset(sizeHint: small.count)
+        #expect(streamXZ(smallXZ, outputChunk: 65_536, decoder: &floored) == .success(small))
+        let first = floored.windowCapacity
+        #expect(first >= data.count)
+        floored.reset(sizeHint: data.count)
+        #expect(streamXZ(xz, outputChunk: 65_536, decoder: &floored) == .success(data))
+        #expect(floored.windowCapacity == first)
+        // Capped by the window with no size: a larger minimum allocates no more than that.
+        var capped = XZDecoder(minimumWindowSize: 1 << 40)
+        capped.reset(sizeHint: small.count)
+        #expect(streamXZ(smallXZ, outputChunk: 65_536, decoder: &capped) == .success(small))
+        #expect(capped.windowCapacity <= 12 << 20)
+    }
+
     @Test func sizeHints() throws {
         let data = Array(largeSample().prefix(1 << 20))
         let xz = xzCompress(data, preset: 6) // An 8 MiB dictionary; xz states no sizes in its block headers.
+        for hint in [data.count / 2, 1000, 0] {
+            var fresh = XZDecoder()
+            fresh.reset(sizeHint: hint)
+            #expect(streamXZ(xz, outputChunk: 65_536, split: [7, 19, 1000], decoder: &fresh) == .success(data), "hint \(hint)")
+            #expect(fresh.windowCapacity >= data.count, "hint \(hint)")
+        }
         var decoder = XZDecoder()
-        decoder.reset(sizeHint: data.count / 2)
-        #expect(streamXZ(xz, outputChunk: 65_536, decoder: &decoder) == .failure(.limitExceeded))
         for split in [nil, [7, 19, 1000], [65_542]] as [[Int]?] {
             decoder.reset(sizeHint: data.count)
             #expect(streamXZ(xz, outputChunk: 65_536, split: split, decoder: &decoder) == .success(data), "split \(String(describing: split))")
@@ -187,22 +231,23 @@ struct LZMAStreamingTests {
         decoder.reset(sizeHint: nil)
         #expect(streamXZ(xz, outputChunk: 65_536, decoder: &decoder) == .success(data))
 
-        // Raw LZMA with its end marker and no size (zip's flag bit 1): the maximum caps the output and the window.
+        // Raw LZMA with its end marker and a stated size (zip's flag bit 1): the size caps the output (past it: `mismatch`)
+        // and the window.
         let properties = try LZMAProperties(byte: 0x5D, dictionarySize: 8 << 20)
         let lzma = lzma1Compress(data, options: lzmaOptions(preset: 6), marker: true)
         var lzmaDecoder = LZMADecoder()
         func stream(hint: Int?, split: [Int]? = nil) throws -> Result<(output: [UInt8], consumed: Int), BytesError> {
-            try lzmaDecoder.reset(properties: properties, maximumSize: hint)
+            try lzmaDecoder.reset(properties: properties, uncompressedSize: hint, endsWithMarker: hint != nil)
             return streamDecode(lzma, outputChunk: 65_536, split: split) { input, output throws(BytesError) in
                 try lzmaDecoder.decompress(input, into: &output)
             }
         }
-        #expect(try stream(hint: data.count / 2).map(\.output) == .failure(.limitExceeded))
-        // `reset()` keeps the maximum.
+        #expect(try stream(hint: data.count / 2).map(\.output) == .failure(.mismatch))
+        // `reset()` keeps the size.
         lzmaDecoder.reset()
         #expect(streamDecode(lzma, outputChunk: 65_536) { input, output throws(BytesError) in
             try lzmaDecoder.decompress(input, into: &output)
-        }.map(\.output) == .failure(.limitExceeded))
+        }.map(\.output) == .failure(.mismatch))
         for split in [nil, [7, 19, 1000]] as [[Int]?] {
             #expect(try stream(hint: data.count, split: split).map(\.output) == .success(data), "split \(String(describing: split))")
         }
@@ -487,6 +532,61 @@ struct LZMAStreamingTests {
 /// Every byte of the corruption files changed and every cut; 200 rounds of random input; and the large sample through
 /// every split.
 @Suite(.bulk) struct LZMAStreamingBulkTests {
+    /// 300 MiB of zeros with a 512 MiB dictionary (`TestData/nativezip-formats`, as `xz --lzma2=dict=512MiB` and
+    /// 7-Zip's `-md=512m` write them), streamed through `Decompressor` and `ChunkedDecompressor` with their default
+    /// limit: the old 256 MiB default failed once the output passed 260 MiB. A 256 MiB limit still refuses them.
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: TestData.directory(set: "nativezip-formats").appending(path: "zeros-dict512m.xz").path(percentEncoded: false)), "the large-dictionary files: run Tools/test-data fetch nativezip-formats"))
+    func dictionariesOverTheOldLimit() throws {
+        let xz = try [UInt8](Data(contentsOf: TestData.file(set: "nativezip-formats", name: "zeros-dict512m.xz")))
+        let alone = try [UInt8](Data(contentsOf: TestData.file(set: "nativezip-formats", name: "zeros-dict512m.lzma")))
+        // The `.lzma` file's header: properties, a 32-bit dictionary size, a 64-bit size (all ones: unknown).
+        let properties = try LZMAProperties(byte: alone[0], dictionarySize: alone[1..<5].reversed().reduce(0) { $0 << 8 | Int($1) })
+        let size = alone[5..<13].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        let raw = Array(alone[13...])
+        let formats: [(String, [UInt8], DecompressionFormat)] = [
+            ("xz", xz, .xz()),
+            ("lzma", raw, .lzma(properties, uncompressedSize: size == .max ? nil : Int(size))),
+        ]
+        for (name, input, format) in formats {
+            for limit in [Decompressor.defaultMaximumDictionarySize, 256 << 20] {
+                var decompressor = try Decompressor(for: format, maximumDictionarySize: limit)
+                let result = streamDecode(input, outputChunk: 4 << 20, split: [1 << 16]) { input, output throws(BytesError) in
+                    try decompressor.decompress(input, into: &output)
+                }
+                switch result {
+                case let .success((output, _)):
+                    #expect(limit != 256 << 20, "\(name): decoded with the old limit")
+                    #expect(output.count == 300 << 20 && !output.contains { $0 != 0 }, "\(name)")
+                case let .failure(error):
+                    #expect(limit == 256 << 20 && error == .limitExceeded, "\(name), limit \(limit): \(error)")
+                }
+            }
+        }
+    }
+
+    /// The 512 MiB dictionary's window (516 MiB with its room: the stream states no size) costs only the pages the
+    /// output reaches: 8 MiB decoded raise the footprint by about that.
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: TestData.directory(set: "nativezip-formats").appending(path: "zeros-dict512m.xz").path(percentEncoded: false)), "the large-dictionary files: run Tools/test-data fetch nativezip-formats"))
+    func largeWindowCostsWhatItTouches() async {
+        await #expect(processExitsWith: .success) {
+            let xz = try! [UInt8](Data(contentsOf: TestData.file(set: "nativezip-formats", name: "zeros-dict512m.xz")))
+            var decompressor = XZDecoder()
+            var room = [UInt8](repeating: 0, count: 1 << 20)
+            let before = physicalFootprint()
+            var consumed = 0
+            for _ in 0..<8 {
+                let progress = try! room.withOutputRawSpan { span throws(BytesError) in
+                    try decompressor.decompress(xz.span.bytes.extracting(consumed...), into: &span)
+                }
+                consumed += progress.consumed
+                precondition(progress.produced == 1 << 20, "a full megabyte each call")
+            }
+            precondition(decompressor.windowCapacity >= 512 << 20, "the window: \(decompressor.windowCapacity) bytes")
+            let grown = physicalFootprint() - before
+            precondition(grown < 32 << 20, "8 MiB decoded into a 516 MiB window grew the footprint by \(grown) bytes")
+        }
+    }
+
     @Test func survivesCorruption() throws { try LZMAStreamingTests.checkSurvivesCorruption { _, _ in true } }
 
     @Test func survivesRandomInput() throws { try LZMAStreamingTests.checkSurvivesRandomInput(rounds: 200) }

@@ -1,4 +1,5 @@
-internal import Bytes
+// `package`: ``SevenZipNumber`` is an `IntegerEncoding`, which the tests' header builders write with.
+package import Bytes
 internal import BytesMacros
 internal import Disk
 
@@ -80,6 +81,69 @@ struct CoderFlags {
     @Flag(bit: 5) var hasProperties: Bool
 }
 
+/// 7z's variable-length number (7zFormat.txt's `NUMBER`): the first byte's leading one bits count the bytes that follow
+/// (0 through 8, little-endian), and its remaining bits are the value's top (none after 7 or 8 ones). Every encoding of
+/// a value is read (7-Zip writes the shortest, and reads padded ones); writes use the shortest.
+///
+/// ```swift
+/// let id = try reader.read(.sevenZip)
+/// bytes.append(id, as: .sevenZip)   // test builders
+/// ```
+package struct SevenZipNumber: IntegerEncoding {
+    package init() {}
+
+    package var maximumByteCount: Int { 9 }
+
+    @inline(__always)
+    package func decode(_ bytes: RawSpan, at offset: Int) -> (value: UInt64, byteCount: Int) {
+        let available = bytes.byteCount &- offset
+        guard available > 0 else { return (0, 0) }
+        let first = bytes.load(fromByteOffset: offset, as: UInt8.self)
+        if first & 0x80 == 0 { return (UInt64(first), 1) }
+        // 1 through 8 bytes follow; the first byte keeps `7 - count` bits of the value's top (none for 7 or 8).
+        let count = (~first).leadingZeroBitCount
+        guard available > count else { return (0, 0) }
+        var low: UInt64
+        if available >= 9 {
+            // One load: the 8 bytes after the first, masked to the `count` that belong to the number.
+            low = UInt64(littleEndian: bytes.load(fromByteOffset: offset &+ 1, as: UInt64.self))
+            if count < 8 { low &= (1 &<< UInt64(8 &* count)) &- 1 }
+        } else {
+            low = 0
+            for index in 0..<count {
+                low |= UInt64(bytes.load(fromByteOffset: offset &+ 1 &+ index, as: UInt8.self)) &<< UInt64(8 &* index)
+            }
+        }
+        guard count < 8 else { return (low, 9) }
+        return (low | UInt64(first & (0x7F &>> UInt8(count))) &<< UInt64(8 &* count), count &+ 1)
+    }
+
+    package func byteCount(of value: UInt64) -> Int? {
+        // `count` extra bytes hold `8 × count` bits, and the first byte `7 - count` more: 7 bits in one byte, 14 in two,
+        // …, 56 in eight, 64 in nine.
+        if value < 0x80 { return 1 }
+        for count in 1...7 where value < 1 &<< UInt64(7 &* (count &+ 1)) {
+            return count &+ 1
+        }
+        return 9
+    }
+
+    package func encode(_ value: UInt64, byteCount: Int, to bytes: inout MutableRawSpan, at offset: Int) {
+        let count = byteCount &- 1
+        var first = UInt8(truncatingIfNeeded: 0xFF00 &>> count)
+        if count < 8 { first |= UInt8(truncatingIfNeeded: value &>> UInt64(8 &* count)) }
+        bytes.storeBytes(of: first, toByteOffset: offset, as: UInt8.self)
+        for index in 0..<count {
+            bytes.storeBytes(of: UInt8(truncatingIfNeeded: value &>> UInt64(8 &* index)), toByteOffset: offset &+ 1 &+ index, as: UInt8.self)
+        }
+    }
+}
+
+package extension IntegerEncoding where Self == SevenZipNumber {
+    /// 7z's variable-length number (``SevenZipNumber``).
+    static var sevenZip: SevenZipNumber { SevenZipNumber() }
+}
+
 /// What a header's streams info describes: pack streams, folders, and the folders' substreams, appended to a
 /// ``Database``.
 struct StreamsRanges {
@@ -129,50 +193,29 @@ package struct HeaderParser: ~Copyable, ~Escapable {
 
     // MARK: Primitives
 
+    // Each primitive maps a read's `BytesError` to ``malformed``, read once the read has failed (the cursor where it
+    // stopped).
+
     @_lifetime(self: copy self)
     mutating func byte() throws(SevenZipError) -> UInt8 {
-        do throws(BytesError) {
-            return try reader.read(Byte.self).rawValue
-        } catch {
-            throw malformed
-        }
+        try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(Byte.self).rawValue }
     }
 
     @_lifetime(self: copy self)
     mutating func uint32() throws(SevenZipError) -> UInt32 {
-        do throws(BytesError) {
-            return try reader.read(Byte4.self, .littleEndian)
-        } catch {
-            throw malformed
-        }
+        try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(Byte4.self, .littleEndian) }
     }
 
     @_lifetime(self: copy self)
     mutating func uint64() throws(SevenZipError) -> UInt64 {
-        do throws(BytesError) {
-            return try reader.read(Byte8.self, .littleEndian)
-        } catch {
-            throw malformed
-        }
+        try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(Byte8.self, .littleEndian) }
     }
 
-    /// 7z's variable-length number: the first byte's leading one bits count the bytes that follow (little-endian),
-    /// its remaining bits are the top of the value. One count, then the bytes as one read.
+    /// 7z's variable-length number (``SevenZipNumber``).
     @inline(__always)
     @_lifetime(self: copy self)
     package mutating func number() throws(SevenZipError) -> UInt64 {
-        let first = try byte()
-        if first & 0x80 == 0 { return UInt64(first) }
-        // 1 through 8 bytes follow; the first byte keeps `7 - count` bits of the value's top (none for 7 or 8).
-        let count = (~first).leadingZeroBitCount
-        let low: UInt64
-        do throws(BytesError) {
-            low = try reader.read(UInt64.self, byteCount: count, .littleEndian)
-        } catch {
-            throw malformed
-        }
-        guard count < 8 else { return low }
-        return low | UInt64(first & (0x7F &>> UInt8(count))) &<< UInt64(8 &* count)
+        try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(.sevenZip) }
     }
 
     /// A number used as a count or index: at most `Int32.max` (7-Zip's own limit, `kNumMax`).
@@ -203,17 +246,14 @@ package struct HeaderParser: ~Copyable, ~Escapable {
 
     @_lifetime(self: copy self)
     mutating func skip(_ count: Int) throws(SevenZipError) {
-        do throws(BytesError) {
-            try reader.skip(byteCount: count)
-        } catch {
-            throw malformed
-        }
+        try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.skip(byteCount: count) }
     }
 
     /// The next `count` bytes, borrowed from the header.
     @_lifetime(copy self)
     @_lifetime(self: copy self)
     mutating func bytes(_ count: Int) throws(SevenZipError) -> RawSpan {
+        // Not `rethrowing`: it returns only escapable values.
         do throws(BytesError) {
             return try reader.read(byteCount: count)
         } catch {
@@ -224,11 +264,9 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     /// A coder's flags byte.
     @_lifetime(self: copy self)
     mutating func coderFlags() throws(SevenZipError) -> CoderFlags {
-        do throws(BytesError) {
-            return try reader.read(CoderFlags.self)
-        } catch {
-            // Bit 7 says alternative methods follow (7-Zip has never written them), bit 6 is reserved.
-            throw error == .insufficientData ? malformed : .unsupportedFeature("alternative coder methods")
+        // Bit 7 says alternative methods follow (7-Zip has never written them), bit 6 is reserved.
+        try rethrowing(as: { $0 == .insufficientData ? malformed : .unsupportedFeature("alternative coder methods") }) {
+            () throws(BytesError) in try reader.read(CoderFlags.self)
         }
     }
 
@@ -236,11 +274,7 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     @_lifetime(self: copy self)
     mutating func methodID(byteCount: Int) throws(SevenZipError) -> UInt64 {
         guard byteCount > 0 else { return 0 }
-        do throws(BytesError) {
-            return try reader.read(UInt64.self, byteCount: byteCount, .bigEndian)
-        } catch {
-            throw malformed
-        }
+        return try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(UInt64.self, byteCount: byteCount, .bigEndian) }
     }
 
     /// Skips a property's data: its size, then that many bytes.
@@ -743,9 +777,9 @@ extension HeaderParser {
                     kind = .file
                 }
             }
-            let modification = index < modificationTimes.count ? modificationTimes[index].map(Self.timestamp(fromFileTime:)) : nil
-            let creation = index < creationTimes.count ? creationTimes[index].map(Self.timestamp(fromFileTime:)) : nil
-            let access = index < accessTimes.count ? accessTimes[index].map(Self.timestamp(fromFileTime:)) : nil
+            let modification = index < modificationTimes.count ? modificationTimes[index].map { Timestamp(windowsFileTime: $0) } : nil
+            let creation = index < creationTimes.count ? creationTimes[index].map { Timestamp(windowsFileTime: $0) } : nil
+            let access = index < accessTimes.count ? accessTimes[index].map { Timestamp(windowsFileTime: $0) } : nil
             entries.append(SevenZipEntry(
                 index: index, path: path, kind: kind, size: UInt64(size), crc: crc, modificationTime: modification, creationTime: creation,
                 accessTime: access, attributes: attribute, isEncrypted: folder >= 0 && database.folders[folder].isEncrypted, isAnti: isAnti,
@@ -753,11 +787,5 @@ extension HeaderParser {
             ))
         }
         return entries
-    }
-
-    /// A Windows FILETIME (100-nanosecond intervals since 1601) as a Unix timestamp.
-    static func timestamp(fromFileTime value: UInt64) -> Timestamp {
-        let seconds = Int64(value / 10_000_000) - 11_644_473_600
-        return Timestamp(seconds: seconds, nanoseconds: UInt32(value % 10_000_000) * 100)
     }
 }

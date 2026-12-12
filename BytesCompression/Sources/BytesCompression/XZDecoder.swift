@@ -26,7 +26,7 @@ public import Bytes
 /// ``LZMA2Decoder/decompressAll(_:into:)``, which decodes into the caller's whole output.
 @safe
 package struct XZDecoder: ~Copyable {
-    /// The default ``maximumDictionarySize``: 256 MiB, four times what `xz -9` uses.
+    /// The default ``maximumDictionarySize``: 4 GiB, as `LZMADecoder`'s (an LZMA2 dictionary is at most 4 GiB less 1).
     package static var defaultMaximumDictionarySize: Int { LZMADecoder.defaultMaximumDictionarySize }
 
     /// The most dictionary the window keeps. A block whose dictionary is larger decodes until its output
@@ -39,6 +39,8 @@ package struct XZDecoder: ~Copyable {
 
     /// The file's decompressed size, if known: no window is larger.
     private var sizeHint: Int?
+    /// For raw LZMA2 (``reset(rawDictionarySize:sizeHint:)``): the dictionary size. `nil` for xz files.
+    private var rawDictionarySize: Int?
 
     private var workspace = LZMAWorkspace(count: LZMAProbabilities.count(lc: 4, lp: 0))
     var window = LZMAWindow()
@@ -72,6 +74,8 @@ package struct XZDecoder: ~Copyable {
         case footer
         /// After a stream: padding, another stream, or the end.
         case streamPadding
+        /// After raw LZMA2's end marker: the end (bytes after it are left alone).
+        case rawEnd
     }
 
     /// The current block's header and progress.
@@ -91,9 +95,13 @@ package struct XZDecoder: ~Copyable {
 
     /// Creates a decoder, allocating its probability model.
     ///
-    /// - Parameter maximumDictionarySize: The most dictionary the window may keep.
-    package init(maximumDictionarySize: Int = XZDecoder.defaultMaximumDictionarySize) {
+    /// - Parameters:
+    ///   - maximumDictionarySize: The most dictionary the window may keep.
+    ///   - minimumWindowSize: The least window a block with a known size starts with (`LZMAWindow.minimumSize`).
+    package init(maximumDictionarySize: Int = XZDecoder.defaultMaximumDictionarySize, minimumWindowSize: Int = 0) {
+        precondition(maximumDictionarySize >= 0, "a negative dictionary limit")
         self.maximumDictionarySize = maximumDictionarySize
+        window.minimumSize = max(minimumWindowSize, 0)
     }
 
     /// Prepares to decode a new file, discarding output not yet delivered. Keeps the allocations, and the last
@@ -103,22 +111,64 @@ package struct XZDecoder: ~Copyable {
         failure = nil
         registers.position = 0
         window.restart()
+        if let rawDictionarySize {
+            check = .none
+            startBlock(headerSize: 0, compressedSize: nil, uncompressedSize: nil, dictionarySize: rawDictionarySize)
+        }
     }
 
     /// Prepares to decode a new file whose decompressed size the container records (zip does), discarding output
     /// not yet delivered.
     ///
-    /// - Parameter sizeHint: The file's decompressed size, or `nil` if unknown. No block's window is made larger (one
-    ///   an earlier file made larger stays), so a small file with a large dictionary costs only its size. A file that
-    ///   outgrows a window smaller than its dictionary throws ``BytesError/limitExceeded``.
+    /// - Parameter sizeHint: The file's decompressed size, or `nil` if unknown. No block's window is made larger at first
+    ///   (one an earlier file made larger stays), so a small file with a large dictionary costs only its size. It only
+    ///   sizes memory: a file that outgrows it grows the window, up to its size with no hint.
     package mutating func reset(sizeHint: Int?) {
         self.sizeHint = sizeHint.map { max($0, 0) }
+        rawDictionarySize = nil
         reset()
+    }
+
+    /// Prepares to decode raw LZMA2 chunks (7z's LZMA2 coder: no xz framing), from the first chunk through the end
+    /// marker (a 0 control byte), discarding output not yet delivered. ``reset()`` then starts another such stream.
+    ///
+    /// - Parameters:
+    ///   - rawDictionarySize: The dictionary size the stream was made with (the coder's property byte says): matches
+    ///     reaching farther are rejected. At most `UInt32.max`.
+    ///   - sizeHint: As ``reset(sizeHint:)``'s.
+    package mutating func reset(rawDictionarySize: Int, sizeHint: Int?) {
+        precondition((0...Int(UInt32.max)).contains(rawDictionarySize), "an LZMA2 dictionary size out of range")
+        self.sizeHint = sizeHint.map { max($0, 0) }
+        self.rawDictionarySize = rawDictionarySize
+        reset()
+    }
+
+    /// Starts a block (or a raw LZMA2 stream, with no header): its sizes, and a window for its dictionary.
+    private mutating func startBlock(headerSize: Int, compressedSize: Int?, uncompressedSize: Int?, dictionarySize: Int) {
+        block = Block(
+            headerSize: headerSize, compressedSize: compressedSize, uncompressedSize: uncompressedSize,
+            dictionarySize: dictionarySize
+        )
+        registers.position = 0
+        let knownSize = switch (uncompressedSize, sizeHint) {
+        case let (size?, hint?): min(size, hint)
+        case let (size, hint): size ?? hint
+        }
+        window.start(
+            dictionarySize: max(dictionarySize, LZMAModel.minimumDictionarySize), knownSize: knownSize,
+            // Room for the largest chunk (2 MiB), which decodes whole, after a slide (which keeps up to 63 bytes more
+            // than the dictionary).
+            maximumDictionarySize: maximumDictionarySize, minimumRoom: (2 << 20) &+ 64, roomLimit: windowRoomLimit
+        )
+        stage = .chunk
     }
 
     /// Whether the decoder is after a stream's end, with all its output delivered: the file may end here, or
     /// stream padding or another stream may follow.
-    package var isFinished: Bool { stage == .streamPadding && window.delivered == registers.position }
+    package var isFinished: Bool { (stage == .streamPadding || stage == .rawEnd) && window.delivered == registers.position }
+
+    /// The window's size in bytes: what streaming has allocated (tests check a size hint bounds it, and that it grows).
+    package var windowCapacity: Int { window.capacity }
 
     /// The most unconsumed input a call may need before it can make progress: the largest LZMA2 chunk, 6 bytes of
     /// header and 64 KiB of data.
@@ -140,8 +190,7 @@ package struct XZDecoder: ~Copyable {
     ///   stream; ``BytesError/unsupported`` for a filter other than LZMA2 alone, a reserved check type, or reserved
     ///   flags (SHA-256 checks are read but not verified); ``BytesError/insufficientData``
     ///   for a block header whose fields run past its end; ``BytesError/limitExceeded`` for a dictionary larger than
-    ///   ``maximumDictionarySize`` once it's needed, or a file outgrowing the window its size hint made. After an error, every call throws it until the
-    ///   next ``reset()``.
+    ///   ``maximumDictionarySize`` once it's needed. After an error, every call throws it until the next ``reset()``.
     package mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
         if let failure { throw failure }
         do throws(BytesError) {
@@ -166,8 +215,8 @@ package struct XZDecoder: ~Copyable {
             }
             let available = count &- position
             let needsInput = TransformProgress(consumed: position, produced: produced, status: .needsInput)
-            if available == 0 {
-                let status: TransformStatus = stage == .streamPadding ? .finished : .needsInput
+            if available == 0 || stage == .rawEnd {
+                let status: TransformStatus = stage == .streamPadding || stage == .rawEnd ? .finished : .needsInput
                 return TransformProgress(consumed: position, produced: produced, status: status)
             }
             let bytes = input.extracting(droppingFirst: position)
@@ -197,27 +246,19 @@ package struct XZDecoder: ~Copyable {
                 guard available >= headerSize else { return needsInput }
                 let header = try XZ.blockHeader(bytes, headerSize: headerSize)
                 position &+= headerSize
-                block = Block(
+                startBlock(
                     headerSize: headerSize, compressedSize: header.compressedSize, uncompressedSize: header.uncompressedSize,
                     dictionarySize: header.dictionarySize
                 )
-                registers.position = 0
-                let knownSize = switch (header.uncompressedSize, sizeHint) {
-                case let (size?, hint?): min(size, hint)
-                case let (size, hint): size ?? hint
-                }
-                window.start(
-                    dictionarySize: max(header.dictionarySize, LZMAModel.minimumDictionarySize), knownSize: knownSize,
-                    // Room for the largest chunk (2 MiB), which decodes whole, after a slide (which keeps up to 63
-                    // bytes more than the dictionary).
-                    maximumDictionarySize: maximumDictionarySize, minimumRoom: (2 << 20) &+ 64, roomLimit: windowRoomLimit
-                )
-                stage = .chunk
 
             case .chunk:
                 let control = Byte(bytes.load(fromByteOffset: 0, as: UInt8.self))
                 if control == 0 {
                     position &+= 1
+                    if rawDictionarySize != nil {
+                        stage = .rawEnd
+                        continue
+                    }
                     block.compressed &+= 1
                     if let size = block.compressedSize, block.compressed != size { throw .mismatch }
                     if let size = block.uncompressedSize, block.uncompressed != size { throw .mismatch }
@@ -364,6 +405,9 @@ package struct XZDecoder: ~Copyable {
                     break
                 }
                 if stage == .streamPadding { return needsInput } // Part of a group of zeros.
+
+            case .rawEnd:
+                preconditionFailure("returned above")
             }
         }
     }
@@ -383,13 +427,13 @@ extension XZDecoder: ResettableByteTransform {
     package typealias Failure = BytesError
 
     /// Decodes as ``decompress(_:into:)`` does. At `.finish`, input that ends inside a stream throws
-    /// ``BytesError/insufficientData``; otherwise the end of a stream reads as ``TransformStatus/needsInput``,
-    /// since another may follow.
+    /// ``BytesError/insufficientData``; otherwise the end of an xz stream reads as ``TransformStatus/needsInput``,
+    /// since another may follow (raw LZMA2's end is final: ``TransformStatus/finished``).
     package mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         var progress = try decompress(input, into: &output)
         if flush == .finish {
             if progress.status == .needsInput { throw .insufficientData } // The input ended inside a stream.
-        } else if progress.status == .finished {
+        } else if progress.status == .finished && rawDictionarySize == nil {
             progress.status = .needsInput
         }
         return progress

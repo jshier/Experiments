@@ -3,7 +3,7 @@
 Disk is the disk-writing half of NativeAEA and NativeZipArchive, extracted: a destination opened once, entries made
 relative to it with the kernel refusing anything that leaves it, APFS transparent compression as Apple's extractors
 write it, and a scheduler that keeps CPU work outside a small file-system limit. Its clients are archive readers
-(NativeAEA's walkers, NativeZip's planner) and an app (Nunarchiver). The measurements behind each choice are in
+(NativeAEA's walkers, NativeZip's planner) and an app (Unwrap). The measurements behind each choice are in
 [RESULTS.md](RESULTS.md); the lessons it inherits are in the repository's AGENTS.md and NativeAEA's
 [ARCHITECTURE.md](../NativeAEA/ARCHITECTURE.md), whose extraction this generalizes.
 
@@ -68,7 +68,9 @@ descriptor:
   fails). A hard link to a copy's path links the copy; a copy of a hard link, a copy, or a link to a copy copies what it
   resolves to, resolved at planning (the copies are made in parallel: none reads another); a copy of a symbolic link is
   refused. A copy of a path with nothing planned copies a file already there, but fails if a later entry makes one there
-  (checked before the pass). The source is opened `O_NONBLOCK`, so a FIFO there is refused at once rather than waited
+  (checked before the pass, through the volume's probe for names that fold alike: a probe that fails fails the copy
+  with its error, as the copy can't be known safe). The copies are timed as `ExtractionPhase.fileCopies`, refused
+  links' copies as `.refusedLinkCopies`. The source is opened `O_NONBLOCK`, so a FIFO there is refused at once rather than waited
   on.
 - **What the volume can't hold** isn't a failure (`VolumeShortfalls`, counted on the destination and shared with
   reopened ones): a quarantine it refuses, a hard link copied, a symbolic link or special file it refuses (skipped),
@@ -158,7 +160,12 @@ don't apply (the path is the caller's, links in it followed as `open` follows th
   its first pass took 94 ms for 256 MB against 137 ms of page faults on the file; cached, 131 against 12. A clone
   would cost nothing to make but has its own page cache (1.5 s against 46 ms for a cached gigabyte), and FAT has none.
   Removing the media under a mapping of an APFS volume's file presumably still faults (not tested): only reading
-  instead of mapping would avoid that.
+  instead of mapping would avoid that. `isPrivateCopy` says which was mapped. `willNeed(_:)` asks the kernel to read
+  a range in ahead (`MADV_WILLNEED`, advice only), and `ReadAhead` keeps a sequential reader's window asked for with
+  it: 32 MiB ahead, asked again once the reader is within half a window of the end, nothing for runs under 1 MiB,
+  started over when the reader moves to another file (NativeRar's solid streams decoded on one thread: 1.6 s →
+  1.05–1.35 s cold, RESULTS.md 2026-12-10). Its rule is a pure step (`step(sameFile:from:to:)`), tested apart from
+  the advice.
 - `OutputFile`: one file created at a path (`O_EXCL`, or truncated when replacing), written with positioned writes
   to the end (`write(_:at:)`, the same loop the writers use), closed by `close()` (which reports `close`'s error:
   the last sign data didn't reach the disk): NativeAEA's decryption to a file.
@@ -262,7 +269,7 @@ sequenceDiagram
     L->>K: openat, pwrite / fsetxattr, fsetattrlist (or fchflags), close
     W->>S: release(contents)
     P->>P: plan ends: close queue, await writers
-    P->>K: hard links, special files, symbolic links, deferred metadata, refused links' copies, directories (lanes of width)
+    P->>K: file copies, hard links, special files, symbolic links, deferred metadata, refused links' copies, directories (lanes of width)
 ```
 
 `Extraction.run(into:source:settings:_:)` is `@concurrent`; everything inside is `nonisolated(nonsending)`. It starts the
@@ -285,6 +292,17 @@ last write (NativeZip checks an entry's CRC-32 after writing it): it throws, and
 file is forgotten: it was never made). A source's own error comes back as it threw it, in `DiskError.source(any Error)` (`sourceError`).
 
 `MemorySource` (an `@unsafe` initializer over a mapped or held buffer) is the source for contents already in memory.
+
+**What the formats' drivers share** (`ExtractionHelpers.swift`). A source that decodes keeps a decoder and a buffer per
+writer: `WriterLocal<Value>` (`Value` may be noncopyable) holds one slot per writer, made on that writer's first use
+and reached through `FileOutput.writerIndex`. A writer's jobs run one at a time, so a slot is never used by two jobs at
+once; that guarantee, which RAR's, 7z's, and Zip's sources each relied on, is written down there once. The slots are a
+fixed table each writer writes only at its own index, so making one takes no lock. Around the run:
+`ExpectedWork` sums a header walk's entries and file bytes with saturation for `ExtractionProgress.addExpected(_:)`;
+`Extraction.run(into:source:settings:mappingDisk:_:)` is the run for a format whose plan and source fail with its own
+error type, Disk's errors mapped into it and the target closed on every path; `EntryError.flattened(_:)` does the
+same mapping for a failure listed without stopping. `Timestamp(windowsFileTime:)` converts RAR's and 7z's FILETIMEs,
+exactly for every value.
 
 **Large files in pieces** (`PieceSource`, `Planner.beginLargeFile`, `piece(_:of:at:count:)`): NativeAEA's design.
 The planner opens the file, and each piece is a job; every piece writes in its turn, in order (a `Mutex` plus

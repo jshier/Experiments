@@ -64,7 +64,11 @@ public enum JSON {
         // Each run ends at the next quote, which closes the string unless the run ends in an escape (`\"`).
         while true {
             let run = try reader.read(bytesTerminatedBy: 0x22)
-            text.reserveCapacity(text.count + run.byteCount)
+            // At least doubled when it grows: an exact reserve per run would reallocate for every escaped quote
+            // (quadratic in a string full of them).
+            if text.capacity < text.count + run.byteCount {
+                text.reserveCapacity(max(text.count + run.byteCount, 2 * text.capacity))
+            }
             var bytes = AlignedBytesReader(run)
             var quoteEscaped = false
             while !bytes.isAtEnd {

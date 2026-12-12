@@ -74,7 +74,8 @@ func registerAllocationBenchmarks(_ others: [(name: String, run: () -> Void)]) {
     // "for-in Bytes (UInt8)", `let reader = BytesReader(span); for byte in reader`, allocates once per loop
     // (Swift 6.4.2): a `~Copyable` `let` is boxed, and the iterator's borrow dependence on the box keeps the
     // optimizer from moving it to the stack. Its gate's threshold is 1, so the check reports the fix as an
-    // improvement. A `var` reader isn't boxed:
+    // improvement: it's the canary for compiler bug 22 (`~/Scratch/swift-bugs/22-swift-noncopyable-let-for-in-heap-
+    // allocates.md`), kept at 1 on purpose, not a malloc to remove here. A `var` reader isn't boxed:
     register("Read: \(forInBytes.name)") {
         let source = source.value
         blackHole(forInBytes.read(source.span.bytes))

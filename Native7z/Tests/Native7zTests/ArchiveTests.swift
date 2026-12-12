@@ -2,6 +2,7 @@ import Bytes
 import BytesTesting
 import BytesTestSupport
 import Disk
+import DiskTesting
 import Foundation
 import Native7z
 import System
@@ -93,7 +94,7 @@ struct ArchiveTests {
         let url = directory.path("damaged.7z")
         try Data(bytes).write(to: url)
         var options = SevenZipExtractionOptions()
-        options.stopsOnFirstFailure = false
+        options.disk.stopsOnFirstFailure = false
 
         let unchecked = try SevenZipArchive(path: FilePath(url.path(percentEncoded: false)), password: Fixtures.password)
         let (before, _) = try await Fixtures.extract(unchecked, into: directory, name: "unchecked", options: options)
@@ -108,7 +109,7 @@ struct ArchiveTests {
         let (after, _) = try await Fixtures.extract(checked, into: directory, name: "checked", options: options)
         #expect(after.failures.count == before.failures.count)
         #expect(after.failures.allSatisfy { !$0.error.isPasswordFailure }, "\(after.failures)")
-        let verified = await checked.verify(password: Fixtures.password)
+        let verified = try await checked.verify(password: Fixtures.password)
         #expect(!verified.isEmpty)
         #expect(verified.allSatisfy { !$0.error.isPasswordFailure }, "\(verified)")
         // Another password starts unverified.

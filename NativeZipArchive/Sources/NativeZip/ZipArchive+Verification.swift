@@ -1,11 +1,13 @@
+internal import BytesAsync
 import Foundation
-import Synchronization
+import System
 
 public extension ZipArchive {
     /// Decompresses every non-directory entry (in parallel) and checks its size and CRC-32 without writing
     /// anything.
     ///
-    /// A failing entry doesn't stop the others. Failures are collected, so this doesn't throw.
+    /// A failing entry doesn't stop the others: failures are collected and returned. Entries are checked largest
+    /// first on several workers (so one big entry doesn't start last), or in the order given on one.
     ///
     /// `@concurrent`: the decompression runs off the caller's actor, in child tasks of the call.
     ///
@@ -14,31 +16,63 @@ public extension ZipArchive {
     ///   - maxConcurrency: The most entries to decompress at once.
     ///   - password: The password, for encrypted entries.
     /// - Returns: The entries that failed and why (the errors of ``contents(of:using:password:_:)-77zt7``), in the
-    ///   order given. Empty means every entry is intact. If the task is cancelled, the entries not checked are
-    ///   returned with ``ZipError/cancelled``.
+    ///   order given, each with the path it would be extracted to (`archive` is this archive's ``path``). Empty means
+    ///   every entry is intact.
+    /// - Throws: ``ZipError/cancelled`` if the task is cancelled before every entry was checked (entries already
+    ///   being decompressed finish first); a cancellation that comes after the last check returns the result.
     @concurrent
     func verify(
         _ entries: [ZipEntry]? = nil,
         maxConcurrency: Int = ProcessInfo.processInfo.activeProcessorCount,
         password: String? = nil
-    ) async -> [(entry: ZipEntry, error: ZipError)] {
-        let indexed = Array((entries ?? self.entries).filter { $0.kind != .directory }.enumerated())
-        let failures = FailureLog(count: indexed.count)
-        // The body never throws (failures are recorded instead), so neither does the loop.
-        await forEachConcurrently(indexed, maxConcurrency: maxConcurrency, weight: \.element.uncompressedSize) {
-            [self] item, decoder in
+    ) async throws(ZipError) -> [ZipExtractionFailure] {
+        let selected = entries ?? self.entries
+        // The entries to check (not directories), by their index in `selected`: one array, reserved, sorted in place.
+        var order: [Int] = []
+        order.reserveCapacity(selected.count)
+        var withData = 0
+        var bytes: UInt64 = 0
+        for (index, entry) in selected.enumerated() where entry.kind != .directory {
+            order.append(index)
+            if entry.uncompressedSize > 0 { withData += 1 }
+            // Saturated: a damaged or hostile directory claims sizes as large as it likes.
+            let (sum, overflow) = bytes.addingReportingOverflow(entry.uncompressedSize)
+            bytes = overflow ? .max : sum
+        }
+        // Workers by the work, as Disk sizes writers (`ExpectedWork`): no more than entries with data, and one more
+        // per MiB decoded; a worker costs its task and decoder (`forEachClaimed` starts none past the items).
+        let workers = min(max(maxConcurrency, 1), max(withData, 1), 1 + Int(clamping: bytes >> 20))
+        // Several workers claim largest-first (longest-processing-time scheduling); one keeps the order given.
+        if workers > 1 { order.sort { selected[$0].uncompressedSize > selected[$1].uncompressedSize } }
+        let results = await forEachClaimed(order.count, workers: workers, state: { VerificationWorker() }) {
+            [self, order] claim, worker in
+            // Cancelled: the claims go on (`forEachClaimed`), but nothing more is checked; the throw below reports it.
+            if Task.isCancelled { return }
+            let index = order[claim]
             do throws(ZipError) {
-                try contents(of: item.element, using: &decoder, password: password) { _ in }
-                failures.checked(index: item.offset)
+                try contents(of: selected[index], using: &worker.decoder, password: password) { _ in }
             } catch {
-                failures.record(index: item.offset, entry: item.element, error: error)
+                // A decoder stopped by the task's cancellation didn't check its entry (none throws `.cancelled` today;
+                // one that did otherwise is the entry's failure).
+                if error == .cancelled, Task.isCancelled { return }
+                worker.failures.append((index, error))
             }
+            worker.checked += 1
+        } finish: { worker in
+            (failures: worker.failures, checked: worker.checked)
         }
-        // Cancelled: workers stopped claiming entries. Those never checked aren't reported intact.
-        for (index, entry) in indexed where !failures.wasChecked(index) {
-            failures.record(index: index, entry: entry, error: .cancelled)
+        var checked = 0
+        var failures: [(index: Int, error: ZipError)] = []
+        for result in results {
+            checked += result.checked
+            failures += result.failures
         }
-        return failures.sorted()
+        // Entries left unchecked must not read as intact.
+        guard checked == order.count else { throw .cancelled }
+        return failures.sorted { $0.index < $1.index }.map { failure in
+            let entry = selected[failure.index]
+            return ZipExtractionFailure(archive: path, entry: entry, path: ZipExtractor.cleaned(entry.path), error: failure.error)
+        }
     }
 
     /// Whether `password` passes `entry`'s password check: the traditional cipher's check byte, or AES's
@@ -67,35 +101,12 @@ public extension ZipArchive {
     }
 }
 
-/// Results from concurrent workers: failures, and which entries were checked at all.
-private final class FailureLog: Sendable {
-    private struct State {
-        var failures: [(index: Int, entry: ZipEntry, error: ZipError)] = []
-        var checked: [Bool]
-    }
-
-    private let state: Mutex<State>
-
-    init(count: Int) {
-        state = Mutex(State(checked: Array(repeating: false, count: count)))
-    }
-
-    func checked(index: Int) {
-        state.withLock { $0.checked[index] = true }
-    }
-
-    func record(index: Int, entry: ZipEntry, error: ZipError) {
-        state.withLock { state in
-            state.checked[index] = true
-            state.failures.append((index, entry, error))
-        }
-    }
-
-    func wasChecked(_ index: Int) -> Bool {
-        state.withLock { $0.checked[index] }
-    }
-
-    func sorted() -> [(entry: ZipEntry, error: ZipError)] {
-        state.withLock { $0.failures.sorted { $0.index < $1.index }.map { ($0.entry, $0.error) } }
-    }
+/// One verification worker's state: its decoder, kept across the entries it claims, and what it found (merged once
+/// the workers are done: no lock per entry).
+private struct VerificationWorker: ~Copyable {
+    var decoder = ZipDecoder()
+    /// Failures by their entry's index in the selection.
+    var failures: [(index: Int, error: ZipError)] = []
+    /// Entries checked, failed or intact.
+    var checked = 0
 }

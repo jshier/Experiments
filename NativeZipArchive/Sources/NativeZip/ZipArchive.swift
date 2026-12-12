@@ -21,7 +21,12 @@ public struct ZipEntry: Sendable {
     }
 
     /// The entry's name as stored, relative to the archive root. UTF-8 if it validates, otherwise code page 437.
-    public let path: String
+    ///
+    /// Made on each use (read it once where it's used repeatedly): extraction and verification read the name's bytes
+    /// instead. An entry keeps its archive's mapping alive, as the archive does, until the last copy of either goes.
+    public var path: String { name.string }
+    /// The name: its bytes in the mapped central directory, or a converted copy.
+    let name: Name
     /// What the entry is.
     public let kind: Kind
     /// The compression method: see ``ZipArchive/Method``.
@@ -70,6 +75,64 @@ public struct ZipEntry: Sendable {
     // can't use it.)
     /// Whether the entry is encrypted (flag bit 0). See ``encryption`` for how.
     @inlinable public var isEncrypted: Bool { flags & 0x1 != 0 }
+}
+
+extension ZipEntry {
+    /// An entry's name without a `String` per entry: the UTF-8 bytes where the central directory stores them (the
+    /// entry keeps the mapping alive), or an owned copy where they had to be converted (code page 437, the Unicode path
+    /// extra field, MS-DOS backslashes). A `String` is made only for errors and display (``ZipEntry/path``).
+    struct Name: Sendable {
+        enum Storage {
+            /// `count` bytes at `offset` in `file`, valid UTF-8 (checked while parsing).
+            case mapped(MappedFile, offset: Int, count: Int)
+            /// A converted name.
+            case owned(String)
+        }
+
+        let storage: Storage
+
+        init(_ storage: Storage) {
+            self.storage = storage
+        }
+
+        /// An owned name: a converted one, or a label for errors (`"payload"`).
+        init(_ string: String) {
+            storage = .owned(string)
+        }
+
+        /// The name as a `String`, made now.
+        var string: String {
+            switch storage {
+            case let .mapped(file, offset, count):
+                // Validated as the directory was parsed: never the empty fallback.
+                if let utf8 = try? UTF8Span(validating: Span(viewing: file.bytes.extracting(offset..<offset + count))) {
+                    String(copying: utf8)
+                } else {
+                    ""
+                }
+            case let .owned(string):
+                string
+            }
+        }
+
+        /// Calls `body` with the name's UTF-8 bytes.
+        func withBytes<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+            switch storage {
+            case let .mapped(file, offset, count):
+                try body(file.bytes.extracting(offset..<offset + count))
+            case let .owned(string):
+                try body(string.utf8.span.bytes)
+            }
+        }
+
+        /// The name's last byte, if it has one.
+        var lastByte: UInt8? {
+            withBytes { bytes in
+                let span = Span<UInt8>(viewing: bytes)
+                return span.isEmpty ? nil : span[span.count - 1]
+            }
+        }
+    }
 }
 
 // MARK: - Packed fields
@@ -203,7 +266,7 @@ public struct ZipArchive: Sendable {
             throw ZipError(error)
         }
         self.file = file
-        (entries, comment, leadingByteCount) = try Self.readDirectory(file.bytes)
+        (entries, comment, leadingByteCount) = try Self.readDirectory(file)
     }
 
     /// Opens and indexes the archive at a file URL: ``init(path:)`` for Foundation's callers.
@@ -226,7 +289,8 @@ extension ZipArchive {
         var isSaturated: Bool { entryCount == UInt16.max || size == UInt32.max || offset == UInt32.max }
     }
 
-    private static func readDirectory(_ archive: RawSpan) throws(ZipError) -> (entries: [ZipEntry], comment: String, leading: UInt64) {
+    private static func readDirectory(_ file: MappedFile) throws(ZipError) -> (entries: [ZipEntry], comment: String, leading: UInt64) {
+        let archive = file.bytes
         let eocdOffset = try findEndOfCentralDirectory(archive)
         let (location, comment) = try readCentralDirectoryLocation(archive, eocdOffset: eocdOffset)
 
@@ -250,18 +314,20 @@ extension ZipArchive {
         } catch {
             throw error.zipError("central directory")
         }
+        // Where the directory starts in the file: names are kept as offsets into it.
+        let base = Int(truncatingIfNeeded: location.offset + leading)
         // An entry that fails is named by its number and its offset in the file (`located(_:in:)`, after rewinding to
         // the entry's start: the extra fields' errors are thrown from inside it).
         var start = directory.position
         do throws(BytesError) {
             for _ in 0..<location.entryCount {
                 start = directory.position
-                try entries.append(readCentralDirectoryEntry(&directory, leading: leading, times: &times))
+                try entries.append(readCentralDirectoryEntry(&directory, file: file, base: base, leading: leading, times: &times))
             }
             // More entries than recorded: a count that wrapped past 65,535 in an archive without ZIP64 records.
             while directory.remainingByteCount >= 46, CentralDirectoryHeader.hasMagic(directory.remainingBytes) {
                 start = directory.position
-                try entries.append(readCentralDirectoryEntry(&directory, leading: leading, times: &times))
+                try entries.append(readCentralDirectoryEntry(&directory, file: file, base: base, leading: leading, times: &times))
             }
         } catch {
             directory.rewind(to: start)
@@ -336,7 +402,7 @@ extension ZipArchive {
 
     @_lifetime(directory: copy directory)
     private static func readCentralDirectoryEntry(
-        _ directory: inout LittleEndianBytesReader, leading: UInt64, times: inout DOSTimeConverter
+        _ directory: inout LittleEndianBytesReader, file: MappedFile, base: Int, leading: UInt64, times: inout DOSTimeConverter
     ) throws(BytesError) -> ZipEntry {
         // The fixed part in one read (`CentralDirectoryHeader`): one bounds check, each field read once.
         let header = try directory.read(CentralDirectoryHeader.self)
@@ -344,8 +410,9 @@ extension ZipArchive {
         var uncompressedSize = UInt64(header.uncompressedSize)
         var localHeaderOffset = UInt64(header.localHeaderOffset)
 
+        let nameOffset = base + directory.byteOffset
         let nameBytes = try directory.read(byteCount: header.nameLength)
-        var name = decodeName(Span(viewing: nameBytes))
+        var unicodeName: String? // The Unicode path extra field's, which replaces the header's.
         var extra = try directory.readSection(byteCount: header.extraLength)
         try directory.skip(byteCount: header.commentLength)
 
@@ -357,11 +424,10 @@ extension ZipArchive {
             : header.flags[ZipFlags.strongEncryption] ? .unsupported : .traditional
         var ownerID: UInt32?
         var groupID: UInt32?
-        while extra.remainingByteCount >= 4 {
-            let id = try ExtraField(rawValue: extra.read(UInt16.self))
-            // Tolerate malformed trailing padding: a field that isn't all there ends the list.
-            guard var field = extra.readSectionIfComplete(prefixedBy: Byte2.self) else { break }
-            switch id {
+        // Tolerate malformed trailing padding: a field that isn't all there ends the list (as Info-ZIP's does).
+        try extra.forEachRecord(tag: Byte2.self, length: Byte2.self, stoppingAtIncompleteRecord: true) {
+            tag, field throws(BytesError) in
+            switch ExtraField(rawValue: tag) {
             case .zip64:
                 if uncompressedSize == UInt32.max { uncompressedSize = try field.read(UInt64.self) }
                 if compressedSize == UInt32.max { compressedSize = try field.read(UInt64.self) }
@@ -372,13 +438,12 @@ extension ZipArchive {
                 }
             case .ntfs:
                 try field.skip(byteCount: 4)
-                while field.remainingByteCount >= 4 {
-                    let tag = try field.read(UInt16.self)
-                    guard var attribute = field.readSectionIfComplete(prefixedBy: Byte2.self) else { break }
+                try field.forEachRecord(tag: Byte2.self, length: Byte2.self, stoppingAtIncompleteRecord: true) {
+                    tag, attribute throws(BytesError) in
                     if tag == 1, attribute.remainingByteCount >= 8 {
-                        // 100-nanosecond intervals since 1601.
-                        let ticks = try attribute.read(UInt64.self)
-                        fallbackTime = Double(ticks) / 10_000_000 - 11_644_473_600
+                        // A FILETIME: 100-nanosecond intervals since 1601, converted exactly, then to seconds.
+                        let time = try Timestamp(windowsFileTime: attribute.read(UInt64.self))
+                        fallbackTime = Double(time.seconds) + Double(time.nanoseconds) / 1e9
                     }
                 }
             case .infoZipUnixOld:
@@ -399,7 +464,7 @@ extension ZipArchive {
                 if try field.read(UInt8.self) == 1,
                    try field.read(UInt32.self) == CRC32.checksum(nameBytes),
                    let utf8 = try? UTF8Span(validating: Span(viewing: field.read(byteCount: field.remainingByteCount))) {
-                    name = String(copying: utf8)
+                    unicodeName = String(copying: utf8)
                 }
             case .winZipAES:
                 if header.method == Method.aes, field.remainingByteCount >= 7 {
@@ -421,7 +486,10 @@ extension ZipArchive {
         }
 
         return makeEntry(
-            name: name,
+            name: nameBytes,
+            nameOffset: nameOffset,
+            in: file,
+            unicodeName: unicodeName,
             versionMadeBy: header.versionMadeBy,
             flags: header.flags,
             method: method,
@@ -457,7 +525,10 @@ extension ZipArchive {
     /// from MS-DOS, NTFS, and VFAT hosts have their backslashes turned into slashes, as Info-ZIP does.
     ///
     /// - Parameters:
-    ///   - name: The decoded entry name.
+    ///   - nameBytes: The name as the header stores it.
+    ///   - nameOffset: Where `nameBytes` are in `file`.
+    ///   - file: The mapped archive, which a name kept as its bytes refers to.
+    ///   - unicodeName: The Info-ZIP Unicode path extra field's name, which replaces the header's.
     ///   - versionMadeBy: The "version made by" field; its high byte is the host system.
     ///   - flags: The general purpose bit flags.
     ///   - method: The compression method (for AES entries, the real one).
@@ -474,7 +545,10 @@ extension ZipArchive {
     /// - Returns: The entry.
     @inline(__always)
     static func makeEntry(
-        name: String,
+        name nameBytes: RawSpan,
+        nameOffset: Int,
+        in file: MappedFile,
+        unicodeName: String?,
         versionMadeBy: UInt16,
         flags: UInt16,
         method: UInt16,
@@ -498,8 +572,16 @@ extension ZipArchive {
         case 0, 11, 14: true // MS-DOS (FAT), NTFS, VFAT
         default: false
         }
-        let path = fromDOS && name.utf8.contains(UInt8(ascii: "\\")) ? name.replacing("\\", with: "/") : name
-        let isDirectory = path.utf8.last == UInt8(ascii: "/") || fileType == 0o040000 /* S_IFDIR */
+        let name: ZipEntry.Name = if let unicodeName {
+            ZipEntry.Name(converted(unicodeName, fromDOS: fromDOS))
+        } else if let utf8 = try? UTF8Span(validating: Span(viewing: nameBytes)) {
+            // The usual name: its bytes where they are, unless backslashes become slashes.
+            fromDOS && containsBackslash(Span(viewing: nameBytes)) ? ZipEntry.Name(converted(String(copying: utf8), fromDOS: true))
+                : ZipEntry.Name(.mapped(file, offset: nameOffset, count: nameBytes.byteCount))
+        } else {
+            ZipEntry.Name(converted(decodeName(Span(viewing: nameBytes)), fromDOS: fromDOS))
+        }
+        let isDirectory = name.lastByte == UInt8(ascii: "/") || fileType == 0o040000 /* S_IFDIR */
             || externalAttributes[ZipAttributes.dosDirectory]
         let kind: ZipEntry.Kind = if isDirectory {
             .directory
@@ -509,7 +591,7 @@ extension ZipArchive {
             .file
         }
         return ZipEntry(
-            path: path,
+            name: name,
             kind: kind,
             method: method,
             flags: flags,
@@ -525,6 +607,19 @@ extension ZipArchive {
             permissionBits: UInt16(mode & 0o7777),
             modificationTime: modificationTime
         )
+    }
+
+    /// `name` with its backslashes turned into slashes when it comes from an MS-DOS, NTFS, or VFAT host.
+    static func converted(_ name: String, fromDOS: Bool) -> String {
+        fromDOS && name.utf8.contains(UInt8(ascii: "\\")) ? name.replacing("\\", with: "/") : name
+    }
+
+    /// Whether `bytes` has a backslash.
+    static func containsBackslash(_ bytes: Span<UInt8>) -> Bool {
+        for index in bytes.indices where bytes[index] == UInt8(ascii: "\\") {
+            return true
+        }
+        return false
     }
 
     /// Decodes an entry name as UTF-8 if it validates, otherwise as code page 437.

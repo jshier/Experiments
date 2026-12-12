@@ -4,161 +4,8 @@ import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import Foundation
+import RAR5TestArchives
 import Testing
-
-/// A file's packed data in an unencrypted RAR5 archive, one volume or several, found by walking its headers (the
-/// archive layer proper is NativeRar's).
-struct RAR5TestEntry {
-    /// A part of the packed data: a range of a volume's bytes, and for a part followed by another, the CRC-32 of its
-    /// packed bytes (RAR5 records it in every part but the last).
-    struct Piece {
-        var volume: Int
-        var range: Range<Int>
-        var packedCRC: UInt32?
-    }
-
-    var name: String
-    var pieces: [Piece]
-    var unpackedSize: Int?
-    var crc: UInt32?
-    var blake2sp: [UInt8]?
-    var method: Int
-    var dictionarySize: Int
-    var extendedDistances: Bool
-    var solid: Bool
-    var isDirectory: Bool
-    var isEncrypted: Bool
-    /// Continues from the previous volume, continues in the next.
-    var splitBefore: Bool
-    var splitAfter: Bool
-
-    var isSplit: Bool { splitBefore || splitAfter }
-
-    /// The files of volumes in order, each split file's parts joined into one entry with the last part's checksum, or
-    /// `nil` if a part doesn't continue the file before it.
-    static func joined(_ volumes: [[Self]]) -> [Self]? {
-        var files: [Self] = []
-        var open: Self?
-        for volume in volumes {
-            for entry in volume {
-                if entry.splitBefore {
-                    guard var file = open, file.name == entry.name else { return nil }
-                    file.pieces[file.pieces.count - 1].packedCRC = file.crc
-                    file.pieces += entry.pieces
-                    file.crc = entry.crc
-                    file.blake2sp = entry.blake2sp
-                    file.splitAfter = entry.splitAfter
-                    open = file
-                } else {
-                    guard open == nil else { return nil }
-                    open = entry
-                }
-                if let file = open, !file.splitAfter {
-                    files.append(file)
-                    open = nil
-                }
-            }
-        }
-        return open == nil ? files : nil
-    }
-
-    /// Volumes of a multi-volume set in `directory`, grouped by name and ordered: `NAME.partN.rar`, or `NAME.rar`
-    /// followed by `NAME.r00`, `NAME.r01`, ….
-    static func volumeSets(_ files: [URL]) -> [[URL]] {
-        var sets: [String: [(Int, URL)]] = [:]
-        for file in files {
-            let name = file.lastPathComponent.lowercased()
-            let directory = file.deletingLastPathComponent().path(percentEncoded: false)
-            if let match = name.wholeMatch(of: /(.+)\.part(\d+)\.rar/), let number = Int(match.2) {
-                sets[directory + "/" + match.1 + ".part", default: []].append((number, file))
-            } else if let match = name.wholeMatch(of: /(.+)\.r(\d\d)/), let number = Int(match.2) {
-                sets[directory + "/" + match.1 + ".r", default: []].append((number + 1, file))
-            } else if let match = name.wholeMatch(of: /(.+)\.rar/) {
-                sets[directory + "/" + match.1 + ".r", default: []].append((0, file))
-            }
-        }
-        return sets.values.filter { $0.count > 1 }.map { $0.sorted { $0.0 < $1.0 }.map(\.1) }
-            .sorted { $0[0].path < $1[0].path }
-    }
-
-    /// The archive's file entries, or `nil` if it isn't RAR5, its headers are encrypted, or they don't parse.
-    static func entries(_ bytes: [UInt8], volume: Int = 0) -> [Self]? {
-        let signature: [UInt8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00]
-        let limit = min(bytes.count &- 8, 4 << 20)
-        guard limit >= 0, let start = (0...limit).first(where: { bytes[$0..<($0 + 8)].elementsEqual(signature) }) else {
-            return nil
-        }
-        var position = start + 8
-        func vint(_ position: inout Int) -> Int? {
-            var value = 0, shift = 0
-            while position >= 0, position < bytes.count, shift < 63 {
-                let byte = bytes[position]
-                position += 1
-                value |= Int(byte & 0x7F) << shift
-                if byte & 0x80 == 0 { return value }
-                shift += 7
-            }
-            return nil
-        }
-        func uint32(_ position: inout Int) -> UInt32? {
-            guard position + 4 <= bytes.count else { return nil }
-            defer { position += 4 }
-            return (0..<4).reduce(0) { $0 | UInt32(bytes[position + $1]) << (8 * $1) }
-        }
-        var entries: [Self] = []
-        while position + 7 <= bytes.count {
-            position += 4
-            guard let headerSize = vint(&position) else { return nil }
-            let headerStart = position
-            guard headerSize > 0, headerSize <= bytes.count - headerStart else { return nil }
-            let headerEnd = headerStart + headerSize
-            guard let type = vint(&position), let flags = vint(&position) else {
-                return nil
-            }
-            let extraSize = flags & 1 != 0 ? vint(&position) ?? 0 : 0
-            let dataSize = flags & 2 != 0 ? vint(&position) ?? 0 : 0
-            guard dataSize <= bytes.count - headerEnd else { return nil }
-            if type == 4 { return nil }
-            if type == 5 { break }
-            if type == 2 {
-                guard let fileFlags = vint(&position), let unpacked = vint(&position), vint(&position) != nil else { return nil }
-                if fileFlags & 2 != 0 { position += 4 }
-                let crc = fileFlags & 4 != 0 ? uint32(&position) : nil
-                guard let info = vint(&position), vint(&position) != nil, let nameLength = vint(&position),
-                      nameLength <= headerEnd - position else { return nil }
-                let name = String(decoding: bytes[position..<(position + nameLength)], as: UTF8.self)
-                // The extra records: encryption (1), hash (2).
-                var encrypted = false
-                var blake: [UInt8]?
-                guard extraSize <= headerSize else { return nil }
-                var record = headerEnd - extraSize
-                while record < headerEnd {
-                    guard let size = vint(&record), size <= headerEnd - record else { return nil }
-                    let next = record + size
-                    var field = record
-                    guard let recordType = vint(&field) else { return nil }
-                    if recordType == 1 { encrypted = true }
-                    if recordType == 2, vint(&field) == 0, field + 32 <= next { blake = Array(bytes[field..<(field + 32)]) }
-                    record = next
-                }
-                let version = info & 0x3F
-                var dictionary = 0x20000 << ((info >> 10) & (version == 0 ? 0x0F : 0x1F))
-                if version == 1 { dictionary += dictionary / 32 * ((info >> 15) & 0x1F) }
-                let dataStart = headerEnd
-                entries.append(Self(
-                    name: name, pieces: [Piece(volume: volume, range: dataStart..<(dataStart + dataSize))],
-                    unpackedSize: fileFlags & 8 != 0 ? nil : unpacked, crc: crc, blake2sp: blake,
-                    method: (info >> 7) & 7, dictionarySize: dictionary,
-                    extendedDistances: version == 1 && info & 0x10_0000 == 0, solid: info & 0x40 != 0,
-                    isDirectory: fileFlags & 1 != 0, isEncrypted: encrypted, splitBefore: flags & 0x08 != 0,
-                    splitAfter: flags & 0x10 != 0
-                ))
-            }
-            position = headerEnd + dataSize
-        }
-        return entries
-    }
-}
 
 enum RAR5TestOutcome: Equatable {
     case ok
@@ -171,9 +18,13 @@ enum RAR5TestOutcome: Equatable {
 
 /// Decodes `entries` of `volumes` in order (solid streams carried across files, split files' parts across volumes),
 /// input in `chunk`-byte pieces and output in `outputChunk`-byte pieces, and checks each file's checksum, and each
-/// part's packed CRC.
-func rar5Decode(_ volumes: [[UInt8]], _ entries: [RAR5TestEntry], chunk: Int, outputChunk: Int) -> [RAR5TestResult] {
-    var decoder = RAR5Decoder()
+/// part's packed CRC. The last piece goes with `.finish`; without `finishes`, never (a file must end by itself: only one
+/// with no packed data may then be given `.finish`, and a file needing it fails).
+func rar5Decode(
+    _ volumes: [[UInt8]], _ entries: [RAR5TestEntry], chunk: Int, outputChunk: Int, finishes: Bool = true
+) -> [RAR5TestResult] {
+    // RAR7's 6 GB dictionary is past the default limit.
+    var decoder = RAR5Decoder(maximumDictionarySize: 64 << 30)
     var results: [RAR5TestResult] = []
     let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: outputChunk, alignment: 16)
     defer { buffer.deallocate() }
@@ -182,21 +33,23 @@ func rar5Decode(_ volumes: [[UInt8]], _ entries: [RAR5TestEntry], chunk: Int, ou
         var blake = BLAKE2sp()
         var produced = 0
         do throws(BytesError) {
-            try decoder.start(
-                dictionarySize: entry.dictionarySize, extendedDistances: entry.extendedDistances, solid: entry.solid,
-                unpackedSize: entry.unpackedSize
-            )
+            try decoder.reset(for: RAR5Parameters(compressionInfo: entry.compressionInfo), solid: entry.solid, decodedSize: entry.unpackedSize)
             var pieceIndex = 0
             var offset = entry.pieces[0].range.lowerBound
-            var stalls = 0
-            while !decoder.isFinished {
+            var status = TransformStatus.needsInput
+            while status != .finished {
                 let piece = entry.pieces[pieceIndex]
                 let end = min(offset + chunk, piece.range.upperBound)
                 let ended = pieceIndex == entry.pieces.count - 1 && end == piece.range.upperBound
                 var span = OutputRawSpan(buffer: buffer, initializedCount: 0)
                 let volume = volumes[piece.volume]
-                let consumed = try volume.span.bytes.extracting(offset..<end).withUnsafeBytes { input throws(BytesError) in
-                    try decoder.decode(RawSpan(_unsafeBytes: input), inputEnded: ended, into: &span)
+                let progress = try volume.span.bytes.extracting(offset..<end).withUnsafeBytes { input throws(BytesError) in
+                    try decoder.transform(RawSpan(_unsafeBytes: input), into: &span, flush: ended && (finishes || entry.pieces[0].range.isEmpty) ? .finish : .none)
+                }
+                status = progress.status
+                if ended && status == .needsInput && offset + progress.consumed == end {
+                    // All the data given, without `.finish`, and the file isn't done.
+                    throw .insufficientData
                 }
                 let count = span.finalize(for: buffer)
                 let output = RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
@@ -206,14 +59,18 @@ func rar5Decode(_ volumes: [[UInt8]], _ entries: [RAR5TestEntry], chunk: Int, ou
                     blake.update(output)
                 }
                 produced += count
-                offset += consumed
+                offset += progress.consumed
+                let tookAll = offset == end
                 if offset == piece.range.upperBound && pieceIndex + 1 < entry.pieces.count {
                     // The next volume's part.
                     pieceIndex += 1
                     offset = entry.pieces[pieceIndex].range.lowerBound
                 }
-                stalls = consumed == 0 && count == 0 ? stalls + 1 : 0
-                guard stalls < 3 else { throw .insufficientData }
+                // The progress rule: free room, so progress unless it needs input it has all taken.
+                guard progress.consumed > 0 || count > 0 || status == .finished || (status == .needsInput && tookAll) else {
+                    Issue.record("\(entry.name): no progress at \(offset), \(status)")
+                    throw .invalidValue
+                }
             }
         } catch {
             results.append(RAR5TestResult(name: entry.name, outcome: .failed("\(error) after \(produced)"), produced: produced))
@@ -265,8 +122,9 @@ struct RAR5Survey {
     ]
 
     /// Surveys the archives of `root` up to `archiveLimit` bytes (a multi-volume set's volumes together), skipping
-    /// those with a file over `fileLimit` bytes, encrypted, or split across volumes that aren't there.
-    init(_ root: URL, archiveLimit: Int, fileLimit: Int) {
+    /// those with a file over `fileLimit` bytes, encrypted, or split across volumes that aren't there. Without
+    /// `finishes`, every file must end without `.finish` (``rar5Decode(_:_:chunk:outputChunk:finishes:)``).
+    init(_ root: URL, archiveLimit: Int, fileLimit: Int, finishes: Bool = true) {
         func size(_ file: URL) -> Int { (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap(\.self) ?? 0 }
         let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey])!
             .compactMap { $0 as? URL }
@@ -285,17 +143,17 @@ struct RAR5Survey {
                 continue
             }
             check(set[0].path(percentEncoded: false).dropFirst(rootPath.count) + " (\(set.count) volumes)",
-                  volumes, entries, fileLimit: fileLimit)
+                  volumes, entries, fileLimit: fileLimit, finishes: finishes)
             counts["volume set", default: 0] += 1
         }
         for file in files where !inSets.contains(file) && size(file) <= archiveLimit {
             guard let bytes = try? Array(Data(contentsOf: file, options: .alwaysMapped)),
                   let entries = RAR5TestEntry.entries(bytes) else { continue }
-            check(file.path(percentEncoded: false).dropFirst(rootPath.count), [bytes], entries, fileLimit: fileLimit)
+            check(file.path(percentEncoded: false).dropFirst(rootPath.count), [bytes], entries, fileLimit: fileLimit, finishes: finishes)
         }
     }
 
-    private mutating func check(_ name: Substring, _ volumes: [[UInt8]], _ entries: [RAR5TestEntry], fileLimit: Int) {
+    private mutating func check(_ name: Substring, _ volumes: [[UInt8]], _ entries: [RAR5TestEntry], fileLimit: Int, finishes: Bool) {
         let usable = entries.filter { !$0.isEncrypted && !$0.isSplit && $0.unpackedSize ?? 0 <= fileLimit }
         guard usable.count == entries.count else {
             counts["skipped archive", default: 0] += 1
@@ -303,7 +161,7 @@ struct RAR5Survey {
         }
         var results: [RAR5TestResult] = []
         seconds += ContinuousClock().measure {
-            results = rar5Decode(volumes, usable, chunk: 1 << 20, outputChunk: 4 << 20)
+            results = rar5Decode(volumes, usable, chunk: 1 << 20, outputChunk: 4 << 20, finishes: finishes)
         }.seconds
         for result in results {
             decoded += result.produced
@@ -336,6 +194,90 @@ extension Duration {
         print("RAR5 samples:", survey.counts.sorted { $0.key < $1.key })
         #expect(survey.failures.isEmpty, "\(survey.failures.prefix(50).joined(separator: "\n"))")
         #expect(survey.counts["ok", default: 0] > 0)
+    }
+
+    /// Every file of the samples up to 64 MB an archive ends by itself, without `.finish` (but those with no packed
+    /// data), decoding as it does with it: the stream's last block marks its end, as unrar's `Unpack5` reads it.
+    @Test(.enabled(if: RAR5Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"))
+    func samplesEndByThemselves() throws {
+        let survey = try RAR5Survey(#require(RAR5Survey.samples), archiveLimit: 64 << 20, fileLimit: 1 << 30, finishes: false)
+        #expect(survey.failures.isEmpty, "\(survey.failures.prefix(50).joined(separator: "\n"))")
+        #expect(survey.counts["ok", default: 0] > 0)
+    }
+
+    /// Braid's packed data (4.2 MB) cut at every 64th of it, the input ended there: each cut throws (`insufficientData`
+    /// for a cut block, `invalidValue` for tables cut short: the zeros after them can read as bad lengths) or ends with
+    /// a wrong checksum, and never loops.
+    @Test(.enabled(if: RAR5Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"),
+          .timeLimit(.minutes(1)))
+    func braidCut() throws {
+        let (bytes, entry) = try Self.braid()
+        let range = entry.pieces[0].range
+        for cut in stride(from: range.lowerBound, to: range.upperBound, by: range.count / 64) {
+            var cutEntry = entry
+            cutEntry.pieces = [RAR5TestEntry.Piece(volume: 0, range: range.lowerBound..<cut)]
+            let result = try #require(rar5Decode([bytes], [cutEntry], chunk: 1 << 20, outputChunk: 1 << 20).first)
+            switch result.outcome {
+            case .mismatch: break
+            case let .failed(error):
+                #expect(error.hasPrefix("insufficientData") || error.hasPrefix("invalidValue"), "cut at \(cut - range.lowerBound): \(error)")
+            default: Issue.record("cut at \(cut - range.lowerBound): \(result.outcome)")
+            }
+        }
+    }
+
+    /// Braid decoded by `transform(_:appending:flush:)` (its packed data at once, `.finish`) is what pieces make.
+    @Test(.enabled(if: RAR5Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"))
+    func braidAppending() throws {
+        let (bytes, entry) = try Self.braid()
+        var decoder = RAR5Decoder()
+        try decoder.reset(for: RAR5Parameters(compressionInfo: entry.compressionInfo), solid: false, decodedSize: entry.unpackedSize)
+        var output: [UInt8] = []
+        let progress = try decoder.transform(bytes.span.bytes.extracting(entry.pieces[0].range), appending: &output, flush: .finish)
+        #expect(progress.status == .finished)
+        #expect(progress.consumed == entry.pieces[0].range.count)
+        #expect(output.count == entry.unpackedSize)
+        #expect(CRC32.checksum(output.span.bytes) == entry.crc)
+        #expect(rar5Decode([bytes], [entry], chunk: 4096, outputChunk: 1000).first?.outcome == .ok)
+    }
+
+    /// `RAR5Parameters(compressionInfo:)` reads every sample file header as the test's own parse (the formula NativeRar
+    /// and the benchmarks used before it) does: dictionary and distance codes; past version 1, unsupported.
+    @Test(.enabled(if: RAR5Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"))
+    func parametersMatchTheHeaders() throws {
+        let root = try #require(RAR5Survey.samples)
+        var checked = 0
+        for case let file as URL in FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)! {
+            guard let bytes = try? Array(Data(contentsOf: file, options: .alwaysMapped)), let entries = RAR5TestEntry.entries(bytes) else {
+                continue
+            }
+            for entry in entries where !entry.isDirectory {
+                let stated = RAR5Parameters.dictionarySize(compressionInfo: entry.compressionInfo)
+                #expect(stated == UInt64(entry.dictionarySize), "\(file.lastPathComponent) \(entry.name)")
+                guard entry.compressionInfo & 0x3F <= 1, stated <= 1 << 36 else {
+                    #expect(throws: BytesError.unsupported) { _ = try RAR5Parameters(compressionInfo: entry.compressionInfo) }
+                    continue
+                }
+                let parameters = try RAR5Parameters(compressionInfo: entry.compressionInfo)
+                #expect(parameters.dictionarySize == entry.dictionarySize && (parameters.algorithm == .rar7) == entry.extendedDistances,
+                        "\(file.lastPathComponent) \(entry.name)")
+                checked += 1
+            }
+        }
+        #expect(checked > 100)
+        // Past version 1, and past 64 GiB (version 1's largest power, 2^48 with 31/32 more).
+        #expect(throws: BytesError.unsupported) { _ = try RAR5Parameters(compressionInfo: 2) }
+        #expect(throws: BytesError.unsupported) { _ = try RAR5Parameters(compressionInfo: 1 | 20 << 10) }
+        #expect(try RAR5Parameters(compressionInfo: 1 | 19 << 10) == RAR5Parameters(dictionarySize: 1 << 36, algorithm: .rar7))
+        #expect(try RAR5Parameters(compressionInfo: 1 | 0x10_0000) == RAR5Parameters(dictionarySize: 0x20000, algorithm: .rar5))
+        #expect(RAR5Parameters.dictionarySize(compressionInfo: 1 | 31 << 10 | 31 << 15) == (0x20000 << 31) / 32 * 63)
+    }
+
+    static func braid() throws -> (bytes: [UInt8], entry: RAR5TestEntry) {
+        let root = try #require(RAR5Survey.samples)
+        let bytes = try Array(Data(contentsOf: root.appending(path: "sharpcompress/Rar.issue1050.rar")))
+        let entries = try #require(RAR5TestEntry.entries(bytes))
+        return try (bytes, #require(entries.first { !$0.isDirectory && $0.method != 0 }))
     }
 
     /// Small archives unrar finds whole, covering every filter (delta, E8, E8E9, ARM), solid streams, and tables
@@ -446,6 +388,8 @@ extension Duration {
         print("RAR5 all samples:", survey.counts.sorted { $0.key < $1.key },
               "\(survey.decoded >> 20) MiB in \(survey.seconds) s")
         #expect(survey.failures.isEmpty, "\(survey.failures.prefix(50).joined(separator: "\n"))")
+        let ended = RAR5Survey(RAR5Survey.samples!, archiveLimit: .max, fileLimit: .max, finishes: false)
+        #expect(ended.failures.isEmpty, "without .finish: \(ended.failures.prefix(50).joined(separator: "\n"))")
     }
 
     /// The small archives' packed data cut at every point.

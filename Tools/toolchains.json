@@ -9,14 +9,6 @@
       "directory": "swift-PR-91981-2511.xctoolchain",
       "bundle_id": "org.swift.pr.91981.2511"
     },
-    "main-2026-12-01": {
-      "description": "Swift main snapshot, for SE-0571 @once functions (experimental feature OnceFunctions)",
-      "install": {
-        "swiftly": "main-snapshot-2026-12-01"
-      },
-      "directory": "swift-DEVELOPMENT-SNAPSHOT-2026-12-01-a.xctoolchain",
-      "bundle_id": "org.swift.65202612011a"
-    },
     "swift-6.4.3": {
       "description": "Swift 6.4.3 release, open source: Xcode's toolchain can't target WebAssembly (SwiftWASMFetch, with the matching wasm Swift SDK)",
       "install": {
@@ -24,6 +16,22 @@
       },
       "directory": "swift-6.4.3-RELEASE.xctoolchain",
       "bundle_id": "org.swift.643202611191a"
+    },
+    "main": {
+      "description": "Swift main snapshot, kept at the latest (SE-0571 @once functions: experimental feature OnceFunctions)",
+      "install": {
+        "swiftly": "main-snapshot-2026-12-10"
+      },
+      "directory": "swift-DEVELOPMENT-SNAPSHOT-2026-12-10-a.xctoolchain",
+      "bundle_id": "org.swift.65202612101a"
+    },
+    "release-6.5": {
+      "description": "Swift release/6.5 branch snapshot, kept at the latest",
+      "install": {
+        "swiftly": "6.5.x-snapshot-2026-12-09"
+      },
+      "directory": "swift-6.5.x-DEVELOPMENT-SNAPSHOT-2026-12-09-a.xctoolchain",
+      "bundle_id": "org.swift.65202612091a"
     }
   }
 }

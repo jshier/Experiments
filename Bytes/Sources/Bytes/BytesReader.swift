@@ -35,9 +35,10 @@ public enum BytesError: Error, Hashable, Sendable {
     /// it go on.
     case insufficientCapacity
     /// A limit the caller set was reached: a decoder's most output (`maximumSize`), window (Zstandard's
-    /// `maximumWindowSize`, or the 2 GiB a decoder can address), or dictionary (LZMA's `maximumDictionarySize`), or a
-    /// parallel decoder's memory budget, in `BytesCompression`. The data may be valid, but it needs more than the caller
-    /// allows; unlike ``insufficientCapacity``, more room in the output wouldn't help.
+    /// `maximumWindowSize`, or the 2 GiB a decoder can address), or dictionary (LZMA's and RAR's
+    /// `maximumDictionarySize`), or a parallel decoder's memory budget, in `BytesCompression`. The data may be valid, but
+    /// it needs more than the caller allows; unlike ``insufficientCapacity``, more room in the output wouldn't help. Output
+    /// past a size the container states is ``mismatch``, never this.
     case limitExceeded
     /// A field's value isn't valid for the type it's read as: an undefined enum case, malformed UTF-8, a
     /// LEB128 integer longer than allowed, a negative seek offset, or a length too large for its prefix when

@@ -58,7 +58,9 @@ extension ParallelStreamSource {
         stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, extraBuffers: Int, heldBuffers: Int = 0,
         consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil, smallUnits: Bool = false
     ) -> ParallelStreamSource? {
-        guard decoders >= 2, !file.isEmpty, let shape = shape(of: stage, format: format, file: file, smallUnits: smallUnits) else { return nil }
+        guard decoders >= 2, !file.isEmpty, let shape = shape(of: stage, format: format, file: file, decoders: decoders, smallUnits: smallUnits) else {
+            return nil
+        }
         let sizing = BlockBufferPool.sizing(
             blockCapacity: blockSize, carryCapacity: carryCapacity, decoders: 1, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
             consumerBuffers: consumerBuffers, budget: budget
@@ -73,8 +75,9 @@ extension ParallelStreamSource {
         )
     }
 
-    /// What the stream's units are, if it has independent ones: the plan, how many (`Int.max` while unknown), and the
-    /// memory each decoder takes.
+    /// What the stream's units are, if it has independent ones: the plan, how many (exactly, or `Int.max` while
+    /// unknown: decoders are clamped only by an exact count, as a lower bound would cost throughput), and the memory
+    /// each decoder takes.
     struct Shape {
         var plan: Plan
         var units: Int
@@ -84,12 +87,24 @@ extension ParallelStreamSource {
         var stateSize: Int
     }
 
-    static func shape(of stage: Stage, format: DecompressionFormat, file: Range<Int>, smallUnits: Bool) -> Shape? {
-        // Reads for the analysis (a few, or a few thousand 3-byte block headers for Zstandard): an array reused.
+    static func shape(of stage: Stage, format: DecompressionFormat, file: Range<Int>, decoders: Int, smallUnits: Bool) -> Shape? {
+        // The stream's mapping, if the stage maps its input: the analysis copies from it, no reads.
+        let mapped = unsafe mappedInput(stage: stage, file: file)
+        // Reads for the analysis (a few, or a few thousand 3-byte block headers for Zstandard): an array reused, sized
+        // by its capacity (re-made for each size it was 4 mallocs per stream).
         let read: (Int, Int, inout [UInt8]) -> Bool = { offset, count, buffer in
             guard offset >= 0, count >= 0, count <= file.count - offset else { return false }
-            if buffer.count != count { buffer = [UInt8](repeating: 0, count: count) }
+            if buffer.count != count {
+                buffer.removeAll(keepingCapacity: true)
+                buffer.append(contentsOf: repeatElement(0, count: count))
+            }
             return buffer.withUnsafeMutableBytes { raw in
+                if let mapped = unsafe mapped {
+                    // Unsafe: `count` bytes of the mapping from `offset` (within the stream: checked above), into the
+                    // array's `count` bytes, both valid for the closure.
+                    unsafe raw.copyMemory(from: UnsafeRawBufferPointer(rebasing: mapped[offset..<(offset + count)]))
+                    return true
+                }
                 do throws(Stage.Failure) {
                     // Unsafe: the array's `count` bytes, valid for the closure.
                     try unsafe stage.read(at: file.lowerBound + offset, into: raw)
@@ -121,9 +136,26 @@ extension ParallelStreamSource {
             // Room for frames up to twice the first ones' size (larger ones decode in order, through one decoder);
             // compressed frames at most a little larger than what they decode to. (Sizing from every frame would walk
             // the whole file, a read per block, before decoding starts; files of frames are mostly one size.)
-            let largest = frames.map(\.decodedBound).max() ?? 0
+            let largest = max(frames[0].decodedBound, frames[1].decodedBound)
             let slot = min(maximumUnitSize, max(1 << 20, (largest * 2 + 0xFFFF) & ~0xFFFF))
-            return Shape(plan: .zstd(maximumWindowSize: maximumWindowSize, sizeHint: sizeHint), units: .max, slotCapacity: slot, readCapacity: slot + slot / 64 + (64 << 10), stateSize: 1 << 20)
+            // The frames counted, in a mapping: walking its headers costs no reads, so a stream of fewer frames than
+            // decoders starts only as many (each one not started was a task, its codec, and its waits). A frame the walk
+            // can't read leaves the count unknown, as do reads: walking a file's every block header before decoding
+            // starts is what sizing from the first frames avoids.
+            var units = Int.max
+            if unsafe mapped != nil,
+               let counted = ZstdFrameIndex.locate(
+                   fileSize: file.count, maximumFrameSize: .max, maximumWindowSize: maximumWindowSize, stoppingAfter: decoders, read: read
+               ),
+               counted.count < decoders {
+                // Fewer frames than the limit: the walk reached the end, every frame a job (those too large for a slot
+                // too, which the emitter decodes).
+                units = counted.count
+            }
+            return Shape(
+                plan: .zstd(maximumWindowSize: maximumWindowSize, sizeHint: sizeHint), units: units, slotCapacity: slot,
+                readCapacity: slot + slot / 64 + (64 << 10), stateSize: 1 << 20
+            )
         case .bzip2:
             var header: [UInt8] = []
             // A file large enough for several blocks, starting with a stream's header.
@@ -135,5 +167,12 @@ extension ParallelStreamSource {
         default:
             return nil
         }
+    }
+
+    /// The stream's bytes, if the stage maps its input.
+    @unsafe
+    static func mappedInput(stage: Stage, file: Range<Int>) -> UnsafeRawBufferPointer? {
+        // Unsafe: the stage's mapping of the stream, valid while the engine's tasks run (its rule).
+        unsafe stage.storedBytes(of: BlockJob(index: 0, rawOffset: 0, rawSize: file.count, storedSize: file.count, fileOffset: file.lowerBound))
     }
 }

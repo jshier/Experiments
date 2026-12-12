@@ -34,12 +34,38 @@ struct RAR5Filter {
     var length: Int
 }
 
-/// RAR5's (and RAR7's) LZ decoder, for the archive layer: start each file's packed data with
-/// ``start(dictionarySize:extendedDistances:solid:unpackedSize:)``, then push it through
-/// ``decode(_:inputEnded:into:)`` until ``isFinished``.
+/// RAR5's (and RAR7's) LZ decoder, for the archive layer: one file's packed data at a time, a solid stream's files in
+/// turn.
+///
+/// Start each file with ``reset(for:solid:decodedSize:)`` (its header's ``RAR5Parameters``), then push its packed
+/// data through ``transform(_:into:flush:)``, as a ``ByteTransform``, the last piece with `.finish`:
+///
+/// ```swift
+/// var decoder = RAR5Decoder()
+/// try decoder.reset(for: RAR5Parameters(compressionInfo: info), solid: false, decodedSize: size)
+/// var progress = TransformProgress(consumed: 0, produced: 0, status: .needsInput)
+/// repeat {
+///     progress = try decoder.transform(packed[offset...], into: &room, flush: .finish)
+///     offset += progress.consumed
+///     // Write `progress.produced` bytes of `room`, then clear it.
+/// } while progress.status != .finished
+/// ```
+///
+/// ``decompress(_:into:)`` is the same without the end. The stream marks its own last block, so a file whose packed
+/// data has all arrived finishes without `.finish`; `.finish` decodes a file with no packed data (empty, stored
+/// compressed) and turns a stream cut short into ``BytesError/insufficientData``. Input is taken as exactly the file's
+/// packed data: `consumed` counts what the decoder stages (up to 256 KiB ahead), bytes after the data included.
+///
+/// **The stated size.** Output stops where unrar's does, not at `decodedSize`: unrar writes a filtered block whole
+/// (`unpack50.cpp`'s `UnpWriteBuf`), so a file whose last write-out has filters may produce up to a write-out's worth
+/// past its size; decoding stops at the first write-out past it (unrar's check), and the window then matches unrar's
+/// for the next solid file. A file shorter than its size isn't an error here (unrar's rule: its checksum decides).
+/// unrar checksums all it writes, past the size included.
 ///
 /// Made once and reused: a solid stream's files continue its window, and a new stream reuses its memory (the window
-/// grows to the largest dictionary seen). Decoding allocates nothing once the window is there.
+/// grows to the largest dictionary seen, mapped from 9 MiB, so only the pages a stream reaches cost memory;
+/// ``releaseMemory()`` gives it back). Decoding allocates nothing once the window is there, except a filter's block
+/// buffer the first time one is applied.
 public struct RAR5Decoder: ~Copyable {
     // MARK: Limits and layout
 
@@ -122,7 +148,7 @@ public struct RAR5Decoder: ~Copyable {
 
     /// Input: `stagingData` bytes at the start of the staging area, the reader in it.
     var stagingData = 0
-    var bits = RARBits()
+    var bits = BitRegister<MostSignificantFirst>()
     /// The current block: its data's first byte and its size, its last byte's bit count, whether it's the file's last.
     var blockStart = 0
     var blockSize = 0
@@ -164,8 +190,26 @@ public struct RAR5Decoder: ~Copyable {
     var pendingStart = 0
     var pendingCount = 0
 
-    /// A decoder with no memory yet: the first ``start(dictionarySize:extendedDistances:solid:unpackedSize:)`` makes it.
-    public init() {}
+    /// The largest dictionary a file may state (``reset(for:solid:decodedSize:)`` refuses more).
+    public let maximumDictionarySize: Int
+    /// The last stream's parameters and size, for ``reset()``.
+    var parameters: RAR5Parameters?
+    var decodedSize: Int?
+    /// ``releaseMemory()`` dropped the window: a solid file can't continue it.
+    var memoryReleased = false
+
+    /// The default ``maximumDictionarySize``: 4 GiB, unrar's default limit (it asks before going past it). RAR7 archives
+    /// may state up to 64 GiB; the window is mapped, so only the pages a stream reaches cost memory.
+    public static var defaultMaximumDictionarySize: Int { 1 << 32 }
+
+    /// A decoder with no memory yet: the first ``reset(for:solid:decodedSize:)`` makes it.
+    ///
+    /// - Parameter maximumDictionarySize: The largest dictionary a file may state, from 0 to 64 GiB (the most RAR7
+    ///   states): a file stating more fails with ``BytesError/limitExceeded`` before its window is made.
+    public init(maximumDictionarySize: Int = RAR5Decoder.defaultMaximumDictionarySize) {
+        precondition((0...Self.maximumDictionary).contains(maximumDictionarySize), "a dictionary limit outside 0...64 GiB")
+        self.maximumDictionarySize = maximumDictionarySize
+    }
 
     // MARK: Pointers
 
@@ -189,19 +233,30 @@ public struct RAR5Decoder: ~Copyable {
 
     // MARK: Starting a file
 
-    /// Starts a file's packed data.
+    /// Starts a file's packed data, making or growing the window as its dictionary needs.
     ///
     /// - Parameters:
-    ///   - dictionarySize: The file header's dictionary size (unrar's `WinSize`).
-    ///   - extendedDistances: Compression algorithm 1's 80 distance codes.
-    ///   - solid: Whether the file continues the previous one's stream (window, distances, tables).
-    ///   - unpackedSize: The file's size, or `nil` if the header says it's unknown.
-    /// - Throws: `limitExceeded` for a dictionary over 64 GiB (unrar's `UNPACK_MAX_DICT`), or a solid file's larger than
-    ///   the window already made (unrar's `Init`: a solid stream keeps its first file's window).
-    public mutating func start(dictionarySize: Int, extendedDistances: Bool, solid: Bool, unpackedSize: Int?) throws(BytesError) {
-        let size = max(dictionarySize, Self.minimumWindow)
-        guard size <= Self.maximumDictionary else { throw .limitExceeded }
+    ///   - parameters: The file header's dictionary size and algorithm (``RAR5Parameters/init(compressionInfo:)``).
+    ///   - solid: Whether the file continues the previous one's stream (window, distances, tables). On a decoder with no
+    ///     stream yet, it starts one, as unrar's does.
+    ///   - decodedSize: The file's size, or `nil` if the header says it's unknown. Output stops at the first write-out
+    ///     past it (the type's "stated size").
+    /// - Throws: ``BytesError/limitExceeded`` for a dictionary over ``maximumDictionarySize`` (before anything is
+    ///   allocated); ``BytesError/invalidValue`` for a negative dictionary or size, a solid file's dictionary larger than
+    ///   the window its stream made (unrar's `Init`: a solid stream keeps its first file's window), or a solid file after
+    ///   ``releaseMemory()``.
+    public mutating func reset(for parameters: RAR5Parameters, solid: Bool, decodedSize: Int?) throws(BytesError) {
+        guard parameters.dictionarySize >= 0, (decodedSize ?? 0) >= 0 else { throw .invalidValue }
+        guard parameters.dictionarySize <= maximumDictionarySize else { throw .limitExceeded }
+        guard !(solid && memoryReleased) else { throw .invalidValue }
+        let size = max(parameters.dictionarySize, Self.minimumWindow)
         let continuing = solid && windowSize > 0
+        if continuing && size > allocatedWindow { throw .invalidValue }
+        self.parameters = parameters
+        self.decodedSize = decodedSize
+        memoryReleased = false
+        let extendedDistances = parameters.algorithm == .rar7
+        let unpackedSize = decodedSize
         if !continuing {
             windowSize = size
             if size > allocatedWindow {
@@ -215,8 +270,6 @@ public struct RAR5Decoder: ~Copyable {
             firstWindowDone = false
             tablesRead = false
             writeBorder = min(windowSize, Self.maximumWrite)
-        } else if size > allocatedWindow {
-            throw .limitExceeded
         }
         self.extendedDistances = extendedDistances
         filterCount = 0
@@ -228,7 +281,7 @@ public struct RAR5Decoder: ~Copyable {
         fileWritten = 0
         fileSize = unpackedSize
         stagingData = 0
-        bits = RARBits()
+        bits = BitRegister<MostSignificantFirst>()
         blockStart = 0
         blockSize = 0
         headerPending = true
@@ -237,6 +290,26 @@ public struct RAR5Decoder: ~Copyable {
         isFinished = false
         // Unsafe: zeroing the slack at the staging area's start. Safe: within the workspace.
         unsafe staging.initializeMemory(as: UInt8.self, repeating: 0, count: Self.stagingSlack)
+    }
+
+    /// Starts a new stream with the last file's parameters and size (not solid), allocating nothing. Before any
+    /// ``reset(for:solid:decodedSize:)``, or after ``releaseMemory()``, it does nothing: decoding throws until one.
+    public mutating func reset() {
+        guard let parameters, !memoryReleased else { return }
+        // Accepted once, so accepted again: the window is there.
+        try? reset(for: parameters, solid: false, decodedSize: decodedSize)
+    }
+
+    /// Gives back the window and the filters' block buffer (a window of 9 MiB or more goes back to the system at once),
+    /// keeping the fixed tables and staging (about 0.5 MB). Decoding then throws ``BytesError/invalidValue`` until
+    /// ``reset(for:solid:decodedSize:)`` starts a stream; a solid file can't continue the released one.
+    public mutating func releaseMemory() {
+        window.free()
+        filterMemory.free()
+        windowSize = 0
+        allocatedWindow = 0
+        isFinished = false
+        memoryReleased = true
     }
 
     // MARK: Window arithmetic (fractional sizes: compares, not masks)
@@ -253,29 +326,57 @@ public struct RAR5Decoder: ~Copyable {
 
     // MARK: Decoding
 
-    /// Decodes from `input` (the file's next packed bytes) into `output` until one of them runs out.
+    /// Decodes as much of `input` (the file's next packed bytes) as it can into `output`, the input not ended:
+    /// ``transform(_:into:flush:)`` with `.none`.
     ///
-    /// Returns having consumed all of `input` (pass more, or the end), with `output` full (pass room), or finished.
+    /// It returns having staged all of `input` and needing more (``TransformStatus/needsInput``), with `output` full
+    /// (``TransformStatus/needsOutput``), or with the file done and all of it delivered (``TransformStatus/finished``).
+    /// A call given input or room makes progress unless it returns `.needsInput` with all of `input` consumed. The last
+    /// block decodes once it's all staged; until then, the last 2 KiB of a stream wait for more input or `.finish`.
     ///
     /// - Parameters:
     ///   - input: Packed data; what isn't consumed must be passed again.
-    ///   - inputEnded: Whether `input` ends the file's packed data.
     ///   - output: Receives the file's bytes.
-    /// - Returns: How many of `input`'s bytes were consumed.
-    public mutating func decode(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> Int {
+    /// - Returns: What was consumed (staged) and produced, and why it returned.
+    /// - Throws: ``BytesError/invalidValue`` for corrupt data, or with no stream started (before
+    ///   ``reset(for:solid:decodedSize:)``, or after ``releaseMemory()``); ``BytesError/insufficientData`` for a block
+    ///   that ends past the data staged.
+    public mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
+        let before = output.byteCount
+        let (consumed, status) = try decode(input, inputEnded: false, into: &output)
+        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+    }
+
+    /// ``decompress(_:into:)`` with `input` ending the file's packed data: ``transform(_:into:flush:)``'s `.finish`.
+    @usableFromInline
+    mutating func finish(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
+        let before = output.byteCount
+        let (consumed, status) = try decode(input, inputEnded: true, into: &output)
+        // Never: every path at the input's end finishes, fills the output, or throws.
+        assert(status != .needsInput, "RAR5Decoder asked for input after its end")
+        guard status != .needsInput else { throw .insufficientData }
+        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+    }
+
+    /// Decodes from `input` into `output` until one of them runs out, the file ends, or (`inputEnded` false) the input
+    /// it has isn't enough to go on.
+    ///
+    /// - Returns: How many of `input`'s bytes were consumed, and why it returned (never `.needsInput` when
+    ///   `inputEnded`).
+    mutating func decode(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (Int, TransformStatus) {
         guard windowSize > 0 else { throw .invalidValue }
         var consumed = 0
         while !isFinished {
             if let reason = writing {
                 // A write-out, continued where the output filled.
-                guard write(into: &output) else { return consumed }
+                guard write(into: &output) else { return (consumed, .needsOutput) }
                 writing = nil
                 switch reason {
                 case .border:
                     // unrar's check after the border's write-out: past the file's size, the file is done.
                     if let fileSize, fileWritten > fileSize {
                         isFinished = true
-                        return consumed
+                        return (consumed, .finished)
                     }
                 case .queueFull:
                     if filterCount >= Self.maximumFilters { filterCount = 0 }
@@ -283,7 +384,7 @@ public struct RAR5Decoder: ~Copyable {
                     heldFilter = nil
                 case .end:
                     isFinished = true
-                    return consumed
+                    return (consumed, .finished)
                 }
                 continue
             }
@@ -303,20 +404,21 @@ public struct RAR5Decoder: ~Copyable {
             }
             consumed &+= stage(input.extracting(droppingFirst: consumed))
             var single = false
-            let byte = bits.position &>> 3
+            let byte = bits.bitPosition &>> 3
             if headerPending || byte >= readBorder {
-                if inputEnded && stagingData == 0 && bits.position == 0 {
+                if inputEnded && stagingData == 0 && bits.bitPosition == 0 {
                     // No packed data at all (an empty file stored compressed): unrar's `Unpack5` reads no block
                     // header and returns, writing nothing.
                     isFinished = true
-                    return consumed
+                    return (consumed, .finished)
                 }
-                if !inputEnded && stagingData &- byte < Self.tablesInput {
-                    // More input first (the staging area makes room once it's half read).
+                if !inputEnded && stagingData &- byte < Self.tablesInput && !lastBlockStaged {
+                    // More input first (the staging area makes room once it's half read). The file's last block,
+                    // all staged, needs none: it decodes as at the input's end.
                     if consumed < input.byteCount { continue }
-                    return consumed
+                    return (consumed, .needsInput)
                 }
-                switch try advanceBlock(inputEnded: inputEnded) {
+                switch try advanceBlock() {
                 case .bulk: break
                 case .single: single = true
                 case .again, .fileDone: continue
@@ -334,7 +436,38 @@ public struct RAR5Decoder: ~Copyable {
             try decodeSymbols(single: single)
             borderWritten = false
         }
-        return consumed
+        return (consumed, .finished)
+    }
+
+    /// Whether the file's last block is all staged, and every block before it from the reader on: decoding them needs
+    /// nothing after it, so it goes on as at the input's end. It follows the staged blocks' headers (at most 2 KiB of
+    /// them: it's checked only when less than that is left, so the walk is short).
+    var lastBlockStaged: Bool {
+        var start: Int
+        if headerPending {
+            // The next header, byte-aligned at the reader.
+            start = (bits.bitPosition &+ 7) &>> 3
+        } else {
+            guard blockStart &+ blockSize <= stagingData else { return false }
+            if lastBlock { return true }
+            start = blockStart &+ blockSize
+        }
+        while true {
+            // A header: flags, check, 1-3 size bytes.
+            guard start &+ 2 < stagingData else { return false }
+            // Unsafe: the staged headers' bytes. Safe: each is before `stagingData`, checked before it's read.
+            let flags = Int(unsafe staging.load(fromByteOffset: start, as: UInt8.self))
+            let byteCount = ((flags &>> 3) & 3) &+ 1
+            guard byteCount < 4, start &+ 2 &+ byteCount <= stagingData else { return false }
+            var size = 0
+            for index in 0..<byteCount {
+                size |= Int(unsafe staging.load(fromByteOffset: start &+ 2 &+ index, as: UInt8.self)) &<< (8 &* index)
+            }
+            let end = start &+ 2 &+ byteCount &+ size
+            guard end <= stagingData else { return false }
+            if flags & 0x40 != 0 { return true }
+            start = end
+        }
     }
 
     /// Copies `input` into the staging area after the unread bytes, moving them to the front once they're past its
@@ -343,11 +476,11 @@ public struct RAR5Decoder: ~Copyable {
     /// - Returns: How many bytes of `input` were staged.
     private mutating func stage(_ input: RawSpan) -> Int {
         // (At the input's end, a symbol can take the reader past the data, into the zeros after it.)
-        let byte = min(bits.position &>> 3, stagingData)
+        let byte = min(bits.bitPosition &>> 3, stagingData)
         if byte > Self.stagingCapacity / 2 {
             // Unsafe: a move within the staging area. Safe: both ranges are inside it (`byte` <= `stagingData`).
             unsafe staging.copyMemory(from: staging + byte, byteCount: stagingData &- byte)
-            bits.next &-= byte
+            bits.nextByte &-= byte
             blockStart &-= byte
             stagingData &-= byte
         }
@@ -374,10 +507,10 @@ public struct RAR5Decoder: ~Copyable {
     /// At the read border: reads the next block's header and tables, decodes on a symbol at a time near the block's
     /// end, or ends the file. A block with no symbols (tables only, or empty) is used up as soon as it's read: `again`
     /// looks at the next (unrar's `while` at the read border).
-    private mutating func advanceBlock(inputEnded: Bool) throws(BytesError) -> BlockState {
+    private mutating func advanceBlock() throws(BytesError) -> BlockState {
         if !headerPending {
             if !blockUsedUp {
-                guard bits.position &>> 3 < stagingData else { throw .insufficientData }
+                guard bits.bitPosition &>> 3 < stagingData else { throw .insufficientData }
                 return .single
             }
             if lastBlock {
@@ -387,21 +520,21 @@ public struct RAR5Decoder: ~Copyable {
             headerPending = true
         }
         // A header, byte-aligned.
-        let start = (bits.position &+ 7) & ~7
+        let start = (bits.bitPosition &+ 7) & ~7
         guard start &>> 3 &+ 2 < stagingData else { throw .insufficientData }
-        unsafe bits.seek(to: start, staging)
-        let flags = Int(bits.read(8))
+        unsafe bits.seek(toBitPosition: start, from: staging)
+        let flags = Int(bits.read(bitCount: 8))
         let byteCount = ((flags &>> 3) & 3) &+ 1
         guard byteCount < 4 else { throw .invalidValue }
-        let check = Int(bits.read(8))
+        let check = Int(bits.read(bitCount: 8))
         var size = 0
         for index in 0..<byteCount {
-            size |= Int(bits.read(8)) &<< (8 &* index)
+            size |= Int(bits.read(bitCount: 8)) &<< (8 &* index)
         }
         guard UInt8(truncatingIfNeeded: 0x5A ^ flags ^ size ^ (size &>> 8) ^ (size &>> 16)) == UInt8(check) else {
             throw .invalidValue
         }
-        blockStart = bits.position &>> 3
+        blockStart = bits.bitPosition &>> 3
         blockSize = size
         blockBitSize = (flags & 7) &+ 1
         lastBlock = flags & 0x40 != 0
@@ -415,7 +548,7 @@ public struct RAR5Decoder: ~Copyable {
 
     /// Whether the reader is past the current block's last bit.
     var blockUsedUp: Bool {
-        bits.position >= (blockStart &+ blockSize &- 1) &* 8 &+ blockBitSize
+        bits.bitPosition >= (blockStart &+ blockSize &- 1) &* 8 &+ blockBitSize
     }
 
     /// Reads a block's tables (unrar's `ReadTables`).
@@ -424,12 +557,12 @@ public struct RAR5Decoder: ~Copyable {
         var index = 0
         // Unsafe: refills from the staging area. Safe: `decode` staged the tables' input, or the input's end, and the
         // slack past it is zeros.
-        unsafe bits.refill(staging)
+        unsafe bits.refill(from: staging)
         while index < 20 {
-            if bits.count < 16 { unsafe bits.refill(staging) }
-            let length = UInt8(bits.read(4))
+            if bits.bitCount < 16 { unsafe bits.refill(from: staging) }
+            let length = UInt8(bits.read(bitCount: 4))
             if length == 15 {
-                let zeros = Int(bits.read(4))
+                let zeros = Int(bits.read(bitCount: 4))
                 if zeros == 0 {
                     levels[index] = 15
                     index &+= 1
@@ -457,19 +590,19 @@ public struct RAR5Decoder: ~Copyable {
         var lengths = InlineArray<450, UInt8>(repeating: 0)
         index = 0
         while index < total {
-            if bits.count < 32 { unsafe bits.refill(staging) }
-            guard bits.position &>> 3 <= stagingData else { throw .insufficientData }
-            var entry = unsafe RAREntry(raw: level.primary[Int(bits.peek(level.bits))])
+            if bits.bitCount < 32 { unsafe bits.refill(from: staging) }
+            guard bits.bitPosition &>> 3 <= stagingData else { throw .insufficientData }
+            var entry = unsafe RAREntry(raw: level.primary[Int(bits.peek(bitCount: level.bits))])
             if entry.kindBits == RAREntry.Kind.long.rawValue {
-                entry = level.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                entry = level.decodeLong(bits.bits)
             }
-            bits.consume(entry.bitCount)
+            bits.consume(bitCount: entry.bitCount)
             let number = entry.payload
             if number < 16 {
                 lengths[index] = UInt8(number)
                 index &+= 1
             } else if number < 18 {
-                let run = number == 16 ? Int(bits.read(3)) &+ 3 : Int(bits.read(7)) &+ 11
+                let run = number == 16 ? Int(bits.read(bitCount: 3)) &+ 3 : Int(bits.read(bitCount: 7)) &+ 11
                 guard index > 0 else { throw .invalidValue }
                 let previous = lengths[index &- 1]
                 var left = run
@@ -479,7 +612,7 @@ public struct RAR5Decoder: ~Copyable {
                     left &-= 1
                 }
             } else {
-                let run = number == 18 ? Int(bits.read(3)) &+ 3 : Int(bits.read(7)) &+ 11
+                let run = number == 18 ? Int(bits.read(bitCount: 3)) &+ 3 : Int(bits.read(bitCount: 7)) &+ 11
                 var left = run
                 while left > 0 && index < total {
                     lengths[index] = 0
@@ -488,7 +621,7 @@ public struct RAR5Decoder: ~Copyable {
                 }
             }
         }
-        guard bits.position &>> 3 <= stagingData else { throw .insufficientData }
+        guard bits.bitPosition &>> 3 <= stagingData else { throw .insufficientData }
         let main = mainTable, distance = distanceTable, align = alignTable, length = lengthTable
         lengths.span.withUnsafeBufferPointer { buffer in
             let base = buffer.baseAddress!
@@ -544,7 +677,7 @@ public struct RAR5Decoder: ~Copyable {
     private mutating func decodeSymbols(single: Bool) throws(BytesError) {
         // `decodeFast` stops when its next load would reach the read border: up to 8 bytes before the bit position
         // does, symbols there are decoded one at a time.
-        if single || position >= windowSize &- Self.maximumMatch || bits.next >= readBorder {
+        if single || position >= windowSize &- Self.maximumMatch || bits.nextByte >= readBorder {
             try decodeOne()
         } else {
             try decodeFast()
@@ -578,25 +711,25 @@ public struct RAR5Decoder: ~Copyable {
         // Stops where the write border is a match away (unrar's check before each symbol), or the window's end is.
         let limit = min(position &+ room &- Self.maximumMatch, windowSize &- Self.maximumMatch)
         // The read border by the reader's next load, which is ahead of its bit position (one compare, not three).
-        symbols: while position < limit && bits.next < border {
-            unsafe bits.refill(staging)
-            var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(Self.mainBits))])
+        symbols: while position < limit && bits.nextByte < border {
+            unsafe bits.refill(from: staging)
+            var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
             // A literal first, by its kind's bits alone (0: a main table's plain symbols are its literals, never long).
             if entry.raw & 0xE0 == 0 {
-                bits.consume(entry.bitCount)
+                bits.consume(bitCount: entry.bitCount)
                 // Unsafe: a byte into the window. Safe: `position` < `limit`.
                 unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
                 position &+= 1
                 continue
             }
             if entry.kindBits == RAREntry.Kind.long.rawValue {
-                entry = main.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                entry = main.decodeLong(bits.bits)
             } else if entry.kindBits == RAREntry.Kind.pair.rawValue && position &+ 1 == limit {
                 // A pair whose second literal is where the loop stops: unrar decodes a literal a symbol, so its border
                 // check falls between them (the write-out then ends a byte earlier). The first alone.
                 entry = RAREntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
             }
-            bits.consume(entry.bitCount)
+            bits.consume(bitCount: entry.bitCount)
             if entry.kindBits == RAREntry.Kind.symbol.rawValue {
                 // A literal with a long code. Unsafe: a byte into the window. Safe: `position` < `limit`.
                 unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
@@ -617,35 +750,35 @@ public struct RAR5Decoder: ~Copyable {
             case RAREntry.Kind.length.rawValue:
                 // After the refill and the main code, 41 bits: the length's extra bits (9 at most) and the distance
                 // slot's code (15) without another.
-                var lengthValue = entry.payload &+ Int(bits.read(entry.extra))
-                var slotEntry = unsafe RAREntry(raw: distanceLookup[Int(bits.peek(Self.distanceBits))])
+                var lengthValue = entry.payload &+ Int(bits.read(bitCount: entry.extra))
+                var slotEntry = unsafe RAREntry(raw: distanceLookup[Int(bits.peek(bitCount: Self.distanceBits))])
                 if slotEntry.kindBits == RAREntry.Kind.long.rawValue {
-                    slotEntry = distance.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                    slotEntry = distance.decodeLong(bits.bits)
                 }
-                bits.consume(slotEntry.bitCount)
+                bits.consume(bitCount: slotEntry.bitCount)
                 // The slot's base, and the bonus its distances give the length (`distanceEntry`).
                 let extraBits = slotEntry.extra
                 var distanceValue = 1 &+ (slotEntry.payload & 3) &<< extraBits
                 lengthValue &+= slotEntry.payload &>> 2
                 if extraBits < 4 {
                     // 17 bits are left: enough for 3.
-                    distanceValue &+= Int(bits.read(extraBits))
+                    distanceValue &+= Int(bits.read(bitCount: extraBits))
                 } else {
-                    unsafe bits.refill(staging)
+                    unsafe bits.refill(from: staging)
                     if extraBits > 36 {
                         // Distances past 2^36 (algorithm 1's largest windows): two reads, then the align code.
                         let high = extraBits &- 4
-                        let top = Int(bits.read(high &- 32))
-                        unsafe bits.refill(staging)
-                        distanceValue &+= (top &<< 32 | Int(bits.read(32))) &<< 4
+                        let top = Int(bits.read(bitCount: high &- 32))
+                        unsafe bits.refill(from: staging)
+                        distanceValue &+= (top &<< 32 | Int(bits.read(bitCount: 32))) &<< 4
                         distanceValue &+= unsafe Self.alignSymbol(&bits, lookup: alignLookup, table: align)
                     } else if alignFlat {
                         // Every align code is 4 bits: the code is the symbol, read with the bits above it (36 at most,
                         // of the 56 the refill leaves).
-                        distanceValue &+= Int(bits.read(extraBits))
+                        distanceValue &+= Int(bits.read(bitCount: extraBits))
                     } else {
                         // At most 32 bits, leaving 24 for the align code.
-                        distanceValue &+= Int(bits.read(extraBits &- 4)) &<< 4
+                        distanceValue &+= Int(bits.read(bitCount: extraBits &- 4)) &<< 4
                         distanceValue &+= unsafe Self.alignSymbol(&bits, lookup: alignLookup, table: align)
                     }
                 }
@@ -662,18 +795,18 @@ public struct RAR5Decoder: ~Copyable {
                 default: matchDistance = distances.3; distances.3 = distances.2; distances.2 = distances.1; distances.1 = d0
                 }
                 // 41 bits are left after the main code: the length code (15) and its extra bits (9).
-                var lengthEntry = unsafe RAREntry(raw: lengthLookup[Int(bits.peek(Self.lengthBits))])
+                var lengthEntry = unsafe RAREntry(raw: lengthLookup[Int(bits.peek(bitCount: Self.lengthBits))])
                 if lengthEntry.kindBits == RAREntry.Kind.long.rawValue {
-                    lengthEntry = length.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                    lengthEntry = length.decodeLong(bits.bits)
                 }
-                bits.consume(lengthEntry.bitCount)
-                matchLength = lengthEntry.payload &+ Int(bits.read(lengthEntry.extra))
+                bits.consume(bitCount: lengthEntry.bitCount)
+                matchLength = lengthEntry.payload &+ Int(bits.read(bitCount: lengthEntry.extra))
             case RAREntry.Kind.repeatLast.rawValue:
                 guard lastLength != 0 else { continue }
                 matchLength = lastLength
                 matchDistance = d0
             case RAREntry.Kind.filter.rawValue:
-                unsafe bits.refill(staging)
+                unsafe bits.refill(from: staging)
                 bits = readFilter(bits, at: position)
                 // A full queue: `decode` writes out before the next symbol.
                 if heldFilter != nil { break symbols }
@@ -701,13 +834,13 @@ public struct RAR5Decoder: ~Copyable {
 
     /// An align code, after a refill (at least 24 bits).
     @unsafe @inline(__always)
-    private static func alignSymbol(_ bits: inout RARBits, lookup: UnsafeMutablePointer<UInt32>, table: RARCodeTable) -> Int {
+    private static func alignSymbol(_ bits: inout BitRegister<MostSignificantFirst>, lookup: UnsafeMutablePointer<UInt32>, table: RARCodeTable) -> Int {
         // Unsafe: a lookup in the align table. Safe: the index has the table's width.
-        var entry = unsafe RAREntry(raw: lookup[Int(bits.peek(alignBits))])
+        var entry = unsafe RAREntry(raw: lookup[Int(bits.peek(bitCount: alignBits))])
         if entry.kindBits == RAREntry.Kind.long.rawValue {
-            entry = table.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+            entry = table.decodeLong(bits.bits)
         }
-        bits.consume(entry.bitCount)
+        bits.consume(bitCount: entry.bitCount)
         return entry.payload
     }
 
@@ -753,29 +886,29 @@ public struct RAR5Decoder: ~Copyable {
                 position &-= windowSize
                 windowDone = true
             }
-            unsafe bits.refill(staging)
-            var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(Self.mainBits))])
+            unsafe bits.refill(from: staging)
+            var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
             if entry.kindBits == RAREntry.Kind.long.rawValue {
-                entry = main.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                entry = main.decodeLong(bits.bits)
             } else if entry.kindBits == RAREntry.Kind.pair.rawValue {
                 // One symbol: the pair's first (its second may be past the block's end).
                 entry = RAREntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
             }
-            bits.consume(entry.bitCount)
+            bits.consume(bitCount: entry.bitCount)
             switch entry.kindBits {
             case RAREntry.Kind.symbol.rawValue:
                 // Unsafe: a byte into the window. Safe: `position` < `windowSize`.
                 unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
                 position &+= 1
             case RAREntry.Kind.length.rawValue:
-                var matchLength = entry.payload &+ Int(bits.read(entry.extra))
+                var matchLength = entry.payload &+ Int(bits.read(bitCount: entry.extra))
                 // The distance: its slot, then extra bits, the low four through the align code.
-                unsafe bits.refill(staging)
-                var slotEntry = unsafe RAREntry(raw: distanceLookup[Int(bits.peek(Self.distanceBits))])
+                unsafe bits.refill(from: staging)
+                var slotEntry = unsafe RAREntry(raw: distanceLookup[Int(bits.peek(bitCount: Self.distanceBits))])
                 if slotEntry.kindBits == RAREntry.Kind.long.rawValue {
-                    slotEntry = distance.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                    slotEntry = distance.decodeLong(bits.bits)
                 }
-                bits.consume(slotEntry.bitCount)
+                bits.consume(bitCount: slotEntry.bitCount)
                 // The slot's base, and the bonus its distances give the length (`distanceEntry`).
                 let extraBits = slotEntry.extra
                 var matchDistance = 1 &+ (slotEntry.payload & 3) &<< extraBits
@@ -783,25 +916,25 @@ public struct RAR5Decoder: ~Copyable {
                 if extraBits >= 4 {
                     if extraBits > 4 {
                         let high = extraBits &- 4
-                        unsafe bits.refill(staging)
+                        unsafe bits.refill(from: staging)
                         if high > 32 {
                             // Distances past 2^36 (algorithm 1's largest windows): two reads.
-                            let top = Int(bits.read(high &- 32))
-                            unsafe bits.refill(staging)
-                            matchDistance &+= (top &<< 32 | Int(bits.read(32))) &<< 4
+                            let top = Int(bits.read(bitCount: high &- 32))
+                            unsafe bits.refill(from: staging)
+                            matchDistance &+= (top &<< 32 | Int(bits.read(bitCount: 32))) &<< 4
                         } else {
-                            matchDistance &+= Int(bits.read(high)) &<< 4
+                            matchDistance &+= Int(bits.read(bitCount: high)) &<< 4
                         }
                     }
-                    unsafe bits.refill(staging)
-                    var alignEntry = unsafe RAREntry(raw: alignLookup[Int(bits.peek(Self.alignBits))])
+                    unsafe bits.refill(from: staging)
+                    var alignEntry = unsafe RAREntry(raw: alignLookup[Int(bits.peek(bitCount: Self.alignBits))])
                     if alignEntry.kindBits == RAREntry.Kind.long.rawValue {
-                        alignEntry = align.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                        alignEntry = align.decodeLong(bits.bits)
                     }
-                    bits.consume(alignEntry.bitCount)
+                    bits.consume(bitCount: alignEntry.bitCount)
                     matchDistance &+= alignEntry.payload
                 } else {
-                    matchDistance &+= Int(bits.read(extraBits))
+                    matchDistance &+= Int(bits.read(bitCount: extraBits))
                 }
                 (d3, d2, d1, d0) = (d2, d1, d0, matchDistance)
                 lastLength = matchLength
@@ -820,12 +953,12 @@ public struct RAR5Decoder: ~Copyable {
                 default: matchDistance = d3; d3 = d2; d2 = d1; d1 = d0
                 }
                 d0 = matchDistance
-                var lengthEntry = unsafe RAREntry(raw: lengthLookup[Int(bits.peek(Self.lengthBits))])
+                var lengthEntry = unsafe RAREntry(raw: lengthLookup[Int(bits.peek(bitCount: Self.lengthBits))])
                 if lengthEntry.kindBits == RAREntry.Kind.long.rawValue {
-                    lengthEntry = length.decodeLong(UInt32(truncatingIfNeeded: bits.peek(16)))
+                    lengthEntry = length.decodeLong(bits.bits)
                 }
-                bits.consume(lengthEntry.bitCount)
-                let matchLength = lengthEntry.payload &+ Int(bits.read(lengthEntry.extra))
+                bits.consume(bitCount: lengthEntry.bitCount)
+                let matchLength = lengthEntry.payload &+ Int(bits.read(bitCount: lengthEntry.extra))
                 lastLength = matchLength
                 let start = position
                 position = unsafe Self.copy(
@@ -843,7 +976,7 @@ public struct RAR5Decoder: ~Copyable {
                     if position < start { windowDone = true }
                 }
             case RAREntry.Kind.filter.rawValue:
-                unsafe bits.refill(staging)
+                unsafe bits.refill(from: staging)
                 bits = readFilter(bits, at: position)
             default:
                 throw .invalidValue
@@ -946,12 +1079,12 @@ public struct RAR5Decoder: ~Copyable {
     /// - Returns: The bit reader past the fields. (Taken and returned by value: an `inout` reader would live in memory
     ///   for the whole symbol loop.)
     @inline(never)
-    private mutating func readFilter(_ bits: RARBits, at position: Int) -> RARBits {
-        func data(_ bits: inout RARBits) -> Int {
-            let count = Int(bits.read(2)) &+ 1
+    private mutating func readFilter(_ bits: BitRegister<MostSignificantFirst>, at position: Int) -> BitRegister<MostSignificantFirst> {
+        func data(_ bits: inout BitRegister<MostSignificantFirst>) -> Int {
+            let count = Int(bits.read(bitCount: 2)) &+ 1
             var value = 0
             for index in 0..<count {
-                value &+= Int(bits.read(8)) &<< (8 &* index)
+                value &+= Int(bits.read(bitCount: 8)) &<< (8 &* index)
             }
             return value
         }
@@ -959,13 +1092,13 @@ public struct RAR5Decoder: ~Copyable {
         // (`start` is relative to `position` until the filter's added.)
         let start = data(&bits)
         // Unsafe: a refill from the staging area. Safe: the read border leaves the filter's bytes staged.
-        unsafe bits.refill(staging)
+        unsafe bits.refill(from: staging)
         var length = data(&bits)
         if length > Self.maximumFilterBlock { length = 0 }
-        let type = Int(bits.read(3))
+        let type = Int(bits.read(bitCount: 3))
         var channels = 0
         if type == 0 {
-            channels = Int(bits.read(5)) &+ 1
+            channels = Int(bits.read(bitCount: 5)) &+ 1
         }
         let filter = RAR5Filter(
             kind: RAR5Filter.Kind(rawValue: UInt8(type)) ?? .unknown, channels: UInt8(channels), nextWindow: false,

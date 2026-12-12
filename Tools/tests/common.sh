@@ -500,3 +500,13 @@ xcrun clang -O0 -o "$work/readonly" "$work/five.c"
 chmod 555 "$work/readonly"
 debuggable "$work/readonly" > /dev/null 2>&1
 check "the debuggable copy keeps the program's mode" "$(stat -f %Lp "$work/readonly-debuggable")" 555
+
+# kperf_busy: a record log saying another recording holds kperf stops the tool (exit 2) with xctrace's words; any
+# other log passes.
+printf 'Run issues were detected (trace is still ready to be viewed):\n* [Error] Failed to start the recording: _lockKPerf: could not lock kperf. Likely another session just started.\n' > "$work/busy.log"
+printf 'Recording completed. Saving output file...\n' > "$work/fine.log"
+msg="$( (kperf_busy "$work/busy.log") 2>&1)"
+check "kperf_busy on a locked recording: exit 2" "$?" 2
+check "  quoting xctrace" "$(grep -c 'could not lock kperf. Likely another session' <<< "$msg")" 1
+(kperf_busy "$work/fine.log") > /dev/null 2>&1
+check "kperf_busy on a recording that started: passes" "$?" 0

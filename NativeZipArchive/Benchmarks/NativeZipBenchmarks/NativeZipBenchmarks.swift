@@ -49,17 +49,22 @@ let benchmarks: @Sendable () -> Void = {
 
     // MARK: Parsing
 
+    // The path is made outside the loop: `Fixtures`' URLs, and a URL's path, allocate.
     Benchmark("Parse central directory (2,000 entries)") { benchmark in
+        let path = FilePath(Fixtures.smallFiles.path(percentEncoded: false))
+        benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
-            try blackHole(ZipArchive(url: Fixtures.smallFiles))
+            try blackHole(ZipArchive(path: path))
         }
     }
 
     // `zip -X`: no extra fields, so every time comes from the DOS fields (the converter's cost) and no extra field is
     // parsed.
     Benchmark("Parse central directory (2,000 entries, DOS times only)") { benchmark in
+        let path = FilePath(Fixtures.smallFilesDOSTimes.path(percentEncoded: false))
+        benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
-            try blackHole(ZipArchive(url: Fixtures.smallFilesDOSTimes))
+            try blackHole(ZipArchive(path: path))
         }
     } setup: {
         try Fixtures.prepareDOSTimesOnly()
@@ -97,6 +102,8 @@ let benchmarks: @Sendable () -> Void = {
             let archive = try ZipArchive(url: url)
             let entry = firstFile(archive)
             var decoder = ZipDecoder()
+            // Warmed: one iteration a sample would otherwise count a fresh decoder's first allocations.
+            try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
                 try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
@@ -120,6 +127,10 @@ let benchmarks: @Sendable () -> Void = {
         let archive = try ZipArchive(url: Fixtures.smallFiles)
         let files = archive.entries.filter { $0.kind == .file }
         var decoder = ZipDecoder()
+        // Warmed: one iteration a sample would otherwise count a fresh decoder's first allocations.
+        for entry in files.prefix(1) {
+            try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
+        }
         benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
             for entry in files {
@@ -148,6 +159,10 @@ let benchmarks: @Sendable () -> Void = {
             let archive = try ZipArchive(url: Fixtures.smallMethodArchive(method))
             let files = archive.entries.filter { $0.kind == .file }
             var decoder = ZipDecoder()
+            // Warmed: one iteration a sample would otherwise count a fresh decoder's first allocations.
+            for entry in files.prefix(1) {
+                try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
+            }
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
                 for entry in files {
@@ -163,7 +178,7 @@ let benchmarks: @Sendable () -> Void = {
         let archive = try ZipArchive(url: Fixtures.smallFiles)
         benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
-            let failures = await archive.verify()
+            let failures = try await archive.verify()
             precondition(failures.isEmpty)
         }
     }
@@ -176,6 +191,8 @@ let benchmarks: @Sendable () -> Void = {
         let archive = try ZipArchive(url: Fixtures.largeRandom)
         let entry = firstFile(archive)
         var decoder = ZipDecoder()
+        // Warmed: one iteration a sample would otherwise count a fresh decoder's first allocations.
+        try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
         benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
             try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
@@ -222,6 +239,8 @@ let benchmarks: @Sendable () -> Void = {
             let archive = try ZipArchive(url: Fixtures.methodArchive(method))
             let entry = firstFile(archive)
             var decoder = ZipDecoder()
+            // Warmed: one iteration a sample would otherwise count a fresh decoder's first allocations.
+            try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
                 try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
@@ -240,6 +259,8 @@ let benchmarks: @Sendable () -> Void = {
             let archive = try ZipArchive(url: Fixtures.encryptedArchive(encryption))
             let entry = firstFile(archive)
             var decoder = ZipDecoder()
+            // Warmed: one iteration a sample would otherwise count a fresh decoder's first allocations.
+            try archive.contents(of: entry, using: &decoder, password: Fixtures.password) { blackHole($0.byteCount) }
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
                 try archive.contents(of: entry, using: &decoder, password: Fixtures.password) { blackHole($0.byteCount) }
@@ -281,9 +302,9 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(name, configuration: configuration) { benchmark in
             let archive = try ZipArchive(url: url)
             var options = NativeZip.ZipExtractionOptions()
-            if let maxConcurrency { options.maxConcurrency = maxConcurrency }
+            if let maxConcurrency { options.disk.writers = maxConcurrency }
             // Polled by nobody: the cost of counting (one relaxed add per file, or per chunk of a streamed one).
-            if progress { options.progress = ExtractionProgress() }
+            if progress { options.disk.progress = ExtractionProgress() }
             let before = SyscallCounter.total
             for _ in benchmark.scaledIterations {
                 let destination = Fixtures.outputDirectory()
@@ -306,6 +327,8 @@ let benchmarks: @Sendable () -> Void = {
             let archive = try ZipArchive(url: url)
             let entry = firstFile(archive)
             var decoder = ZipDecoder()
+            // Warmed: one iteration a sample would otherwise count a fresh decoder's first allocations.
+            try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
                 try archive.contents(of: entry, using: &decoder) { blackHole($0.byteCount) }
@@ -339,7 +362,7 @@ let benchmarks: @Sendable () -> Void = {
     // the macOS SDK, 6,649 items (5,933 files, 91 MB, 151 symbolic links, 22 levels), zipped by `ditto -c -k
     // --sequesterRsrc --keepParent` (AppleDouble under `__MACOSX`, merged) and by Info-ZIP's `zip -r -y`. Removed after
     // each sample.
-    let sdkShaped = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(10), maxIterations: 3)
+    let sdkShaped = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(5), maxIterations: 3)
     for (label, name) in [("ditto", "sdk-ditto.zip"), ("zip -ry", "sdk-zip-ry.zip")] {
         let url = TestData.directory(set: "sdk-shaped").appending(path: name)
         extractionBenchmark("Extract SDK-shaped: \(label)", archive: url, removesEachSample: true, configuration: sdkShaped) {
@@ -359,10 +382,12 @@ let benchmarks: @Sendable () -> Void = {
             for directory in directories {
                 try FileManager.default.createDirectory(atPath: root.pushing(directory).string, withIntermediateDirectories: true)
             }
+            // Paths made before measuring (`ZipEntry.path` is computed): the row is the kernel's cost alone.
+            let paths = files.map { root.pushing(FilePath($0.path)) }
             benchmark.startMeasurement()
-            for entry in files {
-                let descriptor = try FileDescriptor.open(root.pushing(FilePath(entry.path)), .writeOnly,
-                                                         options: [.create, .truncate], permissions: .ownerReadWrite)
+            for path in paths {
+                let descriptor = try FileDescriptor.open(path, .writeOnly, options: [.create, .truncate],
+                                                         permissions: .ownerReadWrite)
                 try descriptor.closeAfter { _ = try descriptor.writeAll(payload) }
             }
             benchmark.stopMeasurement()
@@ -404,13 +429,13 @@ let benchmarks: @Sendable () -> Void = {
     // RESULTS.md's step15 jobs (measured there with hyperfine through `nunzip`): 20,000 files of 1–8 KB, and eight
     // archives of one 64 MB text file each, extracted together by one pool. Each sample extracts into its own directory;
     // the trees are removed in the teardown (deleting 20,000 files costs about as much as extracting them).
-    let whole = Benchmark.Configuration(metrics: extractionMetrics, warmupIterations: 0, maxDuration: .seconds(10), maxIterations: 3)
+    let whole = Benchmark.Configuration(metrics: extractionMetrics, warmupIterations: 0, maxDuration: .seconds(5), maxIterations: 3)
     // "quarantined": the archive's quarantine on everything extracted (what an app does; one `fsetxattr` more a file).
     for (suffix, progress, quarantined) in [("", false, false), (", progress", true, false), (", quarantined", false, true)] {
         Benchmark("Extract 20,000 small files\(suffix)", configuration: whole) { benchmark in
             let archive = try ZipArchive(url: Fixtures.smallFiles20k)
             var options = NativeZip.ZipExtractionOptions()
-            if progress { options.progress = ExtractionProgress() }
+            if progress { options.disk.progress = ExtractionProgress() }
             // The quarantine is the destination's (opened here, as `extract(to:)` opens its own).
             var destinationOptions = DestinationOptions()
             if quarantined { destinationOptions.quarantine = Quarantine(value: Array("0083;673e3000;Safari;".utf8)) }
@@ -442,7 +467,8 @@ let benchmarks: @Sendable () -> Void = {
         let destinations = benchmark.scaledIterations.map { _ in FilePath(Fixtures.outputDirectory().path) }
         benchmark.startMeasurement()
         for index in benchmark.scaledIterations {
-            let summary = try await ZipExtractor.extract(into: destinations[index], stopOnFirstError: true) { extractor async throws(ZipError) in
+            let summary = try await ZipExtractor.extract(into: destinations[index], disk: ExtractionSettings()) {
+                extractor async throws(ZipError) in
                 for archive in archives {
                     try await extractor.add(archive)
                 }

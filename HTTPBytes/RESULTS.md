@@ -6,6 +6,20 @@ M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3
 HTTP/3 traffic as HTTP/1 heads: 401 requests, 580 B average; 383 responses, 953 B average). References: picohttpparser
 (dd573d8) and llhttp (release 9.4.4), built -O3 with NDEBUG from `Tools/test-data fetch picohttpparser llhttp`.
 
+## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+A before/after sweep of the change set after 26c0059 (Bytes' cursors and shared primitives, BytesCompression's
+decoder shape): the benchmark package's full suite in a worktree at 26c0059 and in a frozen copy of the working tree,
+one after the other. Judged by instructions and mallocs only (Spotlight and another agent's tests were running). Of
+209 rows, two moved more than 1% at the p50 (`Tools/bench-table Benchmarks sweep-before sweep-after`), and neither is
+a change: the NIOHPACK row is bimodal (9.35–12.5 M in both runs) and its minimum moved +0.1%; it is swift-nio's code.
+Every malloc count is the same. No thresholds here.
+
+| Row (p50s) | Instructions before | after | change | Mallocs before | after |
+|---|---:|---:|---:|---:|---:|
+| HPACK decode (383 responses): NIOHPACK | 9 M | 9.363 M | +4.0% | 1,970 | 1,970 |
+| HTTP/1 chunked body (1 MB, 4 KB chunks): HTTPBytes | 61 K | 60 K | -1.6% | 0 | 0 |
+
 ## 2026-11-25: Bytes' block loads and `cmeq` matching (baselines `scan-before` → `scan-after`)
 
 Nothing in HTTPBytes changed for speed: Bytes' `byteBlock(at:)` loads its four vectors unchecked under its one

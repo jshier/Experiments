@@ -39,7 +39,8 @@ public enum ZipError: Error, Sendable, Equatable, CustomStringConvertible {
     case sizeMismatch(String, expected: UInt64, actual: UInt64)
     /// The named entry's compressed data didn't decode: the decoder's error (`BytesError`: `invalidValue` for invalid
     /// data, `insufficientData` for a stream that ends before its end, `checksumMismatch` for a check inside the
-    /// compressed data (a Zstandard checksum, an xz block's CRC) that fails, `trailingData`, …).
+    /// compressed data (a Zstandard checksum, an xz block's CRC) that fails, `limitExceeded` for a stream needing more
+    /// memory than the decoder allows (a dictionary or window over its limit: the data may be valid), `trailingData`, …).
     case decoding(BytesError, String)
     /// Opening the archive, or writing what's in it, failed: Disk's error as it threw it (the call, the path, and the
     /// `errno`; an item that exists; a path that leads out of the destination; …).
@@ -66,6 +67,8 @@ public enum ZipError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .sizeMismatch(name, expected, actual):
             "Size mismatch for '\(name)': expected \(expected) bytes, got \(actual)."
         case let .decoding(.checksumMismatch, name): "Compressed data for '\(name)' fails its own checksum: it's corrupt."
+        // A decoder's limit (a dictionary or window larger than allowed): the data may be valid.
+        case let .decoding(.limitExceeded, name): "'\(name)' needs more memory to decompress than allowed."
         case let .decoding(error, name): "Compressed data for '\(name)' is corrupt (\(error))."
         case let .disk(error): "\(error.description.prefix(1).uppercased())\(error.description.dropFirst())."
         case .cancelled: "Cancelled."

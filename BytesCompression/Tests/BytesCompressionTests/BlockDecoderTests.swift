@@ -1,6 +1,7 @@
 import Bytes
 import BytesCompression
 import BytesCompressionAsync
+import BytesTesting
 import BytesTestSupport
 import Foundation
 import Synchronization
@@ -25,15 +26,42 @@ enum TestFailure: BlockDecodingFailure, Equatable {
 
 /// A switch a test opens to let blocks held by a ``MemoryStage`` go on.
 final class Gate: Sendable {
-    let isOpen = Atomic<Bool>(false)
+    private let isOpen = Atomic<Bool>(false)
+    private let opened = DispatchGroup()
 
-    func open() { isOpen.store(true, ordering: .releasing) }
+    init() { opened.enter() }
 
-    /// Waits for the gate, up to 20 seconds (a test's time limit ends it before then).
+    func open() {
+        if !isOpen.exchange(true, ordering: .acquiringAndReleasing) { opened.leave() }
+    }
+
+    /// Blocks until the gate opens, woken by ``open()``; up to 20 seconds, a hang's bound (a test's time limit ends it
+    /// before then).
     func wait() {
-        for _ in 0..<200_000 where !isOpen.load(ordering: .acquiring) {
-            usleep(100)
-        }
+        _ = opened.wait(timeout: .now() + .seconds(20))
+    }
+}
+
+/// The blocks whose `verify` a ``MemoryStage`` failed, for blocks that fail only after another has
+/// (``MemoryStage/failsAfter``): an order in time made by the failures themselves, not by delays.
+final class FailedBlocks: @unchecked Sendable {
+    // Unchecked: `blocks` is read and written only under `condition`'s lock.
+    private let condition = NSCondition()
+    private var blocks: Set<Int> = []
+
+    func record(_ index: Int) {
+        condition.lock()
+        blocks.insert(index)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Blocks until `index` has failed; up to 20 seconds, a hang's bound.
+    func wait(for index: Int) {
+        let deadline = Date(timeIntervalSinceNow: 20)
+        condition.lock()
+        while !blocks.contains(index), condition.wait(until: deadline) {}
+        condition.unlock()
     }
 }
 
@@ -55,6 +83,10 @@ struct MemoryStage: IndexedBlockStage, BlockReadingStage {
     var failingOffset = -1
     /// Blocks whose `verify` fails, after waiting this many microseconds.
     var failing: [Int: UInt32] = [:]
+    /// Blocks whose `verify` fails once the block named has failed (by `failing` or here): later in time than it.
+    var failsAfter: [Int: Int] = [:]
+    /// The failures so far; a new one for each decoding that uses ``failsAfter``.
+    var failed = FailedBlocks()
     /// Blocks whose `verify` waits for the gate first.
     var held: Set<Int> = []
     var gate: Gate?
@@ -114,8 +146,14 @@ struct MemoryStage: IndexedBlockStage, BlockReadingStage {
     func verify(_ job: BlockJob, raw: RawSpan) throws(TestFailure) {
         order?.record(job.index)
         if held.contains(job.index) { gate?.wait() }
+        if let earlier = failsAfter[job.index] {
+            failed.wait(for: earlier)
+            failed.record(job.index)
+            throw .verify(job.index)
+        }
         if let delay = failing[job.index] {
-            usleep(delay)
+            if delay > 0 { usleep(delay) }
+            failed.record(job.index)
             throw .verify(job.index)
         }
         guard let expected else { return }
@@ -203,7 +241,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
         #expect(throws: BytesError.insufficientData) { _ = try LZMAProperties(zipHeader: short.span.bytes) }
         let wrongSize: [UInt8] = [9, 20, 4, 0] + header[4...]
         #expect(throws: BytesError.invalidValue) { _ = try LZMAProperties(zipHeader: wrongSize.span.bytes) }
-        #expect(DecompressionFormat.zipLZMA(properties, uncompressedSize: 9, hasEndMarker: true) == .lzma(properties, uncompressedSize: nil, maximumSize: 9))
+        #expect(DecompressionFormat.zipLZMA(properties, uncompressedSize: 9, hasEndMarker: true) == .lzma(properties, uncompressedSize: 9, endsWithMarker: true))
         #expect(DecompressionFormat.zipLZMA(properties, uncompressedSize: 9, hasEndMarker: false) == .lzma(properties, uncompressedSize: 9))
     }
 
@@ -310,9 +348,30 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
         #expect(throws: BytesError.insufficientData) { _ = try Self.decode(&chunks, Array(stream.prefix(stream.count / 2)), decodeFormat, decodedSize: nil, staged: nil) }
     }
 
+    /// A decompressor's own chunk size: no chunk is larger, the stream is the same, and sizes not a multiple of 16
+    /// (the two buffers share an allocation) work.
+    @Test(arguments: [1, 1_000, 4 << 20 | 7])
+    func chunkSizePerInstance(_ chunkSize: Int) throws {
+        let decoded = SampleBytes.mixed(300_000, seed: 9)
+        for format in [CompressionFormat.deflate(.raw, level: 6), .zstd(level: 3)] {
+            let stream = try compressed(decoded, format)
+            var chunks = ChunkedDecompressor(chunkSize: chunkSize)
+            #expect(chunks.chunkSize == chunkSize)
+            for staged in [nil, 5_000] {
+                var largest = 0
+                #expect(try Self.decode(&chunks, stream, DecompressionFormat(compressing: format)!, decodedSize: nil, staged: staged) {
+                    largest = max(largest, $0)
+                } == decoded)
+                // A DEFLATE chunk also has the room its history doesn't use (up to 64 KB, on the first).
+                #expect(largest > 0 && largest <= chunkSize + (format == .zstd(level: 3) ? 0 : 64 << 10))
+            }
+        }
+    }
+
     /// Decodes `stream` through `chunks`, alternating buffers; staged input is appended `staged` bytes at a time.
     static func decode(
-        _ chunks: inout ChunkedDecompressor, _ stream: [UInt8], _ format: DecompressionFormat, decodedSize: Int?, staged: Int?
+        _ chunks: inout ChunkedDecompressor, _ stream: [UInt8], _ format: DecompressionFormat, decodedSize: Int?, staged: Int?,
+        chunkCounted: (Int) -> Void = { _ in }
     ) throws(BytesError) -> [UInt8] {
         var output: [UInt8] = []
         // The span's typed-throws form (an array's `withUnsafeBytes` is untyped `rethrows`: AGENTS.md).
@@ -324,6 +383,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
             loop: while true {
                 switch try unsafe chunks.nextChunk(into: target) {
                 case let .chunk(bytes, finished):
+                    chunkCounted(bytes.count)
                     output.append(copying: unsafe RawSpan(_unsafeBytes: bytes))
                     if finished { break loop }
                     target ^= 1
@@ -417,7 +477,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
     /// Plain slices of a file, stored.
     @Test func readsSlices() async throws {
         let file = ParallelBlockDecoder(
-            stage: MemoryStage(bytes: Self.text, blocks: []), slices: 50_000, file: 0..<Self.text.count, decoders: 3, extraBuffers: 0
+            stage: MemoryStage(bytes: Self.text, blocks: []), slices: 50_000, file: 0..<Self.text.count, extraBuffers: 0
         )
         #expect(try await drain(file) == Self.text)
         #expect(file.pool.buffersInUse == 0)
@@ -462,7 +522,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
     }
 
     /// Cancelling the consumer's task stops everything, and throws the cancellation failure.
-    @Test(.timeLimit(.minutes(1))) func cancellationStopsEverything() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func cancellationStopsEverything() async throws {
         let (stage, _) = try Self.indexedStream(blockSize: 4_096)
         let source = ParallelBlockDecoder(
             stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 4_096, decoders: 2, extraBuffers: 1,
@@ -470,7 +530,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
         )
         let pool = source.pool
         #expect(pool.count == 4)
-        let failure: TestFailure? = await Task {
+        let failure: TestFailure? = await Task(executorPreference: OwnThreads.executor) {
             let result: TestFailure? = await source.withDecoding { _ in
                 do throws(TestFailure) {
                     var taken = 0
@@ -537,7 +597,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
     /// Peeking gives the block a reference of its own: dropping the peeked block doesn't release the one the consumer
     /// takes next, so the bytes it reads are still the block's (a second release would hand the buffer to a decoder,
     /// which overwrites it), and every buffer comes back.
-    @Test(.timeLimit(.minutes(1))) func peekingKeepsTheConsumersReference() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func peekingKeepsTheConsumersReference() async throws {
         let (stage, text) = try Self.indexedStream(blockSize: 4_096)
         let source = ParallelBlockDecoder(
             stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: 4_096, decoders: 2, extraBuffers: 0,

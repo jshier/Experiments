@@ -47,6 +47,13 @@ struct CryptoTiming: ParsableCommand {
         case gcmOpen64 = "gcm-open-64"
         /// AES-128-CTR over 1 KiB (GCM's 32-bit big-endian counter layout).
         case ctr1K = "ctr-1kb"
+        /// AES-256-CBC decrypting 16 KiB of fixed ciphertext with the secret as the key (`cbc-decrypt-key`), or with a
+        /// fixed key and the ciphertext the secret repeated (`cbc-decrypt-data`).
+        case cbcDecryptKey = "cbc-decrypt-key", cbcDecryptData = "cbc-decrypt-data"
+        /// A CBC decryptor made from the secret as an AES-256 key: the key schedule and the inverse cipher's keys.
+        case cbcDecryptorKey = "cbc-decryptor-key"
+        /// A PBKDF2-HMAC-SHA256 chain from the secret as the password (32 bytes), 1,000 iterations, then read.
+        case pbkdf2Chain = "pbkdf2-chain"
 
         /// The operations that only count (hashing, ciphers): their secret is a seed for data, not a key.
         var isCounting: Bool {
@@ -222,6 +229,37 @@ struct CryptoTiming: ParsableCommand {
                 var raw = MutableRawSpan(mutating: &span)
                 try gcm.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 sink ^= message[0]
+            }
+        case .cbcDecryptKey, .cbcDecryptData:
+            let key = operation == .cbcDecryptKey ? value : [UInt8](repeating: 0x42, count: 32)
+            let ciphertext = operation == .cbcDecryptData
+                ? (0..<(16 << 10)).map { value[$0 % value.count] }
+                : (0..<(16 << 10)).map { UInt8(truncatingIfNeeded: $0 &* 31) }
+            let iv = [UInt8](repeating: 7, count: 16)
+            let decryptor = AES.CBCDecryptor(key: key.span.bytes, iv: iv.span.bytes)
+            var plaintext = [UInt8](repeating: 0, count: ciphertext.count)
+            for _ in 0..<iterations {
+                var chain = decryptor
+                var span = plaintext.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                chain.decrypt(ciphertext.span.bytes, into: &raw)
+                sink ^= plaintext[0]
+            }
+        case .cbcDecryptorKey:
+            let iv = [UInt8](repeating: 7, count: 16)
+            for _ in 0..<iterations {
+                sink ^= AES.CBCDecryptor(key: value.span.bytes, iv: iv.span.bytes).iv[0]
+            }
+        case .pbkdf2Chain:
+            let salt = [UInt8](repeating: 0x53, count: 16)
+            var key = InlineArray<32, UInt8>(repeating: 0)
+            for _ in 0..<iterations {
+                var chain = PBKDF2.Chain<SHA256>(password: value.span.bytes, salt: salt.span.bytes)
+                chain.iterate(999)
+                var span = key.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                chain.value(into: &raw)
+                sink ^= key[0]
             }
         case .ctr1K:
             let aes = AES(key: [UInt8](repeating: 0x42, count: 16).span.bytes)
