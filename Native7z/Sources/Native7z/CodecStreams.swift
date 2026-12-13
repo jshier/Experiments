@@ -2,12 +2,14 @@ internal import Bytes
 internal import BytesCompression
 
 /// A coder BytesCompression decodes: LZMA, LZMA2 (raw chunks, `DecompressionFormat.lzma2`), Deflate, Deflate64, bzip2,
-/// each through its streaming decoder.
+/// PPMd (`DecompressionFormat.ppmd7z`), each through its streaming decoder.
 final class DecoderStream: ByteStream {
     let input = StreamInput()
     private var decompressor: Decompressor
     /// Output still to come: the coder's unpack size, less what's been produced.
     private var remaining = 0
+    /// The input has ended: the decoder is told so (`.finish`), for coders whose last bytes wait for it (PPMd).
+    private var inputEnded = false
 
     /// A stream whose LZMA and LZMA2 windows start at `minimumWindowSize` at least (capped by each stream's dictionary):
     /// a decoder reused across folders of several sizes allocates its window once.
@@ -23,6 +25,7 @@ final class DecoderStream: ByteStream {
             throw .unsupportedFeature("the coder's properties")
         }
         remaining = size
+        inputEnded = false
     }
 
     /// Frees the decoders' windows (after a large folder).
@@ -53,13 +56,16 @@ final class DecoderStream: ByteStream {
                 return true
             case .needsInput:
                 if progress.consumed > 0, input.availableCount > 0 { continue }
-                guard try input.fill() else { throw .decoding(.insufficientData, "") }
+                // At the input's end, once more with `.finish` (which never asks for input: it ends or throws).
+                guard !inputEnded else { throw .decoding(.insufficientData, "") }
+                if try !input.fill() { inputEnded = true }
             }
         }
     }
 
     private func decode(_ span: RawSpan, into output: inout OutputRawSpan) throws(SevenZipError) -> TransformProgress {
         do throws(BytesError) {
+            if inputEnded { return try decompressor.transform(span, into: &output, flush: .finish) }
             return try decompressor.decompress(span, into: &output)
         } catch .unsupported {
             throw .unsupportedFeature("a feature of the coder's stream")

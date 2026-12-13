@@ -29,6 +29,20 @@ import Testing
         }
     }
 
+    /// Every index in 128- and 256-byte tables, each lane's quarter mixed (indices in descending, rotated order).
+    @Test func lookupsInLargeTablesMatchTheTable() {
+        let table = (0..<256).map { UInt8(truncatingIfNeeded: $0 &* 73 &+ 11) }
+        let v = (0..<16).map { vector(table[($0 * 16)..<($0 * 16 + 16)]) }
+        let quarters = ((v[0], v[1], v[2], v[3]), (v[4], v[5], v[6], v[7]), (v[8], v[9], v[10], v[11]),
+                        (v[12], v[13], v[14], v[15]))
+        for start in stride(from: 0, to: 256, by: 16) {
+            let lanes = (0..<16).map { (255 &- start &- $0 &* 67) & 255 }
+            let indices = vector(lanes.map(UInt8.init))
+            #expect(array(ByteLanes(indices).lookup(in: quarters)) == lanes.map { table[$0] })
+            #expect(array(ByteLanes(indices).lookup(in: (quarters.0, quarters.1))) == lanes.map { $0 < 128 ? table[$0] : 0 })
+        }
+    }
+
     /// `deinterleave` is `ld3`'s order, `interleave` is `st4`'s, and they undo themselves.
     @Test func deinterleaveAndInterleave() {
         let bytes = (0..<64).map { UInt8($0 + 100) }

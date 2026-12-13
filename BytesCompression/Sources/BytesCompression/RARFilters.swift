@@ -8,11 +8,11 @@ internal import Bytes
 // license, or in documentation if license is not available, and in source code comments of resulting package."
 package enum RARFilters {
     /// x86 calls (and jumps, with `e9`): each 0xE8 (or 0xE9) byte's following 32-bit address is made relative again.
-    /// Offsets are taken modulo 2^24 (RAR5's; RAR3's E8 filter has no modulus).
+    /// Offsets are taken modulo 2^24 (RAR5's: `offsetMask` 0xFFFFFF); RAR 2.9's E8 filter has no modulus (0xFFFFFFFF).
     ///
     /// The candidates are found 16 bytes at a time; each one consumes its 4 address bytes, so they're visited in order.
     @unsafe
-    static func e8(_ data: UnsafeMutableRawPointer, count: Int, fileOffset: UInt32, e9: Bool) {
+    static func e8(_ data: UnsafeMutableRawPointer, count: Int, fileOffset: UInt32, e9: Bool, offsetMask: UInt32 = 0xFF_FFFF) {
         let fileSize: UInt32 = 0x100_0000
         var position = 0
         // A byte at `position` is examined while `position + 4 < count` (unrar's `CurPos + 4 < DataSize`).
@@ -34,7 +34,7 @@ package enum RARFilters {
                     continue
                 }
             }
-            let offset = (UInt32(truncatingIfNeeded: position &+ 1) &+ fileOffset) % fileSize
+            let offset = (UInt32(truncatingIfNeeded: position &+ 1) &+ fileOffset) & offsetMask
             // Unsafe: the 4 address bytes. Safe: `position + 4 < count`.
             let address = UInt32(littleEndian: unsafe data.loadUnaligned(fromByteOffset: position &+ 1, as: UInt32.self))
             if address & 0x8000_0000 != 0 {

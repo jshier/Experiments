@@ -27,6 +27,8 @@ package struct RAR5TestEntry: Sendable {
     package var crc: UInt32?
     package var blake2sp: [UInt8]?
     package var method: Int
+    /// RAR 1.5–4.x's unpack version (`UNP_VER`); 0 for RAR5.
+    package var unpackVersion = 0
     /// The header's compression information, and the dictionary and distance codes this parse reads from it (the
     /// old parse, kept to check `RAR5Parameters(compressionInfo:)` against).
     package var compressionInfo: UInt64

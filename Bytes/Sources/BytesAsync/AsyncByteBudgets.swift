@@ -62,7 +62,26 @@ public final class AsyncOrderedByteBudget: Sendable {
         _ByteBudgetState.wake(state)
     }
 
-    /// Gives back `bytes` an ``acquire(_:bytes:)`` took.
+    /// Takes `bytes` at once if they're free, outside ticket order, or takes nothing: for a holder that finds, while it
+    /// holds its share, that it needs more, and that has another way on if refused. Pair it with ``release(_:)``.
+    ///
+    /// It never waits, so it puts no wait into any cycle, and it never delays a grant owed by order: it's refused while
+    /// the ticket whose turn it is waits for room (the room is that ticket's first), when the bytes don't fit in what's
+    /// free (never granted past ``capacity``, not even alone), and once the budget is closed. A ticket arriving later
+    /// waits for these bytes as for any holder's, so the taker must release them without waiting on later tickets.
+    ///
+    /// - Returns: Whether the bytes were taken.
+    public func tryAcquire(bytes: Int) -> Bool {
+        state.withLock { state in
+            let bytes = max(bytes, 0)
+            guard !state.closed, bytes <= state.available, !state.queued.contains(state.nextTicket) else { return false }
+            state.available -= bytes
+            state.largestHeld = max(state.largestHeld, state.capacity - state.available)
+            return true
+        }
+    }
+
+    /// Gives back `bytes` an ``acquire(_:bytes:)`` or a ``tryAcquire(bytes:)`` took.
     public func release(_ bytes: Int) {
         _ByteBudgetState.release(bytes, state)
     }

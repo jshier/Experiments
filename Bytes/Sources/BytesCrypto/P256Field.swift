@@ -1,18 +1,20 @@
 internal import Bytes
-#if HardwareCrypto && arch(arm64) && !Portable
-internal import CBytesCrypto
-#endif
 
 // P-256's field in its own type: four limbs as stored properties, and the Montgomery product written for the prime's
 // shape, p = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 1 (limbs FFFFFFFFFFFFFFFF, 00000000FFFFFFFF, 0, FFFFFFFF00000001; −p⁻¹ mod 2⁶⁴
 // = 1). The generic `Residue<4, …>` spent about 200 instructions on a product (RESULTS-ecc.md's attempts at P-256's
-// special reduction inside it were slower); this one about 165: the 512-bit product first, its rows' carries in `adcs`
-// chains, then four reduction rounds each adding m·2³² (two shifts: m ≪ 32 and m ≫ 32 into the next two limbs) and
-// m·p₃ (one full-width multiplication by p's top limb) in one carry chain (CryptoComparison/RESULTS.md, phase 3). The optimized build runs the same algorithm in C (`bytes_p256_multiply`,
-// CBytesCrypto): clang's carry builtins made 12% fewer cycles an ECDH than Swift's UInt128 carries, which compile to
-// longer chains and save the flags between interleaved ones. The portable builds keep the Swift product. The rest
-// (parsing, writing, inversion's variable-time form) goes through `Residue`: the same Montgomery form, so converting
-// is free.
+// special reduction inside it were slower); this one about 120 (a square about 105: LLVM merges the repeated cross
+// products): the 512-bit product first, its rows' carries in `adcs` chains, then four reduction rounds each adding m·2³²
+// (two shifts: m ≪ 32 and m ≫ 32 into the next two limbs) and m·p₃ (one full-width multiplication by p's top limb) in
+// one carry chain (CryptoComparison/RESULTS.md, phase 3).
+//
+// The carries are LLVM's overflow intrinsics through `Builtin` (`adc` and `sbb`, over ECField.swift's `addWithCarry`
+// and `subtractWithBorrow`): two `uadd.with.overflow`s and the OR of their overflow bits, exactly what clang emits for
+// `__builtin_addcll`. A C copy with that builtin (`bytes_p256_multiply`, removed 2026-12-12) had made 12% fewer cycles
+// an ECDH than the UInt128 carries this file used, which compile to longer chains and save the flags between
+// interleaved ones; with the intrinsics the Swift product compiles to the C's instructions, and ECDH took 4% fewer
+// cycles than with the C (CRYPTO-OPTIMIZATION.md §3.8). The rest (parsing, writing, inversion's variable-time form) goes
+// through `Residue`: the same Montgomery form, so converting is free.
 
 /// An element of P-256's field in Montgomery form (aR mod p, R = 2²⁵⁶), always fully reduced.
 package struct P256Field: ModularArithmetic {
@@ -53,23 +55,21 @@ package struct P256Field: ModularArithmetic {
     package static var zero: Self { @inline(__always) get { Self(0, 0, 0, 0) } }
     package static var one: Self { @inline(__always) get { Self(0x0000_0000_0000_0001, 0xFFFF_FFFF_0000_0000, 0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_FFFF_FFFE) } }
 
-    /// a + b + carry: the sum's word, and the carry out (0 or 1) in `carry`.
-    @inline(__always)
+    /// a + b + carry: the sum's word, and the carry out (0 or 1) in `carry` (`addWithCarry`, one `adcs` in a chain).
+    @_transparent
     static func adc(_ a: UInt64, _ b: UInt64, _ carry: inout UInt64) -> UInt64 {
-        let wide = UInt128(a) &+ UInt128(b) &+ UInt128(carry)
-        carry = UInt64(truncatingIfNeeded: wide &>> 64)
-        return UInt64(truncatingIfNeeded: wide)
+        let result = addWithCarry(a, b, carry)
+        carry = result.carry
+        return result.sum
     }
 
-    /// a − b − borrow: the difference's word, and the borrow out (0 or 1) in `borrow`. Two overflow-reporting
-    /// subtractions become one `sbcs`; the UInt128 form (borrow = bit 127) took five instructions a limb (`subs`,
-    /// `ngc`, `adds`, `adc`, `asr`).
-    @inline(__always)
+    /// a − b − borrow: the difference's word, and the borrow out (0 or 1) in `borrow` (`subtractWithBorrow`, one
+    /// `sbcs` in a chain).
+    @_transparent
     static func sbb(_ a: UInt64, _ b: UInt64, _ borrow: inout UInt64) -> UInt64 {
-        let (first, under1) = a.subtractingReportingOverflow(b)
-        let (second, under2) = first.subtractingReportingOverflow(borrow)
-        borrow = UInt64(under1 ? 1 : 0) | UInt64(under2 ? 1 : 0)
-        return second
+        let result = subtractWithBorrow(a, b, borrow)
+        borrow = result.borrow
+        return result.difference
     }
 
     /// t − p if that isn't negative, else t, for t (with its fifth word `top`) below 2p: constant-time.
@@ -105,20 +105,10 @@ package struct P256Field: ModularArithmetic {
     package var negated: Self { @inline(__always) get { Self.zero - self } }
 
     /// abR⁻¹ mod p: the 512-bit product (separated operand scanning), then four reduction rounds, each clearing the
-    /// lowest limb t with t·p (t + t·(2⁶⁴ − 1) = t·2⁶⁴; the next limbs gain t·2³² and t·(2⁶⁴ − 2³² + 1)).
+    /// lowest limb t with t·p (t + t·(2⁶⁴ − 1) = t·2⁶⁴; the next limbs gain t·2³² and t·(2⁶⁴ − 2³² + 1)), and one
+    /// conditional subtraction; constant time.
     @inline(__always)
     package static func *(a: Self, b: Self) -> Self {
-        #if HardwareCrypto && arch(arm64) && !Portable
-        let r = bytes_p256_multiply(bytes_p256_limbs(w0: a.w0, w1: a.w1, w2: a.w2, w3: a.w3), bytes_p256_limbs(w0: b.w0, w1: b.w1, w2: b.w2, w3: b.w3))
-        return Self(r.w0, r.w1, r.w2, r.w3)
-        #else
-        return swiftProduct(a, b)
-        #endif
-    }
-
-    /// The product in Swift: the portable builds' (and tested against the generic field in every build).
-    @inline(__always)
-    package static func swiftProduct(_ a: Self, _ b: Self) -> Self {
         // Row 0.
         let (h0, z0) = a.w0.multipliedFullWidth(by: b.w0)
         let (h1, l1) = a.w1.multipliedFullWidth(by: b.w0)
@@ -127,26 +117,31 @@ package struct P256Field: ModularArithmetic {
         var c: UInt64 = 0
         var z1 = adc(l1, h0, &c), z2 = adc(l2, h1, &c), z3 = adc(l3, h2, &c)
         var z4 = h3 &+ c
-        var z5: UInt64 = 0, z6: UInt64 = 0, z7: UInt64 = 0
+        var z5: UInt64 = 0, z6: UInt64 = 0, z7: UInt64 = 0, z8: UInt64 = 0
         // Rows 1–3, each summed in one chain and added at its offset in another.
         row(a, b.w1, &z1, &z2, &z3, &z4, &z5)
         row(a, b.w2, &z2, &z3, &z4, &z5, &z6)
         row(a, b.w3, &z3, &z4, &z5, &z6, &z7)
-        // Reduction: each round's carry out of its top word goes into the next word up, in a chain of its own. (Folding
+        // Reduction: each round's carry runs on through the words above it, to z₈, in the round's own chain. (Folding
         // it into the next round's chain saved 10% of the instructions, the flags' saves and restores between the
         // interleaved chains, but cost 3.5% of ECDH's cycles: the rounds then wait on each other. Deferring all four
         // carries to one chain at the end was slower in both.)
-        var carry = reductionRound(z0, &z1, &z2, &z3, &z4)
-        var spill: UInt64 = 0
-        z5 = adc(z5, carry, &spill)
-        carry = reductionRound(z1, &z2, &z3, &z4, &z5) &+ spill
-        spill = 0
-        z6 = adc(z6, carry, &spill)
-        carry = reductionRound(z2, &z3, &z4, &z5, &z6) &+ spill
-        spill = 0
-        z7 = adc(z7, carry, &spill)
-        carry = reductionRound(z3, &z4, &z5, &z6, &z7) &+ spill
-        return reduceOnce(z4, z5, z6, z7, top: carry)
+        c = reductionRound(z0, &z1, &z2, &z3, &z4)
+        z5 = adc(z5, 0, &c)
+        z6 = adc(z6, 0, &c)
+        z7 = adc(z7, 0, &c)
+        z8 = adc(z8, 0, &c)
+        c = reductionRound(z1, &z2, &z3, &z4, &z5)
+        z6 = adc(z6, 0, &c)
+        z7 = adc(z7, 0, &c)
+        z8 = adc(z8, 0, &c)
+        c = reductionRound(z2, &z3, &z4, &z5, &z6)
+        z7 = adc(z7, 0, &c)
+        z8 = adc(z8, 0, &c)
+        c = reductionRound(z3, &z4, &z5, &z6, &z7)
+        z8 = adc(z8, 0, &c)
+        // z₄…z₇ with z₈ is below 2p.
+        return reduceOnce(z4, z5, z6, z7, top: z8)
     }
 
     /// Adds a·bᵢ to the five words s₀…s₄ (s₄'s carry out is 0: the product so far fits).
@@ -184,8 +179,10 @@ package struct P256Field: ModularArithmetic {
 
     /// self·self. (A dedicated square, ten products instead of sixteen, was slower here: 787 K instructions an ECDH
     /// against 776 K, 239 K cycles against 223 K. Its doubling shift and extra carry chains cost more than the six
-    /// products saved, as RESULTS-ecc.md found for P-256 in the generic field.)
-    /// (In C, too: 520 K instructions an ECDH against 537 K, but 170 K cycles against 164 K.)
+    /// products saved, as RESULTS-ecc.md found for P-256 in the generic field. With clang's carry builtins in C, too:
+    /// 520 K instructions an ECDH against 537 K, but 170 K cycles against 164 K. The doubling's shifts are one serial
+    /// chain. Each row's reduction round right after it, coarsely integrated operand scanning with five words of running
+    /// sum, was slower in C as well: 721 K instructions an ECDH and 215 K cycles, against 537 K and 164 K.)
     package var squared: Self { @inline(__always) get { self * self } }
 
     package var zeroMask: UInt64 { @inline(__always) get { BytesCrypto.zeroMask(w0 | w1 | w2 | w3) } }

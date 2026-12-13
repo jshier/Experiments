@@ -115,14 +115,15 @@ public enum ArchiveExpansion {
 
     /// The archive's name without its extension, as Archive Utility names the folder: `Archive.zip` → `Archive`,
     /// `backup.tar.zip` → `backup.tar`; a compressed tar or cpio loses both (`site.tar.gz`, `site.tgz`, `site.cpgz` →
-    /// `site`); a RAR volume is named for its set (`backup.part03.rar` → `backup`, whichever volume was opened).
+    /// `site`), and so does a wrapped StuffIt archive (`old.sit.hqx`, `old.sea.bin` → `old`); a RAR volume is named
+    /// for its set (`backup.part03.rar` → `backup`, whichever volume was opened).
     public static func folderName(for archive: FilePath) -> String {
         guard let name = archive.lastComponent else { return "Archive" }
         if let set = RarArchive.volumeSet(ofFileNamed: name.string) {
             return usable(set.name, or: name.string)
         }
         let lowered = name.string.lowercased()
-        for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma", ".tar.z", ".tar.lz4", ".tar.lzfse"] where lowered.hasSuffix(compound) {
+        for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma", ".tar.z", ".tar.lz4", ".tar.lzfse", ".sit.hqx", ".sit.bin", ".sea.hqx", ".sea.bin", ".sitx.hqx", ".sitx.bin"] where lowered.hasSuffix(compound) {
             return usable(String(name.string.dropLast(compound.count)), or: name.string)
         }
         return usable(name.stem, or: name.string)
@@ -147,7 +148,8 @@ public enum ArchiveExpansion {
     }
 
     /// The warning for what an expansion's volume couldn't hold that the user should know about, or `nil`: items not
-    /// quarantined (Gatekeeper won't check them when they're opened) and items not made. Hard links made as copies and
+    /// quarantined (Gatekeeper won't check them when they're opened), items not made, and files without their resource
+    /// forks. Hard links made as copies and
     /// flags dropped change nothing the user relies on (Archive Utility fails the links): a tool logs those.
     public static func warning(for shortfalls: VolumeShortfalls) -> String? {
         var sentences: [String] = []
@@ -157,6 +159,11 @@ public enum ArchiveExpansion {
         }
         if shortfalls.unsupportedItems > 0 {
             sentences.append(ArchiveError.sentence(VolumeShortfalls(unsupportedItems: shortfalls.unsupportedItems).notes[0]))
+        }
+        if shortfalls.filesWithoutResourceForks > 0 {
+            // A classic Mac application or document without its fork doesn't open.
+            let note = VolumeShortfalls(filesWithoutResourceForks: shortfalls.filesWithoutResourceForks).notes[0]
+            sentences.append(ArchiveError.sentence(note) + " Classic Mac applications and documents may not open without their forks.")
         }
         return sentences.isEmpty ? nil : sentences.joined(separator: " ")
     }

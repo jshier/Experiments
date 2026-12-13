@@ -27,6 +27,14 @@ import Testing
         #expect(Self.format("Rar!\u{1A}\u{7}\u{1}\u{0}") == .rar)
         #expect(Self.format("Rar!\u{1A}\u{7}\u{0}....") == .rar)
         #expect(Self.format("......", "RAR") == .rar)
+        // StuffIt: the classic signatures with `rLau` at 10; StuffIt 5's and X's (recognized, refused when opened).
+        #expect(Self.format("SIT!\0\0\0\0\0\0rLau....") == .stuffIt)
+        #expect(Self.format("ST46\0\0\0\0\0\0rLau....") == .stuffIt)
+        #expect(Self.format("SIT!\0\0\0\0\0\0rLaX....") == nil)
+        #expect(Self.format("StuffIt (c)1997-2002 Aladdin Systems, Inc.") == .stuffIt)
+        #expect(Self.format("StuffIt!........") == .stuffIt)
+        #expect(Self.format("......", "sea") == .stuffIt)
+        #expect(Self.format("......", "SIT") == .stuffIt)
         #expect(Self.format("%PDF-1.7") == nil)
         // Too short to say, or nothing at all.
         #expect(Self.format("PK") == nil)
@@ -49,6 +57,8 @@ import Testing
         #expect(Self.format("bvx2....") == .compressedFile)
         #expect(format([0x1F, 0x9D, 0x90, 0, 0, 0]) == .compressedFile)
         #expect(format([0x5D, 0, 0, 0x80, 0, 0xFF], "lzma") == .compressedFile)
+        // Brotli has no magic: by its extension only.
+        #expect(Self.format("......", "br") == .compressedFile)
         #expect(Self.format("......", "TGZ") == .compressedFile)
         // An archive's magic wins over a compressed file's extension.
         #expect(Self.format("PK\u{3}\u{4}..", "gz") == .zip)

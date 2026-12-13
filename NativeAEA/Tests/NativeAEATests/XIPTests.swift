@@ -579,7 +579,7 @@ func makeXIP(
 }
 
 @Suite(.diskLifetimes) struct XARTimeTests {
-    /// `creation-time` through Bytes' `UTCDateTime`: checked fields, so dates that don't exist are rejected (the
+    /// `creation-time` and members' times (with `Z`) through Bytes' `UTCDateTime`: checked fields, so dates that don't exist are rejected (the
     /// hand-written parser before took any day up to 31), and a leap second is allowed.
     @Test func parsesCreationTimes() {
         #expect(XAR.time("1970-01-01T00:00:00") == 0)
@@ -587,10 +587,12 @@ func makeXIP(
         #expect(XAR.time("2024-02-29T12:00:00") == 1_709_208_000)
         // A leap second counts as the next minute's first, as POSIX time does.
         #expect(XAR.time("2016-12-31T23:59:60") == 1_483_228_800)
+        // Members' times end with `Z`: the same time.
+        #expect(XAR.time("2026-10-16T17:24:05Z") == 1_792_171_445)
         for text in [
             "2026-02-31T00:00:00", "2025-02-29T00:00:00", "2026-04-31T00:00:00", "2026-13-01T00:00:00",
             "2026-00-10T00:00:00", "2026-01-01T24:00:00", "2026-01-01T00:60:00", "2026-01-01T00:00:61",
-            "2026-01-01 00:00:00", "2026-01-01T00:00:00Z", "2026-1-01T00:00:00", "+026-01-01T00:00:00", "",
+            "2026-01-01 00:00:00", "2026-01-01T00:00:00ZZ", "2026-01-01T00:00:00z", "2026-1-01T00:00:00", "+026-01-01T00:00:00", "",
         ] {
             #expect(XAR.time(text) == nil, "\(text)")
         }

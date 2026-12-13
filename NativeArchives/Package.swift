@@ -37,6 +37,7 @@ let package = Package(
         .package(path: "../NativeAEA"),
         .package(path: "../NativeMacEncodings"),
         .package(path: "../NativeRar"),
+        .package(path: "../NativeStuffIt"),
         .package(path: "../NativeZipArchive"),
     ],
     targets: [
@@ -51,6 +52,7 @@ let package = Package(
                 .product(name: "NativeMacEncodings", package: "NativeMacEncodings"),
                 .product(name: "Native7z", package: "Native7z"),
                 .product(name: "NativeRar", package: "NativeRar"),
+                .product(name: "NativeStuffIt", package: "NativeStuffIt"),
                 .product(name: "NativeZip", package: "NativeZipArchive"),
             ],
             swiftSettings: strictSettings
@@ -95,11 +97,16 @@ let package = Package(
             name: "NativeArchivesTests",
             dependencies: [
                 "NativeArchives", "ArchiveCommandLine",
+                // `unwrap`'s option validation.
+                "UnwrapCommand",
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "DiskTestSupport", package: "Disk"),
                 .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
                 .product(name: "NativeZip", package: "NativeZipArchive"),
+                // The decoder counts the archive layer passes on.
+                .product(name: "Native7z", package: "Native7z"),
+                .product(name: "NativeRar", package: "NativeRar"),
                 .product(name: "Bytes", package: "Bytes"),
                 // Compressed files' fixtures.
                 .product(name: "BytesCompression", package: "BytesCompression"),

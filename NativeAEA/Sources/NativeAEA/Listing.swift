@@ -31,7 +31,9 @@ public struct AEAReadOptions: Sendable {
     /// waiting for a buffer behind the first, slowest segments (NativeAEA/RESULTS.md, 2026-12-05). An extraction is
     /// bound by the file system: there the deeper window changed nothing but the memory.
     package func resolvedExtraBuffers(held: Int) -> Int {
-        extraBuffers ?? (held > 0 ? 8 : 4 * max(1, decodeThreads))
+        // Clamped: `decodeThreads` is the caller's, and four times `Int.max` traps (a window past 16,384 segments is no
+        // deeper in practice: the budget bounds it).
+        extraBuffers ?? (held > 0 ? 8 : 4 * min(max(1, decodeThreads), 1 << 12))
     }
 
     /// Bytes of buffers decoding may take at once, or `nil` to have the reader choose (``resolvedBufferBudget(held:)``):

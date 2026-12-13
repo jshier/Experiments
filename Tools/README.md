@@ -66,7 +66,24 @@ Tools/loops --target Bytes BytesBase64 encodeBlocks --require tbl,zip --forbid m
 Tools/loops --target Bytes BytesBase64 'encode\(_:into:alphabet:\)' --require ld3.16b,st4.16b
 ```
 PATTERN is a regex on simplified demangled names, which don't include parameter types: anchor it (`…:\)`)
-or overloads and similarly named functions match too and must each pass.
+or overloads and similarly named functions match too and must each pass. An op can also be a verdict (`vector128`,
+`vector64`, `scalar`): a q-register `ldr` prints as plain `ldr`, so `--require vector128,ldr,str` is how a copy loop is
+held to 16-byte moves.
+
+**`Tools/codegen-gates PACKAGE_DIR [--filter REGEX] [--object TARGET=FILE]... [--file GATES]`** — a package's
+machine-code gates, the `--require`/`--forbid` checks above kept in `PACKAGE_DIR/codegen-gates.tsv` so they run
+together and fail: one row per gate (target, pattern, require, forbid, reason; `-` for none, `#` comments), each target
+built once (release, as `--target`). A row with a require follows `Tools/loops`' rule (every matching function has an
+innermost loop with every required op and no forbidden one); a row with only a forbid checks every loop of every
+matching function, outer loops included (`blr` in a decoder's symbol loop, which isn't innermost). A pattern that
+matches nothing fails, so a renamed function can't pass silently. Output: `ok`/`FAIL`, target, pattern, reason; a
+failure's `Tools/loops` lines on stderr; exit 1 when any gate fails. `--object` skips the build (a build already made,
+or the Tools' own check). BytesCompression's file gates the RAR and PPMd hot loops:
+
+```sh
+Tools/codegen-gates BytesCompression                  # every gate
+Tools/codegen-gates BytesCompression --filter 'RAR5'  # rows whose target, pattern, or reason match
+```
 
 **`Tools/remarks FILE.swift [-- swiftc args]` / `Tools/remarks --target PKG TARGET`** — optimization remarks
 from Swift's own LLVM: loops vectorized (with width) or not and why ("Cannot vectorize early exit loop" =

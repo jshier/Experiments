@@ -1190,7 +1190,7 @@ public final class Destination: Sendable {
                 // NUL-terminated; each reads the reference only while it runs, inside this call.
                 try unsafe quarantine(descriptor, path: PathRef(cString: path))
                 if let blob {
-                    try unsafe EntryAttributes.applyExtendedAttributes(descriptor, blob, path: PathRef(cString: path), skippingQuarantine: options.quarantine != nil)
+                    try unsafe EntryAttributes.applyExtendedAttributes(descriptor, blob, path: PathRef(cString: path), skippingQuarantine: options.quarantine != nil, destination: self)
                 }
             }
             var attributes = AttributeList(
@@ -1417,6 +1417,22 @@ public final class Destination: Sendable {
     @inline(__always)
     static func isUnsupported(_ code: Int32) -> Bool {
         code == ENOTSUP || code == EOPNOTSUPP
+    }
+
+    /// The smallest first write of `com.apple.ResourceFork` exFAT and FAT take (probed: 285 bytes fail `EINVAL`, 286
+    /// work, and appends after it work). A Resource Manager fork is at least a 256-byte header and a 30-byte map.
+    static var smallestResourceFork: Int { 286 }
+
+    /// Whether a failed `fsetxattr` of a resource fork of `size` bytes is the volume's shortfall
+    /// (``VolumeShortfalls/filesWithoutResourceForks``) rather than a failure: the volume refuses extended attributes
+    /// (`ENOTSUP`, `EOPNOTSUPP`), or a fork under ``smallestResourceFork`` (`EINVAL`: exFAT, FAT).
+    static func refusesResourceFork(_ code: Int32, size: Int) -> Bool {
+        isUnsupported(code) || (code == EINVAL && size < smallestResourceFork)
+    }
+
+    /// Counts a file made without its resource fork (the caller removed what was set of it).
+    func resourceForkRefused() {
+        countShortfall(.withoutResourceFork)
     }
 
     /// Makes a FIFO or (as root, with ``DestinationOptions/allowsDevices``) a device.

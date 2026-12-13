@@ -70,12 +70,12 @@ struct RarExtractor: ~Copyable {
             var failure: RarError?
             do throws(RarError) {
                 // The workers decode while the entries are planned (and the writers write).
-                let tables = layout.tables, pool = layout.pool, budget = layout.budget
+                let tables = layout.tables, pool = layout.pool, budget = layout.budget, packedChecks = source.state.packedChecks
                 try await withBackgroundWork {
                     guard let pool, let budget else { return }
                     await StreamWorkers.run(
                         archive, tables: tables, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
-                        maximumDictionarySize: options.maximumDictionarySize, probe: options.probe
+                        maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks
                     )
                 } stoppingWith: {
                     // Planning failed: nothing more will be written, so the workers stop.
@@ -86,6 +86,11 @@ struct RarExtractor: ~Copyable {
                     }
                 } _: { () async throws(RarError) in
                     try await extractor.planEntries()
+                }
+                // The first pass is over (planned, every worker done). Streams that needed a larger PPMd model than
+                // they could take are decoded again, their deferred files queued again.
+                if let pool, let budget {
+                    try await extractor.secondPass(tables, pool: pool, budget: budget, packedChecks: packedChecks)
                 }
             } catch {
                 failure = error
@@ -101,7 +106,7 @@ struct RarExtractor: ~Copyable {
             failures.append(RarExtractionFailure(entry: catalog.entry(failure.tag), path: FilePath(failure.path), error: failure.error.flattened(RarError.init)))
         }
         failures.sort { $0.entry.index < $1.entry.index }
-        return RarSummary(failures: failures, skipped: record.skipped, report: report)
+        return RarSummary(failures: failures, skipped: record.skipped, warnings: source.state.packedChecks.warnings(archive), report: report)
     }
 
     // MARK: Planning
@@ -117,6 +122,92 @@ struct RarExtractor: ~Copyable {
                 record.failures.append(RarExtractionFailure(entry: entry, path: FilePath(entry.path), error: error))
                 releaseChunks(index)
             }
+        }
+    }
+
+    /// The second pass, for streams the first deferred (`StreamTable.deferStream(from:)`: a RAR 1.5–4.x PPMd block
+    /// asked for a larger model than the stream's share, and the budget hadn't it free). Nothing waits mid-stream for
+    /// memory in the first pass, so this is where those streams get it:
+    ///
+    /// 1. Every file of the deferred streams is released (written, or deferred and parked by Disk, or never queued).
+    /// 2. Disk's parked files (``Planner/deferredTags()``) are the ones written again; each deferred stream gets a
+    ///    table of its files over the pool's spare segment, its share the whole stream's window with the largest model
+    ///    (so it can't defer again), from the same budget, in stream order. Its files not written again (written in the
+    ///    first pass, dropped, failed) are released before any worker starts, so no chunk waits for a writer that never
+    ///    comes.
+    /// 3. The workers decode those streams while Disk queues the files again (``Planner/requeueDeferred(_:)``): the
+    ///    writers write them as their chunks come. Run one after the other, a stream longer than its reservation would
+    ///    wait in the pool with no writer to free a buffer.
+    private mutating func secondPass(
+        _ tables: [StreamTable], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, packedChecks: PackedChecksumLog
+    ) async throws(RarError) {
+        var deferred: [StreamTable] = []
+        for table in tables where table.deferredFrom != nil {
+            deferred.append(table)
+        }
+        guard !deferred.isEmpty else { return }
+        for table in deferred {
+            await table.waitUntilReleased()
+        }
+        let tags = planner.deferredTags()
+        var retries: [Int: (table: StreamTable, file: Int32)] = [:]
+        var retryTables: [StreamTable] = []
+        retryTables.reserveCapacity(deferred.count)
+        let wanted = Set(tags)
+        for (number, table) in deferred.enumerated() {
+            let files = table.files
+            var sizes = [Int]()
+            sizes.reserveCapacity(files.count)
+            for file in files.indices {
+                sizes.append(table.fileStarts[file + 1] - table.fileStarts[file])
+            }
+            // The whole stream's window (its prefix decoded again), the largest model in place of the peeked one.
+            let model = DataReader.maximumPPMdModel
+            let window = ExtractionLayout.window(archive, files: files) - archive.ppmdModel(files[0]) + model
+            let retry = StreamTable(
+                segment: tables.count + number, files: files, sizes: sizes, chunkSize: table.chunkSize, window: window, ppmdModel: model,
+                rar4: true, deferrable: false, pool: pool, probe: options.probe
+            )
+            options.probe?.tables(retry.footprint)
+            for (local, index) in files.enumerated() {
+                if wanted.contains(index) {
+                    retries[index] = (retry, Int32(local))
+                } else {
+                    retry.releaseAll(file: local)
+                }
+            }
+            retryTables.append(retry)
+        }
+        let archive = archive, options = options
+        do throws(RarError) {
+            try await withBackgroundWork {
+                await StreamWorkers.run(
+                    archive, tables: retryTables, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
+                    maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks
+                )
+            } stoppingWith: {
+                // Stopped before every file was queued again: the workers stop.
+                pool.close()
+                budget.close()
+                for table in retryTables {
+                    table.fail(from: 0, .cancelled)
+                }
+            } _: { () async throws(RarError) in
+                do throws(DiskError) {
+                    try await planner.requeueDeferred { (tag: Int) throws(EntryError<RarError>) -> RarContentSource.Contents in
+                        guard let (table, file) = retries.removeValue(forKey: tag) else { throw .source(.cancelled) }
+                        return .init(kind: .streamed, entry: Int32(tag), table: table, file: file)
+                    }
+                } catch {
+                    throw RarError(error)
+                }
+            }
+        } catch {
+            // The files not queued again: no writer will release them.
+            for (_, retry) in retries {
+                retry.table.releaseAll(file: Int(retry.file))
+            }
+            throw error
         }
     }
 
@@ -332,77 +423,200 @@ final class PlanRecord {
 }
 
 /// Decodes every file and checks its checksum, writing nothing (`unrar t`): streams in parallel, each by one task with
-/// its own reader and a 1 MiB buffer, each stream's decoder memory taken from an `AsyncOrderedByteBudget` first (in
+/// its own reader and a 256 KiB buffer, each stream's decoder memory taken from an `AsyncOrderedByteBudget` first (in
 /// stream order, as extraction's workers take theirs).
 enum RarVerifier {
-    /// A worker's state: its reader, its buffer, the failures it found, and whether it saw cancellation (then it
-    /// checks nothing more: every stream it claims after passes its ticket).
+    /// A worker's state: its reader, its buffer, the failures it found, whether it saw cancellation (then it checks
+    /// nothing more: every stream it claims after passes its ticket), and the decoder memory it holds from the budget.
     struct Worker: ~Copyable {
         var reader: DataReader
-        let buffer = RawStorage(byteCount: 1 << 20)
+        let buffer = RawStorage(byteCount: 1 << 18)
         var failures: [RarExtractionFailure] = []
         var cancelled = false
+        /// Streams whose PPMd model outgrew what their share paid for: verified again after the others.
+        var retry: [Int] = []
+        /// The budget's bytes the worker holds, for the decoder memory its last stream made (its window and PPMd
+        /// model): kept across streams while the next fits in them, so a model or window isn't freed and made again
+        /// for every small stream (S3's 3,922 files of 25 MiB models).
+        var held = 0
+        /// Whether that memory is RAR 1.5–4.x's decoder's (or RAR5's): a stream of the other decoder needs its own.
+        var heldRAR4 = false
+
+        /// Gives back the held bytes, with the decoder memory they paid for when it's large.
+        mutating func giveBack(to budget: AsyncOrderedByteBudget) {
+            guard held > 0 else { return }
+            budget.release(held)
+            // A large window or model goes back with its budget.
+            if held - ExtractionLayout.decoderOverhead > StreamWorkers.keptWindow { reader.releaseMemory() }
+            held = 0
+        }
     }
 
     @concurrent
-    static func verify(_ archive: ArchiveStorage, options: RarExtractionOptions) async throws(RarError) -> [RarExtractionFailure] {
+    static func verify(
+        _ archive: ArchiveStorage, options: RarExtractionOptions, packedChecks: PackedChecksumLog
+    ) async throws(RarError) -> [RarExtractionFailure] {
         if Task.isCancelled { throw .cancelled }
         // Each stream's files (a stored file is a stream of its own), in order.
         let all = StreamGroups(archive)
+        // No more than the streams, at least 1 (a hostile or mistaken count, `Int.max` or negative, means as many as
+        // there is work for).
+        let workers = max(1, min(options.maxDecoders ?? DiskDefaults.writers, all.count))
+        let batches = options.batchesStreams ? Self.batches(all, archive: archive, workers: workers) : Array(0...all.count)
         let budget = AsyncOrderedByteBudget(capacity: options.decoderMemory)
         defer { options.probe?.held(budget.largestHeld) }
-        let results = await forEachClaimed(all.count, workers: options.maxDecoders ?? DiskDefaults.writers) {
-            Worker(reader: DataReader(archive: archive, maximumDictionarySize: options.maximumDictionarySize, probe: options.probe))
+        // A claim and a ticket per batch of consecutive streams (one stream, unless they're small).
+        let results = await forEachClaimed(batches.count - 1, workers: workers) {
+            Worker(reader: DataReader(
+                archive: archive, maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks
+            ))
         } onCancel: {
             budget.close()
-        } _: { @concurrent stream, worker in
-            let files = all.files(stream)
-            // A stored file's stream needs no window.
-            let window = archive.isInStream(files.first!) ? ExtractionLayout.window(archive, files: files) : 0
-            // After cancellation nothing more is checked, but every ticket is still used: a later stream's worker may
+        } _: { @concurrent batch, worker in
+            let streams = batches[batch]..<batches[batch + 1]
+            // The batch's streams run one after another on this worker's decoder: the largest one's memory covers them.
+            // (A stored file's stream needs no window. A batch is one decoder's: `batches` cuts where it changes.)
+            var window = 0
+            // The largest model the batch's shares pay for (each stream's first block's, peeked): its decoder's limit.
+            var model = 0
+            for stream in streams {
+                let files = all.files(stream)
+                guard archive.isInStream(files.first!) else { continue }
+                window = max(window, ExtractionLayout.window(archive, files: files))
+                if options.budgetsPeekedModel { model = max(model, archive.ppmdModel(files.first!)) }
+            }
+            let rar4 = archive.catalog.data(all.files(streams.lowerBound).first!).rar4Version != nil
+            if rar4 { worker.reader.limitPPMd(to: model) }
+            // After cancellation nothing more is checked, but every ticket is still used: a later batch's worker may
             // be waiting for its turn.
             if window == 0 || worker.cancelled {
-                budget.pass(stream)
+                budget.pass(batch)
                 if worker.cancelled { return }
-            } else if await !budget.acquire(stream, bytes: window) {
-                worker.cancelled = true
-                return
+            } else if window <= worker.held, rar4 == worker.heldRAR4 {
+                // The memory the worker holds covers this batch: kept, and the batch's own ticket passed. (Holding it
+                // while an earlier batch waits for room only delays that batch: verifying waits for nothing else, and
+                // the worker gives it back once a batch doesn't fit or it runs out of batches.)
+                budget.pass(batch)
+            } else {
+                worker.giveBack(to: budget)
+                guard await budget.acquire(batch, bytes: window) else {
+                    worker.cancelled = true
+                    return
+                }
+                worker.held = window
+                worker.heldRAR4 = rar4
             }
-            let found = verify(files, archive: archive, reader: &worker.reader, buffer: worker.buffer, options: options)
-            if window > 0 {
-                budget.release(window)
-                // The window this stream made goes with its budget.
-                if window - ExtractionLayout.decoderOverhead > StreamWorkers.keptWindow { worker.reader.releaseMemory() }
+            for stream in streams {
+                guard let found = verify(all.files(stream), archive: archive, reader: &worker.reader, buffer: worker.buffer, options: options) else {
+                    worker.cancelled = true
+                    break
+                }
+                // A model larger than the share paid for (a later block's): the stream again, alone, after the rest.
+                if rar4, worker.reader.ppmdLimit < DataReader.maximumPPMdModel, found.contains(where: \.error.isLimitExceeded) {
+                    worker.retry.append(stream)
+                    continue
+                }
+                worker.failures += found
             }
-            if let found { worker.failures += found } else { worker.cancelled = true }
-        } finish: { worker in
-            worker.cancelled ? nil : worker.failures
+            // Only memory that would be freed is worth holding: a small window stays with the reader anyway, and its
+            // bytes go back at once (held across batches, they cost howfar's verification half again in cycles).
+            if worker.held - ExtractionLayout.decoderOverhead <= StreamWorkers.keptWindow { worker.giveBack(to: budget) }
+        } finish: { (worker: consuming Worker) in
+            worker.giveBack(to: budget)
+            return worker.cancelled ? nil : (failures: worker.failures, retry: worker.retry)
         }
         var collected: [RarExtractionFailure] = []
+        var retry: [Int] = []
         for result in results {
             // A worker that saw cancellation: the list would be partial.
-            guard let failures = result else { throw .cancelled }
-            collected += failures
+            guard let result else { throw .cancelled }
+            collected += result.failures
+            retry += result.retry
+        }
+        // Streams whose PPMd model outgrew their share, one at a time with the decoder's whole limit: each takes a
+        // share for its window and that limit from the budget, now idle (later tickets than every batch's), so
+        // `decoderMemory` holds (a share larger than all of it runs alone, as any does).
+        if !retry.isEmpty {
+            var reader = DataReader(archive: archive, maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks)
+            let buffer = RawStorage(byteCount: 1 << 18)
+            for (offset, stream) in retry.sorted().enumerated() {
+                let files = all.files(stream)
+                let share = ExtractionLayout.window(archive, files: files) - archive.ppmdModel(files.first!) + DataReader.maximumPPMdModel
+                guard await budget.acquire(batches.count - 1 + offset, bytes: share) else { throw .cancelled }
+                defer { budget.release(share) }
+                guard let found = verify(files, archive: archive, reader: &reader, buffer: buffer, options: options) else { throw .cancelled }
+                collected += found
+                reader.releaseMemory()
+            }
+        }
+        // RAR 4.x Unix links whose target (their data) doesn't match their CRC-32: unrar reports a checksum error.
+        let catalog = archive.catalog
+        for index in 0..<catalog.count where catalog.records[index].flags.contains(.linkChecksumMismatch) {
+            let entry = archive.catalog.entry(index)
+            collected.append(RarExtractionFailure(
+                entry: entry, path: FilePath(entry.path), error: .crcMismatch(
+                    entry.path, expected: catalog.records[index].crc, actual: CRC32.checksum(Array((entry.linkTarget ?? "").utf8).span.bytes)
+                )
+            ))
         }
         if Task.isCancelled { throw .cancelled }
         return collected.sorted { $0.entry.index < $1.entry.index }
+    }
+
+    /// Where each batch of consecutive streams starts (and, last, the end): a stream per batch, except that small
+    /// streams are claimed together, up to about `1/16` of a worker's share of the packed bytes (64 KiB to 4 MiB) or 256
+    /// streams, so that a claim and its budget ticket aren't paid per small file (howfar's 29,210 streams: 25,000 lock
+    /// waits and wakes among 24 workers). A batch is one decoder's (RAR 1.5–4.x or RAR5).
+    static func batches(_ all: StreamGroups, archive: ArchiveStorage, workers: Int) -> [Int] {
+        let catalog = archive.catalog
+        var total = 0
+        for stream in 0..<all.count {
+            for index in all.files(stream) {
+                total = total &+ catalog.data(index).packedSize
+            }
+        }
+        // Saturated: `workers` is the caller's.
+        let (shares, overflow) = max(workers, 1).multipliedReportingOverflow(by: 16)
+        let target = min(max(total / (overflow ? .max : shares), 64 << 10), 4 << 20)
+        var starts: [Int] = []
+        starts.reserveCapacity(min(all.count, total / target + all.count / 256 + 2))
+        var bytes = 0, count = 0
+        var rar4 = false
+        for stream in 0..<all.count {
+            let files = all.files(stream)
+            var packed = 0
+            for index in files {
+                packed = packed &+ catalog.data(index).packedSize
+            }
+            let streamRAR4 = catalog.data(files.first!).rar4Version != nil
+            if count == 0 || bytes + packed > target || count == 256 || streamRAR4 != rar4 {
+                starts.append(stream)
+                bytes = 0
+                count = 0
+                rar4 = streamRAR4
+            }
+            bytes += packed
+            count += 1
+        }
+        starts.append(all.count)
+        return starts
     }
 
     /// One stream: its files' failures, or `nil` if the task was cancelled (checked once per buffer).
     private static func verify(
         _ files: ArraySlice<Int>, archive: ArchiveStorage, reader: inout DataReader, buffer: RawStorage, options: RarExtractionOptions
     ) -> [RarExtractionFailure]? {
-        let catalog = archive.catalog
+        // The catalog read in place (a local copy retains the arrays every worker shares: `DataReader.start`).
         var failures: [RarExtractionFailure] = []
         func fail(_ index: Int, _ error: RarError) {
-            let entry = catalog.entry(index)
-            failures.append(RarExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)))
+            let entry = archive.catalog.entry(index)
+            failures.append(RarExtractionFailure(entry: entry, path: FilePath(entry.path), error: archive.blamingPassword(error.named(entry.path), index: index)))
         }
         for (offset, index) in files.enumerated() {
             do throws(RarError) {
                 if let error = ExtractionLayout.failure(archive, index, options: options, alone: files.count == 1) { throw error }
                 try reader.start(index, continuing: offset > 0)
-                var checksum = DataChecksum(catalog, index)
+                var checksum = archive.checksum(index)
                 var more = true
                 while more {
                     if Task.isCancelled { return nil }
@@ -418,6 +632,7 @@ enum RarVerifier {
                     options.afterBuffer?()
                 }
                 try checksum.check(overrun: reader.overrun)
+                archive.checked(index)
             } catch {
                 fail(index, error)
                 // A checksum mismatch leaves the stream's window right; anything else ends the stream.
@@ -425,9 +640,10 @@ enum RarVerifier {
                 case .crcMismatch, .hashMismatch: continue
                 default: break
                 }
-                if !catalog.data(index).isStored {
+                if !archive.catalog.data(index).isStored {
+                    let following = archive.failure(after: index, error)
                     for later in files.dropFirst(offset + 1) {
-                        fail(later, error)
+                        fail(later, following)
                     }
                     return failures
                 }
@@ -460,5 +676,12 @@ package enum OwnerLookup {
         // Unsafe and safe: as above.
         let found = unsafe getpwnam_r(cName, &entry, &buffer, buffer.count, &result)
         return unsafe found == 0 && result != nil ? entry.pw_uid : nil
+    }
+}
+
+package extension RarError {
+    /// A decoder's `limitExceeded`: a stream needing more memory than its decoder was allowed.
+    var isLimitExceeded: Bool {
+        if case .decoding(.limitExceeded, _) = self { true } else { false }
     }
 }

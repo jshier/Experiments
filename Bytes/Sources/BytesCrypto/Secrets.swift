@@ -99,9 +99,61 @@ public func secureZero(_ bytes: inout [UInt8]) {
     secureZero(&raw)
 }
 
-/// Clears `bytes` with a store the optimizer can't drop (the buffer form's). Usable from inlinable code (HMAC's).
-@usableFromInline
-func secureZero(_ bytes: inout MutableRawSpan) {
+/// Clears `bytes` with a store the optimizer can't drop: `memset_s` on Apple platforms, `explicit_bzero` elsewhere.
+/// For fixed-size intermediates (an `InlineArray`'s bytes, a stack buffer) the array form doesn't reach.
+///
+/// - Parameter bytes: The bytes to clear; every one becomes 0.
+public func secureZero(_ bytes: inout MutableRawSpan) {
     // Unsafe: the pointer is used only within the closure, over the span's own bytes.
     bytes.withUnsafeMutableBytes { buffer in unsafe secureZero(buffer) }
+}
+
+/// A password as archive formats' key derivations take it: UTF-16 code units, or their little-endian bytes (7-Zip's
+/// 7zAES, RAR 2.9–4.x). Characters past the Basic Multilingual Plane are surrogate pairs.
+///
+/// ```swift
+/// let sevenZip = PasswordEncoding.utf16LittleEndian(password)
+/// let rar3 = PasswordEncoding.utf16LittleEndian(password, maximumUnitCount: 127) // WinRAR's limit
+/// ```
+public enum PasswordEncoding {
+    /// The password's UTF-16 code units, at most `maximumUnitCount` of them; a surrogate pair the limit would cut is
+    /// dropped whole, so the result is always whole characters (RAR's rule: WinRAR counts its limit in UTF-16 units).
+    ///
+    /// - Parameters:
+    ///   - password: The password.
+    ///   - maximumUnitCount: The most units kept; not negative. No limit by default.
+    /// - Returns: The units, in order.
+    public static func utf16Units(_ password: String, maximumUnitCount: Int = .max) -> [UInt16] {
+        Array(limitedUnits(password, maximumUnitCount))
+    }
+
+    /// The password's UTF-16LE bytes: two per code unit, low byte first, at most `maximumUnitCount` units (a
+    /// surrogate pair the limit would cut is dropped whole, as ``utf16Units(_:maximumUnitCount:)`` does).
+    ///
+    /// - Parameters:
+    ///   - password: The password.
+    ///   - maximumUnitCount: The most units kept; not negative. No limit by default.
+    /// - Returns: Twice as many bytes as units kept.
+    public static func utf16LittleEndian(_ password: String, maximumUnitCount: Int = .max) -> [UInt8] {
+        let units = limitedUnits(password, maximumUnitCount)
+        var bytes: [UInt8] = []
+        // Reserved once from the count, so the array never reallocates and leaves no uncleared copy of the bytes.
+        bytes.reserveCapacity(units.count &* 2)
+        for unit in units {
+            bytes.append(UInt8(truncatingIfNeeded: unit))
+            bytes.append(UInt8(truncatingIfNeeded: unit &>> 8))
+        }
+        return bytes
+    }
+
+    /// The first `maximumUnitCount` units, less a lead surrogate whose trail the limit cut off (a `String`'s UTF-16
+    /// has no unpaired surrogates, so a lead surrogate last before the string's end is always a cut pair).
+    static func limitedUnits(_ password: String, _ maximumUnitCount: Int) -> Substring.UTF16View {
+        precondition(maximumUnitCount >= 0, "A negative unit count")
+        let units = password.utf16.prefix(maximumUnitCount)
+        if units.endIndex != password.utf16.endIndex, let last = units.last, UTF16.isLeadSurrogate(last) {
+            return units.dropLast()
+        }
+        return units
+    }
 }

@@ -797,7 +797,8 @@ struct InflateStream: ~Copyable {
     ///   end of the input (as `false`: more input decides it).
     private mutating func readDynamicTables(_ bits: inout BitBuffer) throws(BytesError) -> Bool {
         let literalCount = bits.read(Int.self, as: Bits<5>.self) &+ 257 // HLIT
-        let distanceCount = bits.read(Int.self, as: Bits<5>.self) &+ 1 // HDIST
+        // HDIST: 6 bits in StuffIt X's variant.
+        let distanceCount = variant == .stuffItX ? bits.read(Int.self, as: Bits<6>.self) &+ 1 : bits.read(Int.self, as: Bits<5>.self) &+ 1
         let codeLengthCount = bits.read(Int.self, as: Nibble.self) &+ 4 // HCLEN
         guard !bits.isOverrun else { return false }
         guard literalCount <= 286, distanceCount <= (variant == .deflate64 ? 32 : 30) else { throw .invalidValue }

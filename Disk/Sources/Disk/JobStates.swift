@@ -17,7 +17,9 @@ import Synchronization
 /// - A waiter takes the lock, sets the waited bit by compare-and-exchange (returning at once if the job is done), and
 ///   appends its continuation before unlocking: an end that comes after the bit sees it, and finds the waiter in the
 ///   list under the lock. No wake-up is lost.
-/// - The planner supersedes a job with a compare-and-exchange from `queued` to `superseded`.
+/// - The planner supersedes a job with a compare-and-exchange from `queued` (or `parked`) to `superseded`.
+/// - A writer parks a job its source deferred with an exchange to `parked` (waiters resume as for `unmade`); the
+///   planner queues it again with a compare-and-exchange from `parked` to `queued`.
 ///
 /// Waits happen on the writers and the planner, never on a file system lane. Jobs are popped in push order, so a job
 /// waited for was popped before the waiter's own (a writer has it, or is done with it). A writer holding the job
@@ -36,6 +38,9 @@ package final class JobStates: @unchecked Sendable {
     /// A job's state: the low bits; ``waited`` on top.
     enum State: UInt8 {
         case queued = 0, started = 1, made = 2, unmade = 3, superseded = 4
+        /// Its source deferred it (``DiskError/deferred``): nothing there, its waiters woken as for `unmade`, until the
+        /// planner queues it again (``requeue(_:)``) or a later entry supersedes it.
+        case parked = 5
     }
 
     static var waited: UInt8 { 0x80 }
@@ -152,6 +157,25 @@ package final class JobStates: @unchecked Sendable {
         unsafe state(sequence).pointee.compareExchange(expected: State.queued.rawValue, desired: State.superseded.rawValue, ordering: .acquiringAndReleasing).exchanged
     }
 
+    /// The planner supersedes a parked job (its source deferred it): `true` if it was parked, and isn't queued again.
+    func supersedeParked(_ sequence: Int) -> Bool {
+        // Unsafe: the state's pointer. Safe: as in `state(_:)`.
+        unsafe state(sequence).pointee.compareExchange(expected: State.parked.rawValue, desired: State.superseded.rawValue, ordering: .acquiringAndReleasing).exchanged
+    }
+
+    /// A writer parks job `sequence` (its source deferred it): its waiters resume as for a job that left nothing.
+    func park(_ sequence: Int) {
+        // Unsafe: the state's pointer. Safe: as in `state(_:)`.
+        let old = unsafe state(sequence).pointee.exchange(State.parked.rawValue, ordering: .acquiringAndReleasing)
+        if old & Self.waited != 0 { wake(sequence, .unmade) }
+    }
+
+    /// The planner queues parked job `sequence` again: `false` if a later entry superseded it.
+    func requeue(_ sequence: Int) -> Bool {
+        // Unsafe: the state's pointer. Safe: as in `state(_:)`.
+        unsafe state(sequence).pointee.compareExchange(expected: State.parked.rawValue, desired: State.queued.rawValue, ordering: .acquiringAndReleasing).exchanged
+    }
+
     /// Whether job `sequence` is done with its item there (after the writers: no wait).
     func isMade(_ sequence: Int) -> Bool {
         // Unsafe: the state's pointer. Safe: as in `state(_:)`.
@@ -223,7 +247,7 @@ package final class JobStates: @unchecked Sendable {
     private static func outcome(_ value: UInt8) -> Outcome? {
         switch value & ~waited {
         case State.made.rawValue: .made
-        case State.unmade.rawValue, State.superseded.rawValue: .unmade
+        case State.unmade.rawValue, State.superseded.rawValue, State.parked.rawValue: .unmade
         default: nil
         }
     }

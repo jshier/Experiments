@@ -1,0 +1,119 @@
+#!/bin/bash
+# codegen-gates — a package's machine-code gates: each row of PKG/codegen-gates.tsv is a Tools/loops --require/--forbid
+# check on a function's loops, run on a release build, so "vectorized" and "no indirect calls" are checks that fail.
+#
+# usage: Tools/codegen-gates PACKAGE_DIR [--filter REGEX] [--object TARGET=FILE]... [--file GATES]
+#
+#   PACKAGE_DIR  the package: its gates file is PACKAGE_DIR/codegen-gates.tsv
+#   --filter     only rows whose target, pattern, or reason matches this Perl regex
+#   --object     use FILE (a Mach-O object or binary) for TARGET instead of building it (repeatable): a build
+#                already made, or the Tools' own checks
+#   --file       a gates file elsewhere
+#
+# The gates file, tab-separated, one gate a row; `#` comments and blank lines skipped:
+#   target   a SwiftPM target, built once (release, as `Tools/loops --target`) for all of its rows
+#   pattern  Tools/loops' PATTERN: a Perl regex on demangled names; anchor it (`RAR4Decoder\.decodeFast\(`)
+#   require  comma-separated mnemonics an innermost loop must all have (`ldr.q` style as Tools/loops prints them, or
+#            a bare mnemonic for every form: `tbl`), or `-`
+#   forbid   mnemonics no passing innermost loop may have (`bl` doesn't match `tbl` or `blr`), or `-`
+#   reason   why the gate exists (shown with a failure)
+# A row needs a require or a forbid. With a require, Tools/loops' rule: every function the pattern matches needs an
+# innermost loop with every required op and no forbidden one (ops are mnemonics, or a verdict: `vector128`, `vector64`,
+# `scalar`). With only a forbid, no loop of any matching function, outer loops included, has a forbidden op (`blr` in a
+# decoder's symbol loop). A pattern that matches nothing fails (a stale gate).
+#
+# Output, tab-separated, one line per gate in file order: ok|FAIL, target, pattern, reason. On a failure, Tools/loops'
+# own lines for it go to stderr. Exit status: 0 every gate passed, 1 any failed, 2 bad usage, a malformed row, or a
+# build that failed.
+#
+# examples:
+#   Tools/codegen-gates BytesCompression
+#   Tools/codegen-gates BytesCompression --filter 'RAR4|PPMd'
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+[[ $# -ge 1 && ( "$1" == "-h" || "$1" == "--help" ) ]] && usage
+[[ $# -ge 1 ]] || usage 2
+package="$1"; shift
+filter="" gates=""
+objects=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --filter) need_value "$@"; filter="$2"; shift 2 ;;
+        --object) need_value "$@"; [[ "$2" == *=* ]] || die "--object needs TARGET=FILE, not '$2'"
+                  [[ -f "${2#*=}" ]] || die "no file ${2#*=}"; objects+=("$2"); shift 2 ;;
+        --file) need_value "$@"; gates="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        *) die "unknown argument '$1'" ;;
+    esac
+done
+[[ -d "$package" ]] || die "no directory $package"
+[[ -n "$gates" ]] || gates="$package/codegen-gates.tsv"
+[[ -f "$gates" ]] || die "no gates file $gates"
+if [[ -n "$filter" ]]; then
+    perl -e 'eval { qr/$ARGV[0]/ } or exit 1' "$filter" || die "--filter isn't a Perl regex: $filter"
+fi
+
+# The rows, checked before anything is built: five fields, a require or a forbid.
+rows="$(perl -F'\t' -lane '
+    next if /^\s*(#|$)/;
+    die "row $.: want 5 tab-separated fields (target, pattern, require, forbid, reason), got " . scalar(@F) . "\n" if @F != 5;
+    die "row $.: neither a require nor a forbid\n" if ($F[2] eq "-" || $F[2] eq "") && ($F[3] eq "-" || $F[3] eq "");
+    print join("\t", $., @F);
+' "$gates" 2>&1)" || die "$gates: $rows"
+if [[ -n "$filter" ]]; then
+    rows="$(printf '%s\n' "$rows" | perl -F'\t' -lane 'BEGIN { $re = shift @ARGV } print if "$F[1]\t$F[2]\t$F[5]" =~ /$re/' "$filter")"
+fi
+[[ -n "$rows" ]] || die "no gates${filter:+ matching '$filter'} in $gates"
+
+# One object per target: given, else built.
+object_for() {
+    local target="$1" entry
+    for entry in ${objects[@]+"${objects[@]}"}; do
+        [[ "${entry%%=*}" == "$target" ]] && { echo "${entry#*=}"; return 0; }
+    done
+    target_object "$package" "$target"
+}
+built_targets=() built_files=()
+failures=0
+while IFS=$'\t' read -r line target pattern require forbid reason; do
+    object=""
+    for index in ${built_targets[@]+"${!built_targets[@]}"}; do
+        [[ "${built_targets[$index]}" == "$target" ]] && object="${built_files[$index]}"
+    done
+    if [[ -z "$object" ]]; then
+        object="$(object_for "$target" < /dev/null)" || exit 2
+        built_targets+=("$target"); built_files+=("$object")
+    fi
+    args=("$object" "$pattern")
+    [[ "$require" != "-" && -n "$require" ]] && args+=(--require "$require")
+    [[ "$forbid" != "-" && -n "$forbid" ]] && args+=(--forbid "$forbid")
+    # (stdin from /dev/null: the rows come in on this loop's.)
+    rc=0
+    if [[ "$require" == "-" || -z "$require" ]]; then
+        # Forbid only: no loop of any matching function (outer loops too, where a decoder's calls are) has the ops.
+        output="$("$TOOLS_DIR/loops" "$object" "$pattern" --tsv 2>&1 < /dev/null)" || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            output="$(printf '%s\n' "$output" | perl -F'\t' -lane '
+                BEGIN { @ops = split /,/, shift @ARGV; $bad = 0; $n = 0 }
+                next unless @F >= 9; $n++;
+                for $item (split /, /, $F[8]) {
+                    my ($count, $m) = split / /, $item, 2;
+                    for $op (@ops) { if ($m =~ /^\Q$op\E(?:$|[.\d])/) { print "$F[0] $F[1]: $count $m"; $bad = 1 } }
+                }
+                END { print "no loops in functions matching the pattern" unless $n; exit($bad || !$n ? 1 : 0) }
+            ' "$forbid")" || rc=$?
+        fi
+    else
+        output="$("$TOOLS_DIR/loops" "${args[@]}" 2>&1 < /dev/null)" || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        printf 'ok\t%s\t%s\t%s\n' "$target" "$pattern" "$reason"
+    else
+        failures=$((failures + 1))
+        printf 'FAIL\t%s\t%s\t%s\n' "$target" "$pattern" "$reason"
+        note "== row $line ($target $pattern): Tools/loops exit $rc"
+        note "$output"
+    fi
+done <<< "$rows"
+[[ $failures -eq 0 ]] || { note "$failures gate(s) failed"; exit 1; }
+exit 0

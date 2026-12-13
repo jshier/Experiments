@@ -96,6 +96,10 @@ public final class WriterLocal<Value: ~Copyable>: @unchecked Sendable {
 /// The totals an extraction expects (``ExtractionProgress/addExpected(_:)``), counted from an archive's headers
 /// before anything is written: entries, and file bytes summed with saturation (a damaged or hostile archive claims
 /// sizes as large as it likes).
+///
+/// A file's bytes are its data and the resource fork its source writes (``FileOutput/writeResourceFork(_:)``): the
+/// progress counts both, so a client adds the fork's size to the file's (`addEntry(fileBytes: data + fork)`). Forks given
+/// as extended attributes aren't counted.
 public struct ExpectedWork: Sendable, Hashable {
     /// Entries counted.
     public private(set) var entries = 0
@@ -108,7 +112,7 @@ public struct ExpectedWork: Sendable, Hashable {
     public init() {}
 
     /// Counts an entry: a file with its size, or anything else with `nil` (directories and links count as entries,
-    /// with no bytes).
+    /// with no bytes). A file with a resource fork its source writes counts the fork in its size.
     public mutating func addEntry(fileBytes: UInt64?) {
         entries &+= 1
         guard let fileBytes else { return }

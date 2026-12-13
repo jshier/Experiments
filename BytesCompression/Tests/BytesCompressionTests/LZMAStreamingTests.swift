@@ -19,6 +19,18 @@ func streamDecode(
     _ data: [UInt8], outputChunk: Int, split: [Int]? = nil, concatenated: Bool = false,
     _ decompress: (RawSpan, inout OutputRawSpan) throws(BytesError) -> TransformProgress
 ) -> Result<(output: [UInt8], consumed: Int), BytesError> {
+    streamTransform(data, outputChunk: outputChunk, split: split, concatenated: concatenated) { input, output, _ throws(BytesError) in
+        try decompress(input, &output)
+    }
+}
+
+/// ``streamDecode(_:outputChunk:split:concatenated:_:)`` through a transform (`transform(_:into:flush:)`), told
+/// `.finish` once all of `data` is given: for decoders whose stream's last bytes wait for the input's end (7z's PPMd,
+/// whose symbols can't be suspended mid-read).
+func streamTransform(
+    _ data: [UInt8], outputChunk: Int, split: [Int]? = nil, concatenated: Bool = false,
+    _ transform: (RawSpan, inout OutputRawSpan, TransformFlush) throws(BytesError) -> TransformProgress
+) -> Result<(output: [UInt8], consumed: Int), BytesError> {
     var output: [UInt8] = []
     var chunk = [UInt8](repeating: 0, count: outputChunk)
     var consumed = 0
@@ -34,7 +46,7 @@ func streamDecode(
         let progress: TransformProgress
         do throws(BytesError) {
             progress = try chunk.withOutputRawSpan { span throws(BytesError) -> TransformProgress in
-                try decompress(data.span.bytes.extracting(consumed..<fed), &span)
+                try transform(data.span.bytes.extracting(consumed..<fed), &span, fed == data.count ? .finish : .none)
             }
         } catch {
             return .failure(error)

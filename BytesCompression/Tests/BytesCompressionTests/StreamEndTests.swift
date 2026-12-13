@@ -12,7 +12,7 @@ import Testing
 /// through bzip2's `transform` (every `Pipeline`).
 @Suite struct StreamEndTests {
     enum Kind: String, CaseIterable, CustomTestStringConvertible {
-        case gzip, zstd, xz, bzip2
+        case gzip, zstd, xz, bzip2, lzip
         var testDescription: String { rawValue }
 
         var format: DecompressionFormat {
@@ -21,6 +21,7 @@ import Testing
             case .zstd: .zstd()
             case .xz: .xz()
             case .bzip2: .bzip2
+            case .lzip: .lzip
             }
         }
 
@@ -30,6 +31,7 @@ import Testing
             case .zstd: try compressed(data, .zstd(level: 3))
             case .xz: xzCompress(data, preset: 1)
             case .bzip2: bzip2Compress(data, level: 1)
+            case .lzip: Lzip.member(data, preset: 1)
             }
         }
     }
@@ -92,15 +94,15 @@ import Testing
         #expect(throws: BytesError.insufficientData) { _ = try Self.decodeStaged(&chunks, Array(a.prefix(a.count - 7)), kind.format, cuts: []) }
     }
 
-    /// What follows the last stream. bzip2 reads four or more bytes that aren't `BZh` as the end, leaving them; gzip,
-    /// Zstandard, and xz read any following byte as the next stream's start and refuse what isn't one (pinned, so the
-    /// decoders aren't "fixed" to a wrong expectation).
+    /// What follows the last stream. bzip2 and lzip read four or more bytes that aren't `BZh` or `LZIP` as the end,
+    /// leaving them; gzip, Zstandard, and xz read any following byte as the next stream's start and refuse what isn't
+    /// one (pinned, so the decoders aren't "fixed" to a wrong expectation).
     @Test(arguments: Kind.allCases)
     func trailingBytesAfterTheLastStream(_ kind: Kind) throws {
         let a = try kind.compress(Self.first)
         let garbage: [UInt8] = [0x55, 0x66, 0x77, 0x88, 0x99]
         var chunks = ChunkedDecompressor()
-        if kind == .bzip2 {
+        if kind == .bzip2 || kind == .lzip {
             #expect(try Self.decodeStaged(&chunks, a + garbage, kind.format, cuts: [a.count]) == Self.first)
             #expect(unsafe chunks.pendingInput.count == garbage.count)
         } else {

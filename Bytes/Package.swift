@@ -90,7 +90,7 @@ let package = Package(
     ],
     // Three builds, for measuring each (see Benchmarks/RESULTS.md):
     // - default: the C modules' NEON and CRC instructions (what Apple silicon gets);
-    // - `--traits Portable`: the C modules' portable fallbacks (what other CPUs get), on Apple silicon;
+    // - `--traits Portable`: the C modules empty, Swift's portable paths (what other CPUs get), on Apple silicon;
     // - `--disable-default-traits`: no C modules, Swift only.
     traits: [
         .trait(
@@ -107,7 +107,7 @@ let package = Package(
         ),
         .trait(
             name: "Portable",
-            description: "Build the C modules as for a CPU without NEON: their portable fallbacks, to measure them here.",
+            description: "Build as for a CPU without NEON: the C modules empty, Swift's portable paths, to measure them here. The trait, not a BYTES_PORTABLE define, selects the Swift paths (the define alone empties the C modules and breaks the build).",
             enabledTraits: ["NEONShuffle", "HardwareCRC", "HardwareCrypto"]
         ),
         .default(enabledTraits: ["NEONShuffle", "HardwareCRC", "HardwareCrypto"]),
@@ -121,7 +121,7 @@ let package = Package(
         .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.6.5"),
     ],
     targets: [
-        // NEON `tbl` wrappers Swift inlines; a portable fallback elsewhere.
+        // NEON instruction wrappers (`tbl`, `uzp`, `zip`, `addp`) Swift inlines; empty elsewhere.
         .target(name: "CBytesNEON", cSettings: portableCSettings),
         // Carry-less multiply and CRC32 instruction wrappers for `CRC32`; empty on CPUs without them.
         .target(name: "CBytesCRC", cSettings: portableCSettings),
@@ -184,7 +184,8 @@ let package = Package(
                 "BytesBase64",
                 .target(name: "CBytesCrypto", condition: .when(traits: ["HardwareCrypto"])),
             ],
-            swiftSettings: strictSettings + portableSwiftSettings
+            // `import Builtin`, for carry chains written as LLVM's own overflow intrinsics (P256Field).
+            swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("BuiltinModule")]
         ),
         .testTarget(
             name: "BytesCryptoTests",
@@ -216,8 +217,6 @@ let package = Package(
             dependencies: [
                 "Bytes",
                 "BytesCrypto",
-                // `--dit`: PSTATE.DIT set around the loop, to measure what it costs.
-                .target(name: "CBytesCrypto", condition: .when(traits: ["HardwareCrypto"])),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "Benchmarks/CryptoTiming",

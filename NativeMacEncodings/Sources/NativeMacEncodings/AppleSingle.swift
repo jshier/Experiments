@@ -55,12 +55,12 @@ enum AppleSingle {
             case AppleSingleEntry.realName: header.name = [UInt8](copying: bytes)
             case AppleSingleEntry.fileInfo where version == 1 && range.count >= 8:
                 let (created, modified) = Self.dates(bytes)
-                header.created = MacDates.local(created)
-                header.modified = MacDates.local(modified)
+                header.created = Timestamp(macLocal: created)
+                header.modified = Timestamp(macLocal: modified)
             case AppleSingleEntry.fileDates where range.count >= 8:
                 let (created, modified) = Self.dates(bytes)
-                header.created = MacDates.appleSingle(created)
-                header.modified = MacDates.appleSingle(modified)
+                header.created = Timestamp(appleSingle: created)
+                header.modified = Timestamp(appleSingle: modified)
             case AppleSingleEntry.finderInfo: header.finderInfo = range
             default: continue
             }

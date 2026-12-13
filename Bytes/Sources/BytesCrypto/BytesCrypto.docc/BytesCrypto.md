@@ -27,6 +27,8 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 
 - ``HashFunction``
 - ``SHA1``
+- ``SHA1/scheduleTail(of:)``
+- ``MD5``
 - ``SHA256``
 - ``SHA384``
 - ``SHA512``
@@ -41,7 +43,9 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 ### Secrets
 
 - ``SecretBytes``
-- ``secureZero(_:)``
+- ``secureZero(_:)-([UInt8])``
+- ``secureZero(_:)-(MutableRawSpan)``
+- ``PasswordEncoding``
 
 ### Public keys and signatures
 

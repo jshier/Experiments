@@ -1,0 +1,252 @@
+import Bytes
+import BytesCompression
+public import Disk
+import Foundation
+public import System
+
+/// Settings for ``StuffItArchive/extract(into:options:)``.
+public struct StuffItExtractionOptions: Sendable {
+    /// Creates options with the defaults below.
+    public init() {}
+
+    /// Disk's settings: the writers (each decodes its files' forks), the file-system width, stopping at the first
+    /// failure (on by default) or recording failures and going on, duplicates, progress, and timings.
+    public var disk = ExtractionSettings()
+    /// What to do when an item already exists at an entry's path (fail, replace, skip).
+    public var existingItems = ExistingItemPolicy.fail
+    /// Apply the archive's creation and modification dates to files and folders.
+    public var restoresTimestamps = true
+    /// The password, for encrypted forks (``StuffItArchive/passwordMatches(_:)`` checks it first).
+    public var password: String?
+}
+
+/// An entry that failed to extract, and why.
+public struct StuffItExtractionFailure: Error, Sendable, CustomStringConvertible {
+    /// The entry that failed.
+    public let entry: StuffItEntry
+    /// Where it was to be written, relative to the destination.
+    public let path: FilePath
+    /// Why.
+    public let error: StuffItError
+
+    /// `path: error`.
+    public var description: String { "\(path): \(error)" }
+}
+
+/// What an extraction did: every failure, and Disk's report.
+public struct StuffItSummary: Sendable {
+    /// Every failure, in archive order (empty if everything was extracted).
+    public var failures: [StuffItExtractionFailure]
+    /// Disk's report of the extraction.
+    public var report: ExtractionReport<StuffItError>
+
+    /// A summary of `failures` and Disk's `report`.
+    public init(failures: [StuffItExtractionFailure] = [], report: ExtractionReport<StuffItError> = .init()) {
+        self.failures = failures
+        self.report = report
+    }
+}
+
+public extension StuffItError {
+    /// Disk's failure as the archive's: ``disk(_:)``, except cancellation (``cancelled``).
+    init(_ error: DiskError) {
+        switch error {
+        case .cancelled: self = .cancelled
+        default: self = .disk(error)
+        }
+    }
+}
+
+extension StuffItError {
+    /// The same failure, now known to concern the entry at `path`: every error ``ForkReader`` throws, given an empty path
+    /// (the walks name an entry only when it fails).
+    func named(_ path: String) -> StuffItError {
+        switch self {
+        case let .unsupportedMethod(method, _): .unsupportedMethod(method, path)
+        case .encrypted: .encrypted(path)
+        case .passwordRequired: .passwordRequired(path)
+        case .incorrectPassword: .incorrectPassword(path)
+        case let .crcMismatch(_, expected, actual): .crcMismatch(path, expected: expected, actual: actual)
+        case let .decoding(error, _): .decoding(error, path)
+        case .truncated: .truncated("the data of '\(path)'")
+        case let .invalidHeader(what): .invalidHeader(what.replacing("''", with: "'\(path)'")) // The reader's message, naming the entry.
+        default: self
+        }
+    }
+}
+
+public extension StuffItArchive {
+    /// Extracts every entry into `destination`, a directory the caller opened (a staging directory an app publishes),
+    /// on a duplicate of its descriptor with this format's policies. Everything extracted gets the destination's
+    /// quarantine.
+    ///
+    /// Folders are made as planned; files are written in parallel, each by a writer that decodes its forks (the
+    /// resource fork to `com.apple.ResourceFork`), with its Finder information (type, creator, flags) in
+    /// `com.apple.FinderInfo` and its dates; folders' metadata last. Modes are 0666 for files and 0777 for folders less
+    /// the umask.
+    ///
+    /// - Throws: The first failure, with ``StuffItExtractionOptions/disk``'s `stopsOnFirstFailure` (files extracted
+    ///   before it stay; a file that failed is removed); ``StuffItError/cancelled`` if the task is cancelled;
+    ///   ``StuffItError/disk(_:)`` if the destination can't be used.
+    @concurrent @discardableResult
+    func extract(into destination: Destination, options: StuffItExtractionOptions = .init()) async throws(StuffItError) -> StuffItSummary {
+        let target: Destination
+        do throws(DiskError) {
+            target = try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
+        } catch {
+            throw StuffItError(error)
+        }
+        return try await StuffItExtractor.extract(self, into: target, options: options)
+    }
+
+    /// Extracts every entry beneath `path`, made if needed (a relative path is resolved against the current
+    /// directory). Nothing extracted gets a quarantine.
+    @concurrent @discardableResult
+    func extract(to path: FilePath, options: StuffItExtractionOptions = .init()) async throws(StuffItError) -> StuffItSummary {
+        let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
+        let target: Destination
+        do throws(DiskError) {
+            target = try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
+        } catch {
+            throw StuffItError(error)
+        }
+        return try await StuffItExtractor.extract(self, into: target, options: options)
+    }
+
+    /// This format's policies for a destination, with `quarantine` on everything extracted.
+    internal static func destinationOptions(_ options: StuffItExtractionOptions, quarantine: Quarantine?) -> DestinationOptions {
+        var destination = DestinationOptions()
+        destination.existingItems = options.existingItems
+        destination.permissions = .umask
+        destination.quarantine = quarantine
+        return destination
+    }
+}
+
+/// Plans the entries and runs Disk's extraction.
+enum StuffItExtractor {
+    static func extract(_ archive: StuffItArchive, into target: Destination, options: StuffItExtractionOptions) async throws(StuffItError) -> StuffItSummary {
+        let entries = archive.entries
+        // The totals, from the headers, before anything is written: both forks of every file.
+        var expected = ExpectedWork()
+        for position in entries.indices {
+            if archive.records[position].isDirectory || archive.records[position].isLink {
+                expected.addEntry(fileBytes: nil)
+            } else {
+                let forks = entries.forks(of: position)
+                expected.addEntry(fileBytes: UInt64((forks.data?.size ?? 0) + (forks.resource?.size ?? 0)))
+            }
+        }
+        var settings = options.disk
+        settings.writers = max(1, settings.writers)
+        settings.fileSystemWidth = min(settings.fileSystemWidth, settings.writers)
+        settings.expectedWork = expected
+        settings.progress?.addExpected(expected)
+        let password = options.password.map(StuffItArchive.passwordBytes)
+        let source = StuffItContentSource(archive: archive, writers: settings.writers, password: password)
+        var planFailures: [StuffItExtractionFailure] = []
+        let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: StuffItError.init) {
+            (planner: inout Planner<StuffItContentSource>) async throws(StuffItError) in
+            // Paths stay bytes, one buffer for every entry; the Finder information's blob is reused too.
+            var walker = PathWalker()
+            var blob = ExtendedAttributeBlob()
+            // Links' targets are decoded here (StuffIt X's, rare): a reader made for the first.
+            var links: ForkReader?
+            for position in entries.indices {
+                if Task.isCancelled { throw .cancelled }
+                walker.move(to: position, in: entries)
+                do throws(StuffItError) {
+                    try await plan(position, of: entries, path: walker.path, options: options, blob: &blob, links: &links, password: password, &planner)
+                } catch {
+                    if error == .cancelled || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
+                    let entry = entries[position]
+                    planFailures.append(StuffItExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)))
+                }
+            }
+        }
+        // Disk's failures (writing, making folders), with the source's own errors for what it failed.
+        var failures = planFailures
+        for failure in report.failures {
+            guard failure.tag >= 0, failure.tag < entries.count else { continue }
+            failures.append(StuffItExtractionFailure(entry: entries[failure.tag], path: FilePath(failure.path), error: failure.error.flattened(StuffItError.init)))
+        }
+        failures.sort { $0.entry.index < $1.entry.index }
+        return StuffItSummary(failures: failures, report: report)
+    }
+
+    /// One entry: a folder, or a file whose writer decodes its forks. Its errors name no entry (the caller names a
+    /// failure).
+    static func plan(
+        _ position: Int, of entries: StuffItEntries, path bytes: [UInt8], options: StuffItExtractionOptions, blob: inout ExtendedAttributeBlob,
+        links: inout ForkReader?,
+        password: [UInt8]?,
+        _ planner: inout Planner<StuffItContentSource>
+    ) async throws(StuffItError) {
+        let isDirectory = entries.archive.records[position].isDirectory
+        var metadata = EntryMetadata()
+        if options.restoresTimestamps {
+            let (creation, modification) = entries.times(of: position)
+            metadata.times = EntryTimes(modification: modification, creation: creation)
+        }
+        let finderInfo = entries.finderInfo(of: position)
+        let hasFinderInfo = !finderInfo.isZero
+        // Forks it can't read fail here, before a file is made.
+        let forks = entries.forks(of: position)
+        try check(forks.resource, in: entries.archive, password: password)
+        try check(forks.data, in: entries.archive, password: password)
+        if entries.archive.records[position].isLink, let fork = forks.data {
+            // A target no longer than a path; decoded now, made after everything else.
+            guard fork.size < Int(PATH_MAX) else { throw .invalidHeader("a link target of \(fork.size) bytes") }
+            if links == nil { links = ForkReader() }
+            var target: [UInt8] = []
+            target.reserveCapacity(fork.size)
+            try await links!.decode(fork, of: "", in: entries.archive, password: password) { (piece: RawSpan) throws(StuffItError) in
+                // Unsafe: the piece's bytes, copied. Safe: read during the call.
+                piece.withUnsafeBytes { unsafe target.append(contentsOf: $0) }
+            }
+            do throws(DiskError) {
+                try planner.symbolicLink(EntryPath(validating: bytes.span.bytes), target: target.span.bytes, metadata: metadata, tag: position)
+            } catch {
+                throw StuffItError(error)
+            }
+            return
+        }
+        do throws(DiskError) {
+            let path = try EntryPath(validating: bytes.span.bytes)
+            let token = if isDirectory {
+                try planner.directory(path, metadata: metadata, attachments: hasFinderInfo, tag: position)
+            } else {
+                try await planner.file(
+                    path, size: forks.data?.size ?? 0,
+                    contents: StuffItContentSource.Contents(entry: Int32(position), resourceFork: forks.resource, dataFork: forks.data),
+                    metadata: metadata, attachments: hasFinderInfo, resourceForkSize: forks.resource?.size ?? 0, tag: position
+                )
+            }
+            if hasFinderInfo {
+                blob.removeAll(keepingCapacity: true)
+                let info = finderInfo.bytes
+                blob.append(name: "com.apple.FinderInfo", value: info.span.bytes)
+                try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
+            }
+        } catch {
+            throw StuffItError(error)
+        }
+    }
+
+    /// Refuses a fork that can't be read: encrypted without the password (or in a way this can't decrypt), or a method
+    /// without a decoder.
+    static func check(_ fork: StuffItFork?, in archive: StuffItArchive, password: [UInt8]?) throws(StuffItError) {
+        guard let fork else { return }
+        if fork.isEncrypted {
+            if fork.stream >= 0 { throw .encrypted("") }
+            _ = try archive.cipher(for: fork, password: password, path: "")
+        }
+        if fork.stream >= 0 {
+            _ = try ForkReader.format(of: archive.streams[Int(fork.stream)], method: fork.method, path: "")
+            return
+        }
+        if fork.method != .stored, DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) == nil {
+            throw .unsupportedMethod(fork.method, "")
+        }
+    }
+}

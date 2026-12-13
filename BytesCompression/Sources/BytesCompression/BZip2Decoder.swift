@@ -1,7 +1,4 @@
 package import Bytes
-#if HardwareCRC && arch(arm64) && !Portable
-internal import CBytesCompression
-#endif
 
 /// A bzip2 decoder: the `.bz2` format of bzip2 0.9.5 and later (Julian Seward's), whole streams into a whole
 /// buffer, or into output of any size, as it's wanted.

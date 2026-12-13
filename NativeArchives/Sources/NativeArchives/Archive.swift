@@ -4,6 +4,7 @@ public import Native7z
 public import NativeAEA
 import NativeMacEncodings
 public import NativeRar
+public import NativeStuffIt
 public import NativeZip
 public import System
 
@@ -40,6 +41,11 @@ public struct ArchiveOptions: Sendable {
     public var archiveUtility = false
     /// How the Apple formats' segments and blocks are read and checked.
     public var read = AEAReadOptions()
+    /// The most streams, folders, or entries decoded at once by the formats that decode several in parallel, verifying
+    /// and extracting: RAR's streams and 7z's folders (their `maxDecoders`), ZIP's entries (verifying). `nil`, the
+    /// default, keeps each format's own (RAR and 7z: a decoder per writer; ZIP: one per active core). The Apple
+    /// formats' segments take ``read``'s `decodeThreads` instead.
+    public var decoders: Int?
     /// ZIP's own choices (junking paths, lowercasing, freshen and update, timestamps). Its password, Disk settings
     /// (``disk``), overwrite policy, ownership and special bits, and (with ``archiveUtility``) link times and decomposed
     /// names come from the archive and the options above.
@@ -151,6 +157,10 @@ package struct Archive: Sendable {
         case sevenZip(SevenZipArchive, password: String?)
         /// RAR (RAR5), any volume of a set opened as the set.
         case rar(RarArchive)
+        /// StuffIt: the classic, StuffIt 5, and StuffIt X containers, and Windows self-extractors.
+        case stuffIt(StuffItArchive, password: String?)
+        /// A plain XAR archive (not a `.xip`, a `.pkg`, or a `.mpkg`).
+        case xar(XARArchive)
     }
 
     package let path: FilePath
@@ -175,6 +185,8 @@ package struct Archive: Sendable {
         case let .macEncoded(file): MacEncodedReading(file: file)
         case let .sevenZip(archive, password): SevenZipReading(archive: archive, password: password)
         case let .rar(archive): RarReading(archive: archive)
+        case let .stuffIt(archive, password): StuffItReading(archive: archive, password: password)
+        case let .xar(archive): XARReading(archive: archive)
         }
     }
 
@@ -191,7 +203,7 @@ package struct Archive: Sendable {
         // A stem that can't name an item (`..gz`, `...gz`): the whole name, as Archive Utility names it (made unique
         // beside the archive: `..gz 2`).
         if name.stem == "." || name.stem == ".." { return name.string }
-        return ["tgz", "taz", "tbz", "tbz2", "txz", "tzst", "tz"].contains(ext) ? name.stem + ".tar" : name.stem
+        return ["tgz", "taz", "tbz", "tbz2", "txz", "tzst", "tz", "tlz"].contains(ext) ? name.stem + ".tar" : name.stem
     }
 
     /// Opens `path` with what the user has entered: before anything is extracted, an archive that needs a password or
@@ -226,11 +238,14 @@ package struct Archive: Sendable {
         case .tar, .cpio:
             do throws(AEAError) { reader = try .stream(StreamArchive(path: path)) } catch { throw .appleArchive(error) }
         case .macEncoded:
-            do throws(MacEncodingError) { reader = try .macEncoded(MacEncodedFile(path: path)) } catch { throw .macEncoding(error) }
+            let file: MacEncodedFile
+            do throws(MacEncodingError) { file = try MacEncodedFile(path: path) } catch { throw .macEncoding(error) }
+            // A StuffIt archive inside is read through; anything else (or one this can't read) is the wrapped file.
+            reader = try StuffItReading.openWrapped(in: file, path: path, credentials: credentials) ?? .macEncoded(file)
         case .sevenZip: reader = try SevenZipReading.open(path, credentials: credentials)
-        case .rar: reader = try RarReading.open(path)
-        case .xar:
-            throw .unsupported("“\(path.lastComponent?.string ?? path.string)”, a XAR archive (a package, not a .xip),")
+        case .rar: reader = try RarReading.open(path, credentials: credentials)
+        case .stuffIt: reader = try StuffItReading.open(path, credentials: credentials)
+        case .xar: reader = try XARReading.open(path)
         }
         return Archive(path: path, reader: reader)
     }

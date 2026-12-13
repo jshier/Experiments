@@ -427,9 +427,19 @@ enum EntryAttributes {
     }
 
     /// Sets every attribute of an `XAT` blob on an open file, but one with an empty name (bsdtar passes over them too),
-    /// and the archive's own quarantine when the extraction sets one: the extraction's wins (the archive's could say a
-    /// user approved it).
-    static func applyExtendedAttributes(_ descriptor: Int32, _ blob: RawSpan, path: PathRef, skippingQuarantine: Bool) throws(DiskError) {
+    /// the archive's own quarantine when the extraction sets one (the extraction's wins: the archive's could say a user
+    /// approved it), and, with `skippingResourceFork`, `com.apple.ResourceFork` (the file's source wrote its own).
+    ///
+    /// A resource fork the volume can't hold (``Destination/refusesResourceFork(_:size:)``: exFAT's and FAT's smallest,
+    /// a volume without extended attributes) is counted in `destination`'s ``VolumeShortfalls/filesWithoutResourceForks``,
+    /// not thrown.
+    ///
+    /// - Returns: Whether a resource fork was passed over (`skippingResourceFork`).
+    @discardableResult
+    static func applyExtendedAttributes(
+        _ descriptor: Int32, _ blob: RawSpan, path: PathRef, skippingQuarantine: Bool, skippingResourceFork: Bool = false, destination: Destination
+    ) throws(DiskError) -> Bool {
+        var skippedFork = false
         var reader = AlignedBytesReader(blob)
         // What stopped the walk when it wasn't an entry's size: a name with no NUL, or `fsetxattr`'s error.
         var failure: DiskError?
@@ -449,13 +459,27 @@ enum EntryAttributes {
                     guard let name = bytes.baseAddress else { return -2 }
                     // Unsafe: the name's bytes, compared. Safe: `nameCount` bytes before the NUL, within the entry.
                     if skippingQuarantine, unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(quarantine.utf8) { return 0 }
+                    // Unsafe: the name's bytes, compared. Safe: as above.
+                    let isFork = unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(Decmpfs.resourceFork.utf8)
+                    if isFork, skippingResourceFork {
+                        skippedFork = true
+                        return 0
+                    }
                     // Unsafe: a pointer past the NUL. Safe: the NUL is at `nameCount < bytes.count`, so this is within
                     // the entry or one past its end (then the value is empty, and nothing is read).
                     let value = unsafe name + nameCount + 1
                     // Unsafe: the name as a C string and the value's bytes to `fsetxattr`. Safe: the name ends at the
                     // NUL found above; the value is the `bytes.count - nameCount - 1` bytes after it, the rest of the
                     // entry; both valid inside this closure, read only during the call.
-                    return unsafe Sys.fsetxattr(descriptor, name.assumingMemoryBound(to: CChar.self), value, bytes.count - nameCount - 1, 0) == 0 ? 0 : errno
+                    let valueCount = bytes.count - nameCount - 1
+                    if unsafe Sys.fsetxattr(descriptor, name.assumingMemoryBound(to: CChar.self), value, valueCount, 0) == 0 { return 0 }
+                    let code = errno
+                    // A fork the volume can't hold: the file is kept without it, counted.
+                    if isFork, Destination.refusesResourceFork(code, size: valueCount) {
+                        destination.resourceForkRefused()
+                        return 0
+                    }
+                    return code
                 }
                 guard result != 0 else { return }
                 failure = result == -2 ? .invalidMetadata("extended attribute name, \(path.string)") : .system("setxattr", path: path, code: result)
@@ -466,6 +490,7 @@ enum EntryAttributes {
         } catch {
             throw failure ?? .invalidMetadata("extended attribute size, \(path.string)")
         }
+        return skippedFork
     }
 
     /// Sets an open file's ACL from an Apple Archive `ACL` blob: entries of a 32-bit size (22 + the qualifier's), type

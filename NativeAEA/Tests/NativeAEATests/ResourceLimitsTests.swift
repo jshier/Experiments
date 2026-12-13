@@ -135,6 +135,11 @@ import Testing
         options.extraBuffers = nil
         options.decodeThreads = 0
         #expect(options.resolvedExtraBuffers(held: 0) == 4)
+        // A caller's extreme count is clamped, not multiplied into a trap.
+        options.decodeThreads = .max
+        #expect(options.resolvedExtraBuffers(held: 0) == 4 << 12)
+        options.decodeThreads = .min
+        #expect(options.resolvedExtraBuffers(held: 0) == 4)
     }
 
     /// The budget by reader when none is given: an extraction's stays 64 MiB a core (at least 1 GiB); a reader that

@@ -131,6 +131,13 @@ public struct BitRegister<Order: StaticBitOrder>: BitwiseCopyable, Sendable {
     /// Fills ``bits`` to at least 56 valid bits from `word`, the 8 bytes at ``nextByte`` in stream order
     /// (``word(at:)``, loaded before the last bits were consumed: ``nextByte`` doesn't move until a refill).
     ///
+    /// Afterwards all 64 bits of ``bits`` are the stream's from ``bitPosition``, not only the ``bitCount`` it counts
+    /// (provided the bits past ``bitCount`` held zeros or the stream's, as every refill and consume leaves them). Until
+    /// the next refill, after consuming `n` bits, the first `64 - n` are still the stream's: a decoder that bounds what
+    /// a symbol consumes can look its next symbol up before refilling, beyond ``bitCount``, by reading ``bits``
+    /// directly (RAR's fast loops do). The byte-at-a-time refills near the end of the data don't promise this: they
+    /// leave zeros past ``bitCount``.
+    ///
     /// - Parameter word: The bytes at ``nextByte``.
     @export(implementation) @inline(__always)
     public mutating func refill(with word: UInt64) {
@@ -151,7 +158,8 @@ public struct BitRegister<Order: StaticBitOrder>: BitwiseCopyable, Sendable {
         Order._streamWord(UInt64(littleEndian: unsafe base.loadUnaligned(fromByteOffset: nextByte, as: UInt64.self)))
     }
 
-    /// Fills ``bits`` to at least 56 valid bits: one unchecked 8-byte load.
+    /// Fills ``bits`` to at least 56 valid bits: one unchecked 8-byte load. As ``refill(with:)``, it leaves all 64
+    /// bits of ``bits`` the stream's from ``bitPosition``.
     ///
     /// - Parameter base: The start of the memory.
     /// - Precondition: 8 bytes are readable at `base + nextByte` (the caller's slack past its data).

@@ -1,5 +1,5 @@
 #if HardwareCRC && arch(arm64) && !Portable
-internal import CBytesCompression
+internal import Bytes
 
 /// Carry-less-multiply folding (`pmull`) for the CRCs here that fold 64 bytes per step: CRC-64 (`.xz`), reflected,
 /// and bzip2's CRC, most significant bit first. They differ only in the load (bzip2's blocks are byte-reversed, so
@@ -36,17 +36,17 @@ enum CRCFold {
         var x1 = load(16), x2 = load(32), x3 = load(48)
         var index = 64
         while count &- index >= 64 {
-            x0 = bytes_crc_fold(x0, load(index), fold512)
-            x1 = bytes_crc_fold(x1, load(index &+ 16), fold512)
-            x2 = bytes_crc_fold(x2, load(index &+ 32), fold512)
-            x3 = bytes_crc_fold(x3, load(index &+ 48), fold512)
+            x0 = CarrylessFold.fold(x0, load(index), fold512)
+            x1 = CarrylessFold.fold(x1, load(index &+ 16), fold512)
+            x2 = CarrylessFold.fold(x2, load(index &+ 32), fold512)
+            x3 = CarrylessFold.fold(x3, load(index &+ 48), fold512)
             index &+= 64
         }
-        var x = bytes_crc_fold(x0, x1, fold128)
-        x = bytes_crc_fold(x, x2, fold128)
-        x = bytes_crc_fold(x, x3, fold128)
+        var x = CarrylessFold.fold(x0, x1, fold128)
+        x = CarrylessFold.fold(x, x2, fold128)
+        x = CarrylessFold.fold(x, x3, fold128)
         while count &- index >= 16 {
-            x = bytes_crc_fold(x, load(index), fold128)
+            x = CarrylessFold.fold(x, load(index), fold128)
             index &+= 16
         }
         return (x, index)

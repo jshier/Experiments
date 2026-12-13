@@ -21,9 +21,10 @@ public import System
 /// ``RarError/missingVolume(_:)``; one that isn't the set's (another number, another archive's, a split file that
 /// doesn't continue) ``RarError/wrongVolume(_:)``.
 ///
-/// Encryption: parsed, not yet decrypted. An archive whose headers are encrypted throws
-/// ``RarError/passwordRequired(_:)`` (`"headers"`) without a password and ``RarError/unsupportedFeature(_:)`` with one;
-/// encrypted files list (``needsPassword``) and fail the same way when read.
+/// Encryption: RAR5's AES-256, RAR 2.9–4.x's AES-128, and RAR 2.0's, 1.5's, and 1.3's ciphers, for data and headers.
+/// An archive whose headers are encrypted throws ``RarError/passwordRequired(_:)`` (`"headers"`) without a password
+/// and ``RarError/passwordIncorrect(_:)`` with a wrong one; encrypted files list (``needsPassword``) and fail the same
+/// way when read (RAR 1.5–4.x's wrong password as a checksum mismatch: nothing tells it apart before).
 public struct RarArchive: Sendable {
     /// The archive's path, as given (a later volume's, if that's what was opened).
     public let path: FilePath
@@ -61,15 +62,19 @@ public struct RarArchive: Sendable {
     /// - Throws: ``RarError/disk(_:)`` if a volume can't be opened; ``RarError/notARarArchive``;
     ///   ``RarError/unsupportedVersion(_:)`` for RAR 1.4–4.x; ``RarError/truncated(_:)`` and
     ///   ``RarError/invalidHeader(_:)`` for damaged headers; ``RarError/missingVolume(_:)`` and
-    ///   ``RarError/wrongVolume(_:)``; ``RarError/passwordRequired(_:)`` or ``RarError/unsupportedFeature(_:)`` for
-    ///   encrypted headers.
+    ///   ``RarError/wrongVolume(_:)``; ``RarError/passwordRequired(_:)`` for encrypted headers without a password,
+    ///   ``RarError/passwordIncorrect(_:)`` with the wrong one.
     public init(path: FilePath, password: String? = nil) throws(RarError) {
-        let volumes = try VolumeSet.volumes(from: path)
-        if volumes[0].headers.headerEncryption != nil {
-            throw Decryption.unavailable("headers", hasPassword: password != nil)
-        }
+        // An empty password is none, as in unrar.
+        let password = password?.isEmpty == true ? nil : password
+        // Keys derived for the headers are kept for the data (archives usually share one salt).
+        let keyCache = KeyCache()
+        let volumes = try VolumeSet.volumes(from: path, keys: HeaderKeys(password: password, cache: keyCache))
+        if volumes[0].headers.headerEncryption != nil, volumes[0].shadow == nil { throw .passwordRequired("headers") }
         self.path = path
-        storage = try ArchiveStorage(volumes: volumes, password: password)
+        storage = try ArchiveStorage(volumes: volumes, password: password, keyCache: keyCache)
+        // Headers decrypted to their CRCs prove the password.
+        if volumes[0].shadow != nil { storage.verifyPassword() }
     }
 
     /// Every entry, in the archive's order (a file split across volumes is one entry; service headers aren't entries).
@@ -90,9 +95,54 @@ public struct RarArchive: Sendable {
     /// Whether reading needs a password the archive wasn't opened with: some data is encrypted and there's none.
     public var needsPassword: Bool { hasEncryptedData && storage.password == nil }
 
-    /// The memory the open archive keeps for its entries: the catalog's arrays and the streams' map (for tests).
+    /// Whether the password the archive was opened with is proven: by RAR5's check value, by encrypted headers that
+    /// decrypted, or by an encrypted file whose checksum matched (``checkPassword()`` or reading). Until it is, an
+    /// encrypted file's failing data is reported as ``RarError/passwordIncorrect(_:)``; after, as damage.
+    public var isPasswordVerified: Bool { storage.isPasswordVerified }
+
+    /// Whether the password the archive was opened with is its encrypted files', as Native7z's `checkPassword()`
+    /// answers: RAR5's check value on the first encrypted file that has one; otherwise the smallest encrypted file (at
+    /// most ``passwordProofLimit``) that starts its own stream, decoded and checksummed here. `true` is proof
+    /// (``isPasswordVerified`` becomes `true`); `false` means that file didn't decrypt (a wrong password, or damage);
+    /// `nil` when nothing could tell (no password, nothing encrypted, no such file, or it can't be decoded).
+    public func checkPassword() -> Bool? {
+        let catalog = storage.catalog
+        guard storage.password != nil else { return nil }
+        if storage.isPasswordVerified { return true }
+        let encrypted = catalog.records.indices.filter { catalog.records[$0].flags.contains(.encrypted) }
+        if let index = encrypted.first(where: { catalog.encryption(catalog.records[$0])?.passwordCheck != nil }) {
+            return storage.encryptionFailure(index, named: "") == nil
+        }
+        var proof: (index: Int, size: UInt64)?
+        for index in encrypted where storage.streamStarts[index] == index && storage.failure(of: index) == nil {
+            guard let size = catalog.size(index), size > 0, size <= Self.passwordProofLimit, size < proof?.size ?? .max else { continue }
+            proof = (index, size)
+        }
+        guard let proof else { return nil }
+        do throws(RarError) {
+            _ = try storage.readEntry(proof.index, limit: Int(Self.passwordProofLimit) + ExtractionLayout.overrunPerFile)
+            return true
+        } catch .passwordIncorrect {
+            return false
+        } catch {
+            return nil
+        }
+    }
+
+    /// The largest file ``checkPassword()`` decodes to prove the password.
+    static let passwordProofLimit: UInt64 = 1 << 20
+
+    /// How many keys the archive's password has been derived into (for tests: once per salt).
+    package var keyDerivations: Int { storage.keyCache.derivations.load(ordering: .relaxed) }
+
+    /// The PPMd model entry `index`'s data starts by asking for, or 0: what its stream's decoder memory adds to the
+    /// window (for tests).
+    package func ppmdModel(_ index: Int) -> Int { storage.ppmdModel(index) }
+
+    /// The memory the open archive asks for its entries: the catalog's arrays (`Catalog.footprint`: what it reserved)
+    /// and the streams' map, made at its size (for tests).
     package var catalogBytes: Int {
-        storage.catalog.footprint + storage.streamStarts.capacity * MemoryLayout<Int>.stride
+        storage.catalog.footprint + storage.streamStarts.count * MemoryLayout<Int>.stride
     }
 
     /// Ends this copy's use of the archive. (The mappings go with the last copy.)
@@ -102,7 +152,18 @@ public struct RarArchive: Sendable {
     ///
     /// - Throws: As ``contents(of:)`` does for the comment's data.
     public func comment() throws(RarError) -> String? {
+        if let old = storage.catalog.oldComment {
+            // unrar shows it as text (UTF-8 here, else code page 437, as names).
+            var text: [UInt8] = []
+            Catalog.appendCommentText(old.span.bytes, into: &text)
+            return String(decoding: text, as: UTF8.self)
+        }
+        // TODO: phase 2: a packed old comment (RAR 1.4's under the Cmt13 cipher, RAR 1.5–2.x's with versions 15–29, its
+        // CRC CRC-32's low 16 bits) and a RAR 1.5–4.x `CMT` service header that isn't stored need `RAR4Decoder`: until
+        // then they read as no comment.
+        if storage.catalog.packedOldComment { return nil }
         guard let comment = storage.catalog.comment else { return nil }
+        if Catalog.rar4Version(comment) != nil, Catalog.dictionary(comment).unsupported != nil { return nil }
         // unrar's `MAXCMTSIZE`: a larger comment isn't read.
         guard let size = storage.catalog.size(comment), size <= 0x40000 else { return nil }
         let single = ArchiveStorage(single: comment, of: storage)
@@ -138,6 +199,7 @@ public struct RarArchive: Sendable {
 }
 
 /// What every copy of an archive shares: the volumes' mappings, the catalog, and the password.
+@safe
 final class ArchiveStorage: Sendable {
     /// A volume's mapping and its path (one array for both: one allocation).
     struct Volume: Sendable {
@@ -146,6 +208,12 @@ final class ArchiveStorage: Sendable {
     }
 
     let volumes: [Volume]
+    /// The volumes' mappings, apart from their paths: read per slice of packed data by every worker, so each read
+    /// touches no reference count (copying a `Volume` retained its file and path, objects all 24 workers shared:
+    /// howfar's parallel verification spent a third of its time in contended `swift_retain`).
+    let files: [MappedFile]
+    /// Each mapping's bytes, which live as long as `files` (and `self`).
+    nonisolated(unsafe) let mappings: [UnsafeRawBufferPointer]
     let catalog: Catalog
     let password: String?
     let isSolid: Bool
@@ -153,14 +221,22 @@ final class ArchiveStorage: Sendable {
     /// For each entry, the first entry of its decoding stream (itself for a stored file, a directory, or a file that
     /// starts a stream).
     let streamStarts: [Int]
+    /// The password's keys, by salt.
+    let keyCache: KeyCache
+    /// Whether the password is proven (``isPasswordVerified``): set once, by any copy reading this storage.
+    let passwordVerified = Atomic<Bool>(false)
 
-    init(volumes: [OpenedVolume], password: String?) throws(RarError) {
+    init(volumes: [OpenedVolume], password: String?, keyCache: KeyCache = KeyCache()) throws(RarError) {
         self.volumes = volumes.map { Volume(file: $0.file, path: $0.path) }
-        catalog = try Catalog(volumes)
+        files = volumes.map(\.file)
+        // Unsafe: the mappings' addresses. Safe: each lives as long as its file, which `files` keeps.
+        unsafe mappings = files.map { unsafe $0.buffer(0..<$0.count) }
+        catalog = try Catalog(volumes, keys: HeaderKeys(password: password, cache: keyCache))
         self.password = password
         isSolid = volumes[0].headers.main.isSolid
         isLocked = volumes[0].headers.main.isLocked
         streamStarts = Self.streams(catalog)
+        self.keyCache = keyCache
     }
 
     /// Which compressed files continue the stream of the one before: a compressed file with the solid flag continues
@@ -254,19 +330,19 @@ final class ArchiveStorage: Sendable {
     /// Calls `body` with bytes of volume `volume`'s mapping.
     @inline(__always)
     func withBytes<R, E: Error>(volume: Int, _ range: Range<Int>, _ body: (RawSpan) throws(E) -> R) throws(E) -> R {
-        // The span borrows the mapping (`file`, kept alive by `self` too); every piece's range was checked against its
-        // volume's size when its header was read.
-        let file = volumes[volume].file
-        return try body(file.bytes.extracting(range))
+        // Unsafe: a span over the mapping's address. Safe: the mapping lives as long as `self` (its `files`), which the
+        // caller holds through `body`; every piece's range was checked against its volume's size when its header was
+        // read. (Through the address, not `files[volume].bytes`: no reference count touched, see `files`.)
+        let span = unsafe RawSpan(_unsafeBytes: mappings[volume])
+        return try body(span.extracting(range))
     }
 
-    /// Whether piece `index`'s packed bytes match the checksum its volume recorded for them (`true` when none was:
-    /// the last part of a split file, whose data's own checksum covers it).
-    func pieceMatches(_ index: Int) -> Bool {
+    /// The checksum piece `index`'s volume recorded for its packed bytes, ready to run over them as they pass (`.none`
+    /// when there's none: the last part of a split file, whose data's own checksum covers it).
+    func pieceChecksum(_ index: Int) -> PieceChecksum {
         let piece = catalog.pieces[index]
-        guard piece.check >= 0 else { return true }
-        let check = catalog.checks[Int(piece.check)]
-        return withBytes(volume: Int(piece.volume), piece.range) { bytes in check.matches(bytes) }
+        guard piece.check >= 0 else { return .none }
+        return PieceChecksum(catalog.checks[Int(piece.check)])
     }
 
     /// Why `index`'s data can't be read before anything is decoded (encryption, an unsupported compression, a stream
@@ -277,16 +353,26 @@ final class ArchiveStorage: Sendable {
         let start = streamStarts[index]
         if start != index {
             for earlier in start..<index where isInStream(earlier) && streamStarts[earlier] == start {
-                if let error = ownFailure(earlier, named: true) { return error }
+                if let error = ownFailure(earlier, named: true) { return failure(after: earlier, error) }
             }
         }
         return nil
     }
 
+    /// What a later file of a solid stream fails with when the stream broke at `cause` with `error` (the cause's own,
+    /// before naming): that it can't be decoded because of `cause`, not `cause`'s reason under its own name. A password
+    /// failure stays one (the stream's files share the password: an app asks for it from any of them), and
+    /// cancellation stays cancellation. Verification, extraction, and `contents(of:)` all report later files with it.
+    func failure(after cause: Int, _ error: RarError) -> RarError {
+        if error.isCancellation { return error }
+        let blamed = blamingPassword(error.named(catalog.path(cause)), index: cause)
+        return blamed.isPasswordFailure ? blamed : .precedingFailure("", catalog.path(cause))
+    }
+
     private func ownFailure(_ index: Int, named: Bool) -> RarError? {
         let record = catalog.records[index]
         let name = named ? catalog.path(index) : ""
-        if record.flags.contains(.encrypted) { return Decryption.unavailable(name, hasPassword: password != nil) }
+        if let error = encryptionFailure(index, named: name) { return error }
         if let unsupported = Catalog.dictionary(record).unsupported { return .unsupportedMethod(unsupported, name) }
         return nil
     }
@@ -302,8 +388,12 @@ final class ArchiveStorage: Sendable {
             if isInStream(index), stream != index {
                 // The stream's files before it, read past.
                 for earlier in stream..<index where isInStream(earlier) && streamStarts[earlier] == stream {
-                    try reader.start(earlier, continuing: earlier != stream)
-                    try reader.drain()
+                    do throws(RarError) {
+                        try reader.start(earlier, continuing: earlier != stream)
+                        try reader.drain()
+                    } catch {
+                        throw failure(after: earlier, error)
+                    }
                 }
             }
             try reader.start(index, continuing: isInStream(index) && index != stream)
@@ -312,7 +402,7 @@ final class ArchiveStorage: Sendable {
             var bytes: [UInt8] = []
             // Room for what the header claims, up to what its packed data could plausibly hold: grown as it comes.
             bytes.reserveCapacity(min(expected ?? 0, 1 << 20))
-            var checksum = DataChecksum(catalog, index)
+            var checksum = self.checksum(index)
             while true {
                 let before = bytes.count
                 var more = true
@@ -327,6 +417,7 @@ final class ArchiveStorage: Sendable {
                 if !more { break }
             }
             try checksum.check(overrun: reader.overrun)
+            checked(index)
             // What the decoder wrote past the size, which the checksum covers: unrar's `p` gives it too.
             if reader.overrun.count > 0 {
                 guard bytes.count + reader.overrun.count <= limit else {
@@ -336,35 +427,43 @@ final class ArchiveStorage: Sendable {
             }
             return bytes
         } catch {
-            throw error.named(path)
+            throw blamingPassword(error.named(path), index: index)
         }
     }
 
     /// `other` with another password.
     fileprivate init(sharing other: ArchiveStorage, password: String) {
         volumes = other.volumes
+        files = other.files
+        // Unsafe: the shared mappings' addresses. Safe: `files` keeps them alive here as there.
+        unsafe mappings = other.mappings
         catalog = other.catalog
         self.password = password
         isSolid = other.isSolid
         isLocked = other.isLocked
         streamStarts = other.streamStarts
+        keyCache = KeyCache()
     }
 
     /// A storage for one record of `other`'s volumes (the comment's data, read as a file).
     init(single record: EntryRecord, of other: ArchiveStorage) {
         volumes = other.volumes
+        files = other.files
+        // Unsafe: the shared mappings' addresses. Safe: `files` keeps them alive here as there.
+        unsafe mappings = other.mappings
         catalog = Catalog(single: record, of: other.catalog)
         password = other.password
         isSolid = false
         isLocked = other.isLocked
         streamStarts = [0]
+        keyCache = other.keyCache
     }
 }
 
 extension ArchiveStorage {
     /// This storage, or one sharing its volumes and catalog with `password` instead (when given and different).
     func with(password other: String?) -> ArchiveStorage {
-        guard let other, other != password else { return self }
+        guard let other, !other.isEmpty, other != password else { return self }
         return ArchiveStorage(sharing: self, password: other)
     }
 }

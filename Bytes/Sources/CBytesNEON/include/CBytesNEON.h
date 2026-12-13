@@ -1,201 +1,155 @@
-// Byte shuffles for the Bytes package: NEON table lookups (`tbl`) that Swift can't express. Swift's SIMD
-// swizzle compiles to a scalar loop, and its `Builtin` module doesn't expose CPU-specific intrinsics.
+// Byte shuffles for the Bytes package that Swift can't express, one wrapper per NEON instruction: table lookups (`tbl`,
+// `tbx`), the permutes (`uzp1`/`uzp2`, `zip1`/`zip2`), and the pairwise add (`addp`), plus a compiler barrier that is
+// no instruction at all. Swift's SIMD swizzle compiles to a scalar loop, and its `Builtin` module doesn't expose
+// CPU-specific intrinsics. Everything composed of them (`ByteLanes.deinterleave`/`interleave`, `ByteBlock.gather`) is
+// Swift.
 //
 // `bytes_table4` returns, for every lane i, byte `index[i]` of the four concatenated table vectors, or 0 if
 // `index[i]` is past the end: exactly NEON's `vqtbl4q_u8`. Swift imports `bytes_u8x16` as
 // `SIMD16<UInt8>`, and the `static inline` function is inlined into Swift code as a single `tbl`
-// instruction. Other architectures get a portable fallback with the same results; so does ARM64 with
-// `BYTES_PORTABLE` defined (the package's `Portable` trait), to measure that fallback on Apple silicon.
+// instruction.
+//
+// Defined only on ARM64 without `BYTES_PORTABLE` (the package's `Portable` trait): elsewhere the module is empty, and
+// Swift's callers (`ByteLanes`, `ByteBlock.gather`) take their own lane-at-a-time paths with the same results, under
+// `#if NEONShuffle && arch(arm64) && !Portable`.
 
 #ifndef C_BYTES_NEON_H
 #define C_BYTES_NEON_H
 
-#include <stdint.h>
-
 #if defined(__aarch64__) && !defined(BYTES_PORTABLE)
 #define BYTES_NEON 1
+
+#include <stdint.h>
 #include <arm_neon.h>
-#endif
 
 /// 16 bytes, imported into Swift as `SIMD16<UInt8>`.
 typedef uint8_t bytes_u8x16 __attribute__((ext_vector_type(16)));
 
 #define BYTES_INLINE static inline __attribute__((always_inline))
 
-#if !defined(BYTES_NEON)
-BYTES_INLINE bytes_u8x16 bytes_table_portable(const uint8_t *table, int count, bytes_u8x16 index) {
-    bytes_u8x16 result;
-    for (int lane = 0; lane < 16; lane++) {
-        result[lane] = index[lane] < count ? table[index[lane]] : 0;
-    }
-    return result;
-}
-#endif
-
-/// A lookup in a 48-byte table.
+/// A lookup in a 48-byte table: `vqtbl3q_u8`. `tbl` is a table lookup done for all 16 lanes at once: result byte i is
+/// `table[index[i]]` (the table being the concatenated registers `a`, `b`, `c`), or 0 when `index[i]` is past the
+/// table's end. The library uses it to rearrange bytes and to map small values through a 16- to 64-entry table (Base64
+/// alphabets, byte gathers) with no loop.
 BYTES_INLINE bytes_u8x16 bytes_table3(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 index) {
-#if defined(BYTES_NEON)
     uint8x16x3_t table = { { (uint8x16_t)a, (uint8x16_t)b, (uint8x16_t)c } };
     return (bytes_u8x16)vqtbl3q_u8(table, (uint8x16_t)index);
-#else
-    uint8_t table[48];
-    for (int i = 0; i < 16; i++) {
-        table[i] = a[i]; table[16 + i] = b[i]; table[32 + i] = c[i];
-    }
-    return bytes_table_portable(table, 48, index);
-#endif
 }
 
-/// A lookup in a 64-byte table.
+/// A lookup in a 64-byte table: `vqtbl4q_u8`. Result byte i is `table[index[i]]` for the four concatenated registers,
+/// or 0 when `index[i]` is 64 or more. The widest single-instruction lookup NEON has.
 BYTES_INLINE bytes_u8x16 bytes_table4(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 d, bytes_u8x16 index) {
-#if defined(BYTES_NEON)
     uint8x16x4_t table = { { (uint8x16_t)a, (uint8x16_t)b, (uint8x16_t)c, (uint8x16_t)d } };
     return (bytes_u8x16)vqtbl4q_u8(table, (uint8x16_t)index);
-#else
-    uint8_t table[64];
-    for (int i = 0; i < 16; i++) {
-        table[i] = a[i]; table[16 + i] = b[i]; table[32 + i] = c[i]; table[48 + i] = d[i];
-    }
-    return bytes_table_portable(table, 64, index);
-#endif
 }
 
-/// A lookup in a 16-byte table: `vqtbl1q_u8`.
+/// A lookup in a 16-byte table: `vqtbl1q_u8`. Result byte i is `a[index[i]]`, or 0 when `index[i]` is 16 or more:
+/// sixteen table reads, or an arbitrary byte permutation of `a`, in one instruction.
 BYTES_INLINE bytes_u8x16 bytes_table1(bytes_u8x16 a, bytes_u8x16 index) {
-#if defined(BYTES_NEON)
     return (bytes_u8x16)vqtbl1q_u8((uint8x16_t)a, (uint8x16_t)index);
-#else
-    uint8_t table[16];
-    for (int i = 0; i < 16; i++) table[i] = a[i];
-    return bytes_table_portable(table, 16, index);
-#endif
 }
 
-/// A lookup in a 16-byte table that keeps `fallback`'s lane where `index[i]` is 16 or more: `vqtbx1q_u8`.
+/// A lookup in a 16-byte table that keeps `fallback`'s lane where `index[i]` is 16 or more: `vqtbx1q_u8`. This is
+/// `tbx`, the sibling of `tbl` that leaves out-of-range lanes alone instead of zeroing them, so lookups in
+/// consecutive tables can be chained (each one fills the lanes whose indexes fall in its range).
 BYTES_INLINE bytes_u8x16 bytes_table1x(bytes_u8x16 fallback, bytes_u8x16 a, bytes_u8x16 index) {
-#if defined(BYTES_NEON)
     return (bytes_u8x16)vqtbx1q_u8((uint8x16_t)fallback, (uint8x16_t)a, (uint8x16_t)index);
-#else
-    bytes_u8x16 looked = bytes_table1(a, index);
-    for (int lane = 0; lane < 16; lane++) {
-        if (index[lane] >= 16) looked[lane] = fallback[lane];
-    }
-    return looked;
-#endif
 }
 
 /// A lookup in a 48-byte table that keeps `fallback`'s lane where `index[i]` is 48 or more: `vqtbx3q_u8`.
 BYTES_INLINE bytes_u8x16 bytes_table3x(bytes_u8x16 fallback, bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 index) {
-#if defined(BYTES_NEON)
     uint8x16x3_t table = { { (uint8x16_t)a, (uint8x16_t)b, (uint8x16_t)c } };
     return (bytes_u8x16)vqtbx3q_u8((uint8x16_t)fallback, table, (uint8x16_t)index);
-#else
-    bytes_u8x16 looked = bytes_table3(a, b, c, index);
-    for (int lane = 0; lane < 16; lane++) {
-        if (index[lane] >= 48) looked[lane] = fallback[lane];
-    }
-    return looked;
-#endif
 }
 
 /// A lookup in a 64-byte table that keeps `fallback`'s lane where `index[i]` is 64 or more: `vqtbx4q_u8`.
 BYTES_INLINE bytes_u8x16 bytes_table4x(bytes_u8x16 fallback, bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 d, bytes_u8x16 index) {
-#if defined(BYTES_NEON)
     uint8x16x4_t table = { { (uint8x16_t)a, (uint8x16_t)b, (uint8x16_t)c, (uint8x16_t)d } };
     return (bytes_u8x16)vqtbx4q_u8((uint8x16_t)fallback, table, (uint8x16_t)index);
-#else
-    bytes_u8x16 looked = bytes_table4(a, b, c, d, index);
-    for (int lane = 0; lane < 16; lane++) {
-        if (index[lane] >= 64) looked[lane] = fallback[lane];
-    }
-    return looked;
-#endif
+}
+
+/// `uzp1` (unzip): the even-numbered bytes (0, 2, 4, …) of `a`, then of `b`. With `uzp2` it splits interleaved data
+/// into its channels (for example the even and odd bytes of a pair stream).
+BYTES_INLINE bytes_u8x16 bytes_uzp1(bytes_u8x16 a, bytes_u8x16 b) {
+    return (bytes_u8x16)vuzp1q_u8((uint8x16_t)a, (uint8x16_t)b);
+}
+
+/// `uzp2` (unzip): the odd-numbered bytes (1, 3, 5, …) of `a`, then of `b`: the other channel `uzp1` leaves.
+BYTES_INLINE bytes_u8x16 bytes_uzp2(bytes_u8x16 a, bytes_u8x16 b) {
+    return (bytes_u8x16)vuzp2q_u8((uint8x16_t)a, (uint8x16_t)b);
+}
+
+/// `zip1` of bytes: a[0], b[0], a[1], b[1], … a[7], b[7]. It interleaves the low halves of two vectors, the inverse of
+/// `uzp1`/`uzp2` (it joins two channels into one stream).
+BYTES_INLINE bytes_u8x16 bytes_zip1(bytes_u8x16 a, bytes_u8x16 b) {
+    return (bytes_u8x16)vzip1q_u8((uint8x16_t)a, (uint8x16_t)b);
+}
+
+/// `zip2` of bytes: a[8], b[8], … a[15], b[15]: the same interleave as `zip1`, of the high halves.
+BYTES_INLINE bytes_u8x16 bytes_zip2(bytes_u8x16 a, bytes_u8x16 b) {
+    return (bytes_u8x16)vzip2q_u8((uint8x16_t)a, (uint8x16_t)b);
+}
+
+/// `zip1` of 2-byte pairs: the low four pairs of `a` and `b`, alternating (the same instruction on 16-bit lanes, so
+/// two-byte units stay together).
+BYTES_INLINE bytes_u8x16 bytes_zip1_pairs(bytes_u8x16 a, bytes_u8x16 b) {
+    return (bytes_u8x16)vreinterpretq_u8_u16(vzip1q_u16(vreinterpretq_u16_u8((uint8x16_t)a), vreinterpretq_u16_u8((uint8x16_t)b)));
+}
+
+/// `zip2` of 2-byte pairs: the high four pairs of `a` and `b`, alternating.
+BYTES_INLINE bytes_u8x16 bytes_zip2_pairs(bytes_u8x16 a, bytes_u8x16 b) {
+    return (bytes_u8x16)vreinterpretq_u8_u16(vzip2q_u16(vreinterpretq_u16_u8((uint8x16_t)a), vreinterpretq_u16_u8((uint8x16_t)b)));
+}
+
+/// `addp` (pairwise add): the sums of adjacent byte pairs of `a` (a[0] + a[1], a[2] + a[3], …) in the low half of the
+/// result, then of `b` in the high half, each wrapping at 256. It adds neighbouring lanes, which a plain vector add
+/// cannot, and is the way to combine lane sums into fewer lanes.
+BYTES_INLINE bytes_u8x16 bytes_addp(bytes_u8x16 a, bytes_u8x16 b) {
+    return (bytes_u8x16)vpaddq_u8((uint8x16_t)a, (uint8x16_t)b);
+}
+
+/// `v` unchanged, through an empty `asm` (no instruction): LLVM can't see through it, so shuffles on either side stay
+/// apart instead of being merged into four-vector shuffles that ARM64 builds a lane at a time, and loads feeding it
+/// stay whole 16-byte loads (`ByteLanes.deinterleave`, `interleave`).
+///
+/// How the statement reads. `__asm__` is GCC-style inline assembly, which clang accepts: `__asm__(TEMPLATE : OUTPUTS :
+/// INPUTS : CLOBBERS)`. The template is the assembly text to emit, and here it is empty, so no instruction is
+/// generated. The operand lists still matter: `"+w"(v)` is one operand, numbered `%0` in the template (unused here),
+/// that names the C variable `v`. The quoted part is its constraint: `w` asks for a SIMD/FP register (a `v` register
+/// on ARM64), and `+` says the statement both reads the value and writes a new one into the same register. There are
+/// no inputs or clobbers, so those parts are left out.
+///
+/// Why an empty template still has an effect. The compiler does not look inside the template: it only trusts the
+/// operand lists. So it must assume the statement computes a new `v` from the old one in some way it cannot see. LLVM
+/// can no longer know that the value after is the value before, and cannot move or merge operations on `v` across
+/// the statement. A shuffle computed before it and a shuffle computed after it therefore stay two shuffles, instead of
+/// being folded into one wider shuffle (which ARM64 builds a lane at a time), and a load whose result passes through
+/// it must produce the whole register (one 16-byte load). The cost is nothing at run time: the value already sits in
+/// a register, and the statement emits nothing.
+///
+/// There is no `volatile`: `volatile` would stop the compiler deleting or reordering the statement relative to
+/// other volatile ones, which an empty barrier on a value does not need. The statement is meant to be removable if
+/// `v` is never used, and ordered only by its data dependency on `v`. It touches no memory, so there is no `"memory"`
+/// clobber either.
+BYTES_INLINE bytes_u8x16 bytes_opaque(bytes_u8x16 v) {
+    __asm__("" : "+w"(v));
+    return v;
 }
 
 /// Four vectors, imported into Swift as a struct of four `SIMD16<UInt8>`s.
 typedef struct { bytes_u8x16 v0, v1, v2, v3; } bytes_u8x16x4;
 
-/// Every fourth byte of a, b, c, d (64 bytes in order), as NEON's `ld4` loads them: bytes 0, 4, … 60, then
-/// 1, 5, … 61, then 2, … 62, then 3, … 63. Two rounds of `uzp`s, 8 in all: the even and odd bytes of a and
-/// b, and of c and d, then the even and odd bytes of those. The empty `asm` between the rounds keeps LLVM
-/// from merging them into four-vector shuffles, as in `bytes_interleave4`. The one before them keeps it
-/// from narrowing the loads of a, b, c, and d: since each `uzp` takes only half the bytes of its sources,
-/// LLVM loaded each vector from memory in 8-, 4-, 2-, and 1-byte lanes (measured: 91 instructions per
-/// Base64 block against 45).
-BYTES_INLINE bytes_u8x16x4 bytes_deinterleave4(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 d) {
-    bytes_u8x16x4 result;
-#if defined(BYTES_NEON)
+/// `bytes_opaque` on four vectors at once, one empty `asm` (no instruction): four separate ones let LLVM order the
+/// steps around them differently, which cost Base64's decoder a spill. The statement is `bytes_opaque`'s (see there
+/// for the template, the operand lists, and the constraints) with four `"+w"` operands, `%0` to `%3`, each a vector
+/// the statement may rewrite: after it, none of the four values can be traced to its source, and all four must be
+/// complete registers at that one point. Still no instruction, no `volatile`, no `"memory"`.
+BYTES_INLINE bytes_u8x16x4 bytes_opaque4(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 d) {
     __asm__("" : "+w"(a), "+w"(b), "+w"(c), "+w"(d));
-    uint8x16_t abEven = vuzp1q_u8((uint8x16_t)a, (uint8x16_t)b), abOdd = vuzp2q_u8((uint8x16_t)a, (uint8x16_t)b);
-    uint8x16_t cdEven = vuzp1q_u8((uint8x16_t)c, (uint8x16_t)d), cdOdd = vuzp2q_u8((uint8x16_t)c, (uint8x16_t)d);
-    __asm__("" : "+w"(abEven), "+w"(abOdd), "+w"(cdEven), "+w"(cdOdd));
-    result.v0 = (bytes_u8x16)vuzp1q_u8(abEven, cdEven);
-    result.v1 = (bytes_u8x16)vuzp1q_u8(abOdd, cdOdd);
-    result.v2 = (bytes_u8x16)vuzp2q_u8(abEven, cdEven);
-    result.v3 = (bytes_u8x16)vuzp2q_u8(abOdd, cdOdd);
-#else
-    bytes_u8x16 *out[4] = { &result.v0, &result.v1, &result.v2, &result.v3 };
-    for (int i = 0; i < 64; i++) {
-        bytes_u8x16 source = (i < 16) ? a : (i < 32) ? b : (i < 48) ? c : d;
-        (*out[i % 4])[i / 4] = source[i % 16];
-    }
-#endif
+    bytes_u8x16x4 result = { a, b, c, d };
     return result;
 }
 
-/// The bytes of four vectors interleaved, as NEON's `st4` stores them: a[0], b[0], c[0], d[0], a[1], …, in
-/// the four result vectors in order. Two rounds of `zip`s: bytes of a and b, and of c and d, then 2-byte
-/// pairs of those. An empty `asm` between the rounds stops LLVM from merging each pair of zips into one
-/// shuffle of four vectors, which ARM64 can only build a lane at a time (measured: 1 `zip` and 14 inserts
-/// instead of 3 `zip`s per vector).
-BYTES_INLINE bytes_u8x16x4 bytes_interleave4(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 d) {
-    bytes_u8x16x4 result;
-#if defined(BYTES_NEON)
-    uint8x16_t ab0 = vzip1q_u8((uint8x16_t)a, (uint8x16_t)b), ab1 = vzip2q_u8((uint8x16_t)a, (uint8x16_t)b);
-    uint8x16_t cd0 = vzip1q_u8((uint8x16_t)c, (uint8x16_t)d), cd1 = vzip2q_u8((uint8x16_t)c, (uint8x16_t)d);
-    __asm__("" : "+w"(ab0), "+w"(ab1), "+w"(cd0), "+w"(cd1));
-    result.v0 = (bytes_u8x16)vreinterpretq_u8_u16(vzip1q_u16(vreinterpretq_u16_u8(ab0), vreinterpretq_u16_u8(cd0)));
-    result.v1 = (bytes_u8x16)vreinterpretq_u8_u16(vzip2q_u16(vreinterpretq_u16_u8(ab0), vreinterpretq_u16_u8(cd0)));
-    result.v2 = (bytes_u8x16)vreinterpretq_u8_u16(vzip1q_u16(vreinterpretq_u16_u8(ab1), vreinterpretq_u16_u8(cd1)));
-    result.v3 = (bytes_u8x16)vreinterpretq_u8_u16(vzip2q_u16(vreinterpretq_u16_u8(ab1), vreinterpretq_u16_u8(cd1)));
-#else
-    bytes_u8x16 *out[4] = { &result.v0, &result.v1, &result.v2, &result.v3 };
-    for (int i = 0; i < 64; i++) {
-        bytes_u8x16 source = (i % 4 == 0) ? a : (i % 4 == 1) ? b : (i % 4 == 2) ? c : d;
-        (*out[i / 16])[i % 16] = source[i / 4];
-    }
-#endif
-    return result;
-}
-
-/// One bit per lane of four 16-lane match vectors whose lanes are all ones or all zeros (as comparisons leave them;
-/// `ByteBlock.gather` spreads `ByteMatches`' high bits first, a shift LLVM drops for comparison results): lane i of `a`
-/// in bit i, of `b` in bit 16 + i, of `c` in 32 + i, of `d` in 48 + i. On NEON, each lane ANDed with its bit within a
-/// byte and summed by three rounds of pairwise adds (`addp`): 9 vector instructions for 64 lanes, against four
-/// `ByteMatches.bitmask`s' dozen scalar ones each.
-///
-/// Measured against cursed-http's packing (an `ld4` de-interleaving load, then three shift-right-inserts and a narrowing
-/// shift: 5 instructions; HTTPBytes/RESULTS.md, 2026-11-23): on HTTP/1 heads, where a block's mask is on the walk's
-/// critical path, the `ld4` (2 cycles of load throughput for 64 bytes against 1.33 for four plain loads, and longer
-/// latency) cost 4–14% more cycles than this despite 5% fewer instructions.
-BYTES_INLINE uint64_t bytes_movemask64(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 c, bytes_u8x16 d) {
-#if defined(BYTES_NEON)
-    const uint8x16_t weights = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
-    uint8x16_t ma = vandq_u8((uint8x16_t)a, weights), mb = vandq_u8((uint8x16_t)b, weights);
-    uint8x16_t mc = vandq_u8((uint8x16_t)c, weights), md = vandq_u8((uint8x16_t)d, weights);
-    uint8x16_t sum = vpaddq_u8(vpaddq_u8(ma, mb), vpaddq_u8(mc, md));
-    sum = vpaddq_u8(sum, sum);
-    return vgetq_lane_u64(vreinterpretq_u64_u8(sum), 0);
-#else
-    uint64_t mask = 0;
-    for (int lane = 0; lane < 16; lane++) {
-        mask |= (uint64_t)(a[lane] >> 7) << lane;
-        mask |= (uint64_t)(b[lane] >> 7) << (16 + lane);
-        mask |= (uint64_t)(c[lane] >> 7) << (32 + lane);
-        mask |= (uint64_t)(d[lane] >> 7) << (48 + lane);
-    }
-    return mask;
-#endif
-}
+#endif // BYTES_NEON
 
 #endif

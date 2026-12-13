@@ -45,11 +45,8 @@ struct SevenZipReading: ArchiveReading {
     /// Disk's report as the summary. A password failure mid-way (traditional 7z can't tell a wrong password from
     /// damage before decoding) asks for the password again.
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
-        var sevenZipOptions = SevenZipExtractionOptions()
-        sevenZipOptions.disk = options.disk
-        sevenZipOptions.existingItems = options.existingItems
+        var sevenZipOptions = options.sevenZipOptions
         sevenZipOptions.password = password
-        sevenZipOptions.keepsSpecialBits = options.keepsSpecialBits
         let result: SevenZipSummary
         do throws(SevenZipError) {
             result = try await archive.extract(into: destination, options: sevenZipOptions)
@@ -74,11 +71,26 @@ struct SevenZipReading: ArchiveReading {
     }
 
     /// Every entry checked, each failure reported; a cancellation before the last folder is thrown.
-    @concurrent func verify(options _: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
+    @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
+        var sevenZipOptions = options.sevenZipOptions
+        sevenZipOptions.password = password
         do throws(SevenZipError) {
-            return try await archive.verify(password: password).map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) }
+            return try await archive.verify(options: sevenZipOptions).map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) }
         } catch {
             throw .sevenZip(error)
         }
+    }
+}
+
+package extension ArchiveOptions {
+    /// Native7z's options from these: Disk's settings, the policies, and the decoders only when ``decoders`` says (else
+    /// 7z's own default). The password is the reader's.
+    var sevenZipOptions: SevenZipExtractionOptions {
+        var sevenZipOptions = SevenZipExtractionOptions()
+        sevenZipOptions.disk = disk
+        sevenZipOptions.existingItems = existingItems
+        sevenZipOptions.keepsSpecialBits = keepsSpecialBits
+        if let decoders { sevenZipOptions.maxDecoders = decoders }
+        return sevenZipOptions
     }
 }

@@ -1,6 +1,21 @@
 public import Bytes
 #if HardwareCrypto && arch(arm64) && !Portable
 internal import CBytesCrypto
+
+/// All sixteen bytes reversed (`rev64`, then the halves swapped: `ext`): a GCM block as one big-endian 128-bit integer,
+/// in two native 64-bit lanes (low, high).
+@inline(__always)
+func reverse16(_ bytes: SIMD16<UInt8>) -> SIMD2<UInt64> {
+    let swapped = bytes_rev64(bytes)
+    return bitCast(bytes_ext8(swapped, swapped), to: SIMD2<UInt64>.self)
+}
+
+/// The inverse of `reverse16`: two native lanes back to sixteen bytes in GCM's order.
+@inline(__always)
+func unreverse16(_ words: SIMD2<UInt64>) -> SIMD16<UInt8> {
+    let swapped = bytes_rev64(bitCast(words, to: SIMD16<UInt8>.self))
+    return bytes_ext8(swapped, swapped)
+}
 #endif
 
 // AES-GCM (NIST SP 800-38D) with 96-bit nonces and 128-bit tags: TLS 1.3's `TLS_AES_128_GCM_SHA256` (the suite
@@ -302,7 +317,7 @@ public struct AESGCM: Sendable {
         let count = Self.sealTail(&rest, stream, into: &blocks)
         blocks[count] = SIMD2(UInt64(messageByteCount) &<< 3, UInt64(aad.byteCount) &<< 3)
         let y = absorbAggregated(blocks, count: count &+ 1, hash: SIMD2(hash.low, hash.high))
-        return bitCast(bytes_unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
+        return bitCast(unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
         #else
         let (j0, counter) = Self.counterBlocks(nonce)
         var counterState = counter
@@ -343,7 +358,7 @@ public struct AESGCM: Sendable {
         let messageByteCount = message.byteCount
         let stream = tailKeystream(blocks: (messageByteCount &- done &+ 15) &>> 4, counter: counterState, j0: j0)
         let y = absorbTail(message.bytes.extracting(done...), hash: hash, aadByteCount: aad.byteCount, messageByteCount: messageByteCount)
-        let expected = bitCast(bytes_unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
+        let expected = bitCast(unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
         guard constantTimeEquals(expected.span.bytes, tag) else {
             if done > 0 {
                 // The same keystream again: the ciphertext, as it was.
@@ -450,7 +465,7 @@ public struct AESGCM: Sendable {
         while count &- offset >= 16 {
             let block = rest.bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ stream[1 &+ index]
             rest.storeBytes(of: block, toByteOffset: offset, as: SIMD16<UInt8>.self)
-            blocks[index] = bytes_reverse16(block)
+            blocks[index] = reverse16(block)
             offset &+= 16
             index &+= 1
         }
@@ -463,7 +478,7 @@ public struct AESGCM: Sendable {
             // The padding's keystream masked off (GHASH pads with zeros): the low `used` bytes of (c0, c1) kept.
             let lowMask = UInt64.max &>> UInt64(truncatingIfNeeded: 64 &- 8 &* min(used, 8))
             let highMask = used > 8 ? UInt64.max &>> UInt64(truncatingIfNeeded: 128 &- 8 &* used) : 0
-            // As `bytes_reverse16` of the padded block: bytes 8…15 read big-endian in lane 0, bytes 0…7 in lane 1.
+            // As `reverse16` of the padded block: bytes 8…15 read big-endian in lane 0, bytes 0…7 in lane 1.
             blocks[index] = SIMD2((c1 & highMask).byteSwapped, (c0 & lowMask).byteSwapped)
             index &+= 1
         }
@@ -485,12 +500,12 @@ public struct AESGCM: Sendable {
     static func gatherBlocks(_ bytes: RawSpan, into blocks: inout InlineArray<9, SIMD2<UInt64>>) -> Int {
         var offset = 0, count = 0
         while bytes.byteCount &- offset >= 16 {
-            blocks[count] = bytes_reverse16(bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self))
+            blocks[count] = reverse16(bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self))
             offset &+= 16
             count &+= 1
         }
         if offset < bytes.byteCount {
-            blocks[count] = bytes_reverse16(loadPadded(bytes, at: offset, count: bytes.byteCount &- offset))
+            blocks[count] = reverse16(loadPadded(bytes, at: offset, count: bytes.byteCount &- offset))
             count &+= 1
         }
         return count
@@ -689,7 +704,7 @@ public struct AESGCM: Sendable {
         /// One block of the previous group into the sums (`first` adds the running hash).
         @inline(__always) func accumulate(_ previous: UnsafeRawPointer, _ index: Int, _ first: Bool) {
             // Unsafe: an unchecked load. Safe: `previous` is a whole group already written, within `count`.
-            var x = bytes_reverse16(unsafe previous.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self))
+            var x = reverse16(unsafe previous.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self))
             if first { x ^= y }
             let power = 7 &- index
             low ^= bytes_pmull_low(x, p[power])
@@ -783,7 +798,7 @@ public struct AESGCM: Sendable {
         /// One ciphertext block of the group at `group` into the sums (`first` adds the running hash).
         @inline(__always) func accumulate(_ group: UnsafeRawPointer, _ index: Int, _ first: Bool) {
             // Unsafe: an unchecked load. Safe: `group` is a whole group within `count`, not yet decrypted.
-            var x = bytes_reverse16(unsafe group.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self))
+            var x = reverse16(unsafe group.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self))
             if first { x ^= y }
             let power = 7 &- index
             low ^= bytes_pmull_low(x, p[power])
@@ -865,7 +880,7 @@ public struct AESGCM: Sendable {
                 middle ^= bytes_pmull_low(x ^ AESGCM.swapped(x), s[power])
             }
             @inline(__always) func block(_ index: Int) -> SIMD2<UInt64> {
-                bytes_reverse16(bytes.load(fromByteOffset: offset &+ 16 &* index, as: SIMD16<UInt8>.self))
+                reverse16(bytes.load(fromByteOffset: offset &+ 16 &* index, as: SIMD16<UInt8>.self))
             }
             accumulate(block(0) ^ y, 7)
             accumulate(block(1), 6)

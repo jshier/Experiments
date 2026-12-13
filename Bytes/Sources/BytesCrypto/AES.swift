@@ -1,6 +1,20 @@
 internal import Bytes
 #if HardwareCrypto && arch(arm64) && !Portable
 internal import CBytesCrypto
+
+/// `aese` then `aesmc`: one full middle round but its key addition (which the next `aese` does). Apple's cores fuse
+/// the pair, which LLVM keeps adjacent (its scheduler models the fusion).
+@inline(__always)
+func aesRound(_ state: SIMD16<UInt8>, _ key: SIMD16<UInt8>) -> SIMD16<UInt8> {
+    bytes_aesmc(bytes_aese(state, key))
+}
+
+/// `aesd` then `aesimc`: one middle round of the equivalent inverse cipher but its key addition (which the next `aesd`
+/// does). Apple's cores fuse the pair.
+@inline(__always)
+func aesdRound(_ state: SIMD16<UInt8>, _ key: SIMD16<UInt8>) -> SIMD16<UInt8> {
+    bytes_aesimc(bytes_aesd(state, key))
+}
 #endif
 
 // AES (FIPS 197) encryption with 128-, 192-, and 256-bit keys, and counter mode (NIST SP 800-38A) in the three
@@ -160,7 +174,7 @@ public struct AES: Sendable {
     @inline(__always)
     static func round<let count: Int>(_ blocks: inout InlineArray<count, SIMD16<UInt8>>, _ key: SIMD16<UInt8>) {
         for index in 0..<count {
-            blocks[index] = bytes_aes_round(blocks[index], key)
+            blocks[index] = aesRound(blocks[index], key)
         }
     }
 
@@ -677,9 +691,9 @@ public struct AES: Sendable {
         _ b8: inout SIMD16<UInt8>, _ b9: inout SIMD16<UInt8>, _ b10: inout SIMD16<UInt8>, _ b11: inout SIMD16<UInt8>,
         _ key: SIMD16<UInt8>
     ) {
-        b0 = bytes_aes_round(b0, key); b1 = bytes_aes_round(b1, key); b2 = bytes_aes_round(b2, key); b3 = bytes_aes_round(b3, key)
-        b4 = bytes_aes_round(b4, key); b5 = bytes_aes_round(b5, key); b6 = bytes_aes_round(b6, key); b7 = bytes_aes_round(b7, key)
-        b8 = bytes_aes_round(b8, key); b9 = bytes_aes_round(b9, key); b10 = bytes_aes_round(b10, key); b11 = bytes_aes_round(b11, key)
+        b0 = aesRound(b0, key); b1 = aesRound(b1, key); b2 = aesRound(b2, key); b3 = aesRound(b3, key)
+        b4 = aesRound(b4, key); b5 = aesRound(b5, key); b6 = aesRound(b6, key); b7 = aesRound(b7, key)
+        b8 = aesRound(b8, key); b9 = aesRound(b9, key); b10 = aesRound(b10, key); b11 = aesRound(b11, key)
     }
 
     /// Counter mode eight blocks at a time from `start`, while 128 bytes remain; returns where it stopped.
@@ -791,8 +805,8 @@ public struct AES: Sendable {
         _ b4: inout SIMD16<UInt8>, _ b5: inout SIMD16<UInt8>, _ b6: inout SIMD16<UInt8>, _ b7: inout SIMD16<UInt8>,
         _ key: SIMD16<UInt8>
     ) {
-        b0 = bytes_aes_round(b0, key); b1 = bytes_aes_round(b1, key); b2 = bytes_aes_round(b2, key); b3 = bytes_aes_round(b3, key)
-        b4 = bytes_aes_round(b4, key); b5 = bytes_aes_round(b5, key); b6 = bytes_aes_round(b6, key); b7 = bytes_aes_round(b7, key)
+        b0 = aesRound(b0, key); b1 = aesRound(b1, key); b2 = aesRound(b2, key); b3 = aesRound(b3, key)
+        b4 = aesRound(b4, key); b5 = aesRound(b5, key); b6 = aesRound(b6, key); b7 = aesRound(b7, key)
     }
 
     /// The last round on one block, XORed with the 16 bytes at `input` into `output`.

@@ -97,7 +97,7 @@ extension AES {
     @inline(__always)
     static func inverseRound<let count: Int>(_ blocks: inout InlineArray<count, SIMD16<UInt8>>, _ key: SIMD16<UInt8>) {
         for index in 0..<count {
-            blocks[index] = bytes_aesd_round(blocks[index], key)
+            blocks[index] = aesdRound(blocks[index], key)
         }
     }
 

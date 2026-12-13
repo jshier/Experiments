@@ -85,6 +85,18 @@ import Testing
         #expect(~register == CRC32.checksum(data.span.bytes))
     }
 
+    /// The byte table: each entry is its byte's register change, bitwise (the reflected polynomial).
+    @Test func byteTable() {
+        let table = CRC32.byteTable
+        for byte in 0..<256 {
+            var expected = UInt32(byte)
+            for _ in 0..<8 {
+                expected = expected & 1 != 0 ? expected >> 1 ^ 0xEDB8_8320 : expected >> 1
+            }
+            #expect(table[byte] == expected, "byte \(byte)")
+        }
+    }
+
     #if arch(arm64) && HardwareCRC && !Portable
     /// The folding constants: x^(n ± 32) mod P, bit-reflected, shifted left one.
     @Test func foldingConstants() {

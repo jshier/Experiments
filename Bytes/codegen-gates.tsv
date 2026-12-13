@@ -1,0 +1,20 @@
+# Machine-code gates for the checksum, Base64, and crypto hot loops (Tools/codegen-gates Bytes): target, Tools/loops
+# pattern, required ops (mnemonics, or a verdict such as vector128), forbidden ops, reason. A row with only a forbid
+# checks every loop. Gates require ops, not counts: blocks in flight are checked by eye (Tools/loops prints the mix).
+Bytes	CRC32\._fold\(	vector128,pmull,pmull2,eor3	bl	CRC-32: 128-bit folding by PMULL, three-way eor
+Bytes	CRC32\._hardwareUpdate\(	crc32x	bl	CRC-32 after folding: the CRC32 instruction, 8 bytes at a time
+Bytes	specialized static Adler32\.checksum\(_:continuing:\)	vector128,udot	bl	Adler-32: byte sums and weighted sums by udot
+BytesBase64	Base64\.encodeBlocks\(	vector128,tbl	bl	Base64 encoding: the alphabet by tbl lookups
+BytesBase64	Base64\.decodeBlocks\(	vector128,tbl,tbx	bl	Base64 decoding: the alphabet back by tbl/tbx lookups
+BytesCrypto	AES\.CBCDecryptor\.decrypt\(_:_:count:\)	vector128,aesd,aesimc,eor3	bl	AES-CBC decryption: aesd/aesimc, 8 blocks in flight (80/96/112 aesd a loop for 128/192/256-bit keys)
+BytesCrypto	AES\.counterModeBatches\(	vector128,aese,aesmc	bl	AES-CTR: aese/aesmc on batches of counters
+BytesCrypto	AES\.counterModeBatches12\(	vector128,aese,aesmc	bl	AES-CTR with 12-byte nonces: aese/aesmc batches
+BytesCrypto	AESGCM\.sealBatches\(	vector128,aese,aesmc,pmull,pmull2	bl	AES-GCM sealing: CTR and GHASH (PMULL) interleaved
+BytesCrypto	AESGCM\.openBatches\(	vector128,aese,aesmc,pmull,pmull2	bl	AES-GCM opening: CTR and GHASH (PMULL) interleaved
+BytesCrypto	AESGCM\.absorbBatches\(	vector128,pmull,pmull2	bl	GHASH of whole batches by PMULL
+BytesCrypto	SHA1\.compressWithInstructions\(	sha1c,sha1p,sha1m,sha1h,sha1su0,sha1su1	bl	SHA-1 by the SHA-1 instructions
+BytesCrypto	SHA256\.compressWithInstructions\(	sha256h,sha256h2,sha256su0,sha256su1	bl	SHA-256 by the SHA-256 instructions (one and two streams)
+BytesCrypto	SHA512Core\.compressWithInstructions\(	sha512h,sha512h2,sha512su0,sha512su1	bl	SHA-384/512 by the SHA-512 instructions
+BytesCrypto	BLAKE2sp\.compressStripes\(	vector128,add,eor,usra	bl	BLAKE2sp: eight stripes in vector lanes
+BytesCrypto	ChaCha20\.xor\(	vector128,add,eor,usra	bl	ChaCha20: blocks in vector lanes
+BytesCrypto	ChaCha20\.seal\(	vector128,add,eor,usra	bl	ChaCha20-Poly1305 sealing: ChaCha20 in vector lanes

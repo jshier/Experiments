@@ -63,11 +63,23 @@
 #   rar-samples-downloads The RAR samples rar-samples is made of, as published (1,061 files from 13 projects' test suites
 #                         at pinned commits, and DEF CON 31's two small archives), and the sources it derives the rest
 #                         from; listed in Tools/test-data-generators/rar-samples/downloads.txt.
-#   rar-corpora           Large real RAR archives for benchmarks (3.4 GB; fetched only by name, see ON_REQUEST): Zenodo's
+#   rar-corpora           Large real RAR archives for benchmarks (4.9 GB; fetched only by name, see ON_REQUEST): Zenodo's
 #                         RAR 5 solid (189 MB) and 7-volume (640 MB) sets, its RAR 2.9 archives (MITgcm_c67k, 99 MB;
-#                         code4bench, 636 MB with an entry over 4 GB; howfar, 266 MB; prec_asc, 298 MB), and DEF CON 33's
-#                         two soundtrack archives (949 MB stored FLAC, 331 MB Opus), at the paths they have in the
-#                         collection rar-samples comes from (zenodo-rar5-solid/…, defcon33/…).
+#                         code4bench, 636 MB with an entry over 4 GB; howfar, 266 MB; prec_asc, 298 MB; WAV audio,
+#                         183 MB and a 918 MB 2-volume set; Windows executables, LIAM2Suite, 43 MB; S3, 101 MB with
+#                         2,051 files starting with PPMd blocks), its RAR 2.0 archives (zenodo-rar20, 295 MB unpacking
+#                         to 3.2 GB), DEF CON 33's two soundtrack archives (949 MB stored FLAC, 331 MB Opus), and
+#                         RARLAB's own self-extracting installers (rarlab-sfx: solid, RAR 2.0 and 2.9 with PPMd; the
+#                         WinRAR trial's "freely distributable" licence: fetched, never redistributed), at the paths
+#                         they have in the collection rar-samples comes from (zenodo-rar5-solid/…, defcon33/…). All
+#                         CC-BY-4.0 but rarlab-sfx. No large solid RAR4 archive with an open licence exists in what
+#                         the 2026-12-12 search covered (Writeups/RAR4-Plan-2026-12-12.md).
+#   stuffit-samples       465 real StuffIt archives (about 50 MB): classic 1.5–4.5, StuffIt 5, StuffIt X, Mac and Windows
+#                         self-extractors, and BinHex, MacBinary, AppleSingle wrappers, from GitHub projects at pinned
+#                         commits, archive.org, and ftp.funet.fi; listed in Tools/test-data-generators/stuffit-samples/
+#                         downloads.txt (its header names the sources and passwords). NativeStuffIt's tests.
+#   stuffit-reference-sources  XADMaster 1.10.8's source (MacPaw/XADMaster at v1.10.8, LGPL-2.1), kept packed: the
+#                         format knowledge NativeStuffIt is written from, and StuffIt13Tables.swift's generator's input.
 # Repository snapshots are `*.unpack.tar.gz` files: unpacked (top directory stripped) into a staging directory beside
 # the set's, with the set's downloaded files, then swapped in for the set's directory. Its `.unpacked` marker holds the
 # tarballs' SHA-256s and a manifest of every file (SHA-256) and link: a set whose files no longer match (one deleted or
@@ -131,9 +143,10 @@
 #                         `7zz x` make of each, for the archive packages' bulk tests and benchmarks
 #                         (NativeArchives/Fixtures/sdk-shaped; about 150 MB, a minute; made again for a new SDK).
 #   sdk-compressed        sdk-shaped's tar as one single compressed file per codec (bzip2, xz, .lzma, zstd, lz4,
-#                         LZFSE, compress's .Z) and plain, each checked to decompress to the same tar, for the Unwrap
-#                         app's baseline (Unwrap's `mise run bench`) and the single-file decoders
-#                         (NativeArchives/Fixtures/sdk-compressed; needs sdk-shaped, Homebrew's xz, zstd, lz4; about 250 MB).
+#                         LZFSE, compress's .Z, Brotli, lzip in one member and in 16 MiB members) and plain, each
+#                         checked to decompress to the same tar, for the Unwrap app's baseline (Unwrap's `mise run
+#                         bench`) and the single-file decoders (NativeArchives/Fixtures/sdk-compressed; needs
+#                         sdk-shaped, Homebrew's xz, zstd, lz4, brotli; about 320 MB).
 #   rar-references        unrar 7.30 beta 2 (`unrar`) and 7-Zip 26.06 with its RAR codecs (`7zz`; Homebrew's has none),
 #                         built from rar-reference-sources with Xcode's clang: the reference decoders for verdicts,
 #                         manifests, and timing, never linked into a package (Tools/test-data-generators/rar-references;
@@ -147,6 +160,9 @@
 #                         reference/unrar-files.tsv: rar-references' unrar's verdict on every sample, without and with
 #                         its passwords, and every entry it lists, with its test result (formats in the generator,
 #                         Tools/test-data-generators/rar-samples/make-samples.sh; about 50 s).
+#   stuffit-manifests     `lsar -j` under TZ=UTC for every stuffit-samples file lsar reads as StuffIt (classic, 5, X),
+#                         one PATH.json each: NativeStuffIt's listing tests without lsar (needs stuffit-samples and
+#                         Homebrew's unar; Tools/test-data-generators/stuffit-samples/make-manifests.sh; about 10 s).
 #
 # To add a set: add lines to DOWNLOADS (set, URL, SHA-256, file name: a path inside the set, `sub/dir/name` too, the rest
 # of the line, so it may hold spaces; no `.`, `..`, or empty parts, no tab, no leading `/`; a set of many files can keep
@@ -267,6 +283,7 @@ swift-crypto https://github.com/apple/swift-crypto/archive/b0b1963823fe828065ef4
 h2o https://github.com/h2o/h2o/archive/d3e43fcf00c3e6b17826b95d2d362d646185918a.tar.gz 23706494c2ad840ff4786c4d18fd8438e369399afc98e5f6038c42cca71cf838 h2o-d3e43fc.tar.gz
 rar-reference-sources https://www.rarlab.com/rar/unrarsrc-7.3.2.tar.gz f61a1160d6e2ebbda2ad353c8e82f62ab4312f97fde23c6c2c982d25e0014f99 unrarsrc-7.3.2.tar.gz
 rar-reference-sources https://github.com/ip7z/7zip/archive/d3296e39e1f1f92c7b41c0c3848e65640428d42d.tar.gz adef737a73a2668d26c0733e496e1600662af2a8779e084e6475a0162e012576 7zip-26.06.tar.gz
+stuffit-reference-sources https://github.com/MacPaw/XADMaster/archive/refs/tags/v1.10.8.tar.gz 652953d7988b3c33f4f52b61c357afd1a7c2fc170e5e6e2219f4432b0c4cd39f XADMaster-1.10.8.tar.gz
 rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20flac.rar d0b864d8759b998daa1aaf3c7c73bb1dd2d1a54ac9cb0d12fe82691d941c39bd defcon33/DEF CON 33 OST - flac.rar
 rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20opus%20320k.rar ee08c0264c82397a2c7c2dd91d7a28a6ccb991f56099782ff7448f4970841afa defcon33/DEF CON 33 OST - opus 320k.rar
 rar-corpora https://zenodo.org/records/8298366/files/MITgcm_c67k.rar 077db3f7d29357abd0b7ac891884eac04a1f69b206658ecc19686aa743221b67 zenodo-rar4/MITgcm_c67k.rar
@@ -281,11 +298,24 @@ rar-corpora https://zenodo.org/records/3958910/files/sg2.part05.rar 1205d162186f
 rar-corpora https://zenodo.org/records/3958910/files/sg2.part06.rar efa45ed95f2232bdb8242bfc2d6818b1900996bbf341b3d28e0f2db2582a7b3c zenodo-rar5-multivolume/sg2.part06.rar
 rar-corpora https://zenodo.org/records/3958910/files/sg2.part07.rar fefc0b477ad56d6d3d22c35a5fb21cd85b275d99e87310fc1b6010659f0b9ebb zenodo-rar5-multivolume/sg2.part07.rar
 rar-corpora https://zenodo.org/records/3724084/files/local3b_kf5_15_utm_vtk.rar 6cf3ea9087c840ba1cf5cae0e5811b0312b7d49336f5b3960820c3af5dc9cf32 zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar
+rar-corpora https://zenodo.org/records/61000/files/stereo.wav.rar 99e2d1529dcbdecda54d9503789caee3079912c1c684848c2b8786a484b196d1 zenodo-rar4-wav/stereo.wav.rar
+rar-corpora https://zenodo.org/records/61000/files/surround.wav.rar d2b6f59860c649664af6a0cf9a18d34b25e6bfbe0afd1d4d7533c8c1f353e182 zenodo-rar4-wav/surround.wav.rar
+rar-corpora https://zenodo.org/records/61000/files/wfs_reverb_m2.wav.part1.rar 9a718c7d742da5264de328e1be5da21d6928c7ad71ece4397cdf7d40d06c5e33 zenodo-rar4-wav-volumes/wfs_reverb_m2.wav.part1.rar
+rar-corpora https://zenodo.org/records/61000/files/wfs_reverb_m2.wav.part2.rar d430ccddbf97e614874730a42960eea6f38430ae2254ab7732235cbf08a737ee zenodo-rar4-wav-volumes/wfs_reverb_m2.wav.part2.rar
+rar-corpora https://zenodo.org/records/1420273/files/LIAM2Suite-0.12.0-win64.rar 324803b7b2259fcb1818f7828bff90d4297a94fcc060aab3e07b9ad2174c4d84 zenodo-rar4-executables/LIAM2Suite-0.12.0-win64.rar
+rar-corpora https://zenodo.org/records/1419645/files/S3.rar 876349933bf528cb3be589ba59b83df3808ea861427125800539b63f09d0e9cf zenodo-rar4-ppmd/S3.rar
+rar-corpora https://zenodo.org/records/18273202/files/TMM040C2.RP%20-TMM040C1.b2.rar 2cb72e07f7205e29261f1341e4391ae9305f588610328a43bfe54a6f90ec5f0b zenodo-rar20/TMM040C2.RP -TMM040C1.b2.rar
+rar-corpora https://zenodo.org/records/18273202/files/tmm030a1-tmm025a2.rar 4ee5497e64084bdf16cf22f02f37c212d0dd30949447ecb3bcbe6b56c3ab2a2a zenodo-rar20/tmm030a1-tmm025a2.rar
+rar-corpora https://www.rarlab.com/rar/wrar393.exe 31c84f5d740eb7b497fcfd5e963123d0a1a94afe6edfd18cfc23b2d1234078fb rarlab-sfx/wrar393.exe
+rar-corpora https://www.rarlab.com/rar/wrar420.exe 16d72d3628ed27331066627a6e8520c127e7d7e876c604a5e8c2773715038890 rarlab-sfx/wrar420.exe
+rar-corpora https://www.rarlab.com/rar/wrar290.exe 7c2e3ec5c5eccc01d38374f6ef317ae1e22ac84eac159a7ce37a4f9e1d9579f6 rarlab-sfx/wrar290.exe
+rar-corpora https://www.rarlab.com/rar/rar250.exe 3862e775d7b503463608962a96fe7b21b78b643c94f6b98341a2cbc5abad24d3 rarlab-sfx/rar250.exe
 "
 # Files of DOWNLOADS lines (relative to the repository; blank lines and `#` lines skipped), appended to DOWNLOADS: for
 # sets of many files.
 DOWNLOAD_LISTS="
 Tools/test-data-generators/rar-samples/downloads.txt
+Tools/test-data-generators/stuffit-samples/downloads.txt
 "
 for list in $DOWNLOAD_LISTS; do
     [[ -f "$EXPERIMENTS_DIR/$list" ]] || die "the download list $list isn't there"
@@ -311,10 +341,11 @@ mac-encodings NativeMacEncodings/Tests/NativeMacEncodingsTests/Fixtures/make-fix
 native7z-formats Native7z/Tests/Native7zTests/Fixtures/make-fixtures.sh - 7zz,macos
 native7z-large Native7z/Benchmarks/Fixtures/make-large.sh rar-corpora,rar-references 7zz
 sdk-shaped NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh,Disk/Fixtures/archive-coverage/manifest.py - python3,7zz,macos,sdk
-sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk-shaped xz,zstd,lz4,macos
+sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk-shaped xz,zstd,lz4,brotli,macos
 swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring.sh swift-crypto -
 rar-references Tools/test-data-generators/rar-references/make-references.sh rar-reference-sources clang,sdk,macos
 rar-samples Tools/test-data-generators/rar-samples/make-samples.sh rar-samples-downloads,rar-references perl,macos
+stuffit-manifests Tools/test-data-generators/stuffit-samples/make-manifests.sh stuffit-samples unar
 "
 STAMP=".generator"
 MARKER=".unpacked"

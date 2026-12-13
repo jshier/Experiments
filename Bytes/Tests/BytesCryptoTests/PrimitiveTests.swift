@@ -74,6 +74,53 @@ func hashed<H: HashFunction>(_ type: H.Type, _ bytes: [UInt8], splits: [Int]) ->
         SHA256.compressPortably(&portable256, blocks: blocks.span.bytes)
         #expect(hardware256 == portable256)
     }
+
+    /// W[64]…W[79] against the schedule written out from FIPS 180-4 (80 words, no ring), for edge blocks and random
+    /// ones; the portable form too where the hardware one is the default.
+    @Test func sha1ScheduleTail() {
+        var rng = SplitMix64(seed: 29)
+        var blocks: [[UInt8]] = [[UInt8](repeating: 0, count: 64), [UInt8](repeating: 0xFF, count: 64),
+                                 (0..<64).map(UInt8.init)]
+        for _ in 0..<64 { blocks.append(rng.bytes(64)) }
+        for block in blocks {
+            var w = (0..<16).map { index in
+                (0..<4).reduce(UInt32(0)) { $0 << 8 | UInt32(block[index * 4 + $1]) }
+            }
+            for t in 16..<80 {
+                let mixed = w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]
+                w.append(mixed << 1 | mixed >> 31)
+            }
+            let expected = InlineArray<16, UInt32> { w[64 + $0] }
+            let chunk = InlineArray<64, UInt8> { block[$0] }
+            #expect(SHA1.scheduleTail(of: block.span.bytes) == expected)
+            #expect(SHA1.scheduleTailPortably(chunk) == expected)
+        }
+        // From a block inside a longer buffer (RAR's case: the password buffer at an offset).
+        let long = rng.bytes(64 * 3 + 7)
+        let inner = Array(long[71..<135])
+        #expect(SHA1.scheduleTail(of: long.span.bytes.extracting(71..<135)) == SHA1.scheduleTail(of: inner.span.bytes))
+    }
+
+    /// UTF-16 and UTF-16LE passwords: BMP characters, a pair past the BMP, and a limit that cuts one (dropped whole).
+    @Test func passwordEncoding() {
+        #expect(PasswordEncoding.utf16LittleEndian("") == [])
+        #expect(PasswordEncoding.utf16LittleEndian("aé") == [0x61, 0, 0xE9, 0])
+        // U+1F600: D83D DE00.
+        #expect(PasswordEncoding.utf16LittleEndian("a😀") == [0x61, 0, 0x3D, 0xD8, 0x00, 0xDE])
+        #expect(PasswordEncoding.utf16Units("a😀b", maximumUnitCount: 3) == [0x61, 0xD83D, 0xDE00])
+        #expect(PasswordEncoding.utf16Units("a😀b", maximumUnitCount: 2) == [0x61])
+        #expect(PasswordEncoding.utf16Units("a😀b", maximumUnitCount: 1) == [0x61])
+        #expect(PasswordEncoding.utf16Units("a😀b", maximumUnitCount: 0) == [])
+        #expect(PasswordEncoding.utf16LittleEndian("a😀b", maximumUnitCount: 2) == [0x61, 0])
+        // RAR's 127: a pair at units 126–127 is dropped whole; one ending at 127 stays.
+        let cut = String(repeating: "x", count: 126) + "😀"
+        #expect(PasswordEncoding.utf16Units(cut, maximumUnitCount: 127).count == 126)
+        let whole = String(repeating: "x", count: 125) + "😀"
+        #expect(PasswordEncoding.utf16Units(whole, maximumUnitCount: 127).count == 127)
+        let long = String(repeating: "é", count: 200)
+        #expect(PasswordEncoding.utf16LittleEndian(long, maximumUnitCount: 127).count == 254)
+        #expect(PasswordEncoding.utf16LittleEndian(long).count == 400)
+    }
 }
 
 extension InlineArray: @retroactive Equatable where Element: Equatable {

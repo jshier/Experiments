@@ -28,16 +28,6 @@ enum Signature {
         case rar50
         /// `Rar!\x1A\x07` and 2–4: a format newer than RAR5 (unrar refuses it by name).
         case future(UInt8)
-
-        /// The version as ``RarError/unsupportedVersion(_:)`` names it: `nil` for RAR5, the one this reader reads.
-        var unsupported: RarFormatVersion? {
-            switch self {
-            case .rar14: .rar14
-            case .rar15: .rar15
-            case .rar50: nil
-            case let .future(version): .future(version)
-            }
-        }
     }
 
     /// unrar's `MAXSFXSIZE`: a signature must lie within the file's first 4 MiB.
@@ -172,6 +162,9 @@ struct MainHeader {
     var isVolume = false
     /// The volume's number: 0 for the first (and for an archive that isn't a volume).
     var volumeNumber = 0
+    /// Whether the volume states its number (RAR5 always; RAR 1.5–4.x in its end block, or a first volume's flag): a
+    /// number not stated (-1 when not even a first volume) is taken as the set's next.
+    var volumeNumberStated = true
     var isSolid = false
     var isLocked = false
     var hasRecoveryRecord = false
@@ -210,6 +203,8 @@ struct FileHeader {
     var version: UInt64?
     var redirection: Redirection?
     var owner: RarOwner?
+    /// A RAR 1.5–4.x header's own fields (`nil` for RAR5).
+    var rar4: RAR4Fields?
 
     var splitBefore: Bool { blockFlags & 0x08 != 0 }
     var splitAfter: Bool { blockFlags & 0x10 != 0 }
@@ -267,9 +262,21 @@ public struct RarOwner: Sendable, Hashable {
 struct VolumeHeaders {
     /// Where the signature starts: past a self-extracting stub, or 0.
     var start = 0
+    /// The format: RAR5, RAR 1.5–4.x, or RAR 1.4.
+    var format = Signature.Format.rar50
+    /// An old-style archive comment (RAR 1.4's, RAR 1.5–2.x's in the main header).
+    var oldComment: OldComment?
+    /// Blocks other than file and main headers whose CRC didn't match (unrar warns and reads on).
+    var damagedBlocks = 0
+    /// `UOW` service headers read as their file's owner (not passed on as service headers).
+    var skippedOwners = 0
     var main = MainHeader()
     /// Set when the headers after the main header are encrypted: none of them are read.
     var headerEncryption: HeaderEncryption?
+    /// Where the encrypted headers start (after the encryption header, or RAR 1.5–4.x's main header).
+    var encryptedFrom = 0
+    /// Whether the encrypted headers were decrypted and read (a password was given).
+    var headersDecrypted = false
     /// Whether an end-of-archive header was read, and whether it says another volume follows.
     var hasEnd = false
     var nextVolume = false
@@ -288,7 +295,7 @@ struct VolumeHeaders {
     /// Notes `header` (in order) for the summary.
     mutating func note(_ header: FileHeader) {
         fileCount += 1
-        nameBytes += header.name.count
+        nameBytes += header.rar4?.nameEstimate ?? header.name.count
         if header.splitAfter {
             continuing = header
         } else if !header.isUnsplitService {
@@ -335,13 +342,14 @@ enum HeaderParser {
     }
 
     /// The format of the archive in `bytes` and where it starts.
-    static func signature(_ bytes: RawSpan) throws(RarError) -> Int {
+    static func signature(_ bytes: RawSpan) throws(RarError) -> (format: Signature.Format, offset: Int) {
         guard let (format, offset) = Signature.find(bytes) else { throw .notARarArchive }
-        if let unsupported = format.unsupported { throw .unsupportedVersion(unsupported) }
+        if case let .future(version) = format { throw .unsupportedVersion(.future(version)) }
+        guard format == .rar50 else { return (format, offset) }
         // The eighth byte must be 0: unrar refuses the file otherwise.
         guard offset + Signature.rar5Size <= bytes.byteCount else { throw .truncated("the signature") }
         guard bytes.load(fromByteOffset: offset + 7, as: UInt8.self) == 0 else { throw .notARarArchive }
-        return offset
+        return (format, offset)
     }
 
     /// Every header of one volume, up to its end-of-archive header (or the file's end), checked: CRCs, sizes within
@@ -358,8 +366,42 @@ enum HeaderParser {
     /// or its data is ``RarError/truncated(_:)``; a field running past its header's end is
     /// ``RarError/invalidHeader(_:)``.
     static func volume<Visitor: HeaderVisitor>(_ bytes: RawSpan, index: Int, into visitor: inout Visitor) throws(RarError) -> VolumeHeaders {
+        var none: HeaderCrypt?
+        return try volume(bytes, raw: bytes, index: index, crypt: &none, into: &visitor)
+    }
+
+    /// A volume whose headers are encrypted, read again with the password: decrypted into `shadow` (the volume's size),
+    /// from `from` on.
+    static func decrypted<Visitor: HeaderVisitor>(
+        _ file: MappedFile, shadow: RawStorage, from: Int, index: Int, keys: HeaderKeys, into visitor: inout Visitor
+    ) throws(RarError) -> VolumeHeaders {
+        guard let password = keys.password else { throw .passwordRequired("headers") }
+        // What's before the encrypted headers (the signature, a self-extractor's stub, the main or encryption header).
+        // Unsafe: the shadow's bytes, which only this volume's parse writes. Safe: `from` is within the volume.
+        unsafe shadow.withMutableBytes(0..<from) { bytes in bytes.copyBytes(from: file.bytes.extracting(0..<from), toByteOffset: 0) }
+        var crypt: HeaderCrypt? = HeaderCrypt(password: password, cache: keys.cache, shadow: shadow, from: from)
+        var headers = try volume(HeaderBytes(file: file, shadow: shadow).bytes, raw: file.bytes, index: index, crypt: &crypt, into: &visitor)
+        headers.headersDecrypted = true
+        return headers
+    }
+
+    static func decrypted(_ file: MappedFile, shadow: RawStorage, from: Int, index: Int, keys: HeaderKeys) throws(RarError) -> VolumeHeaders {
+        var none = SummaryOnly()
+        return try decrypted(file, shadow: shadow, from: from, index: index, keys: keys, into: &none)
+    }
+
+    /// ``volume(_:index:into:)`` reading from `bytes`, which for encrypted headers (`crypt`) is the shadow they're
+    /// decrypted into from `raw` (the mapping) as they're reached.
+    static func volume<Visitor: HeaderVisitor>(
+        _ bytes: RawSpan, raw: RawSpan, index: Int, crypt: inout HeaderCrypt?, into visitor: inout Visitor
+    ) throws(RarError) -> VolumeHeaders {
         var headers = VolumeHeaders()
-        let start = try signature(bytes)
+        let (format, start) = try signature(bytes)
+        switch format {
+        case .rar15: return try HeaderParser15.volume(bytes, raw: raw, start: start, index: index, crypt: &crypt, into: &visitor)
+        case .rar14: return try HeaderParser15.volume14(bytes, start: start, index: index, into: &visitor)
+        default: break
+        }
         headers.start = start
         var reader = LittleEndianBytesReader(bytes)
         do throws(BytesError) {
@@ -370,13 +412,27 @@ enum HeaderParser {
         }
         var sawMain = false
         while !reader.isAtEnd {
-            let position = reader.byteOffset
+            var position = reader.byteOffset
             // The CRC and at least 3 bytes: the smallest header is 7 bytes. Fewer left is the file's end without an
             // end-of-archive header (some writers stop there).
             guard reader.remainingByteCount >= 7 else {
                 if sawMain { break }
                 throw .truncated("the main header")
             }
+            // An encrypted header: its IV, then the header padded to 16 bytes, decrypted into `bytes` (the shadow).
+            var padded = 0
+            if crypt?.rar5 != nil {
+                padded = try crypt!.decryptRAR5(raw, at: position)
+                do throws(BytesError) {
+                    try reader.skip(byteCount: 16)
+                } catch {
+                    throw .truncated("the header at offset \(position)")
+                }
+                position += 16
+            }
+            // The first encrypted header not decrypting to one (its size, its CRC) says the password is wrong, unless
+            // the check value proved it: then it's damage.
+            let blamesPassword = padded > 0 && crypt?.blamesPassword == true
             // The CRC, and the header's size: a vint of 1–3 bytes (within the 7 bytes there are: only a third byte that
             // continues fails).
             let headerCRC: UInt32
@@ -385,9 +441,9 @@ enum HeaderParser {
                 headerCRC = try reader.read(UInt32.self)
                 size = try Int(truncatingIfNeeded: reader.read(.leb128(maxByteCount: 3)))
             } catch {
-                throw .invalidHeader("header at offset \(position) (its size)")
+                throw blamesPassword ? .passwordIncorrect("headers") : .invalidHeader("header at offset \(position) (its size)")
             }
-            guard size > 0 else { throw .invalidHeader("header at offset \(position) (its size)") }
+            guard size > 0 else { throw blamesPassword ? .passwordIncorrect("headers") : .invalidHeader("header at offset \(position) (its size)") }
             // The header's fields start here: positions in the volume are `base` plus the section's offset.
             let base = reader.byteOffset
             let headerSize = base - position + size
@@ -395,13 +451,23 @@ enum HeaderParser {
             do throws(BytesError) {
                 header = try reader.readSection(byteCount: size)
             } catch {
-                throw .truncated("the header at offset \(position)")
+                throw blamesPassword ? .passwordIncorrect("headers") : .truncated("the header at offset \(position)")
             }
             let headerEnd = base + size
             // The CRC precedes what it covers (the size and the header), so it's checked here rather than read past.
             guard CRC32.checksum(bytes.extracting((position + 4)..<headerEnd)) == headerCRC else {
-                throw .invalidHeader("header at offset \(position) (its CRC doesn't match)")
+                throw blamesPassword ? .passwordIncorrect("headers") : .invalidHeader("header at offset \(position) (its CRC doesn't match)")
             }
+            if padded > 0 {
+                crypt?.decryptedAny = true
+                // The padding after the header, before its data.
+                do throws(BytesError) {
+                    try reader.skip(byteCount: position + padded - headerEnd)
+                } catch {
+                    throw .truncated("the header at offset \(position)")
+                }
+            }
+            let dataStart = padded > 0 ? position + padded : headerEnd
             let type = try header.vint()
             let blockFlags = try header.vint()
             var extraSize = 0
@@ -415,7 +481,7 @@ enum HeaderParser {
             do throws(BytesError) {
                 try reader.skip(byteCount: dataSize)
             } catch {
-                throw .truncated("the data at offset \(headerEnd)")
+                throw .truncated("the data at offset \(dataStart)")
             }
             let extra = (headerEnd - extraSize)..<headerEnd
 
@@ -426,13 +492,20 @@ enum HeaderParser {
                 sawMain = true
             case HeaderType.encryption:
                 guard !sawMain else { throw .invalidHeader("archive (an encryption header after the main header)") }
-                headers.headerEncryption = try HeaderEncryption(parameters: encryption(&header, isHeader: true))
+                let parameters = try encryption(&header, isHeader: true)
+                headers.headerEncryption = HeaderEncryption(parameters: parameters)
+                headers.encryptedFrom = dataStart + dataSize
                 // Everything after it is encrypted: nothing more can be read without the key.
-                return headers
+                guard let current = crypt else { return headers }
+                guard parameters.isKnown else { throw .unsupportedFeature("an unknown encryption of the headers") }
+                let keys = current.cache.rar5(password: current.password, parameters)
+                if !parameters.accepts(passwordCheck: keys.passwordCheck) { throw .passwordIncorrect("headers") }
+                crypt?.rar5 = keys.decryptor
+                crypt?.proven = parameters.passwordCheck != nil
             case HeaderType.file, HeaderType.service:
                 guard sawMain else { throw .invalidHeader("archive (a file header before the main header)") }
                 var file = try fileHeader(&header, base: base, in: bytes, extra: extra, isService: type == HeaderType.service, blockFlags: blockFlags)
-                file.data = headerEnd..<(headerEnd + dataSize)
+                file.data = dataStart..<(dataStart + dataSize)
                 file.volume = index
                 headers.note(file)
                 try visitor.visit(file)

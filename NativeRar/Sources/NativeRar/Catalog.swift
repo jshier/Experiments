@@ -59,7 +59,7 @@ public struct RarEntry: Sendable, Hashable {
     public let isEncrypted: Bool
     /// Whether the data continues the previous file's compression stream (a solid archive's files but the first).
     public let isSolid: Bool
-    /// The compression method: 0 stored, 1 (fastest) to 5 (best).
+    /// The compression method: 0 stored, 1 (fastest) to 5 (best) (a RAR 1.5–4.x method byte past 0x35: 7).
     public let method: Int
     /// The dictionary size the data needs (0 for directories and stored files' when the archive says so).
     public let dictionarySize: UInt64
@@ -69,6 +69,11 @@ public struct RarEntry: Sendable, Hashable {
     public let version: UInt64?
     /// The Unix owner record, when stored.
     public let owner: RarOwner?
+    /// A RAR 1.5–4.x (or 1.4) entry's unpack version (13 RAR 1.4's, 15, 20, 26, 29, 36), or `nil` for RAR5.
+    public let unpackVersion: Int?
+    /// The entry's RAR 1.5–4.x header didn't match its CRC16: unrar warns and extracts it anyway, its own checksum
+    /// deciding (as this reader does).
+    public let hasDamagedHeader: Bool
 
     /// The BLAKE2sp hash of the data, if recorded (32 bytes).
     public var blake2sp: InlineArray<32, UInt8>? { hash?.bytes }
@@ -109,11 +114,6 @@ struct Digest32: Sendable, Hashable {
             hasher.combine(bytes[index])
         }
     }
-
-    /// Whether `bytes` hash to this digest.
-    func isBLAKE2sp(of data: RawSpan) -> Bool {
-        BLAKE2sp.hash(data).span.bytes.bytesEqual(bytes.span.bytes)
-    }
 }
 
 /// An archive's entries, in order: each ``RarEntry`` is made when it's read (the archive keeps them compact).
@@ -138,14 +138,6 @@ struct Piece: Sendable {
     enum Check: Sendable {
         case crc(UInt32)
         case blake2sp(Digest32)
-
-        /// Whether `bytes` (the part's packed data) match it.
-        func matches(_ bytes: RawSpan) -> Bool {
-            switch self {
-            case let .crc(expected): CRC32.checksum(bytes) == expected
-            case let .blake2sp(expected): expected.isBLAKE2sp(of: bytes)
-            }
-        }
     }
 
     var volume: Int32
@@ -183,12 +175,20 @@ struct EntryRecord: Sendable {
     var hostOS: UInt8
 
     struct Flags: OptionSet, Sendable {
-        let rawValue: UInt8
+        let rawValue: UInt16
         static let hasSize = Flags(rawValue: 0x01)
         static let hasCRC = Flags(rawValue: 0x02)
         static let hasModification = Flags(rawValue: 0x04)
         static let directory = Flags(rawValue: 0x08)
         static let encrypted = Flags(rawValue: 0x10)
+        /// A RAR 1.5–4.x (or 1.4) entry: its compression field is ``Catalog/rar4Compression(method:windowBits:version:solid:)``'s.
+        static let rar4 = Flags(rawValue: 0x20)
+        /// Its checksum is RAR 1.4's 16-bit one (in `crc`).
+        static let rar14Checksum = Flags(rawValue: 0x40)
+        /// Its header's CRC16 didn't match (unrar warns and extracts it).
+        static let headerDamaged = Flags(rawValue: 0x80)
+        /// A RAR 4.x symbolic link whose target doesn't match its CRC-32.
+        static let linkChecksumMismatch = Flags(rawValue: 0x100)
     }
 }
 
@@ -217,6 +217,9 @@ struct EntryData {
     var isEncrypted: Bool
     /// A link or a copy: no data of its own.
     var isRedirection: Bool
+    /// A RAR 1.5–4.x entry's unpack version (what `RAR4Decoder`'s parameters take with ``dictionarySize`` and
+    /// ``solid``), or `nil` for RAR5.
+    var rar4Version: Int?
     /// Whether it has packed data to read (a file that isn't empty, a link, or a copy has none).
     var hasData: Bool { packedSize > 0 }
 }
@@ -235,6 +238,10 @@ struct Catalog: Sendable {
     /// The archive comment's header (a `CMT` service header), if there's one: its name, pieces, and hash are in the
     /// arrays above, but it isn't an entry.
     private(set) var comment: EntryRecord?
+    /// An old-style archive comment's text (RAR 1.4's, or RAR 1.5–2.x's in the main header), when stored; `packedOldComment`
+    /// says one is there but compressed.
+    private(set) var oldComment: [UInt8]?
+    private(set) var packedOldComment = false
     /// How many service headers this reader skips (`QO`, `RR`, `ACL`, `STM`, …).
     private(set) var skippedServices = 0
 
@@ -244,8 +251,9 @@ struct Catalog: Sendable {
 
     /// Joins the volumes' headers into entries (each volume's headers read again, given to the catalog as they're
     /// read): a file split across volumes is one entry, its parts in order.
-    init(_ volumes: [OpenedVolume]) throws(RarError) {
-        var builder = CatalogBuilder(volumes: volumes)
+    /// - Parameter keys: The password, for RAR 1.5–4.x's encrypted Unix links (their targets are their data).
+    init(_ volumes: [OpenedVolume], keys: HeaderKeys? = nil) throws(RarError) {
+        var builder = CatalogBuilder(volumes: volumes, keys: keys)
         var headers = 0, nameBytes = 0
         for volume in volumes {
             headers += volume.headers.fileCount
@@ -253,9 +261,24 @@ struct Catalog: Sendable {
         }
         builder.catalog.reserve(entries: headers, nameBytes: nameBytes, volumes: volumes.count)
         for (index, volume) in volumes.enumerated() {
-            _ = try HeaderParser.volume(volume.file.bytes, index: index, into: &builder)
+            if let shadow = volume.shadow, let keys = volume.keys {
+                _ = try HeaderParser.decrypted(volume.file, shadow: shadow, from: volume.headers.encryptedFrom, index: index, keys: keys, into: &builder)
+            } else {
+                _ = try HeaderParser.volume(volume.file.bytes, index: index, into: &builder)
+            }
         }
         try builder.finish()
+        if let old = volumes.first?.headers.oldComment {
+            if old.isStored {
+                // unrar's `MAXCMTSIZE`: a larger comment isn't read.
+                if !old.data.isEmpty, old.data.count <= 0x40000 {
+                    let file = volumes[0].file
+                    builder.catalog.oldComment = [UInt8](copying: file.bytes.extracting(old.data))
+                }
+            } else {
+                builder.catalog.packedOldComment = true
+            }
+        }
         self = builder.catalog
     }
 
@@ -265,17 +288,21 @@ struct Catalog: Sendable {
         names.reserveCapacity(nameBytes)
         // A packed checksum per part before a volume's end: at most one split header crosses each boundary.
         checks.reserveCapacity(max(volumes - 1, 0))
+        reserved = (entries, nameBytes, entries, max(volumes - 1, 0))
         hashesReservation = entries * 32
     }
 
     /// The hashes' room, taken on the first hash (an archive has a hash for every file or for none, mostly).
     private var hashesReservation = 0
+    /// What `reserve(entries:nameBytes:volumes:)` asked for: what ``footprint`` counts.
+    private var reserved = (records: 0, names: 0, pieces: 0, checks: 0)
 
     /// A catalog of one record of `other`'s (the comment's data, read as a file): the arrays shared.
     init(single record: EntryRecord, of other: Catalog) {
         self = other
         records = [record]
         comment = nil
+        reserved.records = 0
     }
 
     // MARK: Reading records
@@ -294,12 +321,12 @@ struct Catalog: Sendable {
         let hash = digest(record)
         return RarEntry(
             index: index, path: path(record), kind: record.kind, size: size(record), packedSize: UInt64(record.packedSize),
-            crc: hash == nil && record.flags.contains(.hasCRC) ? record.crc : nil, hash: hash,
+            crc: hash == nil && record.flags.contains(.hasCRC) && !record.flags.contains(.rar14Checksum) ? record.crc : nil, hash: hash,
             modificationTime: modificationTime(record), creationTime: rare?.creation, accessTime: rare?.access,
             attributes: record.attributes, host: host, isEncrypted: record.flags.contains(.encrypted),
             isSolid: record.compression & 0x40 != 0, method: Int((record.compression >> 7) & 7),
             dictionarySize: Self.dictionary(record).size, linkTarget: linkTarget(record), version: rare?.version,
-            owner: rare?.owner
+            owner: rare?.owner, unpackVersion: Self.rar4Version(record), hasDamagedHeader: record.flags.contains(.headerDamaged)
         )
     }
 
@@ -376,14 +403,35 @@ struct Catalog: Sendable {
             pieces: record.pieceStart..<(record.pieceStart + Int(record.pieceCount)), packedSize: record.packedSize,
             isStored: (record.compression >> 7) & 7 == 0, dictionarySize: Int(clamping: dictionary.size),
             extendedDistances: dictionary.extendedDistances, solid: record.compression & 0x40 != 0,
-            unsupported: dictionary.unsupported, isEncrypted: record.flags.contains(.encrypted), isRedirection: record.redirection != 0
+            unsupported: dictionary.unsupported, isEncrypted: record.flags.contains(.encrypted), isRedirection: record.redirection != 0,
+            rar4Version: Self.rar4Version(record)
         )
+    }
+
+    /// Whether `RAR4Decoder` decodes a RAR 1.5–4.x unpack version (its `reset(for:solid:decodedSize:maximumPPMdMemory:)` accepts it).
+    static func decodesRAR4(version: Int) -> Bool {
+        version == 15 || version == 20 || version == 26 || version == 29 || (36...40).contains(version)
+    }
+
+    /// A RAR 1.5–4.x (or 1.4) record's unpack version, or `nil` for RAR5's.
+    static func rar4Version(_ record: EntryRecord) -> Int? {
+        record.flags.contains(.rar4) ? Int((record.compression >> 16) & 0xFF) : nil
     }
 
     /// The dictionary a record's compression information gives (0 for a directory), and the compression when it can't
     /// be decoded (BytesCompression's `RAR5Parameters` reads it).
     static func dictionary(_ record: EntryRecord) -> (size: UInt64, extendedDistances: Bool, unsupported: RarCompression?) {
         let compression = UInt64(record.compression)
+        if record.flags.contains(.rar4) {
+            guard !record.flags.contains(.directory) else { return (0, false, nil) }
+            let size = UInt64(0x10000) << ((compression >> 10) & 7)
+            // Stored data (method 0) of any version is read; compressed data of the versions `RAR4Decoder` decodes (15,
+            // 20, 26, 29, and 36–40 as 29). RAR 1.3's (the 1.4 format's) isn't decoded.
+            let method = (compression >> 24) & 0xFF
+            let version = Int((compression >> 16) & 0xFF)
+            let decoded = method == 0 || Self.decodesRAR4(version: version)
+            return (size, false, decoded ? nil : RarCompression(information: compression, unpackVersion: version))
+        }
         if compression & 0x3F > 1 { return (0, false, RarCompression(information: compression)) }
         guard !record.flags.contains(.directory) else { return (0, false, nil) }
         do throws(BytesError) {
@@ -396,16 +444,23 @@ struct Catalog: Sendable {
         }
     }
 
-    /// The memory the catalog holds: its arrays' capacities (what opening an archive keeps per entry).
+    /// The memory the catalog asks for (what opening an archive keeps per entry): each array's reservation, or its
+    /// capacity where it outgrew one (then it grew by doubling: what this measures to catch). Not the capacities
+    /// themselves: Swift reads those from the allocator's block, which may round a large request up to its size class,
+    /// and which class it picks depends on what else the process allocates (howfar's 2.5 MB records came back as 4 MiB
+    /// blocks while other tests ran).
     var footprint: Int {
-        records.capacity * MemoryLayout<EntryRecord>.stride + names.capacity + pieces.capacity * MemoryLayout<Piece>.stride
-            + checks.capacity * MemoryLayout<Piece.Check>.stride + hashes.capacity + rare.capacity * MemoryLayout<RareFields>.stride
+        func asked<T>(_ array: [T], room: Int) -> Int {
+            (array.count <= room ? room : array.capacity) * MemoryLayout<T>.stride
+        }
+        return asked(records, room: reserved.records) + asked(names, room: reserved.names) + asked(pieces, room: reserved.pieces)
+            + asked(checks, room: reserved.checks) + asked(hashes, room: hashes.isEmpty ? 0 : hashesReservation) + asked(rare, room: 0)
     }
 
     // MARK: Adding entries
 
     /// Adds one entry made of `parts` (one header, or a split file's headers in volume order), its bytes in `volumes`.
-    fileprivate mutating func add(_ parts: [FileHeader], volumes: [OpenedVolume]) throws(RarError) {
+    fileprivate mutating func add(_ parts: [FileHeader], volumes: [OpenedVolume], keys: HeaderKeys?) throws(RarError) {
         let first = parts[0], last = parts[parts.count - 1]
         // What a skipped service header added is taken back.
         let marks = (names: names.count, pieces: pieces.count, checks: checks.count, hashes: hashes.count, rare: rare.count)
@@ -417,9 +472,9 @@ struct Catalog: Sendable {
             if index < parts.count - 1 {
                 if let blake = part.blake2sp {
                     check = Int32(checks.count)
-                    let file = volumes[part.volume].file
+                    let file = volumes[part.volume].headerBytes
                     checks.append(.blake2sp(Digest32(copying: file.bytes.extracting(blake))))
-                } else if let crc = part.crc {
+                } else if let crc = part.crc, part.rar4.map({ $0.version >= 20 && !$0.rar14Checksum && crc != .max }) ?? true {
                     check = Int32(checks.count)
                     checks.append(.crc(crc))
                 }
@@ -430,15 +485,24 @@ struct Catalog: Sendable {
         // The name and the compression from the first part; the checksum and metadata from the last (unrar reads the
         // last header it merged).
         let name = names.count
-        let firstFile = volumes[first.volume].file, lastFile = volumes[last.volume].file
-        Self.appendPath(firstFile.bytes.extracting(first.name), windows: first.hostOS == 0, into: &names)
+        let firstFile = volumes[first.volume].headerBytes, lastFile = volumes[last.volume].headerBytes
+        if let fields = first.rar4 {
+            Self.appendRAR4Path(firstFile.bytes.extracting(first.name), unicode: fields.unicodeName, into: &names)
+        } else {
+            Self.appendPath(firstFile.bytes.extracting(first.name), windows: first.hostOS == 0, into: &names)
+        }
         if let version = last.version { names.append(contentsOf: ";\(version)".utf8) }
         let nameCount = names.count - name
         var redirectionType: UInt8 = 0
+        var linkMismatch = false
         if let redirection = first.redirection {
             // Never 0 (the header reader drops a record of type 0).
             redirectionType = UInt8(clamping: redirection.type)
-            Self.appendTarget(firstFile.bytes.extracting(redirection.target), kind: redirection.kind, into: &names)
+            if first.isRAR4 {
+                linkMismatch = Self.appendRAR4Target(first, parts: parts, volumes: volumes, keys: keys, into: &names)
+            } else {
+                Self.appendTarget(firstFile.bytes.extracting(redirection.target), kind: redirection.kind, into: &names)
+            }
         }
         let kind: RarEntry.Kind = switch first.redirection?.kind {
         case .unixSymbolicLink?, .windowsSymbolicLink?, .junction?: .symbolicLink
@@ -453,9 +517,12 @@ struct Catalog: Sendable {
             if hashes.capacity == 0 { hashes.reserveCapacity(hashesReservation) }
             hashes.append(copying: lastFile.bytes.extracting(range))
         }
+        // The data's IV and key from the first part; whether its checksum (the last part's) is MAC'd from the last.
+        var encryption = first.encryption
+        if parts.count > 1, let lastEncryption = last.encryption { encryption?.macsChecksums = lastEncryption.macsChecksums }
         var rareIndex: Int32 = -1
         let fields = RareFields(
-            creation: last.times.creation, access: last.times.access, version: last.version, owner: last.owner, encryption: first.encryption
+            creation: last.times.creation, access: last.times.access, version: last.version, owner: last.owner, encryption: encryption
         )
         if fields.creation != nil || fields.access != nil || fields.version != nil || fields.owner != nil || fields.encryption != nil {
             guard rare.count < Int(Int32.max) else { throw .invalidHeader("archive (too many entries)") }
@@ -477,6 +544,12 @@ struct Catalog: Sendable {
         if last.times.modification != nil { flags.insert(.hasModification) }
         if first.isDirectory { flags.insert(.directory) }
         if first.encryption != nil { flags.insert(.encrypted) }
+        if let fields = first.rar4 {
+            flags.insert(.rar4)
+            if fields.rar14Checksum { flags.insert(.rar14Checksum) }
+            if parts.contains(where: { $0.rar4?.headerDamaged == true }) { flags.insert(.headerDamaged) }
+            if linkMismatch { flags.insert(.linkChecksumMismatch) }
+        }
         let record = EntryRecord(
             name: name, size: size, packedSize: packedSize, attributes: last.attributes,
             modificationSeconds: last.times.modification?.seconds ?? 0, pieceStart: pieceStart, nameCount: UInt32(nameCount),
@@ -532,6 +605,42 @@ struct Catalog: Sendable {
         }
     }
 
+    /// A RAR 4.x Unix symbolic link's target, appended: the first packed bytes of its data (stored; unrar's
+    /// `ExtractUnixLink30` reads `PackSize` bytes, at most `MAXPATHSIZE`), up to a NUL. Returns whether its CRC-32 (over
+    /// those bytes up to the NUL, as unrar's `strlen`) doesn't match the header's. An encrypted target is decrypted with
+    /// `keys`' password first (unrar's `UnpRead` decrypts it: whole blocks for AES and RAR 2.0's cipher); without one,
+    /// or split, or oversized, it's left empty (unrar can't make the link either; extraction skips an empty target as
+    /// unsafe).
+    static func appendRAR4Target(
+        _ header: FileHeader, parts: [FileHeader], volumes: [OpenedVolume], keys: HeaderKeys?, into names: inout [UInt8]
+    ) -> Bool {
+        guard parts.count == 1, header.data.count <= HeaderParser.maximumNameSize else { return false }
+        let file = volumes[header.volume].file
+        let data = file.bytes.extracting(header.data)
+        guard let parameters = header.encryption else { return appendTarget(data, crc: header.crc, into: &names) }
+        guard let keys, let password = keys.password, let fields = header.rar4 else { return false }
+        var decryption = FileDecryption.rar4(
+            version: Int(fields.version), rar14: fields.rar14Checksum, parameters: parameters, password: password, cache: keys.cache
+        )
+        let whole = data.byteCount / decryption.cipher.blockSize * decryption.cipher.blockSize
+        var bytes = (0..<whole).map { data.load(fromByteOffset: $0, as: UInt8.self) }
+        do {
+            var span = bytes.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            decryption.cipher.decrypt(&raw)
+        }
+        return appendTarget(bytes.span.bytes, crc: header.crc, into: &names)
+    }
+
+    /// A link target's bytes up to a NUL, appended; whether their CRC-32 doesn't match `crc`.
+    private static func appendTarget(_ data: RawSpan, crc: UInt32?, into names: inout [UInt8]) -> Bool {
+        let end = data.firstByteOffset { $0.matching(0) } ?? data.byteCount
+        let target = data.extracting(0..<end)
+        append(target, into: &names)
+        guard let expected = crc else { return false }
+        return CRC32.checksum(target) != expected
+    }
+
     /// `bytes` up to a NUL and then their valid UTF-8 prefix (what Swift's decoder accepts: an overlong form, a
     /// surrogate, or a code point past U+10FFFF ends them, as unrar's `UtfToWide` stops), appended.
     private static func append(_ bytes: RawSpan, into names: inout [UInt8]) {
@@ -550,8 +659,11 @@ private struct CatalogBuilder: HeaderVisitor {
     /// One header, as `add` takes it.
     private var single: [FileHeader] = []
 
-    init(volumes: [OpenedVolume]) {
+    let keys: HeaderKeys?
+
+    init(volumes: [OpenedVolume], keys: HeaderKeys?) {
         self.volumes = volumes
+        self.keys = keys
     }
 
     mutating func visit(_ header: FileHeader) throws(RarError) {
@@ -563,7 +675,7 @@ private struct CatalogBuilder: HeaderVisitor {
         if header.splitBefore {
             // Continues the file the previous volume left open (`VolumeSet.check` made sure of it for volumes after
             // the first; a split-before header anywhere else is damage).
-            let previous = open.last.map { volumes[$0.volume].file }, current = volumes[header.volume].file
+            let previous = open.last.map { volumes[$0.volume].headerBytes }, current = volumes[header.volume].headerBytes
             guard let last = open.last, last.splitAfter, last.isService == header.isService, last.volume != header.volume,
                   let previous, previous.bytes.extracting(last.name).bytesEqual(current.bytes.extracting(header.name))
             else {
@@ -579,7 +691,7 @@ private struct CatalogBuilder: HeaderVisitor {
             open.append(header)
         }
         if !header.splitAfter {
-            try catalog.add(open, volumes: volumes)
+            try catalog.add(open, volumes: volumes, keys: keys)
             open.removeAll(keepingCapacity: true)
         }
     }
@@ -587,7 +699,7 @@ private struct CatalogBuilder: HeaderVisitor {
     private mutating func add(_ header: FileHeader) throws(RarError) {
         single.removeAll(keepingCapacity: true)
         single.append(header)
-        try catalog.add(single, volumes: volumes)
+        try catalog.add(single, volumes: volumes, keys: keys)
     }
 
     /// A file split after the last volume: its next part isn't there.

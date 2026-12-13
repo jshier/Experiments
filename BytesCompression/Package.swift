@@ -21,11 +21,10 @@ let commonSettings: [SwiftSetting] = [
 ]
 let strictSettings: [SwiftSetting] = commonSettings + [.strictMemorySafety()]
 
-// The `Portable` trait defines `BYTES_PORTABLE` for the C headers, here and (through the trait of the same name) in
-// Bytes. Swift modules compile the headers' `static inline` functions themselves, including ones inlined from `Bytes`
-// into the module using it, so each Swift target needs the define too (SwiftPM doesn't pass a C target's defines to
-// its users, and has no Swift setting for a Clang define but `unsafeFlags`).
-let portableCSettings: [CSetting] = [.define("BYTES_PORTABLE", .when(traits: ["Portable"]))]
+// The `Portable` trait defines `BYTES_PORTABLE` for Bytes' C headers (through the trait of the same name). Swift
+// modules compile the headers' `static inline` functions themselves, including ones inlined from `Bytes` into the
+// module using it, so each Swift target needs the define too (SwiftPM doesn't pass a C target's defines to its users,
+// and has no Swift setting for a Clang define but `unsafeFlags`).
 let portableSwiftSettings: [SwiftSetting] = [.unsafeFlags(["-Xcc", "-DBYTES_PORTABLE"], .when(traits: ["Portable"]))]
 
 let package = Package(
@@ -41,7 +40,7 @@ let package = Package(
     ],
     // Bytes' traits, each passed on to Bytes, so the three builds are Bytes' three (see `bench`):
     // - default: the C modules' NEON and CRC instructions (what Apple silicon gets);
-    // - `--traits Portable`: the C modules' portable fallbacks (what other CPUs get), on Apple silicon;
+    // - `--traits Portable`: the C modules empty, Swift's portable paths (what other CPUs get), on Apple silicon;
     // - `--disable-default-traits`: no C modules, Swift only.
     traits: [
         .trait(
@@ -50,7 +49,7 @@ let package = Package(
         ),
         .trait(
             name: "HardwareCRC",
-            description: "CRC-64 and bzip2's CRC with ARM's carry-less multiply (the CBytesCompression C module), and Bytes' trait of the name."
+            description: "CRC-64 and bzip2's CRC with ARM's carry-less multiply (Bytes' `CarrylessFold`), and Bytes' trait of the name."
         ),
         .trait(
             name: "HardwareCrypto",
@@ -58,7 +57,7 @@ let package = Package(
         ),
         .trait(
             name: "Portable",
-            description: "Build the C modules as for a CPU without NEON (here and in Bytes): their portable fallbacks, to measure them here.",
+            description: "Build as for a CPU without NEON (here and in Bytes): the C modules empty, Swift's portable paths, to measure them here.",
             enabledTraits: ["NEONShuffle", "HardwareCRC", "HardwareCrypto"]
         ),
         .default(enabledTraits: ["NEONShuffle", "HardwareCRC", "HardwareCrypto"]),
@@ -76,16 +75,12 @@ let package = Package(
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
     ],
     targets: [
-        // Carry-less multiply wrappers for CRC-64's and bzip2's folding (copied from Bytes' CBytesCRC, which keeps
-        // its own for CRC-32 and Adler-32); empty on CPUs without them.
-        .target(name: "CBytesCompression", cSettings: portableCSettings),
         // DEFLATE (raw, zlib, gzip) and Brotli, compressing and decompressing; the other formats decoding (and
         // Zstandard, LZFSE, LZVN, LZBITMAP encoding).
         .target(
             name: "BytesCompression",
             dependencies: [
                 .product(name: "Bytes", package: "Bytes"),
-                .target(name: "CBytesCompression", condition: .when(traits: ["HardwareCRC"])),
             ],
             // `import Builtin`, for value-range hints and vector reductions the standard library doesn't expose.
             swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("BuiltinModule")]
@@ -125,11 +120,18 @@ let package = Package(
             path: "Tests/RAR5TestArchives",
             swiftSettings: commonSettings
         ),
+        // Classic StuffIt archives' forks, for StuffIt's codecs' tests and benchmarks (NativeStuffIt has the archive layer).
+        .target(
+            name: "StuffItTestArchives",
+            dependencies: [.product(name: "Bytes", package: "Bytes")],
+            path: "Tests/StuffItTestArchives",
+            swiftSettings: commonSettings
+        ),
         .testTarget(
             name: "BytesCompressionTests",
             dependencies: [
                 "BytesCompression", "BytesCompressionAsync", "CLibDeflate", "CBrotli", "CZstd", "CLZMA", "CBZip2",
-                "BytesReferenceCodecs", "RAR5TestArchives",
+                "BytesReferenceCodecs", "RAR5TestArchives", "StuffItTestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 // Pipelines of codecs and TLS records (PipelineTests).
@@ -154,6 +156,7 @@ let package = Package(
                 "CBZip2",
                 "BytesReferenceCodecs",
                 "RAR5TestArchives",
+                "StuffItTestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),

@@ -454,10 +454,13 @@ extension Planner {
                 do throws(DiskError) {
                     if !entry.extendedAttributes.isEmpty {
                         // Unsafe: `path` as a `PathRef`, to `applyExtendedAttributes`. Safe: as above; read while it runs.
-                        try unsafe EntryAttributes.applyExtendedAttributes(
+                        // A fork among them for a file whose source wrote its own is passed over, counted as a duplicate:
+                        // the two would overwrite each other's bytes in place.
+                        let skippedFork = try unsafe EntryAttributes.applyExtendedAttributes(
                             descriptor, arena.span(entry.extendedAttributes), path: PathRef(cString: path),
-                            skippingQuarantine: destination.options.quarantine != nil
+                            skippingQuarantine: destination.options.quarantine != nil, skippingResourceFork: entry.forked, destination: destination
                         )
+                        if skippedFork { context.counters.duplicateResourceForks.add(1, ordering: .relaxed) }
                     }
                     if !entry.accessControlList.isEmpty {
                         // Unsafe: `path` as a `PathRef`, to `applyAccessControlList`. Safe: as above; read while it runs.
@@ -759,7 +762,7 @@ extension Planner {
         if fix.quarantineOnly { return }
         if let attachments {
             if !attachments.extendedAttributes.isEmpty {
-                try EntryAttributes.applyExtendedAttributes(descriptor, arena.span(attachments.extendedAttributes), path: name, skippingQuarantine: quarantine != nil)
+                try EntryAttributes.applyExtendedAttributes(descriptor, arena.span(attachments.extendedAttributes), path: name, skippingQuarantine: quarantine != nil, destination: destination)
             }
             if !attachments.accessControlList.isEmpty {
                 try EntryAttributes.applyAccessControlList(descriptor, arena.span(attachments.accessControlList), path: name)

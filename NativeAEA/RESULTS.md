@@ -7,6 +7,52 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-12 plain XAR (`XARArchive`; baseline `xar`; M3 Ultra 24P+8E, macOS 27.2.1, Xcode 27.3, a lightly loaded machine)
+
+`XARArchive` reads plain `.xar` files (`.pkg` is recognized and refused by NativeArchives). Opening one maps the file,
+inflates the TOC, checks the TOC's checksum, and scans the XML into a flat catalog: one arena of names and digests, and
+32-bit offsets. Extraction plans every member and hands each file to a writer, which decodes its data and checks its
+checksums. The benchmarks use bsdtar's `--format xar` (gzip) of the StreamArchive trees, so XAR can be read beside
+tar and cpio:
+
+| Row | Instructions | Mallocs | Wall | CPU | Peak resident |
+|---|---:|---:|---:|---:|---:|
+| XARArchive-open-1000files | 35 M | 38 | 1.68 ms | | |
+| XARArchive-open-4000files | 137 M | 42 | 6.72 ms | | |
+| XARArchive-extract-1000files | 1.02 G | 693 | 22 ms | 112 ms | 23 MB |
+| XARArchive-extract-4000files | 4.09 G | 699 | 87 ms | 452 ms | 39 MB |
+| StreamArchive-tar-1000files (`round-after`) | 0.97 G | 547 | 20 ms | 96 ms | 20 MB |
+| StreamArchive-tar-4000files (`round-after`) | 3.84 G | 558 | 75 ms | 372 ms | 38 MB |
+
+- **Opening is allocation-free per member.** It first ran 2,060/8,064 mallocs, because each member's times went through a
+  `String`. Now times are parsed from the TOC's bytes (`xar-initial` → `xar-spantime`). That cut mallocs 98–99.5% and
+  instructions 5–7%; what remains is the catalog's arrays growing. Gates: `mallocCountTotal` p90 ±6 on all four rows.
+- **Extraction allocates per writer, not per member**, like tar (693 vs 547, flat from 1,000 to 4,000 files). It
+  costs ~6% more instructions than tar: each member has its own zlib stream and two SHA-1s.
+
+Against the system tools (`Tools/compare-runs`, 3 rounds). The fixture is 1,161 files, 223 MB: this repository's
+Swift, Markdown and JSON sources, plus the Silesia corpus. It was packed by Apple's `xar -cf` (gzip, 73.6 MB) and
+bsdtar's `--format xar --options xar:compression=xz` (54.8 MB). Each tool extracted into a fresh folder.
+`unwrap -d` is NativeArchives' CLI (release):
+
+| Command | Wall min | CPU | Instructions | Cycles | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| `unwrap -d`, Apple's gzip | 0.140 s | 0.550 s | 3.64 G | 2.01 G | 39.2 MiB |
+| `xar -xf` (1.8dev), Apple's gzip | 0.600 s | 0.580 s | 6.45 G | 2.30 G | 66.3 MiB |
+| `bsdtar -xpf` (3.5.3), Apple's gzip | 0.560 s | 0.540 s | 5.60 G | 2.15 G | 3.8 MiB |
+| `unwrap -d`, bsdtar's xz | 0.440 s | 1.770 s | 17.7 G | 6.50 G | 151.0 MiB |
+| `bsdtar -xpf`, bsdtar's xz | 2.230 s | 2.200 s | 16.7 G | 8.66 G | 11.9 MiB |
+
+- With gzip, unwrap takes 4× less wall time than either tool, and 35–44% fewer instructions in total, since all its
+  CPU time is decoding and hashing.
+- With xz, it is 5× faster in wall time for 6% more instructions: one xz decoder per writer, a window each.
+- Its xz peak (151 MiB) is those writers' windows. bsdtar decodes one member at a time.
+
+Review (`Writeups/XAR-Lzip-Brotli-Plan-2026-12-12.md`, "Step 4's review") checks are in `XARForgeryTests`:
+- `failuresAreBounded`: a 26 KB TOC no longer lists 180 MB of failures.
+- `hardLinks`: duplicate ids, links to a symbolic link, links out of order in folders.
+- `tableOfContents`: a TOC size past deflate's ratio.
+
 ## 2026-12-11 malloc round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
 The two sections below plus Disk's allocation-free lane jobs, BytesCompression's stream sources and one-reader slices,

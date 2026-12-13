@@ -48,7 +48,8 @@
 #   --body        print each loop's instructions, block by block in address order, with the gaps between pieces
 #                 marked and the header flagged
 #   --require OPS comma-separated mnemonics that must all appear in an innermost loop (`ld3.16b,st4.16b`);
-#                 a mnemonic without its suffix matches every form (`zip` matches `zip1.16b`, `tbl` `tbl.16b`)
+#                 a mnemonic without its suffix matches every form (`zip` matches `zip1.16b`, `tbl` `tbl.16b`);
+#                 a verdict is an op too: `vector128` (a q-register `ldr` prints as `ldr`), `vector64`, `scalar`
 #   --forbid OPS  mnemonics that must not (`mov.b,ins,umov,bl`: `bl` doesn't match `tbl` or `blr`)
 #   With --require/--forbid, exits 1 unless every matching function has an innermost loop that passes.
 #

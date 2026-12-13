@@ -17,6 +17,9 @@ struct HostileTests {
         "libarchive-test/test_read_format_rar5_multiple_files_solid.rar", "libarchive-test/test_read_format_rar5_symlink.rar",
         "rarfile/rar5-dups.rar", "libarchive-test/test_read_format_rar5_hardlink.rar", "libarchive-test/test_read_format_rar5_blake2.rar",
         "unrar-rs/comment.rar", "libarchive-test/test_read_format_rar5_stored.rar",
+        // RAR 1.5–4.x and 1.4: stored, compressed, solid, Unicode names, an old comment, a Unix owner.
+        "rarfile/rar3-solid.rar", "rarfile/unicode2.rar", "rarfile/rar15-comment.rar", "rarfile/rar2-unix-owner.rar",
+        "sevenzipjbinding/simple/rar/simple1.dat.0.rar", "junrar/test/resources/com/github/junrar/rar14-solid.rar",
     ]
 
     /// The original's files' data, by path.
@@ -70,11 +73,15 @@ struct HostileTests {
 
     /// `bytes` with byte `index` flipped by `random`'s next value; a byte in a header gets the header's CRC made right
     /// again, so the header itself is what's read.
-    static func flipped(_ bytes: [UInt8], at index: Int, headers: [(start: Int, end: Int)], random: inout SplitMix64) -> (bytes: [UInt8], inHeader: Bool) {
+    static func flipped(
+        _ bytes: [UInt8], at index: Int, headers: [(start: Int, end: Int)], rar4: Bool, random: inout SplitMix64
+    ) -> (bytes: [UInt8], inHeader: Bool) {
         var damaged = bytes
         damaged[index] ^= UInt8(truncatingIfNeeded: random.next() | 1)
-        let header = headers.first { $0.start + 4 <= index && index < $0.end }
-        if let header { RarBuilder.fixCRC(&damaged, header: header.start) }
+        let header = headers.first { $0.start + (rar4 ? 2 : 4) <= index && index < $0.end }
+        if let header {
+            if rar4 { RAR4Builder.fixCRC(&damaged, header: header.start) } else { RarBuilder.fixCRC(&damaged, header: header.start) }
+        }
         return (damaged, header != nil)
     }
 
@@ -84,11 +91,13 @@ struct HostileTests {
         let bytes = try [UInt8](Data(contentsOf: Samples.root.appending(path: name)))
         let original = try contents(of: RarArchive(path: Samples.path(name)))
         var random = SplitMix64(seed: seed)
-        let headers = RarBuilder.headers(of: bytes)
-        #expect(headers.count >= 3, "\(name): its headers")
+        // RAR 1.5–4.x's blocks have their own CRC16s; RAR 1.4's headers have no checksum (every flip is read).
+        let rar4 = bytes.starts(with: RAR4Builder.signature), rar14 = bytes.starts(with: [0x52, 0x45, 0x7E, 0x5E])
+        let headers = rar4 ? RAR4Builder.headers(of: bytes) : RarBuilder.headers(of: bytes)
+        if !rar14 { #expect(headers.count >= 3, "\(name): its headers") }
         var headerFlips = 0, opened = 0
         for index in 0..<bytes.count {
-            let (damaged, inHeader) = flipped(bytes, at: index, headers: headers, random: &random)
+            let (damaged, inHeader) = flipped(bytes, at: index, headers: headers, rar4: rar4, random: &random)
             let didOpen = try await check(damaged, in: directory, original: original, extract: index % 8 == 0, label: "byte \(index), seed \(seed)")
             if inHeader {
                 headerFlips += 1
@@ -96,7 +105,7 @@ struct HostileTests {
             }
         }
         // Many such headers still parse (a name, a time, a size changed), and are read on.
-        #expect(headerFlips > 0 && opened * 4 >= headerFlips, "\(name): \(opened) of \(headerFlips) opened")
+        if !rar14 { #expect(headerFlips > 0 && opened * 4 >= headerFlips, "\(name): \(opened) of \(headerFlips) opened") }
     }
 
     @Test(arguments: ["rarfile/rar5-solid.rar", "libarchive-test/test_read_format_rar5_hardlink.rar"])
@@ -122,7 +131,7 @@ struct HostileTests {
         for _ in 0..<36 {
             _ = random.next()
         }
-        let damaged = Self.flipped(bytes, at: 36, headers: RarBuilder.headers(of: bytes), random: &random).bytes
+        let damaged = Self.flipped(bytes, at: 36, headers: RarBuilder.headers(of: bytes), rar4: false, random: &random).bytes
         let directory = try TemporaryDirectory(prefix: "NativeRarHostile")
         defer { directory.remove() }
         let url = directory.path("shrunk.rar")
@@ -146,9 +155,10 @@ struct HostileTests {
         }
     }
 
-    /// RAR 1.5–4.x archives are recognized and refused, by version.
-    @Test func olderVersions() {
-        #expect(throws: RarError.unsupportedVersion(.rar15)) { _ = try RarArchive(path: Samples.path("rarfile/rar3-solid.rar")) }
+    /// RAR 1.5–4.x archives open (their versions' descriptions stay for errors).
+    @Test func olderVersions() throws {
+        let archive = try RarArchive(path: Samples.path("rarfile/rar3-solid.rar"))
+        archive.close()
         #expect(RarError.unsupportedVersion(.rar15).description == "Unsupported archive format: RAR 1.5–4.x.")
     }
 
@@ -185,7 +195,7 @@ struct HostileTests {
         }
     }
 
-    /// Hand-made input: not RAR, the signature alone, a RAR5 signature with a nonzero 8th byte, a future version.
+    /// Hand-made input: not RAR, the signature alone, a RAR5 signature with a nonzero 8th byte, RAR 1.5–4.x's and 1.4's without headers, a future version.
     @Test func handMade() throws {
         let directory = try TemporaryDirectory(prefix: "NativeRarHostile")
         defer { directory.remove() }
@@ -195,17 +205,18 @@ struct HostileTests {
             ([], .notARarArchive),
             (signature, .truncated("the main header")),
             ([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x01], .notARarArchive),
+            // RAR 1.5–4.x's signature alone; RAR 1.4's with a main header of size 0.
+            ([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00, 0x00], .truncated("the main header")),
+            ([0x52, 0x45, 0x7E, 0x5E, 0, 0, 0, 0], .invalidHeader("main header (its size)")),
         ]
         for (bytes, error) in cases {
             let url = directory.path("hand.rar")
             try Data(bytes).write(to: url)
             #expect(throws: error) { _ = try RarArchive(path: FilePath(url.path(percentEncoded: false))) }
         }
-        // Older and newer formats, by their signatures: refused by version.
+        // Newer formats, by their signatures: refused by version.
         let versions: [([UInt8], RarFormatVersion)] = [
             ([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x02, 0x00], .future(2)),
-            ([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00, 0x00], .rar15),
-            ([0x52, 0x45, 0x7E, 0x5E, 0, 0, 0, 0], .rar14),
         ]
         for (bytes, version) in versions {
             let url = directory.path("version.rar")

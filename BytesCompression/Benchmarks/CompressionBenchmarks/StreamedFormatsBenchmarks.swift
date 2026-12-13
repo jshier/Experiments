@@ -12,7 +12,8 @@ import Foundation
 // comparison. Chunks are counted, not copied (the consumer's copy is the walker's cost, not the decoder's).
 //
 // Inputs: Silesia files; `.Z` from macOS's `compress` (16-bit codes), LZ4 frames from Homebrew's `lz4` (its default 4
-// MiB independent blocks, and `-B4 -BD`), Apple's frames from Compression's buffer API; cached in the corpus directory.
+// MiB independent blocks, and `-B4 -BD`), Apple's frames from Compression's buffer API, lzip members around liblzma's
+// raw LZMA (and that LZMA alone, for the member's cost); cached in the corpus directory.
 
 /// One format's stream of a sample, and a `ChunkedDecompressor` and `Decompressor` kept between iterations.
 final class StreamedFormatFixture {
@@ -100,6 +101,18 @@ enum StreamedFormatFixtures {
         }
     }
 
+    /// An lzip member of `data`: liblzma's raw LZMA at preset 6 (lc 3, lp 0, pb 2, 8 MiB, an end marker; the same stream
+    /// as `.lzma`'s) between lzip's header and trailer.
+    static func lzip(_ data: [UInt8], key: String) -> [UInt8] {
+        let lzma = Fixtures.cached("\(key).lzma1-5.8-6") { lzma1Encode(data) }
+        var member = Array("LZIP".utf8) + [1, 0x17] + lzma
+        let fields = [UInt64(CRC32.checksum(data.span.bytes)), UInt64(data.count), UInt64(member.count + 20)]
+        for (field, count) in zip(fields, [4, 8, 8]) {
+            member += (0..<count).map { UInt8(truncatingIfNeeded: field >> (8 * $0)) }
+        }
+        return member
+    }
+
     /// The streams benchmarked: a name and a format each.
     enum Kind: String, CaseIterable {
         case lzw = "LZW -b16"
@@ -107,6 +120,8 @@ enum StreamedFormatFixtures {
         case lz4FrameDependent = "LZ4 frame -B4 -BD"
         case lzfse = "LZFSE frames"
         case appleLZ4 = "Apple LZ4 frames"
+        case lzip = "lzip -6"
+        case lzma = "LZMA raw -6"
 
         var format: DecompressionFormat {
             switch self {
@@ -114,6 +129,9 @@ enum StreamedFormatFixtures {
             case .lz4Frame, .lz4FrameDependent: .lz4Frame
             case .lzfse: .lzfse
             case .appleLZ4: .lz4(framed: true)
+            case .lzip: .lzip
+            // lzip's data without its header and trailer: what the member's framing and CRC-32 cost.
+            case .lzma: .lzma(try! LZMAProperties(byte: 0x5D, dictionarySize: 1 << 23), endsWithMarker: true)
             }
         }
 
@@ -125,6 +143,8 @@ enum StreamedFormatFixtures {
             case .lz4FrameDependent: StreamedFormatFixtures.lz4Frame(data, ["-B4", "-BD"], key: key)
             case .lzfse: Fixtures.cached("\(key).apple-lzfse") { LZFixtures.appleEncode(data, COMPRESSION_LZFSE) }
             case .appleLZ4: Fixtures.cached("\(key).apple-lz4") { LZFixtures.appleEncode(data, COMPRESSION_LZ4) }
+            case .lzip: StreamedFormatFixtures.lzip(data, key: key)
+            case .lzma: Fixtures.cached("\(key).lzma1-5.8-6") { lzma1Encode(data) }
             }
         }
     }

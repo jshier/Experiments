@@ -188,6 +188,22 @@ import Testing
         #expect(throws: BytesError.invalidValue) { _ = try [UInt8](hexadecimal: "abc") }
     }
 
+    /// Appending: after what's there, every length; a bad digit or an odd count appends nothing.
+    @Test func appendsAfterWhatsThere() throws {
+        var random = SplitMix64(seed: 17)
+        var array: [UInt8] = [0x01, 0x02]
+        var expected = array
+        for count in 0...40 {
+            let bytes = random.bytes(count)
+            try array.append(hexadecimal: Array(String(hexadecimal: bytes.span.bytes).utf8).span.bytes)
+            expected += bytes
+            #expect(array == expected)
+        }
+        #expect(throws: BytesError.invalidValue) { try array.append(hexadecimal: Array("0011zz".utf8).span.bytes) }
+        #expect(throws: BytesError.invalidValue) { try array.append(hexadecimal: Array("001".utf8).span.bytes) }
+        #expect(array == expected)
+    }
+
     @Test func writerChecksCapacityAndAlignment() throws {
         var storage = [UInt8](repeating: 0, count: 5)
         var span = storage.mutableSpan

@@ -22,6 +22,20 @@ public extension [UInt8] {
         }
     }
 
+    /// Appends the bytes that hexadecimal `text` spells: the appending counterpart of the `RawSpan` form of `init(hexadecimal:)`
+    /// (XAR's checksums, decoded into one arena with no array per digest).
+    ///
+    /// - Parameter text: The digits, with nothing between them.
+    /// - Throws: ``BytesError/invalidValue`` if `text` has an odd number of bytes or one that isn't a hex digit;
+    ///   nothing is appended then.
+    @inlinable
+    mutating func append(hexadecimal text: RawSpan) throws(BytesError) {
+        guard text.byteCount & 1 == 0 else { throw .invalidValue }
+        try append(byteCapacity: text.byteCount &>> 1) { writer throws(BytesError) in
+            try writer._write(hexadecimalDigits: text)
+        }
+    }
+
     /// The bytes that hexadecimal `text` spells: see the `RawSpan` form.
     ///
     /// ```swift

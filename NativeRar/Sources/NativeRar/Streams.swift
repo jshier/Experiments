@@ -38,6 +38,13 @@ final class StreamTable: Sendable {
     let chunkCount: Int
     /// The decoder memory decoding the stream takes (its share of the workers' `AsyncOrderedByteBudget`).
     let window: Int
+    /// The PPMd model `window` includes (its first block's, peeked), the decoder's limit for the stream; and whether
+    /// RAR 1.5–4.x's decoder decodes it (the only one with PPMd).
+    let ppmdModel: Int
+    let rar4: Bool
+    /// Whether a PPMd model past the share defers the rest of the stream to a second pass (``deferStream(from:)``):
+    /// a first pass's RAR 1.5–4.x streams. A second pass's decode with the largest model, so they never defer.
+    let deferrable: Bool
     let pool: AsyncSegmentBufferPool
     private let probe: ExtractionProbe?
     private let state: Mutex<State>
@@ -68,6 +75,10 @@ final class StreamTable: Sendable {
         /// The stream's failure from a file on.
         var failedFromFile = Int.max
         var streamFailure = RarError.cancelled
+        /// The stream was deferred from this file on (`Int.max`: it wasn't): those files are written in a second pass.
+        var deferredFromFile = Int.max
+        /// The second pass's wait for every file to be released (``waitUntilReleased()``).
+        var releasedWaiter: Continuation<Void, Never>?
         /// Files whose data ended before their size: how much there is.
         var produced: [Int: Int] = [:]
         /// Files the decoder took past their size: what it produced past it, for their checksums.
@@ -83,8 +94,14 @@ final class StreamTable: Sendable {
         case failed(RarError)
     }
 
-    init(segment: Int, files: [Int], sizes: [Int], chunkSize: Int, window: Int, pool: AsyncSegmentBufferPool, probe: ExtractionProbe? = nil) {
+    init(
+        segment: Int, files: [Int], sizes: [Int], chunkSize: Int, window: Int, ppmdModel: Int, rar4: Bool, deferrable: Bool,
+        pool: AsyncSegmentBufferPool, probe: ExtractionProbe? = nil
+    ) {
         self.probe = probe
+        self.ppmdModel = ppmdModel
+        self.rar4 = rar4
+        self.deferrable = deferrable
         self.segment = segment
         self.files = files
         self.chunkSize = chunkSize
@@ -203,6 +220,37 @@ final class StreamTable: Sendable {
         }
     }
 
+    /// The stream needs a larger PPMd model than it could take at file `file`: it and every later file are written in a
+    /// second pass (their writers throw Disk's `deferred`, and Disk parks them). Called before the current chunk is
+    /// published (the files before `file` are written from it), and followed by `fail(from:)` past it.
+    func deferStream(from file: Int) {
+        state.withLock { state in
+            if file < state.deferredFromFile { state.deferredFromFile = file }
+        }
+    }
+
+    /// The file the stream was deferred from, or `nil`.
+    var deferredFrom: Int? {
+        state.withLock { $0.deferredFromFile == .max ? nil : $0.deferredFromFile }
+    }
+
+    /// Whether file `file` is deferred to the second pass.
+    func isDeferred(_ file: Int) -> Bool {
+        state.withLock { file >= $0.deferredFromFile }
+    }
+
+    /// Waits until every file is released (``releaseAll(file:)``): written, deferred and parked, skipped, failed, or
+    /// dropped. One waiter (the second pass's planner). Every file is released once planning has ended and the stream's
+    /// worker is done: its chunks are published or failed, and Disk's writers take every queued job (skipping them
+    /// once the extraction stops), so this ends, cancelled or not.
+    func waitUntilReleased() async {
+        await BytesAsync.wait(in: state) { state, continuation -> Void? in
+            if state.liveFiles == 0 { return () }
+            state.releasedWaiter = continuation.take()
+            return nil
+        }
+    }
+
     /// File `file`'s data ended after `produced` bytes, before its size: its writer stops there. Called before the
     /// chunk where it ends is published.
     func fileEnded(_ file: Int, produced: Int) {
@@ -260,10 +308,10 @@ final class StreamTable: Sendable {
         state.withLock { $0.overruns.removeValue(forKey: file) } ?? Overrun()
     }
 
-    /// The stream's failure from a file at or before `file`, or `nil`.
-    func failure(of file: Int) -> RarError? {
+    /// The stream's failure from a file at or before `file`, and that file (its place in the stream), or `nil`.
+    func failure(of file: Int) -> (error: RarError, file: Int)? {
         state.withLock { state in
-            file >= state.failedFromFile ? state.streamFailure : nil
+            file >= state.failedFromFile ? (state.streamFailure, state.failedFromFile) : nil
         }
     }
 
@@ -288,16 +336,19 @@ final class StreamTable: Sendable {
     func releaseAll(file: Int) {
         let start = fileStarts[file], end = fileStarts[file + 1]
         let last = start < end ? chunk(containing: end - 1) : -1
+        var released: Continuation<Void, Never>?
         let freed: Freed = state.withLock { state in
             let first = state.nextRelease[file]
             guard first != .max else { return Freed() }
             state.nextRelease[file] = .max
             state.liveFiles -= 1
+            if state.liveFiles == 0 { released = state.releasedWaiter.take() }
             return first <= last ? Self.drop(&state, file: file, chunks: first...last) : Freed()
         }
         for slot in 0..<freed.count {
             pool.release(freed.buffers[slot], segment: segment)
         }
+        released?.resume()
     }
 
     /// The buffers one release frees, inline (at most a table's live chunks, ``maximumLiveChunks``).
@@ -343,12 +394,14 @@ final class StreamTable: Sendable {
 /// What an extraction or verification did inside, for tests: bytes decoded, the most decoder memory granted at once,
 /// and the stream tables' memory.
 package final class ExtractionProbe: Sendable {
-    private let state = Mutex((decoded: 0, largestHeld: 0, tables: 0, lookups: 0, lookupSteps: 0))
+    private let state = Mutex((decoded: 0, replayed: 0, largestHeld: 0, tables: 0, lookups: 0, lookupSteps: 0))
 
     package init() {}
 
     /// Bytes the decoders produced (a file's bytes past its size, and drained files', included).
     package var decodedBytes: Int { state.withLock { $0.decoded } }
+    /// Bytes decoded again to where a stream was, after it took a larger PPMd model (not in ``decodedBytes``).
+    package var replayedBytes: Int { state.withLock { $0.replayed } }
     /// The most decoder memory granted at once by one of the run's budgets: the stream workers'
     /// (``RarExtractionOptions/decoderMemory``, in stream order) or the writers' own for files of unknown size.
     package var largestDecoderMemory: Int { state.withLock { $0.largestHeld } }
@@ -359,6 +412,10 @@ package final class ExtractionProbe: Sendable {
 
     func decoded(_ count: Int) {
         state.withLock { $0.decoded += count }
+    }
+
+    func replayed(_ count: Int) {
+        state.withLock { $0.replayed += count }
     }
 
     /// A budget's most held (its `largestHeld`), noted once its run ends: the probe keeps the largest.

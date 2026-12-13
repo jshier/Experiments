@@ -5,16 +5,16 @@ import BytesCompressionAsync
 public import Disk
 public import System
 
-/// A single compressed file (`.gz`, `.bz2`, `.xz`, `.zst`, `.lzma`, `.Z`, `.lz4`, `.lzfse`): one stream, decoded in order by BytesCompression's
-/// streaming decoders (`StreamBlockSource`) and written as one file by Disk's writers, in pieces as they're decoded
-/// (`Planner.beginStreamedFile`: the size is known only at the end), plain. Archive Utility's single-file formats;
-/// what NativeArchives expands and `unwrap` extracts.
+/// A single compressed file (`.gz`, `.bz2`, `.xz`, `.zst`, `.lzma`, `.Z`, `.lz4`, `.lzfse`, `.br`, `.lz`): one stream,
+/// decoded in order by BytesCompression's streaming decoders (`StreamBlockSource`) and written as one file by Disk's
+/// writers, in pieces as they're decoded (`Planner.beginStreamedFile`: the size is known only at the end), plain.
+/// Archive Utility's single-file formats; what NativeArchives expands and `unwrap` extracts.
 ///
-/// gzip members, Zstandard frames, xz streams, and bzip2 streams that follow one another are one file, as `gunzip`,
-/// `zstd -d`, `xz -d`, and `bzip2 -d` decode them.
+/// gzip members, Zstandard frames, xz streams, bzip2 streams, and lzip members that follow one another are one file, as
+/// `gunzip`, `zstd -d`, `xz -d`, `bzip2 -d`, and `xz --format=lzip -d` decode them.
 public final class CompressedFile: Sendable {
     public let path: FilePath
-    /// The stream's format: from its first bytes, or `.lzma`'s header for a file named `.lzma` (it has no magic).
+    /// The stream's format: from its first bytes, or by its name: `.br` (Brotli), or `.lzma`'s header (neither has a magic).
     public let format: DecompressionFormat
     /// The compressed file's size.
     public let size: Int
@@ -47,17 +47,21 @@ public final class CompressedFile: Sendable {
         size = file.count
     }
 
-    /// The formats that stream, by their first bytes; LZMA (`.lzma`, LZMA_Alone) by the file's extension and its
-    /// 13-byte header: the properties byte, the dictionary size, and the decoded size (all ones: unknown, the stream
-    /// ending with its marker).
+    /// The formats that stream, by their first bytes; then by the file's extension, Brotli (`.br`, which has no magic)
+    /// and LZMA (`.lzma`, and `.tlz` without lzip's magic: LZMA_Alone) by its 13-byte header: the properties byte, the
+    /// dictionary size, and the decoded size (all ones: unknown, the stream ending with its marker).
     static func format(of head: [UInt8], pathExtension: String?) throws(AEAError) -> (DecompressionFormat, start: Int) {
         if let detected = DecompressionFormat(detecting: head.span.bytes) {
             switch detected {
-            case .deflate(.gzip), .bzip2, .xz, .zstd, .lzw, .lz4Frame, .lzfse, .lz4(framed: true): return (detected, 0)
+            case .deflate(.gzip), .bzip2, .xz, .zstd, .lzw, .lz4Frame, .lzfse, .lz4(framed: true), .lzip: return (detected, 0)
             default: throw .invalidHeader("a compressed file in a format decoded only whole (LZBITMAP, LZRAVEN, raw LZ4)")
             }
         }
-        guard pathExtension?.lowercased() == "lzma" else { throw .invalidHeader("not a compressed file") }
+        let ext = pathExtension?.lowercased()
+        // Brotli has no magic: a `.br` file is taken as one, and fails as damaged if it isn't.
+        if ext == "br" { return (.brotli, 0) }
+        // `.tlz` is lzip's tar (its magic, above) or lzma-utils' (LZMA_Alone, which has none).
+        guard ext == "lzma" || ext == "tlz" else { throw .invalidHeader("not a compressed file") }
         let header: LZMAAloneHeader
         do throws(BytesError) {
             var reader = AlignedBytesReader(head.span.bytes)

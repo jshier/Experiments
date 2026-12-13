@@ -22,6 +22,7 @@ import Testing
         case .lzraven: .lzraven
         case .lz4Frame: .lz4Frame
         case .lzw: .lzw
+        case .lzip: .lzip
         default: nil
         }
     }

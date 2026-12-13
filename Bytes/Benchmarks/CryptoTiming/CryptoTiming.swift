@@ -2,9 +2,6 @@ import ArgumentParser
 import Bytes
 import BytesCrypto
 import Darwin
-#if HardwareCrypto && arch(arm64) && !Portable
-import CBytesCrypto
-#endif
 
 // Runs one of BytesCrypto's secret-handling operations many times with a chosen secret and prints what the loop
 // retired (`count NAME VALUE` lines, from `proc_pid_rusage`): `Tools/ct-check` runs it once per secret and compares.
@@ -111,11 +108,11 @@ struct CryptoTiming: ParsableCommand {
         var sink: UInt8 = 0
         let operation = operation
         #if HardwareCrypto && arch(arm64) && !Portable
-        let previous: UInt64? = dit ? bytes_dit_set() : nil
+        let previous: UInt64? = dit ? DataIndependentTiming.setRegister() : nil
         defer {
-            if let previous { bytes_dit_restore(previous) }
+            if let previous { DataIndependentTiming.restoreRegister(previous) }
         }
-        if dit { precondition(bytes_dit_current() == 1, "PSTATE.DIT didn't set") }
+        if dit { precondition(DataIndependentTiming.isSet, "PSTATE.DIT didn't set") }
         #else
         if dit { throw ValidationError("--dit needs the HardwareCrypto trait on ARM64") }
         #endif

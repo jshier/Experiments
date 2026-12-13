@@ -78,6 +78,8 @@ public struct RAR5Decoder: ~Copyable {
     static var maximumMatch: Int { 0x1004 }
     /// The smallest window unrar allocates (`MinAllocSize`), which distances past the dictionary may still reach.
     static var minimumWindow: Int { 0x40000 }
+    /// The bytes a block (or a file's first, what's left of the file) needs for its main table to get literal pairs.
+    static var pairsMinimum: Int { 64 << 10 }
     /// The most data decoded before it's written out: unrar's `UNPACK_MAX_WRITE`.
     static var maximumWrite: Int { 0x40_0000 }
     /// The longest filter block: unrar's `MAX_FILTER_BLOCK_SIZE`.
@@ -139,6 +141,9 @@ public struct RAR5Decoder: ~Copyable {
     var distances: (Int, Int, Int, Int) = (Int.max, Int.max, Int.max, Int.max)
     var lastLength = 0
     var tablesRead = false
+    /// Where the last tables were read (the window position), or -1 before a file's first: whether the main table gets
+    /// literal pairs.
+    var tablePosition = -1
     /// Every align code is 4 bits long: each is its symbol, read as plain bits (7-Zip's `_useAlignBits`, inverted).
     var alignFlat = false
 
@@ -280,6 +285,7 @@ public struct RAR5Decoder: ~Copyable {
         pendingCount = 0
         fileWritten = 0
         fileSize = unpackedSize
+        tablePosition = -1
         stagingData = 0
         bits = BitRegister<MostSignificantFirst>()
         blockStart = 0
@@ -622,11 +628,18 @@ public struct RAR5Decoder: ~Copyable {
             }
         }
         guard bits.bitPosition &>> 3 <= stagingData else { throw .insufficientData }
+        // Literal pairs cost a pass over the main lookup: worth it for long blocks only (as RAR4Decoder judges them).
+        var run = position &- tablePosition
+        if run < 0 { run &+= windowSize }
+        let pairs = tablePosition < 0
+            ? fileSize.map { $0 &- fileWritten >= Self.pairsMinimum } ?? true
+            : run >= Self.pairsMinimum
+        tablePosition = position
         let main = mainTable, distance = distanceTable, align = alignTable, length = lengthTable
         lengths.span.withUnsafeBufferPointer { buffer in
             let base = buffer.baseAddress!
             // Unsafe: the four tables' lengths, consecutive in `buffer`. Safe: all `total` of them are there.
-            unsafe main.build(lengths: base, pairs: true, entry: Self.mainEntry)
+            unsafe main.build(lengths: base, pairs: pairs, entry: Self.mainEntry)
             unsafe distance.build(lengths: base + Self.mainSymbols, entry: Self.distanceEntry)
             unsafe align.build(lengths: base + Self.mainSymbols + distanceCount, entry: Self.plainEntry)
             unsafe length.build(lengths: base + Self.mainSymbols + distanceCount + Self.alignSymbols, entry: Self.lengthEntry)
@@ -710,125 +723,162 @@ public struct RAR5Decoder: ~Copyable {
         if room <= 0 { room &+= windowSize }
         // Stops where the write border is a match away (unrar's check before each symbol), or the window's end is.
         let limit = min(position &+ room &- Self.maximumMatch, windowSize &- Self.maximumMatch)
+        // Each symbol ends with the next symbol's entry looked up, then a refill: the refill's load, `rev`, and shift
+        // stay off the chain from one lookup to the next. An unchecked refill leaves all 64 bits the stream's, and a
+        // symbol consumes at most 47 after the last (a match's main code, length bits, and distance code with extra
+        // bits below 4; or after the distance's refill, 32 bits and the align code), so at least 17 are the stream's
+        // even where `bitCount` says fewer: the lookup reads `bits` directly. Unsafe: 8 bytes of staged input, before
+        // the loop's check. Safe: `decodeSymbols` calls this only with `nextByte` before `readBorder`, so the 8 bytes
+        // are staged data.
+        unsafe bits.refill(from: staging)
+        // Unsafe: a lookup entry. Safe: an 11-bit index into the main lookup's 2,048 entries.
+        var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
         // The read border by the reader's next load, which is ahead of its bit position (one compare, not three).
         symbols: while position < limit && bits.nextByte < border {
-            unsafe bits.refill(from: staging)
-            var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
             // A literal first, by its kind's bits alone (0: a main table's plain symbols are its literals, never long).
             if entry.raw & 0xE0 == 0 {
                 bits.consume(bitCount: entry.bitCount)
                 // Unsafe: a byte into the window. Safe: `position` < `limit`.
                 unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
                 position &+= 1
+                // Unsafe: a lookup entry and 8 bytes of staged input. Safe: an index of the lookup's width; the reader
+                // is a symbol's input past where the loop's check found it before the read border.
+                entry = unsafe RAREntry(raw: mainLookup[Int(bits.bits &>> UInt64(64 &- Self.mainBits))])
+                unsafe bits.refill(from: staging)
                 continue
             }
-            if entry.kindBits == RAREntry.Kind.long.rawValue {
-                entry = main.decodeLong(bits.bits)
-            } else if entry.kindBits == RAREntry.Kind.pair.rawValue && position &+ 1 == limit {
-                // A pair whose second literal is where the loop stops: unrar decodes a literal a symbol, so its border
-                // check falls between them (the write-out then ends a byte earlier). The first alone.
-                entry = RAREntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
-            }
-            bits.consume(bitCount: entry.bitCount)
-            if entry.kindBits == RAREntry.Kind.symbol.rawValue {
-                // A literal with a long code. Unsafe: a byte into the window. Safe: `position` < `limit`.
-                unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
-                position &+= 1
-                continue
-            }
-            if entry.kindBits == RAREntry.Kind.pair.rawValue {
-                // Unsafe: two bytes into the window. Safe: `position` < `limit`, a match's length from its end.
+            pair: if entry.kindBits == RAREntry.Kind.pair.rawValue {
+                guard position &+ 1 != limit else {
+                    // A pair whose second literal is where the loop stops: unrar decodes a literal a symbol, so its
+                    // border check falls between them (the write-out then ends a byte earlier). The first alone.
+                    entry = RAREntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
+                    break pair
+                }
+                bits.consume(bitCount: entry.bitCount)
+                // Unsafe: two bytes into the window. Safe: `position` + 1 < `limit`.
                 unsafe window.storeBytes(
                     of: UInt16(truncatingIfNeeded: entry.payload).littleEndian, toByteOffset: position, as: UInt16.self
                 )
                 position &+= 2
+                // Unsafe: as the literal's.
+                entry = unsafe RAREntry(raw: mainLookup[Int(bits.bits &>> UInt64(64 &- Self.mainBits))])
+                unsafe bits.refill(from: staging)
                 continue
             }
-            let matchLength: Int
-            let matchDistance: Int
-            switch entry.kindBits {
-            case RAREntry.Kind.length.rawValue:
-                // After the refill and the main code, 41 bits: the length's extra bits (9 at most) and the distance
-                // slot's code (15) without another.
-                var lengthValue = entry.payload &+ Int(bits.read(bitCount: entry.extra))
-                var slotEntry = unsafe RAREntry(raw: distanceLookup[Int(bits.peek(bitCount: Self.distanceBits))])
-                if slotEntry.kindBits == RAREntry.Kind.long.rawValue {
-                    slotEntry = distance.decodeLong(bits.bits)
+            // Every other symbol ends at the bottom (a filter refills first, as it reads an unbounded header).
+            symbol: do {
+                if entry.kindBits == RAREntry.Kind.long.rawValue {
+                    entry = main.decodeLong(bits.bits)
                 }
-                bits.consume(bitCount: slotEntry.bitCount)
-                // The slot's base, and the bonus its distances give the length (`distanceEntry`).
-                let extraBits = slotEntry.extra
-                var distanceValue = 1 &+ (slotEntry.payload & 3) &<< extraBits
-                lengthValue &+= slotEntry.payload &>> 2
-                if extraBits < 4 {
-                    // 17 bits are left: enough for 3.
-                    distanceValue &+= Int(bits.read(bitCount: extraBits))
-                } else {
-                    unsafe bits.refill(from: staging)
-                    if extraBits > 36 {
-                        // Distances past 2^36 (algorithm 1's largest windows): two reads, then the align code.
-                        let high = extraBits &- 4
-                        let top = Int(bits.read(bitCount: high &- 32))
-                        unsafe bits.refill(from: staging)
-                        distanceValue &+= (top &<< 32 | Int(bits.read(bitCount: 32))) &<< 4
-                        distanceValue &+= unsafe Self.alignSymbol(&bits, lookup: alignLookup, table: align)
-                    } else if alignFlat {
-                        // Every align code is 4 bits: the code is the symbol, read with the bits above it (36 at most,
-                        // of the 56 the refill leaves).
+                bits.consume(bitCount: entry.bitCount)
+                if entry.kindBits == RAREntry.Kind.symbol.rawValue {
+                    // A literal with a long code. Unsafe: a byte into the window. Safe: `position` < `limit`.
+                    unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
+                    position &+= 1
+                    break symbol
+                }
+                let matchLength: Int
+                let matchDistance: Int
+                switch entry.kindBits {
+                case RAREntry.Kind.length.rawValue:
+                    // After the refill and the main code, 41 bits: the length's extra bits (9 at most) and the distance
+                    // slot's code (15) without another.
+                    var lengthValue = entry.payload &+ Int(bits.read(bitCount: entry.extra))
+                    var slotEntry = unsafe RAREntry(raw: distanceLookup[Int(bits.peek(bitCount: Self.distanceBits))])
+                    if slotEntry.kindBits == RAREntry.Kind.long.rawValue {
+                        slotEntry = distance.decodeLong(bits.bits)
+                    }
+                    bits.consume(bitCount: slotEntry.bitCount)
+                    // The slot's base, and the bonus its distances give the length (`distanceEntry`).
+                    let extraBits = slotEntry.extra
+                    var distanceValue = 1 &+ (slotEntry.payload & 3) &<< extraBits
+                    lengthValue &+= slotEntry.payload &>> 2
+                    if extraBits < 4 {
+                        // 17 bits are left: enough for 3.
                         distanceValue &+= Int(bits.read(bitCount: extraBits))
                     } else {
-                        // At most 32 bits, leaving 24 for the align code.
-                        distanceValue &+= Int(bits.read(bitCount: extraBits &- 4)) &<< 4
-                        distanceValue &+= unsafe Self.alignSymbol(&bits, lookup: alignLookup, table: align)
+                        unsafe bits.refill(from: staging)
+                        if extraBits > 36 {
+                            // Distances past 2^36 (algorithm 1's largest windows): two reads, then the align code.
+                            let high = extraBits &- 4
+                            let top = Int(bits.read(bitCount: high &- 32))
+                            unsafe bits.refill(from: staging)
+                            distanceValue &+= (top &<< 32 | Int(bits.read(bitCount: 32))) &<< 4
+                            distanceValue &+= unsafe Self.alignSymbol(&bits, lookup: alignLookup, table: align)
+                        } else if alignFlat {
+                            // Every align code is 4 bits: the code is the symbol, read with the bits above it (36 at most,
+                            // of the 56 the refill leaves).
+                            distanceValue &+= Int(bits.read(bitCount: extraBits))
+                        } else {
+                            // At most 32 bits, leaving 24 for the align code.
+                            distanceValue &+= Int(bits.read(bitCount: extraBits &- 4)) &<< 4
+                            distanceValue &+= unsafe Self.alignSymbol(&bits, lookup: alignLookup, table: align)
+                        }
                     }
+                    distances.3 = distances.2
+                    distances.2 = distances.1
+                    distances.1 = d0
+                    matchLength = lengthValue
+                    matchDistance = distanceValue
+                case RAREntry.Kind.repeatDistance.rawValue:
+                    switch entry.payload {
+                    case 0: matchDistance = d0
+                    case 1: matchDistance = distances.1; distances.1 = d0
+                    case 2: matchDistance = distances.2; distances.2 = distances.1; distances.1 = d0
+                    default: matchDistance = distances.3; distances.3 = distances.2; distances.2 = distances.1; distances.1 = d0
+                    }
+                    // 41 bits are left after the main code: the length code (15) and its extra bits (9).
+                    var lengthEntry = unsafe RAREntry(raw: lengthLookup[Int(bits.peek(bitCount: Self.lengthBits))])
+                    if lengthEntry.kindBits == RAREntry.Kind.long.rawValue {
+                        lengthEntry = length.decodeLong(bits.bits)
+                    }
+                    bits.consume(bitCount: lengthEntry.bitCount)
+                    matchLength = lengthEntry.payload &+ Int(bits.read(bitCount: lengthEntry.extra))
+                case RAREntry.Kind.repeatLast.rawValue:
+                    guard lastLength != 0 else { break symbol }
+                    matchLength = lastLength
+                    matchDistance = d0
+                case RAREntry.Kind.filter.rawValue:
+                    unsafe bits.refill(from: staging)
+                    bits = readFilter(bits, at: position)
+                    // A full queue: `decode` writes out before the next symbol. A reader at the read border leaves too:
+                    // the refill below is the loop's check's, as a header can be longer than a symbol.
+                    if heldFilter != nil || bits.nextByte >= border { break symbols }
+                    // Refilled, then the next entry. Unsafe: 8 bytes of staged input and a lookup entry. Safe: the reader
+                    // is before the read border; an index of the lookup's width.
+                    unsafe bits.refill(from: staging)
+                    entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
+                    continue
+                default:
+                    throw .invalidValue
                 }
-                distances.3 = distances.2
-                distances.2 = distances.1
-                distances.1 = d0
-                matchLength = lengthValue
-                matchDistance = distanceValue
-            case RAREntry.Kind.repeatDistance.rawValue:
-                switch entry.payload {
-                case 0: matchDistance = d0
-                case 1: matchDistance = distances.1; distances.1 = d0
-                case 2: matchDistance = distances.2; distances.2 = distances.1; distances.1 = d0
-                default: matchDistance = distances.3; distances.3 = distances.2; distances.2 = distances.1; distances.1 = d0
+                d0 = matchDistance
+                lastLength = matchLength
+                if matchDistance <= position {
+                    // Unsafe: 16-byte moves within the window. Safe: the match ends before the window's end (`limit`),
+                    // and the overrun and the history after the match are within the slack.
+                    let saved = unsafe Self.history(window, after: position &+ matchLength, windowDone)
+                    unsafe LZCopy.match(window + position, offset: matchDistance, count: matchLength)
+                    unsafe Self.restore(saved, window, after: position &+ matchLength, windowDone)
+                    position &+= matchLength
+                } else {
+                    position = unsafe Self.copyFar(
+                        window, at: position, length: matchLength, distance: matchDistance, windowSize: windowSize,
+                        windowDone: windowDone
+                    )
                 }
-                // 41 bits are left after the main code: the length code (15) and its extra bits (9).
-                var lengthEntry = unsafe RAREntry(raw: lengthLookup[Int(bits.peek(bitCount: Self.lengthBits))])
-                if lengthEntry.kindBits == RAREntry.Kind.long.rawValue {
-                    lengthEntry = length.decodeLong(bits.bits)
-                }
-                bits.consume(bitCount: lengthEntry.bitCount)
-                matchLength = lengthEntry.payload &+ Int(bits.read(bitCount: lengthEntry.extra))
-            case RAREntry.Kind.repeatLast.rawValue:
-                guard lastLength != 0 else { continue }
-                matchLength = lastLength
-                matchDistance = d0
-            case RAREntry.Kind.filter.rawValue:
-                unsafe bits.refill(from: staging)
-                bits = readFilter(bits, at: position)
-                // A full queue: `decode` writes out before the next symbol.
-                if heldFilter != nil { break symbols }
-                continue
-            default:
-                throw .invalidValue
             }
-            d0 = matchDistance
-            lastLength = matchLength
-            if matchDistance <= position {
-                // Unsafe: 16-byte moves within the window. Safe: the match ends before the window's end (`limit`),
-                // and the overrun and the history after the match are within the slack.
-                let saved = unsafe Self.history(window, after: position &+ matchLength, windowDone)
-                unsafe LZCopy.match(window + position, offset: matchDistance, count: matchLength)
-                unsafe Self.restore(saved, window, after: position &+ matchLength, windowDone)
-                position &+= matchLength
-            } else {
-                position = unsafe Self.copyFar(
-                    window, at: position, length: matchLength, distance: matchDistance, windowSize: windowSize,
-                    windowDone: windowDone
-                )
-            }
+            // Unsafe: a lookup entry and 8 bytes of staged input. Safe: an index of the lookup's width (at least 17 of
+            // the bits read are the stream's, above); the reader is a symbol's input past where the loop's check found
+            // it before the read border (`symbolInput` before the data's end).
+            entry = unsafe RAREntry(raw: mainLookup[Int(bits.bits &>> UInt64(64 &- Self.mainBits))])
+            // Unsafe: a fresh read of staged bytes, debug only. Safe: as `streamBits` says.
+            assert(
+                unsafe Self.streamBits(staging, at: bits.bitPosition, count: Self.mainBits)
+                    == bits.bits &>> UInt64(64 &- Self.mainBits),
+                "the lookahead past bitCount isn't the stream's"
+            )
+            unsafe bits.refill(from: staging)
         }
     }
 
@@ -984,13 +1034,23 @@ public struct RAR5Decoder: ~Copyable {
         }
     }
 
+    /// The `count` bits (1 through 57) at bit `position` of `staging`, read afresh: debug builds check a lookahead
+    /// past `bitCount` against them. (Shared with `RAR4Decoder`.)
+    @unsafe
+    static func streamBits(_ staging: UnsafeRawPointer, at position: Int, count: Int) -> UInt64 {
+        // Unsafe: an 8-byte load. Safe: `position` is the reader's bit position, behind its next load, whose 8 bytes
+        // are within the staging area and its slack.
+        let word = UInt64(bigEndian: unsafe staging.loadUnaligned(fromByteOffset: position &>> 3, as: UInt64.self))
+        return (word &<< UInt64(position & 7)) &>> UInt64(64 &- count)
+    }
+
     /// Copies a match (unrar's `CopyString`): distances before the stream's start, or past the window, give zeros.
     ///
     /// Static, taking values: as a method it took a copy of the decoder (264 bytes, a `memcpy` a match).
     ///
-    /// - Returns: The position after the match.
+    /// - Returns: The position after the match. (Shared with `RAR4Decoder`, whose window works the same way.)
     @unsafe @inline(__always)
-    private static func copy(
+    static func copy(
         _ window: UnsafeMutableRawPointer, at position: Int, length: Int, distance: Int, windowSize: Int,
         safeWindow: Int, windowDone: Bool
     ) -> Int {
@@ -1026,14 +1086,14 @@ public struct RAR5Decoder: ~Copyable {
     ///
     /// - Precondition: 16 bytes are readable at `end` (the window's slack).
     @unsafe @inline(__always)
-    private static func history(_ window: UnsafeMutableRawPointer, after end: Int, _ windowDone: Bool) -> SIMD16<UInt8> {
+    static func history(_ window: UnsafeMutableRawPointer, after end: Int, _ windowDone: Bool) -> SIMD16<UInt8> {
         // Unsafe: a 16-byte load. Safe: the caller's precondition.
         windowDone ? unsafe window.loadUnaligned(fromByteOffset: end, as: SIMD16<UInt8>.self) : SIMD16()
     }
 
     /// Puts back what `history` saved.
     @unsafe @inline(__always)
-    private static func restore(_ saved: SIMD16<UInt8>, _ window: UnsafeMutableRawPointer, after end: Int, _ windowDone: Bool) {
+    static func restore(_ saved: SIMD16<UInt8>, _ window: UnsafeMutableRawPointer, after end: Int, _ windowDone: Bool) {
         // Unsafe: a 16-byte store. Safe: as `history`'s load.
         if windowDone { unsafe window.storeBytes(of: saved, toByteOffset: end, as: SIMD16<UInt8>.self) }
     }
@@ -1060,13 +1120,16 @@ public struct RAR5Decoder: ~Copyable {
     /// Zeros for a match before the stream's start, wrapping around the window.
     @unsafe @inline(never)
     private static func zeroFill(_ window: UnsafeMutableRawPointer, at position: Int, length: Int, windowSize: Int) -> Int {
+        // Two clears (`memset`, vector stores), the second after the window wraps: a match is shorter than the window.
+        // (No benchmark row reaches it: only distances before the window's first byte do.)
         var position = position, left = length
         while left > 0 {
-            // Unsafe: zeros into the window. Safe: `position` is kept below `windowSize`.
-            unsafe window.storeBytes(of: 0, toByteOffset: position, as: UInt8.self)
-            position &+= 1
+            let run = min(left, windowSize &- position)
+            // Unsafe: zeros into the window. Safe: `run` bytes from `position` end at `windowSize` at most.
+            unsafe (window + position).initializeMemory(as: UInt8.self, repeating: 0, count: run)
+            position &+= run
             if position == windowSize { position = 0 }
-            left &-= 1
+            left &-= run
         }
         return position
     }

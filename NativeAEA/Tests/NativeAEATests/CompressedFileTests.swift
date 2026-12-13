@@ -14,7 +14,7 @@ import Testing
 @Suite(.diskLifetimes) struct CompressedFileTests {
     /// How a fixture is compressed.
     enum Kind: String, CaseIterable, CustomTestStringConvertible {
-        case gzip, gzipMembers, bzip2, xz, zstd, lzma, compress, lz4Frame, appleLZ4, lzfse
+        case gzip, gzipMembers, bzip2, xz, zstd, lzma, compress, lz4Frame, appleLZ4, lzfse, brotli, lzip, lzmaTLZ
 
         var testDescription: String { rawValue }
         var fileExtension: String {
@@ -27,6 +27,9 @@ import Testing
             case .compress: "Z"
             case .lz4Frame, .appleLZ4: "lz4"
             case .lzfse: "lzfse"
+            case .brotli: "br"
+            case .lzip: "lz"
+            case .lzmaTLZ: "tlz"
             }
         }
     }
@@ -54,6 +57,9 @@ import Testing
                 produced = span.byteCount
             }
             try Data(output[..<produced]).write(to: packed)
+        case .brotli:
+            var compressor = try Compressor(for: .brotli())
+            try Data(compressor.compressAll(bytes.span.bytes)).write(to: packed)
         case .gzipMembers:
             // Two members, as `cat a.gz b.gz` makes: one file of both halves.
             var compressor = try Compressor(for: .deflate(.gzip))
@@ -71,6 +77,21 @@ import Testing
         case .lzma:
             try Data(bytes).write(to: plain)
             _ = try ExternalTool.run(brewXZ, ["--format=lzma", "-k", "-f", plain.path])
+        case .lzmaTLZ:
+            // lzma-utils' `.tlz`: LZMA_Alone, no magic.
+            try Data(bytes).write(to: plain)
+            _ = try ExternalTool.run(brewXZ, ["--format=lzma", "-k", "-f", plain.path])
+            try FileManager.default.moveItem(at: directory.appending(path: "\(name).lzma"), to: packed)
+        case .lzip:
+            // Two members (bsdtar's, one per half), as `cat a.lz b.lz` makes.
+            let half = bytes.count / 2
+            var both: [UInt8] = []
+            for part in [Array(bytes[..<half]), Array(bytes[half...])] {
+                try Data(part).write(to: plain)
+                _ = try ExternalTool.run("/usr/bin/bsdtar", ["--format", "raw", "--lzip", "-cf", packed.path, name], in: directory)
+                try both += Data(contentsOf: packed)
+            }
+            try Data(both).write(to: packed)
         case .compress:
             // `compress` writes nothing for empty input (and refuses to shrink nothing: `-f`).
             try Data(bytes).write(to: plain)
@@ -87,7 +108,7 @@ import Testing
     }
 
     static let kinds = Kind.allCases.filter {
-        ($0 != .lzma || FileManager.default.isExecutableFile(atPath: brewXZ)) && ($0 != .lz4Frame || FileManager.default.isExecutableFile(atPath: brewLZ4))
+        ($0 != .lzma && $0 != .lzmaTLZ || FileManager.default.isExecutableFile(atPath: brewXZ)) && ($0 != .lz4Frame || FileManager.default.isExecutableFile(atPath: brewLZ4))
     }
 
     /// Every format at sizes around the piece size (1 MiB): empty, small (one block, one job), exactly one piece,
@@ -125,7 +146,7 @@ import Testing
 
     /// A stream whose middle is damaged, or that's cut short, fails, and leaves no file (Disk removes a file it didn't
     /// finish). Not `.Z`: LZW has no checksum and no end (its stream ends wherever its input does, as `uncompress`
-    /// reads it). Apple's frames have no checksum: only cut ones are caught (their end marker is missing).
+    /// reads it). Apple's frames have no checksum: only cut ones are caught (their end marker is missing). Nor has Brotli.
     @Test(arguments: kinds.filter { $0 != .gzipMembers && $0 != .compress })
     func damagedAndCutStreamsFail(_ kind: Kind) async throws {
         let directory = try TemporaryDirectory(prefix: "CompressedFileTests")
@@ -134,7 +155,7 @@ import Testing
         let bytes = SampleBytes.mixed(3 << 20, seed: 3)
         let path = try Self.compressed(bytes, kind, name: "sample", in: directory.url)
         let packed = try [UInt8](Data(contentsOf: URL(filePath: path.string)))
-        let hasChecksum = kind != .appleLZ4 && kind != .lzfse
+        let hasChecksum = kind != .appleLZ4 && kind != .lzfse && kind != .brotli
         let cases = [("damaged", Self.flipped(packed, at: packed.count * 3 / 4)), ("cut", Array(packed[..<(packed.count * 3 / 4)]))]
         for (label, broken) in cases where hasChecksum || label == "cut" {
             try Data(broken).write(to: URL(filePath: path.string))
@@ -155,6 +176,41 @@ import Testing
             await #expect(throws: AEAError.self, "\(label)") { _ = try await file.extract(into: out, name: "sample.txt") }
             #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path("out-\(label)").path).isEmpty, "\(label)")
         }
+    }
+
+    /// Bytes after the stream: damage after Brotli and LZMA_Alone, as `brotli -d` ("corrupt input") and `xz
+    /// --format=lzma -d` ("Compressed data is corrupt") say; ignored after bzip2 and lzip (bytes that don't start another
+    /// stream or member), as `bzip2 -d` and `xz --format=lzip -d` ignore them. Short (staged with the stream) and long
+    /// (past the first read).
+    @Test(arguments: kinds.filter { [.brotli, .lzma, .bzip2, .lzip].contains($0) }, [8, 300_000])
+    func trailingBytes(_ kind: Kind, _ count: Int) async throws {
+        let directory = try TemporaryDirectory(prefix: "CompressedFileTests")
+        defer { directory.remove() }
+        let bytes = SampleBytes.text(1_000, seed: 5)
+        let path = try Self.compressed(bytes, kind, name: "sample", in: directory.url)
+        let packed = try [UInt8](Data(contentsOf: URL(filePath: path.string)))
+        try Data(packed + [UInt8](repeating: 0x6A, count: count)).write(to: URL(filePath: path.string))
+        let file = try CompressedFile(path: path)
+        defer { file.close() }
+        if kind == .bzip2 || kind == .lzip {
+            #expect(try await file.verify() == bytes.count)
+        } else {
+            await #expect(throws: AEAError.self) { _ = try await file.verify() }
+        }
+    }
+
+    /// Two whole Brotli streams in one `.br`: Brotli doesn't concatenate, and `brotli -d` fails on the second as on any
+    /// trailing bytes (the plan's review, 2026-12-12).
+    @Test func brotliDoesNotConcatenate() async throws {
+        let directory = try TemporaryDirectory(prefix: "CompressedFileTests")
+        defer { directory.remove() }
+        let bytes = SampleBytes.text(1_000, seed: 6)
+        let path = try Self.compressed(bytes, .brotli, name: "twice", in: directory.url)
+        let packed = try [UInt8](Data(contentsOf: URL(filePath: path.string)))
+        try Data(packed + packed).write(to: URL(filePath: path.string))
+        let file = try CompressedFile(path: path)
+        defer { file.close() }
+        await #expect(throws: AEAError.self) { _ = try await file.verify() }
     }
 
     private static func flipped(_ bytes: [UInt8], at index: Int) -> [UInt8] {

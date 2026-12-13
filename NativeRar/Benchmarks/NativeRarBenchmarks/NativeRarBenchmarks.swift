@@ -13,6 +13,21 @@ enum Corpora {
     /// dictionary, CRC-32, 6 files split across volumes.
     static let volumes = "zenodo-rar5-multivolume/sg2.part01.rar"
 
+    /// RAR 1.5–4.x: howfar (29,210 entries, LZ, 4 MiB dictionaries, a stream per file), MITgcm (LZ with filters), S3
+    /// (3,922 small files, each a PPMd stream with a 25 MiB model).
+    static let rar4: [(row: String, name: String)] = [
+        ("howfar", "zenodo-rar4-howfar/howfar.rar"),
+        ("MITgcm", "zenodo-rar4/MITgcm_c67k.rar"),
+        ("S3", "zenodo-rar4-ppmd/S3.rar"),
+    ]
+
+    /// The `Allocations-` rows' tolerance around their thresholds (`Thresholds/`): a run's counts move by one or two (the
+    /// runtime's and the cooperative pool's own), never with the entries.
+    static let countTolerance: [BenchmarkMetric: BenchmarkThresholds] = [
+        .mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 2]),
+        .syscalls: BenchmarkThresholds(absolute: [.p90: 2]),
+    ]
+
     static let output = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeRarBenchmarks.noindex")
 
     static func path(_ name: String) throws -> FilePath {
@@ -122,5 +137,109 @@ let benchmarks: @Sendable () -> Void = {
             benchmark.stopMeasurement()
             precondition(summary.failures.isEmpty, "\(name): \(summary.failures)")
         }
+    }
+
+    // MARK: RAR 1.5–4.x
+
+    // The RAR 1.5–4.x corpora opened, verified, and extracted, single-threaded (one decoder, one writer: the reference
+    // tools' `unrar t -mt1`, `7zz t -mmt1`) and with the defaults.
+    for (row, name) in Corpora.rar4 {
+        Benchmark(
+            "Open-\(row)",
+            configuration: .init(maxDuration: .seconds(5), maxIterations: 20)
+        ) { benchmark in
+            let path = try Corpora.path(name)
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                let archive = try RarArchive(path: path)
+                blackHole(archive.entries.count)
+                archive.close()
+            }
+        }
+        for threads in [1, 0] {
+            let suffix = threads == 1 ? "-1thread" : ""
+            Benchmark(
+                "Verify-\(row)\(suffix)",
+                configuration: .init(
+                    metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .syscalls],
+                    maxDuration: .seconds(5),
+                    maxIterations: 3
+                )
+            ) { benchmark in
+                let archive = try RarArchive(path: Corpora.path(name))
+                defer { archive.close() }
+                var options = RarExtractionOptions()
+                if threads > 0 { options.maxDecoders = threads }
+                var failures: [RarExtractionFailure] = []
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    failures = try await archive.verify(options: options)
+                }
+                benchmark.stopMeasurement()
+                precondition(failures.isEmpty, "\(name): \(failures)")
+            }
+            Benchmark(
+                "Extract-\(row)\(suffix)",
+                configuration: .init(
+                    metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                    maxDuration: .seconds(5),
+                    maxIterations: 2,
+                    setup: { Corpora.removeOutput() },
+                    teardown: { Corpora.removeOutput() }
+                )
+            ) { benchmark in
+                let archive = try RarArchive(path: Corpora.path(name))
+                defer { archive.close() }
+                var options = RarExtractionOptions()
+                options.existingItems = .replace
+                if threads > 0 {
+                    options.maxDecoders = threads
+                    options.disk.writers = threads
+                }
+                var summary = RarSummary()
+                benchmark.startMeasurement()
+                for iteration in benchmark.scaledIterations {
+                    let target = Corpora.output.appending(path: "extract-\(row)\(suffix)-\(iteration)-\(UUID().uuidString)")
+                    summary = try await archive.extract(to: FilePath(target.path(percentEncoded: false)), options: options)
+                }
+                benchmark.stopMeasurement()
+                precondition(summary.failures.isEmpty, "\(name): \(summary.failures)")
+            }
+        }
+    }
+
+    // MARK: Allocations
+
+    // howfar's 29,210 entries opened, and verified by one decoder: mallocs and system calls that don't grow with the
+    // entries (`Thresholds/NativeRarBenchmarks.Allocations-*`; the catalog's arrays are reserved from the headers'
+    // counts, and a worker's reader and buffers are reused for every stream). Single-threaded: counts that don't
+    // vary between runs.
+    Benchmark(
+        "Allocations-Open-howfar",
+        configuration: .init(metrics: [.mallocCountTotal, .syscalls, .instructions], maxDuration: .seconds(5), maxIterations: 10, thresholds: Corpora.countTolerance)
+    ) { benchmark in
+        let path = try Corpora.path(Corpora.rar4[0].name)
+        benchmark.startMeasurement()
+        for _ in benchmark.scaledIterations {
+            let archive = try RarArchive(path: path)
+            blackHole(archive.entries.count)
+            archive.close()
+        }
+    }
+    Benchmark(
+        "Allocations-Verify-howfar-1thread",
+        configuration: .init(metrics: [.mallocCountTotal, .syscalls, .instructions], maxDuration: .seconds(5), maxIterations: 3, thresholds: Corpora.countTolerance)
+    ) { benchmark in
+        let archive = try RarArchive(path: Corpora.path(Corpora.rar4[0].name))
+        defer { archive.close() }
+        var options = RarExtractionOptions()
+        options.maxDecoders = 1
+        var failures: [RarExtractionFailure] = []
+        benchmark.startMeasurement()
+        for _ in benchmark.scaledIterations {
+            failures = try await archive.verify(options: options)
+        }
+        benchmark.stopMeasurement()
+        precondition(failures.isEmpty, "howfar: \(failures)")
     }
 }

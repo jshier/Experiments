@@ -79,6 +79,14 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     private var redirects: [Int: Int] = [:]
     /// Earlier items later entries set aside (``DuplicatePolicy/keepLast``): a few per archive at most.
     var asides: [PendingAside] = []
+    /// File jobs pushed (each job's `order`).
+    private var filesPushed = 0
+    /// Files displaced by a later entry (``DuplicatePolicy/keepLast``) after their writers started them: their
+    /// sequence numbers, and the hidden name each was kept under (-1: removed). A displaced file its source deferred
+    /// is written under that name, or dropped, when it's queued again (``requeueDeferred(_:)``).
+    private var displaced: [Int: Int] = [:]
+    /// Parked files taken for queueing again (``deferredTags()``), in push order: what ``requeueDeferred(_:)`` queues.
+    private var requeueing: [ParkedJob] = []
     /// Two paths for a job: its own and the earlier item's it sets aside.
     private var twoPaths: RawStorage?
     /// The archive's top-level names.
@@ -175,6 +183,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var identity = -1
         /// Attachments by path: the path (in the arena) of the file planned there, for the links made to it; or -1.
         var file = -1
+        /// The file's source writes its resource fork: a fork among these attributes is passed over (a duplicate).
+        var forked = false
     }
 
     struct DirectoryFix {
@@ -620,7 +630,16 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                     // Its writer skips it (counting it done); what it was to set aside first is the later entry's now.
                     return Int(claim.aside)
                 }
+                if claim.kind == .file, let states = context.jobStates, states.supersedeParked(sequence) {
+                    // Deferred by its source (nothing there; it set aside what it replaced before its source wrote):
+                    // dropped instead of queued again, and counted done then (`deferredTags`).
+                    displaced[sequence] = -1
+                    return -1
+                }
             }
+            // Under way, or parked and kept under a hidden name: if its source defers it, it's dropped or written
+            // there when it's queued again.
+            if claim.kind == .file { displaced[sequence] = hidden }
             asides.append(PendingAside(after: sequence, hide: hidden, path: claim.start, count: Int(claim.count)))
             return asides.count - 1
         case .symbolicLink:
@@ -852,11 +871,17 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ///   - storage: Plain, or APFS-compressed by a policy.
     ///   - attachments: Extended attributes or an ACL will be added: the file's mode, times, and flags wait for them.
     ///   - hardLinked: Other names will be linked to it (``hardLink(_:to:tag:)``).
+    ///   - resourceForkSize: The size of the resource fork the source writes (``FileOutput/writeResourceFork(_:)``),
+    ///     0 for none, at most `UInt32.max` (the fork's offsets are 32-bit). A file with a fork is stored plain: setting
+    ///     the fork would decompress it. Its bytes count in the progress with the data's; a fork in the file's
+    ///     attachments is passed over (a duplicate: ``ExtractionReport/duplicatesDropped``).
     ///   - tag: The caller's tag for failures.
+    /// - Throws: ``DiskError/invalidMetadata(_:)`` for a fork size out of range, as a failure of the entry (recorded
+    ///   without stopping, if the settings say so); what planning throws.
     @discardableResult
     public mutating func file(
         _ entry: EntryPath, size: Int?, contents: Source.Contents, metadata: EntryMetadata = .init(), storage: Storage = .plain,
-        attachments: Bool = false, hardLinked: Bool = false, tag: Int = 0
+        attachments: Bool = false, hardLinked: Bool = false, resourceForkSize: Int = 0, tag: Int = 0
     ) async throws(DiskError) -> EntryToken {
         do throws(DiskError) {
             try checkStopped()
@@ -866,7 +891,16 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         }
         var count = setPath(entry)
         noteTopLevel(count)
-        let bytes = max(0, size ?? 0)
+        // The fork counts with the data, for the progress of a file dropped, refused, or failed here.
+        let (sum, overflow) = max(0, size ?? 0).addingReportingOverflow(max(0, resourceForkSize))
+        let bytes = overflow ? Int.max : sum
+        guard resourceForkSize >= 0, resourceForkSize <= Int(UInt32.max) else {
+            context.source.release(contents)
+            return try entryFailed(
+                .invalidMetadata("a resource fork of \(resourceForkSize) bytes, \(currentPath)"), tag: tag, count: count, bytes: bytes,
+                attachments: attachments
+            )
+        }
         var resolved: (directory: Int32, leaf: Int) = (root, 0)
         // A dropped or refused file other names link to (its own path, or its parent's, collides) is written under a
         // hidden name, its links made from there.
@@ -928,6 +962,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         if defers || hardLinked {
             if defers {
                 deferred.append(DeferredEntry(kind: .file, path: stored, count: count, metadata: metadata, tag: tag, identity: identity))
+                deferred[deferred.count - 1].forked = resourceForkSize > 0
                 deferredIndex = deferred.count - 1
             }
             token = EntryToken(deferred: deferredIndex, path: hardLinked ? stored : -1, identity: identity)
@@ -938,14 +973,19 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         job.leaf = resolved.leaf
         job.size = size ?? -1
         job.metadata = metadata
-        // Plain where the volume can't hold compression (exFAT, FAT): `UF_COMPRESSED` would fail there.
-        job.storage = destination.compresses ? storage : .plain
+        // Plain where the volume can't hold compression (exFAT, FAT): `UF_COMPRESSED` would fail there. Plain with a
+        // resource fork: setting `com.apple.ResourceFork` on a compressed file decompresses it.
+        job.storage = destination.compresses && resourceForkSize == 0 ? storage : .plain
+        // A file job's `count` is unused otherwise (pieces' only): the fork's size rides there, the ring unchanged.
+        job.count = resourceForkSize
         job.deferred = defers
         job.tag = tag
+        job.order = filesPushed
+        filesPushed += 1
         if !hidden {
             if let states = context.jobStates { job.sequence = states.next() }
             var claim = Claim(hash: hash, start: stored, count: count, kind: .file, index: job.sequence)
-            claim.flags = hardLinked ? Claim.linked : 0
+            claim.flags = (hardLinked ? Claim.linked : 0) | (resourceForkSize > 0 ? Claim.forked : 0)
             claim.deferred = Int32(deferredIndex)
             claim.aside = Int32(aside)
             claim.modification = metadata.times.modification
@@ -1128,6 +1168,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             // Checked as its entry is: what its writer made (if it recorded that), with the names linked to it.
             if claims[found].kind == .file || claims[found].kind == .largeFile {
                 record.file = claims[found].start
+                record.forked = claims[found].flags & Claim.forked != 0
                 if claims[found].deferred >= 0 { record.identity = deferred[Int(claims[found].deferred)].identity }
             }
         }
@@ -1596,7 +1637,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     }
 
     /// Queues the next piece of a large file: `count` bytes at `fileOffset` (pieces in order, the last ending at the
-    /// file's size). Takes `contents`, as ``file(_:size:contents:metadata:storage:attachments:hardLinked:tag:)`` does.
+    /// file's size). Takes `contents`, as ``file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)`` does.
     ///
     /// Each piece starts where the last ended (the first at 0), holds at least a byte (a streamed file's last may be
     /// empty), and ends within the file's size: one that doesn't fails the file (``DiskError/invalidMetadata(_:)``:
@@ -1663,6 +1704,120 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         // read through it.
         _ = unsafe await context.queue.push(job, path: unsafe UnsafeRawBufferPointer(start: nil, count: 0))
         if isLast { largeFile = -1 }
+    }
+
+    // MARK: Deferred files
+
+    /// The files their sources deferred (``DiskError/deferred``) so far that ``requeueDeferred(_:)`` will queue again:
+    /// their tags, in push order. Call it once the writers are done with every file that may be deferred (the source
+    /// knows: it deferred them), then make their new contents and call ``requeueDeferred(_:)``.
+    ///
+    /// A deferred file a later entry replaced (``DuplicatePolicy/keepLast``) is dropped here, done in the progress as a
+    /// superseded file is, unless other names link to it: then it's queued again under the hidden name it was kept
+    /// under, its links made from there. Each call takes the files deferred since the last.
+    ///
+    /// - Returns: The tags of the files to queue again, in the order they were planned.
+    public mutating func deferredTags() -> [Int] {
+        var taken = context.parked.withLock { jobs in
+            defer { jobs = [] }
+            return jobs
+        }
+        taken.sort { $0.order < $1.order }
+        var tags: [Int] = []
+        tags.reserveCapacity(taken.count)
+        for job in taken {
+            if job.sequence >= 0, let hide = displaced[job.sequence], hide < 0 {
+                // Replaced, its item removed: dropped, done as far as progress goes (the data and the fork, saturating
+                // as the planner's sum does).
+                let (bytes, overflow) = max(0, job.size).addingReportingOverflow(job.resourceForkSize)
+                progress?.add(entries: 1, bytes: overflow ? .max : bytes)
+                context.jobStates?.finish(job.sequence, made: false)
+                continue
+            }
+            requeueing.append(job)
+            tags.append(job.tag)
+        }
+        return tags
+    }
+
+    /// Queues the files ``deferredTags()`` returned again, in that order, each with the contents `contents` makes for
+    /// its tag: written as if planned now, at the item they were planned at (or the hidden name they're kept under),
+    /// with their metadata, their claims kept (not duplicates of themselves). What they were to set aside first was set
+    /// aside the first time. Run it beside whatever produces the new contents (a pass decoding them): it suspends while
+    /// the queue is full.
+    ///
+    /// - Parameter contents: The new contents for a tag; a failure it throws is that file's (recorded, or stopping the
+    ///   extraction, as the settings say).
+    /// - Throws: The extraction's failure, if it stopped (cancelled, or a failure with
+    ///   ``ExtractionSettings/stopsOnFirstFailure``): the files not queued yet aren't (their tags' contents never
+    ///   made).
+    public mutating func requeueDeferred(_ contents: (_ tag: Int) throws(EntryError<Source.Failure>) -> Source.Contents) async throws(DiskError) {
+        defer { requeueing = [] }
+        for index in requeueing.indices {
+            try checkStopped()
+            let parked = requeueing[index]
+            // A replaced file with names linked to it goes to its hidden name: resolved before its contents are
+            // made, so a failure here leaves no contents unreleased.
+            let hidden: (path: [UInt8], directory: Int32, leaf: Int)? = if parked.sequence >= 0, let hide = displaced[parked.sequence] {
+                try hiddenPlace(hide)
+            } else {
+                nil
+            }
+            var job: WriteJob<Source.Contents>
+            do throws(EntryError<Source.Failure>) {
+                job = try WriteJob(kind: .file, contents: contents(parked.tag))
+            } catch {
+                if parked.sequence >= 0 { context.jobStates?.finish(parked.sequence, made: false) }
+                context.fail(error, path: String(decoding: parked.path, as: UTF8.self), tag: parked.tag)
+                continue
+            }
+            job.directory = parked.directory
+            job.leaf = parked.leaf
+            job.size = parked.size
+            job.metadata = parked.metadata
+            job.storage = parked.storage
+            job.deferred = parked.deferred
+            job.tag = parked.tag
+            job.identity = parked.identity
+            job.count = parked.resourceForkSize
+            job.order = parked.order
+            var path = parked.path
+            if let hidden {
+                // Replaced, but other names link to it: straight to its hidden name, outside the job states (the
+                // passes after the writers find nothing to set aside for it).
+                path = hidden.path
+                job.directory = hidden.directory
+                job.leaf = hidden.leaf
+                context.jobStates?.finish(parked.sequence, made: false)
+            } else if parked.sequence >= 0, let states = context.jobStates {
+                // `park` stored exactly `parked` and nothing else moves a parked state but `supersedeParked`, whose
+                // jobs `deferredTags` dropped: so this always succeeds.
+                let requeued = states.requeue(parked.sequence)
+                precondition(requeued, "a parked job left its parked state before it was queued again")
+                job.sequence = parked.sequence
+            }
+            // Unsafe: the path's bytes into the planner's path buffer. Safe: a path the planner made (under `PATH_MAX`
+            // bytes), into the buffer's `PATH_MAX + 1`.
+            path.withUnsafeBytes { unsafe self.path.base.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            // Unsafe: a buffer over the path buffer's first bytes, to `push`, across its waits. Safe: the planner's own
+            // buffer, written just above, unchanged until `push` returns (the planner is suspended in this call).
+            _ = unsafe await context.queue.push(job, path: unsafe UnsafeRawBufferPointer(start: self.path.base, count: path.count))
+        }
+    }
+
+    /// The probe directory's hidden name `number` (`PROBE/hN`, as ``storeHiddenPath(_:)`` spells it): its bytes, the
+    /// probe directory's descriptor, and where the name starts.
+    private func hiddenPlace(_ number: Int) throws(DiskError) -> (path: [UInt8], directory: Int32, leaf: Int) {
+        let probe = try context.probe.make(in: destination)
+        var path = context.probe.name
+        path.append(0x2F)
+        let leaf = path.count
+        // Unsafe: the name's C string, measured and copied. Safe: NUL-terminated, valid inside the body.
+        unsafe ProbeDirectory.withName(0x68, number) { name in
+            let length = unsafe strlen(name)
+            unsafe path.append(contentsOf: UnsafeRawBufferPointer(start: name, count: length))
+        }
+        return (path, probe, leaf)
     }
 
     /// After a failure mid-file, or a plan that ended before a file's last piece: releases what the planner holds and

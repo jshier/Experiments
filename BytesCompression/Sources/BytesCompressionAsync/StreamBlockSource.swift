@@ -173,6 +173,11 @@ public final class StreamBlockSource<Stage: BlockReadingStage>: OrderedBlockSour
                     }
                 }
                 if finished {
+                    // Bytes after a stream whose tool calls them damage (``DecompressionFormat/rejectsTrailingBytes``):
+                    // left staged, or not yet read.
+                    if format.rejectsTrailingBytes, unsafe chunks.pendingInput.count > 0 || offset < file.upperBound {
+                        throw Failure(.decoding(.invalidValue, block: index, kind: .stream))
+                    }
                     if buffer >= 0, filled > 0 {
                         try await publish(index: index, buffer: buffer, rawOffset: rawOffset, rawSize: filled)
                         buffer = -1

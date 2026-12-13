@@ -407,3 +407,73 @@ Thresholds re-taken (tolerances ±32/±64 kept): sdk-shaped 2,922 → 1,102, sol
 between runs). One real-time delay remains in the tests (`DuplicateTests.swift:89`, 60 ms in `beforeWrite`): a gate on
 Disk's `onJobWait` deadlocks where the planner drops or refuses the later duplicate with no event; it needs Disk to
 report each planning decision. Fast tests 54 pass, bulk 7.
+
+## Parallel cycles per instruction (2026-12-12; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The check NativeRar's verification needed (`NativeRar/RESULTS.md`, "Parallel verification's contended reference
+counts"): one process looping, `/usr/bin/time -l`, one decoder and writer against the defaults.
+
+| Archive, work (rounds) | Threads | Wall | User | Sys | Instructions | Cycles | Cycles/instruction |
+|---|---|---|---|---|---|---|---|
+| bench-4000-solid-off, verify (200) | 1 | 13.68 s | 13.59 s | 0.07 s | 152.2 G | 49.7 G | 0.326 |
+| | default | 2.20 s | 14.68 s | 0.09 s | 152.6 G | 53.2 G | 0.348 |
+| many-nonsolid, verify (50) | 1 | 2.54 s | 2.52 s | 0.01 s | 28.4 G | 9.2 G | 0.325 |
+| | default | 0.52 s | 2.69 s | 0.01 s | 28.5 G | 9.8 G | 0.342 |
+| vtk (one solid folder), verify (8) | 1 | 5.04 s | 5.00 s | 0.03 s | 59.8 G | 18.4 G | 0.307 |
+| | default | 5.02 s | 4.98 s | 0.03 s | 59.8 G | 18.2 G | 0.305 |
+| sdk, verify (20) | 1 | 4.59 s | 4.53 s | 0.05 s | 48.6 G | 16.7 G | 0.344 |
+| | default | 4.55 s | 4.49 s | 0.05 s | 48.6 G | 16.6 G | 0.341 |
+| bench-4000-solid-off, extract (3) | 1 | 0.93 s | 0.23 s | 0.67 s | 10.5 G | 3.3 G | 0.314 |
+| | default | 0.31 s | 0.26 s | 1.25 s | 10.9 G | 5.4 G | 0.494 |
+| sdk, extract (3) | 1 | 1.42 s | 0.74 s | 1.33 s | 24.0 G | 7.5 G | 0.314 |
+| | default | 0.85 s | 0.77 s | 2.38 s | 26.1 G | 11.3 G | 0.433 |
+
+Verification is within 7% of one thread. Extraction's extra cycles are the kernel's (sys time doubles with the
+writers: APFS creating files in parallel); user time grows 4–13%. Stacks from `sample` on the parallel verification
+found one per-folder copy of a reference-holding struct, `let database = archive.database` in `FolderDecoder.start`
+(it retains each of the database's arrays: 3% of samples). Reading it in place didn't remove the copy (next section);
+that change is reverted.
+
+## Verification's workers: one per 256 KiB tried and declined (2026-12-12; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+Parallel verification of `bench-4000-solid-off.7z` used 6.7 of 24 cores. That archive has 40 folders (4,000 files,
+8.2 MB decoded), `many-nonsolid` 30 (3,000 files, 6.2 MB). The workers were `min(decoders, folders, 1 + bytes >> 20)`:
+8 and 6. `Tools/syscalls --summary` found nothing contended (per verification 18 `workq_kernreturn`, 7 ulock calls:
+claims and the budget aren't the limit), and nothing runs serially around the workers. One worker per 256 KiB
+(32 and 24 here, so 24) was measured below and declined: the cap stays one per MiB.
+
+Against 7-Zip first (`Tools/compare-runs --rounds 2`, release `unwrap -t`, one process each; both under 0.1 s, so
+cycles say more than wall):
+
+| Archive | unwrap 1 thread | 7zz `-mmt1` | unwrap | 7zz |
+|---|---|---|---|---|
+| bench-4000-solid-off | 0.07 s, 836 M instr, 272 M cycles | 0.07 s, 679 M, 284 M | 0.02 s, 838 M, 294 M | 0.07 s, 691 M, 286 M |
+| many-nonsolid | 0.05 s, 642 M, 209 M | 0.06 s, 525 M, 218 M | 0.02 s, 643 M, 225 M | 0.06 s, 533 M, 221 M |
+
+(Before the cap change: our single thread beats 7zz's in cycles, 4%, with 23% more instructions; our parallel is
+3.5× faster in wall time, 7zz verifies these on one thread.)
+
+200 verifications in one process (a driver opening once), before → after:
+
+| Archive | Wall | CPU | Instructions | Cycles | Cycles/instruction |
+|---|---|---|---|---|---|
+| bench-4000-solid-off | 1.99 → 1.04 s | 14.2 → 20.4 s | 146.1 → 146.5 G | 51.0 → 72.0 G | 0.349 → 0.492 |
+| many-nonsolid | 1.74 → 0.67 s | 10.3 → 15.1 s | 108.7 → 109.1 G | 37.4 → 53.1 G | 0.344 → 0.487 |
+
+System calls for 50 verifications of bench-4000-solid-off: 4,356 → 14,930 (each verification starts 24 workers, not 8).
+One thread: 13.0 s, 47.5 G cycles, CPI 0.326.
+
+Wall time halves (−48%, −61%), at 44–47% more CPU: three times the workers, each making its coders, window, and
+buffer, and the per-folder `Database` copy contended by 24 workers rather than 8: `sample` stacks put `swift_retain`/`swift_release` from `SevenZipVerifier.verify` (the
+inlined `FolderDecoder.start`) at 7–9% of samples. Every way tried to read `archive.database` without copying it
+failed: reading fields in place (`archive.database.coders[i]`), a `borrowing Database` parameter
+(`wire(index, database: archive.database)` still emits `outlined init with copy of Database` at the call), a `_read`
+accessor, and an `unsafeAddress` accessor over storage at a fixed address. All are reverted. What should work: no
+`Database` value crossing a call on the hot path (the hot arrays as top-level `let`s of `ArchiveStorage`, as NativeRar's
+`files` and `mappings`, or `Database` `~Copyable`). Swift copying a class's `let` struct for a `borrowing` argument
+may be worth a compiler report.
+
+Declined: halving a 10 ms verification to 5 ms isn't worth 44–47% more CPU and 3.4× the system calls, and our parallel
+already beats 7zz's 3.5×. Most of the extra is per-worker setup (coders, window, a 1 MiB buffer for as little as
+256 KiB of work). Revisit if worker setup becomes cheap (shared coders, smaller buffers for small folders) or the
+`Database` copy goes away.

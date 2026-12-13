@@ -63,9 +63,11 @@ struct RarContentSource: ContentSource {
         } catch {
             switch error {
             case .disk: throw error
-            case let .source(failure): throw .source(failure.named(state.archive.catalog.path(index)))
+            case let .source(failure):
+                throw .source(state.archive.blamingPassword(failure.named(state.archive.catalog.path(index)), index: index))
             }
         }
+        state.archive.checked(index)
     }
 
     func release(_ contents: Contents) {
@@ -79,25 +81,27 @@ struct RarContentSource: ContentSource {
         let archive = state.archive
         let catalog = archive.catalog
         let data = catalog.data(index)
-        var checksum = DataChecksum(catalog, index)
+        var checksum = archive.checksum(index)
         var left = catalog.size(index).map { Int(clamping: $0) } ?? data.packedSize
         for pieceIndex in data.pieces where left > 0 {
             let piece = catalog.pieces[pieceIndex]
-            // Each part but the last is checked against its recorded packed checksum before any of it is written.
-            if pieceIndex < data.pieces.upperBound - 1, !archive.pieceMatches(pieceIndex) {
-                throw .source(.packedChecksumMismatch("", volume: archive.volumes[Int(piece.volume)].path.string))
-            }
             // The span borrows the mapping (`volume`, which the archive keeps alive too); ranges were checked against
             // the volume's size when its header was read.
-            let volume = archive.volumes[Int(piece.volume)].file
+            let volume = archive.files[Int(piece.volume)]
+            // The part's packed checksum, over its bytes as they're written: a mismatch is a warning.
+            var pieceCheck = archive.pieceChecksum(pieceIndex)
             var position = piece.range.lowerBound
             while position < piece.range.upperBound, left > 0 {
                 let count = min(Self.storedPieceSize, piece.range.upperBound - position, left)
                 let bytes = volume.bytes.extracting(position..<(position + count))
                 checksum.update(bytes)
+                pieceCheck.update(bytes)
                 try await Self.write(bytes, to: &output)
                 position += count
                 left -= count
+            }
+            if position == piece.range.upperBound, !pieceCheck.matches() {
+                state.packedChecks.record(entry: index, piece: pieceIndex)
             }
         }
         do throws(RarError) {
@@ -113,42 +117,67 @@ struct RarContentSource: ContentSource {
         if let error = archive.failure(of: index) { throw .source(error) }
         let slot = state.kits.slot(writer: writer)
         let buffer = slot.value.buffer
-        var checksum = DataChecksum(archive.catalog, index)
+        var checksum = archive.checksum(index)
         // A file of unknown size may fill its window: its share of the writers' budget first. (One of known size, at
-        // most the buffer, touches no more of its window than its size and the decoder's last write-outs.)
-        let window = archive.catalog.data(index).dictionarySize
-        let budgeted = archive.catalog.size(index) == nil ? max(window, 1 << 18) + ExtractionLayout.decoderOverhead : 0
+        // most the buffer, touches no more of its window than its size and the decoder's last write-outs.) A PPMd
+        // model (RAR 2.9's, up to 256 MiB) is taken from the budget whatever the size.
+        let data = archive.catalog.data(index)
+        let window = data.dictionarySize
+        var model = state.budgetsPeekedModel ? archive.ppmdModel(index) : 0
+        let base = archive.catalog.size(index) == nil ? max(window, 1 << 18) + ExtractionLayout.decoderOverhead : 0
+        var budgeted = base + model
         if budgeted > 0 {
             guard await state.windows.acquire(bytes: budgeted) else { throw .source(.cancelled) }
         }
         defer {
+            // The share held at exit: a retry's, after one.
             if budgeted > 0 { state.windows.release(budgeted) }
-            // A large window goes back with the file.
-            if window > StreamWorkers.keptWindow { slot.value.reader.releaseMemory() }
+            // A large window or a large model goes back with the file.
+            if window + model > StreamWorkers.keptWindow { slot.value.reader.releaseMemory() }
         }
+        // RAR 1.5–4.x: the decoder makes no larger PPMd model than the one budgeted (the first block's). A block further
+        // on asking for more (`limitExceeded`) has the file decoded again from its start with that model budgeted, below.
+        let rar4 = data.rar4Version != nil
+        if rar4 { slot.value.reader.limitPPMd(to: model) }
         do throws(RarError) {
             try slot.value.reader.start(index, continuing: false)
         } catch {
             throw .source(error)
         }
+        // What's been written: decoding again, the bytes up to here are decoded, checked against what was written (the
+        // checksum so far), and dropped; the checksum, over what was written and what follows, checks the whole file.
+        var written = 0
         var more = true
         while more {
-            let count: Int
+            var count = 0
             do throws(RarError) {
                 // Only what the last fill gave back (nothing, after one under the resident floor).
                 if slot.value.givenBack > 0 {
                     buffer.reuse(slot.value.givenBack)
                     slot.value.givenBack = 0
                 }
-                // Unsafe: an output span over the writer's own buffer. Safe: only this writer uses its slot, one file at a
-                // time; the bytes are written before the buffer is reused.
-                count = try unsafe buffer.withOutputRawSpan(overwriting: 0..<buffer.byteCount) { space throws(RarError) -> Int in
-                    while space.freeCapacity > 0 {
-                        more = try slot.value.reader.read(into: &space)
-                        if !more { break }
-                    }
-                    return space.byteCount
+                count = try Self.fill(buffer, from: &slot.value.reader, more: &more)
+            } catch where rar4 && error.isLimitExceeded && slot.value.reader.requestedPPMdMemory > model {
+                // A model past its share: the share goes back, one with the model asked for is waited for (the
+                // writers' budget holds only files decoded whole, which finish without waiting on it), and the file is
+                // decoded again. A later block asking for more still comes back here, with a larger model each time: twice the
+                // last (at most the largest), or what's asked for if more, so a file is decoded again a few times at most.
+                if budgeted > 0 { state.windows.release(budgeted) }
+                model = min(max(slot.value.reader.requestedPPMdMemory, model &* 2), DataReader.maximumPPMdModel)
+                budgeted = base + model
+                guard await state.windows.acquire(bytes: budgeted) else {
+                    budgeted = 0
+                    throw .source(.cancelled)
                 }
+                do throws(RarError) {
+                    slot.value.reader.limitPPMd(to: model)
+                    try slot.value.reader.start(index, continuing: false)
+                    try Self.skip(written, in: buffer, from: &slot.value.reader, matching: checksum, fresh: archive.checksum(index))
+                } catch {
+                    throw .source(error)
+                }
+                more = true
+                continue
             } catch {
                 throw .source(error)
             }
@@ -156,17 +185,57 @@ struct RarContentSource: ContentSource {
             let bytes = buffer.bytes(0..<count)
             checksum.update(bytes)
             try await Self.write(bytes, to: &output)
+            written += count
             buffer.giveBack(count)
             slot.value.givenBack = count
         }
         try await Self.finish(checksum, overrun: slot.value.reader.overrun, to: &output)
     }
 
+    /// Fills `buffer` from `reader`: the bytes decoded (`more`: whether there are more).
+    private static func fill(_ buffer: RawStorage, from reader: inout DataReader, more: inout Bool) throws(RarError) -> Int {
+        // Unsafe: an output span over the writer's own buffer. Safe: only this writer uses its slot, one file at a time;
+        // the bytes are written before the buffer is reused.
+        try unsafe buffer.withOutputRawSpan(overwriting: 0..<buffer.byteCount) { space throws(RarError) -> Int in
+            while space.freeCapacity > 0 {
+                more = try reader.read(into: &space)
+                if !more { break }
+            }
+            return space.byteCount
+        }
+    }
+
+    /// Decodes `count` bytes from `reader` through `buffer` and drops them (a file decoded again up to what was
+    /// written), checking them against `written`, the checksum of the bytes written (`fresh` starts the same checksum).
+    private static func skip(
+        _ count: Int, in buffer: RawStorage, from reader: inout DataReader, matching written: DataChecksum, fresh: DataChecksum
+    ) throws(RarError) {
+        var checksum = fresh
+        var left = count
+        while left > 0 {
+            var more = true
+            // Unsafe: an output span over the writer's own buffer. Safe: as in `fill`; nothing else reads these bytes.
+            let filled = try unsafe buffer.withOutputRawSpan(overwriting: 0..<min(left, buffer.byteCount)) { space throws(RarError) -> Int in
+                while space.freeCapacity > 0 {
+                    more = try reader.read(into: &space)
+                    if !more { break }
+                }
+                return space.byteCount
+            }
+            checksum.update(buffer.bytes(0..<filled))
+            left -= filled
+            if left > 0, !more { break }
+        }
+        // Decoding the same data again gave other bytes, or fewer: not what was written (never, decoding being
+        // deterministic).
+        guard left == 0, checksum.matches(written) else { throw .decoding(.invalidValue, "") }
+    }
+
     /// A file of a stream decoded by a stream worker: each chunk it overlaps, as it's decoded.
     private nonisolated(nonsending) func writeStreamed(
         _ index: Int, table: StreamTable, file: Int, to output: inout FileOutput
     ) async throws(EntryError<RarError>) {
-        var checksum = DataChecksum(state.archive.catalog, index)
+        var checksum = state.archive.checksum(index)
         let start = table.fileStarts[file], end = table.fileStarts[file + 1]
         var chunk = table.chunk(containing: start)
         var position = start
@@ -176,15 +245,18 @@ struct RarContentSource: ContentSource {
             first = false
             switch await table.wait(for: chunk) {
             case let .failed(error):
-                throw .source(table.failure(of: file) ?? error)
+                try Self.checkDeferred(table, file)
+                throw .source(streamFailure(table, file) ?? error)
             case .passed:
                 // Resolved without this file: it's empty, or its data ended before this chunk.
-                if let failure = table.failure(of: file) { throw .source(failure) }
+                try Self.checkDeferred(table, file)
+                if let failure = streamFailure(table, file) { throw .source(failure) }
                 if position < table.dataEnd(of: file) { throw .source(.cancelled) }
                 break reading
             case let .buffer(buffer):
-                // Failed before this chunk was published (the stream broke in it): none of it is written.
-                if let failure = table.failure(of: file) { throw .source(failure) }
+                // Deferred, or failed, before this chunk was published (the stream broke in it): none of it is written.
+                try Self.checkDeferred(table, file)
+                if let failure = streamFailure(table, file) { throw .source(failure) }
                 let storage = table.pool.storage(buffer)
                 let chunkStart = table.chunkStart(chunk), chunkEnd = table.chunkStart(chunk + 1)
                 // The file's data may end in this chunk, before its size (known now the chunk is published).
@@ -200,8 +272,24 @@ struct RarContentSource: ContentSource {
                 chunk += 1
             }
         }
-        if let failure = table.failure(of: file) { throw .source(failure) }
+        try Self.checkDeferred(table, file)
+        if let failure = streamFailure(table, file) { throw .source(failure) }
         try await Self.finish(checksum, overrun: table.overrun(of: file), to: &output)
+    }
+
+    /// Throws Disk's `deferred` if file `file`'s stream was deferred at or before it (``StreamTable/deferStream(from:)``):
+    /// Disk removes what was written of it and parks it for the second pass.
+    @inline(__always)
+    private static func checkDeferred(_ table: StreamTable, _ file: Int) throws(EntryError<RarError>) {
+        if table.isDeferred(file) { throw .disk(.deferred) }
+    }
+
+    /// File `file`'s failure from its stream, or `nil`: the stream's own error for the file where it broke, and for a
+    /// later one that it can't be decoded because of that file (`ArchiveStorage.failure(after:_:)`, as verification
+    /// reports it).
+    private func streamFailure(_ table: StreamTable, _ file: Int) -> RarError? {
+        guard let (error, broken) = table.failure(of: file) else { return nil }
+        return broken == file ? error : state.archive.failure(after: table.files[broken], error)
     }
 
     /// Checks a decoded file's checksum over its data and `overrun` (what the decoder wrote past its size), then writes
@@ -249,15 +337,25 @@ final class SourceState: Sendable {
     /// The windows of files of unknown size the writers decode, in arrival order (the stream workers have their own
     /// budget: a writer waiting on theirs could hold up the files they need written).
     let windows: AsyncByteBudget
+    /// Whether a file's PPMd model is budgeted from its first block (``RarExtractionOptions/budgetsPeekedModel``).
+    let budgetsPeekedModel: Bool
+    /// The parts whose packed checksums didn't match, as the writers and the stream workers passed them: the
+    /// extraction's warnings.
+    let packedChecks: PackedChecksumLog
 
     init(archive: ArchiveStorage, writers: Int, options: RarExtractionOptions) {
         self.archive = archive
         probe = options.probe
+        let packedChecks = PackedChecksumLog()
+        self.packedChecks = packedChecks
         let maximumDictionarySize = options.maximumDictionarySize, probe = options.probe
         kits = WriterLocal(writers: writers) {
-            WriterKit(reader: DataReader(archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe))
+            WriterKit(reader: DataReader(
+                archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe, packedChecks: packedChecks
+            ))
         }
         beforeWrite = options.beforeWrite
         windows = AsyncByteBudget(capacity: options.decoderMemory)
+        budgetsPeekedModel = options.budgetsPeekedModel
     }
 }

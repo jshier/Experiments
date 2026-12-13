@@ -13,14 +13,18 @@
 #   sdk.tar.lz4         Homebrew's `lz4 -9`
 #   sdk.tar.lzfse       `compression_tool -encode -a lzfse` (macOS)
 #   sdk.tar.Z           `/usr/bin/compress -c` (LZW)
+#   sdk.tar.br          Homebrew's `brotli -q 9` (Brotli has no magic: known by its extension)
+#   sdk.tar.lz          lzip, one member (`lzip-members.pl`: xz's raw LZMA1 at preset 6 in lzip's header and trailer)
+#   sdk-members.tar.lz  lzip, a member per 16 MiB of the tar, as plzip splits (decoded in parallel)
 #   tools.tsv           each file: the command that made it, its size
-#   versions.tsv        xz's, zstd's, lz4's, and macOS's versions
+#   versions.tsv        xz's, zstd's, lz4's, brotli's, and macOS's versions
 #
 # Decompressing each one gives sdk.tar byte for byte (checked here with the same tools). The codecs' output depends on
-# the tools' versions, so a new xz, zstd, or lz4 makes different files with the same contents.
+# the tools' versions, so a new xz, zstd, lz4, or brotli makes different files with the same contents (lzip: `xz
+# --format=lzip -dc`).
 #
 # It writes and deletes only inside the repository's TestData/: OUTPUT_DIR must be there. Needs the sdk-shaped set,
-# Homebrew's xz, zstd, and lz4, and macOS's gzip, bzip2, compress, and compression_tool. About 250 MB, a minute.
+# Homebrew's xz, zstd, lz4, and brotli, and macOS's gzip, bzip2, compress, and compression_tool. About 320 MB, a minute.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 experiments=$(git -C "$here" rev-parse --show-toplevel)
@@ -33,7 +37,7 @@ out=$(cd "$out" && pwd -P)
 
 source_archive="$TESTDATA_ROOT/sdk-shaped/sdk.tar.gz"
 [[ -f "$source_archive" ]] || { echo "make-sdk-compressed: needs the sdk-shaped set (Tools/test-data fetch sdk-shaped)" >&2; exit 2; }
-for tool in xz zstd lz4; do
+for tool in xz zstd lz4 brotli; do
     command -v "$tool" > /dev/null || { echo "make-sdk-compressed: needs $tool (brew install $tool)" >&2; exit 2; }
 done
 
@@ -70,6 +74,9 @@ make sdk.tar.lz4 'lz4 -9' lz4 -q -9 -c -- lz4 -q -dc
 make sdk.tar.lzfse 'compression_tool -encode -a lzfse' /usr/bin/compression_tool -encode -a lzfse -- \
     /usr/bin/compression_tool -decode -a lzfse
 make sdk.tar.Z 'compress -c' /usr/bin/compress -c -- /usr/bin/uncompress -c
+make sdk.tar.br 'brotli -q 9' brotli -q 9 -c -- brotli -dc
+make sdk.tar.lz 'lzip-members.pl (one member)' "$here/lzip-members.pl" -- xz --format=lzip -dc
+make sdk-members.tar.lz 'lzip-members.pl 16777216' "$here/lzip-members.pl" 16777216 -- xz --format=lzip -dc
 
 versions="$out/versions.tsv"
 in_testdata "$versions"
@@ -77,5 +84,6 @@ in_testdata "$versions"
     printf 'xz\t%s\n' "$(xz --version | head -1)"
     printf 'zstd\t%s\n' "$(zstd --version)"
     printf 'lz4\t%s\n' "$(lz4 --version 2>&1 | head -1)"
+    printf 'brotli\t%s\n' "$(brotli --version)"
     printf 'macos\t%s %s\n' "$(sw_vers -productVersion)" "$(sw_vers -buildVersion)"
 } > "$versions"

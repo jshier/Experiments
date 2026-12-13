@@ -192,14 +192,18 @@ extension Adler32 {
         let count = bytes.byteCount
         let ones = SIMD16<UInt8>(repeating: 1)
         let zero = SIMD4<UInt32>()
-        let weights0 = bytes_adler_weights(0)
-        let weights1 = bytes_adler_weights(1)
-        let weights2 = bytes_adler_weights(2)
-        let weights3 = bytes_adler_weights(3)
-        let weights4 = bytes_adler_weights(4)
-        let weights5 = bytes_adler_weights(5)
-        let weights6 = bytes_adler_weights(6)
-        let weights7 = bytes_adler_weights(7)
+        // The weights 128, 127, …, 1 for a 128-byte step: the byte at position j weighs 128 − j. The last four are
+        // 64, …, 1, a single 64-byte block's. `Byte16` literals (memory order), which fold to constants.
+        let w0: Byte16 = 0x80_7F_7E_7D_7C_7B_7A_79_78_77_76_75_74_73_72_71
+        let w1: Byte16 = 0x70_6F_6E_6D_6C_6B_6A_69_68_67_66_65_64_63_62_61
+        let w2: Byte16 = 0x60_5F_5E_5D_5C_5B_5A_59_58_57_56_55_54_53_52_51
+        let w3: Byte16 = 0x50_4F_4E_4D_4C_4B_4A_49_48_47_46_45_44_43_42_41
+        let w4: Byte16 = 0x40_3F_3E_3D_3C_3B_3A_39_38_37_36_35_34_33_32_31
+        let w5: Byte16 = 0x30_2F_2E_2D_2C_2B_2A_29_28_27_26_25_24_23_22_21
+        let w6: Byte16 = 0x20_1F_1E_1D_1C_1B_1A_19_18_17_16_15_14_13_12_11
+        let w7: Byte16 = 0x10_0F_0E_0D_0C_0B_0A_09_08_07_06_05_04_03_02_01
+        let weights0 = w0.vector, weights1 = w1.vector, weights2 = w2.vector, weights3 = w3.vector
+        let weights4 = w4.vector, weights5 = w5.vector, weights6 = w6.vector, weights7 = w7.vector
         while count &- offset >= 128 {
             let steps = min((count &- offset) &>> 7, dotProductStepsPerChunk)
             var sum = zero, prefix = zero

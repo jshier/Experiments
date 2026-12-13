@@ -1,0 +1,17 @@
+# Machine-code gates for the hot loops (Tools/codegen-gates BytesCompression): target, Tools/loops pattern, required
+# ops (mnemonics, or a verdict such as vector128), forbidden ops, reason. A row with only a forbid checks every loop.
+BytesCompression	RAR4Decoder\.decodeFast\(	vector128,ldr,str	-	RAR 2.9 match copies: 16-byte moves
+BytesCompression	RAR4Decoder\.decodeFast\(	vector128,ldp,stp	-	RAR 2.9 long-match copies: q-register pairs
+BytesCompression	RAR4Decoder\.decodeFast\(	-	blr	RAR 2.9 symbol loop: no indirect calls
+BytesCompression	RAR4Decoder\.decode20Run\(	vector128,ldr,str	-	RAR 2.0 match copies: 16-byte moves
+BytesCompression	RAR4Decoder\.decode20Run\(	-	blr	RAR 2.0 symbol loop: no indirect calls
+BytesCompression	RAR4Decoder\.decodeLegacy\(	-	blr	RAR 1.5/2.0 driver loop: no indirect calls
+BytesCompression	RAR4Decoder\.decodePPMd\(	-	blr	RAR PPMd blocks: no indirect calls
+BytesCompression	RAR5Decoder\.decodeFast\(	vector128,ldr,str	-	RAR5 match copies: 16-byte moves
+BytesCompression	RAR5Decoder\.decodeFast\(	vector128,ldp,stp	-	RAR5 long-match copies: q-register pairs
+BytesCompression	RAR5Decoder\.decodeFast\(	-	blr	RAR5 symbol loop: no indirect calls
+BytesCompression	RARFilters\.e8\(	vector128,cmeq	-	E8/E8E9: a 16-byte scan for the opcode bytes
+BytesCompression	RARFilters\.deltaRows\(	vector128,tbl,add	-	delta: rows of channels transposed by tbl
+BytesCompression	RARFilters\.audio\(	vector128,abs,add	-	2.9 audio: the predictor errors as 4-lane sums
+BytesCompression	RARFilters\.greenRows\(	vector128,add	bl	RGB: the green pass on 48-byte runs
+BytesCompression	PPMdH\.decodeSymbol\(\)	tbl,tbx,ldp	bl	PPMd: symbol searches by table lookups, no calls

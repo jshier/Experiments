@@ -124,10 +124,11 @@ struct HashBuffer<let size: Int>: Sendable {
         count = tail.byteCount
     }
 
-    /// Appends the padding: 0x80, zeros, and the message length in bits, big-endian, in the last
-    /// `lengthByteCount` bytes (8 for SHA-1/SHA-256, 16 for SHA-384/512); compresses the last one or two blocks.
+    /// Appends the padding: 0x80, zeros, and the message length in bits, big-endian (little-endian for MD5), in the
+    /// last `lengthByteCount` bytes (8 for MD5, SHA-1, SHA-256, 16 for SHA-384/512); compresses the last one or two
+    /// blocks.
     @inlinable
-    mutating func pad(lengthByteCount: Int, _ compress: (RawSpan) -> Void) {
+    mutating func pad(lengthByteCount: Int, littleEndian: Bool = false, _ compress: (RawSpan) -> Void) {
         let bits = length &<< 3
         block[count] = 0x80
         count &+= 1
@@ -142,7 +143,8 @@ struct HashBuffer<let size: Int>: Sendable {
             block[index] = 0
         }
         for index in 0..<8 {
-            block[size &- 1 &- index] = UInt8(truncatingIfNeeded: bits &>> UInt64(8 &* index))
+            let at = littleEndian ? size &- 8 &+ index : size &- 1 &- index
+            block[at] = UInt8(truncatingIfNeeded: bits &>> UInt64(8 &* index))
         }
         compress(block.span.bytes)
     }
@@ -307,12 +309,7 @@ public struct SHA1: HashFunction {
             // the next round's a is this one's e), the round function fixed for each 20-round phase; the rolled loop
             // shifted five words and chose the function every round.
             @inline(__always) func word(_ round: Int) -> UInt32 {
-                let index = round & 15
-                if round >= 16 {
-                    let mixed = w[(round &- 3) & 15] ^ w[(round &- 8) & 15] ^ w[(round &- 14) & 15] ^ w[index]
-                    w[index] = mixed.rotatedLeft(by: 1)
-                }
-                return w[index]
+                scheduleWord(&w, round)
             }
             @inline(__always) func round(_ a: UInt32, _ b: inout UInt32, _ c: UInt32, _ d: UInt32, _ e: inout UInt32,
                                          _ phase: Int, _ round: Int) {
@@ -336,6 +333,70 @@ public struct SHA1: HashFunction {
             h0 &+= a; h1 &+= b; h2 &+= c; h3 &+= d; h4 &+= e
         }
         (state[0], state[1], state[2], state[3], state[4]) = (h0, h1, h2, h3, h4)
+    }
+
+    /// Schedule word `round` on a sixteen-word circular schedule `w`: for round 16 and later, W[t] = rol1(W[t-3] ^
+    /// W[t-8] ^ W[t-14] ^ W[t-16]) replaces W[t-16] in its slot; earlier rounds read the block's words.
+    @inline(__always)
+    static func scheduleWord(_ w: inout InlineArray<16, UInt32>, _ round: Int) -> UInt32 {
+        let index = round & 15
+        if round >= 16 {
+            let mixed = w[(round &- 3) & 15] ^ w[(round &- 8) & 15] ^ w[(round &- 14) & 15] ^ w[index]
+            w[index] = mixed.rotatedLeft(by: 1)
+        }
+        return w[index]
+    }
+
+    /// The last sixteen words of a block's message schedule, W[64]…W[79]: what the eighty rounds' expansion leaves
+    /// in its sixteen-word window. The schedule depends on the block alone, not the chaining state.
+    ///
+    /// RAR 2.9–4.x's key derivation needs them: unrar's `sha1_process_rar29` writes them back over the password
+    /// buffer it hashes in place, and later rounds hash what was written.
+    ///
+    /// On Apple silicon, four `sha1su0`/`sha1su1` pairs per four words; elsewhere the portable compression's
+    /// expansion.
+    ///
+    /// - Parameter block: One 64-byte block, read as big-endian words, as SHA-1 does.
+    /// - Returns: W[64]…W[79], in order.
+    public static func scheduleTail(of block: RawSpan) -> InlineArray<16, UInt32> {
+        precondition(block.byteCount == 64, "A SHA-1 block is 64 bytes")
+        let chunk = SHA.wholeBlocks(block, of: InlineArray<64, UInt8>.self)[0]
+        #if HardwareCrypto && arch(arm64) && !Portable
+        return scheduleTailWithInstructions(chunk)
+        #else
+        return scheduleTailPortably(chunk)
+        #endif
+    }
+
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// ``scheduleTail(of:)`` with `sha1su0`/`sha1su1`: sixteen steps of four words each, as the hardware compression
+    /// extends its schedule.
+    package static func scheduleTailWithInstructions(_ chunk: InlineArray<64, UInt8>) -> InlineArray<16, UInt32> {
+        let block = ByteBlock(chunk)
+        var w0 = bytes_rev32(block.lanes0.vector)
+        var w1 = bytes_rev32(block.lanes1.vector)
+        var w2 = bytes_rev32(block.lanes2.vector)
+        var w3 = bytes_rev32(block.lanes3.vector)
+        for _ in 0..<16 {
+            let next = bytes_sha1su1(bytes_sha1su0(w0, w1, w2), w3)
+            (w0, w1, w2, w3) = (w1, w2, w3, next)
+        }
+        let vectors: InlineArray<4, SIMD4<UInt32>> = [w0, w1, w2, w3]
+        return bitCast(vectors, to: InlineArray<16, UInt32>.self)
+    }
+    #endif
+
+    /// ``scheduleTail(of:)`` on the portable compression's expansion: after round 79, slot `k` holds W[64 + k].
+    package static func scheduleTailPortably(_ chunk: InlineArray<64, UInt8>) -> InlineArray<16, UInt32> {
+        let words = bitCast(chunk, to: InlineArray<16, UInt32>.self)
+        var w = InlineArray<16, UInt32>(repeating: 0)
+        for index in 0..<16 {
+            w[index] = UInt32(bigEndian: words[index])
+        }
+        for round in 16..<80 {
+            _ = scheduleWord(&w, round)
+        }
+        return w
     }
 }
 

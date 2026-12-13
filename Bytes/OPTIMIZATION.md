@@ -814,19 +814,29 @@ unsafe assume(_bitOffset < 8)
 
 <!-- src: Bytes/Sources/Bytes/BytesReader.swift _assumeInvariant -->
 
-With them, LLVM knows `span.byteCount - _byteOffset` cannot wrap, so the checks for fields at `offset` and `offset + 2` merge into comparisons against constants. Here is the probe's two reads (a `Byte2` then a `Byte4`, big-endian), as
-compiled; the cold throw paths are left out:
+With them, LLVM knows `span.byteCount - _byteOffset` cannot wrap, so the checks for fields at `offset` and `offset + 2` merge into comparisons against constants.
+
+The assembly listings in this document are ARM64 in Apple's disassembly syntax, the text `objdump` prints, with a
+comment after `;` on each line saying what it does in that code. You do not need to know assembly to follow them: the
+first lines of a listing say what the code is and what its important registers hold. For a primer, see [Reading ARM64
+assembly](FOUNDATIONS.md#3-reading-arm64-assembly) in the foundations document. On the web version, hovering over or
+tapping an instruction explains it.
+
+Here is the probe's two reads (a `Byte2` then a `Byte4`, big-endian), as compiled; the cold throw paths are left out.
+In this listing `x0` holds the address of the first byte to read and `x1` the number of bytes available:
 
 ```asm
-    cmp   x1, #1          ; fewer than 2 bytes left?        -> the first read throws
-    b.ls  throw1
-    cmp   x1, #5          ; fewer than 6 bytes left?        -> the second read throws
-    b.ls  throw2
-    ldrh  w8, [x0]        ; the Byte2 as one load ...
-    rev   w8, w8          ; ... byte-swapped to big-endian
-    ldur  w9, [x0, #2]    ; the Byte4 at offset 2
-    rev   w9, w9
-    add   w0, w9, w8, lsr #16
+    ; x0 = pointer to the data, x1 = byte count. A `wN` register is the low 32 bits of `xN`.
+    ; `cmp` sets the flags (it subtracts and keeps only the result's flags); `b.ls` reads them.
+    cmp   x1, #1          ; compare the count with 1
+    b.ls  throw1          ; unsigned count <= 1: fewer than 2 bytes left, so the first read throws (label throw1)
+    cmp   x1, #5          ; compare the count with 5
+    b.ls  throw2          ; count <= 5: fewer than 6 bytes left, so the second read throws
+    ldrh  w8, [x0]        ; load the 2 bytes at x0 into w8 (zero-extended): the Byte2 as one load ...
+    rev   w8, w8          ; ... byte-swapped to big-endian; the value lands in the upper 16 bits of w8
+    ldur  w9, [x0, #2]    ; load 4 bytes from the address x0 + 2: the Byte4 at offset 2
+    rev   w9, w9          ; byte-swap it to big-endian
+    add   w0, w9, w8, lsr #16   ; result = Byte4 + (w8 shifted right 16 to bring the Byte2 down); w0 is returned
 ```
 
 <!-- src: probe opt-toolkit-a/p2.swift fieldsCursor, p2.s lines 34-48 (the throw paths, lines 49-87, omitted); Xcode 27.3, Swift 6.4.4 -->
@@ -1628,29 +1638,33 @@ Here is the refill's fast path as compiled in a probe, with the buffer passed `i
 decode loop they are registers and the loads and stores disappear):
 
 ```asm
-    ldr   x1, [x0, #40]       ; _count
-    ldr   x4, [x0, #8]        ; span.byteCount
-    ldr   x2, [x0, #24]       ; _nextByte
-    sub   x8, x4, x2          ; bytes left
-    cmp   x8, #8
-    b.lt  slow                ; fewer than 8 bytes left: the out-of-line _refillSlowly
-    ldr   x8, [x0]            ; span base
-    ldr   x8, [x8, x2]        ; the next 8 bytes, one unaligned load, unchecked
-    ldrb  w9, [x0, #16]       ; bitOrder
-    rev   x10, x8             ; most-significant-first: byte-swapped, shifted right ...
-    lsr   x10, x10, x1
-    lsl   x8, x8, x1          ; least-significant-first: shifted left by the bits held
-    cmp   w9, #0
-    csel  x8, x10, x8, eq     ; ... the order picks one (a constant once inlined)
-    ldr   x9, [x0, #32]       ; _bits
-    orr   x8, x9, x8          ; OR in
-    mov   w9, #63
-    sub   x9, x9, x1
-    add   x9, x2, x9, asr #3  ; _nextByte += (63 - _count) >> 3
-    stp   x9, x8, [x0, #24]
-    orr   x8, x1, #0x38       ; _count |= 56
-    str   x8, [x0, #40]
-    ret
+    ; x0 = address of the BitBuffer struct, whose fields are read at fixed offsets: [x0] span base pointer,
+    ; [x0, #8] span.byteCount, [x0, #16] bitOrder, [x0, #24] _nextByte, [x0, #32] _bits, [x0, #40] _count.
+    ; `[x0, #40]` means "the memory at x0 + 40"; `ldr` reads it, `str` writes it.
+    ; A `wN` register is the low half of `xN`.
+    ldr   x1, [x0, #40]       ; x1 = _count, the number of valid bits held
+    ldr   x4, [x0, #8]        ; x4 = span.byteCount
+    ldr   x2, [x0, #24]       ; x2 = _nextByte
+    sub   x8, x4, x2          ; x8 = bytes left = byteCount - _nextByte
+    cmp   x8, #8              ; compare bytes left with 8; sets the flags b.lt reads
+    b.lt  slow                ; fewer than 8 bytes left (signed <): jump to label slow, the out-of-line _refillSlowly
+    ldr   x8, [x0]            ; x8 = span base address
+    ldr   x8, [x8, x2]        ; x8 = the 8 bytes at base + _nextByte: one unaligned load, unchecked
+    ldrb  w9, [x0, #16]       ; w9 = bitOrder (one byte, zero-extended)
+    rev   x10, x8             ; x10 = x8 with its 8 bytes reversed: the most-significant-first form ...
+    lsr   x10, x10, x1        ; ... shifted right by the bits already held
+    lsl   x8, x8, x1          ; x8 = the least-significant-first form: shifted left by the bits held
+    cmp   w9, #0              ; is bitOrder the first case (most-significant-first)?
+    csel  x8, x10, x8, eq     ; x8 = (equal ? x10 : x8): the order picks one (a constant once inlined)
+    ldr   x9, [x0, #32]       ; x9 = _bits
+    orr   x8, x9, x8          ; OR the new bits in above the held ones
+    mov   w9, #63             ; w9 = 63
+    sub   x9, x9, x1          ; x9 = 63 - _count
+    add   x9, x2, x9, asr #3  ; x9 = _nextByte + ((63 - _count) >> 3): `asr #3` shifts that operand first
+    stp   x9, x8, [x0, #24]   ; store two registers at once: _nextByte at +24, the new _bits at +32
+    orr   x8, x1, #0x38       ; x8 = _count | 56 (0x38 is 56)
+    str   x8, [x0, #40]       ; store the new _count
+    ret                       ; return to the caller
 ```
 
 <!-- src: probe opt-toolkit-a/p5.swift refillOnly, listing p5.s lines 9-32 (comments added); Xcode 27.3, Swift 6.4.4 -->
@@ -1905,14 +1919,16 @@ branch, six instructions per byte, with the exit taken as soon as a wildcard is 
 exit that stops vectorization. The `ByteLanes` version tests 16 bytes per step and combines the tests with `|`.
 
 ```asm
-; containsWildcardPlain, the loop (arm64, -O): one byte per iteration
+; containsWildcardPlain, the loop (arm64, -O): one byte per iteration.
+; x9 = address of the next byte to test, x8 = bytes left. `loop:` and `found` are labels (names for addresses).
+; `[x9], #1` is post-increment: use the address in x9, then add 1 to x9. `w10` is the low half of `x10`.
 loop:
-    ldrb  w10, [x9], #1          ; the byte
-    orr   w10, w10, #0x8         ; '#' (0x23) and '+' (0x2B) differ in bit 3: fold them
-    cmp   w10, #43
-    b.eq  found
-    subs  x8, x8, #1
-    b.ne  loop
+    ldrb  w10, [x9], #1          ; load the byte at x9 into w10 (zero-extended), then x9 += 1
+    orr   w10, w10, #0x8         ; set bit 3: '#' (0x23) and '+' (0x2B) differ only there, so both become 0x2B
+    cmp   w10, #43               ; compare with 43 ('+'); sets the flags b.eq reads
+    b.eq  found                  ; equal: a wildcard, jump to the exit (the data-dependent branch)
+    subs  x8, x8, #1             ; bytes left -= 1; the `s` means it also sets the flags (zero when it reaches 0)
+    b.ne  loop                   ; not zero (flags from subs): go around again
 ```
 
 <!-- src: probe opt-toolkit-a/p4.swift containsWildcardPlain, listing p4.s lines 241-264; Xcode 27.3, Swift 6.4.4 -->
@@ -1963,12 +1979,15 @@ The last two are a good place to *read* assembly, because the design changed the
 `nibbleMask` getter, from the release object (`objdump -d --symbolize-operands`), with a comment per line:
 
 ```asm
+; The getter's input arrives in v0, the 16 byte lanes of the ByteMatches. A suffix such as `.16b` says how an
+; instruction splits a vector register: `.16b` is sixteen byte lanes, `.8b` the low eight.
+; `d0` is the low 64 bits of v0.
 nibbleMask:
     cmlt.16b  v0, v0, #0              ; per lane: all ones if the lane's high bit is set (signed < 0), else 0.
                                       ; This spreads the match bit through the whole lane.
     shrn.8b   v0, v0, #4              ; view as 8 16-bit lanes; shift each right 4, keep the low byte: 16 lanes
                                       ; become 8 bytes, 4 bits per original lane (lane i in bits 4i..4i+3)
-    fmov      x8, d0                  ; move those 64 bits to a general register
+    fmov      x8, d0                  ; move those 64 bits from the vector register to general register x8
     and       x0, x8, #0x8888888888888888   ; keep only bit 3 of each nibble: lane i's match is at bit 4i+3
     ret                               ; return the mask in x0
 ```
@@ -1978,13 +1997,15 @@ nibbleMask:
 That is four instructions. The first match is then `trailingZeroBitCount / 4`. Compare `bitmask`, which packs one bit per lane:
 
 ```asm
+; v0 = the 16 lanes of the ByteMatches. `v0[1]` is the second 64-bit half of v0; `d0` is the first.
+; `w8` is the low 32 bits of `x8`; writing a `w` register zeroes the top half. `lsl #16` shifts that operand left first.
 bitmask:
     mov.d  x8, v0[1]                  ; second half of the vector (lanes 8–15) to a general register
     fmov   x9, d0                     ; first half (lanes 0–7)
     lsr    x9, x9, #7                 ; move each lane's high bit to bit 0 of its byte
     and    x9, x9, #0x0101010101010101    ; keep just those bits: one per byte
     mov    x10, #0x4080               ; build the constant 0x0102_0408_1020_4080, 16 bits at a time: bits 0–15
-    movk   x10, #0x1020, lsl #16      ; bits 16–31, keeping the rest
+    movk   x10, #0x1020, lsl #16      ; bits 16–31, keeping the rest (`movk` = move keep: only that 16-bit slot changes)
     movk   x10, #0x408,  lsl #32      ; bits 32–47
     movk   x10, #0x102,  lsl #48      ; bits 48–63
     mul    x9, x9, x10                ; multiply: gathers the 8 bits into the top byte (byte i's bit lands at bit 56+i)
@@ -2189,17 +2210,18 @@ inner loops per *delimiter*, whatever the bytes between them.
 
 `mask(_:)` runs the test on each of the four vectors and gathers the four `ByteMatches` into a `UInt64`, byte `i` in bit
 `i`. `ByteBlock.gather(_:_:_:_:)` is the gather alone, for a caller that tests the four vectors itself. On NEON the gather
-is `bytes_movemask64` in `CBytesNEON`: each lane (all ones where it matched) ANDed with its weight within its byte (1, 2,
+is Swift in `ByteBlock.gather`, over `CBytesNEON`'s `bytes_addp` (it was once a C function, `bytes_movemask64`): each lane (all ones where it matched) ANDed with its weight within its byte (1, 2,
 4 … 128, repeated), then three rounds of pairwise adds (`addp`) sum the weights into the bits of one 64-bit
-value:<!-- src: Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_movemask64 (vandq_u8 with weights, vpaddq_u8 tree, vgetq_lane_u64) -->
+value:<!-- src: Bytes/Sources/Bytes/ByteBlock.swift `gather` (`&` with weights, the `bytes_addp` tree, lane 0 of the result) -->
 
-```c
-uint8x16_t ma = vandq_u8(a, weights), mb = vandq_u8(b, weights), mc = vandq_u8(c, weights), md = vandq_u8(d, weights);
-uint8x16_t sum = vpaddq_u8(vpaddq_u8(ma, mb), vpaddq_u8(mc, md));
-sum = vpaddq_u8(sum, sum);                 // the low 64 bits are the mask
-return vgetq_lane_u64(vreinterpretq_u64_u8(sum), 0);
+```swift
+let a = first.fullLanes & weights, b = second.fullLanes & weights      // weights: 1, 2, 4 … 128, repeated
+let c = third.fullLanes & weights, d = fourth.fullLanes & weights
+var sum = bytes_addp(bytes_addp(a, b), bytes_addp(c, d))
+sum = bytes_addp(sum, sum)                 // the low 64 bits are the mask
+return bitCast(sum, to: SIMD2<UInt64>.self)[0]
 ```
-<!-- src: Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_movemask64 NEON branch, lines 184-188 (variable names shortened) -->
+<!-- src: Bytes/Sources/Bytes/ByteBlock.swift `gather`, NEON branch (variable names as there; the `bytes_opaque` on the weights omitted) -->
 
 That is 4 `and`, 4 `addp`, and one `fmov` to a general register: eight vector instructions and a move for 64 lanes,
 against the sixteen scalar instructions and two multiplies of one `bitmask` above, four times over.<!-- src: disassembly of the farStop loop (Tools/loops HTTPBytes/.build/agent-tools/HTTP1.o 'farStop' --body: 4 and.16b, 4 addp.16b, 1 fmov); the bitmask listing above in this section -->
@@ -2207,21 +2229,25 @@ The whole `mask { $0.matching(0x0A) }`, as compiled in a probe: four `cmeq` agai
 weights, four `and`, four `addp`, and the `fmov`:
 
 ```asm
-    movi.16b  v4, #10               ; the byte 0x0A in every lane
-    cmeq.16b  v0, v0, v4            ; the four 16-byte tests
-    cmeq.16b  v1, v1, v4
-    cmeq.16b  v2, v2, v4
-    cmeq.16b  v3, v3, v4
-    ldr       q4, [x8, lCPI4_0@PAGEOFF]   ; the weights 1, 2, 4 … 128, 1, 2, 4 … 128
-    and.16b   v0, v0, v4            ; each lane ANDed with its weight (four of these)
-    and.16b   v1, v1, v4
-    and.16b   v2, v2, v4
-    and.16b   v3, v3, v4
-    addp.16b  v0, v0, v1            ; three rounds of pairwise adds sum the weights
-    addp.16b  v1, v2, v3
-    addp.16b  v0, v0, v1
-    addp.16b  v0, v0, v0
-    fmov      x0, d0                ; the 64-bit mask
+    ; v0–v3 = the 64 input bytes, 16 per vector register. `.16b` means sixteen byte lanes: the instruction does
+    ; the same operation on each lane. In `cmeq.16b v0, v0, v4` the first register is the destination.
+    movi.16b  v4, #10               ; v4 = the byte 0x0A in every lane (the splat)
+    cmeq.16b  v0, v0, v4            ; per lane: 0xFF if v0's byte equals 0x0A, else 0 (the four 16-byte tests)
+    cmeq.16b  v1, v1, v4            ; same for v1
+    cmeq.16b  v2, v2, v4            ; same for v2
+    cmeq.16b  v3, v3, v4            ; same for v3
+    ; The next load reads a constant stored with the code: x8 holds its page address (the `adrp`, left out), and
+    ; `lCPI4_0@PAGEOFF` is the constant's offset within the page.
+    ldr       q4, [x8, lCPI4_0@PAGEOFF]   ; v4 = the 16-byte weights 1, 2, 4 … 128, 1, 2, 4 … 128 (q4 is all of v4)
+    and.16b   v0, v0, v4            ; each lane ANDed with its weight: 0xFF becomes the weight (four of these)
+    and.16b   v1, v1, v4            ; same for v1
+    and.16b   v2, v2, v4            ; same for v2
+    and.16b   v3, v3, v4            ; same for v3
+    addp.16b  v0, v0, v1            ; pairwise add: adjacent lane pairs of v0 then v1, 16 sums in v0 ...
+    addp.16b  v1, v2, v3            ; ... the same for v2 and v3, into v1 ...
+    addp.16b  v0, v0, v1            ; ... and again: three rounds of pairwise adds sum the weights
+    addp.16b  v0, v0, v0            ; the last round: the 64 bits of the mask sit in the low half of v0
+    fmov      x0, d0                ; move the low 64 bits of v0 to x0: the 64-bit mask
 ```
 
 <!-- src: probe opt-toolkit-a/p4.swift lineEnds, listing p4.s lines 80-100 (the weights' adrp elided); Xcode 27.3, Swift 6.4.4 -->
@@ -2325,8 +2351,9 @@ vector to memory and reads one byte back (`str q0, [sp, #48]`, `ldrb w9, [x9]`, 
 `ByteLanes.lookup(in:)` over a 16-byte table is, in the same probe, one instruction:
 
 ```asm
+    ; v0 = the 16 index bytes, v1 = the 16-byte table; the result replaces v0. `{ v1 }` is a list of table registers.
     tbl.16b  v0, { v1 }, v0         ; 16 lookups: v0[i] = v1[v0[i]], or 0 if v0[i] >= 16
-    ret
+    ret                             ; return; the result is in v0
 ```
 
 <!-- src: probe opt-toolkit-a/p4.swift lookup16 and lookup16Plain, listing p4.s lines 103-153; Xcode 27.3, Swift 6.4.4 -->
@@ -2351,9 +2378,10 @@ not instructions, bound a table-driven kernel ([section 13](#13-bytesbase64-and-
 
 LLVM is good at combining neighboring operations, and sometimes that undoes your work. Written with Swift lane
 initializers, the two rounds of `zip`s that interleave four vectors were fused into four-source shuffles that ARM64 builds
-a lane at a time, and the loads feeding `bytes_deinterleave4` were narrowed to the lanes its first round used. The C
-helpers prevent both with an empty inline-assembly statement, which emits nothing but is opaque to the optimizer; Part II
-(["The catch: LLVM merges shuffles into ones it cannot build"](#the-catch-llvm-merges-shuffles-into-ones-it-cannot-build)) shows the code and the counts. <!-- src: Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_interleave4 and bytes_deinterleave4 doc comment --> Both fixes are
+a lane at a time, and the loads feeding `ByteLanes.deinterleave` were narrowed to the lanes its first round used. The code
+prevents both with an empty inline-assembly statement in the C header (`bytes_opaque`, `bytes_opaque4`), which emits
+nothing but is opaque to the optimizer; Part II
+(["The catch: LLVM merges shuffles into ones it cannot build"](#the-catch-llvm-merges-shuffles-into-ones-it-cannot-build)) shows the code and the counts. <!-- src: Bytes/Sources/Bytes/ByteLookup.swift ByteLanes.interleave and deinterleave (four vectors) comments; Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_opaque and bytes_opaque4 doc comments (the C functions bytes_interleave4 and bytes_deinterleave4 had these comments before) --> Both fixes are
 specific to one architecture; the portable alternative is the next topic.
 
 #### Constant shuffles need no C: `GroupShuffle`
@@ -2531,7 +2559,7 @@ modulo the polynomial, bit-reflected, for a distance of `n` bits (the two halves
 32 bits wide, which is where the ±32 comes from). Each product is one instruction (`pmull` for the low half, `pmull2` for the
 high half), and the three-way XOR is one more (`eor3`). The twelve folds are independent chains, so the multiplies'
 latencies overlap. When the data runs out, the lanes fold into one with a distance of 16 bytes, and the CPU's `crc32x`
-instruction reduces its last 16 bytes to the 32-bit CRC. <!-- src: Bytes/Sources/Bytes/CRC32.swift _fold doc comment; Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_fold doc comment; Bytes/Tests/BytesTests/CRC32Tests.swift foldingConstants (the constants are x^(n ± 32) mod P, bit-reflected and shifted left one) -->
+instruction reduces its last 16 bytes to the 32-bit CRC. <!-- src: Bytes/Sources/Bytes/CRC32.swift _fold doc comment; Bytes/Sources/Bytes/CarrylessFold.swift `fold` doc comment (the C function `bytes_crc_fold`'s successor); Bytes/Tests/BytesTests/CRC32Tests.swift foldingConstants (the constants are x^(n ± 32) mod P, bit-reflected and shifted left one) -->
 
 <!-- viz: opt-toolkit-b-crc-fold -->
 Folding 38 blocks of 16 bytes (608 bytes), step by step:
@@ -2555,16 +2583,17 @@ The real loop is short, because the cursor, the constants, and the twelve accumu
 let fold1536 = Self.fold1536
 while reader.remainingByteCount >= 192 {
     block = BytesReader(try! reader.read(byteCount: 192))     // one bounds check; the twelve loads inside need none
-    x0 = bytes_crc_fold(x0, next(&block), fold1536)           // pmull, pmull2, eor3
-    x1 = bytes_crc_fold(x1, next(&block), fold1536)
+    x0 = CarrylessFold.fold(x0, next(&block), fold1536)       // pmull, pmull2, eor3
+    x1 = CarrylessFold.fold(x1, next(&block), fold1536)
     …                                                          // x2 … x11
 }
 ```
 
 <!-- src: Bytes/Sources/Bytes/CRC32.swift _fold (the loop, abridged) -->
 
-`bytes_crc_fold` is a `static inline` C function in `CBytesCRC.h` because Swift has no carry-less multiply; everything
-around it is Swift. Compiled with Xcode 27.3's Swift 6.4.4, one iteration of that loop is **54 instructions per 192 bytes**:
+`CarrylessFold.fold` is Swift over three `static inline` C wrappers in `CBytesCRC.h` (`bytes_crc_pmull_low`,
+`bytes_crc_pmull_high`, `bytes_crc_eor3`), because Swift has no carry-less multiply; it was one C function,
+`bytes_crc_fold`, before it became Swift, and everything around it was always Swift. Compiled with Xcode 27.3's Swift 6.4.4, one iteration of that loop is **54 instructions per 192 bytes**:
 12 `pmull`, 12 `pmull2`, 12 `eor3`, 6 `ldp` (two 16-byte loads each), and 12 of bookkeeping (the pointer and count updates,
 the two reader checks that guard the 192-byte slice, and a `csel`). <!-- src: probe ~/Scratch/docs-split.noindex/probes/opt-toolkit-b/crc32-fold.s (CRC32._fold, release build of the Bytes sources, Xcode 27.3 Swift 6.4.4, main loop 0x4a1e8–0x4a2bc) --> The fold needs three vector operations per 16 bytes at
 least, 36 per step; on four vector pipes that is 9 cycles per 192 bytes, about 86 GB/s at the M3 Ultra's 4.02 GHz. An
@@ -2660,7 +2689,7 @@ form `prefix`: 24 vector operations per 128 bytes, still 3 cycles per 64 bytes, 
 against 76.0 GB/s in an interleaved A/B). The fix removes the dependency instead. Each 128-byte step's byte sum is one chain
 of eight `udot`s that starts from zero, so nothing from the previous step feeds it and the chain's latency overlaps the next
 steps'. Only two adds carry over (`prefix += sum`, `sum += step`), and the eight weighted accumulators (weights `128…1`,
-in a 128-entry table `bytes_adler_weights`) take one `udot` each. A step is 19 vector operations (16 `udot`, 2 `add.4s`,
+in eight `Byte16` constants, `w0` through `w7` of `Adler32._updateDotProduct`) take one `udot` each. A step is 19 vector operations (16 `udot`, 2 `add.4s`,
 a `movi` that zeroes the chain), 26 instructions per 128 bytes: 13 per 64 bytes, from 16, with no spills and no calls. The
 reduction runs every 512 steps (64 KiB, against 86 blocks before): `prefix`'s lanes reach at most 32,640 · m(m − 1)/2 after
 `m` steps, below 2^32 for m ≤ 513, and a limit of 514 failed the all-`0xFF` tests from 131,071 bytes. A last odd 64-byte
@@ -2716,9 +2745,15 @@ The numbers of this section, as bars (each chart has its own scale; the M3 Ultra
 
 `CRC64` (the `.xz` CRC) and `XXHash64` live in `BytesCompression`, which owns the formats that need them, and are `package`
 types: nothing outside the package set uses them. `CRC64` folds with `pmull` as `CRC32` does, four accumulators and 64
-bytes per step for inputs of 128 bytes or more (the fold is shared with bzip2's CRC; CRC-32's is its own in Bytes): 24–41 GB/s against a table's
+bytes per step for inputs of 128 bytes or more (the loop is shared with bzip2's CRC, `CRCFold`; CRC-32's is its own in
+Bytes; all three take the one fold step from Bytes' `CarrylessFold.fold`, two `pmull`s and an `eor3`): 24–41 GB/s against a table's
 2.2. <!-- src: AGENTS.md Lessons "CRC-64 by pmull folding: 24–41 GB/s against a table's 2.2"; BytesCompression/Sources/BytesCompression/CRC64.swift doc comment; CRCFold.swift; BytesCompression/RESULTS.md --> `XXHash64` is Zstandard's content checksum and a general fast hash. Four 64-bit lanes take 32 bytes per
 round, and the one-shot form avoids the streaming state (64-byte inputs −35.5% instructions). <!-- src: BytesCompression/Sources/BytesCompression/XXHash64.swift doc comment; Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" (XXH64 64 B −35.5%) -->
+
+Two small additions sit beside them in Bytes. `CarrylessFold` (`CarrylessFold.swift`) is the fold step the CRCs above
+share, public so `BytesCompression` can use it. `CRC16ARC` is the CRC-16 of ARC, LHA, and StuffIt (polynomial `0x8005`,
+reflected), incremental, a byte at a time from one 256-entry table: the formats that use it checksum old archives' forks,
+small next to their decoders' cost. <!-- src: Bytes/Sources/Bytes/CarrylessFold.swift, CRC16ARC.swift doc comments -->
 
 Without the library, the plain Swift for XXH64's main loop is a round per lane and unaligned loads:
 
@@ -3419,10 +3454,12 @@ and `value(at:)` 7 instead of 21: the `ManagedBuffer` form called `swift_beginAc
 <!-- src: Bytes/Sources/BytesAsync/Counting.swift RelaxedCounters doc comment and `Storage`; Disk/RESULTS.md "2026-11-22, late: access by usage, typed timing keys, one allocation for counters" table row "Mallocs, every extraction row" (single writer 83 → 72, 20,000 files 145 → 134); NativeAEA/RESULTS.md "2026-11-22, late: …" table row "Extract: synthetic" (mallocs 377–486 → 341–454, −30 to −36: the pool's counters and Disk's 11); Bytes/Benchmarks/RESULTS.md "2026-11-23, M1 Max, safe APIs where they're free" table row `RelaxedCounters` (`UniqueArray<Atomic<Int>>` in a final class; add(_:at:) 24 → 10, value(at:) 21 → 7; one more allocation) -->
 
 `MonotonicClock` reads `CLOCK_UPTIME_RAW` in nanoseconds (it does not jump with the wall clock or advance while the machine
-sleeps), for timings. And **`withPriority(_:operation:)`** runs work in a child task at a priority of its own, because a
-program's main task is not where its work should run: an async `main` runs at priority 21, not user-initiated, and a GUI
-app with no frontmost window can have its work scheduled at background quality of service, on the efficiency cores. It is
-one task group with one child, so it keeps the caller's cancellation and task-locals and passes the error type through.
+sleeps), for timings. And **`withPriority(_:operation:)`** runs work at a priority or higher, because a program's main task is not at the
+priority its work should have: an async `main` runs at priority 21, not user-initiated, and a GUI app with no frontmost
+window can have its work scheduled at background quality of service, on the efficiency cores. It escalates the calling
+task (SE-0462) rather than starting a child, because a child task can't be raised above its parent; so it keeps the
+caller's executor preference, cancellation, and task-locals, passes the error type through, and never lowers a
+priority.
 The effect in the app is in [Part II, section 11](#nunarchiver-the-app-and-its-two-traps).
 <!-- src: Bytes/Sources/BytesAsync/Counting.swift MonotonicClock; Bytes/Sources/BytesAsync/Offloading.swift `withPriority` doc comment ("a command-line tool's main task (which runs at the default priority, not user-initiated) or a GUI app that may be in the background (where its work would run at background QoS, on the efficiency cores)"); NativeAEA/ARCHITECTURE.md §1 and NativeAEA/RESULTS.md "What mattered" ("the async main task is at 21") -->
 
@@ -4048,9 +4085,9 @@ The library is built for CPUs it was not tuned on, and each build is measured. `
 | Trait | What it enables |
 |---|---|
 | `NEONShuffle` | the `CBytesNEON` C module: `tbl`/`tbx`/`uzp`/`zip` wrappers ([section 7](#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon)) |
-| `HardwareCRC` | the `CBytesCRC` C module: `pmull`, `eor3`, `crc32x`, `udot` for `CRC32` and `Adler32` (and, in `BytesCompression`'s `CBytesCompression`, `CRC64` and bzip2's CRC) |
+| `HardwareCRC` | the `CBytesCRC` C module: `pmull`, `eor3`, `crc32x`, `udot` for `CRC32` and `Adler32` (and, through `CarrylessFold`, `BytesCompression`'s `CRC64` and bzip2's CRC) |
 | `HardwareCrypto` | the `CBytesCrypto` C module: AES, SHA-1, SHA-256, SHA-512, GHASH (AES-GCM's authentication hash) instructions |
-| `Portable` | enables the three above *and* compiles their headers' portable fallbacks (`BYTES_PORTABLE`), to measure the fallbacks on Apple silicon |
+| `Portable` | enables the three above *and* defines `BYTES_PORTABLE`, which empties their headers so the Swift fallbacks compile instead, to measure the fallbacks on Apple silicon |
 | default | `NEONShuffle`, `HardwareCRC`, `HardwareCrypto` |
 
 <!-- src: Bytes/Package.swift traits; BytesCompression/Package.swift traits (mirrors Bytes' and passes them on) -->
@@ -4096,7 +4133,8 @@ flag. <!-- src: Bytes/Package.swift comments on `portableCSettings` and `portabl
 
 #### Why emulating `tbl` is no fallback
 
-The first measurement of the portable builds showed them far slower. The C header's fallback for other CPUs did each 64-byte
+The first measurement of the portable builds showed them far slower. The C header's fallback for other CPUs (since
+2026-12-12 Swift's, `ByteLanes._lookup`, the same lane at a time; the header holds only the NEON wrappers) did each 64-byte
 `tbl` a lane at a time: copy the table to the stack, then for each of 16 lanes compare, branch, load, and insert, about 200
 instructions where NEON needs one.
 
@@ -4106,7 +4144,7 @@ for (int lane = 0; lane < 16; lane++) {
 }
 ```
 
-<!-- src: Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_table_portable; Bytes/OPTIMIZATION.md (old version) §9 "An emulated instruction is no fallback" (about 200 instructions) -->
+<!-- src: Bytes/Sources/Bytes/ByteLookup.swift `ByteLanes._lookup` (the lane-at-a-time fallback, in Swift now; the header's `bytes_table_portable` it replaced had the same loop); Bytes/OPTIMIZATION.md (old version) §9 "An emulated instruction is no fallback" (about 200 instructions) -->
 
 The algorithms around it, such as the 3-, 5-, 6-, and 7-byte unpackers, were designed on the assumption that lookups are
 nearly free. The portable build ran **37–113x slower** than the NEON build on them, and 15–54x slower than plain Swift
@@ -4226,41 +4264,47 @@ passes the stack address and reloads the offset afterwards:<!-- src: probe ~/Scr
 The slow path borrows the cursor (`sumBorrowing`):
 
 ```asm
+; The cursor's four fields live in memory on the stack (`sp` is the stack pointer): base at [sp], count at [sp, #8],
+; offset at [sp, #16], bit at [sp, #24]. In the loop, x22 = base, x21 = count, x19 = bit, x8 = offset, w23 = total.
+; `L2:`, `L3:`, `L4:` are labels; a line may start with one. `w0`, `w23` are the low halves of `x0`, `x23`.
 ; Before the loop:
-stp   x0, x1, [sp]        ; base, count into memory
-stp   xzr, x2, [sp, #16]  ; offset, bit into memory
+stp   x0, x1, [sp]        ; store base (x0) and count (x1) into memory at sp and sp + 8
+stp   xzr, x2, [sp, #16]  ; store offset = 0 (`xzr` always reads as zero) and bit (x2) at sp + 16 and sp + 24
 ; The loop:
-L4: cbz   x19, L2         ; bit == 0: fast path
-    mov   x20, sp         ; slow path: pass the cursor's address
-    bl    readUnaligned
+L4: cbz   x19, L2         ; compare-and-branch if x19 (bit) is zero: go to L2, the fast path
+    mov   x20, sp         ; slow path: x20 (where Swift passes `self`) = the cursor's address
+    bl    readUnaligned   ; call the out-of-line function; its result comes back in w0
     ldr   x8, [sp, #16]   ; reload the offset it changed
-    b     L3
-L2: ldrb  w0, [x22, x8]   ; fast path: the byte
-    add   x8, x8, #1
-    str   x8, [sp, #16]   ; store the offset back, every iteration
+    b     L3              ; jump over the fast path
+L2: ldrb  w0, [x22, x8]   ; fast path: load the byte at base + offset into w0
+    add   x8, x8, #1      ; offset += 1
+    str   x8, [sp, #16]   ; store the offset back to memory, every iteration
 L3: add   w23, w0, w23    ; total += value
-    add   x9, x8, #4
-    cmp   x21, x9
-    b.lt  exit
+    add   x9, x8, #4      ; x9 = offset + 4, the room the next read needs
+    cmp   x21, x9         ; compare count with offset + 4
+    b.lt  exit            ; count < offset + 4 (signed): leave the loop (label exit); else go around again
 ```
 
 The slow path takes values (`sumValues`):
 
 ```asm
+; Everything stays in registers: x21 = base, x20 = count, x19 = bit, x1 = the current offset, x23 = the offset
+; after this read (set on both paths), w22 = total. A call passes arguments in x0, x1, x2, ... and returns its
+; result in w0.
 ; Before the loop: no stores. base stays in x21, the offset (x1) starts at 0.
 ; The loop:
-L4: cbnz  x19, L2         ; bit != 0: slow path
-    ldrb  w0, [x21, x1]   ; fast path: the byte
+L4: cbnz  x19, L2         ; compare-and-branch if x19 (bit) is not zero: go to L2, the slow path
+    ldrb  w0, [x21, x1]   ; fast path: load the byte at base + offset into w0
     add   x23, x1, #1     ; offset += 1, in a register
-    b     L3
-L2: mov   x0, x21         ; base in
-    mov   x2, x19         ; bit in (the offset is already in x1)
-    bl    unaligned       ; value out in w0
+    b     L3              ; jump over the slow path
+L2: mov   x0, x21         ; first argument: base
+    mov   x2, x19         ; third argument: bit (the second, the offset, is already in x1)
+    bl    unaligned       ; call the out-of-line static function; value out in w0
 L3: add   w22, w0, w22    ; total += value
-    mov   x1, x23
-    add   x23, x23, #4    ; offset += 4
-    cmp   x20, x23
-    b.lt  exit
+    mov   x1, x23         ; the new offset becomes the current one
+    add   x23, x23, #4    ; x23 = new offset + 4, the room the next read needs
+    cmp   x20, x23        ; compare count with offset + 4
+    b.lt  exit            ; count < offset + 4 (signed): leave the loop (label exit)
 ```
 <!-- /viz -->
 
@@ -4644,23 +4688,28 @@ the bounds check, advances with `_lowerBound += MemoryLayout<T>.stride`, a trapp
 
 <!-- viz: opt-tech-a-check-asm -->
 ```asm
+; Two excerpts of compiled Swift. `<L10>` and the like are labels: addresses of other code in the function.
+; `b.le` and `b.vs` branch on the flags set by the `cmp` or `adds` just before them. `#0x8` is a constant.
+;
 ; Bytes (CentralDirectory.parseWithBytes): two 2-byte fields' checks. x11 = the record's start, x1 = the byte count.
-add   x15, x11, #0x8    ; the field's offset: start + 8 (a wrapping add, `&+`); later also the load's address
-sub   x14, x1, x15      ; bytes remaining from there
-cmp   x14, #0x1         ; at most 1 left?
-b.le  <L10>             ; then throw: every field branches to the same throw path
-add   x16, x11, #0xa    ; the next field: start + 10, independent of the previous add
+add   x15, x11, #0x8    ; x15 = the field's offset: start + 8 (a wrapping add, `&+`); later also the load's address
+sub   x14, x1, x15      ; x14 = bytes remaining from there
+cmp   x14, #0x1         ; compare with 1: sets the flags
+b.le  <L10>             ; remaining <= 1 (signed): fewer than 2 bytes, throw; every field uses the same throw path
+add   x16, x11, #0xa    ; x16 = the next field: start + 10, independent of the previous add
 sub   x14, x1, x16      ; the same check for this field: bytes remaining,
 cmp   x14, #0x1         ;   at most 1 left?
 b.le  <L10>             ;   then the same shared throw path
 
-; ParserSpan (CentralDirectory.parseWithParserSpan): the same two checks.
-adds  x12, x10, #0x2    ; advance past the previous field, setting the overflow flag (`+=` traps)
-b.vs  <L91>             ; overflowed? trap
-sub   x8, x22, x12      ; bytes remaining
-cmp   x8, #0x1          ; at most 1 left?
-b.le  <L32>             ; throw: each field has its own throw path (its error records the offset)
-adds  x13, x12, #0x2    ; each offset is the previous one plus 2: a chain
+; ParserSpan (CentralDirectory.parseWithParserSpan): the same two checks. x10 = the previous field's offset,
+; x22 = the byte count.
+adds  x12, x10, #0x2    ; x12 = x10 + 2, advancing past the previous field; `adds` also sets the overflow flag
+                        ;   (`+=` traps on overflow)
+b.vs  <L91>             ; overflow flag set? branch to the trap
+sub   x8, x22, x12      ; x8 = bytes remaining
+cmp   x8, #0x1          ; compare with 1: sets the flags
+b.le  <L32>             ; at most 1 left: throw; each field has its own throw path (its error records the offset)
+adds  x13, x12, #0x2    ; each offset is the previous one plus 2: a chain (x13 needs x12 first)
 b.vs  <L92>             ; overflowed? trap (a separate trap per field)
 sub   x8, x22, x13      ; the same check for this field: bytes remaining,
 cmp   x8, #0x1          ;   at most 1 left?
@@ -4899,49 +4948,57 @@ it: "the cost-model indicates that vectorization is not beneficial" (`Tools/rema
 The branching form, one byte per iteration (15 instructions per byte):
 
 ```asm
+; x0 = the input pointer, x1 = the output pointer, x2 = bytes left, w9 = '+', w8 = '/' (set before the loop).
+; `LBB0_3:` is a label. `[x0], #1` is post-increment: use the address, then add 1 to x0. `csel` is a select: it
+; picks one of two registers by the flags the `cmp` just before it set (`eq` equal, `hi` unsigned higher).
 LBB0_3:
-    ldrb  w10, [x0], #1          ; load a byte, advance
-    cmp   w10, #62
-    csel  w11, w9, w8, eq        ; '+' if 62, else '/'
-    sub   w12, w10, #4           ; the 0–9 offset
-    cmp   w10, #61
-    csel  w11, w11, w12, hi      ; select by v > 61
-    add   w12, w10, #71          ; the a–z offset
-    cmp   w10, #51
-    csel  w11, w11, w12, hi
-    add   w12, w10, #65          ; the A–Z offset
-    cmp   w10, #25
-    csel  w10, w11, w12, hi
-    strb  w10, [x1], #1          ; store one character
-    subs  x2, x2, #1
-    b.ne  LBB0_3
+    ldrb  w10, [x0], #1          ; load a byte into w10, then x0 += 1
+    cmp   w10, #62               ; compare the value with 62
+    csel  w11, w9, w8, eq        ; w11 = (value == 62) ? '+' : '/'
+    sub   w12, w10, #4           ; w12 = value - 4, the 0–9 character
+    cmp   w10, #61               ; compare with 61
+    csel  w11, w11, w12, hi      ; w11 = (value > 61) ? w11 : w12
+    add   w12, w10, #71          ; w12 = value + 71, the a–z character
+    cmp   w10, #51               ; compare with 51
+    csel  w11, w11, w12, hi      ; w11 = (value > 51) ? w11 : w12
+    add   w12, w10, #65          ; w12 = value + 65, the A–Z character
+    cmp   w10, #25               ; compare with 25
+    csel  w10, w11, w12, hi      ; w10 = (value > 25) ? w11 : w12: the character
+    strb  w10, [x1], #1          ; store one character byte at x1, then x1 += 1
+    subs  x2, x2, #1             ; bytes left -= 1, setting the flags
+    b.ne  LBB0_3                 ; not zero: go around again
 ```
 
 The mask form, sixteen bytes per iteration (20 instructions per 16 bytes). `cmlt #0` is the mask: all ones in a lane
 whose high bit is set after the add:
 
 ```asm
+; x9 = input pointer, x10 = output pointer, x11 = bytes left. v2 = 65, v3 = 102, v4 = 6, v5 = 76, v6 = 181, v7 = 66 in
+; every lane; v0 = delta0, v1 = delta1 (the two characters' offsets, passed in). Every `.16b` instruction works on all
+; sixteen byte lanes at once, so "v" below means each lane's value. All adds wrap within a lane (no carry between
+; lanes).
+; `q16` is the whole 128-bit register v16. `[x9], #16` is post-increment: use x9, then add 16 to it.
 LBB2_7:
-    ldr     q16, [x9], #16        ; 16 values
-    add.16b v17, v16, v2          ; v + 65
-    add.16b v18, v16, v3          ; v + 102 (128 − 26)
+    ldr     q16, [x9], #16        ; load 16 values into v16, then x9 += 16
+    add.16b v17, v16, v2          ; v17 = v + 65
+    add.16b v18, v16, v3          ; v18 = v + 102 (128 − 26)
     cmlt.16b v18, v18, #0         ; mask: v >= 26
-    and.16b v18, v18, v4          ; & 6
-    add.16b v18, v18, v17
-    add.16b v19, v16, v5          ; v + 76 (128 − 52)
+    and.16b v18, v18, v4          ; & 6: the extra offset, kept only where the mask is set
+    add.16b v18, v18, v17         ; v + 65, plus 6 where v >= 26
+    add.16b v19, v16, v5          ; v19 = v + 76 (128 − 52)
     cmlt.16b v19, v19, #0         ; mask: v >= 52
     and.16b v19, v19, v6          ; & 181
-    add.16b v16, v16, v7          ; v + 66 (128 − 62)
+    add.16b v16, v16, v7          ; v16 = v + 66 (128 − 62)
     cmlt.16b v16, v16, #0         ; mask: v >= 62
     and.16b v16, v16, v0          ; & delta0
-    add.16b v16, v19, v16
-    add.16b v16, v18, v16
+    add.16b v16, v19, v16         ; v16 = v19 + v16
+    add.16b v16, v18, v16         ; v16 = v18 + v16: the offsets so far
     cmlt.16b v17, v17, #0         ; mask: v + 65 wraps past 127 exactly when v >= 63
     and.16b v17, v17, v1          ; & delta1
-    add.16b v16, v16, v17
-    str     q16, [x10], #16       ; 16 characters
-    subs    x11, x11, #16
-    b.ne    LBB2_7
+    add.16b v16, v16, v17         ; v16 = the 16 characters
+    str     q16, [x10], #16       ; store 16 characters at x10, then x10 += 16
+    subs    x11, x11, #16         ; bytes left -= 16, setting the flags
+    b.ne    LBB2_7                ; not zero: go around again
 ```
 <!-- /viz -->
 
@@ -5202,7 +5259,7 @@ intrinsics ([FOUNDATIONS.md, "Reaching these from Swift"](FOUNDATIONS.md#210-rea
 vector types that Swift imports as `SIMD16<UInt8>`. Swift inlines these, so each call becomes the single instruction:<!-- src: OPTIMIZATION-old.md "9. Reach instructions Swift can't express" -->
 
 ```c
-// CBytesNEON.h (ARM64 branch; the header also has a portable fallback)
+// CBytesNEON.h (ARM64 only; other CPUs and the Portable trait take Swift's lane-at-a-time paths)
 typedef uint8_t bytes_u8x16 __attribute__((ext_vector_type(16)));   // imported as SIMD16<UInt8>
 #define BYTES_INLINE static inline __attribute__((always_inline))
 
@@ -5234,33 +5291,36 @@ instruction is a `static inline` wrapper (`bytes_crc_udot`) and the loop is Swif
 ; The inner loop of Adler32._updateDotProduct: 26 instructions per 128-byte step (13 per 64 bytes).
 ; v0 = ones; v1–v7 and v16 = the weights 128…113, 112…97, …, 16…1; x5 points 64 bytes into the step.
 ; v17 = sum; v26 = prefix; v11 = the step's own byte sum; v25, v24, …, v18 = weighted0…weighted7.
+; x6 = the steps left. Notation: `.4s` means four 32-bit lanes (so `add.4s` adds four pairs of sums at once); `q27` is a
+; whole 16-byte register, so `ldp` loads two of them (32 bytes) in one instruction. `[x5, #-0x40]` is the address
+; x5 - 64: a negative offset, which is why x5 points 64 bytes into the step. `L1:` is a label for the loop's top.
 L1:
-ldp     q27, q28, [x5, #-0x40]  ; bytes 0–31 of the step
-ldp     q29, q30, [x5, #-0x20]  ; bytes 32–63
-ldp     q31, q8, [x5]           ; bytes 64–95
-ldp     q9, q10, [x5, #0x20]    ; bytes 96–127
+ldp     q27, q28, [x5, #-0x40]  ; load bytes 0–31 of the step into v27, v28
+ldp     q29, q30, [x5, #-0x20]  ; bytes 32–63 into v29, v30
+ldp     q31, q8, [x5]           ; bytes 64–95 into v31, v8
+ldp     q9, q10, [x5, #0x20]    ; bytes 96–127 into v9, v10
 add.4s  v26, v17, v26           ; prefix += sum: the byte sum of the steps before this one (carried)
-movi.2d v11, #0                 ; the step's byte sum starts from zero: nothing carries it
-udot.4s v11, v27, v0            ; step += bytes 0–15 · ones: 4 bytes into each 32-bit lane
+movi.2d v11, #0                 ; set v11 to zero: the step's byte sum starts from zero, nothing carries it
+udot.4s v11, v27, v0            ; step += bytes 0–15 · ones: 4 bytes multiplied and summed into each 32-bit lane
 udot.4s v11, v28, v0            ; …one chain of eight udots, 24 cycles of latency, that no later step waits on
-udot.4s v11, v29, v0
-udot.4s v11, v30, v0
-udot.4s v11, v31, v0
-udot.4s v11, v8, v0
-udot.4s v11, v9, v0
-udot.4s v11, v10, v0
+udot.4s v11, v29, v0            ; same for v29 (bytes 32–47)
+udot.4s v11, v30, v0            ; same for v30
+udot.4s v11, v31, v0            ; same for v31
+udot.4s v11, v8, v0             ; same for v8
+udot.4s v11, v9, v0             ; same for v9
+udot.4s v11, v10, v0            ; same for v10 (bytes 112–127)
 add.4s  v17, v11, v17           ; sum += step (carried)
 udot.4s v25, v27, v1            ; weighted0 += bytes 0–15 · (128…113): each accumulator takes one udot a step
-udot.4s v24, v28, v2            ; weighted1
-udot.4s v23, v29, v3            ; weighted2
-udot.4s v22, v30, v4            ; weighted3
-udot.4s v21, v31, v5            ; weighted4
-udot.4s v20, v8, v6             ; weighted5
-udot.4s v19, v9, v7             ; weighted6
-udot.4s v18, v10, v16           ; weighted7
-add     x5, x5, #0x80           ; x5 += 128
-subs    x6, x6, #0x1            ; one step fewer
-b.ne    L1                      ; loop while steps remain
+udot.4s v24, v28, v2            ; weighted1 += bytes 16–31 · their weights (v2)
+udot.4s v23, v29, v3            ; weighted2: bytes 32–47 with v3
+udot.4s v22, v30, v4            ; weighted3: bytes 48–63 with v4
+udot.4s v21, v31, v5            ; weighted4: bytes 64–79 with v5
+udot.4s v20, v8, v6             ; weighted5: bytes 80–95 with v6
+udot.4s v19, v9, v7             ; weighted6: bytes 96–111 with v7
+udot.4s v18, v10, v16           ; weighted7: bytes 112–127 with v16
+add     x5, x5, #0x80           ; x5 += 128 (0x80): the pointer moves to the next step
+subs    x6, x6, #0x1            ; one step fewer; `subs` also sets the flags b.ne reads
+b.ne    L1                      ; flags say the count is not zero: jump back to L1 (loop while steps remain)
 ```
 <!-- src: Bytes/Sources/Bytes/Adler32.swift _updateDotProduct, the package's release build (Tools/loops --target Bytes Bytes 'Adler32.*(checksum|update)' --body: loop 2, 0x2c4–0x328, 26 instructions: 16 udot.4s, 4 ldp, 2 add.4s, add, movi.2d, subs, b.ne); Bytes/Benchmarks/RESULTS.md "2026-11-20, Adler-32: past `udot`'s latency" ("19 vector operations a step (16 udot, 2 add.4s, a movi zeroing the chain), 26 instructions per 128 B") -->
 
@@ -5791,28 +5851,31 @@ index is masked and its address is a constant:<!-- src: probe ~/Scratch/docs-spl
 A computed `static let` (`(0..<16).map { … }`), read as `Tables.computed[i & 15]`:
 
 ```asm
+; x0 = i, the argument. A global's address takes two instructions: `adrp` loads the address of the 4 KB page that
+; holds it (`@PAGE`), and the load or add that follows adds the offset within the page (`@PAGEOFF`).
 adrp  x8, Tables.computed.once@PAGE
-ldr   x8, [x8, Tables.computed.once@PAGEOFF]   ; the once token
-cmn   x8, #1                                    ; -1 means initialized
-b.ne  slow                                      ; not yet: call swift_once, then come back
+ldr   x8, [x8, Tables.computed.once@PAGEOFF]   ; x8 = the once token (a word the runtime sets when initialized)
+cmn   x8, #1                                    ; compare with -1 (cmn adds 1): sets the flags; -1 means initialized
+b.ne  slow                                      ; not -1 (not yet): jump to `slow`, which calls swift_once, then back
 adrp  x8, Tables.computed@PAGE
 ldr   x8, [x8, Tables.computed@PAGEOFF]         ; load the array's storage pointer
-and   x9, x0, #0xf                              ; i & 15
-ldr   x10, [x8, #16]                            ; load the array's count
-cmp   x9, x10                                   ; bounds check
-b.hs  trap
-add   x8, x8, x9, lsl #2
-ldr   w0, [x8, #32]                             ; the element
+and   x9, x0, #0xf                              ; x9 = i & 15
+ldr   x10, [x8, #16]                            ; load the array's count (stored 16 bytes into the storage)
+cmp   x9, x10                                   ; bounds check: compare the index with the count
+b.hs  trap                                      ; index >= count (unsigned): jump to the trap
+add   x8, x8, x9, lsl #2                        ; x8 = storage + index * 4 (`lsl #2` shifts the operand left 2 first)
+ldr   w0, [x8, #32]                             ; w0 = the element, 32 bytes past that (the elements start there)
 ```
 
 A literal `static let` of `InlineArray<4, UInt32>`, read as `Tables.literal[i & 3]`:
 
 ```asm
-and   x8, x0, #0x3                              ; i & 3
-adrp  x9, Tables.literal@PAGE
-add   x9, x9, Tables.literal@PAGEOFF            ; the table's address: a constant
-ldr   w0, [x9, x8, lsl #2]                      ; the element
-ret
+; x0 = i, the argument.
+and   x8, x0, #0x3                              ; x8 = i & 3
+adrp  x9, Tables.literal@PAGE                   ; x9 = the address of the page holding the table
+add   x9, x9, Tables.literal@PAGEOFF            ; x9 += the offset in the page: the table's address, a constant
+ldr   w0, [x9, x8, lsl #2]                      ; w0 = the 4-byte element at x9 + (x8 << 2): the index scaled by 4
+ret                                             ; return; the element is in w0
 ```
 <!-- /viz -->
 
@@ -6831,7 +6894,7 @@ blocks, and checks (none, CRC-32, CRC-64) verified. CRC-64/XZ by slicing-by-8 ta
 liblzma's) but took 18% of xml's decode time. Folded with `pmull`, four 16-byte lanes and 64 bytes per step, it runs 24–41
 GB/s, taking 2–13% of instructions off the Silesia rows.<!-- src: Bytes/Benchmarks/RESULTS.md LZMA "lzma-1 → lzma-2 is the CRC-64" paragraph -->
 bzip2's CRC (CRC-32's polynomial, most significant bit first) has its own slicing-by-8 tables and reuses CRC-32's `pmull`
-folding helper (`bytes_crc_fold`) with non-reflected constants on byte-reversed blocks; it costs 0.2% of the time in
+fold (`CarrylessFold.fold`, through BytesCompression's `CRCFold`) with non-reflected constants on byte-reversed blocks; it costs 0.2% of the time in
 profiles.<!-- src: Bytes/Benchmarks/RESULTS-bzip2.md API -->
 
 **Streaming: a window, not a new loop** (2026-11-22, M1 Max). `LZMA2Decoder` decodes into the caller's whole output, which
@@ -7029,7 +7092,7 @@ optimization:<!-- src: AGENTS.md "Apple's formats" lessons; NativeAEA/Sources/Na
 ### 9. Crypto
 
 Swift cannot name the CPU's AES, SHA, and carry-less-multiply instructions, so `CBytesCrypto` wraps each as a `static
-inline` function (`bytes_aese`, `bytes_aesmc`, `bytes_sha256h`, `bytes_pmull_low`, `bytes_xor3`, …: section 4's pattern),
+inline` function (`bytes_aese`, `bytes_aesmc`, `bytes_sha256h`, `bytes_pmull_low`, `bytes_aesd`, …: section 4's pattern),
 and everything else is Swift, but for P-256's field product, which the optimized build runs in C for clang's carry
 builtins. Without the instructions (the `Portable` trait, other CPUs), AES runs bitsliced rather than through a table (a
 table would leak its index through the cache), and GHASH multiplies by integer products, both in constant time.<!-- src: Bytes/Sources/BytesCrypto/AES.swift header, AESBitsliced.swift, AESGCM.swift header; CBytesCrypto.h "P-256's field" -->
@@ -8068,7 +8131,7 @@ and 3% on Xcode's 30,000 (NativeAEA). What does cost is the quarantine attribute
 **Width is a measurement, and it is not the core count.** With 24 writers and 20,000 files of 1–8 KB, wall time falls
 from 1,491 ms at width 1 to 499 ms at width 6, then rises to 618 ms at 12, while CPU time keeps growing from 1.55 s to
 5.47 s: past the peak the extra threads only add contention inside APFS. Disk's defaults are writers equal to the
-performance cores and a file-system width of the performance cores divided by 4, clamped to 2 through 6. CPU work
+performance cores and a file-system width of the performance cores divided by 4, clamped to 2 through 5 (6 before Disk's lanes). CPU work
 (compressing) runs outside the limiter, which is why more writers than the width help at all (Part II, ["NativeAEA"](#nativeaea-a-decode-pipeline-against-a-file-system)).<!-- src: Disk/RESULTS.md "Writers and the file-system width" tables (20,000 files, 24 writers: wall 1,491 / 848 / 526 / 499 / 522 / 618 / 612 ms at widths 1 / 2 / 4 / 6 / 8 / 12 / 16, CPU 1.55 to 5.47 s) and "**Chosen:** writers = performance cores (24 here), width = performance cores / 4, from 2 to 6" -->
 
 <!-- viz: opt-tech-b-fs-width -->
@@ -8209,8 +8272,8 @@ staging and showing a progress window that polls `ExtractionProgress`.<!-- src: 
 performance ones, and both made the same code in the app minutes slow where the command-line tool took seconds.
 
 - **A GUI app with no frontmost window runs its work at background quality of service.** Every thread sat at priority 4, on
-  the efficiency cores only: Xcode's `.xip` took minutes where `nunarchiver` took 10 s. The fix is two lines: start the work
-  in a child task at `.userInitiated` (`withPriority(.userInitiated)`, in [Part I](#counting-time-and-priority)), and hold
+  the efficiency cores only: Xcode's `.xip` took minutes where `nunarchiver` took 10 s. The fix is two lines: raise the work
+  to `.userInitiated` (`withPriority(.userInitiated)`, in [Part I](#counting-time-and-priority)), and hold
   `ProcessInfo.beginActivity([.userInitiated, .idleSystemSleepDisabled], …)` while any expansion runs, which opts out of
   App Nap and idle sleep. `ps -M -p PID` shows the thread priorities.
 - **Xcode's autogenerated scheme can instrument Release builds for code coverage, packages included.** The result is a
@@ -8391,26 +8454,31 @@ in the `CBytesNEON` C module and a portable fallback. Here is the loop that find
 boundaries (`farStop`), from the release object, with a comment on each group of lines:
 
 ```asm
+; x0 = the head's base address, x2 = the current block's byte offset, x9 = the last offset to try. v0 = 0x20 in every
+; lane, v1 = 0x7F in every lane, v2 = the bit weights. `<L8>`, `<L3>`, `<L0>` are labels (addresses elsewhere in the
+; function; `<L0>` is the loop's top). `.16b` means sixteen byte lanes: the instruction works on every lane at once.
+; `cbnz` and `tbnz` test a register directly; `b.ge` reads the flags the `cmp` before it set.
 farStop loop:                         ; one 64-byte block per iteration; 29 instructions
-    tbnz   x2, #0x3f, <L8>            ; the `byteBlock` precondition (offset >= 0): never taken here
-    add    x8, x0, x2                 ; the block's address
-    ldp    q3, q4, [x8]               ; bytes 0-31 (two 16-byte loads in one instruction)
-    ldp    q5, q6, [x8, #0x20]        ; bytes 32-63
-    cmhi.16b v7, v0, v3               ; the test: byte < 0x20 (v0 holds 0x20 in every lane) ...
-    cmeq.16b v3, v3, v1               ; ... or byte == 0x7F (v1 holds 0x7F) ...
-    orr.16b  v3, v7, v3               ; ... three instructions per 16 bytes, twelve in all
+    tbnz   x2, #0x3f, <L8>            ; test bit 63 of x2 (the sign) and branch if set: the `byteBlock` precondition
+                                      ;   (offset >= 0), never taken here
+    add    x8, x0, x2                 ; x8 = the block's address
+    ldp    q3, q4, [x8]               ; bytes 0-31 into v3, v4 (two 16-byte loads in one instruction)
+    ldp    q5, q6, [x8, #0x20]        ; bytes 32-63 into v5, v6
+    cmhi.16b v7, v0, v3               ; per lane, v7 = 0xFF where 0x20 > byte (unsigned): byte < 0x20 ...
+    cmeq.16b v3, v3, v1               ; ... v3 = 0xFF where byte == 0x7F (v1 holds 0x7F) ...
+    orr.16b  v3, v7, v3               ; ... the two ORed: three instructions per 16 bytes, twelve in all
     ...                               ; the same three for q4, q5, q6
     and.16b  v3, v3, v2               ; AND each lane with its bit weight (1, 2, 4 ... 128, twice per vector)
     ...                               ; four of these, one per vector
     addp.16b v3, v3, v4               ; pairwise adds sum the weighted lanes: three rounds
     addp.16b v4, v5, v6               ;   (a lane's bit lands in its byte position)
-    addp.16b v3, v3, v4
-    addp.16b v3, v3, v3
-    fmov   x8, d3                     ; the 64-bit mask, in a general register
-    cbnz   x8, <L3>                   ; any stop in the block? then done
-    add    x2, x2, #0x40              ; next block
-    cmp    x9, x2
-    b.ge   <L0>
+    addp.16b v3, v3, v4               ; second round
+    addp.16b v3, v3, v3               ; last round: the 64 mask bits are in the low half of v3
+    fmov   x8, d3                     ; move the low 64 bits of v3 to x8: the 64-bit mask, in a general register
+    cbnz   x8, <L3>                   ; x8 != 0: any stop in the block? then leave the loop
+    add    x2, x2, #0x40              ; next block: offset += 64 (0x40)
+    cmp    x9, x2                     ; compare the last offset with the new one
+    b.ge   <L0>                       ; last >= offset (signed): go around again
 ```
 <!-- src: Tools/loops HTTPBytes/.build/agent-tools/HTTP1.o 'farStop' --body (release object; 29 instructions after Bytes' 2026-11-25 unchecked block loads, 48 before: HTTPBytes/RESULTS.md "2026-11-25: Bytes' block loads and `cmeq` matching"; depth 0, vector128: 4 addp.16b, 4 and.16b, 4 cmeq.16b, 4 cmhi.16b, 4 orr.16b, 2 add, 2 ldp, 1 b.ge, 1 cbnz, 1 cmp, 1 fmov, 1 tbnz; listing abbreviated by repeating-groups); the test's 12 vector operations per 64 bytes: HTTPBytes/Sources/HTTPBytes/Method.swift controlOrDelete doc ("On 64-byte blocks, 12 vector operations instead of 20") -->
 
@@ -10053,9 +10121,9 @@ state the decoders are suspended on a full buffer pool, so they are not competin
 The general lesson, from AGENTS.md: "Measure before adding an executor."
 <!-- src: LESSONS.md "CPU-bound tasks filling the cooperative pool didn't starve the others ... Measure before adding an executor" -->
 
-The entry points are the one place priority is set: an async `main` task is at priority 21, so `run()` starts one child at
-`.userInitiated`, the quality of service the old threads had. That is now `BytesAsync`'s `withPriority(_:operation:)`, which
-the app uses too (Part II, ["Nunarchiver"](#nunarchiver-the-app-and-its-two-traps)).
+The entry points are the one place priority is set: an async `main` task is at priority 21, so `run()` starts its work in
+`Task(priority: .userInitiated)`, the quality of service the old threads had. The app raises its caller with
+`BytesAsync`'s `withPriority(_:operation:)` instead (Part II, ["Nunarchiver"](#nunarchiver-the-app-and-its-two-traps)).
 <!-- src: NativeAEA/ARCHITECTURE.md §1; NativeAEA/RESULTS.md "What mattered" ("the async main task is at 21, the old threads were user-initiated") -->
 
 #### 3.4 One cancellation handler, and cancellation that releases everything
@@ -11195,7 +11263,7 @@ the processor and compiler terms the parts use. Those are explained at length in
 - **Bit-field extract and insert (`ubfx`, `bfi`)**: take a run of bits out of a register, or put one into a register,
   in one instruction.
 - **Block mask (`ByteBlock`)**: 64 bytes tested into one 64-bit integer, byte `i` in bit `i`, made from four `ByteLanes` tests;
-  on NEON, `bytes_movemask64` (four `and`, four `addp`, one move). The building block of a structural index.
+  on NEON, `ByteBlock.gather` (four `and`, four `addp`, one move). The building block of a structural index.
 - **Bounds check**: a test that an index or offset is within a buffer, with a trap or throw if not.
 - **Braided CRC**: zlib's table-driven CRC that runs five independent CRCs over interleaved 8-byte words and combines them
   in the last block, which works because a CRC is linear; it turns a latency chain into load-bound work.

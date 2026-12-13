@@ -76,7 +76,7 @@ import Testing
     /// the mismatches.
     static func mismatches(_ times: [(UInt16, UInt16)], in zone: TimeZone) -> [String] {
         let calendar = calendar(zone)
-        var converter = DOSTimeConverter(timeZone: zone)
+        guard var converter = DOSTimeConverter(timeZoneIdentifier: zone.identifier) else { return ["\(zone.identifier): no converter"] }
         var failures: [String] = []
         for (date, time) in times {
             let expected = reference(date, time, calendar)

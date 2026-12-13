@@ -38,7 +38,20 @@ package enum DataIndependentTiming {
     }()
 
     /// Whether PSTATE.DIT is set on this thread now (false where the CPU doesn't have it).
-    package static var isSet: Bool { isAvailable && bytes_dit_current() == 1 }
+    package static var isSet: Bool { isAvailable && (bytes_dit_read() &>> 24) & 1 == 1 }
+
+    /// Sets PSTATE.DIT directly (the register's bit 24) and returns the register as it was, for `restoreRegister(_:)`:
+    /// CryptoTiming's `--dit`, which measures the bare `msr` pair. Traps where the CPU lacks FEAT_DIT.
+    package static func setRegister() -> UInt64 {
+        let previous = bytes_dit_read()
+        bytes_dit_write(1 &<< 24)
+        return previous
+    }
+
+    /// Puts PSTATE.DIT back as `setRegister()` found it.
+    package static func restoreRegister(_ previous: UInt64) {
+        bytes_dit_write(previous)
+    }
     #else
     package static var isAvailable: Bool { false }
     package static var isSet: Bool { false }

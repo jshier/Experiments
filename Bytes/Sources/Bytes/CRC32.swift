@@ -145,6 +145,17 @@ public struct CRC32: Hashable, Sendable {
         #endif
     }
 
+    /// The byte-at-a-time table (reflected polynomial 0xEDB88320): entry `b` is the register's change for byte `b`,
+    /// zlib's `crc_table` and unrar's `CRCTab`. For ciphers that index it directly (RAR 1.5's and 2.0's key schedules);
+    /// a CRC a byte at a time is ``updateRegister(_:byte:)``'s, which uses `crc32b` where it can.
+    ///
+    /// A copy of the table `update(_:)` uses on CPUs without CRC instructions, for a value to hold: one 1 KB copy per
+    /// read, with no lazy initialization.
+    public static var byteTable: InlineArray<256, UInt32> {
+        // Table 7 of the first set (CRC32Tables.swift).
+        InlineArray { index in tables[7 &* 256 &+ index] }
+    }
+
     /// `a·b` modulo the CRC polynomial, both bit-reflected (zlib's `multmodp`).
     @inline(__always)
     static func multiply(_ a: UInt32, _ b: UInt32) -> UInt32 {
@@ -233,35 +244,35 @@ extension CRC32 {
         let fold1536 = Self.fold1536
         while reader.remainingByteCount >= 192 {
             block = BytesReader(try! reader.read(byteCount: 192))
-            x0 = bytes_crc_fold(x0, next(&block), fold1536)
-            x1 = bytes_crc_fold(x1, next(&block), fold1536)
-            x2 = bytes_crc_fold(x2, next(&block), fold1536)
-            x3 = bytes_crc_fold(x3, next(&block), fold1536)
-            x4 = bytes_crc_fold(x4, next(&block), fold1536)
-            x5 = bytes_crc_fold(x5, next(&block), fold1536)
-            x6 = bytes_crc_fold(x6, next(&block), fold1536)
-            x7 = bytes_crc_fold(x7, next(&block), fold1536)
-            x8 = bytes_crc_fold(x8, next(&block), fold1536)
-            x9 = bytes_crc_fold(x9, next(&block), fold1536)
-            x10 = bytes_crc_fold(x10, next(&block), fold1536)
-            x11 = bytes_crc_fold(x11, next(&block), fold1536)
+            x0 = CarrylessFold.fold(x0, next(&block), fold1536)
+            x1 = CarrylessFold.fold(x1, next(&block), fold1536)
+            x2 = CarrylessFold.fold(x2, next(&block), fold1536)
+            x3 = CarrylessFold.fold(x3, next(&block), fold1536)
+            x4 = CarrylessFold.fold(x4, next(&block), fold1536)
+            x5 = CarrylessFold.fold(x5, next(&block), fold1536)
+            x6 = CarrylessFold.fold(x6, next(&block), fold1536)
+            x7 = CarrylessFold.fold(x7, next(&block), fold1536)
+            x8 = CarrylessFold.fold(x8, next(&block), fold1536)
+            x9 = CarrylessFold.fold(x9, next(&block), fold1536)
+            x10 = CarrylessFold.fold(x10, next(&block), fold1536)
+            x11 = CarrylessFold.fold(x11, next(&block), fold1536)
         }
 
         // Combine the lanes, each folded 16 bytes into the next, then the remaining whole blocks.
         let fold128 = Self.fold128
-        var x = bytes_crc_fold(x0, x1, fold128)
-        x = bytes_crc_fold(x, x2, fold128)
-        x = bytes_crc_fold(x, x3, fold128)
-        x = bytes_crc_fold(x, x4, fold128)
-        x = bytes_crc_fold(x, x5, fold128)
-        x = bytes_crc_fold(x, x6, fold128)
-        x = bytes_crc_fold(x, x7, fold128)
-        x = bytes_crc_fold(x, x8, fold128)
-        x = bytes_crc_fold(x, x9, fold128)
-        x = bytes_crc_fold(x, x10, fold128)
-        x = bytes_crc_fold(x, x11, fold128)
+        var x = CarrylessFold.fold(x0, x1, fold128)
+        x = CarrylessFold.fold(x, x2, fold128)
+        x = CarrylessFold.fold(x, x3, fold128)
+        x = CarrylessFold.fold(x, x4, fold128)
+        x = CarrylessFold.fold(x, x5, fold128)
+        x = CarrylessFold.fold(x, x6, fold128)
+        x = CarrylessFold.fold(x, x7, fold128)
+        x = CarrylessFold.fold(x, x8, fold128)
+        x = CarrylessFold.fold(x, x9, fold128)
+        x = CarrylessFold.fold(x, x10, fold128)
+        x = CarrylessFold.fold(x, x11, fold128)
         while reader.remainingByteCount >= 16 {
-            x = bytes_crc_fold(x, try! reader.load(SIMD16<UInt8>.self), fold128)
+            x = CarrylessFold.fold(x, try! reader.load(SIMD16<UInt8>.self), fold128)
         }
 
         // The CRC (from zero) of the 16 folded bytes is the register's state after everything folded.

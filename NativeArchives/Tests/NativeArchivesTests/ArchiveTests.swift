@@ -243,7 +243,12 @@ import Testing
 
     /// A compressed tar or cpio is the archive it holds (found from its first decoded bytes, whatever its name):
     /// expanded as its tree, not as one `.tar` file.
-    @Test(arguments: [("Tree.tgz", ["-c", "-z", "-f"]), ("Tree.tar.xz", ["-c", "-J", "-f"]), ("Tree.cpgz", [])])
+    @Test(arguments: [
+        ("Tree.tgz", ["-c", "-z", "-f"]), ("Tree.tar.xz", ["-c", "-J", "-f"]), ("Tree.cpgz", []),
+        ("Tree.tar.lz", ["-c", "--lzip", "-f"]), ("Tree.tlz", ["-c", "--lzip", "-f"]),
+        // A plain tar, compressed here: `tar` writes no Brotli.
+        ("Tree.tar.br", ["-c", "-f"]),
+    ])
     func compressedArchivesExpandAsTheirTree(name: String, tarArguments: [String]) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
@@ -257,6 +262,11 @@ import Testing
             try ExternalTool.run("/usr/bin/ditto", ["-c", "-z", "--keepParent", source.appending(path: "Project").path, path.string])
         } else {
             try ExternalTool.run("/usr/bin/tar", tarArguments + [path.string, "Project"], in: source)
+            if name.hasSuffix(".br") {
+                var compressor = try Compressor(for: .brotli())
+                let tar = try [UInt8](Data(contentsOf: URL(filePath: path.string)))
+                try Data(compressor.compressAll(tar.span.bytes)).write(to: URL(filePath: path.string))
+            }
         }
         try FileManager.default.removeItem(at: source)
         let archive = try Archive.open(path)
@@ -266,6 +276,36 @@ import Testing
         #expect(expanded.path.lastComponent?.string == "Project")
         #expect(expanded.summary.files == 2)
         #expect(try readItem(at: URL(filePath: expanded.path.appending("hello.txt").string)).contents == Array("hello\n".utf8))
+    }
+
+    /// A plain XAR archive (bsdtar's) through the archive layer: listed, verified, expanded as its tree; the same
+    /// archive named `.pkg` is an installer package, recognized and not read.
+    @Test func xar() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
+        defer { directory.remove() }
+        let source = directory.url.appending(path: "source")
+        try FileManager.default.createDirectory(at: source.appending(path: "Project/inner"), withIntermediateDirectories: true)
+        try Data("hello\n".utf8).write(to: source.appending(path: "Project/hello.txt"))
+        try Data(SampleBytes.random(10_000)).write(to: source.appending(path: "Project/inner/long.bin"))
+        let path = FilePath(directory.path("Tree.xar").path(percentEncoded: false))
+        try ExternalTool.run("/usr/bin/bsdtar", ["-c", "--format", "xar", "-f", path.string, "Project"], in: source)
+        try FileManager.default.removeItem(at: source)
+        let archive = try Archive.open(path)
+        #expect(archive.format == .xar)
+        var listed: [String] = []
+        try await archive.list { listed.append($0.path) }
+        #expect(Set(listed) == ["Project", "Project/hello.txt", "Project/inner", "Project/inner/long.bin"])
+        #expect(try await archive.verify().isEmpty)
+        archive.close()
+        let expanded = try await ArchiveExpansion.expand(path)
+        #expect(expanded.path.lastComponent?.string == "Project")
+        #expect(expanded.summary.files == 2)
+        #expect(try readItem(at: URL(filePath: expanded.path.appending("hello.txt").string)).contents == Array("hello\n".utf8))
+
+        let package = FilePath(directory.path("Installer.pkg").path(percentEncoded: false))
+        try FileManager.default.copyItem(atPath: path.string, toPath: package.string)
+        let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(package) }
+        #expect(error?.message == "“Installer.pkg”, an installer package, can’t be read.")
     }
 
     /// A gzipped file that isn't a tar stays one file, even named `.tgz`.
@@ -412,26 +452,48 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).count == names.count + 1)
     }
 
-    /// Encrypted RAR archives (headers, or only data) can't be decrypted yet: said so at opening, with no password asked.
+    /// Encrypted RAR archives (RAR5 and RAR 1.5–4.x, headers or only data) ask for their password before anything is
+    /// made, again for a wrong one, and open, verify, and extract with the right one.
     @Test(
         .enabled(if: (try? TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar5_encrypted.rar")) != nil, "run `Tools/test-data fetch rar-samples`"),
-        arguments: ["test_read_format_rar5_encrypted.rar", "test_read_format_rar5_encrypted_filenames.rar"]
+        arguments: [
+            "libarchive-test/test_read_format_rar5_encrypted_filenames.rar", "libarchive-test/test_read_format_rar4_encrypted_filenames.rar",
+            "rarfile/rar5-psw.rar", "junrar/test/resources/com/github/junrar/password/rar4-password-junrar.rar",
+        ]
     )
-    func encryptedRarIsUnsupported(name: String) throws {
-        let path = try FilePath(TestData.file(set: "rar-samples", name: "libarchive-test/\(name)").path(percentEncoded: false))
-        let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(path) }
-        guard case .unsupported? = error else { Issue.record("\(String(describing: error))"); return }
-        #expect(error?.message == "“\(name)”, an encrypted RAR archive, can’t be read.")
+    func encryptedRarAsksForItsPassword(name: String) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let path = try FilePath(TestData.file(set: "rar-samples", name: name).path(percentEncoded: false))
+        let password = name.contains("junrar") ? "junrar" : "password"
+        let asked = #expect(throws: ArchiveError.self) { _ = try Archive.open(path) }
+        guard case let .credential(request)? = asked else { Issue.record("\(String(describing: asked))"); return }
+        #expect(request == CredentialRequest(kind: .password))
+        // A wrong password: refused at opening (encrypted headers, RAR5's check value), or else at extraction, once
+        // every encrypted file fails its checksum (RAR 1.5–4.x).
+        let wrong = ArchiveCredentials(values: [.password: password + "x"])
+        do {
+            let archive = try Archive.open(path, credentials: wrong)
+            defer { archive.close() }
+            let refused = await #expect(throws: ArchiveError.self) { _ = try await archive.extract(to: FilePath(directory.path("wrong").path(percentEncoded: false))) }
+            guard case let .credential(request)? = refused else { Issue.record("\(String(describing: refused))"); return }
+            #expect(request == CredentialRequest(kind: .password, isRetry: true))
+        } catch {
+            guard case let .credential(request) = error else { Issue.record("\(error)"); return }
+            #expect(request == CredentialRequest(kind: .password, isRetry: true))
+        }
+        let archive = try Archive.open(path, credentials: ArchiveCredentials(values: [.password: password]))
+        defer { archive.close() }
+        #expect(try await archive.verify().isEmpty)
+        let summary = try await archive.extract(to: FilePath(directory.path("out").path(percentEncoded: false)))
+        #expect(summary.failures.isEmpty && summary.files > 0)
     }
 
-    /// RAR 1.4, RAR 1.5–4.x, and formats newer than RAR5 are recognized and can't be read yet: unsupported, as a XAR
-    /// archive is, not damage.
+    /// Formats newer than RAR5 are recognized and can't be read: unsupported, as a XAR archive is, not damage.
     @Test(arguments: [
-        ("old14.rar", Array("RE~^".utf8), "a RAR 1.4 archive"),
-        ("old15.rar", Array("Rar!".utf8) + [0x1A, 0x07, 0x00], "a RAR 1.5–4.x archive"),
         ("newer.rar", Array("Rar!".utf8) + [0x1A, 0x07, 0x02], "a RAR format newer than 5 (signature version 2)"),
     ])
-    func olderRarIsUnsupported(name: String, signature: [UInt8], what: String) throws {
+    func newerRarIsUnsupported(name: String, signature: [UInt8], what: String) throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
         defer { directory.remove() }
         let path = directory.path(name)
@@ -441,12 +503,184 @@ import Testing
         #expect(error?.message == "“\(name)”, \(what), can’t be read.")
     }
 
-    /// A real RAR 4 archive (libarchive's): unsupported.
+    /// A real RAR 4 archive (libarchive's): verified and extracted, its compressed files decoded.
     @Test(.enabled(if: (try? TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar.rar")) != nil, "run `Tools/test-data fetch rar-samples`"))
-    func rar4IsUnsupported() throws {
+    func rar4() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
         let path = try FilePath(TestData.file(set: "rar-samples", name: "libarchive-test/test_read_format_rar.rar").path(percentEncoded: false))
-        let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(path) }
-        #expect(error?.message == "“test_read_format_rar.rar”, a RAR 1.5–4.x archive, can’t be read.")
+        let archive = try Archive.open(path)
+        defer { archive.close() }
+        #expect(archive.format == .rar)
+        #expect(try await archive.verify().isEmpty)
+        let summary = try await archive.extract(to: FilePath(directory.path("out").path(percentEncoded: false)))
+        #expect(summary.failures.isEmpty && summary.files > 0)
+    }
+
+    /// A classic StuffIt archive through the archive layer: listed, verified, and extracted with its forks and Finder
+    /// information; a StuffIt X archive opens and lists.
+    @Test(.enabled(if: (try? TestData.file(set: "stuffit-samples", name: "archive.org-mg-icons/dilbert_icons.sit")) != nil, "run `Tools/test-data fetch stuffit-samples`"))
+    func stuffIt() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let path = try FilePath(TestData.file(set: "stuffit-samples", name: "archive.org-mg-icons/dilbert_icons.sit").path(percentEncoded: false))
+        let archive = try Archive.open(path)
+        defer { archive.close() }
+        #expect(archive.format == .stuffIt)
+        var listed: [String] = []
+        try await archive.list { listed.append($0.path) }
+        #expect(listed.count == 27 && listed.contains("dilbert icons/alice"), "\(listed)")
+        #expect(try await archive.verify().isEmpty)
+        let out = directory.path("out")
+        let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)))
+        #expect(summary.failures.isEmpty && summary.files == 26)
+        let alice = out.appending(path: "dilbert icons/alice").path(percentEncoded: false)
+        #expect(extendedAttribute("com.apple.ResourceFork", of: alice)?.isEmpty == false)
+        #expect(extendedAttribute("com.apple.FinderInfo", of: alice).map { Array($0.prefix(8)) } == Array("TEXTttxt".utf8))
+
+        let sitx = try Archive.open(FilePath(TestData.file(set: "stuffit-samples", name: "archive.org-misc/BirdFluWAVE.sitx").path(percentEncoded: false)))
+        defer { sitx.close() }
+        var entries: [String] = []
+        try await sitx.list { entries.append($0.path) }
+        #expect(sitx.format == .stuffIt && entries.contains("BirdFluWAVE/Strain"), "\(entries)")
+    }
+
+    /// Encrypted StuffIt archives ask for the password, a wrong one again, before anything is extracted: classic DES
+    /// (its `MKey` from the BinHex wrapper's resource fork) and StuffIt 5's RC4. A bare classic `.sit` (its resource fork,
+    /// with the `MKey`, lost) opens, and its encrypted forks fail as unsupported encryption.
+    @Test(.enabled(if: (try? TestData.file(set: "stuffit-samples", name: "ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit.hqx")) != nil, "run `Tools/test-data fetch stuffit-samples`"))
+    func stuffItPasswords() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        for name in ["testfile.stuffit45_dlx.mac9.password.sit.hqx", "testfile.stuffit651_dlx.mac9.password.sit"] {
+            let path = try FilePath(TestData.file(set: "stuffit-samples", name: "ssokolow-stuffit-test-files/" + name).path(percentEncoded: false))
+            for (credentials, isRetry) in [(ArchiveCredentials(), false), (ArchiveCredentials(values: [.password: "wrong"]), true)] {
+                let refused = #expect(throws: ArchiveError.self) { _ = try Archive.open(path, credentials: credentials) }
+                guard case let .credential(request)? = refused else { Issue.record("\(name): \(String(describing: refused))"); continue }
+                #expect(request == CredentialRequest(kind: .password, isRetry: isRetry), "\(name)")
+            }
+            let archive = try Archive.open(path, credentials: ArchiveCredentials(values: [.password: "password"]))
+            defer { archive.close() }
+            #expect(archive.format == .stuffIt)
+            #expect(try await archive.verify().isEmpty, "\(name)")
+            let summary = try await archive.extract(to: FilePath(directory.path(name).path(percentEncoded: false)))
+            #expect(summary.failures.isEmpty && summary.files > 0, "\(name)")
+        }
+        let bare = try Archive.open(FilePath(TestData.file(set: "stuffit-samples", name: "ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit").path(percentEncoded: false)))
+        defer { bare.close() }
+        let failures = try await bare.verify()
+        #expect(!failures.isEmpty && failures.allSatisfy { if case .stuffIt(.encrypted) = $0.error { true } else { false } })
+    }
+
+    /// A StuffIt archive split by StuffIt's segmenter (parts made here as XADMaster reads them: no sample exists) is read
+    /// as the archive, from any part: the same entries as the archive alone.
+    @Test(.enabled(if: (try? TestData.file(set: "stuffit-samples", name: "archive.org-mg-icons/dilbert_icons.sit")) != nil, "run `Tools/test-data fetch stuffit-samples`"))
+    func stuffItSplit() async throws {
+        let original = try FilePath(TestData.file(set: "stuffit-samples", name: "archive.org-mg-icons/dilbert_icons.sit").path(percentEncoded: false))
+        let bytes = try [UInt8](Data(contentsOf: URL(filePath: original.string)))
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let pieceSize = bytes.count / 3 + 1
+        var paths: [FilePath] = []
+        for (index, start) in stride(from: 0, to: bytes.count, by: pieceSize).enumerated() {
+            var header = [UInt8](repeating: 0, count: 100)
+            header[0] = 0xB0
+            header[1] = 0x56
+            header[3] = UInt8(index + 1)
+            let name = Array("dilbert_icons.sit".utf8)
+            header[4] = UInt8(name.count)
+            header.replaceSubrange(5..<(5 + name.count), with: name)
+            header.replaceSubrange(68..<76, with: Array("SIT!SIT!".utf8))
+            for (offset, value) in [(86, 0), (90, bytes.count)] {
+                for byte in 0..<4 {
+                    header[offset + byte] = UInt8(truncatingIfNeeded: value >> (24 - 8 * byte))
+                }
+            }
+            let url = directory.path("dilbert_icons.sit.\(index + 1)")
+            try Data(header + bytes[start..<min(bytes.count, start + pieceSize)]).write(to: url)
+            paths.append(FilePath(url.path(percentEncoded: false)))
+        }
+        #expect(paths.count == 3)
+        let plain = try Archive.open(original)
+        defer { plain.close() }
+        var expected: [String] = []
+        try await plain.list { expected.append($0.path) }
+        for path in [paths[0], paths[2]] {
+            let split = try Archive.open(path)
+            defer { split.close() }
+            #expect(split.format == .stuffIt, "\(path)")
+            var listed: [String] = []
+            try await split.list { listed.append($0.path) }
+            #expect(listed == expected)
+            #expect(try await split.verify().isEmpty)
+        }
+    }
+
+    /// A StuffIt archive in MacBinary, BinHex, or AppleSingle is read as the archive: the same entries and failures as
+    /// the archive alone (classic and StuffIt 5; StuffIt X too). A wrapped file that isn’t one this reads (Compact Pro) is the
+    /// wrapper’s.
+    @Test(.enabled(if: (try? TestData.file(set: "stuffit-samples", name: "ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sit")) != nil, "run `Tools/test-data fetch stuffit-samples`"))
+    func stuffItWrapped() async throws {
+        func open(_ name: String) throws -> Archive {
+            try Archive.open(FilePath(TestData.file(set: "stuffit-samples", name: name).path(percentEncoded: false)))
+        }
+        func contents(_ archive: Archive) async throws -> (paths: [String], failures: [String]) {
+            var paths: [String] = []
+            try await archive.list { paths.append($0.path) }
+            let failures = try await archive.verify().map(\.path)
+            return (paths, failures)
+        }
+        for base in ["ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sit", "ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sit"] {
+            let plain = try open(base)
+            defer { plain.close() }
+            let expected = try await contents(plain)
+            #expect(!expected.paths.isEmpty)
+            for wrapper in [".bin", ".hqx", base.contains("45") ? ".AS" : ".as"] {
+                let wrapped = try open(base + wrapper)
+                defer { wrapped.close() }
+                #expect(wrapped.format == .stuffIt, "\(base + wrapper)")
+                let found = try await contents(wrapped)
+                #expect(found.paths == expected.paths && found.failures == expected.failures, "\(base + wrapper)")
+            }
+        }
+        // A MacBinary `.sit` from the wild, extracted.
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        let bin = try open("archive.org-Macintosh_Garden_Applications_2021_K/KeyboardCombiner.sit_.bin")
+        defer { bin.close() }
+        let summary = try await bin.extract(to: FilePath(directory.path("out").path(percentEncoded: false)))
+        #expect(bin.format == .stuffIt && summary.failures.isEmpty && summary.files > 0)
+        // Not StuffIt inside: the wrapper’s file; StuffIt X inside: the archive.
+        let compactPro = try open("archive.org-mg-icons/Dave_Aitken.hqx")
+        defer { compactPro.close() }
+        #expect(compactPro.format == .macEncoded(.binHex))
+        let sitx = try open("ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sitx.as")
+        defer { sitx.close() }
+        #expect(sitx.format == .stuffIt)
+        // A Windows self-extractor is StuffIt; another program named `.exe` is nothing.
+        let exe = try open("ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.exe")
+        defer { exe.close() }
+        var exePaths: [String] = []
+        try await exe.list { exePaths.append($0.path) }
+        #expect(exe.format == .stuffIt && !exePaths.isEmpty)
+        let program = directory.path("program.exe")
+        try Data(Array("MZ".utf8) + [UInt8](repeating: 0, count: 600)).write(to: program)
+        #expect(throws: ArchiveError.self) { _ = try Archive.open(FilePath(program.path(percentEncoded: false))) }
+        #expect(ArchiveExpansion.folderName(for: FilePath("/tmp/Old Stuff.sit.hqx")) == "Old Stuff")
+        #expect(ArchiveExpansion.folderName(for: FilePath("/tmp/App.SEA.bin")) == "App")
+    }
+
+    /// The expansion's warning: quarantine, items not made, and resource forks (one and several); nothing for the rest.
+    @Test func shortfallWarnings() {
+        #expect(ArchiveExpansion.warning(for: VolumeShortfalls(copiedHardLinks: 3, itemsWithoutFlags: 2)) == nil)
+        #expect(
+            ArchiveExpansion.warning(for: VolumeShortfalls(filesWithoutResourceForks: 1))
+                == "1 file was made without its resource fork: the volume doesn’t keep it. Classic Mac applications and documents may not open without their forks."
+        )
+        #expect(
+            ArchiveExpansion.warning(for: VolumeShortfalls(unsupportedItems: 1, filesWithoutResourceForks: 2))
+                == "1 link or special file wasn’t made: the volume can’t hold it. 2 files were made without their resource forks: the volume doesn’t keep them. Classic Mac applications and documents may not open without their forks."
+        )
     }
 
     /// ``ArchiveOptions/disk`` reaches ZIP whole: with `stopsOnFirstFailure` off a damaged entry is a failure in the

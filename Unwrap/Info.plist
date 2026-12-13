@@ -21,7 +21,16 @@
 
 	RAR (.rar, every volume of a set: NAME.partN.rar) has only a dynamic type on macOS 27.2, so it's imported as
 	com.rarlab.rar-archive, RARLAB's identifier (2026-12-10).
+
+	StuffIt (.sit, and Mac .sea, which the system types the same) is the system's com.stuffit.archive.sit (2026-12-12).
+	StuffIt X (com.stuffit.archive.sitx) is claimed since its Brimstone, Cyanide, Iron, and Deflate streams decode
+	(2026-12-12); its encryption, Darkhorse, and Blend fail per entry, and an encrypted catalog is unsupported.
+
+	lzip (.lz, and .tlz, a tar in lzip) and Brotli (.br) have only dynamic types on macOS 27.2, so they're imported as
+	org.nongnu.lzip-archive and org.brotli.brotli-compressed-data; a plain XAR archive (.xar) is the system's
+	com.apple.xar-archive, and installer packages (.pkg, com.apple.installer-package-archive) aren't claimed (2026-12-12).
 	-->
+
 	<!--
 	Launched background-only, so launching to expand archives doesn't take the keyboard from the app the person is in:
 	LaunchServices brings a launched regular app to the front before any of its code runs. The app makes itself a
@@ -135,6 +144,51 @@
 				</array>
 			</dict>
 		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.nongnu.lzip-archive</string>
+			<key>UTTypeDescription</key>
+			<string>lzip Compressed File</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lz</string>
+					<string>tlz</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-lzip</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.brotli.brotli-compressed-data</string>
+			<key>UTTypeDescription</key>
+			<string>Brotli Compressed File</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>br</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-brotli</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
@@ -185,6 +239,8 @@
 				<string>public.z-archive</string>
 				<string>org.lz4.lz4-archive</string>
 				<string>com.apple.lzfse-archive</string>
+				<string>org.nongnu.lzip-archive</string>
+				<string>org.brotli.brotli-compressed-data</string>
 			</array>
 		</dict>
 		<dict>
@@ -209,6 +265,19 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.rarlab.rar-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>StuffIt Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(UNWRAP_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.stuffit.archive.sit</string>
+				<string>com.stuffit.archive.sitx</string>
 			</array>
 		</dict>
 		<dict>
@@ -257,6 +326,18 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.apple.xip-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>XAR Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(UNWRAP_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.apple.xar-archive</string>
 			</array>
 		</dict>
 	</array>

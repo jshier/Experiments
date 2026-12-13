@@ -262,3 +262,63 @@ func extract(
         }
     }
 }
+
+/// A file's data and its resource fork, ranges of a ``Tree``'s contents (``ForkedSource``).
+struct ForkedContents: Sendable {
+    var data: Range<Int>
+    var fork: Range<Int>
+}
+
+/// A tree's files, each with a resource fork the source writes (``FileOutput/writeResourceFork(_:)``) in two pieces
+/// before its data, as classic StuffIt stores it.
+struct ForkedSource: ContentSource, @unchecked Sendable {
+    // Unchecked: the tree is made once in a benchmark's setup, read only after.
+    let tree: Tree
+
+    func write(_ contents: ForkedContents, to output: inout FileOutput) async throws(EntryError<Never>) {
+        // Spans over the tree's buffer: the ranges are within it (made by the tree), and the tree outlives the
+        // extraction; each span is used only during its call.
+        let base = UnsafeRawPointer(tree.contents.baseAddress!)
+        let half = contents.fork.count / 2
+        do throws(DiskError) {
+            try await output.writeResourceFork(RawSpan(_unsafeStart: base + contents.fork.lowerBound, byteCount: half))
+            try await output.writeResourceFork(RawSpan(_unsafeStart: base + contents.fork.lowerBound + half, byteCount: contents.fork.count - half))
+            try await output.write(RawSpan(_unsafeStart: base + contents.data.lowerBound, byteCount: contents.data.count))
+        } catch {
+            throw .disk(error)
+        }
+    }
+
+    func release(_ contents: ForkedContents) {}
+}
+
+/// Extracts `tree`'s directories and files into `path` through the scheduler, each file with a resource fork of `fork`
+/// bytes (the tree's first bytes: every file's first is longer).
+@discardableResult
+func extractForked(_ tree: Tree, into path: FilePath, fork: Int, options: ExtractionSettings = .init()) async throws -> ExtractionReport<Never> {
+    let destination = try Destination(path)
+    defer { destination.close() }
+    var options = options
+    var expected = ExpectedWork()
+    for entry in tree.entries {
+        expected.addEntry(fileBytes: entry.kind == .file ? UInt64(entry.data.count + fork) : nil)
+    }
+    options.expectedWork = expected
+    let times = EntryTimes(modification: Timestamp(seconds: 1_700_000_000))
+    return try await Extraction.run(into: destination, source: ForkedSource(tree: tree), settings: options) { (planner: inout Planner<ForkedSource>) throws(DiskError) in
+        for entry in tree.entries {
+            let path = try EntryPath(validating: tree.path(entry))
+            switch entry.kind {
+            case .directory:
+                try planner.directory(path, metadata: EntryMetadata(mode: entry.mode))
+            case .file:
+                try await planner.file(
+                    path, size: entry.data.count, contents: ForkedContents(data: entry.data, fork: 0..<fork),
+                    metadata: EntryMetadata(mode: entry.mode, times: times), resourceForkSize: fork
+                )
+            case .link, .hardLink:
+                preconditionFailure("files and directories only")
+            }
+        }
+    }
+}

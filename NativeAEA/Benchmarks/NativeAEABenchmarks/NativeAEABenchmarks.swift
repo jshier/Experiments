@@ -401,7 +401,7 @@ let benchmarks: @Sendable () -> Void = {
 
     // Many small files (1,000 and 4,000 of 1–3 KB), so mallocs per entry show as the difference between the two
     // sizes. Each iteration extracts into its own directory, removed in the teardown.
-    for format in StreamFixtures.Format.allCases {
+    for format in [StreamFixtures.Format.tar, .cpio] {
         for files in [1_000, 4_000] {
             Benchmark(
                 "StreamArchive-\(format)-\(files)files",
@@ -428,6 +428,54 @@ let benchmarks: @Sendable () -> Void = {
                     defer { destination.close() }
                     try await blackHole(archive.extract(into: destination, options: options))
                 }
+            }
+        }
+    }
+
+    // XAR (bsdtar's, gzip): the same trees. Extraction, as the tar and cpio rows; opening alone (the TOC decoded, checked,
+    // and read into the catalog), whose mallocs are the catalog's growth, not one per member.
+    for files in [1_000, 4_000] {
+        Benchmark(
+            "XARArchive-extract-\(files)files",
+            configuration: .init(
+                metrics: threadedMetrics,
+                warmupIterations: 1,
+                maxDuration: .seconds(3),
+                maxIterations: 10,
+                // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
+                setup: {
+                    _ = try StreamFixtures.file(.xar, files: files)
+                    Fixtures.removeOutput()
+                },
+                teardown: { Fixtures.removeOutput() }
+            )
+        ) { (benchmark: Benchmark) async throws in
+            let archive = try XARArchive(path: StreamFixtures.file(.xar, files: files))
+            defer { archive.close() }
+            let options = XARExtractionOptions()
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                let destination = try Destination(FilePath(Fixtures.output.appending(path: "xar-\(UUID().uuidString)").path))
+                defer { destination.close() }
+                try await blackHole(archive.extract(into: destination, options: options))
+            }
+        }
+        Benchmark(
+            "XARArchive-open-\(files)files",
+            configuration: .init(
+                metrics: [.wallClock, .instructions, .mallocCountTotal], maxDuration: .seconds(2), maxIterations: 100,
+                // The catalog's growth (~40), not a malloc per member (review 2026-12-12: each time was a `String`).
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
+                setup: { _ = try StreamFixtures.file(.xar, files: files) }
+            )
+        ) { (benchmark: Benchmark) throws in
+            let path = try StreamFixtures.file(.xar, files: files)
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                let archive = try XARArchive(path: path)
+                blackHole(archive)
+                archive.close()
             }
         }
     }
@@ -514,11 +562,11 @@ enum SDKFixtures {
     static let archives = [("aar", "sdk.aar"), ("tar-gz", "sdk.tar.gz"), ("cpgz", "sdk.cpgz")]
 }
 
-/// tar and cpio archives of many small files, made on first use by the system's `tar` (pax) and `cpio` (odc) in the
-/// temporary directory: the walkers' work per entry.
+/// tar, cpio, and XAR archives of many small files, made on first use by the system's `tar` (pax), `cpio` (odc), and
+/// `bsdtar` (XAR, gzip) in the temporary directory: the walkers' work per entry.
 enum StreamFixtures {
     enum Format: String, CaseIterable {
-        case tar, cpio
+        case tar, cpio, xar
     }
 
     static let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeAEABenchmarkFixtures.noindex")
@@ -543,6 +591,8 @@ enum StreamFixtures {
             _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "pax", "-f", archive.path, "files-\(count)"], in: directory)
         case .cpio:
             _ = try ExternalTool.run("/usr/bin/cpio", ["-o", "-H", "odc", "-O", archive.path], in: directory, input: Array((names.joined(separator: "\n") + "\n").utf8))
+        case .xar:
+            _ = try ExternalTool.run("/usr/bin/bsdtar", ["-c", "--format", "xar", "-f", archive.path, "files-\(count)"], in: directory)
         }
         try? FileManager.default.removeItem(at: tree)
         return FilePath(archive.path)

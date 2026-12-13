@@ -3,6 +3,7 @@ public import Native7z
 public import NativeAEA
 public import NativeMacEncodings
 public import NativeRar
+public import NativeStuffIt
 public import NativeZip
 public import System
 
@@ -16,7 +17,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// A system call on the archive file itself failed (it can't be opened or read): the call, the file, the `errno`,
     /// named by the file's name in the message.
     case archiveFile(call: String, path: FilePath, code: Int32)
-    /// A format recognized and not read (a XAR archive that isn't a `.xip`; RAR 1.4, RAR 1.5–4.x, or a RAR format newer
+    /// A format recognized and not read (an installer package, `.pkg` or `.mpkg`; RAR 1.4, RAR 1.5–4.x, or a RAR format newer
     /// than RAR5), or an encryption that can't be asked for (an `.aea` for a recipient's private key, an encrypted
     /// RAR): what it is.
     case unsupported(String)
@@ -30,6 +31,10 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     case sevenZip(SevenZipError)
     /// NativeRar's.
     case rar(RarError)
+    /// NativeStuffIt's.
+    case stuffIt(StuffItError)
+    /// NativeAEA's, for plain XAR archives.
+    case xar(XARError)
     /// Disk's: opening the archive file, making, publishing, or discarding the destination.
     case disk(DiskError)
     /// The operation was cancelled.
@@ -49,6 +54,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .macEncoding(error): error.isCancellation
         case let .sevenZip(error): error.isCancellation
         case let .rar(error): error.isCancellation
+        case let .stuffIt(error): error.isCancellation
+        case let .xar(error): error == .cancelled || error == .disk(.cancelled)
         case .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable: false
         }
     }
@@ -56,7 +63,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// Disk's error, whichever package passed it on.
     public var diskError: DiskError? {
         switch self {
-        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)), let .rar(.disk(error)): error
+        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)), let .rar(.disk(error)), let .stuffIt(.disk(error)), let .xar(.disk(error)): error
         default: nil
         }
     }
@@ -98,6 +105,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .macEncoding(error): error.description
         case let .sevenZip(error): error.description
         case let .rar(error): error.description
+        case let .stuffIt(error): error.description
+        case let .xar(error): error.description
         case let .disk(error): error.description
         case .cancelled: "cancelled"
         case let .option(why): why

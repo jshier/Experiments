@@ -16,6 +16,8 @@ import Synchronization
 /// A small whole file is prepared instead (compressed, and copied with its path into the writer's prepared files):
 /// the writer makes it later, with others, in one lane's job (``PreparedFiles``).
 ///
+/// A file planned with a resource fork takes its bytes through ``writeResourceFork(_:)``, in any order with the data's.
+///
 /// The file is finished (its attributes set, and closed) after ``ContentSource/write(_:to:)`` returns, so a source can
 /// still fail it after its last write (a checksum that comes out wrong): throw, and the file is removed (a prepared
 /// file is never made).
@@ -53,6 +55,20 @@ public struct FileOutput: ~Copyable {
     let expectedSize: Int?
     /// Bytes written so far.
     private(set) var bytesWritten = 0
+    /// The resource fork's size the planner gave (0: none), at most `UInt32.max`.
+    let forkSize: Int
+    /// Resource fork bytes written (or gathered) so far.
+    private(set) var forkWritten = 0
+    /// A fork too big to gather: its bytes set so far (the fork buffer holds those after them).
+    private var forkSet = 0
+    /// A fork too big to gather that the volume refused (counted in ``VolumeShortfalls/filesWithoutResourceForks``):
+    /// its later bytes are taken, not written.
+    private var forkRefused = false
+    /// Whether the file has been created (or skipped: `result` says): by the data's first write that makes it, or by a
+    /// resource fork too big to gather, which makes the data stream after it.
+    var created = false
+    /// Whether the fork is gathered in the writer's fork buffer and written when the file is finished.
+    var gathersFork: Bool { forkSize <= stagingCapacity }
 
     enum Mode { case initial, staged, streaming, done }
     var mode = Mode.initial
@@ -95,8 +111,12 @@ public struct FileOutput: ~Copyable {
     init(
         scratch: WriterScratch, lanes: FileSystemLanes, timings: WorkTimings?, progress: ExtractionProgress.Slot?,
         directory: Int32, leaf: Int, pathCount: Int, size: Int?, metadata: EntryMetadata, storage: Storage, deferred: Bool,
-        stagingCapacity: Int, writerIndex: Int = 0, identities: FileIdentities? = nil, identity: Int = -1, prepares: Bool = false
+        stagingCapacity: Int, writerIndex: Int = 0, identities: FileIdentities? = nil, identity: Int = -1, prepares: Bool = false,
+        resourceForkSize: Int = 0
     ) {
+        // A forked file is plain and made by itself: never prepared (`Writer.preparesFile`).
+        precondition(resourceForkSize == 0 || !prepares, "a file with a resource fork is never prepared")
+        forkSize = resourceForkSize
         self.prepares = prepares
         self.identities = identity >= 0 ? identities : nil
         self.identity = identity
@@ -148,13 +168,23 @@ public struct FileOutput: ~Copyable {
         if Sys.fstat(descriptor, &info) == 0 { identities.record(identity, info) }
     }
 
-    /// Finishes the open file on a lane (its attributes, then `close`); a failure removes it.
+    /// Finishes the open file on a lane (a gathered resource fork, its attributes, then `close`); a failure removes it.
     private mutating func finishAndClose(compressed: Bool) async throws(DiskError) {
         guard let open = file.take() else { return }
         let descriptor = open.release()
-        try await onLane((scratch, metadata, finalMode, deferred, directory, leaf, descriptor, compressed)) { values, _ throws(DiskError) in
-            let (scratch, metadata, finalMode, deferred, directory, leaf, descriptor, compressed) = values
+        // The gathered fork (`complete()` checked it's all there): after the data, before the quarantine and the one
+        // `fsetattrlist` (`fsetxattr` checks the file's mode, and locking flags come last). None for 0 bytes.
+        let fork = gathersFork ? forkWritten : 0
+        try await onLane((scratch, metadata, finalMode, deferred, directory, leaf, descriptor, compressed, fork)) { values, _ throws(DiskError) in
+            let (scratch, metadata, finalMode, deferred, directory, leaf, descriptor, compressed, fork) = values
             do throws(DiskError) {
+                if fork > 0 {
+                    // Unsafe: the fork buffer's base to `setResourceFork`. Safe: the `fork` bytes `writeResourceFork`
+                    // gathered there (at most the buffer's `stagingCapacity`), in the core's storage, which only this
+                    // job uses while the writer waits; read during the call. A volume that can't hold it is counted,
+                    // and the file kept without it.
+                    _ = try unsafe scratch.core.setResourceFork(descriptor, scratch.core.fork.base, count: fork, position: 0, size: fork)
+                }
                 try scratch.core.finish(descriptor, metadata: metadata, mode: finalMode, compressed: compressed, deferred: deferred)
             } catch {
                 scratch.core.abandon(descriptor, directory: directory, leaf: leaf)
@@ -162,6 +192,7 @@ public struct FileOutput: ~Copyable {
             }
             Sys.close(descriptor)
         }
+        if fork > 0 { core.fork.giveBack(fork) }
     }
 
     // MARK: Writing
@@ -176,7 +207,10 @@ public struct FileOutput: ~Copyable {
         }
         switch mode {
         case .initial:
-            if let expectedSize, count == expectedSize {
+            if created {
+                // A resource fork too big to gather made the file first: the data streams into it.
+                mode = .streaming
+            } else if let expectedSize, count == expectedSize {
                 // The whole file at once, in place.
                 // Unsafe (both lines): the span's memory as a pointer to `writeWhole`, across the write's waits. Safe:
                 // the span is borrowed for this call, so its `count` bytes stay put until `writeWhole` returns.
@@ -186,8 +220,7 @@ public struct FileOutput: ~Copyable {
                 bytesWritten = count
                 mode = .done
                 return
-            }
-            if let expectedSize, expectedSize <= stagingCapacity {
+            } else if let expectedSize, expectedSize <= stagingCapacity {
                 mode = .staged
                 core.staging.reuse(expectedSize)
             } else {
@@ -209,6 +242,20 @@ public struct FileOutput: ~Copyable {
                 unsafe (core.staging.base + bytesWritten).copyMemory(from: source, byteCount: buffer.count)
             }
             bytesWritten += count
+            if bytesWritten == expectedSize, created {
+                // A resource fork too big to gather made the file between the data's writes: the gathered data streams
+                // into it, from its start (`stream` writes at `bytesWritten`), and counts as streamed bytes do.
+                let gathered = bytesWritten
+                bytesWritten = 0
+                // Unsafe: the staging buffer's base to `stream`, across its waits. Safe: the `gathered` bytes just
+                // gathered there, in storage the core owns; nothing else writes it until this returns.
+                try await unsafe stream(unsafe UnsafeRawPointer(core.staging.base), count: gathered)
+                bytesWritten = gathered
+                core.staging.giveBack(gathered)
+                progress?.add(entries: 0, bytes: gathered)
+                mode = .streaming
+                return
+            }
             if bytesWritten == expectedSize {
                 // Unsafe: the staging buffer's base to `writeWhole`, across its waits. Safe: the `bytesWritten` bytes
                 // just gathered there, in storage the core owns; nothing else writes it until this returns.
@@ -227,17 +274,112 @@ public struct FileOutput: ~Copyable {
         bytesWritten += count
     }
 
+    /// Writes the next bytes of the file's resource fork (`com.apple.ResourceFork`), of the size the planner gave
+    /// (``Planner/file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``).
+    ///
+    /// The fork's bytes come in order, in one call or several, but in any order with the data's (``write(_:)``): before
+    /// it, after it, or between its writes.
+    ///
+    /// - A fork up to `ExtractionSettings.stagingCapacity` (1 MiB) is gathered in the writer's fork buffer and set in
+    ///   one call when the file is finished: after the data, before the quarantine and the file's attributes.
+    /// - A larger one is set as it comes, a buffer (1 MiB) at a time, at its offset. If it comes before the data, it
+    ///   makes the file, and the data then streams into it.
+    ///
+    /// Under ``ExistingItemPolicy/skip``, with something kept there, the bytes are taken and not written. A volume that
+    /// can't hold the fork (``VolumeShortfalls/filesWithoutResourceForks``) gets the file without it, the bytes taken.
+    /// The fork's bytes count in the progress with the data's (``ExtractionProgress/bytes``, when the file is done).
+    ///
+    /// - Throws: ``DiskError/invalidMetadata(_:)`` past the fork's size (and, when the file is finished, short of it);
+    ///   what writing throws.
+    public mutating func writeResourceFork(_ bytes: RawSpan) async throws(DiskError) {
+        let count = bytes.byteCount
+        guard count <= forkSize - forkWritten else {
+            throw .invalidMetadata("more resource fork than its size (\(forkSize) bytes), \(core.pathRef.string)")
+        }
+        guard count > 0 else { return }
+        if gathersFork {
+            // Skipped already: nothing to keep.
+            if result != .skipped {
+                if forkWritten == 0 { core.fork.reuse(forkSize) }
+                // Unsafe: copies the span's bytes into the fork buffer at `forkWritten`. Safe: `forkWritten + count <=
+                // forkSize <= stagingCapacity` (checked above, and `gathersFork`), the buffer's size; the span's buffer
+                // is valid inside `withUnsafeBytes`, not empty (`count > 0`), and separate from the core's storage.
+                bytes.withUnsafeBytes { buffer in
+                    unsafe (core.fork.base + forkWritten).copyMemory(from: buffer.baseAddress!, byteCount: count)
+                }
+            }
+            forkWritten += count
+            return
+        }
+        try await createFile()
+        // Skipped, or refused by the volume (counted): the bytes are taken, not written.
+        guard result != .skipped, !forkRefused else {
+            forkWritten += count
+            return
+        }
+        // Through the fork buffer, set a full buffer at a time: every piece's size is the source's, and exFAT and FAT
+        // refuse a first write under 286 bytes (the buffer holds at least that many).
+        let capacity = core.forkCapacity
+        if forkWritten == 0 { core.fork.reuse(capacity) }
+        var offset = 0
+        while offset < count {
+            let buffered = forkWritten - forkSet
+            let take = min(count - offset, capacity - buffered)
+            // Unsafe: copies `take` of the span's bytes from `offset` into the fork buffer after the `buffered` bytes
+            // there. Safe: `buffered + take <= capacity`, the buffer's size; `offset + take <= count`, the span's; the
+            // span's buffer is valid inside `withUnsafeBytes`, not empty (`count > 0`), and separate from the core's
+            // storage.
+            bytes.withUnsafeBytes { buffer in
+                unsafe (core.fork.base + buffered).copyMemory(from: buffer.baseAddress! + offset, byteCount: take)
+            }
+            offset += take
+            forkWritten += take
+            if forkWritten - forkSet == capacity || forkWritten == forkSize {
+                try await setForkBuffer()
+                if forkRefused {
+                    forkWritten += count - offset
+                    break
+                }
+            }
+        }
+        if forkWritten == forkSize { core.fork.giveBack(capacity) }
+    }
+
+    /// Sets the fork buffer's bytes (those written since `forkSet`) at `forkSet`, on a lane: a resource fork too big to
+    /// gather. A volume that can't hold the fork counts it (`forkRefused`), and the file is kept without it.
+    private mutating func setForkBuffer() async throws(DiskError) {
+        let count = forkWritten - forkSet
+        let set = try await onLane((scratch, descriptor, count, forkSet, forkSize)) { values, _ throws(DiskError) -> Bool in
+            let (scratch, descriptor, count, position, size) = values
+            // Unsafe: the fork buffer's base to `setResourceFork`. Safe: the `count` bytes `writeResourceFork` copied
+            // there (at most its size), in the core's storage, which only this job uses while the writer waits; read
+            // during the call. `position + count` is at most the fork's size, at most `UInt32.max` (the planner's
+            // check), so the position fits.
+            return try unsafe scratch.core.setResourceFork(descriptor, scratch.core.fork.base, count: count, position: position, size: size)
+        }
+        forkSet = forkWritten
+        forkRefused = !set
+    }
+
     /// After the source's last write: checks the size and finishes a streamed file.
     mutating func complete() async throws(DiskError) {
         // Streamed bytes are counted as they're written (skipped or not).
         let counted = mode == .streaming ? bytesWritten : 0
+        if forkWritten != forkSize {
+            throw .invalidMetadata("\(forkWritten) bytes of resource fork for a fork of \(forkSize), \(core.pathRef.string)")
+        }
         switch mode {
         case .initial:
             guard expectedSize ?? 0 == 0 else {
                 throw .invalidMetadata("no contents for a file of \(expectedSize ?? 0) bytes, \(core.pathRef.string)")
             }
-            // Unsafe: a pointer parameter. Safe: `nil` with a count of 0 (an empty file): nothing is read.
-            try await unsafe writeWhole(nil, count: 0)
+            if created {
+                // Made by its resource fork (or skipped): an empty data fork, finished as a whole file is.
+                if file != nil { unfinished = false }
+            } else {
+                // Unsafe: a pointer parameter. Safe: `nil` with a count of 0 (an empty file): nothing is read.
+                try await unsafe writeWhole(nil, count: 0)
+            }
             mode = .done
             try await finishWhole()
         case .staged:
@@ -253,11 +395,13 @@ public struct FileOutput: ~Copyable {
         }
         // A prepared file is counted when it's made.
         if isPrepared { return }
+        // A resource fork counts with the data, when the file is done: in its size, and stored as it is (a forked file
+        // is plain), refused by the volume or not.
         if result != .skipped {
-            progress?.addFile(bytes: uncountedBytes, size: bytesWritten, stored: stored)
+            progress?.addFile(bytes: uncountedBytes + forkSize, size: bytesWritten + forkSize, stored: StoredSize(bytes: stored.bytes + forkSize, codecBit: stored.codecBit))
         } else {
             // Something kept there (`ExistingItemPolicy.skip`): done all the same, its bytes with it.
-            progress?.add(entries: 1, bytes: max(0, (expectedSize ?? bytesWritten) - counted))
+            progress?.add(entries: 1, bytes: max(0, (expectedSize ?? bytesWritten) - counted) + forkSize)
         }
         uncountedBytes = 0
     }
@@ -314,6 +458,8 @@ public struct FileOutput: ~Copyable {
             isPrepared = true
             return
         }
+        // Made (or skipped) below, by `writeBatches` or the lane's job: a large resource fork appends to it.
+        created = true
         // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
         if case let .batches(policy) = form, let data = unsafe data {
             // Unsafe: `data` to `writeBatches`, across its waits. Safe: the caller's `count` bytes, valid until this
@@ -405,13 +551,22 @@ public struct FileOutput: ~Copyable {
 
     // MARK: Streaming
 
-    private mutating func openStream(first: RawSpan) async throws(DiskError) {
-        let created = try await create()
-        if created < 0 {
+    /// Creates the file for writes as they come (a streamed data fork, or a resource fork too big to gather), unless
+    /// it's made already; `result` is `.skipped` if something is kept there.
+    private mutating func createFile() async throws(DiskError) {
+        guard !created else { return }
+        let made = try await create()
+        created = true
+        if made < 0 {
             result = .skipped
             return
         }
-        file = OwnedDescriptor(adopting: created, kind: .fileBeingWritten)
+        file = OwnedDescriptor(adopting: made, kind: .fileBeingWritten)
+    }
+
+    private mutating func openStream(first: RawSpan) async throws(DiskError) {
+        try await createFile()
+        guard result != .skipped else { return }
         if case let .compressed(policy) = storage, let size = expectedSize, Decmpfs.forkFits(size: size, layout: policy.codec.forkLayout), policy.allowsFork,
            !policy.skips(size: size, first: first.extracting(first: min(first.byteCount, 8))) {
             self.policy = policy
@@ -654,7 +809,9 @@ struct Writer<Source: ContentSource>: ~Copyable {
                     if job.sequence >= 0, let states = context.jobStates, !states.start(job.sequence) {
                         // Superseded by a later entry at the same item (`.keepLast`): skipped, done as far as progress
                         // goes.
-                        slot?.add(entries: 1, bytes: max(0, job.size))
+                        // The data and the fork, saturating as the planner's sum does (both are an archive's claims).
+                        let (bytes, overflow) = max(0, job.size).addingReportingOverflow(max(0, job.count))
+                        slot?.add(entries: 1, bytes: overflow ? .max : bytes)
                     } else {
                         let prepares = preparesFile(job)
                         // Made first: the arena hasn't room for this one, or this one isn't prepared (it may wait).
@@ -662,6 +819,10 @@ struct Writer<Source: ContentSource>: ~Copyable {
                         switch await writeFile(job, pathCount: pathCount, prepares: prepares) {
                         case .made: made = true
                         case .notMade: break
+                        case .parked:
+                            // Its state is `parked` (not finished): the planner queues it again.
+                            source.release(job.contents)
+                            continue
                         case .prepared:
                             // Its bytes are copied: released now. Its state is finished once it's made.
                             source.release(job.contents)
@@ -688,7 +849,24 @@ struct Writer<Source: ContentSource>: ~Copyable {
         }
     }
 
-    enum FileOutcome { case made, notMade, prepared }
+    enum FileOutcome { case made, notMade, prepared, parked }
+
+    /// Keeps a file its source deferred for the planner (``ParkedJob``): its path's bytes copied from this writer's
+    /// buffer (its own path: `pathCount` bytes, the earlier item's after it not needed), its state `parked`.
+    private func park(_ job: WriteJob<Source.Contents>, pathCount: Int) {
+        let count = job.asidePath > 0 ? job.asidePath - 1 : pathCount
+        // Unsafe: a buffer over the path's bytes in this writer's buffer. Safe: `pop` wrote `count` bytes of the job's
+        // own path there, unchanged until the next job; copied into the array before this returns.
+        let path = unsafe [UInt8](UnsafeRawBufferPointer(start: pathBuffer, count: count))
+        let parked = ParkedJob(
+            order: job.order, sequence: job.sequence, directory: job.directory, leaf: job.leaf, size: job.size, metadata: job.metadata,
+            storage: job.storage, deferred: job.deferred, tag: job.tag, identity: job.identity, resourceForkSize: job.count, path: path
+        )
+        context.parked.withLock { $0.append(parked) }
+        // After it's listed: whatever waited for it goes on (``JobStates/park(_:)``), and a later entry superseding it
+        // finds it parked.
+        if job.sequence >= 0 { context.jobStates?.park(job.sequence) }
+    }
 
     /// Writes a file, or with `prepares` prepares it (``PreparedFiles``): made later, by `makePrepared()`.
     private nonisolated(nonsending) mutating func writeFile(_ job: WriteJob<Source.Contents>, pathCount: Int, prepares: Bool) async -> FileOutcome {
@@ -699,7 +877,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
             scratch: scratch, lanes: context.lanes, timings: timings, progress: slot, directory: job.directory,
             leaf: job.leaf, pathCount: job.asidePath > 0 ? job.asidePath - 1 : pathCount, size: job.size >= 0 ? job.size : nil, metadata: job.metadata,
             storage: job.storage, deferred: job.deferred, stagingCapacity: context.options.stagingCapacity,
-            writerIndex: index, identities: job.identity >= 0 ? context.identities : nil, identity: job.identity, prepares: prepares
+            writerIndex: index, identities: job.identity >= 0 ? context.identities : nil, identity: job.identity, prepares: prepares,
+            resourceForkSize: job.count
         )
         if prepares, await offerPrepared() { output.offered = context.offers }
         do throws(EntryError<Source.Failure>) {
@@ -715,13 +894,21 @@ struct Writer<Source: ContentSource>: ~Copyable {
             if output.isPrepared {
                 outcome = .prepared
             } else {
-                context.counters.count(output.result, bytes: output.bytesWritten)
+                context.counters.count(output.result, bytes: output.bytesWritten, resourceFork: output.forkSize)
                 outcome = output.result != .skipped ? .made : .notMade
             }
         } catch {
             output.reclaimPrepared()
             output.abandon()
-            context.fail(error, path: scratch.core.pathRef.string, tag: job.tag)
+            if case .disk(.deferred) = error {
+                // Removed, as a failed file is, but parked instead of failed: the planner queues it again. Bytes
+                // streamed were counted as they were written; they're counted again then.
+                if output.mode == .streaming { slot?.add(entries: 0, bytes: -output.bytesWritten) }
+                park(job, pathCount: pathCount)
+                outcome = .parked
+            } else {
+                context.fail(error, path: scratch.core.pathRef.string, tag: job.tag)
+            }
         }
         // A wait took the files offered: they're its to make, and the next ones go in a new batch.
         if output.preparedTaken { batch = nil }
@@ -748,10 +935,10 @@ struct Writer<Source: ContentSource>: ~Copyable {
     }
 
     /// Whether a file is prepared and made later with others: a whole file of known size the core takes
-    /// (`WriterCore.largestPreparedFile`), with no earlier item to set aside first (that waits).
+    /// (`WriterCore.largestPreparedFile`), with no earlier item to set aside first (that waits) and no resource fork.
     private func preparesFile(_ job: WriteJob<Source.Contents>) -> Bool {
         job.size >= 0 && job.size <= WriterCore.largestPreparedFile(stagingCapacity: context.options.stagingCapacity)
-            && job.after < 0 && job.asidePath == 0
+            && job.after < 0 && job.asidePath == 0 && job.count == 0
     }
 
     /// Makes the prepared files in one lane's job (``FileSystemLanes``), and waits for them.

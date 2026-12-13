@@ -123,7 +123,7 @@ enum MacBinary {
         let name = fields.name
         return Header(
             version: version, name: [UInt8](copying: name.span.bytes.extracting(first: fields.nameLength)), finderInfo: finderInfo,
-            created: MacDates.local(fields.created), modified: MacDates.local(fields.modified),
+            created: Timestamp(macLocal: fields.created), modified: Timestamp(macLocal: fields.modified),
             data: dataStart..<(dataStart + dataLength), resource: resourceStart..<(resourceStart + resourceLength)
         )
     }

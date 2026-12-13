@@ -1,0 +1,466 @@
+path	format	lsar_format	data_methods	rsrc_methods	entries	dirs	encrypted	unar
+archive.org-macgarden-sitx/adress_book_plus.sitx	sitx	StuffIt X	Brimstone/PPMd,Cyanide	Cyanide	14	3	no	FAIL(1):  Adress Book Plus/Sample Documents/stationary templet copy  (1154 B)... Failed!
+archive.org-macgarden-sitx/AquaX_III_1.3_Folder.sitx	sitx	StuffIt X	Iron	Iron	7	1	no	ok
+archive.org-macgarden-sitx/Atari800107d3.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/Atari8bitROMs.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/DictionaryViewer20160428.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (Attempted to read more data than was available.)
+archive.org-macgarden-sitx/ExtraBubBobLevels.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/Final_Vinyl.app_.sitx	sitx	StuffIt X	Deflate		134	24	no	ok
+archive.org-macgarden-sitx/guitar_tuner.sitx	sitx	StuffIt X	Deflate	Deflate	2	0	no	ok
+archive.org-macgarden-sitx/iGlasses.sitx	sitx	StuffIt X	Iron		36	20	no	ok
+archive.org-macgarden-sitx/IPSMac21.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/ircle31b16OSX.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/MacModPro52.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+archive.org-macgarden-sitx/MacModPro52Update.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+archive.org-macgarden-sitx/MacSpectacle197.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/MacWise442.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+archive.org-macgarden-sitx/MoonMenu203.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/MPEG_Streamclip.app_.sitx	sitx	StuffIt X	Deflate		17	7	no	ok
+archive.org-macgarden-sitx/Tiger_Cache_Cleaner.sitx	sitx	StuffIt X	Iron		1	1	no	ok
+archive.org-macgarden-sitx/Tuna_Pitch.app_.sitx	sitx	StuffIt X	Deflate		18	9	no	ok
+archive.org-macgarden-sitx/Tuna_Pitch.wdgt_.sitx	sitx	StuffIt X	Deflate,None		41	7	no	ok
+archive.org-macgarden-sitx/WACKE160.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-macgarden-sitx/WavePad.app_.sitx	sitx	StuffIt X	Deflate,None		114	10	no	ok
+archive.org-macgarden-sitx/WhiteCap_4.7.4.dmg_.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (Attempted to read more data than was available.)
+archive.org-Macintosh_Garden_Applications_2021_K/Kaleidos_Kache.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)		1	0	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/keplar_.sit	sit5	StuffIt 5		Arsenic(15)	1	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/key-quencer-122a.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	154	26	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KeyboardCombiner.sit_.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	4	3	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/keychain-autounlock-111.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15)	Arsenic(15)	7	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/keychain-autounlock-12.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15)	Arsenic(15)	7	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KeyPlantm.sit_.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KeySwapper1.11.sea_.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	8	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/Kids_Game.cpt_.sit	sit5	StuffIt 5	None(0)		1	0	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/Kiwi_Power_Menus_1.0_Demo.hqx	wrapped-hqx	BinHex>StuffIt	Compress(2)	Compress(2)	2	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KiwiEnvelopes_3.1.9_USA.sit	classic	StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KiwiEnvelopes_3.x-_3.1.11.sit	classic	StuffIt	Compress(2)	Compress(2)	5	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/Knot-2.1.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	24	2	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KODAK_Shoebox_1.0.sit_.hqx	wrapped-hqx	BinHex>StuffIt 5		Arsenic(15)	1	0	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KODAKSquee10.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	2	0	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/Kolor_1.0.sit	sit5	StuffIt 5	LZ+Huffman(13)	LZ+Huffman(13)	5	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/Kolor_2.0.sit	classic	StuffIt		LZ+Huffman(13)	3	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/KPT_PowerPC_Spheroids.sit_.hqx	wrapped-hqx	BinHex>StuffIt	None(0)	LZ+Huffman(13)	2	0	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/kq-aesend-11.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	17	3	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/kq-commands-103.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	49	6	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/kqm_as250aupd.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	3	1	no	ok
+archive.org-Macintosh_Garden_Applications_2021_K/kqm8upd.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	3	1	no	ok
+archive.org-Macintosh_Garden_Apps_Collection_Y/yearcalendar21.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	2	0	no	ok
+archive.org-Macintosh_Garden_Apps_Collection_Y/YellowView_2.1.2.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	17	3	no	ok
+archive.org-Macintosh_Garden_Apps_Collection_Y/yes-no-cancel-121.hqx	wrapped-hqx	BinHex>StuffIt		LZ+Huffman(13)	1	0	no	ok
+archive.org-Macintosh_Garden_Apps_Collection_Y/Yorick_Langauge_Reference.pdf.sit	sit5	StuffIt 5	Arsenic(15)		1	0	no	ok
+archive.org-Macintosh_Garden_Apps_Collection_Y/Your_English_1.5.sit_.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)		1	1	no	ok
+archive.org-Macintosh_Garden_Apps_J_2017/Jaz_Install_4.3.img_.sit	sit5	StuffIt 5	LZ+Huffman(13)	LZ+Huffman(13)	2	0	no	FAIL(1):  Jaz Install 4.3.img  (381787 B)... Failed! (Wrong checksum)
+archive.org-Macintosh_Garden_Apps_J_2017/jokeridge_1.0.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	3	1	no	ok
+archive.org-Macintosh_Garden_Apps_V_2016/Visite_Guidee.image__0.sit	sit5	StuffIt 5	Arsenic(15)		1	0	no	ok
+archive.org-Macintosh_Garden_Apps_V_2016/Visite_Guidee.image_.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	no	ok
+archive.org-mg-icons/3D_Control_Panels_1.4.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	44	42	no	ok
+archive.org-mg-icons/3D-FloppyMaker_1.0.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	7	2	no	ok
+archive.org-mg-icons/basketballicon.sea_.hqx	wrapped-hqx	BinHex>StuffIt		LZ+Huffman(13)	1	0	no	ok
+archive.org-mg-icons/BNDL_Bundle_2.1.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	7	1	no	ok
+archive.org-mg-icons/Bogamirs_Copland_Icon__0.hqx	wrapped-hqx	BinHex>Compact Pro	LZH+RLE	LZH+RLE	40	38	no	ok
+archive.org-mg-icons/clip2icns.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	17	5	no	ok
+archive.org-mg-icons/CursorAnimator1.0.sit	sit5	StuffIt 5		LZ+Huffman(13)	1	0	no	ok
+archive.org-mg-icons/Cursoranimator2.0.1.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	60	20	no	ok
+archive.org-mg-icons/Dave_Aitken.hqx	wrapped-hqx	BinHex>Compact Pro		LZH+RLE	24	1	no	ok
+archive.org-mg-icons/DeluxeFolderIconCreator.sit_.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	no	ok
+archive.org-mg-icons/dilbert_icons.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	52	1	no	ok
+archive.org-mg-icons/Elleair_Icons_Vol._I.hqx	wrapped-hqx	BinHex>Compact Pro	LZH+RLE	LZH+RLE	18	1	no	ok
+archive.org-mg-icons/folder_icon_maker_1.3.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	12	1	no	ok
+archive.org-mg-icons/Folder_Icon_Maker_1.5.1.sit_.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15)	Arsenic(15)	11	1	no	ok
+archive.org-mg-icons/foldermakericonx.sit	sit5	StuffIt 5	Arsenic(15),None(0)		16	8	no	ok
+archive.org-mg-icons/Ghost_In_The_Shell_f.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	27	21	no	ok
+archive.org-mg-icons/Icehouse.sit	classic	StuffIt		LZ+Huffman(13)	66	67	no	ok
+archive.org-mg-icons/Icon_Archiver_2.0_FAT.sit	classic	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	24	3	no	ok
+archive.org-mg-icons/Icon_Archiver_4.0_FAT.sit	classic	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	31	3	no	ok
+archive.org-mg-icons/icon_colorizer_15.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	19	2	no	ok
+archive.org-mg-icons/IconBuilderPro31.sitx_.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+archive.org-mg-icons/IconClock1.1.2.sit	sit5	StuffIt 5		Arsenic(15)	1	0	no	ok
+archive.org-mg-icons/ICONDesigner.sit	sit5	StuffIt 5		Arsenic(15)	1	0	no	ok
+archive.org-mg-icons/IconExchanger5.0.sit	sit5	StuffIt 5		Arsenic(15)	1	0	no	ok
+archive.org-mg-icons/IconsToGoBundle.hqx	wrapped-hqx	BinHex>Compact Pro	LZH+RLE	LZH+RLE	37	1	no	ok
+archive.org-mg-icons/mac_os_hd_icons.sit	sit5	StuffIt 5		Arsenic(15)	2	3	no	ok
+archive.org-mg-icons/Mactions_Icons.hqx	wrapped-hqx	BinHex>Compact Pro	LZH+RLE	LZH+RLE	14	1	no	ok
+archive.org-mg-icons/mister_bean_icons.sit	classic	StuffIt		LZ+Huffman(13)	9	8	no	ok
+archive.org-mg-icons/NorbikNudleys_Icons.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	154	162	no	ok
+archive.org-mg-icons/Randomicons_0.sit	sit5	StuffIt 5		Arsenic(15)	40	1	no	ok
+archive.org-mg-icons/renstimpy_icons.sit	classic	StuffIt		LZ+Huffman(13)	17	17	no	ok
+archive.org-mg-icons/RPi.sit	sit5	StuffIt 5		Arsenic(15)	1	0	no	ok
+archive.org-mg-icons/ScientistIcons.sit	sit5	StuffIt 5		Arsenic(15)	10	1	no	ok
+archive.org-mg-icons/scooby_doo_icons.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	105	104	no	ok
+archive.org-mg-icons/SF_Alpha_3.hqx	wrapped-hqx	BinHex>Compact Pro		LZH+RLE	35	34	no	ok
+archive.org-mg-icons/SteetBikeIcons.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	10	1	no	ok
+archive.org-mg-icons/the_far_side_icons.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	11	9	no	ok
+archive.org-mg-icons/The_Far_Side.hqx	wrapped-hqx	BinHex>Compact Pro	LZH+RLE	LZH+RLE	26	24	no	ok
+archive.org-mg-icons/Tile-it_Icons_2.3.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	no	ok
+archive.org-mg-icons/Tintin_ikoner.sit	sit5	StuffIt 5		Arsenic(15)	10	1	no	ok
+archive.org-mg-icons/WG_icons.sit	sit5	StuffIt 5	None(0)	Arsenic(15)	19	18	no	ok
+archive.org-misc/BirdFluWAVE.sitx	sitx	StuffIt X	Cyanide	Cyanide	31	2	no	ok
+archive.org-misc/Galax.SIT	sit5	StuffIt 5		Arsenic(15)	1	0	no	ok
+archive.org-misc/Mormonoids 1.25.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X	Brimstone/PPMd,Iron,Method 11,Method 7	Iron	10	1	no	FAIL-unwrapped(1):  Mormonoids 1.25/Mormonville.png  (16723 B)... Failed! (File is not fully suppo
+funet-mac-arcers/autosqueeze.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	7	0	no	ok
+funet-mac-arcers/autounstuffit151.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/autounstuffit151.sit: Couldn't recognize the archive 
+funet-mac-arcers/cptexpand100.sea	wrapped-bin	MacBinary>Compact Pro	LZH+RLE	LZH+RLE	2	1	no	ok
+funet-mac-arcers/ddarchive.sit	wrapped-bin	MacBinary>(unwrapped)StuffIt	Huffman(3)	Compress(2)	2	0	no	ok(unwrapped)
+funet-mac-arcers/ddexpand-suomettaja.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/ddexpand-suomettaja.sit: Couldn't recognize the archi
+funet-mac-arcers/deluxeconv.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	5	0	no	ok
+funet-mac-arcers/desea10.sit	wrapped-bin	MacBinary>StuffIt	Huffman(3)	Compress(2)	3	0	no	ok
+funet-mac-arcers/diamond42demo.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+funet-mac-arcers/dl111.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	3	1	no	ok
+funet-mac-arcers/extractor.sea	other	lsar-failed						lsar:funet-mac-arcers/extractor.sea: Couldn't recognize the archive format.
+funet-mac-arcers/lzwres.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+funet-mac-arcers/macbooz21.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/macbooz21.sit: Couldn't recognize the archive format.
+funet-mac-arcers/maccompress.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/maccompress.sit: Couldn't recognize the archive forma
+funet-mac-arcers/maclha200.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	3	0	no	ok
+funet-mac-arcers/pkgtranslator.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	3	0	no	ok
+funet-mac-arcers/sitdoc.sit	wrapped-bin	MacBinary>(unwrapped)StuffIt	Compress(2)	Compress(2)	3	0	no	ok(unwrapped)
+funet-mac-arcers/sitexpand101.sea	wrapped-bin	MacBinary>Compact Pro	LZH+RLE	LZH+RLE	2	1	no	ok
+funet-mac-arcers/sitrep2.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	3	0	no	ok
+funet-mac-arcers/stuffit151mstr.bin	wrapped-bin	MacBinary>(unwrapped)lsar-failed			0	0	no	unwrap-ok;inner:
+funet-mac-arcers/stuffitdeluxe201upd.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/stuffitdeluxe201upd.sit: Couldn't recognize the archi
+funet-mac-arcers/stuffittranslators.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/stuffittranslators.sit: Couldn't recognize the archiv
+funet-mac-arcers/unstuffitdeluxe.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt	LZAH(5)	LZAH(5)	4	1	no	ok(unwrapped)
+funet-mac-arcers/unzip.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/unzip.sit: Couldn't recognize the archive format.
+funet-mac-arcers/unzip101.sit	wrapped-bin	MacBinary>StuffIt	Compress(2),Huffman(3)	Compress(2)	7	1	no	ok
+funet-mac-arcers/wheresit14.sit	wrapped-bin	MacBinary>(unwrapped)StuffIt	Compress(2)	Compress(2)	3	0	no	ok(unwrapped)
+funet-mac-arcers/zippop.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-arcers/zippop.sit: Couldn't recognize the archive format.
+funet-mac-cdev/clrnextwdefpro.sit	wrapped-bin	MacBinary>StuffIt	Compress(2),Huffman(3)	Compress(2)	11	0	no	ok
+funet-mac-cdev/deskpict.sit	wrapped-bin	MacBinary>(unwrapped)StuffIt	Huffman(3)	Compress(2)	4	0	no	ok(unwrapped)
+funet-mac-cdev/dragger.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/dragger.sit: Couldn't recognize the archive format.
+funet-mac-cdev/earth.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/earth.sit: Couldn't recognize the archive format.
+funet-mac-cdev/felix.sit	wrapped-bin	MacBinary>StuffIt		Compress(2)	1	0	no	ok
+funet-mac-cdev/flashwrite10.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/flashwrite10.sit: Couldn't recognize the archive format
+funet-mac-cdev/fortuneii.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/fortuneii.sit: Couldn't recognize the archive format.
+funet-mac-cdev/hierda.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/hierda.sit: Couldn't recognize the archive format.
+funet-mac-cdev/ic2.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/ic2.sit: Couldn't recognize the archive format.
+funet-mac-cdev/ignisoundv15.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/ignisoundv15.sit: Couldn't recognize the archive format
+funet-mac-cdev/lockdisk10.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/lockdisk10.sit: Couldn't recognize the archive format.
+funet-mac-cdev/logout.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/logout.sit: Couldn't recognize the archive format.
+funet-mac-cdev/nevr.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/nevr.sit: Couldn't recognize the archive format.
+funet-mac-cdev/nothing.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/nothing.sit: Couldn't recognize the archive format.
+funet-mac-cdev/safeeject.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/safeeject.sit: Couldn't recognize the archive format.
+funet-mac-cdev/scrolllimit11.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/scrolllimit11.sit: Couldn't recognize the archive forma
+funet-mac-cdev/scsi.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/scsi.sit: Couldn't recognize the archive format.
+funet-mac-cdev/scsiparker11.sit	wrapped-bin	MacBinary>StuffIt		Compress(2)	1	0	no	ok
+funet-mac-cdev/scsisaver.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	3	0	no	ok
+funet-mac-cdev/setnode.sit	wrapped-bin	MacBinary>StuffIt	Compress(2),Huffman(3)	Compress(2)	5	0	no	ok
+funet-mac-cdev/temperament2.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/temperament2.sit: Couldn't recognize the archive format
+funet-mac-cdev/unscrolly.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	3	0	no	ok
+funet-mac-cdev/windchooser.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+funet-mac-cdev/windows.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-cdev/windows.sit: Couldn't recognize the archive format.
+funet-mac-cdev/windowshade.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	5	0	no	ok
+funet-mac-da/amortization.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/amortization.sit: Couldn't recognize the archive format.
+funet-mac-da/atview.sit	wrapped-bin	MacBinary>StuffIt		Compress(2)	1	0	no	ok
+funet-mac-da/cal.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	3	0	no	ok
+funet-mac-da/charactermap.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/charactermap.sit: Couldn't recognize the archive format.
+funet-mac-da/dcad3.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/dcad3.sit: Couldn't recognize the archive format.
+funet-mac-da/disklock.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/disklock.sit: Couldn't recognize the archive format.
+funet-mac-da/drawdaappl.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/drawdaappl.sit: Couldn't recognize the archive format.
+funet-mac-da/drawdoc.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/drawdoc.sit: Couldn't recognize the archive format.
+funet-mac-da/dt-calculator30.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/dt-calculator30.sit: Couldn't recognize the archive forma
+funet-mac-da/fontmaster11.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/fontmaster11.sit: Couldn't recognize the archive format.
+funet-mac-da/fontwizard.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/fontwizard.sit: Couldn't recognize the archive format.
+funet-mac-da/insect.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/insect.sit: Couldn't recognize the archive format.
+funet-mac-da/insidemac.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	9	0	no	ok
+funet-mac-da/keyfinder.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/keyfinder.sit: Couldn't recognize the archive format.
+funet-mac-da/maceyes.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/maceyes.sit: Couldn't recognize the archive format.
+funet-mac-da/popup.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/popup.sit: Couldn't recognize the archive format.
+funet-mac-da/psprinter.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/psprinter.sit: Couldn't recognize the archive format.
+funet-mac-da/rot13.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/rot13.sit: Couldn't recognize the archive format.
+funet-mac-da/screendumpii.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/screendumpii.sit: Couldn't recognize the archive format.
+funet-mac-da/suitcaseiiupd.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/suitcaseiiupd.sit: Couldn't recognize the archive format.
+funet-mac-da/suitcaseiiupdater123.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/suitcaseiiupdater123.sit: Couldn't recognize the archive 
+funet-mac-da/talkingmoose121.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/talkingmoose121.sit: Couldn't recognize the archive forma
+funet-mac-da/usdebt20.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/usdebt20.sit: Couldn't recognize the archive format.
+funet-mac-da/viewer.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/viewer.sit: Couldn't recognize the archive format.
+funet-mac-da/wpop.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-da/wpop.sit: Couldn't recognize the archive format.
+funet-mac-fkey/colorpix.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	5	0	no	ok
+funet-mac-fkey/commentfkey.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	4	0	no	ok
+funet-mac-fkey/diddle.sit	wrapped-bin	MacBinary>StuffIt	Compress(2),Huffman(3)	Compress(2)	4	0	no	ok
+funet-mac-fkey/exprmsword.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2),Huffman(3)	3	0	no	ok
+funet-mac-fkey/fractionalwidths.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+funet-mac-fkey/reshandler21.sit	wrapped-bin	MacBinary>StuffIt		Compress(2)	1	0	no	ok
+funet-mac-fkey/ssavefkey.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	5	0	no	ok
+funet-mac-fkey/togsndvol.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	9	1	no	ok
+funet-mac-init/ashareponder.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/ashareponder.sit: Couldn't recognize the archive format
+funet-mac-init/beep.sit	wrapped-bin	MacBinary>StuffIt		Compress(2)	1	0	no	ok
+funet-mac-init/beepshuffle.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/beepshuffle.sit: Couldn't recognize the archive format.
+funet-mac-init/blackbox15.sit	wrapped-bin	MacBinary>StuffIt	Huffman(3)	Compress(2)	3	0	no	ok
+funet-mac-init/blackout.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/blackout.sit: Couldn't recognize the archive format.
+funet-mac-init/burningfuse.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/burningfuse.sit: Couldn't recognize the archive format.
+funet-mac-init/colorwdefpro.sit	wrapped-bin	MacBinary>StuffIt	Compress(2),Huffman(3)	Compress(2)	11	0	no	ok
+funet-mac-init/fwpdiddler.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/fwpdiddler.sit: Couldn't recognize the archive format.
+funet-mac-init/garfieldstart.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/garfieldstart.sit: Couldn't recognize the archive forma
+funet-mac-init/highermenus20.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/highermenus20.sit: Couldn't recognize the archive forma
+funet-mac-init/iconwrap12.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/iconwrap12.sit: Couldn't recognize the archive format.
+funet-mac-init/keymenu.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/keymenu.sit: Couldn't recognize the archive format.
+funet-mac-init/murphy2.sit	wrapped-bin	MacBinary>StuffIt		Compress(2)	1	0	no	ok
+funet-mac-init/narrator.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/narrator.sit: Couldn't recognize the archive format.
+funet-mac-init/oliversbuttons.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/oliversbuttons.sit: Couldn't recognize the archive form
+funet-mac-init/pkey.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/pkey.sit: Couldn't recognize the archive format.
+funet-mac-init/pointer.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/pointer.sit: Couldn't recognize the archive format.
+funet-mac-init/ramdisk.sit	wrapped-bin	MacBinary>StuffIt		Compress(2)	1	0	no	ok
+funet-mac-init/sfscrollinit.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/sfscrollinit.sit: Couldn't recognize the archive format
+funet-mac-init/showcinit.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/showcinit.sit: Couldn't recognize the archive format.
+funet-mac-init/spinit.sit	wrapped-bin	MacBinary>(unwrapped)StuffIt	Compress(2)	Compress(2)	9	0	no	ok(unwrapped)
+funet-mac-init/strtscrn.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/strtscrn.sit: Couldn't recognize the archive format.
+funet-mac-init/superbar.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/superbar.sit: Couldn't recognize the archive format.
+funet-mac-init/turbomenu.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/turbomenu.sit: Couldn't recognize the archive format.
+funet-mac-init/windows.sit	wrapped-bin(header-lsar-rejects)	lsar-failed						lsar:funet-mac-init/windows.sit: Couldn't recognize the archive format.
+kasper5/holy-testfile.txt.sit	sit5	StuffIt 5			0	0	yes:holy(lsar-unflagged)	FAIL(1):Archive parsing failed! (File is not fully supported.)
+kasper5/holy.sit	sit5	StuffIt 5	Arsenic(15)		1	0	yes:holy	ok
+kasper5/ii$Qcq-testfile.txt.sit	sit5	StuffIt 5			0	0	yes:ii$Qcq(lsar-unflagged)	FAIL(1):Archive parsing failed! (File is not fully supported.)
+kasper5/ii$Qcq.sit	sit5	StuffIt 5			0	0	yes:ii$Qcq(lsar-unflagged)	FAIL(1):Archive parsing failed! (File is not fully supported.)
+kasper5/TCDB 2003-10-30.pan.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	yes:unknown	FAIL(2):
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.backcompat.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.backcompa
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.backcompat.sitx	sitx	StuffIt X	Cyanide		3	1	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.basic.sitx	sitx	StuffIt X	Iron		1	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.install.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.install.e
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.password.aes.sitx	sitx	StuffIt X	Cyanide		3	1	yes:password(lsar-unflagged)	FAIL(1):  sources/testfile.txt  (12 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.password.blowfish.sitx	sitx	StuffIt X	Cyanide		3	1	yes:password(lsar-unflagged)	FAIL(1):  sources/testfile.txt  (12 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.password.des.sitx	sitx	StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.password.rc4.sitx	sitx	StuffIt X	Cyanide		3	1	yes:password(lsar-unflagged)	FAIL(1):  sources/testfile.txt  (12 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.redundancy.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2009.win.sitx	sitx	StuffIt X	Iron,Method 7		3	1	no	FAIL(1):  sources/testfile.jpg  (220 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.backcompat.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.backcompa
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.backcompat.sitx	sitx	StuffIt X	Cyanide		3	1	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.basic.sitx	sitx	StuffIt X	Iron		1	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.install.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.install.e
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.password.aes.sitx	sitx	StuffIt X	Cyanide		3	1	yes:password(lsar-unflagged)	FAIL(1):  sources/testfile.txt  (12 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.password.blowfish.sitx	sitx	StuffIt X	Cyanide		3	1	yes:password(lsar-unflagged)	FAIL(1):  sources/testfile.txt  (12 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.password.des.sitx	sitx	StuffIt X	Cyanide		3	1	yes:password(lsar-unflagged)	FAIL(1):  sources/testfile.txt  (12 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.password.rc4.sitx	sitx	StuffIt X	Cyanide		3	1	yes:password(lsar-unflagged)	FAIL(1):  sources/testfile.png  (87 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.redundancy.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit_deluxe_2010.win.sitx	sitx	StuffIt X	Iron,Method 7		3	1	no	FAIL(1):  sources/testfile.jpg  (220 B)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sea	sea-mac(classic)	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sea.AS	wrapped-as	AppleSingle>(unwrapped)StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sea.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sea.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sit	classic	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sit.AS	wrapped-as	AppleSingle>(unwrapped)StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sit.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.comment.sit.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sea	sea-mac(classic)	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	FAIL(1):  Test Image  (9134 B, rsrc)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sea.AS	wrapped-as	AppleSingle>(unwrapped)StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sea.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sea.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit	classic	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	FAIL(1):  Test Image  (9134 B, rsrc)... Failed! (File is not fully supported)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit.AS	wrapped-as	AppleSingle>(unwrapped)StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sea	sea-mac(classic)	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sea.AS	wrapped-as	AppleSingle>(unwrapped)StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sea.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sea.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sit	classic	StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sit.AS	wrapped-as	AppleSingle>(unwrapped)StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sit.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sit.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13),None(0)	LZ+Huffman(13)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.exe: 
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.comment.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.exe: Couldn't
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.exe	sea-win	lsar-failed					yes:password	lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.exe:
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.password.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.exe:
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.rreceipt.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.mac9.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.exe:
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.comment.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.exe: Couldn'
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.exe	sea-win	lsar-failed					yes:password	lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.exe
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.password.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.exe
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.rreceipt.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit651_dlx.macx1.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.exe: Co
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.exe: Couldn't r
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sit	sit5	StuffIt 5			0	0	yes:password(lsar-unflagged)	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5			0	0	yes:password(lsar-unflagged)	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sit.bin	wrapped-bin	MacBinary>StuffIt 5			0	0	yes:password(lsar-unflagged)	FAIL(1):Extraction to directory "/Users/jshier/Scratch/stuffit.noindex/extract/ssokolow-
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sit.hqx	wrapped-hqx	BinHex>StuffIt 5			0	0	yes:password(lsar-unflagged)	FAIL(1):Extraction to directory "/Users/jshier/Scratch/stuffit.noindex/extract/ssokolow-
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sitx	sitx	StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.password.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.recoverability.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.recoverability.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.recoverability.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.recoverability.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.rreceipt.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.rreceipt.exe: C
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.rreceipt.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.rreceipt.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.rreceipt.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.rreceipt.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.rreceipt.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.exe: C
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.comment.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.exe: Couldn't 
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.exe	sea-win	lsar-failed					yes:password	lsar:ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.exe: 
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL(1):Extraction to directory "/Users/jshier/Scratch/stuffit.noindex/extract/ssokolow-
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL(1):Extraction to directory "/Users/jshier/Scratch/stuffit.noindex/extract/ssokolow-
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL(1):Extraction to directory "/Users/jshier/Scratch/stuffit.noindex/extract/ssokolow-
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15)	Arsenic(15)	4	0	yes:password	FAIL(1):Extraction to directory "/Users/jshier/Scratch/stuffit.noindex/extract/ssokolow-
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sitx	sitx	StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.password.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	yes:password(lsar-unflagged)	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.recoverability.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.recoverability.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.recoverability.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.recoverability.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (Attempted to read more data than was available.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.exe: 
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.rreceipt.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	10	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sea	sea-mac(sit5)	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sea.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sea.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sea.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sit	sit5	StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sit.as	wrapped-as	AppleSingle>(unwrapped)StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok(unwrapped)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sit.bin	wrapped-bin	MacBinary>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sit.hqx	wrapped-hqx	BinHex>StuffIt 5	Arsenic(15),None(0)	Arsenic(15)	9	0	no	ok
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sitx	sitx	StuffIt X			0	0	no	FAIL(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sitx.as	wrapped-as	AppleSingle>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sitx.bin	wrapped-bin	MacBinary>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7_dlx.macx1.sitx.hqx	wrapped-hqx	BinHex>(unwrapped)StuffIt X			0	0	no	FAIL-unwrapped(1):Archive parsing failed! (File is not fully supported.)
+ssokolow-stuffit-test-files/testfile.stuffit7.win.exe	sea-win	lsar-failed						lsar:ssokolow-stuffit-test-files/testfile.stuffit7.win.exe: Couldn't recogn
+ssokolow-stuffit-test-files/testfile.stuffit7.win.password.exe	sea-win	lsar-failed					yes:password	lsar:ssokolow-stuffit-test-files/testfile.stuffit7.win.password.exe: Couldn
+ssokolow-stuffit-test-files/testfile.stuffit7.win.password.sit	sit5	StuffIt 5	Arsenic(15)		3	1	yes:password	ok
+ssokolow-stuffit-test-files/testfile.stuffit7.win.sit	sit5	StuffIt 5	Arsenic(15)		3	1	no	ok
+StuffIt-Go/doom-i-101.hqx	wrapped-hqx	BinHex>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	37	2	no	ok
+StuffIt-Go/SITv1-13.sit	classic	StuffIt		LZ+Huffman(13)	1	0	no	ok
+StuffIt-Go/SITv1-2.sit	wrapped-bin	MacBinary>StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+StuffIt-Go/v1-fhf-faster.sit	classic	StuffIt	Fixed Huffman(6)	Fixed Huffman(6)	3	0	no	FAIL(1):  About System 7.5  (2336 B, rsrc)... Failed! (File is not fully supported)
+StuffIt-Go/v1-huffman-optimal.sit	classic	StuffIt	MW(8)	Huffman(3),MW(8)	3	0	no	ok
+StuffIt-Go/v1-huffman.sit	classic	StuffIt		Huffman(3)	1	0	no	FAIL(1):  SimpleText  (58768 B, rsrc)... Failed! (Wrong checksum)
+StuffIt-Go/v1-lzm-des-password123.sit	classic	StuffIt	MW(8)	Huffman(3),MW(8)	3	0	yes:password123	FAIL(1):  About System 7.5  (2336 B, rsrc)... Failed! (File is not fully supported)
+StuffIt-Go/v1-lzm-newde-password123.sit	classic	StuffIt	MW(24)	Huffman(19),MW(24)	3	0	yes:password123(lsar-unflagged)	FAIL(1):  About System 7.5  (2336 B, rsrc)... Failed! (Wrong checksum)
+StuffIt-Go/v1-lzw-fast.sit	classic	StuffIt	Compress(2)	Compress(2),Huffman(3)	3	0	no	ok
+StuffIt-Go/v1-lzw.sit	classic	StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+StuffIt-Go/v1-lzw+h-better.sit	classic	StuffIt	LZAH(5)	LZAH(5)	3	0	no	ok
+StuffIt-Go/v1-lzw+huffman.sit	classic	StuffIt	Compress(2)	Compress(2)	2	0	no	ok
+StuffIt-Go/v1-nocompression.sit	classic	StuffIt	None(0)	None(0)	3	0	no	ok
+StuffIt-Go/v1-optimal-with-comment.sit	classic	StuffIt	MW(8)	Huffman(3),MW(8)	3	0	no	ok
+StuffIt-Go/v1.5-lzw-comment.sit	classic	StuffIt	Compress(2)	Compress(2),Huffman(3)	3	0	no	ok
+StuffIt-Go/v5-comment.sit	sit5	StuffIt 5	None(0)	None(0)	2	0	no	ok
+StuffIt-Go/v5-selfextractor.sea	sea-mac(sit5)	StuffIt 5	None(0)	None(0)	2	0	no	ok
+stuffit-rs/test_complex.sit	sit5	StuffIt 5	LZ+Huffman(13)	LZ+Huffman(13)	8	3	no	ok
+stuffit-rs/test_m0.sit	sit5	StuffIt 5	None(0)		1	0	no	ok
+stuffit-rs/test_m13.sit	sit5	StuffIt 5	LZ+Huffman(13)		1	0	no	ok
+stuffit-rs/test_m3_huffman.sit	other	lsar-failed						lsar:stuffit-rs/test_m3_huffman.sit: Couldn't recognize the archive format.
+stuffit-rs/windows_icon.sit.bin	other	lsar-failed						lsar:stuffit-rs/windows_icon.sit.bin: Couldn't recognize the archive format
+stuffit-rs/wrapped_classic.sit.bin	other	lsar-failed						lsar:stuffit-rs/wrapped_classic.sit.bin: Couldn't recognize the archive for
+StuffItReader/DART-153.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	3	1	no	ok
+StuffItReader/Disk_Copy_(v4.2).sit	sit5	StuffIt 5	LZ+Huffman(13)	LZ+Huffman(13)	4	1	no	ok
+StuffItReader/DiskCopy_6.0.sit	sit5	StuffIt 5		LZ+Huffman(13)	1	0	no	ok
+StuffItReader/DiskCopy_6.4.sit	sit5	StuffIt 5	LZ+Huffman(13)	LZ+Huffman(13)	2	0	no	ok
+StuffItReader/macbinary2.sit	classic	StuffIt	Compress(2)	Compress(2)	3	0	no	ok
+StuffItReader/Microsoft Excel 2.2 for Macintosh.img.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	no	ok
+StuffItReader/NestedVolumes.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	27	3	no	ok
+StuffItReader/OrgPlus1.0.sit	classic	StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	15	4	no	ok
+StuffItReader/ResEdit-2.1-1.sit	sit5	StuffIt 5		Arsenic(15)	1	0	no	ok
+StuffItReader/System_1.x.sit	sit5	StuffIt 5	LZ+Huffman(13)		2	1	no	ok
+StuffItReader/System-3-1-1.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	no	ok
+StuffItReader/XLerator-Utilities-v2.sit	sit5	StuffIt 5	Arsenic(15)	Arsenic(15)	2	0	no	ok
+XADMaster/1234567.sit.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	2	0	yes:1234567	ok
+XADMaster/123456789012.sit.bin	wrapped-bin	MacBinary>StuffIt	LZ+Huffman(13)	LZ+Huffman(13)	2	0	yes:123456789012	FAIL(1):  testdoc.txt  (454 B, rsrc)... Failed! (Missing or wrong password)

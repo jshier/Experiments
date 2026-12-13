@@ -74,7 +74,8 @@ descriptor:
   on.
 - **What the volume can't hold** isn't a failure (`VolumeShortfalls`, counted on the destination and shared with
   reopened ones): a quarantine it refuses, a hard link copied, a symbolic link or special file it refuses (skipped),
-  flags it refuses (dropped on a retry). The destination reads the volume's capabilities once: files are written plain
+  flags it refuses (dropped on a retry), a resource fork it refuses (the file kept without it: `ENOTSUP`, or exFAT's
+  and FAT's `EINVAL` for a fork under 286 bytes, §3). The destination reads the volume's capabilities once: files are written plain
   where it has no `decmpfs`, and `onlyItem` ignores `._NAME` beside `NAME` where extended attributes live in
   AppleDouble files.
 - **A full volume** is `ENOSPC` or `EDQUOT` (`DiskError.isVolumeFull`), and on exFAT and FAT also `EINVAL` where the
@@ -176,6 +177,7 @@ don't apply (the path is the caller's, links in it followed as `open` follows th
 |---|---|---|
 | Create | `openat(…, (mode & 0777) | 0600)` | Owner-writable: `fsetxattr` checks the file's mode, not the descriptor's |
 | Contents | `pwrite`, or `fsetxattr` of the fork and `com.apple.decmpfs` | |
+| Resource fork the source writes | one `fsetxattr(com.apple.ResourceFork)` of the gathered fork, in the finishing lane job (none for 0 bytes) | After the data, before the quarantine and the mode: `fsetxattr` checks the file's mode |
 | Quarantine | `fsetxattr(com.apple.quarantine)` | |
 | Everything else | one `fsetattrlist`: creation, modification, access times, owner, group, mode, flags; or, flags alone, `fchflags` | One call instead of up to four, and the order lessons hold inside it (below) |
 | Close | `close` | |
@@ -192,6 +194,32 @@ modification time is the one `open` gave anyway (`AttributeList.apply`; RESULTS.
 Policies (`DestinationOptions`): the umask applied (read once with `getumask()`, never set) or the archived mode exact;
 setuid, setgid, and sticky stripped unless kept; owners only as root and when asked; `SF_` flags only as root; devices
 refused unless allowed; symbolic link targets anywhere or only inside (`SymbolicLinkPolicy`).
+
+A resource fork the source writes (`Planner.file(…resourceForkSize:)`, `FileOutput.writeResourceFork`; only whole
+files, not large or streamed ones, which keep forks as attachments) comes in any order with the data. Its size rides
+in the file job's otherwise unused `count` (the ring doesn't grow) and is refused above `UInt32.max` (`fsetxattr`'s
+position is 32-bit). A fork up to `stagingCapacity` is gathered in a fork buffer the writer makes on first use (not
+the staging buffer, which the data may be using) and set in the finishing job: data, fork, quarantine, `fsetattrlist`,
+`close`. A larger one goes through the same buffer and is set a full buffer at a time, by position (pieces as small as
+the source gives them would fail exFAT's and FAT's 286-byte first write); if it comes first it creates the file, and
+the data then streams. A forked file is stored plain (setting the fork would decompress it, §4) and never prepared.
+Too many or too few fork bytes are `invalidMetadata`, and the file is removed; under `ExistingItemPolicy.skip` the bytes
+are taken and not written.
+
+A volume that refuses the fork (`ENOTSUP`, `EOPNOTSUPP`; or `EINVAL` for a fork under 286 bytes, which exFAT and FAT
+refuse as a first write, and which as a Resource Manager fork, a 256-byte header and a 30-byte map at least, is damaged
+anyway) keeps the file without it, counted in `VolumeShortfalls.filesWithoutResourceForks`; a large fork refused after
+its first buffer is removed (`fremovexattr`), and its later bytes are taken. Forks in attachments
+(`com.apple.ResourceFork` in an `XAT` blob) are held to the same rule, where every error used to fail the file. A
+blob's fork for a file whose source writes its own (the claim's `forked` flag, given with the token or by path) is
+passed over by the deferred pass and counted in `duplicatesDropped`: both set the attribute by position, in place, so
+their bytes would mix.
+
+Progress: a fork counts with its file's data, when the file is done (`complete()`, written or `.skip`), for a
+superseded job (its `count`), and in the planner's drop, refuse, failure, and hidden paths; in `finishedBytes` and as
+stored, but not as `StoredForm.resourceFork` or the report's `forkFiles`, which mean APFS compression.
+`ExtractionReport.resourceForkBytes` counts them, `fileBytes` stays data only, and clients add forks' sizes to
+`ExpectedWork` themselves. Mallocs: none per forked file (`Single-writer-2000-forked-files`, threshold).
 
 Files with extended attributes or an ACL (`attachments: true`), and hard-link targets with locking flags, are left
 owner-writable with only `UF_COMPRESSED` set (`fchflags`); the pass after the writers applies the blobs, then the rest
@@ -398,6 +426,19 @@ failed), hard links (a volume without them gets copies: links, not files of the 
 progress). A file a later one replaces stays counted (as in `bytes`). A decompressed file's codec stays in `codecs` (a
 mask can't be taken back: it says which codecs were used).
 
+**Deferred files** (`DiskError.deferred`): a source that can't finish a file now (NativeRar: a stream needing a
+larger PPMd model than the decoder memory had free) throws `.disk(.deferred)`. Its writer removes what it wrote, as
+for a failure, takes streamed bytes back out of its progress slot, and parks the job instead of failing it: the job's
+fields and its own path's bytes are copied (`ParkedJob`; the queue's ring and the writer's buffer are reused), it's
+listed in the context, and its `JobStates` entry goes to `parked`, which waiters read as `unmade` (a replacement goes
+on). The plan, once the source has new contents, takes the parked jobs in push order (`Planner.deferredTags()`) and
+queues them again (`requeueDeferred(_:)`, beside whatever produces the contents: it suspends while the queue is full).
+A parked file a later entry replaced (`keepLast`) is dropped then, counted done as a superseded one is, or, if other
+names link to it, written straight to the hidden name it was kept under (`Planner.displaced`; `supersedeParked` when
+it was parked before the later entry came). Its claim is kept, so it's never a duplicate of itself; what it set aside
+was set aside before its source wrote. Directory descriptors stay open until the run ends. Pieces never park.
+Parked jobs left when the writers end fail with `deferred`. Tests: `DeferredFileTests`.
+
 ## 6. Entries that are one item
 
 Two entries can be one item on the destination's volume: one path named twice, or names the volume folds together
@@ -488,7 +529,7 @@ pieces come later): it fails (a link or special file can: it sets the file aside
   with (a lane's `run` takes an `UnsafeContinuation` in debug too: its job resumes it exactly once).
 - One cancellation handler per operation.
 - Writer counts and widths from the machine (`DiskDefaults`): writers = performance cores, width = a quarter of them,
-  2 to 6. Measured on this M3 Ultra (RESULTS.md); configurable.
+  2 to 5 (6 before lanes; RESULTS.md, "Lanes, width 5 (the default now)"). Measured on this M3 Ultra; configurable.
 - Memory is bounded by the queue (16,384 jobs, 4 MiB of paths), the client's own buffers (released as written), and
   each writer's scratch (about 1.2 MB plus its staging buffer, made on its first job). What isn't used isn't made:
   writers' scratch, large-file slots, and the job ring's pages (RESULTS.md: a one-file extraction went from 963 to

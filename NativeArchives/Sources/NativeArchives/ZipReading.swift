@@ -86,13 +86,24 @@ struct ZipReading: ArchiveReading {
     }
 
     /// Every entry checked, each failure reported; a cancellation before the last is thrown.
-    @concurrent func verify(options _: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
+    @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(ZipError) {
-            return try await zip.verify(password: password).map { ArchiveFailure(path: $0.entry.path, error: .zip($0.error)) }
+            let failures = if let concurrency = options.zipVerifyConcurrency {
+                try await zip.verify(maxConcurrency: concurrency, password: password)
+            } else {
+                try await zip.verify(password: password)
+            }
+            return failures.map { ArchiveFailure(path: $0.entry.path, error: .zip($0.error)) }
         } catch {
             throw .zip(error)
         }
     }
+}
+
+package extension ArchiveOptions {
+    /// The entries NativeZip's verification decompresses at once: ``decoders`` when set, else `nil` (ZIP's own default,
+    /// one per active core).
+    var zipVerifyConcurrency: Int? { decoders }
 }
 
 package extension ZipArchive {

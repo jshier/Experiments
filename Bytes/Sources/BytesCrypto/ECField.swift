@@ -1,3 +1,5 @@
+internal import Builtin
+
 // Arithmetic modulo the primes of the NIST curves P-256 and P-384 (their fields, and their groups' orders), in
 // Montgomery form: an element a is held as aR mod m, with R = 2^(64·limbs), so a product needs no division,
 // only multiplications by the modulus (Montgomery's REDC, interleaved with the product: CIOS). One generic
@@ -29,23 +31,26 @@ func multiplyAdd(_ a: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> (high: U
     return (UInt64(truncatingIfNeeded: product &>> 64), UInt64(truncatingIfNeeded: product))
 }
 
-/// a + b + carry, and the carry out (0 or 1).
-@inline(__always)
+/// a + b + carry, and the carry out (0 or 1): every carry chain in BytesCrypto (`Residue`, `P256Field`, RSA).
+///
+/// Two `uadd.with.overflow`s through `Builtin`, their overflow bits ORed and widened: exactly what clang emits for
+/// `__builtin_addcll`, one `adcs` in a chain. No `Bool` on the way: a carry through `c ? 1 : 0` can become a branch
+/// where it's inlined (LESSONS.md, 2026-11-28), and these carries are secret.
+@_transparent
 func addWithCarry(_ a: UInt64, _ b: UInt64, _ carry: UInt64) -> (sum: UInt64, carry: UInt64) {
-    let sum = UInt128(a) &+ UInt128(b) &+ UInt128(carry)
-    return (UInt64(truncatingIfNeeded: sum), UInt64(truncatingIfNeeded: sum &>> 64))
+    let (sum, over1) = Builtin.uadd_with_overflow_Int64(a._value, b._value, false._value)
+    let (total, over2) = Builtin.uadd_with_overflow_Int64(sum, carry._value, false._value)
+    return (UInt64(total), UInt64(Builtin.zextOrBitCast_Int1_Int64(Builtin.or_Int1(over1, over2))))
 }
 
-/// a − b − borrow, and the borrow out (0 or 1).
-///
-/// Two `subtractingReportingOverflow`s, which become one `sbcs` in a chain, as `P256Field.sbb`: the borrow through
-/// a UInt128's bit 127 compiled to five instructions a limb (`subs`, `ngc`, `adds`, `adc`, `asr`; LESSONS.md,
-/// 2026-11-28), and P-384's field and RSA's arithmetic still took it (P-384 ECDH −11% instructions).
-@inline(__always)
+/// a − b − borrow, and the borrow out (0 or 1), as clang's `__builtin_subcll`: one `sbcs` in a chain. (The borrow
+/// through a UInt128's bit 127 compiled to five instructions a limb: `subs`, `ngc`, `adds`, `adc`, `asr`; LESSONS.md,
+/// 2026-11-28.)
+@_transparent
 func subtractWithBorrow(_ a: UInt64, _ b: UInt64, _ borrow: UInt64) -> (difference: UInt64, borrow: UInt64) {
-    let (first, under1) = a.subtractingReportingOverflow(b)
-    let (second, under2) = first.subtractingReportingOverflow(borrow)
-    return (second, UInt64(under1 ? 1 : 0) | UInt64(under2 ? 1 : 0))
+    let (difference, under1) = Builtin.usub_with_overflow_Int64(a._value, b._value, false._value)
+    let (total, under2) = Builtin.usub_with_overflow_Int64(difference, borrow._value, false._value)
+    return (UInt64(total), UInt64(Builtin.zextOrBitCast_Int1_Int64(Builtin.or_Int1(under1, under2))))
 }
 
 /// The borrow out (0 or 1) of a − b − borrow, for comparisons that keep only the borrow.

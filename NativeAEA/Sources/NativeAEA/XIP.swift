@@ -85,30 +85,24 @@ public final class XIPArchive: Sendable {
         self.path = path
         do throws(AEAError) {
             let fileSize = file.count
-            guard fileSize >= XAR.fixedHeaderSize else { throw AEAError.invalidArchive("not a XAR archive (too short)") }
-            let head = try AEAArchive.read(file, at: 0, count: XAR.fixedHeaderSize)
-            var reader = AlignedBytesReader(head.span.bytes)
+            let head = fileSize >= XAR.fixedHeaderSize ? try AEAArchive.read(file, at: 0, count: XAR.fixedHeaderSize) : []
             let header: XARHeaderRecord
-            do throws(BytesError) {
-                header = try reader.read(XARHeaderRecord.self)
+            do throws(XAR.HeaderProblem) {
+                header = try XAR.header(head.span.bytes, fileSize: fileSize, maximumTOCSize: 64 << 20)
             } catch {
-                throw AEAError.invalidArchive("not a XAR archive (\(error))")
-            }
-            guard header.version == 1, header.headerSize >= XAR.fixedHeaderSize else {
-                throw AEAError.invalidArchive("XAR version \(header.version), header size \(header.headerSize)")
-            }
-            // The TOC's sizes are u64s from the file: nothing allocated past what the file holds, or 64 MiB inflated.
-            guard header.tocCompressedSize > 0, header.tocCompressedSize <= fileSize - header.headerSize,
-                  header.tocSize > 0, header.tocSize <= 64 << 20 else {
-                throw AEAError.invalidArchive("XAR TOC sizes \(header.tocCompressedSize)/\(header.tocSize)")
+                switch error {
+                case .tooShort: throw AEAError.invalidArchive("not a XAR archive (too short)")
+                case let .magic(error): throw AEAError.invalidArchive("not a XAR archive (\(error))")
+                case let .version(version, headerSize): throw AEAError.invalidArchive("XAR version \(version), header size \(headerSize)")
+                case let .tocSizes(compressed, decoded): throw AEAError.invalidArchive("XAR TOC sizes \(compressed)/\(decoded)")
+                }
             }
             let compressed = try AEAArchive.read(file, at: header.headerSize, count: header.tocCompressedSize)
             tocCompressed = compressed
             let xml: [UInt8]
             do throws(BytesError) {
                 // XAR's TOC: zlib, exactly its recorded size (checked above to be at most 64 MiB).
-                var decoder = try Decompressor(for: .deflate(.zlib))
-                xml = try decoder.decompressAll(compressed.span.bytes, maximumSize: 64 << 20, decodedSize: header.tocSize)
+                xml = try XAR.tableOfContents(compressed.span.bytes, size: header.tocSize)
             } catch {
                 throw AEAError.invalidArchive("the XAR TOC doesn't decompress (\(error))")
             }
@@ -252,19 +246,16 @@ public final class XIPArchive: Sendable {
     }
 
     /// Checks `bytes` against a member's checksum from the TOC (if it gives one this computes).
+    /// The digest `style` names of `bytes`: SHA-1 and SHA-256 only, as written (Xcode's `.xip`s; its signature covers the
+    /// TOC through this checksum, so the styles stay those it's seen with), `nil` for another.
+    static func digest(_ style: String, _ bytes: RawSpan) -> [UInt8]? {
+        style == "sha1" || style == "sha256" ? XAR.digest(style, bytes) : nil
+    }
+
     private static func checkMember(_ bytes: [UInt8], _ checksum: (style: String, hex: String)?, _ what: String) throws(AEAError) {
         guard let checksum, let expected = try? [UInt8](hexadecimal: checksum.hex), let computed = digest(checksum.style, bytes.span.bytes) else { return }
         guard computed.count == expected.count, constantTimeEquals(computed.span.bytes, expected.span.bytes) else {
             throw .authenticationFailed(what)
-        }
-    }
-
-    /// The digest `style` names of `bytes`, or `nil` for one this doesn't compute.
-    static func digest(_ style: String, _ bytes: RawSpan) -> [UInt8]? {
-        switch style {
-        case "sha1": [UInt8](copying: SHA1.hash(bytes).span.bytes)
-        case "sha256": [UInt8](copying: SHA256.hash(bytes).span.bytes)
-        default: nil
         }
     }
 

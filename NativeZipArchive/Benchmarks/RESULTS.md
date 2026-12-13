@@ -1557,3 +1557,19 @@ benchmarks: times are rough.
 - The ZIP64 locator and record are read with `RawSpan.read(_:at:)` (no cursor; errors as `seek`), and the
   `hasMagic` checks at data-given offsets with `RawSpan.bytes(from:)`, which replaced the private helper. No row
   reaches ZIP64.
+
+## Parallel cycles per instruction (2026-12-12; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The check NativeRar's verification needed (`NativeRar/RESULTS.md`, "Parallel verification's contended reference
+counts"): `TestData/sdk-shaped/sdk-ditto.zip` (5,933 files) in one process looping, `/usr/bin/time -l`.
+
+| Work (rounds) | Threads | Wall | User | Sys | Instructions | Cycles | Cycles/instruction |
+|---|---|---|---|---|---|---|---|
+| verify (20) | 1 | 1.32 s | 1.28 s | 0.02 s | 10.6 G | 4.7 G | 0.449 |
+| | default | 0.08 s | 1.51 s | 0.08 s | 10.8 G | 5.3 G | 0.493 |
+| extract (3) | 1 | 1.60 s | 0.24 s | 1.33 s | 18.3 G | 5.7 G | 0.310 |
+| | default | 0.81 s | 0.28 s | 2.61 s | 19.9 G | 10.4 G | 0.522 |
+
+Nothing to fix: `sample` stacks of the parallel verification (17 K thread samples) and extraction (16 K) hold 3 and 4
+samples in `swift_retain`/`swift_release`. Verification is within 10% of one thread; extraction's extra cycles are the
+kernel's (sys time doubles: APFS creating files in parallel), user time +17%.

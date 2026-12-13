@@ -499,7 +499,7 @@ extension ZipArchive {
             externalAttributes: header.externalAttributes,
             localHeaderOffset: localHeaderOffset + leading,
             modificationTime: !modificationTime.isNaN ? modificationTime
-                : !fallbackTime.isNaN ? fallbackTime : times.time(header.date, header.time),
+                : !fallbackTime.isNaN ? fallbackTime : times.time(dosDate: header.date.rawValue, dosTime: header.time.rawValue),
             encryption: encryption,
             ownerID: ownerID,
             groupID: groupID,
@@ -634,23 +634,8 @@ extension ZipArchive {
         if let utf8 = try? UTF8Span(validating: bytes) {
             return String(copying: utf8)
         }
-        var scalars = String.UnicodeScalarView()
-        for index in bytes.indices {
-            let byte = bytes[index]
-            scalars.append(byte < 0x80 ? Unicode.Scalar(byte) : codePage437High[Int(byte - 0x80)])
-        }
-        return String(scalars)
+        return CodePage437.string(bytes)
     }
-
-    /// The high half of CP437 (the low half is ASCII), mapped by CoreFoundation.
-    private static let codePage437High: [Unicode.Scalar] = {
-        let encoding = String.Encoding(
-            rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosLatinUS.rawValue))
-        )
-        return (0x80...0xFF).map { byte in
-            String(data: Data([UInt8(byte)]), encoding: encoding)?.unicodeScalars.first ?? "\u{FFFD}"
-        }
-    }()
 }
 
 // MARK: - Entry contents

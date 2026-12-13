@@ -18,6 +18,9 @@ public enum MacEncodingFormat: Sendable, Hashable, CustomStringConvertible {
     case appleSingle
     /// AppleDouble (`._NAME`): the resource fork, Finder info, and extended attributes, without the data fork.
     case appleDouble
+    /// StuffIt's split file: one file in parts, each with a 100-byte header (the resource fork, then the data fork,
+    /// joined from the parts beside it).
+    case stuffItSplit
 
     public var description: String {
         switch self {
@@ -27,6 +30,7 @@ public enum MacEncodingFormat: Sendable, Hashable, CustomStringConvertible {
         case .base64: "Base64 (uuencode -m)"
         case .appleSingle: "AppleSingle"
         case .appleDouble: "AppleDouble"
+        case .stuffItSplit: "StuffIt split file"
         }
     }
 
@@ -45,6 +49,8 @@ public enum MacEncodingFormat: Sendable, Hashable, CustomStringConvertible {
     public init?(detecting head: RawSpan, fileSize: Int, pathExtension: String?) {
         if let (isDouble, _) = AppleSingle.kind(of: head) {
             self = isDouble ? .appleDouble : .appleSingle
+        } else if StuffItSplit.fields(head) != nil {
+            self = .stuffItSplit
         } else if let version = MacBinary.version(of: head, fileSize: fileSize) {
             self = .macBinary(version: version)
         } else if BinHex.textStart(in: head) != nil {
@@ -141,7 +147,7 @@ public final class MacEncodedFile: Sendable {
         } catch {
             throw MacEncodingError(error)
         }
-        let fallback = Names.fallback(archiveName: path.lastComponent?.string ?? "")
+        let fallback = MacNames.fallback(archiveName: path.lastComponent?.string ?? "")
         let bytes = mapped.bytes
         let head = bytes.extracting(first: min(bytes.byteCount, MacEncodingFormat.detectionByteCount))
         guard let detected = MacEncodingFormat(detecting: head, fileSize: bytes.byteCount, pathExtension: path.extension) else {
@@ -150,12 +156,29 @@ public final class MacEncodedFile: Sendable {
         var format = detected
         let layout: Layout
         var files: [MacEncodedItem] = []
+        // A split file's parts, joined: read as MacBinary's layout is.
+        var joined: MappedFile?
+        var size = bytes.byteCount
         switch detected {
+        case .stuffItSplit:
+            guard let fields = StuffItSplit.fields(head) else { throw .notRecognized }
+            let parts = StuffItSplit.parts(of: path, identity: StuffItSplit.identity(head, fields))
+            // The opened part must be among them (a gap before it ends the set).
+            guard parts.contains(path) else { throw .truncated("StuffIt split file (part \(fields.part) of a set missing an earlier part)") }
+            let (file, header) = try StuffItSplit.join(parts, fields: fields)
+            joined = file
+            size = parts.count * StuffItSplit.headerSize + file.count
+            layout = .macBinary(header)
+            files.append(MacEncodedItem(
+                name: MacNames.macRoman(header.name.span.bytes) ?? fallback, storedName: header.name, dataForkSize: header.data.count,
+                resourceForkSize: header.resource.count, finderInfo: header.finderInfo, creationDate: header.created,
+                modificationDate: header.modified, mode: nil
+            ))
         case let .macBinary(version):
             let header = try MacBinary.header(bytes, version: version)
             layout = .macBinary(header)
             files.append(MacEncodedItem(
-                name: Names.macRoman(header.name.span.bytes) ?? fallback, storedName: header.name, dataForkSize: header.data.count,
+                name: MacNames.macRoman(header.name.span.bytes) ?? fallback, storedName: header.name, dataForkSize: header.data.count,
                 resourceForkSize: header.resource.count, finderInfo: header.finderInfo, creationDate: header.created,
                 modificationDate: header.modified, mode: nil
             ))
@@ -173,7 +196,7 @@ public final class MacEncodedFile: Sendable {
             layout = .binHex(textStart: start, header: header)
             let name = header.name
             files.append(MacEncodedItem(
-                name: Names.macRoman(name.span.bytes) ?? fallback, storedName: name, dataForkSize: header.dataLength,
+                name: MacNames.macRoman(name.span.bytes) ?? fallback, storedName: name, dataForkSize: header.dataLength,
                 resourceForkSize: header.resourceLength, finderInfo: header.finderInfo, creationDate: nil, modificationDate: nil, mode: nil
             ))
         case .uuencode, .base64:
@@ -183,7 +206,7 @@ public final class MacEncodedFile: Sendable {
             layout = .uuencode(sections)
             for section in sections {
                 files.append(MacEncodedItem(
-                    name: Names.lastComponent(section.name.span.bytes) ?? fallback, storedName: section.name, dataForkSize: nil,
+                    name: MacNames.lastComponent(section.name.span.bytes) ?? fallback, storedName: section.name, dataForkSize: nil,
                     resourceForkSize: 0, finderInfo: nil, creationDate: nil, modificationDate: nil, mode: section.mode
                 ))
             }
@@ -198,9 +221,9 @@ public final class MacEncodedFile: Sendable {
                 finderInfo = info
             }
             // AppleDouble's own file is named `._NAME`: without a real-name entry, NAME.
-            var name = header.name.flatMap { Names.macRoman($0.span.bytes) }
+            var name = header.name.flatMap { MacNames.macRoman($0.span.bytes) }
             if name == nil, header.isDouble, let own = path.lastComponent?.string, own.hasPrefix("._") {
-                name = Names.component(Array(own.utf8.dropFirst(2)))
+                name = MacNames.component(Array(own.utf8.dropFirst(2)))
             }
             files.append(MacEncodedItem(
                 name: name ?? fallback, storedName: header.name ?? [], dataForkSize: header.data?.count ?? 0,
@@ -212,8 +235,8 @@ public final class MacEncodedFile: Sendable {
         self.format = format
         self.files = files
         self.layout = layout
-        size = bytes.byteCount
-        mapping = Mutex(mapped)
+        self.size = size
+        mapping = Mutex(joined ?? mapped)
     }
 
     /// Releases the mapping: the end of reading the file. An operation running keeps it until it returns; later ones

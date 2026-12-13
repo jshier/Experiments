@@ -113,6 +113,13 @@ public struct RarExtractionOptions: Sendable {
     /// Files alone in their stream at most this large are decoded by their writer. (For tests: 0 sends every
     /// compressed file through the stream workers.)
     package var writerDecodedLimit = RarContentSource.writerBufferSize
+    /// Whether verification claims small consecutive streams together (`RarVerifier.batches`). (For tests: `false`
+    /// claims each stream alone, each with its own budget ticket.)
+    package var batchesStreams = true
+    /// Whether verification's RAR 1.5–4.x decoders may make the PPMd model each stream's first block states (peeked).
+    /// (For tests: `false` allows none, as for a stream that starts with LZ and switches to PPMd later, so every PPMd
+    /// stream takes the path of one: verified again after the others.)
+    package var budgetsPeekedModel = true
     /// Called by a writer before it writes a file, with the entry's index (for tests).
     package var beforeWrite: (@Sendable (_ entry: Int) async -> Void)?
     /// Counts what's decoded and held (for tests).
@@ -134,19 +141,46 @@ public struct RarExtractionFailure: Error, Sendable, CustomStringConvertible {
     public var description: String { "\(path): \(error)" }
 }
 
+/// Something wrong with an entry that doesn't fail it by itself, as unrar warns and reads on: a split file's part whose
+/// packed checksum doesn't match (``RarError/packedChecksumMismatch(_:volume:)``; the file's own checksum decides
+/// whether it's right).
+public struct RarWarning: Sendable, CustomStringConvertible {
+    /// The entry.
+    public let entry: RarEntry
+    /// What's wrong.
+    public let issue: RarError
+
+    /// `path: issue`.
+    public var description: String { "\(entry.path): \(issue)" }
+}
+
+/// What verification found: the entries that failed, and the warnings (entries that may still have verified).
+public struct RarVerification: Sendable {
+    /// Every failure, in archive order (empty if the archive is intact).
+    public var failures: [RarExtractionFailure]
+    /// Every warning, in archive order.
+    public var warnings: [RarWarning]
+}
+
 /// What an extraction did: every failure, the entries skipped, and Disk's report.
 public struct RarSummary: Sendable {
     /// Every failure, in archive order (empty if everything was extracted).
     public var failures: [RarExtractionFailure]
     /// The entries not extracted, and why, in archive order.
     public var skipped: [RarSkippedEntry]
+    /// What's wrong with entries without failing them (``RarWarning``), in archive order.
+    public var warnings: [RarWarning]
     /// Disk's report of the extraction.
     public var report: ExtractionReport<RarError>
 
-    /// A summary of `failures`, `skipped`, and Disk's `report`.
-    public init(failures: [RarExtractionFailure] = [], skipped: [RarSkippedEntry] = [], report: ExtractionReport<RarError> = .init()) {
+    /// A summary of `failures`, `skipped`, `warnings`, and Disk's `report`.
+    public init(
+        failures: [RarExtractionFailure] = [], skipped: [RarSkippedEntry] = [], warnings: [RarWarning] = [],
+        report: ExtractionReport<RarError> = .init()
+    ) {
         self.failures = failures
         self.skipped = skipped
+        self.warnings = warnings
         self.report = report
     }
 }
@@ -211,10 +245,33 @@ public extension RarArchive {
         return try await verify(options: options)
     }
 
-    /// ``verify(password:)`` with extraction's options (the password, the decoders, and their memory).
+    /// ``verify(password:)`` with extraction's options: the password, the decoders (`maxDecoders`), and their memory
+    /// (`decoderMemory`); the rest is extraction's own.
+    ///
+    /// - Throws: As ``verify(password:)``.
     @concurrent
-    package func verify(options: RarExtractionOptions) async throws(RarError) -> [RarExtractionFailure] {
-        try await RarVerifier.verify(storage.with(password: options.password), options: options)
+    func verify(options: RarExtractionOptions) async throws(RarError) -> [RarExtractionFailure] {
+        try await verification(options: options).failures
+    }
+
+    /// ``verify(password:)``'s failures, and the warnings: split files' parts whose packed checksums don't match
+    /// (``RarWarning``), which fail nothing by themselves.
+    ///
+    /// - Throws: As ``verify(password:)``.
+    @concurrent
+    func verification(password: String? = nil) async throws(RarError) -> RarVerification {
+        var options = RarExtractionOptions()
+        options.password = password
+        return try await verification(options: options)
+    }
+
+    /// ``verification(password:)`` with extraction's options.
+    @concurrent
+    package func verification(options: RarExtractionOptions) async throws(RarError) -> RarVerification {
+        let storage = storage.with(password: options.password)
+        let packedChecks = PackedChecksumLog()
+        let failures = try await RarVerifier.verify(storage, options: options, packedChecks: packedChecks)
+        return RarVerification(failures: failures, warnings: packedChecks.warnings(storage))
     }
 
     /// RAR's policies for a destination, with `quarantine` on everything extracted.
@@ -274,7 +331,8 @@ struct ExtractionLayout {
                 continue
             }
             if data.isStored {
-                plans[index] = data.isEncrypted ? .failed(archive.failure(of: index)!) : .stored
+                // An encrypted one is decrypted by its writer's reader.
+                plans[index] = !data.isEncrypted ? .stored : archive.failure(of: index).map { .failed($0) } ?? .decoded
                 continue
             }
         }
@@ -284,17 +342,21 @@ struct ExtractionLayout {
             guard let head = files.first, !catalog.data(head).isRedirection, !catalog.data(head).isStored else { continue }
             // The files that can be decoded: those before the first that can't (the stream breaks there).
             var decodable = 0
-            var broken: RarError?
+            var broken: (index: Int, error: RarError)?
             for index in files {
                 if let error = Self.failure(archive, index, options: options, alone: files.count == 1) {
-                    broken = error.named(catalog.path(index))
+                    broken = (index, error)
                     break
                 }
                 decodable += 1
             }
-            for index in files.dropFirst(decodable) {
-                let own = Self.failure(archive, index, options: options, alone: files.count == 1)
-                plans[index] = .failed(own?.named(catalog.path(index)) ?? broken ?? .cancelled)
+            if let broken {
+                // The file that breaks the stream fails with its own reason, the later ones because of it (as
+                // verification reports them).
+                let following = archive.failure(after: broken.index, broken.error)
+                for index in files.dropFirst(decodable) {
+                    plans[index] = .failed(index == broken.index ? broken.error.named(catalog.path(index)) : following)
+                }
             }
             // Older versions at the end aren't decoded at all.
             while decodable > 0, catalog.version(files[files.startIndex + decodable - 1]) != nil {
@@ -326,15 +388,26 @@ struct ExtractionLayout {
         guard !pending.isEmpty else { return }
         let decoders = max(1, options.maxDecoders ?? DiskDefaults.writers)
         let capacity = max(options.decodingMemory / chunkSize, 2)
+        // A segment for each stream, and a spare for each RAR 1.5–4.x stream: its second pass, if it defers (segments
+        // past the streams', reserved in order after them; spares not used are never waited for).
+        let deferrable = pending.count(where: { archive.catalog.data($0.files[0]).rar4Version != nil })
         let pool = AsyncSegmentBufferPool(
-            segments: pending.count, bufferSize: chunkSize, capacity: capacity, maximumReservation: max(2, min(StreamTable.maximumLiveChunks, capacity / decoders))
+            segments: pending.count + deferrable, bufferSize: chunkSize, capacity: capacity, maximumReservation: max(2, min(StreamTable.maximumLiveChunks, capacity / decoders))
         )
         self.pool = pool
         budget = AsyncOrderedByteBudget(capacity: options.decoderMemory)
         for (segment, stream) in pending.enumerated() {
+            // A RAR 1.5–4.x stream's decoder makes no larger PPMd model than its first block's, which its share
+            // includes (none with `budgetsPeekedModel` off, for tests); one asking for more is taken from the budget
+            // if it's free (`StreamWorkers.raise`).
+            let first = stream.files[0]
+            let peeked = archive.ppmdModel(first)
+            let model = options.budgetsPeekedModel ? peeked : 0
             let table = StreamTable(
                 segment: segment, files: stream.files, sizes: stream.sizes, chunkSize: chunkSize,
-                window: Self.window(archive, files: stream.files), pool: pool, probe: options.probe
+                window: Self.window(archive, files: stream.files) - peeked + model, ppmdModel: model,
+                rar4: archive.catalog.data(first).rar4Version != nil, deferrable: archive.catalog.data(first).rar4Version != nil,
+                pool: pool, probe: options.probe
             )
             options.probe?.tables(table.footprint)
             tables.append(table)
@@ -357,7 +430,7 @@ struct ExtractionLayout {
         let catalog = archive.catalog
         let record = catalog.records[index]
         if record.redirection != 0 { return unknownRedirection(catalog, index) }
-        if record.flags.contains(.encrypted) { return Decryption.unavailable("", hasPassword: archive.password != nil) }
+        if let error = archive.encryptionFailure(index, named: "") { return error }
         let dictionary = Catalog.dictionary(record)
         if let unsupported = dictionary.unsupported { return .unsupportedMethod(unsupported, "") }
         if dictionary.size > options.maximumDictionarySize { return .dictionaryTooLarge("", dictionary.size) }
@@ -377,15 +450,18 @@ struct ExtractionLayout {
     /// The decoder memory a stream of `files` takes: its window as far as the stream's output reaches into it (the
     /// window is touched as it's filled: the files' sizes, and each file's overrun past its size, ``overrunPerFile``,
     /// which data that decodes more than its header says builds up across a solid stream's files), at most the whole
-    /// window, plus ``decoderOverhead``. A file of unknown size may fill the whole window.
+    /// window, plus ``decoderOverhead``. A file of unknown size may fill the whole window. A RAR 2.9 stream that starts
+    /// with a PPMd block adds the model its first file asks for (`RAR4Decoder.ppmdMemory`; the solid files after it
+    /// reuse that model).
     static func window(_ archive: ArchiveStorage, files: some Collection<Int>) -> Int {
-        let catalog = archive.catalog
+        // The catalog read in place (a local copy retains the arrays every worker shares: `DataReader.start`).
+        let model = files.first.map { archive.ppmdModel($0) } ?? 0
         var dictionary = 0
         var reach = 0
         var unknown = false
         for index in files {
-            dictionary = max(dictionary, max(catalog.data(index).dictionarySize, 1 << 18))
-            if let size = catalog.size(index) {
+            dictionary = max(dictionary, max(archive.catalog.data(index).dictionarySize, 1 << 18))
+            if let size = archive.catalog.size(index) {
                 let (sum, overflow) = reach.addingReportingOverflow(Int(clamping: size))
                 let (next, overflowAgain) = sum.addingReportingOverflow(overrunPerFile)
                 reach = overflow || overflowAgain ? .max : next
@@ -393,7 +469,7 @@ struct ExtractionLayout {
                 unknown = true
             }
         }
-        return (unknown ? dictionary : min(dictionary, reach)) + decoderOverhead
+        return (unknown ? dictionary : min(dictionary, reach)) + decoderOverhead + model
     }
 }
 
@@ -410,10 +486,10 @@ enum StreamWorkers {
     @concurrent
     static func run(
         _ archive: ArchiveStorage, tables: [StreamTable], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, count: Int,
-        maximumDictionarySize: UInt64, probe: ExtractionProbe?
+        maximumDictionarySize: UInt64, probe: ExtractionProbe?, packedChecks: PackedChecksumLog
     ) async {
         await forEachClaimed(tables.count, workers: count) {
-            DataReader(archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe)
+            DataReader(archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe, packedChecks: packedChecks)
         } onCancel: {
             pool.close()
             budget.close()
@@ -445,11 +521,14 @@ enum StreamWorkers {
             table.fail(from: 0, .cancelled)
             return
         }
+        // A larger PPMd model than the share's, taken from the budget mid-stream (`raise`).
+        var extra = 0
         defer {
-            budget.release(table.window)
-            // The window this stream made goes with its budget.
-            if table.window - ExtractionLayout.decoderOverhead > keptWindow { reader.releaseMemory() }
+            budget.release(table.window + extra)
+            // The window (and model) this stream made goes with its budget.
+            if table.window + extra - ExtractionLayout.decoderOverhead > keptWindow { reader.releaseMemory() }
         }
+        if table.rar4 { reader.limitPPMd(to: table.ppmdModel) }
         let files = table.files.count
         var file = 0
         var failure = start(table, 0, reader: &reader)
@@ -485,10 +564,17 @@ enum StreamWorkers {
                         return (nil, output.byteCount)
                     }
                     if let error {
-                        // The stream's window is lost: this file and every later one fail (before the chunk is
-                        // published, so their writers write none of it).
+                        // A PPMd model past the share, the rest free: decoded again to here, then on from here.
+                        if raise(table, &reader, error, budget: budget, extra: &extra) {
+                            failure = replay(table, &reader, file: file, to: position, drained: false, storage: storage, chunkStart: chunkStart)
+                            if let failure { table.streamFailed(from: file, failure) }
+                            continue
+                        }
+                        // The model can't be taken now: this file and every later one go to the second pass. Or the
+                        // stream's window is lost: they fail. Either way before the chunk is published, so their
+                        // writers write none of it.
                         failure = error
-                        table.streamFailed(from: file, error)
+                        if Self.defers(table, reader, error) { table.deferStream(from: file) } else { table.streamFailed(from: file, error) }
                     } else if produced < end - position {
                         // The file's data ended before its size: its writer writes what there is (as unrar does: the
                         // checksum, not the size, says whether it's right). The rest of its place is never read.
@@ -504,13 +590,21 @@ enum StreamWorkers {
                 // An empty file's data is decoded here too.
                 do throws(RarError) {
                     try reader.drain()
-                    // What it decoded past the file's size, for its writer's checksum (before the chunk is published).
-                    if reader.overrun.count > 0 { table.fileOverran(file, reader.overrun) }
                 } catch {
-                    failure = error
-                    table.streamFailed(from: file, error)
-                    break
+                    // As above, the file's data wholly read and drained again.
+                    if raise(table, &reader, error, budget: budget, extra: &extra) {
+                        failure = replay(table, &reader, file: file, to: table.fileStarts[file + 1], drained: true, storage: storage, chunkStart: chunkStart)
+                        if let failure { table.streamFailed(from: file, failure) }
+                    } else {
+                        // Not taken: the file (its data written, its overrun not known) goes to the second pass with
+                        // the rest, or fails.
+                        failure = error
+                        if Self.defers(table, reader, error) { table.deferStream(from: file) } else { table.streamFailed(from: file, error) }
+                    }
+                    if failure != nil { break }
                 }
+                // What it decoded past the file's size, for its writer's checksum (before the chunk is published).
+                if reader.overrun.count > 0 { table.fileOverran(file, reader.overrun) }
                 if file + 1 == files {
                     done = true
                     break
@@ -529,6 +623,96 @@ enum StreamWorkers {
             let next = table.chunk(containing: position)
             if next > chunk + 1 { table.skip(to: next) }
             chunk = max(chunk + 1, next)
+        }
+    }
+
+    /// After `limitExceeded` from a RAR 1.5–4.x PPMd block asking for a larger model than the stream holds: takes the
+    /// difference from the budget if it's free now (`tryAcquire`, which never waits, so no wait joins a cycle: the
+    /// stream ends without waiting on the budget and gives it back), and raises the reader's limit to the model asked
+    /// for. `false`: not taken, and the stream fails `limitExceeded` as before (round 2 defers it instead).
+    private static func raise(
+        _ table: StreamTable, _ reader: inout DataReader, _ error: RarError, budget: AsyncOrderedByteBudget, extra: inout Int
+    ) -> Bool {
+        guard table.rar4, error.isLimitExceeded else { return false }
+        let requested = reader.requestedPPMdMemory
+        let held = table.ppmdModel + extra
+        guard requested > held else { return false }
+        // Geometrically (twice what's held, at most the largest model), so a stream whose resets ask a little more each
+        // time is decoded again a few times (8 at most from 1 MiB), not once per reset; what's asked for if that isn't free.
+        let doubled = min(max(requested, held &* 2), DataReader.maximumPPMdModel)
+        let taken: Int
+        if doubled > requested, budget.tryAcquire(bytes: doubled - held) {
+            taken = doubled
+        } else if budget.tryAcquire(bytes: requested - held) {
+            taken = requested
+        } else {
+            return false
+        }
+        extra += taken - held
+        reader.limitPPMd(to: taken)
+        return true
+    }
+
+    /// Whether `limitExceeded` defers the rest of a first pass's stream to the second pass: a RAR 1.5–4.x PPMd block
+    /// asked for a model the share doesn't hold and the budget couldn't give now, no larger than the largest a stream
+    /// may make (`DataReader.maximumPPMdModel`: the second pass's limit, so it can't defer again).
+    private static func defers(_ table: StreamTable, _ reader: borrowing DataReader, _ error: RarError) -> Bool {
+        guard table.deferrable, table.rar4, error.isLimitExceeded else { return false }
+        let requested = reader.requestedPPMdMemory
+        return requested > 0 && requested <= DataReader.maximumPPMdModel
+    }
+
+    /// Decodes the stream again from its start (its limit raised) to stream offset `end` in file `current` (its data
+    /// wholly, and drained, if `drained`), dropping the bytes: what was delivered. The bytes still in the current chunk
+    /// (from `chunkStart`, not yet published) are compared with these; those published before are covered by their
+    /// files' checksums (a file across the point is checked over the first decode's bytes and the second's). Returns
+    /// the failure, or `nil`. Runs only after `raise`, at most once per larger model (a few times: `raise` doubles it).
+    ///
+    /// The bytes count in the probe apart (`replayedBytes`). Reading from the start again moves the volumes'
+    /// read-ahead (`MappedFile.ReadAhead`) back: advice only, so it costs time on a cold volume, never correctness; not
+    /// worth undoing for a path this rare.
+    private static func replay(
+        _ table: StreamTable, _ reader: inout DataReader, file current: Int, to end: Int, drained: Bool, storage: RawStorage,
+        chunkStart: Int
+    ) -> RarError? {
+        reader.replaying = true
+        defer { reader.replaying = false }
+        do throws(RarError) {
+            try withUnsafeTemporaryAllocation(byteCount: 1 << 16, alignment: 16) { (scratch: UnsafeMutableRawBufferPointer) throws(RarError) in
+                for file in 0...current {
+                    try reader.start(table.files[file], continuing: file > 0)
+                    var at = table.fileStarts[file]
+                    let target = file < current ? table.fileStarts[file + 1] : end
+                    while at < target {
+                        // Unsafe: the temporary buffer, cut to the bytes still to decode (the reader stops exactly at
+                        // `target`). Safe: it lives for this closure, and only these bytes are written to it.
+                        let room = unsafe UnsafeMutableRawBufferPointer(rebasing: scratch[0..<min(scratch.count, target - at)])
+                        var space = unsafe OutputRawSpan(buffer: room, initializedCount: 0)
+                        var more = true
+                        while space.freeCapacity > 0, more {
+                            more = try reader.read(into: &space)
+                        }
+                        // Unsafe: the bytes just decoded. Safe: `finalize` says how many the span initialized.
+                        let produced = unsafe space.finalize(for: room)
+                        // The part of them still in the chunk's buffer, compared.
+                        let from = max(at, chunkStart)
+                        if from < at + produced {
+                            let earlier = storage.bytes((from - chunkStart)..<(at + produced - chunkStart))
+                            // Unsafe: reading the decoded bytes. Safe: `from - at + offset` is below `produced`.
+                            for offset in 0..<earlier.byteCount
+                                where unsafe room[from - at + offset] != earlier.unsafeLoad(fromByteOffset: offset, as: UInt8.self) {
+                                throw .decoding(.invalidValue, "")
+                            }
+                        }
+                        at += produced
+                        if produced == 0 || !more { break }
+                    }
+                    if file < current || drained { try reader.drain() }
+                }
+            }
+            return nil
+        } catch {
+            return error
         }
     }
 

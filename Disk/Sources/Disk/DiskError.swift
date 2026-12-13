@@ -32,6 +32,11 @@ public enum DiskError: Error, Sendable, Equatable, CustomStringConvertible {
     case stopped
     /// The task was cancelled.
     case cancelled
+    /// A source deferred the file (``ContentSource/write(_:to:)`` threw it): it needs memory it couldn't take while
+    /// other files were written. Disk removes what was written of it, records no failure, and keeps the job (parked) for
+    /// the planner to queue again with new contents (``Planner/requeueDeferred(_:)``). A file the plan doesn't queue
+    /// again fails with it.
+    case deferred
 
     /// Whether the volume ran out of room (`ENOSPC`, or `EDQUOT`: the user's quota), for a message that says so rather
     /// than the call that noticed. exFAT and FAT answer `EINVAL` instead when full; Disk reports that as `ENOSPC` where
@@ -54,6 +59,7 @@ public enum DiskError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .tooLarge(path, limit): "larger than \(limit) bytes: \(path)"
         case .stopped: "stopped by another entry's failure"
         case .cancelled: "cancelled"
+        case .deferred: "deferred, and not written again"
         }
     }
 

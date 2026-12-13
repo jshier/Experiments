@@ -74,6 +74,28 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// compress(1)'s LZW (`1F 9D`): `.Z` files. Streams. The format has no end of its own: the stream ends with the
     /// input.
     case lzw
+    /// lzip (`LZIP`): `lzip`'s and `plzip`'s `.lz` files, one member or several (each LZMA with a CRC-32 and sizes),
+    /// versions 0 and 1. Bytes after the last member that don't start `LZIP` end the data, unconsumed, as
+    /// `xz --format=lzip -d` leaves them. Streams.
+    case lzip
+    /// A StuffIt archive's fork (classic and StuffIt 5's methods 2, 3, 5, 6, 8, 13, and 15: ``StuffItCoding``). Streams.
+    ///
+    /// - Parameters:
+    ///   - coding: The fork's method.
+    ///   - decodedSize: The fork's size as the archive's entry header states it: decoding stops there (archives whose
+    ///     stream goes on decode the same). With `nil`, the stream ends at its own end (methods 13 and 15, MW's end
+    ///     code) or the input's. (Unlike the shared shape's "past a stated size is `.mismatch`": XADMaster's behavior,
+    ///     kept by decision; see the StuffIt plan's "Decisions to revisit".) Arsenic's blocks are limited by
+    ///     ``Decompressor/maximumDictionarySize`` (at most 2^24 bytes, 5 bytes of memory each).
+    case stuffIt(StuffItCoding, decodedSize: Int? = nil)
+    /// A 7z PPMd coder's stream (method 030401: ``PPMd7zDecoder``). Streams.
+    ///
+    /// - Parameters:
+    ///   - parameters: The coder's order and memory (``PPMd7zParameters/init(properties:)``). A model larger than
+    ///     ``Decompressor/maximumDictionarySize`` throws ``BytesError/limitExceeded`` before it's allocated.
+    ///   - decodedSize: The coder's unpack size: the stream decodes to exactly that many bytes (an end marker before
+    ///     them throws ``BytesError/invalidValue``). With `nil`, its end marker ends it.
+    case ppmd7z(PPMd7zParameters, decodedSize: Int? = nil)
 
     /// Zstandard for HTTP's `zstd` content coding (RFC 9659 §3): frames needing a window over 8 MiB are refused
     /// (``BytesError/limitExceeded``) before anything is allocated. ``CompressionFormat/zstdForHTTP(level:)`` encodes
@@ -84,7 +106,7 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// LZBITMAP, and LZRAVEN, which decode only whole buffers (``Decompressor/decompressAll(_:into:decodedSize:)``).
     public var isStreamable: Bool {
         switch self {
-        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzma2, .lzfse, .lz4(framed: true), .lz4Frame, .lzw: true
+        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzma2, .lzfse, .lz4(framed: true), .lz4Frame, .lzw, .lzip, .stuffIt, .ppmd7z: true
         case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: false
         }
     }
@@ -95,7 +117,19 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// (`endIsFinal(unconsumed:inputEnded:)`).
     public var allowsConcatenation: Bool {
         switch self {
-        case .deflate(.gzip), .zstd, .xz, .bzip2, .lz4Frame, .lzw: true
+        case .deflate(.gzip), .zstd, .xz, .bzip2, .lz4Frame, .lzw, .lzip: true
+        default: false
+        }
+    }
+
+    /// Whether bytes after a whole file's stream make the file damaged: Brotli's (`brotli -d`: "corrupt input") and
+    /// LZMA_Alone's (`xz --format=lzma -d`: "Compressed data is corrupt"). The others' tools ignore them (Apple's LZFSE
+    /// and LZ4 frames, bzip2 after a stream), read them as the next stream (and fail there), or end with the input
+    /// (`.Z`). For file readers (BytesCompressionAsync's stream sources): a container's stream ends where it says.
+    @usableFromInline
+    package var rejectsTrailingBytes: Bool {
+        switch self {
+        case .brotli, .lzma: true
         default: false
         }
     }
@@ -113,8 +147,10 @@ public enum DecompressionFormat: Hashable, Sendable {
     @inlinable
     public func endIsFinal(unconsumed: Int, inputEnded: Bool) -> Bool {
         guard !inputEnded, allowsConcatenation else { return true }
-        if case .bzip2 = self { return unconsumed >= 4 }
-        return false
+        switch self {
+        case .bzip2, .lzip: return unconsumed >= 4
+        default: return false
+        }
     }
 
     /// For the formats that decode straight into the caller's buffers
@@ -160,6 +196,9 @@ public enum DecompressionFormat: Hashable, Sendable {
         case .lzfse, .lz4(framed: true): 1
         case .lz4Frame: LZ4FrameDecoder.maximumUnitByteCount
         case .lzw: LZWDecoder.maximumUnitByteCount
+        case .lzip: LzipDecoder.maximumUnitByteCount
+        case let .stuffIt(coding, _): coding.maximumUnitByteCount
+        case .ppmd7z: PPMd7zDecoder.maximumUnitByteCount
         case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: nil
         }
     }
@@ -195,7 +234,7 @@ public struct Decompressor: ~Copyable {
 
     /// Which decoder the current format uses.
     private enum Codec {
-        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven, lz4Frame, lzw
+        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven, lz4Frame, lzw, lzip, stuffIt, ppmd7z
     }
 
     private var codec: Codec
@@ -225,6 +264,10 @@ public struct Decompressor: ~Copyable {
     private var lz4Stream: AppleFrameStream?
     private var lz4Frame: LZ4FrameDecoder?
     private var lzw: LZWDecoder?
+    /// lzip: its LZMA decoder's window is shared with raw LZMA's and xz's.
+    private var lzip: LzipDecoder?
+    private var stuffIt: StuffItDecoders?
+    private var ppmd7z: PPMd7zDecoder?
 
     /// The default ``maximumDictionarySize``: 4 GiB, more than any raw LZMA or xz header can state (their dictionary
     /// sizes are 32 bits), so by default no stream is refused for its dictionary: 7-Zip writes LZMA dictionaries up to
@@ -340,6 +383,18 @@ public struct Decompressor: ~Copyable {
         case .lzw:
             codec = .lzw
             if lzw == nil { lzw = LZWDecoder() } else { lzw!.reset() }
+        case .lzip:
+            codec = .lzip
+            streamPending = true
+        case let .stuffIt(coding, decodedSize):
+            guard (decodedSize ?? 0) >= 0 else { throw .invalidValue }
+            codec = .stuffIt
+            if stuffIt == nil { stuffIt = StuffItDecoders(maximumMemory: maximumDictionarySize) }
+            stuffIt!.reset(coding, decodedSize: decodedSize)
+        case let .ppmd7z(parameters, decodedSize):
+            codec = .ppmd7z
+            if ppmd7z == nil { ppmd7z = PPMd7zDecoder(maximumMemorySize: maximumDictionarySize) }
+            try ppmd7z!.reset(parameters, decodedSize: decodedSize)
         }
     }
 
@@ -377,6 +432,9 @@ public struct Decompressor: ~Copyable {
         lz4Stream = nil
         lz4Frame = nil
         lzw = nil
+        lzip = nil
+        stuffIt = nil
+        ppmd7z = nil
     }
 
     /// Makes or resets the streaming decoder of a raw LZMA, xz, LZFSE, or framed LZ4 stream for the current format, on
@@ -386,16 +444,20 @@ public struct Decompressor: ~Copyable {
         switch format {
         case let .lzma(properties, uncompressedSize, endsWithMarker)?:
             if lzma == nil { lzma = LZMADecoder(maximumDictionarySize: maximumDictionarySize, minimumWindowSize: minimumWindowSize) }
-            takeWindow(forXZ: false)
+            takeWindow(for: .lzma)
             try lzma!.reset(properties: properties, uncompressedSize: uncompressedSize, endsWithMarker: endsWithMarker)
         case let .xz(sizeHint)?:
             if xz == nil { xz = XZDecoder(maximumDictionarySize: maximumDictionarySize, minimumWindowSize: minimumWindowSize) }
-            takeWindow(forXZ: true)
+            takeWindow(for: .xz)
             xz!.reset(sizeHint: sizeHint)
         case let .lzma2(dictionarySize, sizeHint)?:
             if xz == nil { xz = XZDecoder(maximumDictionarySize: maximumDictionarySize, minimumWindowSize: minimumWindowSize) }
-            takeWindow(forXZ: true)
+            takeWindow(for: .xz)
             xz!.reset(rawDictionarySize: dictionarySize, sizeHint: sizeHint)
+        case .lzip?:
+            if lzip == nil { lzip = LzipDecoder(maximumDictionarySize: maximumDictionarySize, minimumWindowSize: minimumWindowSize) }
+            takeWindow(for: .lzip)
+            lzip!.reset()
         case .lzfse?:
             if lzfseStream == nil { lzfseStream = AppleFrameStream(family: .lzfse) } else { lzfseStream!.reset() }
         case .lz4(framed: true)?:
@@ -405,19 +467,44 @@ public struct Decompressor: ~Copyable {
         }
     }
 
-    /// Gives the raw LZMA or xz decoder (whichever is about to decode) the one window: the larger of the two, the
-    /// other freed. Both have delivered everything (each is reset before it decodes).
-    private mutating func takeWindow(forXZ: Bool) {
-        guard lzma != nil, xz != nil else { return }
-        if forXZ {
-            guard lzma!.window.capacity > 0 else { return }
-            if lzma!.window.capacity > xz!.window.capacity { xz!.window.exchangeMemory(with: &lzma!.window) }
-            lzma!.window.free()
-        } else {
-            guard xz!.window.capacity > 0 else { return }
-            if xz!.window.capacity > lzma!.window.capacity { lzma!.window.exchangeMemory(with: &xz!.window) }
-            xz!.window.free()
+    /// The decoders that share one LZMA window.
+    private enum WindowOwner {
+        case lzma, xz, lzip
+    }
+
+    /// Gives the raw LZMA, xz, or lzip decoder (whichever is about to decode) the one window: the largest of theirs, the
+    /// others freed. All have delivered everything (each is reset before it decodes). The others' memory passes through
+    /// a local window (two of `self`'s can't be borrowed at once).
+    private mutating func takeWindow(for owner: WindowOwner) {
+        if owner != .lzma { takeWindow(from: .lzma, into: owner) }
+        if owner != .xz { takeWindow(from: .xz, into: owner) }
+        if owner != .lzip { takeWindow(from: .lzip, into: owner) }
+    }
+
+    /// `other`'s window into `owner`'s if it's larger; the smaller freed.
+    private mutating func takeWindow(from other: WindowOwner, into owner: WindowOwner) {
+        var taken = LZMAWindow()
+        guard withWindow(of: other, { $0.exchangeMemory(with: &taken) }), taken.capacity > 0 else { return }
+        _ = withWindow(of: owner) { window in
+            if taken.capacity > window.capacity { window.exchangeMemory(with: &taken) }
         }
+        taken.free()
+    }
+
+    /// Calls `body` with `owner`'s window: `false` if that decoder isn't made.
+    private mutating func withWindow(of owner: WindowOwner, _ body: (inout LZMAWindow) -> Void) -> Bool {
+        switch owner {
+        case .lzma:
+            guard lzma != nil else { return false }
+            body(&lzma!.window)
+        case .xz:
+            guard xz != nil else { return false }
+            body(&xz!.window)
+        case .lzip:
+            guard lzip != nil else { return false }
+            body(&lzip!.lzma.window)
+        }
+        return true
     }
 
     /// Whether the stream has ended and all its output has been delivered (for LZ4 frames and `.Z` files, which may go
@@ -436,6 +523,9 @@ public struct Decompressor: ~Copyable {
         case .lz4Framed: !streamPending && { switch lz4Stream { case let .some(d): d.isFinished; case .none: false } }()
         case .lz4Frame: switch lz4Frame { case let .some(d): d.isFinished; case .none: false }
         case .lzw: switch lzw { case let .some(d): d.isFinished; case .none: false }
+        case .lzip: !streamPending && { switch lzip { case let .some(d): d.isFinished; case .none: false } }()
+        case .stuffIt: switch stuffIt { case let .some(d): d.isFinished; case .none: false }
+        case .ppmd7z: switch ppmd7z { case let .some(d): d.isFinished; case .none: false }
         case .none, .lzvn, .lz4Raw, .lzbitmap, .lzraven: false
         }
     }
@@ -467,6 +557,9 @@ public struct Decompressor: ~Copyable {
         case .lz4Framed: try lz4Stream!.decompress(input, into: &output)
         case .lz4Frame: try lz4Frame!.decompress(input, into: &output)
         case .lzw: try lzw!.decompress(input, into: &output)
+        case .lzip: try lzip!.decompress(input, into: &output)
+        case .stuffIt: try stuffIt!.decompress(input, into: &output)
+        case .ppmd7z: try ppmd7z!.decompress(input, into: &output)
         case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue
         }
@@ -588,6 +681,24 @@ public struct Decompressor: ~Copyable {
             consumed = try lz4Frame!.decompressAll(input, into: &output)
         case .lzw:
             consumed = try lzw!.decompressAll(input, into: &output)
+        case .lzip:
+            if streamPending { try startStream() }
+            lzip!.reset()
+            let progress = try lzip!.transform(input, into: &output, flush: .finish)
+            guard progress.status == .finished else { throw progress.status == .needsOutput ? .insufficientCapacity : .insufficientData }
+            consumed = progress.consumed
+        case .stuffIt:
+            guard case let .stuffIt(coding, statedSize)? = format else { preconditionFailure("StuffIt's format") }
+            stuffIt!.reset(coding, decodedSize: statedSize)
+            let progress = try stuffIt!.transform(input, into: &output, flush: .finish)
+            guard progress.status == .finished else { throw progress.status == .needsOutput ? .insufficientCapacity : .insufficientData }
+            consumed = progress.consumed
+        case .ppmd7z:
+            guard case let .ppmd7z(parameters, statedSize)? = format else { preconditionFailure("7z PPMd's format") }
+            try ppmd7z!.reset(parameters, decodedSize: statedSize)
+            let progress = try ppmd7z!.transform(input, into: &output, flush: .finish)
+            guard progress.status == .finished else { throw progress.status == .needsOutput ? .insufficientCapacity : .insufficientData }
+            consumed = progress.consumed
         }
         if let decodedSize, output.byteCount &- start != decodedSize { throw .mismatch }
         return consumed
@@ -676,6 +787,8 @@ public struct Decompressor: ~Copyable {
             return XZ.lastStreamSize(input)
         case let .lzma(_, uncompressedSize, _):
             return uncompressedSize
+        case let .ppmd7z(_, decodedSize):
+            return decodedSize
         case .lz4(framed: true):
             return LZ4Decoder.framedSize(input)
         case .lz4Frame:
@@ -750,6 +863,9 @@ extension Decompressor: ResettableByteTransform {
         case .lz4Framed: try Self.transformAppleFrames(&lz4Stream!, input, into: &output, flush: flush)
         case .lz4Frame: try lz4Frame!.transform(input, into: &output, flush: flush)
         case .lzw: try lzw!.transform(input, into: &output, flush: flush)
+        case .lzip: try lzip!.transform(input, into: &output, flush: flush)
+        case .stuffIt: try stuffIt!.transform(input, into: &output, flush: flush)
+        case .ppmd7z: try ppmd7z!.transform(input, into: &output, flush: flush)
         case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue
         }

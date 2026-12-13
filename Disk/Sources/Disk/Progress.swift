@@ -172,15 +172,16 @@ public final class ExtractionProgress: @unchecked Sendable {
     /// Entries made so far: directories, files, links, and special files.
     public var entries: Int { sum { $0.entries.load(ordering: .relaxed) } }
 
-    /// Bytes of file contents written so far (before compression).
+    /// Bytes of file contents written so far (before compression), with the resource forks sources write
+    /// (``FileOutput/writeResourceFork(_:)``, counted when their file is done).
     public var bytes: Int { sum { $0.bytes.load(ordering: .relaxed) } }
 
     /// Bytes of the files finished so far, at their own sizes (the files counted in ``storedBytes``).
     ///
     /// Each regular file the extraction writes counts once, when its stored form is final: whole, streamed, in pieces,
-    /// or prepared with others. Not counted: files not written (skipped, superseded, dropped, failed), and hard links,
-    /// even those a volume without them gets as copies. A file a later one replaces (``DuplicatePolicy/keepLast``)
-    /// stays counted, as in ``bytes``.
+    /// or prepared with others. A resource fork its source wrote counts in its size, and as stored. Not counted: files
+    /// not written (skipped, superseded, dropped, failed), and hard links, even those a volume without them gets as
+    /// copies. A file a later one replaces (``DuplicatePolicy/keepLast``) stays counted, as in ``bytes``.
     public var finishedBytes: Int { sum { $0.finished.load(ordering: .relaxed) } }
 
     /// The same files' bytes as stored: a plain file's size, an APFS-compressed file's `com.apple.decmpfs` attribute

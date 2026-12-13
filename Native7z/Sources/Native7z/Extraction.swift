@@ -182,8 +182,10 @@ public extension SevenZipArchive {
     }
 
     /// ``verify(password:)`` with the options' password, `maxDecoders` and `decoderMemory` (and their hooks, for tests).
+    ///
+    /// - Throws: As ``verify(password:)``.
     @concurrent
-    package func verify(options: SevenZipExtractionOptions) async throws(SevenZipError) -> [SevenZipExtractionFailure] {
+    func verify(options: SevenZipExtractionOptions) async throws(SevenZipError) -> [SevenZipExtractionFailure] {
         try await SevenZipVerifier.verify(storage(for: options), options: options)
     }
 

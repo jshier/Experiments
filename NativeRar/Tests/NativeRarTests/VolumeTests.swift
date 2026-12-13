@@ -133,8 +133,8 @@ struct VolumeTests {
         #expect(archive.volumePaths.first == Self.path(directory, "rar5-vols.part1.exe"))
     }
 
-    /// A packed part's checksum (non-last parts carry their own) is checked: a byte flipped in a middle volume's part
-    /// fails its file with the volume named.
+    /// A packed part's checksum (non-last parts carry their own) is checked: a byte flipped in a middle volume's part is
+    /// a warning naming the volume, and the file's own checksum (or its decoding) fails it, as unrar reports both.
     @Test func packedChecksum() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRarVolumes")
         defer { directory.remove() }
@@ -144,18 +144,27 @@ struct VolumeTests {
         bytes[bytes.count / 2] ^= 0x01
         try Data(bytes).write(to: middle)
         let archive = try RarArchive(path: Self.path(directory, names[0]))
-        let failures = try await archive.verify()
-        #expect(!failures.isEmpty)
-        // The split file's packed part fails its own checksum (as the files after it in its stream), before any of its
-        // data is trusted: never a data CRC mismatch.
+        let verification = try await archive.verification()
+        #expect(!verification.failures.isEmpty)
         let volume = Self.path(directory, names[1]).string
-        for failure in failures {
-            guard case let .packedChecksumMismatch(_, failed) = failure.error else {
-                Issue.record("\(failure)")
+        #expect(verification.warnings.count == 1)
+        for warning in verification.warnings {
+            guard case let .packedChecksumMismatch(_, failed) = warning.issue else {
+                Issue.record("\(warning)")
                 continue
             }
             #expect(failed == volume)
         }
+        for failure in verification.failures {
+            if case .packedChecksumMismatch = failure.error { Issue.record("\(failure)") }
+        }
+        // Extraction notes it as its readers pass the part, the same once.
+        var options = RarExtractionOptions()
+        options.disk.stopsOnFirstFailure = false
+        let summary = try await archive.extract(to: FilePath(directory.path("out").path(percentEncoded: false)), options: options)
+        #expect(!summary.failures.isEmpty)
+        #expect(summary.warnings.map(\.issue) == verification.warnings.map(\.issue))
+        archive.close()
     }
 }
 

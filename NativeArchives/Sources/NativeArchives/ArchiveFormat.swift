@@ -5,6 +5,7 @@ import Native7z
 import NativeAEA
 package import NativeMacEncodings
 import NativeRar
+import NativeStuffIt
 package import System
 
 /// The archive formats `NativeArchives` reads, recognized by their first bytes (then by extension): which reader opens
@@ -19,10 +20,10 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     case appleArchive
     /// `.xip` (NativeAEA's `XIPArchive`: a XAR archive, `xar!`, named `.xip`).
     case xip
-    /// A XAR archive that isn't a `.xip` (a `.pkg`, a `.xar`): recognized, not read.
+    /// A XAR archive that isn't a `.xip` (NativeAEA's `XARArchive`); a `.pkg` or `.mpkg` is recognized, not read.
     case xar
     /// A single compressed file (NativeAEA's `CompressedFile`): gzip, bzip2, xz, or Zstandard by their magic; `.lzma`
-    /// (which has none) and the others by extension.
+    /// and `.br` (which have none) and the others by extension.
     case compressedFile
     /// A tar archive (v7, ustar, pax, GNU), by its first header (NativeAEA's `StreamArchive`). Compressed ones are found
     /// inside a ``compressedFile`` when it's opened.
@@ -37,13 +38,16 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// RAR (NativeRar's `RarArchive`): RAR5 (`Rar!` 0x1A 0x07 0x01 0x00), any volume of a set; RAR 1.5–4.x's and 1.4's
     /// signatures too, recognized and not read.
     case rar
+    /// StuffIt (NativeStuffIt's `StuffItArchive`): the classic container (`SIT!`, the Installer's `ST??`, with `rLau` at
+    /// 10), StuffIt 5 (`StuffIt (c)1997-`), StuffIt X (`StuffIt!`), and Windows self-extractors (`.exe`) holding one.
+    case stuffIt
 
     /// The bytes ``init(magic:pathExtension:)`` looks at: a file's first 512 (a tar header).
     package static let magicCount = 512
 
     /// Single compressed files' extensions, `.tgz` and its kind included (they decode to a `.tar`).
     static let compressedExtensions: Set<String> = [
-        "gz", "gzip", "tgz", "taz", "cpgz", "bz2", "bz", "tbz", "tbz2", "xz", "txz", "zst", "tzst", "lzma", "z", "tz", "lz4", "lzfse",
+        "gz", "gzip", "tgz", "taz", "cpgz", "bz2", "bz", "tbz", "tbz2", "xz", "txz", "zst", "tzst", "lzma", "z", "tz", "lz4", "lzfse", "br", "lz", "tlz",
     ]
 
     package var description: String {
@@ -59,6 +63,7 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         case let .macEncoded(format): format.description
         case .sevenZip: "7z"
         case .rar: "RAR"
+        case .stuffIt: "StuffIt"
         }
     }
 
@@ -88,6 +93,8 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             self = .sevenZip
         } else if RarArchive.hasMagic(bytes) {
             self = .rar
+        } else if StuffItArchive.isStuffIt(bytes) {
+            self = .stuffIt
         } else if let format = DecompressionFormat(detecting: bytes.extracting(0..<min(16, bytes.byteCount))), format.streamsAsAFile {
             self = .compressedFile
         } else if let kind = StreamArchive.kind(of: head) {
@@ -104,6 +111,7 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             case "cpio": self = .cpio
             case "7z": self = .sevenZip
             case "rar": self = .rar
+            case "sit", "sitx", "sea": self = .stuffIt
             case let ext? where Self.compressedExtensions.contains(ext): self = .compressedFile
             default: return nil
             }
@@ -128,6 +136,13 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             if case let .system(call, _, code) = error { throw .archiveFile(call: call, path: path, code: code.rawValue) }
             throw .disk(error)
         }
+        // A Windows program named `.exe` is an archive only as StuffIt's self-extractor, its archive after the program
+        // (found from the section table, so the whole file is mapped).
+        if head.starts(with: [0x4D, 0x5A]), path.extension?.lowercased() == "exe" {
+            guard let file = try? MappedFile(path: path), StuffItArchive.isSelfExtractor(file.bytes) else { return nil }
+            self = .stuffIt
+            return
+        }
         self.init(magic: head.span.bytes, pathExtension: path.extension, fileSize: fileSize)
     }
 }
@@ -137,7 +152,7 @@ extension DecompressionFormat {
     /// stream; Apple's whole-buffer ones aren't yet).
     var streamsAsAFile: Bool {
         switch self {
-        case .deflate(.gzip), .bzip2, .xz, .zstd, .lzw, .lz4Frame, .lzfse, .lz4(framed: true): true
+        case .deflate(.gzip), .bzip2, .xz, .zstd, .lzw, .lz4Frame, .lzfse, .lz4(framed: true), .lzip: true
         default: false
         }
     }

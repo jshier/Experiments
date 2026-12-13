@@ -21,10 +21,16 @@ struct OpenedVolume {
     let path: FilePath
     let file: MappedFile
     let headers: VolumeHeaders
+    /// Encrypted headers decrypted (``HeaderCrypt``): the shadow they're in, and how they were read (to read them again).
+    var shadow: RawStorage?
+    var keys: HeaderKeys?
+
+    /// The bytes headers are read from: the shadow for encrypted headers.
+    var headerBytes: HeaderBytes { HeaderBytes(file: file, shadow: shadow) }
 
     /// A header's name, from this volume's bytes.
     func name(of header: FileHeader) -> [UInt8] {
-        [UInt8](copying: file.bytes.extracting(header.name))
+        [UInt8](copying: headerBytes.bytes.extracting(header.name))
     }
 }
 
@@ -75,6 +81,19 @@ enum VolumeNames {
         while position > 0, isDigit(result[position]) {
             result[position] = digit
             digit = UInt8(ascii: "0")
+            position -= 1
+        }
+        return result
+    }
+
+    /// The volume number's digits all 0 (`name.000.rar`), as some tools number sets from 0; `nil` when the name has no
+    /// number.
+    static func zeroNew(_ name: [UInt8]) -> [UInt8]? {
+        var result = name
+        var position = numberPosition(name)
+        guard position > 0, isDigit(name[position]) else { return nil }
+        while position > 0, isDigit(result[position]) {
+            result[position] = UInt8(ascii: "0")
             position -= 1
         }
         return result
@@ -172,7 +191,7 @@ enum VolumeSet {
     static let maximumVolumes = 100_000
 
     /// Maps and parses the volume at `path`.
-    static func open(_ path: FilePath, index: Int) throws(RarError) -> OpenedVolume {
+    static func open(_ path: FilePath, index: Int, keys: HeaderKeys? = nil) throws(RarError) -> OpenedVolume {
         let file: MappedFile
         do throws(DiskError) {
             file = try MappedFile(path: path)
@@ -180,15 +199,18 @@ enum VolumeSet {
             throw RarError(error)
         }
         let headers = try HeaderParser.volume(file.bytes, index: index)
-        return OpenedVolume(path: path, file: file, headers: headers)
+        guard headers.headerEncryption != nil, let keys, keys.password != nil else { return OpenedVolume(path: path, file: file, headers: headers) }
+        // Encrypted headers, and a password: read again, decrypted into a shadow of the volume.
+        let shadow = RawStorage(byteCount: file.count)
+        return try OpenedVolume(path: path, file: file, headers: HeaderParser.decrypted(file, shadow: shadow, from: headers.encryptedFrom, index: index, keys: keys), shadow: shadow, keys: keys)
     }
 
     /// Every volume of the archive `path` is one of: just it unless it's a volume; else from the first to the last.
-    static func volumes(from path: FilePath) throws(RarError) -> [OpenedVolume] {
-        let opened = try open(path, index: 0)
+    static func volumes(from path: FilePath, keys: HeaderKeys? = nil) throws(RarError) -> [OpenedVolume] {
+        let opened = try open(path, index: 0, keys: keys)
         let main = opened.headers.main
-        guard main.isVolume, opened.headers.headerEncryption == nil else { return [opened] }
-        var ahead = ParsedAhead(from: opened)
+        guard main.isVolume, opened.headers.headerEncryption == nil || opened.shadow != nil else { return [opened] }
+        var ahead = ParsedAhead(from: opened, keys: keys)
         var first = opened
         if main.volumeNumber != 0 { first = try firstVolume(of: opened, ahead: &ahead) }
         var volumes = [first]
@@ -229,7 +251,12 @@ enum VolumeSet {
     private static func firstVolume(of opened: OpenedVolume, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
         let (directory, name) = directoryAndName(opened.path)
         var candidates: [[UInt8]] = []
-        if !VolumeNames.isOldNumbered(name), let new = VolumeNames.firstNew(name) { candidates.append(new) }
+        if !VolumeNames.isOldNumbered(name), let new = VolumeNames.firstNew(name) {
+            candidates.append(new)
+            // A set numbered from 0 (`name.000.rar`): its `001` is the second volume (unrar's `VolNameToFirstName` stops at
+            // `001`; unrar then reads from the volume it was given rather than the set's first).
+            if let zero = VolumeNames.zeroNew(name), zero != new { candidates.append(zero) }
+        }
         candidates.append(VolumeNames.firstOld(name))
         for candidate in candidates {
             let path = sibling(directory, candidate)
@@ -242,7 +269,7 @@ enum VolumeSet {
         if let names = try? FileManager.default.contentsOfDirectory(atPath: directory.string) {
             for other in names.sorted() where other.hasPrefix(prefix) && other.utf8.count > prefix.utf8.count {
                 let path = directory.appending(other)
-                guard path != opened.path, exists(path), let volume = try? open(path, index: 0), isFirst(volume, of: opened) else { continue }
+                guard path != opened.path, exists(path), let volume = try? open(path, index: 0, keys: ahead.keys), isFirst(volume, of: opened) else { continue }
                 return volume
             }
         }
@@ -251,7 +278,7 @@ enum VolumeSet {
 
     private static func isFirst(_ volume: OpenedVolume, of later: OpenedVolume) -> Bool {
         let main = volume.headers.main
-        return main.isVolume && main.volumeNumber == 0 && main.isSolid == later.headers.main.isSolid && volume.headers.headerEncryption == nil
+        return main.isVolume && main.volumeNumber == 0 && main.isSolid == later.headers.main.isSolid && (volume.headers.headerEncryption == nil) == (later.headers.headerEncryption == nil)
     }
 
     /// Volume `number` after `previous`: its new-numbering name if that's the set's, else its old-numbering one.
@@ -286,17 +313,19 @@ enum VolumeSet {
     /// Whether `volume` is the set's volume `number`, following `previous`.
     static func check(_ volume: OpenedVolume, number: Int, after previous: OpenedVolume, first: OpenedVolume) throws(RarError) {
         let main = volume.headers.main
-        guard main.isVolume, main.volumeNumber == number, main.isSolid == first.headers.main.isSolid else {
+        // RAR 1.5–4.x volumes state their number only in RAR 3 and later's end blocks: one that doesn't is taken in turn.
+        guard main.isVolume, !main.volumeNumberStated || main.volumeNumber == number, main.isSolid == first.headers.main.isSolid else {
             throw .wrongVolume(volume.path.string)
         }
         // Header encryption can't change between volumes.
-        guard volume.headers.headerEncryption == nil else { throw .wrongVolume(volume.path.string) }
+        guard (volume.headers.headerEncryption == nil) == (first.headers.headerEncryption == nil) else { throw .wrongVolume(volume.path.string) }
         // A file split across the boundary continues, by name; nothing continues otherwise.
         let open = previous.headers.continuing
         let next = volume.headers.continuation
         if let open {
             guard let next, next.isService == open.isService,
-                  volume.file.bytes.extracting(next.name).bytesEqual(previous.file.bytes.extracting(open.name))
+                  // The names' ranges index the decrypted headers when they're encrypted.
+                  volume.headerBytes.bytes.extracting(next.name).bytesEqual(previous.headerBytes.bytes.extracting(open.name))
             else {
                 throw .wrongVolume(volume.path.string)
             }
@@ -315,7 +344,7 @@ extension VolumeSet {
     /// Opens `path` as volume `index`: from `ahead` if it was opened there.
     private static func open(_ path: FilePath, index: Int, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
         if let volume = try ahead.take(path, index: index) { return volume }
-        return try open(path, index: index)
+        return try open(path, index: index, keys: ahead.keys)
     }
 
     /// The set's other volumes, opened ahead of the search and all at once: opening one walks its headers, a page
@@ -329,10 +358,13 @@ extension VolumeSet {
     /// non-member names after sg2 doubled its open, and on volumes `MappedFile` copies, each was copied.)
     struct ParsedAhead {
         private var volumes: [FilePath: (index: Int, result: Result<OpenedVolume, RarError>)] = [:]
+        /// How encrypted headers are read (the volumes opened here and by the search).
+        private(set) var keys: HeaderKeys?
 
         init() {}
 
-        init(from opened: OpenedVolume) {
+        init(from opened: OpenedVolume, keys: HeaderKeys? = nil) {
+            self.keys = keys
             let (directory, openedName) = VolumeSet.directoryAndName(opened.path)
             /// The new-numbering name if it exists, else the old one if it does.
             func existing(_ new: [UInt8]?, _ old: [UInt8]) -> (name: [UInt8], path: FilePath)? {
@@ -350,9 +382,15 @@ extension VolumeSet {
             var first: (path: FilePath, index: Int)?
             if index != 0 {
                 let new = VolumeNames.isOldNumbered(openedName) ? nil : VolumeNames.firstNew(openedName)
+                // A set numbered from 0: its `000`, when there is one.
+                let zero = VolumeNames.isOldNumbered(openedName) ? nil : VolumeNames.zeroNew(openedName)
+                var zeroFound: (name: [UInt8], path: FilePath)?
+                if let zero, zero != new, VolumeSet.exists(VolumeSet.sibling(directory, zero)) {
+                    zeroFound = (zero, VolumeSet.sibling(directory, zero))
+                }
                 // No first, or only the opened volume under its first name (no `part1`, or a `.exe` first): the search
                 // finds what it finds without this.
-                guard let found = existing(new, VolumeNames.firstOld(openedName)), found.path != opened.path else { return }
+                guard let found = zeroFound ?? existing(new, VolumeNames.firstOld(openedName)), found.path != opened.path else { return }
                 first = (found.path, 0)
                 name = found.name
                 index = 0
@@ -384,17 +422,17 @@ extension VolumeSet {
                 }
                 // One volume gains nothing from another thread.
                 guard batch.count > 1 || !volumes.isEmpty, !batch.isEmpty else { return }
-                let candidates = batch
+                let candidates = batch, keys = keys
                 let results = Mutex([Result<OpenedVolume, RarError>?](repeating: nil, count: candidates.count))
                 DispatchQueue.concurrentPerform(iterations: candidates.count) { item in
-                    let result = Result { () throws(RarError) in try VolumeSet.open(candidates[item].path, index: candidates[item].index) }
+                    let result = Result { () throws(RarError) in try VolumeSet.open(candidates[item].path, index: candidates[item].index, keys: keys) }
                     results.withLock { $0[item] = result }
                 }
                 let parsed = results.withLock { $0 }
                 for (item, result) in parsed.enumerated() {
                     guard let result else { return }
                     volumes[candidates[item].path] = (candidates[item].index, result)
-                    guard case let .success(volume) = result, volume.headers.main.volumeNumber == candidates[item].index,
+                    guard case let .success(volume) = result, !volume.headers.main.volumeNumberStated || volume.headers.main.volumeNumber == candidates[item].index,
                           VolumeSet.continues(volume)
                     else { return }
                 }

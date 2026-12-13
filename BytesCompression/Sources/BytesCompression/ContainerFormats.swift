@@ -74,6 +74,15 @@ public extension DecompressionFormat {
         }
     }
 
+    /// The format of a StuffIt fork compressed with `method` (the low four bits of a classic entry header's method byte,
+    /// or a StuffIt 5 fork's method): ``StuffItCoding/init(method:)``. `nil` for stored (0) and methods without a
+    /// decoder here.
+    ///
+    /// - Parameter decodedSize: The fork's stated size.
+    static func stuffIt(method: UInt8, decodedSize: Int?) -> DecompressionFormat? {
+        StuffItCoding(method: method).map { .stuffIt($0, decodedSize: decodedSize) }
+    }
+
     /// The raw LZMA stream after a ZIP method-14 entry's header (``LZMAProperties/init(zipHeader:)``).
     ///
     /// - Parameters:
@@ -95,7 +104,7 @@ public extension DecompressionFormat {
 
     /// The format of a stream recognized by its first bytes: gzip (`1F 8B 08`), compress's LZW (`1F 9D` and a code
     /// width of 9 through 16), Zstandard (a frame's magic `28 B5 2F FD`), the LZ4 frame format (`04 22 4D 18`, or the
-    /// legacy frame's `02 21 4C 18`), xz (`FD 37 7A 58 5A 00`), bzip2 (`BZh` and a block size digit), Apple's LZFSE
+    /// legacy frame's `02 21 4C 18`), xz (`FD 37 7A 58 5A 00`), lzip (`LZIP`), bzip2 (`BZh` and a block size digit), Apple's LZFSE
     /// (`bvx2`, `bvx1`, `bvx-`, `bvxn`, `bvx$`), Compression's framed LZ4 (`bv41`, `bv4-`, `bv4$`), LZBITMAP (`ZBM` and
     /// its variant byte), LZRAVEN (its magic), and zlib (RFC 1950's header test: method 8, a window of at most 32 KiB,
     /// the check bits; a preset dictionary is still zlib, which its decoder refuses as ``BytesError/unsupported``).
@@ -137,6 +146,9 @@ public extension DecompressionFormat {
                 return
             case LZ4FrameDecoder.magic, LZ4FrameDecoder.legacyMagic:
                 self = .lz4Frame
+                return
+            case LzipDecoder.magic:
+                self = .lzip
                 return
             case _ where magic & 0xFFFF_FFF0 == Zstd.skippableMagic:
                 self = Self.afterSkippableFrames(bytes)

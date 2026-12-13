@@ -1,4 +1,4 @@
-#if NEONShuffle
+#if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
 // Public: inlinable lookups call the header's `static inline` functions.
 public import CBytesNEON
 #endif
@@ -12,7 +12,7 @@ public extension ByteLanes {
     /// A constant, so a branch on it folds away.
     @inlinable @inline(__always)
     static var isLookupVectorized: Bool {
-        #if NEONShuffle && arch(arm64) && !Portable
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
         true
         #else
         false
@@ -33,7 +33,7 @@ public extension ByteLanes {
     /// - Returns: The table byte for each lane's index, 0 for indices of 48 or more.
     @inlinable @inline(__always)
     func lookup(in table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)) -> SIMD16<UInt8> {
-        #if NEONShuffle
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
         bytes_table3(table.0, table.1, table.2, vector)
         #else
         Self._lookup(vector, count: 48) { index in
@@ -54,7 +54,7 @@ public extension ByteLanes {
     /// - Returns: The table byte for each lane's index, 0 for indices of 64 or more.
     @inlinable @inline(__always)
     func lookup(in table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)) -> SIMD16<UInt8> {
-        #if NEONShuffle
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
         bytes_table4(table.0, table.1, table.2, table.3, vector)
         #else
         Self._lookup(vector, count: 64) { index in
@@ -75,7 +75,7 @@ public extension ByteLanes {
     /// - Returns: The table byte for each lane's index, 0 for indices of 16 or more.
     @inlinable @inline(__always)
     func lookup(in table: SIMD16<UInt8>) -> SIMD16<UInt8> {
-        #if NEONShuffle
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
         bytes_table1(table, vector)
         #else
         Self._lookup(vector, count: 16) { table[$0] }
@@ -93,7 +93,7 @@ public extension ByteLanes {
     /// - Returns: The table byte for each lane's index, or `fallback`'s lane for indices of 16 or more.
     @inlinable @inline(__always)
     func lookup(in table: SIMD16<UInt8>, keepingOutOfRange fallback: SIMD16<UInt8>) -> SIMD16<UInt8> {
-        #if NEONShuffle
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
         bytes_table1x(fallback, table, vector)
         #else
         var result = lookup(in: table)
@@ -122,7 +122,7 @@ public extension ByteLanes {
     func lookup(
         in table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>), keepingOutOfRange fallback: SIMD16<UInt8>
     ) -> SIMD16<UInt8> {
-        #if NEONShuffle
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
         bytes_table3x(fallback, table.0, table.1, table.2, vector)
         #else
         var result = lookup(in: table)
@@ -144,7 +144,7 @@ public extension ByteLanes {
     func lookup(
         in table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>), keepingOutOfRange fallback: SIMD16<UInt8>
     ) -> SIMD16<UInt8> {
-        #if NEONShuffle
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
         bytes_table4x(fallback, table.0, table.1, table.2, table.3, vector)
         #else
         var result = lookup(in: table)
@@ -178,6 +178,33 @@ public extension ByteLanes {
             .lookup(in: table.1, keepingOutOfRange: lookup(in: table.0))
     }
 
+    /// Looks up each lane in a 256-byte table: any byte to anything, such as a symbol to its mask. A `tbl` on the
+    /// first 64 bytes, then a `tbx` on each later 64 with the indices less 64, 128, and 192 (`vqtbl4q_u8`, three
+    /// `vqtbx4q_u8`, and three subtractions; each costs a micro-op per table register, so 16 in all).
+    ///
+    /// ```swift
+    /// let masks = ByteLanes(symbols).lookup(in: (q0, q1, q2, q3))   // symbols 0–63, 64–127, 128–191, 192–255
+    /// ```
+    ///
+    /// - Parameter table: The table's 256 bytes, as four quarters of four vectors each.
+    /// - Returns: The table byte for each lane's index.
+    @inlinable @inline(__always)
+    func lookup(
+        in table: (
+            (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>),
+            (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>),
+            (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>),
+            (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)
+        )
+    ) -> SIMD16<UInt8> {
+        // Each quarter's indices less its start are in range only for that quarter's lanes (the subtraction wraps
+        // the others to 64 and up), so each `tbx` replaces exactly its quarter's lanes.
+        var result = lookup(in: table.0)
+        result = ByteLanes(vector &- SIMD16(repeating: 64)).lookup(in: table.1, keepingOutOfRange: result)
+        result = ByteLanes(vector &- SIMD16(repeating: 128)).lookup(in: table.2, keepingOutOfRange: result)
+        return ByteLanes(vector &- SIMD16(repeating: 192)).lookup(in: table.3, keepingOutOfRange: result)
+    }
+
     /// Splits 48 bytes into every third byte, as NEON's `ld3` loads them: bytes 0, 3, 6, … 45 of `a`, `b`,
     /// and `c` in order, then 1, 4, … 46, then 2, 5, … 47. Three lookups (one `tbl` each).
     ///
@@ -207,7 +234,7 @@ public extension ByteLanes {
     /// let (first, second, third, fourth) = ByteLanes.deinterleave(text.0, text.1, text.2, text.3) // Base64 groups
     /// ```
     ///
-    /// Two rounds of `uzp1`/`uzp2` in the CBytesNEON C module, kept apart as in
+    /// Two rounds of `uzp1`/`uzp2` (CBytesNEON wrappers), kept apart as in
     /// ``interleave(_:_:_:_:)``: cheaper than four 64-byte lookups (the lookups bound Base64's encoder).
     ///
     /// - Parameters:
@@ -220,9 +247,18 @@ public extension ByteLanes {
     static func deinterleave(
         _ a: SIMD16<UInt8>, _ b: SIMD16<UInt8>, _ c: SIMD16<UInt8>, _ d: SIMD16<UInt8>
     ) -> (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>) {
-        #if NEONShuffle
-        let result = bytes_deinterleave4(a, b, c, d)
-        return (result.v0, result.v1, result.v2, result.v3)
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        // An opaque step (`bytes_opaque`, no instruction) before the rounds keeps LLVM from narrowing the loads of a,
+        // b, c, and d: each `uzp` takes only half the bytes of its sources, and LLVM loaded each vector in 8-, 4-, 2-,
+        // and 1-byte lanes (measured: 91 instructions per Base64 block against 45). One between the rounds keeps it
+        // from merging them into four-vector shuffles, as in `interleave`.
+        let input = bytes_opaque4(a, b, c, d)
+        let first = bytes_opaque4(
+            bytes_uzp1(input.v0, input.v1), bytes_uzp2(input.v0, input.v1),
+            bytes_uzp1(input.v2, input.v3), bytes_uzp2(input.v2, input.v3)
+        )
+        let (abEven, abOdd, cdEven, cdOdd) = (first.v0, first.v1, first.v2, first.v3)
+        return (bytes_uzp1(abEven, cdEven), bytes_uzp1(abOdd, cdOdd), bytes_uzp2(abEven, cdEven), bytes_uzp2(abOdd, cdOdd))
         #else
         var result = (SIMD16<UInt8>(), SIMD16<UInt8>(), SIMD16<UInt8>(), SIMD16<UInt8>())
         for index in 0..<64 {
@@ -270,8 +306,8 @@ public extension ByteLanes {
     /// Interleaves the bytes of four vectors, as NEON's `st4` stores them: `a[0]`, `b[0]`, `c[0]`, `d[0]`,
     /// `a[1]`, … `d[15]`, in the four result vectors in order. Eight `zip`s.
     ///
-    /// Written in Swift, the two rounds of zips get merged into four-vector shuffles, which ARM64 builds a
-    /// lane at a time, so this goes through the CBytesNEON C module (see `lookup(in:)`).
+    /// Written with Swift's shuffles, the two rounds of zips get merged into four-vector shuffles, which ARM64 builds
+    /// a lane at a time, so each `zip` is a CBytesNEON wrapper, with an opaque step between the rounds.
     ///
     /// - Parameters:
     ///   - a: The bytes for positions 0, 4, 8, … 60.
@@ -283,9 +319,13 @@ public extension ByteLanes {
     static func interleave(
         _ a: SIMD16<UInt8>, _ b: SIMD16<UInt8>, _ c: SIMD16<UInt8>, _ d: SIMD16<UInt8>
     ) -> (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>) {
-        #if NEONShuffle
-        let result = bytes_interleave4(a, b, c, d)
-        return (result.v0, result.v1, result.v2, result.v3)
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        // Bytes of a and b, and of c and d, then 2-byte pairs of those. The opaque step between the rounds (no
+        // instruction) stops LLVM from merging each pair of zips into one shuffle of four vectors, which ARM64 can only
+        // build a lane at a time (measured: 1 `zip` and 14 inserts instead of 3 `zip`s per vector).
+        let first = bytes_opaque4(bytes_zip1(a, b), bytes_zip2(a, b), bytes_zip1(c, d), bytes_zip2(c, d))
+        let (ab0, ab1, cd0, cd1) = (first.v0, first.v1, first.v2, first.v3)
+        return (bytes_zip1_pairs(ab0, cd0), bytes_zip2_pairs(ab0, cd0), bytes_zip1_pairs(ab1, cd1), bytes_zip2_pairs(ab1, cd1))
         #else
         var result = (SIMD16<UInt8>(), SIMD16<UInt8>(), SIMD16<UInt8>(), SIMD16<UInt8>())
         for index in 0..<16 {

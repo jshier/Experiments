@@ -199,6 +199,18 @@ let benchmarks: @Sendable () -> Void = {
             register("Single writer: 2,000 small files, progress", tree: Trees.small2k, iterations: 3, options: single)
         }
     }
+    // Every file with a 512-byte resource fork its source writes, gathered in the writer's fork buffer and set when
+    // the file is finished: no allocation per file (threshold: at most 400 an extraction of 2,000 files; 56 to 250
+    // measured, as many as 'Single writer: 2,000 small files').
+    var forkedSingle = ExtractionSettings()
+    forkedSingle.writers = 1
+    forkedSingle.fileSystemWidth = 1
+    Benchmark("Single-writer-2000-forked-files", configuration: .init(maxIterations: 3, setup: { _ = Trees.small2k.value }, teardown: teardown)) { (benchmark: Benchmark) async throws in
+        let tree = Trees.small2k.value
+        try await measure(benchmark, "forked") { path in
+            try await extractForked(tree, into: path, fork: 512, options: forkedSingle)
+        }
+    }
     // Names that aren't ASCII: each path's claim is folded through Core Foundation, which allocates (documented, and
     // held to its own threshold so it can't grow unseen). Against "Single writer: 2,000 small files".
     var nonASCII = ExtractionSettings()

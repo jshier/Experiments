@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Archiver()
     }
 
-    /// The archive types Unwrap expands (Info.plist's document types: the system's, and two it imports).
+    /// The archive types Unwrap expands (Info.plist's document types: the system's, and those it imports).
     static let archiveTypes: [UTType] = [
         .zip,
         UTType("com.apple.encrypted-archive"),
@@ -36,6 +36,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UTType(importedAs: "com.apple.lzfse-archive"),
         UTType("org.7-zip.7-zip-archive"),
         UTType(importedAs: "com.rarlab.rar-archive"),
+        UTType("com.stuffit.archive.sit"),
+        UTType("com.stuffit.archive.sitx"),
+        UTType(importedAs: "org.nongnu.lzip-archive"),
+        UTType(importedAs: "org.brotli.brotli-compressed-data"),
+        UTType("com.apple.xar-archive"),
     ].compactMap(\.self)
 
     private lazy var progressWindow = ProgressWindowController(store: store)

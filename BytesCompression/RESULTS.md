@@ -8,6 +8,300 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-12 RAR 1.5–4.x: `RAR4Decoder` on one thread against 7-Zip and unrar (M3 Ultra 24P+8E, macOS 27.2.1, Xcode 27.3, under load 8–22)
+
+Whole processes, `Tools/compare-runs --rounds 2` (code4bench one round): a release driver
+(`~/Scratch/rar4.noindex/rar29-scratch/rar4t`: the archive mapped, every file through one `RAR4Decoder` into a reused
+4 MiB buffer, CRC-32 checked) against `7zz t -mmt1` and `unrar t -mt1` (`TestData/rar-references`). Minimum
+instructions, then minimum wall time; times are provisional (other agents building), instructions decide. Our
+instructions are with literal pairs for long blocks only and before the lookahead order (both below, with D's
+instructions and cycles in its own table); our times are from before both.
+
+| Archive | Ours | 7zz | unrar | Ours, s | 7zz, s | unrar, s |
+|---|--:|--:|--:|--:|--:|--:|
+| MITgcm (2.9, audio filters) | 5.59 G | 8.68 G | 10.3 G | 0.60 | 0.92 | 1.09 |
+| prec_asc | 19.8 G | 26.9 G | 28.9 G | 1.69 | 3.23 | 3.66 |
+| howfar (29 K small files) | 16.6 G | 23.8 G | 26.5 G | 1.55 | 2.99 | 3.41 |
+| code4bench (6.86 GB) | 39.7 G | 52.6 G | 53.5 G | 4.81 | 8.06 | 10.16 |
+| LIAM2Suite | 2.20 G | 3.44 G | 3.68 G | 0.25 | 0.45 | 0.49 |
+| stereo.wav | 1.41 G | 2.32 G | 2.68 G | 0.15 | 0.25 | 0.30 |
+| surround.wav | 5.70 G | 9.78 G | 11.1 G | 0.60 | 0.99 | 1.21 |
+| tmm030a1 (2.0) | 11.1 G | 17.0 G | 20.3 G | 1.16 | 2.22 | 2.52 |
+| TMM040C2 (2.0) | 3.82 G | 5.66 G | 7.48 G | 0.34 | 0.74 | 0.82 |
+
+The 2.0 archives started above 7-Zip (33.8 G and 7.51 G): the legacy loop ran its whole top (write-out state, staging,
+borders) once per symbol. Now it steps until a border would act (22.7 G), and literals run with the state in locals
+(15.3 G); two literals per lookup entry, as 2.9 does, cost 3–10% more there and were dropped. Then matches joined
+(`decode20Run`: 2.9's `decodeFast` shape, every symbol with the state in locals, stored back at the exits; no `self`
+store in the loop, copies `vector128`): tmm030a1 15.3 G → 11.1 G, TMM040C2 5.50 G → 3.82 G. Benchmarks (p50
+instructions): `RAR4 decode RAR 2.0 tmm030a1 64 MB` 238 M → 200 M (literal run) → 155 M (`decode20Run`), its allocation gate still
+zero mallocs. The final codec rows (p50 instructions, after the pairs rule and the lookahead order below):
+
+| Row | Instructions |
+|---|--:|
+| `RAR4 decode MITgcm 100 MB: Bytes` | 1,784 M (1,974 M before the pairs rule, 1,701 M after it) |
+| `RAR4 decode MITgcm 100 MB: Bytes + CRC-32` | 1,814 M (2,004 M, 1,731 M) |
+| `RAR4 decode RAR 2.0 tmm030a1 64 MB: Bytes` | 155 M |
+| `RAR4 decode RAR 2.0 tmm030a1 64 MB: Bytes + CRC-32` | 193 M |
+
+MITgcm's prefix rises 5% in instructions with the lookahead order, which takes cycles off (below); 2.0's loop is
+unchanged.
+
+Filters, synthetic 128 KiB blocks (`RAR4 filter audio …`, `RAR4 filter RGB …`; the corpora never run RGB): audio's
+predictor errors as two 4-lane `sub`/`abs`/`add` sums, 5,669 K → 4,166 K instructions (`vector128+lane-moves`; MITgcm's
+process 6.65 G → 6.52 G); RGB's green pass on 48-byte runs with masked neighbours, 4,145 K → 3,754 K (`vector128`).
+Times within the load's noise (both rows ~10% slower in that run, unconfirmed on a quiet machine). RAR5's `zeroFill`
+is now two clears (`memset`); no row reaches it. 2.0's audio predictor stays scalar: no corpus runs 2.0 audio blocks
+(profiles of both zenodo-rar20 archives show none). Verdicts per loop: `RAR4Decoder+Filters29.swift`'s header.
+
+Literal pairs only for long blocks: 2.9's main table got pairs at every table read, a pass over its 2,048 entries that
+small files and short blocks never earn back (MITgcm's profile: `CanonicalCode.build` 6.5%, `addPairs` 4.7%). Now a
+table gets them when the last block ran 64 KiB or more, or, for a file's first, when 64 KiB or more of the file is left
+(unknown sizes: always). Process instructions (cycles), one run each, under load ~10:
+
+| Archive | Pairs always | Never | 32 KiB | 64 KiB (kept) | 256 KiB |
+|---|---|---|---|---|---|
+| MITgcm | 6.52 G | 5.60 G (2.02 G) | 5.61 G (2.01 G) | 5.59 G (2.01 G) | 5.59 G (2.02 G) |
+| howfar | 17.1 G | 16.5 G (5.57 G) | 16.7 G (5.56 G) | 16.6 G (5.61 G) | — |
+| prec_asc | 19.9 G | 20.4 G (6.70 G) | 19.9 G (6.21 G) | 19.8 G (6.27 G) | 19.6 G (6.39 G) |
+| LIAM2 | 2.24 G | — | 2.26 G (946 M) | 2.20 G (917 M) | 2.17 G (911 M) |
+| surround | 6.04 G | — | 5.96 G (2.20 G) | 5.70 G (2.11 G) | 5.70 G (2.11 G) |
+| stereo | 1.52 G | — | — | 1.41 G (552 M) | 1.37 G (532 M) |
+| code4bench | 39.7 G | — | — | 39.7 G (14.7 G) | — |
+
+Never pairing costs prec_asc 8% in cycles; 256 KiB saves instructions but not cycles there. `CanonicalCode.build`
+(Bytes) already fills with vector stores and sorts by counting; its per-symbol loop is scalar, unrolled 5x. RAR5 takes
+the same rule (`RAR5Decoder.pairsMinimum`, 64 KiB), the same driver for RAR5 (`rar5t`, every volume's files), process
+instructions (cycles), pairs always → 64 KiB → 256 KiB, one round (VTK three): Braid 243 M → 232 M → 232 M (103 M
+cycles throughout); sg2 (7 volumes, 6,714 files) 36.1 G → 36.0 G → 35.3 G (13.3 G, 13.3 G, 13.2 G); VTK 8.93 G both
+(3.81 G → 3.66 G cycles, three rounds); zeros 5.18 G → 5.18 G → 5.17 G (1.68 G → 1.72 G → 1.68 G). 64 KiB for both
+decoders: no row rises beyond noise.
+
+The next symbol looked up before the refill (variant D, both decoders' `decodeFast`): each symbol ends by looking up
+the next main-table entry, then refilling, so the refill's load, `rev`, shift, and OR leave the chain from one lookup
+to the next (it was refill → peek → table load → consume, latency-bound: 23% of MITgcm's `decodeFast` samples on the
+table load). After a literal or a pair at least 45 bits are valid; after other symbols the lookup reads `bits` past
+`bitCount`, which an unchecked refill leaves the stream's (`BitRegister.refill(with:)`'s docs; RAR4 consumes at most
+38 bits after its last refill, RAR5 47; debug builds assert the lookahead against a fresh read). Process instructions
+(cycles), minimum of 3 interleaved rounds (code4bench one), load 7–14:
+
+| Archive | Before | D | Cycles |
+|---|--:|--:|--:|
+| MITgcm | 5.59 G (2.01 G) | 5.82 G (1.82 G) | −9.5% |
+| prec_asc | 19.8 G (6.21 G) | 19.5 G (5.76 G) | −7.2% |
+| howfar | 16.6 G (5.55 G) | 16.4 G (5.16 G) | −7.0% |
+| code4bench | 39.7 G (14.5 G) | 38.2 G (12.9 G) | −11% |
+| LIAM2Suite | 2.20 G (912 M) | 2.24 G (830 M) | −9% |
+| surround.wav | 5.70 G (2.10 G) | 6.06 G (1.84 G) | −12% |
+| RAR5 Braid | 231 M (99.6 M) | 250 M (92.5 M) | −7% |
+| RAR5 VTK | 8.93 G (3.56 G) | 9.32 G (3.42 G) | −4% |
+| RAR5 sg2 | 36.0 G (13.3 G) | 38.4 G (12.3 G) | −7.5% |
+| RAR5 zeros | 5.18 G (1.63 G) | 5.18 G (1.62 G) | 0 |
+
+Instructions rise up to 8% where cycles fall: latency, not count, bounds these loops. What lost (RAR4, cycles against
+before): A, the lookup moved after the consume but the loop top still refilling, made every match refill twice
+(MITgcm −6%, prec_asc +15%); B, one refill per symbol but refill → lookup at the bottom of matches, left matches'
+chain as it was and cost a second pair check (MITgcm −7.5%, prec_asc +1.5%, howfar +2%); C, B with one pair check
+(MITgcm −7%, prec_asc and howfar flat). Only reading past `bitCount` after matches (D) took the refill off every
+symbol's chain. `BitRegister` itself is unchanged: Deflate (its own reader), bzip2, and the rest run the same code. An
+adversarial review's differential (8,480 sample runs, 60,000 crafted streams chunked, truncated, and flipped, against
+the code before) found no difference.
+
+Machine-code gates (`codegen-gates.tsv`, `Tools/codegen-gates BytesCompression`, 15 rows, all pass): 2.9's
+`decodeFast`, 2.0's `decode20Run`, and RAR5's `decodeFast` copy matches with `ldr q`/`str q` and `ldp q`/`stp q`, and
+no loop of theirs (or `decodeLegacy`'s, or `decodePPMd`'s) makes an indirect call; E8 scans with `cmeq`, delta with
+`tbl`, audio's error sums with `abs`/`add`, RGB's green pass vectorized with no calls, PPMd H's symbol search with
+`tbl`/`tbx` gathers. Scalar, and why: Huffman decoding itself (each symbol's length decides where the next starts);
+the audio and RGB predictors per sample and pixel (each depends on the last); 2.0's audio predictor (no corpus has a
+2.0 audio block); 1.5's adaptive decoding (its ranked lists change after every symbol); Itanium's bundles (41-bit
+fields at offsets that vary by template, one 16-byte bundle at a time). `RAR4Decoder+Filters29.swift`'s and
+`RAR4Decoder+Audio20.swift`'s headers list theirs.
+
+## 2026-12-12 lzip: `LzipDecoder`, and members in parallel (baseline `lzip-initial`; M3 Ultra 24P+8E, macOS 27.2.1, Xcode 27.3, under load)
+
+`.lzip` (`LzipDecoder`): members of versions 0 and 1 (xz decodes version 0, so this does), each LZMA stream (lc 3,
+lp 0, pb 2, an end marker) on the shared `LZMADecoder`, its CRC-32 (Bytes' PMULL fold) and sizes checked; bytes after
+the last member that don't start `LZIP` end the data unconsumed, as `xz --format=lzip -d` leaves them. `Decompressor`
+shares one `LZMAWindow` among `.lzma`, `.xz`, and `.lzip`. Plan: `Writeups/XAR-Lzip-Brotli-Plan-2026-12-12.md`.
+
+Chunked, one stream, against raw LZMA of the same encoding (`Chunked lzip -6` vs `Chunked LZMA raw -6`, both new;
+instructions, p50):
+
+| Input | lzip | raw LZMA | lzip's cost |
+|---|--:|--:|--:|
+| dickens 9.7 MB | 648 M | 646 M | +0.3% |
+| samba | 1,035 M | 1,030 M | +0.5% |
+| x-ray | 1,607 M | 1,604 M | +0.2% |
+| dickens 976 KB | 73 M | 73 M | +0.2% |
+
+Times equal within noise (dickens 9.7 MB ~51 ms vs ~50 ms). Both rows' allocation gates hold at zero mallocs
+(`Thresholds/CompressionBenchmarks.Allocations:Chunked_lzip_6.p90.json`, `…Chunked_LZMA_raw_6.p90.json`).
+`Tools/loops` on `LzipDecoder.step`: `vector128+calls` (the calls: `LZMADecoder`'s and the CRC's update); the CRC's
+`_fold` is `vector128` (PMULL).
+
+**In parallel** (`ParallelStreamSource`, `.lzip`): members are found from the end by their trailers' member sizes (one
+26-byte read per member), version 1 only, the walk reaching offset 0 through valid headers; each member decodes alone
+(`LZMA2Decoder.decodeLzipMember`), its LZMA data ending exactly at its trailer, CRC and sizes checked. A member that
+doesn't decode on its own has the rest of the file decoded in order from its start (the review found trailing bytes
+forged as a trailer walking to a "member" spanning the last real one: parallel failed where in order succeeded). Unit
+rules are xz's: members ≤ 128 MiB, average ≥ 64 KiB.
+
+**Against the reference tools** (`Tools/compare-runs`, 3 rounds, a lightly loaded machine). Input: the Silesia
+corpus's 12 files concatenated (212 MB). Commands:
+- NativeArchives' `unwrap -d` (release) into a fresh folder.
+- `xz -dc --format=lzip` (5.8.5) and `brotli -d` (1.2.1) into a file.
+
+`lzip` isn't installed, so `xz` can't make `.lz`: each member is xz's raw LZMA1 at preset 6 (8 MiB dictionary, end
+marker) wrapped in an lzip header and trailer by `NativeArchives/Fixtures/sdk-compressed/lzip-members.pl` (`lzip-members.pl
+27262976 < silesia.tar`). The `sdk-compressed` set now carries lzip (one member and 16 MiB members) and Brotli files
+made this way. `xz` decodes the result identically. "9 members" is
+the input split at 26 MiB, one member each, as plzip makes.
+
+| Command | Wall min | CPU | Instructions | Cycles | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| `unwrap`, `.lz`, one member (49.2 MB) | 1.170 s | 1.190 s | 14.2 G | 4.64 G | 23.1 MiB |
+| `xz -dc`, one member | 1.610 s | 1.600 s | 13.2 G | 6.36 G | 9.9 MiB |
+| `unwrap`, `.lz`, 9 members (49.5 MB) | 0.250 s | 1.310 s | 14.4 G | 4.82 G | 289.1 MiB |
+| `xz -dc`, 9 members | 1.650 s | 1.630 s | 13.3 G | 6.42 G | 9.9 MiB |
+| `unwrap`, `.br` (`brotli -q 9`, 56.4 MB) | 0.330 s | 0.340 s | 4.24 G | 1.36 G | 60.5 MiB |
+| `brotli -d` | 0.320 s | 0.310 s | 3.22 G | 1.28 G | 20.7 MiB |
+
+- **One member:** 27% less wall time than xz for 8% more instructions (27% fewer cycles).
+- **Nine members:** 6.6× faster, decoded in parallel. The peak is the members in flight, each decoded whole into a
+  26 MiB buffer.
+- **Brotli:** even with `brotli -d` in wall time, for 32% more instructions; the extra instructions are the CLI's
+  output path, a fresh folder, and progress. The decoder alone has its rows ("Brotli decode") above.
+- unwrap's footprint includes its output buffers, which xz and brotli don't keep.
+
+## 2026-12-12 StuffIt method 6 and StuffIt X's Darkhorse (M3 Ultra 24P+8E, macOS 27.2.1, Xcode 27.3, under load)
+
+**Method 6** ("Fixed Huffman", StuffIt 1.x), which no other decoder reads (XADMaster 1.10.8 has it commented out),
+reverse-engineered by an agent from StuffIt-Go's samples, compressed and stored: `StuffItFixedHuffmanDecoder`. A fork
+is blocks of at most 32,767 bytes of PackBits; a block's big-endian Int32 size is negative for a stored block, else a
+PackBits length, a count of byte values (1–256) in frequency order, and their codes, the k-th value taking a fixed
+canonical code of rank k (3 to 13 bits, the same table whatever the count), then filler to the block's size (stale
+buffer contents). A 13-bit lookup, rebuilt per block, decodes each code with one load. The three forks decode to their
+CRCs and match the stored copies byte for byte.
+
+**Darkhorse** (StuffIt X compression 2): `StuffItDarkhorseDecoder`, LZSS through XADMaster's carry-less range coder
+(12-bit weights), a zeroed ring the size of the window (≥ 2^20; the allocation is capped near the stated size, so a
+hostile exponent with a small stream doesn't take 1 GiB). Steps near the staged input's end run on trial with an undo
+log of weights (at most 64), so trickled input costs no checkpoint copies. The corpus's only stream is M68k-preprocessed
+(the filter is unknown: simple BSR/JSR absolute-to-relative rewrites don't reproduce the CRC), so it's checked by
+structure: the exact stated size, and a consistent resource fork (header, map, types). NativeStuffIt refuses
+preprocessed streams naming the filter.
+
+| Benchmark | Instructions | Per byte | Time | Mallocs, syscalls |
+|---|---:|---:|---:|---:|
+| StuffIt 6 Fixed Huffman (StuffIt-Go's 3 forks, 80.8 KB) | 1.40 M | 17.3 | 129 µs | 0 |
+| StuffIt X Darkhorse (DictionaryViewer's resource fork, 794 → 923 KB, mostly literals) | 184 M | 200 | 33 ms | 0 |
+
+## 2026-12-12 StuffIt X's Cyanide and Iron (M3 Ultra 24P+8E, macOS 27.2.1, Xcode 27.3, under load)
+
+`StuffItCyanideDecoder` (compression 1: a carry-less range coder with 14 ternary Markov models chosen by 27 contexts,
+bit-length plus low-bit symbol models, move-to-front with a head swap, then an inverse BWT) and `StuffItIronDecoder`
+(compression 6: a range coder over 4-symbol run tables, plain or ranking move-to-front, a run-count model, then an
+inverse BWT or ST4; stored blocks), written by an agent in a clone, sharing `StuffItXStaging`, `InverseBWT`, and
+bzip2's move-to-front. Both resume at any symbol: unchecked steps while 512 bytes are staged (a Cyanide step reads at
+most 24, an Iron step 183); near the end without `.finish`, trial steps from a checkpoint of the models, restored and
+replayed on an overrun. Every distinct corpus stream decodes to its CRC-32 (15 Cyanide, 16.1 MB; 9 Iron, 4.57 MB),
+whole and trickled. A review ported XADMaster's Iron to Swift (byte-identical on every stream and on toggled ST4 and
+ranking bits) and fuzzed 5,700 mutated streams whole, in pieces, and a byte at a time (and 1,900 under ASan): no trap,
+hang, or mismatch. It found unlatched errors and empty blocks that didn't end the stream, both fixed.
+
+| Benchmark | Instructions | Per byte | Time | Mallocs, syscalls |
+|---|---:|---:|---:|---:|
+| StuffIt X Cyanide (BirdFluWAVE, 6.42 MB) | 2,759 M | 430 | 316 ms | 0 |
+| StuffIt X Iron (iGlasses, ST4, 2.58 MB) | 635 M | 246 | 78 ms | 0 |
+
+A last pass (`stuffit-perf-before` → `stuffit-perf-inline`): Darkhorse's `step` as `@inline(always)` (the SIL inliner had
+left it a call in the grown loop) takes 184 M to 166 M instructions (−9.8%, time −2.9%); the same hint on Cyanide's
+and Iron's steps cost Cyanide 4.5% more instructions and gained Iron nothing, so they keep `@inline(__always)`.
+Cyanide's profile is `decodeIndex` 39%, `step` 17%, the models' `bump` 10%: bound by the range coder's division and
+its latency, already 3.5× faster than unar, left as it is.
+
+Cyanide's linear cumulative-frequency scan was 31% of its time (a top-down scan took 3,089 M instructions to 2,759 M);
+next: its `step` isn't inlined (called from 3 sites), and Iron's `linkST4` (22%) and ST4 walk. A byte at a time costs
+~20× per byte (two checkpoint copies a call), linearly.
+
+## 2026-12-12 StuffIt X's Brimstone (PPMd variant G) and Deflate (M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+`StuffItBrimstoneDecoder` (StuffIt X's compression 0, `.stuffIt(.brimstone, decodedSize:)`): PPMd variant G with
+Brimstone's allocator, written by an agent in a clone and merged unchanged. It reads its own two parameter bytes
+(memory 2^exponent, at most ``Decompressor/maximumDictionarySize``, checked before allocating; order 2–64), keeps its
+model's block for any later stream that fits, and decodes a symbol only once its input holds the most a symbol can read
+(no rollback point in PPMd), so its last symbols wait for `.finish`. Loops the C trusts to end are bounded and throw
+`.invalidValue`. It matches XADMaster's C byte for byte on 354 streams (random ones with exponents 11–16, and real ones
+with their memory cut to force restarts), and every sample's Brimstone stream (33 catalogs, 8 unencrypted data streams) decodes to
+its CRC-32.
+
+| Benchmark | Instructions | Per byte | Time | Mallocs, syscalls |
+|---|---:|---:|---:|---:|
+| StuffIt Brimstone (Final Vinyl.app's catalog, 1,741 → 12,771 B, order 16) | 7.51 M | 588 | 374 µs | 0 |
+
+XADMaster's C takes ~2,980 µs on the same stream (a `setjmp` per byte). The per-symbol loop keeps its coder and model
+in `self` (~67 stores an iteration): the obvious next step.
+
+StuffIt X's Deflate (compression 3, `.stuffIt(.deflate)`) is `DeflateDecoder(variant: .stuffItX)`: a 6-bit HDIST, the
+rest standard; the container reads the window byte (15) before it. The samples' 105 Deflate streams decode to their
+CRC-32s.
+
+## 2026-12-12 StuffIt methods 2, 3, 5, 8, 15 (baselines `classic-lzw-before` → `classic-after`, `arsenic-initial` → `arsenic-groups`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
+
+Every classic and StuffIt 5 method StuffIt wrote but 6 now decodes, behind one ``DecompressionFormat`` case,
+`.stuffIt(StuffItCoding, decodedSize:)` (method 13's `.stuffIt13` folded in), whose decoders a `StuffItDecoders`
+struct makes on first use and keeps. Written by two agents in clones, merged unchanged:
+
+- `LZWDecoder` headerless for method 2 (`reset(maximumBits: 14, blockMode: true, decodedSize:)`; the decode loop
+  untouched: the 12 `.Z` rows' instructions equal to 3 digits).
+- `StuffItHuffmanDecoder` (3), `StuffItLZAHDecoder` (5: LHarc's `lh1`, a window of spaces), `StuffItMWDecoder` (8):
+  each keeps back a partial code rather than staging input (`maximumUnitByteCount` 2,561, 16, 1) and ends at the
+  stated size without `.finish`.
+- `StuffItArsenicDecoder` (15): a 26-bit adaptive arithmetic coder with 9 models, MTF (bzip2's `moveToFront`),
+  StuffIt's randomization, an inverse BWT (`InverseBWT`, shared with Cyanide and Iron to come), bzip2-style RLE; it
+  resumes at any symbol (decoded on copies, committed only once its bits were all staged), checks its CRC-32, and
+  limits its block (2^9–2^24 bytes, 5 bytes of memory each) by ``Decompressor/maximumDictionarySize``.
+
+Memory to memory, each decoder reused, the samples' largest forks per method; times taken with other builds running:
+
+| Benchmark | Instructions | Per byte | Time | Mallocs, syscalls |
+|---|---:|---:|---:|---:|
+| Method 2 Compress (3 forks, 2.07 MB) | 52.0 M | 25 | 4.77 ms | 0 |
+| Method 3 Huffman (1 fork, 58.8 KB) | 1.47 M | 25 | 178 µs | 0 |
+| Method 5 LZAH (2 forks, 482 KB) | 42.0 M | 87 | 6.90 ms | 0 |
+| Method 8 MW (2 forks, 22.0 KB) | 599 K | 27 | 34 µs | 0 |
+| Method 15 Arsenic (4 forks, 2.95 MB), linear frequency scan | 612 M | 207 | 59 ms | 0 |
+| Method 15 Arsenic, groups of 8 skipped by their sums | 488 M (−20%) | 165 | 59 ms | 0 |
+
+Arsenic's time goes to the arithmetic decoder (52%: two dependent `udiv`s and a data-dependent scan per symbol), the
+walk (19%: a dependent load per byte), symbol handling (9%), linking (4%); a branchless scan cost +18% instructions for
+no measurable time. LZAH's 87 instructions a byte are a bit-at-a-time walk of its adaptive tree and an update per
+symbol, inherent to the format. Every corpus fork decodes to its CRC: 285 method-2, 35 method-3, 7 method-5, 4
+method-8, 617 Arsenic (11.54 MB, CRC-32s; all 2^19 blocks), and NativeStuffIt's comparison with unar matches them
+byte for byte.
+
+## 2026-12-12 StuffIt method 13: `StuffIt13Decoder` (baselines `stuffit13-ring` → `stuffit13-window`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The first StuffIt codec (Writeups/StuffIt-Plan-2026-12-12.md), on the shared decoder shape: LZ77 over 64 KiB with three
+canonical codes read least significant bit first, decoded with `HuffmanTable.CanonicalCode` (a 10-bit primary lookup,
+the window bit-reversed with one `rbit`). The benchmark decodes stuffit-samples' three largest method-13 forks (2.43 MB)
+with one decoder, into a 1 MiB buffer; every fork's CRC-16 is checked in setup.
+
+| Window | Instructions | Wall clock | Throughput | Mallocs, syscalls, context switches |
+|---|---|---|---|---|
+| 128 KiB ring, byte copies through a mask | 34.0 M | 3.35 ms | 726 MB/s | 0, 0, 0 |
+| 256 KiB linear, last 64 KiB slid to the start; matches by `LZCopy.match` | 24.0 M (−29%) | 2.68 ms (−20%) | 908 MB/s | 0, 0, 0 |
+
+`Tools/loops`: the match copy is `vector128` (16-byte `ldr`/`str q`); `Tools/calls`: the symbol loop calls only on
+throw paths, `LZCopy.repeating` (short-period runs over 16 bytes), and the before-the-stream copy. About 10
+instructions per output byte, most in the code lookups. Zero thresholds:
+`Thresholds/CompressionBenchmarks.Allocations:StuffIt13_decode.p90.json`.
+
+After the tail mode (streams end without `.finish`), the stated size ending the stream before a slide, and the slack
+zeroed after compaction (baseline `stuffit13-tail`): 24.0 M instructions (+0.0%), 2,662 µs (−0.5%, noise), 0 mallocs,
+syscalls, and context switches; the loops unchanged (`vector128`). The tail paths are out of line and never run on the
+benchmark's whole-input `.finish` calls.
+
 ## 2026-12-11 debug test time: `while` loops (baselines `round-after` → `while-loops`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
 The fast test set went from 289 s (7,914 s CPU) to 52 s (1,485 s CPU): at `-Onone` a `for … in` over a range calls

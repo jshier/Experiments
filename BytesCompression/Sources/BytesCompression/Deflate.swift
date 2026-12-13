@@ -151,11 +151,15 @@ package enum DeflateVariant: Hashable, Sendable {
     case deflate
     /// Deflate64: a 64 KB window, matches of 3 to 65,538 bytes.
     case deflate64
+    /// StuffIt X's "modified Deflate" (its compression 3, with a window byte of 15 before it): DEFLATE whose dynamic
+    /// headers give HDIST in 6 bits (XADMaster's `XADStuffItXDeflateVariant`); the codes are DEFLATE's, so at most 30
+    /// distance codes still mean anything (more is refused, as a code past 29 can't be used).
+    case stuffItX
 
     /// How far back a match can reach, in bytes: the history a decoder keeps (32 KB or 64 KB).
     package var windowSize: Int {
         switch self {
-        case .deflate: 32 << 10
+        case .deflate, .stuffItX: 32 << 10
         case .deflate64: 64 << 10
         }
     }
@@ -163,7 +167,7 @@ package enum DeflateVariant: Hashable, Sendable {
     /// The longest match, in bytes: 258 or 65,538.
     package var maximumMatchLength: Int {
         switch self {
-        case .deflate: 258
+        case .deflate, .stuffItX: 258
         case .deflate64: 65538
         }
     }

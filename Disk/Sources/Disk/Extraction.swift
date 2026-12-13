@@ -174,12 +174,18 @@ public struct ExtractionReport<SourceFailure: Error> {
     public var skipped = 0
     /// Entries that aren't in the result because another entry is the same item (``ExtractionSettings/duplicates``):
     /// later ones dropped (``DuplicatePolicy/keepFirst``), earlier ones replaced (``DuplicatePolicy/keepLast``).
-    /// Directories that merge aren't counted.
+    /// Directories that merge aren't counted. A resource fork in a file's attachments (`com.apple.ResourceFork` in its
+    /// extended attributes) whose source wrote the file's fork itself (``FileOutput/writeResourceFork(_:)``) is passed
+    /// over and counted here too: the two would overwrite each other's bytes.
     public var duplicatesDropped = 0
     /// The top-level names planned, for ``Destination/publishUnwrapped(as:topLevel:)``.
     public var topLevelNames = TopLevelNames()
-    /// Bytes of file contents (before compression).
+    /// Bytes of file contents (before compression): data forks only (``resourceForkBytes``).
     public var fileBytes = 0
+    /// Bytes of the resource forks sources wrote (``FileOutput/writeResourceFork(_:)``) for the files counted in
+    /// ``files``, a fork the volume refused included (``VolumeShortfalls/filesWithoutResourceForks``). Forks given as
+    /// extended attributes aren't counted. The progress counts them with the data (``ExtractionProgress/bytes``).
+    public var resourceForkBytes = 0
     /// What the volume couldn't hold, counted for this extraction (``Destination/shortfalls`` after it, less before):
     /// items unquarantined, hard links copied, items not made, flags dropped. An app can say so once.
     public var shortfalls = VolumeShortfalls()
@@ -342,6 +348,10 @@ public enum Extraction {
                 context.queue.close()
                 planner.phases[.planning] = MonotonicClock.seconds(since: planStarted)
                 await writersDone.wait()
+                // Files deferred and never queued again (the plan didn't, or stopped first): failed, not lost.
+                for job in context.parked.withLock({ jobs in defer { jobs = [] }; return jobs }) where !context.isStopped {
+                    context.fail(.disk(.deferred), path: String(decoding: job.path, as: UTF8.self), tag: job.tag)
+                }
                 context.lanes.close()
             }
         } onCancel: {
@@ -400,8 +410,12 @@ final class WriterCounters: Sendable {
     let inline = Atomic<Int>(0)
     let fork = Atomic<Int>(0)
     let skipped = Atomic<Int>(0)
+    /// Resource forks the source wrote, for the files counted (``ExtractionReport/resourceForkBytes``).
+    let resourceForkBytes = Atomic<Int>(0)
+    /// Resource forks in attachments passed over: the file's source wrote its own (``ExtractionReport/duplicatesDropped``).
+    let duplicateResourceForks = Atomic<Int>(0)
 
-    func count(_ form: StoredForm, bytes byteCount: Int) {
+    func count(_ form: StoredForm, bytes byteCount: Int, resourceFork: Int = 0) {
         switch form {
         case .plain: plain.add(1, ordering: .relaxed)
         case .inline: inline.add(1, ordering: .relaxed)
@@ -412,6 +426,7 @@ final class WriterCounters: Sendable {
         }
         files.add(1, ordering: .relaxed)
         bytes.add(byteCount, ordering: .relaxed)
+        if resourceFork > 0 { resourceForkBytes.add(resourceFork, ordering: .relaxed) }
     }
 
     /// A file counted compressed (`inline`, or in the fork) that the kernel decompressed afterwards (a resource fork
@@ -432,6 +447,8 @@ final class WriterCounters: Sendable {
         report.inlineFiles += inline.load(ordering: .relaxed)
         report.forkFiles += fork.load(ordering: .relaxed)
         report.skipped += skipped.load(ordering: .relaxed)
+        report.resourceForkBytes += resourceForkBytes.load(ordering: .relaxed)
+        report.duplicatesDropped += duplicateResourceForks.load(ordering: .relaxed)
     }
 }
 
@@ -474,6 +491,7 @@ struct WriteJob<Contents: Sendable>: Sendable {
     var largeFile = -1
     var piece = 0
     var fileOffset = 0
+    /// A piece's byte count; a file's resource fork size (``Planner/file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``).
     var count = 0
     /// Earlier pieces holding the start of this piece's first chunk, oldest first; the job holds a reference to each.
     var bridge = Bridge<Contents>()
@@ -492,6 +510,27 @@ struct WriteJob<Contents: Sendable>: Sendable {
     /// Where the earlier item's path (from the destination, the spelling that made it) starts in the job's path bytes,
     /// after this file's own and a NUL; 0: none.
     var asidePath = 0
+    /// The file's place in push order (``Planner/requeueDeferred(_:)`` queues parked files again in it).
+    var order = 0
+}
+
+/// A file job its source deferred (``DiskError/deferred``), kept for ``Planner/requeueDeferred(_:)``: the job's fields
+/// without its contents (released by its writer) or what it set aside first (done before its source wrote), and its
+/// path's bytes copied (the queue's ring and the writer's buffer are reused). Its directory's descriptor stays open
+/// until the extraction ends (the planner's table).
+struct ParkedJob: Sendable {
+    var order: Int
+    var sequence: Int
+    var directory: Int32
+    var leaf: Int
+    var size: Int
+    var metadata: EntryMetadata
+    var storage: Storage
+    var deferred: Bool
+    var tag: Int
+    var identity: Int
+    var resourceForkSize: Int
+    var path: [UInt8]
 }
 
 /// Pieces whose bytes begin a chunk that a later piece completes: each piece's contents and where its bytes go.
@@ -555,6 +594,9 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     /// Failures recorded without stopping (duplicates under ``DuplicatePolicy/fail``, and kinds that can't replace each
     /// other): the first, thrown at the end with ``ExtractionSettings/stopsOnFirstFailure``.
     private let firstUnstopping = Mutex<EntryError<Source.Failure>?>(nil)
+    /// Files their sources deferred, parked by their writers until the planner queues them again (in any order here;
+    /// ``Planner/requeueDeferred(_:)`` sorts them by push order).
+    let parked = Mutex<[ParkedJob]>([])
 
     init(destination: Destination, source: Source, options: ExtractionSettings) {
         self.destination = destination

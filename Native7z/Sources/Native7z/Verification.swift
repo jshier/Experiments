@@ -35,7 +35,8 @@ enum SevenZipVerifier {
         let budget = needsBudget ? AsyncByteBudget(capacity: options.decoderMemory) : nil
         let beforeVerify = options.beforeVerify
         // Workers by the work: no more than the folders with data, nor one per MiB they decode to (each worker makes
-        // its own coders and a 1 MiB buffer).
+        // its own coders and a 1 MiB buffer). One per 256 KiB halved small archives' wall time for 44–47% more CPU and
+        // 3.4x the syscalls: declined (RESULTS.md, 2026-12-12).
         let workers = min(options.maxDecoders ?? DiskDefaults.writers, max(1, index.foldersWithData), 1 + index.bytes >> 20)
         let results = await forEachClaimed(
             database.folders.count, workers: workers, state: { Worker(decoder: FolderDecoder(archive: archive)) },

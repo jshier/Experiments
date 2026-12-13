@@ -1024,8 +1024,9 @@ t0="$(perl -MTime::HiRes=time -e 'printf "%.3f", time')"
 kill -TERM "$tool"
 wait "$tool"
 rc=$?
+# Half a second: the bug this catches waits about a second for nm; 0.25 s failed at loads of 13–19 (2026-12-12).
 check "TERM while listing the functions: exit 143 at once, nothing printed" \
-    "$rc $(perl -MTime::HiRes=time -e "print time - $t0 < 0.25 ? 'quick' : 'slow'") $(grep -c . "$work/ti.out")" "143 quick 0"
+    "$rc $(perl -MTime::HiRes=time -e "print time - $t0 < 0.5 ? 'quick' : 'slow'") $(grep -c . "$work/ti.out")" "143 quick 0"
 
 # An object with 8 MB of __const and no jump table: the references child is never adopted, and is stopped when the
 # analysis ends (it would otherwise run on, holding the tool's stdout, so a pipe's reader would see the end late).

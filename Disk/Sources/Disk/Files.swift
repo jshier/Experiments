@@ -116,24 +116,41 @@ public final class MappedFile: Sendable {
         return name != "apfs" && name != "hfs"
     }
 
-    /// A private copy of `descriptor`'s file: an open descriptor on an unlinked temporary file holding its bytes, or -1
-    /// if one can't be made.
-    static func privateCopy(of descriptor: Int32) -> Int32 {
+    /// An open descriptor (read and write) on a new, empty file in the user's temporary directory, unlinked at once: no
+    /// one else can open or truncate it, and its blocks go with the last descriptor or mapping. For bytes decoded out of
+    /// another file and then read as a mapping (``init(_:count:access:)``); the caller closes it with
+    /// ``closeTemporaryFile(_:)``.
+    ///
+    /// - Throws: ``DiskError/system(_:path:_:)`` with `mkstemp`'s error, or `ENOENT` if there's no temporary directory.
+    public static func unlinkedTemporaryFile() throws(DiskError) -> FileDescriptor {
         var directory = [CChar](repeating: 0, count: Int(PATH_MAX))
         // Unsafe: the array's buffer to `confstr`. Safe: `PATH_MAX` bytes, the most it writes with that size.
         let length = directory.withUnsafeMutableBufferPointer { unsafe confstr(_CS_DARWIN_USER_TEMP_DIR, $0.baseAddress, $0.count) }
-        guard length > 0 else { return -1 }
+        guard length > 0 else { throw .system("confstr", path: "the temporary directory", .noSuchFileOrDirectory) }
         var template = Array(directory.prefix { $0 != 0 }) + Array("Disk-mapped-XXXXXX".utf8CString)
         // Unsafe: the template to `mkstemp`, which replaces its X's in place. Safe: NUL-terminated, the array's own.
-        let copy = template.withUnsafeMutableBufferPointer { unsafe mkstemp($0.baseAddress!) }
-        guard copy >= 0 else { return -1 }
+        let file = template.withUnsafeMutableBufferPointer { unsafe mkstemp($0.baseAddress!) }
+        guard file >= 0 else { throw .system("mkstemp", path: String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self), Errno(rawValue: errno)) }
         #if DEBUG
-        SyscallFaults.recordOpen(copy)
+        SyscallFaults.recordOpen(file)
         #endif
         // Unlinked at once: no one else can open (or truncate) it, and its blocks go with the last reference.
         // Unsafe: the name `mkstemp` wrote, to `unlink`. Safe: NUL-terminated, the array's own.
         _ = template.withUnsafeBufferPointer { unsafe unlink($0.baseAddress!) }
         Sys.countOther()
+        return FileDescriptor(rawValue: file)
+    }
+
+    /// Closes a descriptor from ``unlinkedTemporaryFile()`` (counted as Disk counts its own closes; a mapping made from
+    /// it stays valid).
+    public static func closeTemporaryFile(_ descriptor: FileDescriptor) {
+        Sys.close(descriptor.rawValue)
+    }
+
+    /// A private copy of `descriptor`'s file: an open descriptor on an unlinked temporary file holding its bytes, or -1
+    /// if one can't be made.
+    static func privateCopy(of descriptor: Int32) -> Int32 {
+        guard let copy = try? unlinkedTemporaryFile().rawValue else { return -1 }
         // Two open descriptors; no state (`nil`, which `fcopyfile` allows).
         guard fcopyfile(descriptor, copy, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else {
             Sys.close(copy)

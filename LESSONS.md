@@ -30,6 +30,11 @@ Where to look:
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
   storage…". Secrets (clearing, where `~Copyable` spreads): "One AEAD protocol, fixed-size keys, and secrets".
+- StuffIt (a staging decoder's `.finish`, margins in one unit, the input checked before the size, a sliding window
+  for vector copies, LSB-first streams through `CanonicalCode`): "StuffIt's method 13…". Paths kept as bytes in walks;
+  perl's `s|…|…|` and `\|`; build filters that hide a failed build: the same section. StuffIt 5, X, encryption,
+  split files, and where unar is wrong (StuffIt 7 catalogs, long passwords; Mac Roman passwords, resuming without
+  `.finish`, ranking MTF, `~Copyable` in `#expect`): "StuffIt 5, StuffIt X, encryption, and split files…".
 - RAR5 decoding (a 7-Zip-style fast loop, register pressure from rare calls, `inout` readers, unrar's write schedule
   deciding which filters apply, wide copies clobbering history, `unrar -mt1` as the oracle): "RAR5 in Swift
   (2026-12-10)"; whether to decode one stream on several threads (no: ~1.3× for +55% CPU), pairs at a write border,
@@ -38,7 +43,9 @@ Where to look:
   Huffman builder…". The decoders' common shape (ending without `.finish`, the
   progress rule, unrar checksumming a filtered block past the size, giving exactly what the checksum covers, `mismatch`
   past a stated size, mapped windows):
-  "Decoders in one shape…".
+  "Decoders in one shape…". RAR 1.5–4.x (legacy loops as locals-only runs, staging slack zeroed at reset, literal
+  pairs against table-build cost on small files, typed throws' availability check in profiles, verdicts in codegen
+  gates): "RAR 1.5–4.x in BytesCompression…".
 - Compression codecs: "Compression and crypto", "Apple Encrypted Archives and the LZMA decoder", "Xcode's `.xip`…",
   "Every zip method in Swift", "Zstandard encoding", "One-shot reuse and gzip members", "The fix plan", "Small inputs
   and making coders", "Matching libzstd 1.6.0's encoder cycle for cycle", "Errors that say what failed…".
@@ -50,7 +57,8 @@ Where to look:
   (cancellation as `CancellableError`), "A benchmark pass on the M3 Ultra…" (parking workers without lost wake-ups,
   checking a stop before taking work, copying out in parallel), "Against xaea…" (an ordered consumer's decode window).
   Tests of concurrent code that fail only in a full run (the pool's backlog, `.timeLimit`, `Task.sleep`, wall-clock
-  watchdogs): "Async tests behind a full run's backlog".
+  watchdogs): "Async tests behind a full run's backlog". Parallel cycles per instruction far above one thread's
+  (shared references retained by every worker, many tiny claims): "Parallel RAR verify: cycles, not instructions".
 - File systems, extraction, Apple's archive tools, Archive Utility: "Apple Encrypted Archives…", "Xcode's `.xip`…",
   "The Disk package and the Nunarchiver app", "Matching Archive Utility", "The survey's bugs", "The archive-coverage
   set", "exFAT, FAT, and what a volume refuses" (hard links, flags, compression, exclusive renames, AppleDouble),
@@ -63,7 +71,9 @@ Where to look:
   modules, `Process` arguments decomposed), "Publishing: releases, casks, and measuring against other tools" (a
   notarization ticket covers embedded binaries, `brew style`'s Casks folder, what the publish review found, timing
   extractors fairly), "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app",
-  "Distributing and measuring the app" (Developer ID export, `mise run bench`), "Separate Debug and Release apps"
+  "Distributing and measuring the app" (Developer ID export, `mise run bench`), "Privacy permissions that survive
+  updates and local builds" (TCC and designated requirements, sign-on-copy's flags, brew's quarantine prompt),
+  "Separate Debug and Release apps"
   (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments),
   "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`);
   "The app against its command-line tool" (equal spans, `nonisolated async` on the main actor, launch cost, cold header
@@ -2959,7 +2969,8 @@ Why `unwrap` expanded Xcode 27.3's RC `.aea` slower than the app on the same cod
 (`Unwrap/RESULTS.md`, 2026-12-11, "priority"). Swift 6.4 (Xcode 27.3), macOS 27.2.1, M3 Ultra.
 
 - **`group.addTask(priority: .userInitiated)` under a `.medium` task runs at `.medium`**: `Task.basePriority` reports
-  `.userInitiated`, but `Task.currentPriority` is `.medium` and the threads run at default QoS (priority 31, not 37).
+  `.userInitiated`, but `Task.currentPriority` is `.medium` and the threads run at default QoS (an app's priority 31,
+  not 37).
   BytesAsync's `withPriority` was built on it, so the tool's decoders and writers ran at default QoS for every
   release. An unstructured `Task(priority:)` does run at its priority, but drops the caller's task executor preference
   (`.ownThreads` tests left on the shared pool) and needs cancellation forwarded.
@@ -2969,7 +2980,13 @@ Why `unwrap` expanded Xcode 27.3's RC `.aea` slower than the app on the same cod
   is allocated. It's permanent for the task and never lowers one; `basePriority` keeps the old value, so test
   `currentPriority`. A tool's main task can simply start its work in `Task(priority: .userInitiated)`.
 - **A task's thread QoS doesn't follow escalation by a waiter**: a `.utility` task awaited by a `.medium` one reports
-  `currentPriority` medium, but `qos_class_self()` stays utility (the class requested, not the override).
+  `currentPriority` medium, but `qos_class_self()` stays utility (the class requested, not the override). The
+  override does reach the scheduler: its thread runs at 31, not utility's 20 (`thread_info`, a command-line process).
+- **The priority a QoS class buys depends on how the process was started** (2026-12-12, `ps -M` of one spinning
+  thread per class): a regular GUI app 46/37/31/20/4 (user-interactive to background); a tool from an iTerm2 shell
+  31/31/31/20/4; the same binary as a launchd job (`Tools/untracked`) 20/20/20/20/4. So a tool at user-initiated never
+  gets the app's 37; its class still changes. Which policy applies the cap wasn't found, and Terminal.app wasn't tried.
+  Probes: `~/Scratch/docs-conc-disk.noindex/conc-a/probes/qos-ps.swift`, `qos-app.swift`, `out-qos-ps-*.txt`.
 - **A waiter can't lift a Dispatch queue through a continuation**: work on a serial `.utility` queue that a
   user-initiated task awaits runs at thread priority 20. `queue.async(qos: waitersQoS, flags: .enforceQoS) {}` behind
   it raises the queue, the running block included (20 → 31; the class still reads utility). Disk's `Removal.wait()`
@@ -2986,3 +3003,213 @@ Why `unwrap` expanded Xcode 27.3's RC `.aea` slower than the app on the same cod
 - **SwiftPM didn't recompile a client after a body-only change** to an `@export(implementation)` function in another
   module: the tests ran the old inlined body (an old version passing, a fixed one failing). Touch the clients' files
   after changing an inlinable body, before believing a test or a measurement.
+
+## StuffIt's method 13: staging, `.finish`, and a sliding window (2026-12-12)
+
+`StuffIt13Decoder` (BytesCompression/RESULTS.md, "2026-12-12 StuffIt method 13"; Writeups/StuffIt-Plan-2026-12-12.md).
+
+- **A decoder that stages its input ends the stream only when all of `input` is staged.** Given 130 KB with `.finish`,
+  it staged 64 KiB and decoded as if the stream ended there: reads past it hit the staging's zeros and threw
+  `.insufficientData` on every fork over ~190 KB. The 128 KiB ring hid it (the ring filled, and the call staged more,
+  before the 64 KiB ran out); a 256 KiB window exposed it. Test: incompressible input larger than the staging area,
+  given whole with `.finish`.
+- **Margins compared in one unit.** The caller measured available input in bytes, the loop in bits: with the reader
+  1–7 bits past the margin, each said "go on" to the other, forever. Hang-detecting tests (a time limit, every cut)
+  caught both this and the next.
+- **At the input's end, check the input before the stated size.** Checking the size first let a stream cut short
+  "finish" with its last symbol read from zeros. A cut at every byte with the size known is the test.
+- **A linear window that slides 64 KiB back beats a masked ring** for an LZ77 decoder: matches become `LZCopy.match`
+  (16-byte moves, `vector128`), −29% instructions, −20% time. The window needs the longest match plus `LZCopy.overrun`
+  of room past the cursor before each symbol, and slides only once everything is delivered.
+- **LSB-first streams with MSB-first canonical codes** decode through `HuffmanTable.CanonicalCode` (MSB-first, lenient,
+  up to 24 bits) by reversing the register (`bits.bitReversed`, one `rbit`); `HuffmanTable` stops at 16 bits and
+  StuffIt's fixed codes reach 18.
+- **A stated size can end inside the match that crosses the slide line.** The symbol loop checked the limit only before
+  each symbol, so one long last match left the cursor past both the size and the slide point, and the next pass slid
+  bytes never delivered (a debug assertion; release output was right, which is why only a debug client found it). End
+  the stream where the stated size is reached before any slide.
+- **Walks over every entry keep paths as bytes** (NativeStuffIt's `PathWalker`: the open folders and where their paths
+  end in one reused buffer, names appended by `MacNames.appendMacRoman(_:to:)`); entries made whole (a `String` path
+  concatenated per folder, dates through `mktime`) cost 908 mallocs to verify 208 entries, now 2, −44% time.
+- **Agent tooling: perl's `s|…|…|` makes `\|` an alternation**, not a literal bar: twice an escaped `||` in the
+  pattern matched the empty string at the file's start and wrote the replacement there. Use `s{…}{…}` or Edit for any
+  pattern with `|`. And a build filter of `grep "^/.*error"` misses the driver's own failure line: a failed build then
+  looks clean and the tests run the previous binary (12 tests expected, 11 ran). Filter with `grep -E "error|warning:"`
+  and check the test count.
+
+## StuffIt 5, StuffIt X, encryption, and split files: where the reference tool is wrong (2026-12-12)
+
+NativeStuffIt (`NativeStuffIt/RESULTS.md`; `BytesCompression/RESULTS.md`, the StuffIt sections;
+`Writeups/StuffIt-Plan-2026-12-12.md`, its Progress).
+
+- **The reference tool fails where the format is simple, so test against the archives, not just the tool.** unar
+  1.10.8 fails every StuffIt 7 Mac `.sitx`: in a catalog's key 10 (a count of strings), each string starts at a whole
+  byte, and XADMaster doesn't flush the bit reader before each. It also rejects 12-character classic passwords that
+  StuffIt accepts. Both were found by reading the samples it refused, not by comparing with it.
+- **A second StuffIt X catalog** after the files (StuffIt 7's archive comment, referenced by a type-9 element) lists no
+  new objects: each catalog covers the objects since the previous one, and one with none is skipped. Finder info
+  `slnkrhap` marks a symbolic link whose target is its data fork.
+- **Classic encryption needs the archive file's resource fork** (the `MKey` resource): a wrapper (MacBinary, BinHex,
+  AppleSingle) carries it, a bare `.sit` loses it unless the file keeps `com.apple.ResourceFork` (a copy from a Mac disk).
+  Read it only when a classic archive has encrypted forks, so no other archive costs the system call.
+- **Long passwords**: XADMaster's PR #156 takes classic passwords 8 bytes at a time (XOR into the key, encrypt with the
+  initial schedule), but its loop runs one more zero block when the length is exactly 8, which rejects a real
+  "password" archive. `max(1, ⌈n/8⌉)` blocks accept every sample.
+- **`MacNames` decomposes** (`é` is `e` + U+0301), as Finder names want, so a table built from it for the reverse
+  direction (a password to Mac Roman) never maps accented letters: compose both sides (NFC) first.
+- **A differential reviewer beats a sample set for ciphers**: the review re-encrypted 798 forks of 37 unencrypted
+  samples with its own encryptor at three piece sizes and compared byte for byte, covering refills, carried bytes, and
+  padding that the 12 real encrypted samples never reach.
+- **Self-extractors**: Windows `.exe`s keep the archive in the PE overlay, at its start or after a 32-byte tag (StuffIt
+  6.5 and 7); Mac `.sea` data forks are byte-identical to `.sit`s.
+- **Names**: one choice per archive, as unar makes it: UTF-8 when every name is valid UTF-8 and one isn't ASCII, else
+  Mac Roman (Mac Roman text is valid UTF-8 only by rare accident). Manifests from `lsar -j` are made under `TZ=UTC`:
+  it prints local wall-clock times.
+- **Decoders that fail must stay failed** (Arsenic's latch): a call after an `.invalidValue` must not resume from the
+  broken state; a crafted stream and 20 calls after the failure is the test (breaking the latch failed it).
+- **Resuming without `.finish`** (Cyanide, Iron): a self-terminating stream's tail never has the lookahead an unchecked
+  fast path wants, so near the end, copy the models to a checkpoint, run checked trial steps, and on an overrun
+  restore and replay what succeeded. A stepping decoder must share its input position with its staging (a separate
+  copy never compacted it: an endless loop).
+- **Ranking MTF** (Iron): XADMaster's lookup reads past its list relying on a sentinel (bound the walk at 255: same
+  output); its decay reaches exactly 2048 back, so a 2048-entry history ring aliases the current slot (4096 needed).
+- **Testing macros and `~Copyable` generics**: `#expect` over an `inout` `~Copyable` generic decoder, or a property
+  read on one, crashed the compiler (MoveOnlyChecker) or failed with "`__checkPropertyAccess` requires Copyable": read
+  into locals first. `#expect(try await …)` inside closures doesn't compile either: hoist into `let`s.
+- **Split files have no checksum**: joined from the parts found beside the opened one (XADMaster's rule), they're
+  checked only by what they contain (an archive's own CRCs).
+- **A blanket "unsupported" in a corpus test hides bugs**: counting every `.unsupportedMethod` as an expected refusal
+  hid 13 StuffIt X files with only a resource fork, whose empty data fork got StuffIt X's stored method and no stream
+  and was refused as "unsupported method stored". List the methods without decoders and count anything else as a
+  failure. Likewise name what's really missing: a preprocessed stream is refused for its filter ("M68k
+  preprocessing"), not for a compression that decodes.
+- **Reverse-engineering with known plaintext** (method 6, which nothing else reads): the same files compressed and
+  stored in one archive set. The symbols after a short header were ordered by frequency and included PackBits headers
+  never in the plaintext, so encode the plaintext with PackBits and match the stated length (exact); then search prefix
+  codes whose lengths never decrease with rank. A block with all 256 values pins the long codes. A filter after
+  compression (Darkhorse's M68k) with no plaintext and one sample resisted the same approach: check such a stream's
+  structure (sizes, a resource map), refuse it by name, and keep the decoder that's right below it.
+- **Agent tooling, again**: perl's `s{…}{…}` fails when the replacement holds braces (and `s|…|` with `|` in the
+  pattern prepends text to the file; it happened five times). Use the Edit tool for code, or `/` delimiters with
+  escaped slashes, and check `head -1` of a script's output before copying it over the file.
+
+## Carry chains as clang writes them: P-256's product back in Swift (2026-12-12)
+
+Bytes/CRYPTO-OPTIMIZATION.md §3.8 has the numbers (CryptoTiming, M3 Ultra).
+
+- **Write carries as LLVM's overflow intrinsics through `Builtin`, and Swift matches clang's `__builtin_addcll`**:
+  clang lowers it to two `llvm.uadd.with.overflow` calls and the OR of their overflow bits, zero-extended. The same in
+  Swift (`Builtin.uadd_with_overflow_Int64` twice, `Builtin.or_Int1`, `Builtin.zextOrBitCast_Int1_Int64`, in a
+  `@_transparent` helper; `usub_with_overflow` for borrows) compiled P-256's Montgomery product to the C's exact
+  instruction mix (the squaring loop: 109 instructions, 35 `adcs`, no flag saves), and with the C's structure (each
+  reduction round's carry run on to the top word) ECDH took 4.3% fewer cycles than the C (139 K → 133 K) and 1.6%
+  fewer instructions. The earlier "C beats Swift by 12%" was the `UInt128` form of the carries, not Swift. No `Bool`
+  in the chain, so no branch where it's inlined.
+- **A C `static inline` function can stay out of line in the unspecialized path**: the generic protocol witnesses for
+  `*` and `squared` called a standalone copy of the C product with its loops rolled (compiled `optsize`); the Swift
+  product inlines into them.
+- **Instruction counts of variable-time rows move with random fixtures**: CryptoComparison's "P-256 verify digest"
+  read 557 K and 548 K for the same source in two processes. Judge variable-time operations with a fixed key
+  (CryptoTiming), not a row whose fixture is random per process.
+
+## RAR 1.5–4.x in BytesCompression: what the decoder work taught (2026-12-12)
+
+`BytesCompression/RESULTS.md` ("RAR 1.5–4.x") has the numbers; `Writeups/RAR4-Plan-2026-12-12.md` the plan.
+
+- **Legacy loops get the modern loop's shape: a run with every piece of state in locals.** RAR 2.0's loop ran its
+  whole top (write-out state, staging, borders) once per symbol, from `self`. Stepping until a border would act, then
+  a static `decode20Run` holding bits, position, the distance ring and the counts in locals and storing them back only
+  at its exits (2.9's `decodeFast` shape), took tmm030a1 from 33.8 G to 11.1 G instructions (7-Zip: 17.0 G). Old
+  formats aren't slow by nature; their loops are just written the old way. Helpers the run calls are static and take
+  values (`symbol`, `extra`), shared with the instance path rather than copied.
+- **Resumable decoders zero their staging slack at every reset.** Wide bit reads run past the staged input; after a
+  reset those bytes are the last stream's, so a cut or failed stream decodes differently depending on what came
+  before. Zero the slack at reset (64 bytes, a `memset`), and check the reader against the data's end before
+  committing anything read there (tables built from slack must not replace the real ones: unrar keeps the old
+  tables). Crafted streams for each case, confirmed with `unrar p`, are the tests.
+- **A per-table speed-up has a per-table cost: judge it by the block it serves.** Literal pairs (two literals per
+  lookup entry) cost a pass over the 2,048-entry main lookup at every table read; small files and short blocks never
+  earn it back (MITgcm: `CanonicalCode.build` 6.5%, `addPairs` 4.7% of the profile). Pairing only when the last block
+  ran ≥ 64 KiB, or for a file's first table when ≥ 64 KiB is left, cut MITgcm 14% and nothing rose (prec_asc lost 8%
+  in cycles with no pairs at all). The same rule moved RAR5's rows by 0–4.5%. Sweep the threshold briefly (2–3
+  values) and decide by cycles: 256 KiB saved instructions and cost cycles.
+- **`_stdlib_isOSVersionAtLeast` in a hot function's profile is typed throws' availability check**, guarding
+  `swift_willThrowTypedImpl` at each `throw` site. It runs only on throw paths; it costs the success path only through
+  code size and inlining (see "An out-of-line getter on a throw path…" above).
+- **Look the next symbol up before refilling, and judge it by cycles.** A Huffman loop written refill → peek →
+  table load → consume puts the refill's load, `rev`, shift, and OR on every symbol's chain. Ending each symbol with
+  the next lookup, then the refill, takes them off: RAR4 and RAR5's `decodeFast` 4–12% fewer cycles on every archive,
+  with up to 8% more instructions. It works only where every path does it: refilling at the top as well (matches
+  refilled twice) cost prec_asc 15% in cycles, and refilling before the lookup after matches left their chain as it
+  was (flat to +2%). After matches the lookup reads past `bitCount`, which is sound because an unchecked
+  `BitRegister` refill leaves all 64 bits the stream's and a symbol's consumption is bounded (assert the lookahead
+  against a fresh read in debug). Exit conditions that read `nextByte` see the reader refilled earlier: check that the
+  drivers stay equivalent (a differential against the old loop did here).
+- **Gates name verdicts as well as mnemonics.** `Tools/loops --require vector128,ldr,str` says "a vectorized loop
+  that copies by `q` registers" in one row; a forbid-only row (`blr`) checks every loop of a function. Each package's
+  `codegen-gates.tsv` (BytesCompression's decoders, Bytes' checksums, Base64 and crypto) runs with
+  `Tools/codegen-gates PKG`; gates require ops, not counts, so blocks in flight (AES-CBC's 8) are still read from the
+  mix by eye. Anchor patterns to the function holding the loop: a public wrapper with no loops fails the gate.
+
+## Parallel RAR verify: cycles, not instructions (2026-12-12)
+
+`NativeRar/RESULTS.md` has the numbers.
+
+- **Compare cycles per instruction between one thread and many; a gap is contention.** Parallel verify of howfar
+  (29,210 tiny streams, 24 workers) ran the same 331 G instructions as one thread but at 0.566 cycles per instruction
+  against 0.335. Instruction counts and wall time both looked fine (wall was already 20× ahead of unrar), so only
+  the ratio showed it.
+- **Copying a struct of references out of a shared class retains every reference in it, on every worker.**
+  `archive.volumes[v].file` and `withBytes` copied a `Volume` (a `MappedFile` and a path) once per read slice and once
+  per stream; with 24 workers on the same few objects, `swift_retain`/`swift_release` took 35% of every worker's
+  samples (none on one thread). `Tools/profile --top-functions` shows it; `sample`'s stacks grouped by caller name the
+  copy. Keep what hot paths read in arrays of trivial values beside the references (the mappings as
+  `UnsafeRawBufferPointer`s, valid while the class owns the files): parallel cycles fell 40%, wall 38%, to 0.341
+  cycles per instruction. `let catalog = archive.catalog` copies are the same hazard even where they measured nothing.
+- **Tiny work items cost a claim and a budget ticket each, and each is a lock and often a wake.** 33 K syscalls
+  (`ulock_wait`/`wake` in the ordered budget, `workq_kernreturn` for suspended tickets) against 252 on one thread.
+  Batching consecutive small streams per claim (about 1/16 of a worker's share, at most 256, one ticket sized by the
+  largest window) cut them 97%. Batching can make a test that relied on waiting stop waiting: keep an unbatched
+  option for it and add a test where batches wait.
+- **Fewer critical sections per call don't help a contended lock; fewer calls do.** Folding the budget's
+  release-then-wake into one lock (and skipping `wake` with no waiters) measured nothing on unbatched howfar: about
+  15 K `ulock_wait`s per verify before and after, cycles and wall unchanged, since each call still takes the contended
+  lock once. Declined: concurrency code in a shared primitive needs a measured win to justify its review.
+- **A worker that finds mid-task it needs more of an ordered budget must not wait for it** (2026-12-13,
+  `Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`). A RAR stream switching to PPMd mid-stream holds its share while
+  writers wait on its chunks; waiting for more deadlocks against later streams holding theirs. What holds: take the
+  extra only if it's free now (`AsyncOrderedByteBudget.tryAcquire`, never ahead of a waiting ticket), doubled each time
+  so a hostile stream replays a bounded number of times (exact raises were quadratic: 9× the stream's work after 16
+  steps); otherwise end the task cleanly (Disk parks its files with `DiskError.deferred`) and redo it in a second pass
+  with the full share. Two reviews found the plan's real hazards (a parked job under `keepLast`, chunks pinned by files
+  never re-queued, decoding and re-queueing run in sequence), none of which the first draft's tests would have hit.
+
+## Privacy permissions that survive updates and local builds (2026-12-13)
+
+Unwrap from Homebrew asked for Downloads again after updates, though every release had the same Developer ID
+signature, notarized and stapled (`Unwrap/mise.toml`, `team_requirement`).
+
+- **TCC keeps a grant against the designated requirement of the build it was granted to**, and the default one names
+  the certificate's kind: releases get Developer ID's (team-wide, so one release honors another's grants), local
+  builds a specific "Apple Development: NAME (ID)" certificate. A local Release build with the release's bundle
+  identifier and the brew-installed app then invalidate each other's grants: tccd logs `Failed to match existing code
+  requirement for subject com.jonshier.Unwrap and service kTCCServiceSystemPolicyDownloadsFolder`, followed by both
+  requirements, and asks again. Find it with `/usr/bin/log show --predicate 'process == "tccd" AND eventMessage
+  CONTAINS "Failed to match existing code requirement"'` (the user's TCC.db needs Full Disk Access to read).
+- **The fix is an explicit designated requirement every build shares**: `codesign --requirements '=designated =>
+  anchor apple generic and identifier "ID" and certificate leaf[subject.OU] = "TEAM"'` through
+  `OTHER_CODE_SIGN_FLAGS` (Developer ID and Apple Development leaves both carry the team in OU). **Xcode's Developer
+  ID export drops it**: `-exportArchive` re-signs with the default requirement (1.2.1's export), and with a
+  cloud-managed Developer ID certificate there's no local key to re-sign with. That's enough: the default Developer
+  ID requirement is the same in every release, and a release satisfies the team requirement, so once a local build
+  holds the grant (it asks once more), releases match it too. Check a release with `codesign --verify -R
+  '=REQUIREMENT'`, not by comparing `codesign -d -r-` text.
+- **Sign-on-copy re-signs embedded code with the embedding target's `OTHER_CODE_SIGN_FLAGS`**: the embedded tool
+  got the app's requirement, naming the app's identifier, and failed `codesign --verify --strict --deep` ("nested code
+  is modified or invalid"; the tool alone: "does not satisfy its designated Requirement"). Turn sign-on-copy off for a
+  tool its own target already signed. The app's flags also sign Xcode's debug and preview dylibs in Debug
+  (identifiers `NAME.debug`, `__preview`), so the requirement goes on the app's Release configuration only.
+- **The Gatekeeper prompt after each `brew upgrade` is the quarantine, not the signature**: Homebrew quarantines every
+  cask download (`01c1;…;Homebrew Cask;…` on Dash, Slack, Tower too), and a quarantined app's first launch asks once
+  even when it's notarized (syspolicyd: `Prompt shown`, then `Marked application as user approved`). Apps that update
+  themselves don't show it again; one installed by `brew upgrade` asks at its first launch after each update.

@@ -135,7 +135,7 @@ extension MacEncodedFile {
     /// the input).
     func names(_ options: MacEncodingOptions) -> [String] {
         if options.archiveUtility, case .uuencode = layout, files.count == 1 {
-            return [Names.fallback(archiveName: path.lastComponent?.string ?? "")]
+            return [MacNames.fallback(archiveName: path.lastComponent?.string ?? "")]
         }
         return files.map(\.name)
     }

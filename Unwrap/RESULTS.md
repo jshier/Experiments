@@ -19,6 +19,148 @@ SDK tree of 6,649 items, 91 MB, in six formats), `sdk-compressed` (the same tree
 codec; new set), `archive-coverage`, `nativezip-formats`, `native7z-formats`, `mac-encodings`, and with `--xcode` the
 Xcode archives in `~/Scratch`.
 
+## 2026-12-13: 1.2.0 against 1.1.2
+
+M3 Ultra (24P+8E), macOS 27.2.1 (26B131), load average 3–12 throughout (`mediaanalysisd`, `fseventsd`, Spotlight's
+updaters busy; the load at each section's start is in the raw files): wall times good to ~5–10% on the small rows, use
+instructions and CPU time there. Old: the notarized 1.1.2 (5) (`Unwrap.app` and `unwrap-cli-1.1.2.zip`, whose `unwrap`
+is byte-identical to the app's helper). New: `mise run build --release` of today's tree (its Info.plist still says
+1.1.2 (5): the version is bumped by `mise run archive`). Drivers and raw output in `~/Scratch/unwrap-1.2.noindex/`:
+`compare.sh` (`cli-results.txt`, `cli-results-2.txt`), `app-bench.sh` and `app-recheck.sh` (`app-*.tsv`,
+`recheck-*.tsv`, `app-load.txt`, `app-summary.pl` → `app-summary.tsv`), `au.sh` (`au.tsv`), `same-tool.sh`
+(`same-tool/`).
+
+**One tool.** The Xcode target `UnwrapTool` compiles only its synchronized folder `UnwrapTool/` (`project.xcproj`'s
+`files[]`: `UnwrapTool` → target membership `UnwrapTool`; the folder holds `UnwrapMain.swift` and the entitlements) and
+links only NativeArchives' `UnwrapCommand` product; NativeArchives' `unwrap` target has `UnwrapMain.swift` and depends
+only on `UnwrapCommand`. The two mains are the same five lines (comments differ). The built binaries (the app's helper
+and `swift build -c release --product unwrap`) gave identical `--help`, `-h`, usage errors and exit statuses, and for 8
+archives (a zip, a 7z, a RAR 2.9 (LIAM2Suite), `aes.7z` and `bsdtar-aes256.zip` with and without `--password`, an
+`.lz`, an encrypted classic StuffIt, a missing file) × list, test, extract with `-d`, and expand beside: identical
+stdout, stderr, exit status, and trees (every path's type, size, mode, SHA-256): `same-tool.sh`, 0 differences. There
+is no `--version` option in either (or in 1.1.2): exit 64, "Missing expected argument". `mise run notarize` zips the
+notarized app's own `Contents/Helpers/unwrap` (`cli_package`), and `publish` checks the zip holds exactly that binary
+(`cmp`): no separate build.
+
+**`unwrap`, 1.1.2 against new** (`Tools/compare-runs`, interleaved, each command on a clone in a new `mktemp -d`
+folder, `exec`ed: the instruction and memory columns are the tool's). Fastest of 5 (Xcode 2); the rows marked again
+were re-run with 10 rounds after the first run flagged them:
+
+| Archive | 1.1.2 s | new s | 1.1.2 instructions | new | Peak memory 1.1.2 → new |
+|---|---:|---:|---:|---:|---|
+| SDK zip (`ditto`) | 0.18 | 0.20; again 0.18 / 0.18 | 6.36 G; again 6.11 G | 6.57 G; 6.21 G | 54.3 → 54.3 MiB |
+| SDK zip (`zip -ry`) | 0.20 | 0.18 | 6.34 G | 6.32 G | 53.7 → 54.3 MiB |
+| SDK 7z | 0.27 | 0.28 | 8.10 G | 8.22 G | 88.4 → 91.9 MiB |
+| SDK aar | 0.17 | 0.20; again 0.16 / 0.17 | 6.22 G; again 6.05 G | 6.40 G; 6.23 G | 137.9 → 138.6 MiB |
+| SDK cpgz | 0.16 | 0.17; again 0.16 / 0.17 | 6.25 G; again 5.93 G | 6.45 G; 6.07 G | 74.3 → 74.1 MiB |
+| SDK tar | 0.17 | 0.16 | 5.79 G | 5.83 G | 74.0 → 73.1 MiB |
+| SDK tar.gz | 0.20 | 0.18 | 6.58 G | 6.26 G | 75.7 → 76.6 MiB |
+| SDK tar.bz2 | 0.20 | 0.18 | 9.73 G | 9.75 G | 292.5 → 292.8 MiB |
+| SDK tar.xz | 0.22 | 0.23 | 8.30 G | 8.31 G | 179.5 → 178.7 MiB |
+| SDK tar.lzma | 0.26 | 0.26 | 8.28 G | 8.40 G | 55.5 → 53.7 MiB |
+| SDK tar.zst | 0.18 | 0.17 | 6.43 G | 6.38 G | 84.1 → 83.6 MiB |
+| SDK tar.lz4 | 0.18 | 0.17 | 6.29 G | 6.09 G | 92.2 → 91.4 MiB |
+| SDK tar.lzfse | 0.18 | 0.17 | 6.68 G | 6.35 G | 76.9 → 76.3 MiB |
+| SDK tar.Z | 0.23 | 0.22 | 7.67 G | 7.63 G | 61.5 → 61.3 MiB |
+| big.7z | 1.38 | 1.30 | 112 G | 112 G | 804.4 → 804.5 MiB |
+| VTK RAR5 solid | 1.02 | 1.01 | 9.85 G | 10.2 G (+3.6%) | 68.4 → 68.5 MiB |
+| sg2 RAR5, 7 volumes | 1.21; again 1.20 | 1.25; again 1.26 (+5%) | 44.8 G; again 44.9 G | 47.2 G; 47.2 G (+5.1%) | 81.6 → 83.0 MiB |
+| Xcode 27.3 RC `.xip` | 11.34 | 11.56 | 1,380 G | 1,380 G | 1,355 → 1,358 MiB |
+| Xcode 27.3 RC `.aea` | 8.59 | 8.60 | 1,010 G | 1,010 G | 1,456 → 1,462 MiB |
+
+The SDK rows' times are at `compare-runs`' 10 ms resolution: the flagged ones (zip, aar, cpgz) came out 0–0.01 s apart
+with 10 rounds, instructions +1.6–3%. **sg2** is the only row past 5% twice: +5.1% instructions and +0.05 s wall, for
+5% less CPU time (5.20 → 4.94 s) and 5% fewer cycles (18.3 → 17.4 G). Verifying alone (`unwrap -t`, 5 rounds,
+`sg2-split.txt`): 35.9 → 38.2 G instructions (+6.4%), 13.1 → 12.1 G cycles (−7.6%), 0.16 s both. That's the RAR5
+decoder's lookahead order (BytesCompression/RESULTS.md, "The next symbol looked up before the refill (variant D)": sg2
+36.0 → 38.4 G instructions, −7.5% cycles), a trade made on purpose; the extraction's remaining +0.05 s wall wasn't
+broken down (decoding is faster; Disk's writer and planner changed too) and is within this load's noise for a 1.2 s row.
+The app's sg2 row shows no change (1.190 → 1.191 s).
+
+**The app, 1.1.2 against new** (`mise run bench`, one round per pass, passes old new new old old new, load 3–9; each
+app given only what it reads: 1.1.2 the default list without `.br`/`.lz`, new the whole list plus RAR 4, StuffIt and
+the XAR; both Xcode's RC `.xip` and `.aea`). All 342 rows expanded. Fastest of three, app's logged seconds
+(`app-summary.tsv` has every row):
+
+| Archive | 1.1.2 | new | Change |
+|---|---:|---:|---:|
+| SDK zip (`ditto` / `zip -ry`) | 0.168 / 0.165 | 0.172 / 0.171 | +2–4% |
+| SDK 7z | 0.253 | 0.259 | +2% |
+| SDK aar | 0.154 | 0.167; recheck 0.158 / 0.158 | +8%; 0 |
+| SDK cpgz | 0.151 | 0.154; recheck 0.162 / 0.169 | +2%; +4% |
+| SDK tar | 0.160 | 0.168; recheck 0.162 / 0.166 | +5%; +2% |
+| SDK tar.gz | 0.153 | 0.170; recheck 0.159 / 0.161 | +11%; +1% |
+| SDK tar.bz2 | 0.171 | 0.191; recheck 0.166 / 0.163 | +12%; −2% |
+| SDK tar.xz / tar.lzma / tar.zst | 0.215 / 0.256 / 0.174 | 0.213 / 0.253 / 0.178 | −1% / −1% / +2% |
+| SDK tar.lz4 | 0.167 | 0.179; recheck 0.168 / 0.158 | +7%; −6% |
+| SDK tar.lzfse / tar.Z | 0.149 / 0.220 | 0.151 / 0.204 | +1% / −7% |
+| archive-coverage `tree-lz4-64k.aar` | 0.064 | 0.068; recheck 0.070 / 0.061 | +6%; −13% |
+| big.7z | 0.783 | 0.773 | −1% |
+| ppmd.7z | 0.281 | 0.231 | −18% |
+| VTK RAR5 / sg2 RAR5 | 1.042 / 1.190 | 1.003 / 1.191 | −4% / 0 |
+| Xcode RC `.xip` / `.aea` | 9.761 / 8.097 | 9.844 / 8.112 | +1% / 0 |
+
+The first passes flagged seven SDK-sized rows (+6–12%, 10–20 ms); `app-recheck.sh` ran those nine archives again,
+alternating (stopped after two passes each when the time box ran out): every one came back within ±4%, or faster.
+Rows under 10 ms move by a millisecond either way. No app regression.
+
+New in 1.2, the app's fastest of three: SDK tar.br 0.168, tar.lz 0.259 (16 MiB members 0.205), XAR 0.178; RAR 4
+howfar 1.189 (29,210 items, 945 MB), MITgcm 0.153, S3 (PPMd) 0.188, code4bench 2.949 (6.86 GB); StuffIt
+BirdFluWAVE.sitx 0.313, iGlasses.sitx 0.087, OrgPlus1.0.sit 0.011, YellowView_2.1.2.sit 0.013.
+
+**The README's tables, new `unwrap` against each format's usual tool** (same runs; RAR 1.5–4.x 3 rounds; the new
+formats' rows are new):
+
+| Archive | Written | `unwrap` s | Others s |
+|---|---:|---:|---|
+| SDK zip (`zip -ry`, 19.4 MB) | 91 MB | 0.18 | `ditto -x -k` 1.20, `unzip` 1.07 |
+| … 7z | | 0.28 | `7zz x -snld20` 0.72 |
+| … aar | | 0.20 | `aa extract` 1.15 (14.5 s CPU) |
+| … tar.gz / tar.bz2 / tar.xz | | 0.18 / 0.18 / 0.23 | `bsdtar -xf` 1.55 / 2.45 / 1.84 |
+| … tar.zst | | 0.17 | `zstd -dc \| bsdtar -xf -` 1.56 |
+| … tar.br (9.8 MB) | | 0.17 | `brotli -dc \| bsdtar -xf -` 1.56 |
+| … tar.lz (8.9 MB, one member) | | 0.27 | `xz --format=lzip -dc \| bsdtar -xf -` 1.54 (no `lzip` installed) |
+| … tar.lz (9.1 MB, 16 MiB members) | | 0.21 | the same, 1.53 |
+| … XAR (17.9 MB, `xar -cf`, gzip) | | 0.22 | `xar -xf` 1.30 |
+| big.7z (54 MB) | 4.8 GB | 1.30 | `7zz` 1.61 |
+| VTK RAR5 solid (189 MB) | 1.78 GB | 1.01 | `unrar x` 1.19, `unar` 3.67 |
+| sg2 RAR5, 7 volumes (640 MB) | 2.66 GB | 1.25 | `unrar x` 7.54, `unar` 11.73 |
+| howfar, RAR 2.9 (266 MB, 29,210 items) | 945 MB | 1.21 | `unrar x` 5.88, `7zz x` 5.20, `unar` 8.63 |
+| MITgcm, RAR 2.9 (99 MB, 3,720 items) | 298 MB | 0.14 | `unrar x` 1.40, `7zz x` 1.15, `unar` 2.05 |
+| S3, RAR 2.9 PPMd (101 MB, 3,922 items) | 156 MB | 0.19 | `unrar x` 2.20, `7zz x` 1.78, `unar` 2.54 |
+| code4bench, RAR 2.9 (636 MB, 13 items) | 6.86 GB | 3.01 | `unrar x` 7.79, `7zz x` 7.59, `unar` 12.25 |
+| BirdFluWAVE.sitx (6.8 MB, 20 items) | 10.8 MB | 0.32 | `unar` 1.00 |
+| iGlasses.sitx (861 KB, 56 items) | 2.6 MB | 0.09 | `unar` 0.13 |
+| OrgPlus1.0.sit, classic (491 KB, 19 items) | 1.5 MB | 0.01 | `unar` 0.02 |
+| YellowView_2.1.2.sit, StuffIt 5 (543 KB, 12 items) | 1.3 MB | 0.02 | `unar` 0.06 |
+| Xcode 27.3 RC `.xip` | 9.57 GB | 11.56 | `xip --expand` 50.31 |
+| Xcode 27.3 RC `.aea` | 10.43 GB | 8.60 | |
+
+`7zz x` for the RAR 1.5–4.x rows is `TestData/rar-references/7zz` (the same 7-Zip 26.06 with its RAR codecs); Homebrew's
+`7zz` refuses them ("Unsupported Method", exit 2). The plain XAR was made for this from the SDK tree (`xar -cf`, xar's
+default gzip; `~/Scratch/unwrap-1.2.noindex/data/sdk.xar`): TestData has no XAR set. Versions: 7-Zip 26.06, UnRAR 7.30
+beta 2, unar 1.10.7, bsdtar 3.5.3 (libarchive 3.7.4, liblzma 5.4.3), xz 5.8.5, zstd 1.6.0, brotli 1.2.1, xar 1.8dev,
+and macOS 27.2.1's `ditto`, `unzip`, `aa`, `xip`; no `lzip`.
+
+**Archive Utility on the RC archives** against the 1.2 app (`au.sh`: `open -W` around each, own clone, interleaved,
+order alternating by round, the app's settings pinned to their defaults; load average 7 at the start, 15 at the end).
+All 12 runs expanded. Raw rows: `~/Scratch/unwrap-1.2.noindex/archive-utility.tsv`. Archive Utility reveals its result
+in Finder, which wrote a `.DS_Store` into each run's folder after `au.sh` removed the tree; `au.sh`'s `rm -r` then
+failed on the folder, which held only that `.DS_Store`.
+
+| Archive | Archive Utility s | Unwrap `open -W` s | Unwrap's log s | Ratio (wall) |
+|---|---:|---:|---:|---:|
+| `.xip` | 53.76–53.98 | 11.49–11.63 | 9.84 | 4.7× |
+| `.aea` | 72.16–73.05 | 9.42–9.82 | 8.11 | 7.7× |
+
+The log times are from the app passes above, where 1.1.2 logged 9.76 s and 8.10 s. Wall times are lower than on
+2026-12-11 (the README's 12.9 s and 12.0 s) for both versions: the CLI rows above show 1.1.2 and 1.2 equal (`.aea`
+8.59 against 8.60 s), so the change is the machine's state, not the code.
+
+**sg2 again** (2026-12-13, load 6.5–10, 12 rounds, `Tools/compare-runs` interleaved): 1.1.2 1.23 s fastest, 5.20 s
+CPU, 44.9 G instructions, 18.3 G cycles; 1.2 1.25 s, 4.93 s, 47.2 G, 17.3 G. Within 2% on wall time; fewer cycles.
+Not a regression.
+
 ## 2026-12-11, final: the tool against the app, priority, and the Xcode 27.3 RC
 
 M3 Ultra (24P+8E), macOS 27.2.1, load average 7–15 (Spotlight's `corespotlightd` busy throughout): times good to
@@ -29,8 +171,10 @@ M3 Ultra (24P+8E), macOS 27.2.1, load average 7–15 (Spotlight's `corespotlight
 
 1. **Priority.** BytesAsync's `withPriority(.userInitiated)` ran the work in a task group's child with
    `addTask(priority:)`, and a child task runs at its parent's priority: the tool's main task is `.medium`, so its
-   decoders and writers ran at default QoS (thread priority 31, the app's 37; `sample` named their queues). The app's
-   caller was already user-initiated. `withPriority` now escalates the calling task (SE-0462), and the tools start their
+   decoders and writers ran at default QoS (`sample` named their queues). The app's caller was already
+   user-initiated. The scheduling priority barely differs: an app's user-initiated threads sit at 37, but a tool started
+   from an iTerm2 shell has 31 for every class above utility, and 20 as a launchd job (`ps -M`, 2026-12-12; LESSONS.md,
+   "A child task can't be raised"). `withPriority` now escalates the calling task (SE-0462), and the tools start their
    work in `Task(priority: .userInitiated)`. Worth ~0.3 s on the `.aea` (10.9–11.0 s).
 2. **The comparison.** The app read the saved Settings: "don't add the quarantine" was on, which skips the
    quarantine on 167,552 items; the tool copies it by default. With every setting at its default (`mise run bench` now

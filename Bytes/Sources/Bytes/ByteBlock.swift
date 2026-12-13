@@ -1,4 +1,4 @@
-#if NEONShuffle
+#if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
 // Public: inlinable code calls the header's `static inline` movemask.
 public import CBytesNEON
 #endif
@@ -74,10 +74,24 @@ public struct ByteBlock: Sendable {
     }
 
     /// Four sets of 16 matches as one 64-bit mask: lane i of `first` in bit i, of `second` in bit 16 + i, and so on.
+    // On NEON, each lane (all ones or all zeros, `fullLanes`) ANDed with its bit within a byte and summed by three rounds
+    // of pairwise adds (`addp`): 9 vector instructions for 64 lanes, against four `ByteMatches.bitmask`s' dozen scalar
+    // ones each. Measured against cursed-http's packing (an `ld4` de-interleaving load, then three shift-right-inserts
+    // and a narrowing shift: 5 instructions; HTTPBytes/RESULTS.md, 2026-11-23): on HTTP/1 heads, where a block's mask is
+    // on the walk's critical path, the `ld4` (2 cycles of load throughput for 64 bytes against 1.33 for four plain
+    // loads, and longer latency) cost 4–14% more cycles than this despite 5% fewer instructions.
     @inlinable @inline(__always)
     public static func gather(_ first: ByteMatches, _ second: ByteMatches, _ third: ByteMatches, _ fourth: ByteMatches) -> UInt64 {
-        #if NEONShuffle
-        bytes_movemask64(first.fullLanes, second.fullLanes, third.fullLanes, fourth.fullLanes)
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        let bits: Byte16 = 0x01_02_04_08_10_20_40_80_01_02_04_08_10_20_40_80
+        // Opaque (no instruction): with the constant in sight, LLVM turned each `fullLanes & weights` into per-lane shifts
+        // built a lane at a time (39 instructions in `mask` became 173).
+        let weights = bytes_opaque(bits.vector)
+        let a = first.fullLanes & weights, b = second.fullLanes & weights
+        let c = third.fullLanes & weights, d = fourth.fullLanes & weights
+        var sum = bytes_addp(bytes_addp(a, b), bytes_addp(c, d))
+        sum = bytes_addp(sum, sum)
+        return bitCast(sum, to: SIMD2<UInt64>.self)[0]
         #else
         UInt64(first.bitmask) | UInt64(second.bitmask) &<< 16 | UInt64(third.bitmask) &<< 32 | UInt64(fourth.bitmask) &<< 48
         #endif

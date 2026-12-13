@@ -1,9 +1,7 @@
 #if NEONShuffle
-// Public: inlinable shuffles call the header's `static inline` functions.
-public import CBytesNEON
 
-/// Packing and unpacking runs of 3-, 5-, 6-, and 7-byte groups with NEON table lookups (`tbl`, through the
-/// CBytesNEON C module, enabled by the `NEONShuffle` package trait).
+/// Packing and unpacking runs of 3-, 5-, 6-, and 7-byte groups with NEON table lookups (`tbl`, through
+/// `ByteLanes.lookup(in:)` and the CBytesNEON C module, enabled by the `NEONShuffle` package trait).
 ///
 /// Values travel in lanes: 32-bit lanes for 3-byte groups (16 values per step) and 64-bit lanes for 5 to 7
 /// bytes (8 per step), so one step is always 64 bytes of lanes, exactly one 4-register `tbl` table. Packing
@@ -113,7 +111,7 @@ enum Shuffle {
 
     @inlinable @inline(__always)
     static func table(_ lanes: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>), _ index: SIMD16<UInt8>) -> SIMD16<UInt8> {
-        bytes_table4(lanes.0, lanes.1, lanes.2, lanes.3, index)
+        ByteLanes(index).lookup(in: lanes)
     }
 
     // MARK: Packing (writing)

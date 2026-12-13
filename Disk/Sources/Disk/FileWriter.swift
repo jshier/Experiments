@@ -53,6 +53,7 @@ struct WriterCore: ~Copyable {
     private var tableStorage: RawStorage?
     private var stagingStorage: RawStorage?
     private var chunkStorage: RawStorage?
+    private var forkStorage: RawStorage?
     private let stagingCapacity: Int
     private var encodersStorage: ChunkEncoders?
     private var unpacker: ForkUnpacker?
@@ -100,6 +101,22 @@ struct WriterCore: ~Copyable {
             return storage
         }
     }
+
+    /// A resource fork the source writes (``FileOutput/writeResourceFork(_:)``), up to the staging capacity, gathered
+    /// for one `fsetxattr` when the file is finished; a larger one's next bytes, set when the buffer fills
+    /// (``forkCapacity``). Apart from `staging`, which the data may be using.
+    var fork: RawStorage {
+        mutating get {
+            if let forkStorage { return forkStorage }
+            let storage = RawStorage(byteCount: forkCapacity)
+            forkStorage = storage
+            return storage
+        }
+    }
+
+    /// The fork buffer's size: the staging capacity, and at least exFAT's and FAT's smallest first fork write (a large
+    /// fork's first `fsetxattr` is a full buffer).
+    var forkCapacity: Int { max(stagingCapacity, Destination.smallestResourceFork) }
 
     /// A streamed file's partial chunk; a piece's chunk that starts in earlier pieces.
     var chunk: RawStorage {
@@ -351,6 +368,24 @@ struct WriterCore: ~Copyable {
         let created = destination.createdMode(destination.creationMode(final))
         var attributes = destination.attributes(metadata, mode: final, created: created, compressed: compressed)
         try destination.finish(descriptor, attributes: &attributes, path: pathRef)
+    }
+
+    /// Sets `count` bytes of the resource fork a source wrote (``FileOutput/writeResourceFork(_:)``) at `position`, of a
+    /// fork of `size` bytes. A volume that can't hold it (``Destination/refusesResourceFork(_:size:)``) counts the file
+    /// in ``VolumeShortfalls/filesWithoutResourceForks`` (what was set of it removed) and returns `false`; any other
+    /// error throws.
+    func setResourceFork(_ descriptor: Int32, _ bytes: UnsafeRawPointer, count: Int, position: Int, size: Int) throws(DiskError) -> Bool {
+        // Unsafe: the caller's bytes to `fsetxattr`. Safe: the caller's `count` readable bytes, valid for this call.
+        if unsafe Sys.fsetxattr(descriptor, Decmpfs.resourceFork, bytes, count, position) == 0 { return true }
+        let code = errno
+        guard Destination.refusesResourceFork(code, size: size) else { throw .system("setxattr fork", path: pathRef, code: code) }
+        // An appended fork refused past its start: what was set of it is removed, so the file is kept without any.
+        // Unsafe: a C string to `fremovexattr`. Safe: a string constant's, valid for the call.
+        if position > 0, unsafe Sys.fremovexattr(descriptor, Decmpfs.resourceFork) != 0 {
+            throw .system("removexattr fork", path: pathRef, code: errno)
+        }
+        destination.resourceForkRefused()
+        return false
     }
 
     func setAttribute(_ descriptor: Int32, _ name: String, _ bytes: UnsafeRawPointer, count: Int, position: Int) throws(DiskError) {

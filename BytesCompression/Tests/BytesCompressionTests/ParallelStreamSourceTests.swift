@@ -50,6 +50,7 @@ import Testing
         let text = Self.text
         let half = text.count / 2
         var fixtures: [Fixture] = []
+        var start = 0
         for (name, check) in [("none", LZMA_CHECK_NONE), ("CRC-32", LZMA_CHECK_CRC32), ("CRC-64", LZMA_CHECK_CRC64), ("SHA-256", LZMA_CHECK_SHA256)] {
             fixtures.append(Fixture(name: "xz \(name)", stream: xzCompressBlocks(text, preset: 1, blockSize: 100_000, check: check), format: .xz(), expected: text))
         }
@@ -58,10 +59,19 @@ import Testing
             + xzCompressBlocks(Array(text[half...]), preset: 2, blockSize: 130_000, check: LZMA_CHECK_CRC64) + [UInt8](repeating: 0, count: 8)
         fixtures.append(Fixture(name: "xz streams", stream: streams, format: .xz(), expected: text))
 
+        // lzip members of several sizes (one empty), as `plzip` makes them, and at different presets.
+        var members: [UInt8] = []
+        start = 0
+        for (index, size) in [100_000, 250_000, 0, 50_000, text.count - 400_000].enumerated() {
+            members += Lzip.member(Array(text[start..<(start + size)]), preset: index % 2 == 0 ? 1 : 2)
+            start += size
+        }
+        fixtures.append(Fixture(name: "lzip members", stream: members, format: .lzip, expected: text))
+
         // Frames of several sizes (one empty), skippable frames between them, and a frame too large for a slot
         // (decoded in order by the emitter).
         var frames: [UInt8] = []
-        var start = 0
+        start = 0
         for (index, size) in [60_000, 90_000, 0, 50_000, 300_000].enumerated() {
             frames += (try? compressed(Array(text[start..<(start + size)]), .zstd(level: index % 2 == 0 ? 3 : 1))) ?? []
             if index == 1 { frames += skippable(100) }
@@ -164,6 +174,12 @@ import Testing
                 return true
             }
             return (XZBlockIndex.locate(fileSize: stream.count, read: read) ?? []).map(\.offset)
+        case .lzip:
+            let read: (Int, Int, inout [UInt8]) -> Bool = { offset, count, buffer in
+                buffer = Array(stream[offset..<(offset + count)])
+                return true
+            }
+            return (LzipMemberIndex.locate(fileSize: stream.count, maximumMembers: .max, read: read) ?? []).map(\.offset)
         case .zstd:
             let read: (Int, Int, inout [UInt8]) -> Bool = { offset, count, buffer in
                 guard offset + count <= stream.count else { return false }
@@ -818,6 +834,106 @@ import Testing
             var damaged = fixture.stream
             damaged[at] ^= 0x10
             await ParallelStreamSourceTests.agree(damaged, fixture.format, whole: fixture.expected, "\(fixture.name) damaged at \(at)")
+        }
+    }
+}
+
+// MARK: lzip
+
+extension ParallelStreamSourceTests {
+    static func lzipMembers(_ sizes: [Int]) -> (stream: [UInt8], members: [[UInt8]], expected: [UInt8]) {
+        var start = 0
+        var members: [[UInt8]] = []
+        for size in sizes {
+            members.append(Lzip.member(Array(text[start..<(start + size)]), preset: 1))
+            start += size
+        }
+        return (members.flatMap(\.self), members, Array(text[..<start]))
+    }
+
+    /// Members are decoded apart only when the walk from the end reaches the start: several members of version 1,
+    /// nothing after the last. One member, trailing bytes (even `LZIP`), a version 0 member, and small members (64 KiB on
+    /// average, without `smallUnits`) decode in order.
+    @Test func lzipChooses() {
+        func make(_ stream: [UInt8]) -> any StreamingBlockSource<TestFailure> {
+            ParallelStreamSource.make(stage: Self.stage(stream), format: .lzip, file: 0..<stream.count, blockSize: 65_536, decoders: 4, extraBuffers: 2)
+        }
+        let (stream, members, _) = Self.lzipMembers([300_000, 200_000, 400_000])
+        #expect(make(stream) is ParallelStreamSource<MemoryStage>)
+        #expect(make(members[0]) is StreamBlockSource<MemoryStage>)
+        for trailing in [[0x55, 0x66, 0x77, 0x88], Array("LZIP".utf8), [UInt8](repeating: 0, count: 20)] {
+            #expect(make(stream + trailing) is StreamBlockSource<MemoryStage>, "\(trailing.prefix(4))")
+        }
+        let old = members[0] + Lzip.member(Array(Self.text[..<100_000]), version: 0) + members[2]
+        #expect(make(old) is StreamBlockSource<MemoryStage>)
+        #expect(make(Self.lzipMembers([30_000, 20_000, 40_000]).stream) is StreamBlockSource<MemoryStage>)
+    }
+
+    /// Trailers forged to walk a different way than decoding in order (review 2026-12-12): a member size spanning two
+    /// members, one landing on `LZIP` planted in a member's data, one too small, one past the file's start, a data size
+    /// changed. Parallel and in order agree: both fail, or the walk refuses and the stream decodes in order.
+    @Test func lzipForgedTrailers() async throws {
+        let (stream, members, expected) = Self.lzipMembers([150_000, 100_000, 120_000])
+        let sizes = members.map(\.count)
+        func forged(member index: Int, _ change: (inout [UInt8], Int) -> Void) -> [UInt8] {
+            var copy = stream
+            let trailerEnd = sizes[...index].reduce(0, +)
+            change(&copy, trailerEnd - 20)
+            return copy
+        }
+        func setMemberSize(_ bytes: inout [UInt8], _ trailer: Int, _ size: Int) {
+            for byte in 0..<8 { bytes[trailer + 12 + byte] = UInt8(truncatingIfNeeded: size >> (8 * byte)) }
+        }
+        // The last member's size spanning the second member too: lands on the second's header.
+        let spanning = forged(member: 2) { bytes, trailer in setMemberSize(&bytes, trailer, sizes[1] + sizes[2]) }
+        #expect(Self.parallel(spanning, .lzip) != nil)
+        await Self.agree(spanning, .lzip, whole: expected, "spanning")
+        // The same with the last trailer's CRC and data size the second member's too: the spanning member's first data
+        // checks out, and only its LZMA ending before the trailer gives it away (decoding in order fails at the last
+        // member's CRC).
+        let copied = forged(member: 2) { bytes, trailer in
+            let second = sizes[0] + sizes[1] - 20
+            bytes.replaceSubrange(trailer..<(trailer + 12), with: stream[second..<(second + 12)])
+            setMemberSize(&bytes, trailer, sizes[1] + sizes[2])
+        }
+        await Self.agree(copied, .lzip, whole: expected, "spanning, the second's CRC and size")
+        // `LZIP`, version 1, a valid dictionary planted in the second member's data, and the last member's size landing
+        // there.
+        var planted = stream
+        let plantAt = sizes[0] + sizes[1] / 2
+        planted.replaceSubrange(plantAt..<(plantAt + 6), with: Array("LZIP".utf8) + [1, 0x14])
+        setMemberSize(&planted, stream.count - 20, stream.count - plantAt)
+        await Self.agree(planted, .lzip, whole: expected, "planted")
+        for (name, size) in [("too small", 35), ("past the start", stream.count + 1), ("short by one", sizes[2] - 1), ("long by one", sizes[2] + 1)] {
+            await Self.agree(forged(member: 2) { bytes, trailer in setMemberSize(&bytes, trailer, size) }, .lzip, whole: expected, name)
+        }
+        // Trailing bytes forged as a trailer whose member size spans the last member and them (20 bytes, and 40 with
+        // zeros first): the walk lands on the last member's header, which then doesn't decode on its own; in order, they
+        // are trailing bytes, ignored. Parallel decodes the rest in order from that member: the same, whole (review
+        // 2026-12-12, which found it failing).
+        for zeros in [0, 20] {
+            var trailer: [UInt8] = [0x55, 0x66, 0x77, 0x88]
+            for (value, count) in [(120_000, 8), (sizes[2] + zeros + 20, 8)] {
+                trailer += (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
+            }
+            let trailing = stream + [UInt8](repeating: 0, count: zeros) + trailer
+            let source = ParallelStreamSource.parallel(
+                stage: Self.stage(trailing), format: .lzip, file: 0..<trailing.count, blockSize: 65_536, decoders: 4, extraBuffers: 2
+            )
+            let parallel = try #require(source, "trailing \(zeros)")
+            let result = await Self.drained(parallel)
+            #expect(result.failure == nil && result.bytes == expected, "trailing \(zeros): \(String(describing: result.failure))")
+            #expect(parallel.unitsDecodedInOrder.load(ordering: .relaxed) == 1)
+            await Self.agree(trailing, .lzip, whole: expected, "trailing forged trailer \(zeros)")
+        }
+        // A data size one more, and one less (the slot then too large, or too small, for the member).
+        for delta in [1, -1] {
+            let changed = forged(member: 1) { bytes, trailer in
+                let size = 100_000 + delta
+                for byte in 0..<8 { bytes[trailer + 4 + byte] = UInt8(truncatingIfNeeded: size >> (8 * byte)) }
+            }
+            #expect(Self.parallel(changed, .lzip) != nil)
+            await Self.agree(changed, .lzip, whole: expected, "data size \(delta)")
         }
     }
 }

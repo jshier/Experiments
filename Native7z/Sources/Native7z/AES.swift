@@ -103,13 +103,7 @@ package struct AESProperties: Hashable, Sendable {
 
     /// A password as 7-Zip hashes it: UTF-16LE.
     static func passwordBytes(_ password: String) -> [UInt8] {
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(password.utf16.count * 2)
-        for unit in password.utf16 {
-            bytes.append(UInt8(truncatingIfNeeded: unit))
-            bytes.append(UInt8(truncatingIfNeeded: unit >> 8))
-        }
-        return bytes
+        PasswordEncoding.utf16LittleEndian(password)
     }
 }
 

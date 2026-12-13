@@ -177,6 +177,8 @@ struct RobustnessTests {
         var options = RarExtractionOptions()
         options.decoderMemory = budget
         options.maxDecoders = 6
+        // Each stream alone, with its own ticket: tiny packed streams would otherwise be claimed together.
+        options.batchesStreams = false
         options.probe = ExtractionProbe()
         #expect(try await archive.verify(options: options).isEmpty)
         #expect(options.probe!.largestDecoderMemory <= largest, "\(options.probe!.largestDecoderMemory)")
@@ -187,6 +189,79 @@ struct RobustnessTests {
         let summary = try await archive.extract(to: Self.output(directory), options: options)
         #expect(summary.failures.isEmpty)
         #expect(options.probe!.largestDecoderMemory <= largest, "\(options.probe!.largestDecoderMemory)")
+    }
+
+    /// A solid stream broken at `b` (a dictionary larger than allowed, found when planning; or data that doesn't
+    /// decode, found by the stream worker): `b` fails with its own reason, and the later files because of `b`, not under
+    /// `b`'s reason with their names (unrar reports nothing for them after "Not enough memory"). Verification,
+    /// extraction, and `contents(of:)` say the same.
+    @Test(arguments: [false, true])
+    func laterFilesOfABrokenStream(corrupt: Bool) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarBroken")
+        defer { directory.remove() }
+        let (packed, size) = Build.zeros(repeats: 1)
+        let crc = Build.zeroCRC(size)
+        let broken = corrupt ? [UInt8](repeating: 0xFF, count: 64) : packed
+        let archive = try Self.open(Build.archive([
+            Build.fileHeader("a", size: UInt64(size), method: 3, crc: crc, data: packed),
+            Build.fileHeader("b", size: UInt64(size), method: 3, solid: true, dictionaryBits: corrupt ? 0 : 4, crc: crc, data: broken),
+            Build.fileHeader("c", size: UInt64(size), method: 3, solid: true, crc: crc, data: packed),
+            Build.fileHeader("d", size: UInt64(size), method: 3, solid: true, crc: crc, data: packed),
+        ], solid: true), in: directory)
+        defer { archive.close() }
+        var options = RarExtractionOptions()
+        options.maximumDictionarySize = 1 << 20
+        options.disk.stopsOnFirstFailure = false
+        let own: RarError = corrupt ? .decoding(.invalidValue, "b") : .dictionaryTooLarge("b", 2 << 20)
+        let expected: [String: RarError] = ["b": own, "c": .precedingFailure("c", "b"), "d": .precedingFailure("d", "b")]
+        let verified = try await archive.verify(options: options)
+        #expect(Dictionary(uniqueKeysWithValues: verified.map { ($0.entry.path, $0.error) }) == expected)
+        let summary = try await archive.extract(to: Self.output(directory), options: options)
+        #expect(Dictionary(uniqueKeysWithValues: summary.failures.map { ($0.entry.path, $0.error) }) == expected)
+        // `contents(of:)` has no dictionary limit: only the corrupt stream breaks there.
+        if corrupt {
+            let entry = try #require(archive.entries.first { $0.path == "d" })
+            #expect(throws: RarError.precedingFailure("d", "b")) { _ = try archive.contents(of: entry) }
+        }
+    }
+
+    /// Any decoder count the library is given works: `Int.max` once overflowed the batch target (`workers * 16`), and
+    /// counts below 1 mean one.
+    @Test(arguments: [Int.max, Int.min, 0, -1, 1 << 40])
+    func extremeDecoderCounts(_ count: Int) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
+        defer { directory.remove() }
+        let (packed, size) = Build.zeros(repeats: 1)
+        let crc = Build.zeroCRC(size)
+        let files = (0..<3).map { Build.fileHeader("c\($0)", size: UInt64(size), method: 3, dictionaryBits: 0, crc: crc, data: packed) }
+        let archive = try Self.open(Build.archive(files), in: directory)
+        defer { archive.close() }
+        var options = RarExtractionOptions()
+        options.maxDecoders = count
+        #expect(try await archive.verify(options: options).isEmpty)
+        options.writerDecodedLimit = 0
+        let summary = try await archive.extract(to: Self.output(directory), options: options)
+        #expect(summary.failures.isEmpty)
+    }
+
+    /// Verification's batches of small streams wait for their decoders' memory as single streams do: 300 tiny files are
+    /// two batches (at most 256 streams each), and with a budget under one batch's share the second waits for the first
+    /// (two decoders, never both shares at once).
+    @Test func verifyBatchesWaitForMemory() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
+        defer { directory.remove() }
+        let (packed, size) = Build.zeros(repeats: 1)
+        let crc = Build.zeroCRC(size)
+        let files = (0..<300).map { Build.fileHeader("t\($0)", size: UInt64(size), method: 3, dictionaryBits: 0, crc: crc, data: packed) }
+        let archive = try Self.open(Build.archive(files), in: directory)
+        defer { archive.close() }
+        var options = RarExtractionOptions()
+        options.decoderMemory = 1 << 20
+        options.maxDecoders = 2
+        options.probe = ExtractionProbe()
+        #expect(try await archive.verify(options: options).isEmpty)
+        // A batch's share: its streams' largest window (the 256 KiB least) and the decoder's 9 MiB; one at a time.
+        #expect(options.probe!.largestDecoderMemory == (9 << 20) + (1 << 18), "\(options.probe!.largestDecoderMemory)")
     }
 
     /// Solid streams whose files each decode about 4 MiB past their declared byte, into the window (the decoder's

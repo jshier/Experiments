@@ -73,6 +73,11 @@ extension StreamBlockSource: StreamingBlockSource {}
 ///   does). Each block is decoded on its own: its header, its LZMA2 data, its padding, and its check (CRC-32 or CRC-64)
 ///   are checked, and its sizes against its index record. What the streaming decoder checks of the streams (headers,
 ///   footers, indexes, padding) is checked when they're located.
+/// - **lzip members**, from their trailers' member sizes, walked from the file's end to its start (one read each:
+///   a member's header and the trailer before it). Each member is decoded on its own, its LZMA data ending exactly at
+///   its trailer, its CRC-32 and sizes checked. A member that doesn't decode on its own has the rest of the file decoded
+///   in order by the emitter, from its start: trailing bytes forged as a trailer can walk to a member that isn't one.
+///   Most files with trailing bytes, and files with version 0 members, decode in order.
 /// - **Zstandard frames**, by walking their headers and block headers. A frame too large for a slot, and anything
 ///   that doesn't walk as a frame, is decoded in order by the streaming decoder (which reports what's wrong).
 /// - **bzip2 blocks**, by scanning for their 48-bit magic at every bit (it has no index). A match is decoded where it
@@ -158,6 +163,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     /// The units and how to decode them.
     enum Plan: Sendable {
         case xz([XZBlockLocation])
+        case lzip([LzipMemberLocation])
         /// The format's window limit, and its size hint: no frame's window is larger (as decoding in order bounds them).
         case zstd(maximumWindowSize: Int, sizeHint: Int?)
         case bzip2
@@ -171,7 +177,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         var count: Int
         /// bzip2: the bit of the first byte its magic starts at.
         var bit = 0
-        /// xz: its uncompressed size; zstd: the most its frame decodes to.
+        /// xz: its uncompressed size; lzip: its data size; zstd: the most its frame decodes to.
         var rawSize = 0
         /// xz: its index record's unpadded size, and its stream's check.
         var unpadded = 0
@@ -473,7 +479,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         var cursor = Cursor()
         do throws(Failure) {
             switch plan {
-            case .xz, .zstd:
+            case .xz, .zstd, .lzip:
                 try await emitUnits()
             case .bzip2:
                 try await emitBZip2(&cursor)
@@ -907,6 +913,13 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 guard await jobs.push(job) else { return }
             }
             finishProducing(blocks.count)
+        case let .lzip(members):
+            for (index, member) in members.enumerated() {
+                guard !finished.load(ordering: .relaxed) else { return }
+                let job = UnitJob(index: index, offset: file.lowerBound + member.offset, count: member.memberSize, rawSize: member.dataSize)
+                guard await jobs.push(job) else { return }
+            }
+            finishProducing(members.count)
         case .zstd:
             await produceFrames()
         case .bzip2:
@@ -1143,6 +1156,32 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 guard let following = await nextJob(copying: first) else { return }
                 next = following
             }
+        case .lzip:
+            guard var next = await nextJob(copying: nil) else { return }
+            var decoder = LZMA2Decoder()
+            while true {
+                let (slot, job) = next
+                var result = UnitResult(job: job, slot: slot)
+                let started = MonotonicClock.now
+                do throws(Failure) {
+                    let input = try unsafe read(job, mapped: mapped, decoder: index, buffer: &readBuffer)
+                    // Unsafe: the slot's first `rawSize` bytes (at most its capacity: the largest member), this task's own
+                    // until it's published; the input, valid for the call (read above, or mapped).
+                    let output = unsafe UnsafeMutableRawBufferPointer(start: slotBase(slot), count: job.rawSize)
+                    do throws(BytesError) {
+                        try unsafe decoder.decodeLzipMember(RawSpan(_unsafeBytes: input), into: output)
+                        result.produced = job.rawSize
+                    } catch {
+                        result.error = error
+                    }
+                } catch {
+                    result.readFailure = error
+                }
+                counters.busy.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
+                let first = publish(result)
+                guard let following = await nextJob(copying: first) else { return }
+                next = following
+            }
         case let .zstd(_, sizeHint):
             guard var next = await nextJob(copying: nil) else { return }
             var decoder = ZstdDecoder()
@@ -1297,6 +1336,29 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 // Not copied from: the emitter's slot, free now.
                 releaseSlot(result.slot)
                 guard result.job.inline else {
+                    if case .lzip = plan, result.readFailure == nil {
+                        // A member that doesn't decode on its own: the rest of the file decoded here, in order, from its
+                        // start, which gives decoding in order's answer (every member before it checked out exactly).
+                        // Trailing bytes forged as a trailer walk to a member that spans the last real one and them:
+                        // in order, they're trailing bytes (review 2026-12-12).
+                        if inline == nil {
+                            inline = ChunkedDecompressor()
+                            inlineDecodersMade.add(1, ordering: .relaxed)
+                        }
+                        await copyAssigned()
+                        // No more units are needed.
+                        finished.store(true, ordering: .relaxed)
+                        var position = offset
+                        do throws(Failure) {
+                            try await streamInline(.lzip, from: result.job.offset, to: file.upperBound, &inline!, &position)
+                        } catch {
+                            try await awaitPublished(position / capacity)
+                            throw error
+                        }
+                        unitsDecodedInOrder.add(1, ordering: .relaxed)
+                        try await finishCopies(end: position)
+                        return
+                    }
                     // The blocks before the unit's first are handed out, as decoding in order hands them out.
                     try await awaitPublished(offset / capacity)
                     if let failure = result.readFailure { throw failure }
@@ -1311,7 +1373,11 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 await copyAssigned()
                 var position = offset
                 do throws(Failure) {
-                    try await streamInline(result.job, &inline!, &position)
+                    guard case let .zstd(maximumWindowSize, sizeHint) = plan else { return }
+                    try await streamInline(
+                        .zstd(maximumWindowSize: maximumWindowSize, sizeHint: sizeHint), from: result.job.offset,
+                        to: result.job.offset + result.job.count, &inline!, &position
+                    )
                 } catch {
                     // What it decoded before it failed is handed out, as decoding in order does.
                     try await awaitPublished(position / capacity)
@@ -1380,20 +1446,21 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         }
     }
 
-    /// Decodes `job`'s bytes in order with the streaming decoder `chunks` (the emitter's, reused: its buffers and state
-    /// kept), into the blocks from decoded offset `position` (moved past what it writes): a Zstandard frame too large
-    /// for a slot, or the rest of a stream the walk couldn't read as frames. Failures name the block being filled.
-    nonisolated(nonsending) func streamInline(_ job: UnitJob, _ chunks: inout ChunkedDecompressor, _ position: inout Int) async throws(Failure) {
-        guard case let .zstd(maximumWindowSize, sizeHint) = plan else { return }
+    /// Decodes the stage's bytes `start..<end` as `format` in order with the streaming decoder `chunks` (the emitter's,
+    /// reused: its buffers and state kept), into the blocks from decoded offset `position` (moved past what it writes): a
+    /// Zstandard frame too large for a slot, the rest of a stream the walk couldn't read as frames, or an lzip file from
+    /// a member that didn't decode on its own. Failures name the block being filled.
+    nonisolated(nonsending) func streamInline(
+        _ format: DecompressionFormat, from start: Int, to end: Int, _ chunks: inout ChunkedDecompressor, _ position: inout Int
+    ) async throws(Failure) {
         let capacity = pool.blockCapacity
         chunks.stageInput()
         do throws(BytesError) {
-            try chunks.start(.zstd(maximumWindowSize: maximumWindowSize, sizeHint: sizeHint), decodedSize: nil)
+            try chunks.start(format, decodedSize: nil)
         } catch {
             throw Failure(.decoding(error, block: position / capacity, kind: .stream))
         }
-        var offset = job.offset
-        let end = job.offset + job.count
+        var offset = start
         var target = 0
         let stage = stage
         while true {

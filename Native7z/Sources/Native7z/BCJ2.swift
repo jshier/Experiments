@@ -14,11 +14,21 @@ final class BCJ2Stream: ByteStream {
     /// The bit models: index 0 for 0F 8x, 1 for E9, 2 + the previous byte for E8. In memory of their own, written
     /// through a pointer (an array here checked its uniqueness at every bit).
     private let storage = RawStorage(byteCount: (2 + 256) * 2, alignment: RawStorage.small)
-    private let probabilities: RawTable<UInt16>
 
-    init() {
-        // Unsafe: a view of `storage`'s 258 `UInt16`s (its size, aligned for them), which lives as long as the stream.
-        probabilities = unsafe RawTable(storage.base, count: 2 + 256)
+    /// Bit model `index` (0–257).
+    @inline(__always)
+    private func probability(_ index: Int) -> UInt16 {
+        assert(index >= 0 && index < 2 + 256, "BCJ2 model index out of range")
+        // Unsafe: a load from `storage`. Safe: `index` is 0, 1, or 2 + a byte, within its 258 `UInt16`s (aligned for
+        // them), which live as long as the stream.
+        return unsafe storage.base.load(fromByteOffset: index &* 2, as: UInt16.self)
+    }
+
+    @inline(__always)
+    private func setProbability(_ index: Int, _ value: UInt16) {
+        assert(index >= 0 && index < 2 + 256, "BCJ2 model index out of range")
+        // Unsafe and safe as `probability(_:)`'s load.
+        unsafe storage.base.storeBytes(of: value, toByteOffset: index &* 2, as: UInt16.self)
     }
 
     private var range: UInt32 = 0
@@ -37,7 +47,7 @@ final class BCJ2Stream: ByteStream {
 
     func reset(size: Int) {
         for index in 0..<(2 + 256) {
-            probabilities[index] = 1 << 10
+            setProbability(index, 1 << 10)
         }
         range = 0
         code = 0
@@ -76,16 +86,16 @@ final class BCJ2Stream: ByteStream {
             range <<= 8
             code = try code << 8 | UInt32(rangeByte())
         }
-        let probability = UInt32(probabilities[index])
+        let probability = UInt32(probability(index))
         let bound = (range >> 11) &* probability
         if code < bound {
             range = bound
-            probabilities[index] = UInt16(probability + ((2048 - probability) >> 5))
+            setProbability(index, UInt16(probability + ((2048 - probability) >> 5)))
             return false
         }
         range &-= bound
         code &-= bound
-        probabilities[index] = UInt16(probability - (probability >> 5))
+        setProbability(index, UInt16(probability - (probability >> 5)))
         return true
     }
 

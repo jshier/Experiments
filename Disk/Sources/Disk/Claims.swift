@@ -259,6 +259,9 @@ struct Claim {
     static var listed: UInt8 { 1 }
     static var linked: UInt8 { 2 }
     static var quarantined: UInt8 { 4 }
+    /// A file whose source writes its resource fork (``Planner/file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``):
+    /// a fork in attachments given for it by path is passed over.
+    static var forked: UInt8 { 8 }
 
     var hash: UInt64
     /// The path in the planner's arena, NUL-terminated.
@@ -269,7 +272,8 @@ struct Claim {
     var count: UInt16
     var kind: ClaimKind
     /// ``listed`` (a directory an entry listed, not only a parent), ``linked`` (a file other names link to),
-    /// ``quarantined`` (a directory the planner made and quarantined at once: the directory pass doesn't again).
+    /// ``quarantined`` (a directory the planner made and quarantined at once: the directory pass doesn't again),
+    /// ``forked`` (a file whose source writes its resource fork).
     var flags: UInt8 = 0
     /// A file's job sequence number; a link's, hard link's, or special file's record; a listed directory's fix (or
     /// -1).

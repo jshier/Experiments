@@ -377,8 +377,6 @@ enum ECDHFile: String, CaseIterable, Sendable {
             for b in values {
                 let fb = make(P256Field.self, b), gb = make(Generic.self, b)
                 #expect(limbs(fa * fb) == limbs(ga * gb), "\(a) × \(b)")
-                // The Swift product too (the default build's `*` is the C one).
-                #expect(limbs(P256Field.swiftProduct(fa, fb)) == limbs(ga * gb), "\(a) × \(b), Swift")
                 #expect(limbs(fa + fb) == limbs(ga + gb), "\(a) + \(b)")
                 #expect(limbs(fa - fb) == limbs(ga - gb), "\(a) − \(b)")
             }
@@ -690,6 +688,21 @@ enum ECDHFile: String, CaseIterable, Sendable {
             secureZero(&cleared)
             #expect(cleared == [UInt8](repeating: 0, count: count))
         }
+        // The span form, on fixed-size bytes (an empty span is left alone).
+        var fixed = InlineArray<24, UInt8>(repeating: 0xA5)
+        do {
+            var span = fixed.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            secureZero(&raw)
+        }
+        #expect((0..<24).allSatisfy { fixed[$0] == 0 })
+        var none: [UInt8] = []
+        do {
+            var span = none.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            secureZero(&raw)
+        }
+        #expect(none.isEmpty)
         let key = P256.PrivateKey()
         let kept = key.withRawRepresentation { SecretBytes(copying: $0) }
         let restored = kept.withBytes { try? P256.PrivateKey(rawRepresentation: $0) }

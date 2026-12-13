@@ -25,10 +25,14 @@ public enum RarFormatVersion: Sendable, Hashable, CustomStringConvertible {
 public struct RarCompression: Sendable, Hashable, CustomStringConvertible {
     /// The compression information as stored (the file header's field: RAR 5.0's technote).
     public let information: UInt64
+    /// A RAR 1.5–4.x entry's unpack version (`information` is then the catalog's own packing of its method and
+    /// dictionary), or `nil` for RAR5's.
+    public let unpackVersion: Int?
 
     /// The compression `information` states.
-    public init(information: UInt64) {
+    public init(information: UInt64, unpackVersion: Int? = nil) {
         self.information = information
+        self.unpackVersion = unpackVersion
     }
 
     /// The algorithm version (bits 0–5): 0 for RAR 5.0–6.x, 1 for RAR 7; later ones aren't decoded.
@@ -39,12 +43,17 @@ public struct RarCompression: Sendable, Hashable, CustomStringConvertible {
     public var isSolid: Bool { information & 0x40 != 0 }
     /// The dictionary size it states, whatever its algorithm: up to 2^48 bytes for algorithm 1's largest (one past
     /// 64 GiB, unrar's `UNPACK_MAX_DICT`, isn't decoded).
-    public var dictionarySize: UInt64 { RAR5Parameters.dictionarySize(compressionInfo: information) }
+    public var dictionarySize: UInt64 {
+        unpackVersion == nil ? RAR5Parameters.dictionarySize(compressionInfo: information) : UInt64(0x10000) << ((information >> 10) & 7)
+    }
 
     /// What can't be decoded in it: `"compression algorithm N"` for an algorithm past 1, else `"a dictionary of N
     /// bytes"`.
     public var description: String {
-        algorithm > 1 ? "compression algorithm \(algorithm)" : "a dictionary of \(dictionarySize) bytes"
+        if let unpackVersion {
+            return "RAR \(unpackVersion / 10).\(unpackVersion % 10) method \((information >> 24) & 0xFF), not decoded yet"
+        }
+        return algorithm > 1 ? "compression algorithm \(algorithm)" : "a dictionary of \(dictionarySize) bytes"
     }
 }
 
@@ -57,7 +66,7 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
     /// No RAR signature at the file's start or, for a self-extracting archive, within its first 4 MiB (unrar's
     /// `MAXSFXSIZE`).
     case notARarArchive
-    /// A RAR archive this reader doesn't read yet: RAR 1.4, RAR 1.5–4.x, or a format newer than RAR5.
+    /// A RAR archive this reader doesn't read: a format newer than RAR5.
     case unsupportedVersion(RarFormatVersion)
     /// The archive (or the named volume) ends before the named structure does.
     case truncated(String)
@@ -80,12 +89,19 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
     case unsupportedFeature(String)
     /// The named entry, or the archive's headers (`"headers"`), are encrypted and no password was given.
     case passwordRequired(String)
+    /// The password given isn't the one the named entry (or the headers, `"headers"`) was encrypted with, or its data is
+    /// damaged: RAR5's password check value said so; or the first encrypted header didn't decrypt to one; or, while the
+    /// password isn't proven (``RarArchive/isPasswordVerified``), the entry's decrypted data failed its checksum or its
+    /// decoding (unrar's "Corrupt file or wrong password": nothing else tells the two apart). Once it's proven, damage
+    /// is reported as damage.
+    case passwordIncorrect(String)
     /// The named entry's data doesn't match its recorded CRC-32.
     case crcMismatch(String, expected: UInt32, actual: UInt32)
     /// The named entry's data doesn't match its recorded BLAKE2sp hash.
     case hashMismatch(String)
     /// The named entry's packed data in a volume (its path the second string) doesn't match the checksum that volume
-    /// records for its part of a split file.
+    /// records for its part of a split file. Reported as a ``RarWarning``, never a failure: as unrar, the entry's own
+    /// checksum decides.
     case packedChecksumMismatch(String, volume: String)
     /// The named entry's compressed data didn't decode: the decoder's error (`invalidValue` for corrupt data,
     /// `insufficientData` for a stream that ends early, …).
@@ -93,6 +109,9 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The named entry is a hard link or a file copy whose source (the second string) isn't an earlier file of the
     /// archive.
     case missingLinkSource(String, String)
+    /// The named entry wasn't decoded: the entry before it in its solid stream (the second string) failed, and the
+    /// stream can't go on past it (unrar stops there).
+    case precedingFailure(String, String)
     /// Opening a volume, or writing what's in the archive, failed: Disk's error as it threw it.
     case disk(DiskError)
     /// The task was cancelled: the operation stopped early. Never reported as damage.
@@ -110,12 +129,17 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .dictionaryTooLarge(name, size): "'\(name)' needs a \(size >> 20) MiB dictionary, more than allowed."
         case let .unsupportedFeature(what): "Unsupported RAR feature: \(what)."
         case let .passwordRequired(name): "'\(name)' is encrypted; a password is required."
+        case let .passwordIncorrect(name): "Wrong password or damaged data for '\(name)'."
         case let .crcMismatch(name, expected, actual):
             "CRC mismatch for '\(name)': expected \(String(expected, radix: 16)), got \(String(actual, radix: 16))."
         case let .hashMismatch(name): "BLAKE2sp hash mismatch for '\(name)'."
         case let .packedChecksumMismatch(name, volume): "Packed data of '\(name)' in '\(volume)' is damaged (its checksum doesn't match)."
-        case let .decoding(error, name): "Compressed data for '\(name)' is corrupt (\(error))."
+        case let .decoding(error, name):
+            error == .limitExceeded
+                ? "'\(name)' needs more memory to decompress than allowed."
+                : "Compressed data for '\(name)' is corrupt (\(error))."
         case let .missingLinkSource(name, source): "'\(name)' refers to '\(source)', which isn't an earlier file of the archive."
+        case let .precedingFailure(name, cause): "'\(name)' can't be decoded: '\(cause)' before it in the solid stream failed."
         case let .disk(error): "\(error.description.prefix(1).uppercased())\(error.description.dropFirst())."
         case .cancelled: "Cancelled."
         }
@@ -132,6 +156,7 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
     /// Whether this says the password is missing (what an app asks for).
     public var isPasswordFailure: Bool {
         if case .passwordRequired = self { return true }
+        if case .passwordIncorrect = self { return true }
         return false
     }
 
@@ -153,6 +178,8 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .unsupportedMethod(compression, _): .unsupportedMethod(compression, name)
         case let .dictionaryTooLarge(_, size): .dictionaryTooLarge(name, size)
         case .passwordRequired: .passwordRequired(name)
+        case .passwordIncorrect: .passwordIncorrect(name)
+        case let .precedingFailure(_, cause): .precedingFailure(name, cause)
         default: self
         }
     }

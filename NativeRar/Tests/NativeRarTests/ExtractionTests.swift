@@ -73,14 +73,20 @@ struct ExtractionTests {
         options.disk.stopsOnFirstFailure = false
         let summary = try await archive.extract(to: FilePath(directory.path("out").path(percentEncoded: false)), options: options)
         #expect(!summary.failures.isEmpty && summary.failures.allSatisfy { $0.error.isPasswordFailure })
-        // With a password, decrypting isn't supported yet.
+        // With the password, the files it encrypted are extracted; one file has another (unrar: a bad password).
         options.password = "password"
         let withPassword = try await archive.extract(to: FilePath(directory.path("out2").path(percentEncoded: false)), options: options)
-        #expect(withPassword.failures.allSatisfy { if case .unsupportedFeature = $0.error { true } else { false } })
-        // Encrypted headers: the archive can't be listed.
+        #expect(withPassword.failures.count < summary.failures.count)
+        #expect(withPassword.failures.allSatisfy { if case .passwordIncorrect = $0.error { true } else { false } })
+        // Encrypted headers: the archive can't be listed without the password, and can with it.
         #expect(throws: RarError.passwordRequired("headers")) {
             _ = try RarArchive(path: Samples.path("libarchive-test/test_read_format_rar5_encrypted_filenames.rar"))
         }
+        let names = try RarArchive(path: Samples.path("libarchive-test/test_read_format_rar5_encrypted_filenames.rar"), password: "password")
+        #expect(!names.entries.isEmpty)
+        let extracted = try await names.extract(to: FilePath(directory.path("out3").path(percentEncoded: false)), options: options)
+        #expect(extracted.failures.isEmpty, "\(extracted.failures)")
+        names.close()
     }
 
     /// Older versions of files are skipped, as unrar skips them.

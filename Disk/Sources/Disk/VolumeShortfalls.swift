@@ -6,7 +6,8 @@ import Darwin
 ///
 /// On exFAT and FAT (a USB drive, an SD card): hard links become copies, FIFOs aren't made (FAT), flags other than
 /// `UF_HIDDEN` and `UF_IMMUTABLE` are dropped; extended attributes and the quarantine are kept (in AppleDouble `._`
-/// files). Some network volumes refuse extended attributes outright: their items go unquarantined.
+/// files), but not a resource fork under 286 bytes. Some network volumes refuse extended attributes outright: their
+/// items go unquarantined.
 public struct VolumeShortfalls: Sendable, Hashable {
     /// Items made without the options' quarantine: the volume doesn't keep extended attributes there (`setxattr`
     /// fails with `ENOTSUP`), as it couldn't keep the archive's.
@@ -19,17 +20,26 @@ public struct VolumeShortfalls: Sendable, Hashable {
     /// Items made without some of their BSD flags: the volume refused them (`EINVAL`, `ENOTSUP`; exFAT and FAT keep
     /// only `UF_HIDDEN` and `UF_IMMUTABLE`).
     public var itemsWithoutFlags = 0
+    /// Files made without the resource fork the archive gave them (`com.apple.ResourceFork`): the volume refused it
+    /// (`ENOTSUP`, `EOPNOTSUPP`: some network volumes), or refused a fork under 286 bytes (`EINVAL`: exFAT and FAT's
+    /// AppleDouble files take no smaller first write, and a Resource Manager fork is at least a 256-byte header and a
+    /// 30-byte map, so a smaller one is damaged anyway). The data fork is kept.
+    public var filesWithoutResourceForks = 0
 
-    public init(unquarantinedItems: Int = 0, copiedHardLinks: Int = 0, unsupportedItems: Int = 0, itemsWithoutFlags: Int = 0) {
+    public init(
+        unquarantinedItems: Int = 0, copiedHardLinks: Int = 0, unsupportedItems: Int = 0, itemsWithoutFlags: Int = 0,
+        filesWithoutResourceForks: Int = 0
+    ) {
         self.unquarantinedItems = unquarantinedItems
         self.copiedHardLinks = copiedHardLinks
         self.unsupportedItems = unsupportedItems
         self.itemsWithoutFlags = itemsWithoutFlags
+        self.filesWithoutResourceForks = filesWithoutResourceForks
     }
 
     /// Nothing fell short.
     public var isEmpty: Bool {
-        unquarantinedItems == 0 && copiedHardLinks == 0 && unsupportedItems == 0 && itemsWithoutFlags == 0
+        unquarantinedItems == 0 && copiedHardLinks == 0 && unsupportedItems == 0 && itemsWithoutFlags == 0 && filesWithoutResourceForks == 0
     }
 
     /// A sentence for each count that isn't zero, for a command-line tool's standard error or an app's log ("2 hard
@@ -50,6 +60,13 @@ public struct VolumeShortfalls: Sendable, Hashable {
         if itemsWithoutFlags > 0 {
             notes.append("\(count(itemsWithoutFlags, "item was made without some of its flags", "items were made without some of their flags")): the volume doesn’t keep them")
         }
+        if filesWithoutResourceForks > 0 {
+            notes.append(
+                filesWithoutResourceForks == 1
+                    ? "1 file was made without its resource fork: the volume doesn’t keep it"
+                    : "\(filesWithoutResourceForks) files were made without their resource forks: the volume doesn’t keep them"
+            )
+        }
         return notes
     }
 
@@ -59,13 +76,14 @@ public struct VolumeShortfalls: Sendable, Hashable {
             unquarantinedItems: later.unquarantinedItems - earlier.unquarantinedItems,
             copiedHardLinks: later.copiedHardLinks - earlier.copiedHardLinks,
             unsupportedItems: later.unsupportedItems - earlier.unsupportedItems,
-            itemsWithoutFlags: later.itemsWithoutFlags - earlier.itemsWithoutFlags
+            itemsWithoutFlags: later.itemsWithoutFlags - earlier.itemsWithoutFlags,
+            filesWithoutResourceForks: later.filesWithoutResourceForks - earlier.filesWithoutResourceForks
         )
     }
 
     /// The counters' indexes in ``Destination``'s `RelaxedCounters`.
     enum Kind: Int, CaseIterable {
-        case unquarantined, copiedHardLink, unsupported, withoutFlags
+        case unquarantined, copiedHardLink, unsupported, withoutFlags, withoutResourceFork
     }
 
     init(counters: RelaxedCounters) {
@@ -73,7 +91,8 @@ public struct VolumeShortfalls: Sendable, Hashable {
             unquarantinedItems: counters.value(at: Kind.unquarantined.rawValue),
             copiedHardLinks: counters.value(at: Kind.copiedHardLink.rawValue),
             unsupportedItems: counters.value(at: Kind.unsupported.rawValue),
-            itemsWithoutFlags: counters.value(at: Kind.withoutFlags.rawValue)
+            itemsWithoutFlags: counters.value(at: Kind.withoutFlags.rawValue),
+            filesWithoutResourceForks: counters.value(at: Kind.withoutResourceFork.rawValue)
         )
     }
 }

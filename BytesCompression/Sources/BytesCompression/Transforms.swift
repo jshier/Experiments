@@ -182,3 +182,30 @@ extension RAR5Decoder: ByteTransform {
 }
 
 extension RAR5Decoder: ResettableByteTransform {}
+
+extension RAR4Decoder: ByteTransform {
+    /// What decoding throws: a malformed or cut-short stream, or a block this decoder doesn't decode yet.
+    public typealias Failure = BytesError
+
+    /// 1: the decoder stages its input itself (up to 256 KiB), so it never asks to be given more than it was.
+    public static var maximumUnitByteCount: Int { 1 }
+
+    /// Decodes as much of `input` as it can into `output`: ``decompress(_:into:)`` as a pipeline stage, `.finish`
+    /// saying the file's packed data ends with `input`.
+    ///
+    /// - Parameters:
+    ///   - input: The file's next packed bytes, starting with any not consumed last time.
+    ///   - output: Where to append the decoded bytes.
+    ///   - flush: `.finish` when `input` ends the file's packed data: it then decodes to the end or throws.
+    /// - Returns: What was consumed and produced, and why it returned: at `.finish`, ``TransformStatus/finished`` or
+    ///   ``TransformStatus/needsOutput``, never ``TransformStatus/needsInput``.
+    /// - Throws: ``BytesError`` as ``decompress(_:into:)`` does; ``BytesError/insufficientData`` at `.finish` for a
+    ///   file whose data ends before its stated size.
+    @inlinable
+    public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
+        guard flush == .finish else { return try decompress(input, into: &output) }
+        return try finish(input, into: &output)
+    }
+}
+
+extension RAR4Decoder: ResettableByteTransform {}

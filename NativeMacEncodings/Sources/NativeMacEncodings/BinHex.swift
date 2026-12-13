@@ -1,5 +1,6 @@
 import Bytes
 import BytesMacros
+import Disk
 
 /// BinHex 4.0 (`.hqx`): a banner line, `(This file must be converted with BinHex 4.0)`, then text between two colons in
 /// a 64-character alphabet (line breaks and spaces anywhere), 6 bits a character. The bytes are run-length encoded

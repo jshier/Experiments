@@ -10,16 +10,20 @@ extension ParallelStreamSource {
     /// The largest unit decoded into a slot: larger `.xz` blocks and `.zst` frames decode in order.
     static var maximumUnitSize: Int { 128 << 20 }
 
+    /// The most lzip members walked from the end: more decode in order (`plzip`'s default 16 MiB members, 1 TiB).
+    static var maximumLzipMembers: Int { 1 << 16 }
+
     /// Slots beyond one per decoder: how far decoding may run ahead of the unit being handed out.
     static var extraSlots: Int { 2 }
 
     /// A source for the compressed stream `file` of the stage's input: a ``ParallelStreamSource`` when its units decode
-    /// independently (a multi-block `.xz` file, a `.zst` file of several frames, a `.bz2` file of 1 MiB or more) and at
-    /// least two decoders fit the budget, a ``StreamBlockSource`` otherwise. Both hand out the same blocks, in the same
+    /// independently (a multi-block `.xz` file, a `.zst` file of several frames, a `.bz2` file of 1 MiB or more,
+    /// an `.lz` file of several members) and at least two decoders fit the budget, a ``StreamBlockSource`` otherwise. Both hand out the same blocks, in the same
     /// pool sizing, with the same contract.
     ///
     /// Reads a little of the stream through the stage first: an `.xz` file's indexes (from its end), a `.zst` file's
-    /// first two frames' headers and block headers, a `.bz2` file's header. Anything irregular (an index that doesn't
+    /// first two frames' headers and block headers, a `.bz2` file's header, an `.lz` file's members' trailers and headers
+    /// (from its end). Anything irregular (an index that doesn't
     /// check out, a frame that doesn't walk, a read that fails) chooses the source decoding in order, which then reports
     /// it as it always has.
     ///
@@ -53,7 +57,8 @@ extension ParallelStreamSource {
 
     /// ``make(stage:format:file:blockSize:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s
     /// parallel source, or `nil` where it chooses the one decoding in order; with `smallUnits`, also for streams it
-    /// leaves in order only because they're small (`.bz2` files under 1 MiB, `.xz` blocks under 64 KiB): for tests.
+    /// leaves in order only because they're small (`.bz2` files under 1 MiB, `.xz` blocks and lzip members under 64 KiB):
+    /// for tests.
     package static func parallel(
         stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, extraBuffers: Int, heldBuffers: Int = 0,
         consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil, smallUnits: Bool = false
@@ -129,6 +134,22 @@ extension ParallelStreamSource {
             // Small blocks cost more in handing them round than they gain.
             guard smallUnits || total / blocks.count >= 64 << 10 else { return nil }
             return Shape(plan: .xz(blocks), units: blocks.count, slotCapacity: max(largest, 1), readCapacity: stored + 64, stateSize: 64 << 10)
+        case .lzip:
+            // Members walked from the end (a read each: at most `maximumLzipMembers`, so a file of 36-byte members can't
+            // make the walk long), with xz blocks' limits: each at most a unit, on average at least 64 KiB.
+            guard let members = LzipMemberIndex.locate(fileSize: file.count, maximumMembers: maximumLzipMembers, read: read), members.count >= 2 else {
+                return nil
+            }
+            var largest = 0, stored = 0, total = 0
+            for member in members {
+                // Refused past the unit size before it's added: the sum can't overflow.
+                guard member.dataSize <= maximumUnitSize else { return nil }
+                largest = max(largest, member.dataSize)
+                stored = max(stored, member.memberSize)
+                total += member.dataSize
+            }
+            guard smallUnits || total / members.count >= 64 << 10 else { return nil }
+            return Shape(plan: .lzip(members), units: members.count, slotCapacity: max(largest, 1), readCapacity: stored + 64, stateSize: 64 << 10)
         case let .zstd(maximumWindowSize, sizeHint):
             guard let frames = ZstdFrameIndex.locate(
                 fileSize: file.count, maximumFrameSize: maximumUnitSize, maximumWindowSize: maximumWindowSize, stoppingAfter: 2, read: read

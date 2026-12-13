@@ -238,6 +238,7 @@ import Testing
         """,
         "<a>text</b>", "text<a/>", "<a><![CDATA[x]]></a>", "<a style=x>", "<a style=\"x>", "<a>&bogus;</a>", "<a>&#xZZ;</a>",
         "<a>& no semicolon</a>", "<>", "< a>", "</a>", "<a></>", "<a>&#x110000;</a>", "<a>&#55296;</a>", "<a/><b/>", "<a>",
+        "<a>&#x0000000041;&#00000000065;&#+65;&#x+41;&#-0;&#x-0;</a>", "<a>&#-1;</a>", "<a>&#+;</a>", "<a>&#x;</a>", "<a>&#-;</a>", "<a>&#0000000000000000000000065;</a>", "<a>&#x0010FFFF;</a>", "<a>&#1114112;</a>", "<a>&#4294967296;</a>",
         "<a b=\"1\" style='s&amp;t' />", "<?pi", "<!-- open", "<!x", "<", "<a>x<", "<a>\u{E9}t\u{E9}</a>",
         "<r>" + String(repeating: "<abcdefghijklmnopqrstuvwxyz>", count: 6) + "t" + String(repeating: "</abcdefghijklmnopqrstuvwxyz>", count: 6) + "</r>",
     ]

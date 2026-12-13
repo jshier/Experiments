@@ -16,7 +16,6 @@ final class FolderDecoder {
         case decoder(DecoderStream)
         case filter(FilterStream)
         case aes(AESStream)
-        case ppmd(PPMdStream)
         case bcj2(BCJ2Stream)
 
         var stream: any ByteStream {
@@ -25,7 +24,6 @@ final class FolderDecoder {
             case let .decoder(stream): stream
             case let .filter(stream): stream
             case let .aes(stream): stream
-            case let .ppmd(stream): stream
             case let .bcj2(stream): stream
             }
         }
@@ -37,7 +35,6 @@ final class FolderDecoder {
             case let .decoder(stream): stream.input
             case let .filter(stream): stream.input
             case let .aes(stream): stream.input
-            case let .ppmd(stream): stream.input
             case let .bcj2(stream):
                 switch index {
                 case 0: stream.main
@@ -50,7 +47,7 @@ final class FolderDecoder {
     }
 
     private enum Kind {
-        case copy, decoder, filter, aes, ppmd, bcj2
+        case copy, decoder, filter, aes, bcj2
     }
 
     init(archive: ArchiveStorage) {
@@ -72,12 +69,12 @@ final class FolderDecoder {
     private static func kind(of method: UInt64) -> (Kind, inputs: Int)? {
         switch method {
         case Coder.Method.copy: (.copy, 1)
-        case Coder.Method.lzma, Coder.Method.lzma2, Coder.Method.deflate, Coder.Method.deflate64, Coder.Method.bzip2: (.decoder, 1)
+        case Coder.Method.lzma, Coder.Method.lzma2, Coder.Method.deflate, Coder.Method.deflate64, Coder.Method.bzip2, Coder.Method.ppmd:
+            (.decoder, 1)
         case Coder.Method.delta, Coder.Method.x86, Coder.Method.ppc, Coder.Method.ia64, Coder.Method.arm, Coder.Method.armThumb,
              Coder.Method.sparc, Coder.Method.arm64, Coder.Method.riscv, Coder.Method.swap2, Coder.Method.swap4:
             (.filter, 1)
         case Coder.Method.aes: (.aes, 1)
-        case Coder.Method.ppmd: (.ppmd, 1)
         case Coder.Method.bcj2: (.bcj2, 4)
         default: nil
         }
@@ -176,7 +173,6 @@ final class FolderDecoder {
             case .decoder: .decoder(DecoderStream(minimumWindowSize: archive.lzmaWindowHint))
             case .filter: .filter(FilterStream())
             case .aes: .aes(AESStream())
-            case .ppmd: .ppmd(PPMdStream())
             case .bcj2: .bcj2(BCJ2Stream())
             }
             if position < coders.count { coders[position] = object } else { coders.append(object) }
@@ -215,7 +211,6 @@ final class FolderDecoder {
         case .decoder: .decoder
         case .filter: .filter
         case .aes: .aes
-        case .ppmd: .ppmd
         case .bcj2: .bcj2
         }
     }
@@ -246,6 +241,15 @@ final class FolderDecoder {
                 try stream.reset(format: .deflate(.raw), size: size)
             case Coder.Method.deflate64:
                 try stream.reset(format: .deflate64, size: size)
+            case Coder.Method.ppmd:
+                // The order (1 byte), then the model's memory (32 bits, little-endian).
+                let parameters: PPMd7zParameters
+                do throws(BytesError) {
+                    parameters = try PPMd7zParameters(properties: properties.span.bytes)
+                } catch {
+                    throw .unsupportedFeature("PPMd properties")
+                }
+                try stream.reset(format: .ppmd7z(parameters, decodedSize: size), size: size)
             default:
                 try stream.reset(format: .bzip2, size: size)
             }
@@ -258,8 +262,6 @@ final class FolderDecoder {
             if stream.restart(properties: properties, size: size) { break }
             let parameters = try AESProperties(properties.span.bytes)
             stream.reset(key: archive.keys.key(for: parameters, password: password), iv: parameters.iv, size: size, properties: properties)
-        case let .ppmd(stream):
-            try stream.reset(properties: properties.span.bytes, size: size)
         case let .bcj2(stream):
             stream.reset(size: size)
         }

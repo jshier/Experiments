@@ -20,14 +20,15 @@ Independent experiments, each its own SwiftPM package (no root package):
 | Project | What | Record |
 |---|---|---|
 | `Bytes` | Span-based binary reading/writing (bit and byte cursors, bit fields, records), SIMD scanning (`ByteLanes`, NEON via `CBytesNEON`), checksums, buffers; `BytesBase64`; `BytesAsync` (async pipelines and the waiting primitives Disk, NativeAEA, NativeZip share); `BytesMacros`; `BytesFoundation`; `BytesCrypto` (AEADs on ARM's AES/PMULL, hashes, KDFs, TLS 1.3, P-256/P-384, HPKE, RSA, DER/PEM/X.509) | `Benchmarks/RESULTS.md`, `RESULTS-*.md` |
-| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz, bzip2, RAR5, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
+| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz/lzip, bzip2, RAR5, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
 | `MQTT` | MQTT 5 packets on Bytes | `Benchmarks/RESULTS.md` |
 | `SocketStream` | MQTT over sockets with a PR toolchain's I/O, compressed and TLS-encrypted through Bytes pipelines | `RESULTS.md` |
 | `NativeZipArchive` | ZIP extraction, every method and encryption in Swift; `ZipExtractor`; typed `throws(ZipError)` | `Benchmarks/RESULTS.md` |
-| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, extracted as `aa extract`/`xip --expand` do; `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
+| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, plain `.xar`, extracted as `aa extract`/`xip --expand`/`xar -x` do; `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
 | `Native7z` | 7z extraction (every coder 7-Zip writes, AES), folders in parallel through Disk | `RESULTS.md` |
-| `NativeRar` | RAR5 extraction (multi-volume sets, solid streams, links and file copies) on BytesCompression's `RAR5Decoder`, streams in parallel through Disk; references unrar and 7-Zip in `TestData/rar-references` | `RESULTS.md` |
-| `NativeMacEncodings` | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble decoded through Disk | `RESULTS.md` |
+| `NativeRar` | RAR 1.4–5 extraction (multi-volume sets in every naming, solid streams, links and file copies; RAR5 AES-256, RAR 2.9–4.x AES-128, RAR 2.0/1.5/1.3 ciphers, encrypted headers) on BytesCompression's `RAR5Decoder` and `RAR4Decoder` (1.5, 2.0 with audio, 2.9 LZ with the standard filters and PPMd), streams in parallel through Disk; references unrar and 7-Zip in `TestData/rar-references` | `RESULTS.md` |
+| `NativeMacEncodings` | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble, StuffIt split files decoded through Disk; a wrapped file's data and resource forks for read-through | `RESULTS.md` |
+| `NativeStuffIt` | StuffIt: the classic container (StuffIt 1.5–4.5), StuffIt 5, StuffIt X, Windows and Mac self-extractors; every method but StuffIt X's Blend and preprocessing (BytesCompression's StuffIt decoders, method 6 and Darkhorse beyond unar), and classic and StuffIt 5 encryption; forks and Finder info through Disk, compared item by item with unar (`Writeups/StuffIt-Plan-2026-12-12.md`) | `RESULTS.md` |
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `unwrap` (its command in the `UnwrapCommand` library, which the app embeds) | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `PLAN.md`, `WRITEUP.md` |
@@ -46,7 +47,16 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   `RESULTS.md` (`Tools/bench-table` makes the table).
 - **Check the machine code, not just the timing**: "vectorized" means `Tools/loops` says `vector128` for the hot loop
   (and `Tools/counters --mode simd_fp_unit_instructions` shows SIMD work); "no allocations" means a zero-malloc
-  threshold passes (`Tools/allocations` explains any that don't).
+  threshold passes (`Tools/allocations` explains any that don't). Fewer instructions isn't the whole goal: hot code
+  uses every instruction the CPU offers where one fits (`sysctl hw.optional`; this machine, an M3 Ultra: CRC32,
+  SHA-1/256/512/SHA-3, AES, PMULL, DotProd, I8MM, BF16, FP16, RDM, LSE, no SVE or SME): `crc32x`/PMULL folding,
+  `aesd` with blocks in flight, `sha1*`, `tbl`/`tbx` lookups and gathers, `ld2`–`ld4`/`st2`–`st4` for channels,
+  `udot` for byte sums, `ldp q` copies. Gate with `Tools/loops --require`, and say why a loop that stays scalar must.
+- **Swift-native primitives**: every crypto primitive and compression method is Swift. C only exposes what Swift
+  can't reach: one-instruction `static inline` wrappers (`pmull`, `aesd`, `sha1c`, `tbl`, `udot`, `eor3`, `crc32x`)
+  and OS calls Swift's modules don't export. No algorithms, arithmetic chains, or fallbacks in C. "Swift compiles it
+  worse" is a codegen problem to fix (Builtin, UInt128 carries, unrolling) or report, not a reason for C. Reference C
+  libraries (zlib, brotli, zstd, xz, bzip2; unrar/7-Zip in scratch probes) only in tests, benchmarks, comparisons.
 - Don't touch project READMEs beyond what the user asks. Don't commit unless asked.
 - **Access control follows usage, not API stability**: nothing here is stable. `public` for what another package or
   the app uses, `package` for the package's own targets, `internal` otherwise; reshape public API freely, no
@@ -102,7 +112,9 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   `~/Documents`: a privacy prompt there hangs the program.
 - **Delete only what your work created.** `~/Scratch` mixes the user's files (Xcode archives, bug reports) with
   agents' outputs; an agent once deleted the archives. Before any `rm` outside the session scratchpad, confirm the
-  target is yours; when freeing space, list candidates and ask about the rest.
+  target is yours; when freeing space, list candidates and ask about the rest. The same holds for reverting: the tree
+  carries everyone's uncommitted work, so never `git checkout`/`restore`/`stash` a file to undo yours (one agent wiped
+  another's merged change that way); save a copy before experimenting and undo with Edit.
 - **Where agents write**: `$TMPDIR`/`mktemp -d`/tests' `TemporaryDirectory` for files that live as long as a command;
   otherwise `~/Scratch/<work>.noindex` or `TestData/`. Never the workspace root. SwiftPM runs `swiftc` from the root,
   so pass absolute paths with `-Xswiftc`.
@@ -152,7 +164,8 @@ One line each; the reference is `Tools/README.md`.
 
 | Tool | Use |
 |---|---|
-| `loops FILE\|--target PKG TARGET PATTERN [--require OPS] [--forbid OPS]` | Natural and irreducible loops of matching functions with a verdict (`vector128`, `scalar`, `+lane-moves`, `+calls`); an assertion with `--require`/`--forbid`. PATTERN is a regex on demangled names without parameter types: anchor it (`…:\)`) |
+| `loops FILE\|--target PKG TARGET PATTERN [--require OPS] [--forbid OPS]` | Natural and irreducible loops of matching functions with a verdict (`vector128`, `scalar`, `+lane-moves`, `+calls`); an assertion with `--require`/`--forbid` (ops are mnemonics or a verdict: `vector128`). PATTERN is a regex on demangled names without parameter types: anchor it (`…:\)`) |
+| `codegen-gates PKG [--filter RE]` | The package's `codegen-gates.tsv` (target, pattern, require, forbid, reason): every `loops` gate on a release build, ok/FAIL per row, exit 1 on any failure; a forbid-only row checks outer loops too |
 | `remarks` | Swift's own LLVM optimization remarks (vectorized or why not; `--passes sil-inliner`, `inline`, …) |
 | `swiftc-target PKG TARGET -- ARGS` | A target's exact `swiftc` command plus yours: SIL, IR, assembly with real flags |
 | `calls FILE\|--target … PATTERN [--callee REGEX] [--sum] [--branches \| --loads]` | Static call sites per caller and callee; exit 1 when nothing matches (that's the answer to "no `swift_retain`"); `--branches`: conditional branches and their direction, constant-time code's review list; `--loads`: loads whose address could depend on data (`table indexed`: a lookup table, the cache-timing leak counts can't see; gate with `--callee 'table indexed'`) |

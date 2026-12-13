@@ -20,18 +20,37 @@ typedef uint8_t bytes_crc_u8x16 __attribute__((ext_vector_type(16)));
 
 #define BYTES_CRC_INLINE static inline __attribute__((always_inline))
 
-/// Folds `x` forward over the bits that `constants` were made for, and adds (XORs) `data`:
-/// `x.low × constants.low ⊕ x.high × constants.high ⊕ data`, carry-less.
-BYTES_CRC_INLINE bytes_crc_u8x16 bytes_crc_fold(bytes_crc_u8x16 x, bytes_crc_u8x16 data, bytes_crc_u8x16 constants) {
-    poly64x2_t value = vreinterpretq_p64_u8((uint8x16_t)x);
-    poly64x2_t k = vreinterpretq_p64_u8((uint8x16_t)constants);
-    uint8x16_t low = vreinterpretq_u8_p128(vmull_p64(vgetq_lane_p64(value, 0), vgetq_lane_p64(k, 0)));
-    uint8x16_t high = vreinterpretq_u8_p128(vmull_high_p64(value, k));
+/// `pmull`: the low 64-bit lanes of `a` and `b` multiplied carry-less, a 128-bit product. Carry-less means the partial
+/// products are combined with XOR instead of addition, so no carries run between bit positions: that is polynomial
+/// multiplication over GF(2), the operation a CRC is built from. The library uses it to fold 16 or more bytes of
+/// input into the running CRC in one step (`CarrylessFold`), far faster than a table lookup per byte.
+BYTES_CRC_INLINE bytes_crc_u8x16 bytes_crc_pmull_low(bytes_crc_u8x16 a, bytes_crc_u8x16 b) {
+    poly64x2_t x = vreinterpretq_p64_u8((uint8x16_t)a), y = vreinterpretq_p64_u8((uint8x16_t)b);
+    return (bytes_crc_u8x16)vreinterpretq_u8_p128(vmull_p64(vgetq_lane_p64(x, 0), vgetq_lane_p64(y, 0)));
+}
+
+/// `pmull2`: the high 64-bit lanes of `a` and `b` multiplied carry-less, a 128-bit product: `pmull`'s twin for the
+/// upper halves, so folding a 128-bit value takes one of each.
+BYTES_CRC_INLINE bytes_crc_u8x16 bytes_crc_pmull_high(bytes_crc_u8x16 a, bytes_crc_u8x16 b) {
+    return (bytes_crc_u8x16)vreinterpretq_u8_p128(vmull_high_p64(vreinterpretq_p64_u8((uint8x16_t)a), vreinterpretq_p64_u8((uint8x16_t)b)));
+}
+
+// `eor3` (the SHA-3 extension, every Apple silicon Mac). Whether this build has it is decided when the module is
+// compiled (`__ARM_FEATURE_SHA3`), and exposed to Swift as `BYTES_HAS_EOR3`, a constant that folds; without the
+// feature the wrapper is still declared (with the feature as a target attribute) for Swift to type-check, and Swift
+// XORs twice instead of calling it.
 #if defined(__ARM_FEATURE_SHA3)
-    return (bytes_crc_u8x16)veor3q_u8(low, high, (uint8x16_t)data);
+#define BYTES_HAS_EOR3 1
+#define BYTES_CRC_EOR3_INLINE BYTES_CRC_INLINE
 #else
-    return (bytes_crc_u8x16)veorq_u8(veorq_u8(low, high), (uint8x16_t)data);
+#define BYTES_HAS_EOR3 0
+#define BYTES_CRC_EOR3_INLINE static inline __attribute__((target("sha3")))
 #endif
+
+/// `eor3`: a ⊕ b ⊕ c (bitwise exclusive OR of three vectors in one instruction, where plain NEON needs two). The CRC
+/// folds use it to add a pair of products and the next input bytes together, since XOR is carry-less addition.
+BYTES_CRC_EOR3_INLINE bytes_crc_u8x16 bytes_crc_eor3(bytes_crc_u8x16 a, bytes_crc_u8x16 b, bytes_crc_u8x16 c) {
+    return (bytes_crc_u8x16)veor3q_u8((uint8x16_t)a, (uint8x16_t)b, (uint8x16_t)c);
 }
 
 /// Four 32-bit lanes, imported into Swift as `SIMD4<UInt32>`.
@@ -44,21 +63,10 @@ BYTES_CRC_INLINE bytes_crc_u32x4 bytes_crc_udot(bytes_crc_u32x4 acc, bytes_crc_u
     return (bytes_crc_u32x4)vdotq_u32((uint32x4_t)acc, (uint8x16_t)a, (uint8x16_t)b);
 }
 
-/// The weights 128, 127, …, 1 for a 128-byte Adler-32 step, as eight vectors (`k` 0 through 7, constant after
-/// inlining): the weight of the byte at position `j` in the step is `128 - j`. The last four (`k` 4 through 7) are
-/// 64, …, 1, the weights of a single 64-byte block.
-BYTES_CRC_INLINE bytes_crc_u8x16 bytes_adler_weights(int k) {
-    static const uint8_t weights[128] = {
-        128, 127, 126, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 110, 109, 108, 107,
-        106, 105, 104, 103, 102, 101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84, 83, 82, 81,
-        80, 79, 78, 77, 76, 75, 74, 73, 72, 71, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53,
-        52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25,
-        24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
-    };
-    return (bytes_crc_u8x16)vld1q_u8(weights + 16 * k);
-}
-
-/// The CRC32 instructions: `crc` updated with 8 bytes (little-endian) or one byte, unconditioned.
+/// The CRC32 instructions (`crc32x`, `crc32b`): `crc` updated with 8 bytes (little-endian) or one byte, unconditioned
+/// (the caller inverts the CRC before and after, as the format requires). They use the polynomial of zlib, gzip, and
+/// PNG. The library uses them for inputs too short to fold, for the tail the folding leaves, and to reduce the
+/// folded 16 bytes to the final 32-bit CRC; each processes 8 bytes (or 1) in one instruction.
 BYTES_CRC_INLINE uint32_t bytes_crc32_u64(uint32_t crc, uint64_t value) { return __crc32d(crc, value); }
 BYTES_CRC_INLINE uint32_t bytes_crc32_u8(uint32_t crc, uint8_t value) { return __crc32b(crc, value); }
 

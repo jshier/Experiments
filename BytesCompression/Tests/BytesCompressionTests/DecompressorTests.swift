@@ -44,6 +44,7 @@ func physicalFootprint() -> Int {
             (.lzma(lzmaProperties, uncompressedSize: data.count, endsWithMarker: true), lzma, data),
             (.xz(), xzCompress(data, preset: 6), data),
             (.xz(sizeHint: data.count), xzCompress(data, preset: 6), data),
+            (.lzip, Lzip.member(data), data),
             (.lzma2(dictionarySize: 1 << 23), lzmaRawCompress(data, filter: LZMAFilterID.lzma2, options: lzmaOptions(preset: 6)), data),
             (.lzma2(dictionarySize: 1 << 23, sizeHint: data.count), lzmaRawCompress(data, filter: LZMAFilterID.lzma2, options: lzmaOptions(preset: 6)), data),
             (.lzfse, AppleCompression.encode(data, COMPRESSION_LZFSE), data),
@@ -52,8 +53,24 @@ func physicalFootprint() -> Int {
             (.lz4(framed: true), AppleCompression.encode(data, COMPRESSION_LZ4), data),
             (.lzbitmap, lzbitmapCompress(data), data),
             (.lzraven, lzravenCompress(data), data),
-        ]
+            (.stuffIt(.method13), StuffIt13DecoderTests.sample.stream, StuffIt13DecoderTests.sample.data),
+            (.stuffIt(.method13, decodedSize: StuffIt13DecoderTests.sample.data.count), StuffIt13DecoderTests.sample.stream, StuffIt13DecoderTests.sample.data),
+        ] + ppmd7z
     }()
+
+    /// Whether a format's stream ends only with `.finish` (its last bytes wait for the input's end, as the shared shape
+    /// allows): 7z's PPMd, whose symbols can't be suspended mid-read, so it decodes one only with the most one reads
+    /// staged. The others end by themselves.
+    static func waitsForFinish(_ format: DecompressionFormat) -> Bool {
+        if case .ppmd7z = format { true } else { false }
+    }
+
+    /// 7z's PPMd: `small-ppmd.7z`'s stream (TestData/native7z-formats, when it's there), with its size, against the
+    /// model's direct decoding.
+    static var ppmd7z: [(format: DecompressionFormat, stream: [UInt8], data: [UInt8])] {
+        guard let (stream, data) = PPMdHTests.smallPPMdReference else { return [] }
+        return [(.ppmd7z(PPMd7zDecoderTests.parameters, decodedSize: data.count), stream, data)]
+    }
 
     /// Decodes `stream` whole with `decompressor`, into exactly `capacity` bytes of room.
     static func decodeAll(
@@ -191,8 +208,9 @@ func physicalFootprint() -> Int {
                     continue
                 }
                 let concatenated = if case .xz = format { true } else { format == .zstd() }
-                let result = streamDecode(stream, outputChunk: 4096, split: split, concatenated: concatenated) { input, output throws(BytesError) in
-                    try decompressor.decompress(input, into: &output)
+                let finishes = Self.waitsForFinish(format)
+                let result = streamTransform(stream, outputChunk: 4096, split: split, concatenated: concatenated) { input, output, flush throws(BytesError) in
+                    finishes ? try decompressor.transform(input, into: &output, flush: flush) : try decompressor.decompress(input, into: &output)
                 }
                 #expect((try? result.get())?.output == data, "\(format), split \(String(describing: split))")
                 let finished = decompressor.isFinished // `#expect` doesn't take a `~Copyable` value's property.
@@ -442,8 +460,9 @@ func physicalFootprint() -> Int {
                 decompressor.reset()
                 let concatenated = if case .xz = format { true } else { format == .zstd() }
                 let split = if case .xz = format { [70_000, 3] } else { [7, 19, 1000] } // xz: at least a unit's worth
-                let streamed = streamDecode(stream, outputChunk: 4096, split: split, concatenated: concatenated) { input, output throws(BytesError) in
-                    try decompressor.decompress(input, into: &output)
+                let finishes = Self.waitsForFinish(format)
+                let streamed = streamTransform(stream, outputChunk: 4096, split: split, concatenated: concatenated) { input, output, flush throws(BytesError) in
+                    finishes ? try decompressor.transform(input, into: &output, flush: flush) : try decompressor.decompress(input, into: &output)
                 }
                 #expect((try? streamed.get())?.output == data, "\(format), streamed after reset()")
             }

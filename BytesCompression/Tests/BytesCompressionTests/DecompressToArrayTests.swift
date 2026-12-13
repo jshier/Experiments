@@ -29,8 +29,9 @@ import Testing
             #expect(Self.decode(stream, format, maximumSize: data.count - 1) == .failure(.limitExceeded), "\(format), one short")
             var decompressor = try Decompressor(for: format)
             let bytes = try decompressor.decompressAll(stream.span.bytes, maximumSize: 1 << 30)
-            // bzip2 starts at its block size (900,000 bytes at level 9); malloc rounds up a little.
-            let bound = max(4 * data.count + (64 << 10), format == .bzip2 ? 900_000 : 0) + 4096
+            // bzip2 starts at its block size (900,000 bytes at level 9); malloc rounds up, a medium allocation to 16 KiB
+            // (the 64 KiB floor and the array's header take 80 KiB: a small stream's, 7z PPMd's 929 bytes, is that).
+            let bound = max(4 * data.count + (64 << 10), format == .bzip2 ? 900_000 : 0) + (16 << 10)
             #expect(bytes.capacity <= bound, "\(format): \(bytes.capacity) for \(data.count)")
         }
     }

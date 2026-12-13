@@ -1,10 +1,14 @@
 # NativeRar
 
-RAR archives in Swift: RAR 5.0 and later (RAR5's container, compression algorithms 0 and 1, which RAR 5 to 7 write),
-single archives, self-extractors, and volume sets, listed, verified, and extracted through Disk. RAR 1.5–4.x archives
-are recognized and refused for now (`RarError.unsupportedVersion`). The decoder is BytesCompression's `RAR5Decoder`;
-checksums are Bytes' CRC-32 and BytesCrypto's BLAKE2sp. Writeups/RAR-Plan-2026-12-09.md is the plan (this is its
-step 3, RAR5).
+RAR archives in Swift, every version from RAR 1.4 to RAR 7: single archives, self-extractors, and volume sets,
+listed, verified, and extracted through Disk. RAR 5 and later (RAR5's container, compression algorithms 0 and 1) decode
+through BytesCompression's `RAR5Decoder`; RAR 1.4–4.x (`Headers15.swift`: 1.4's `RE~^` and 1.5–4.x's block headers)
+through its `RAR4Decoder`: RAR 1.5's compression, 2.0/2.6's with audio, and 2.9–4.x's LZ with RarVM's standard filters
+and PPMd. RAR 1.3's compression (unpack version 13, which RAR 1.4 archives may hold) isn't supported: such a file
+fails with `RarError.unsupportedMethod`, the later files of its solid stream with `RarError.precedingFailure` (naming
+it, as for any file that breaks a stream), and the archive's other files are read. (unrar decodes damaged data into
+wrong bytes and goes on, so later files of the stream may still extract there; our decoders stop at the damage.) Checksums are Bytes' CRC-32 and CRC16
+and BytesCrypto's BLAKE2sp. Writeups/RAR-Plan-2026-12-09.md is the plan.
 
 ```swift
 import NativeRar
@@ -21,21 +25,40 @@ let summary = try await archive.extract(to: "/tmp/out")      // `unrar x`, with 
   main, file, service, encryption, and end headers, each CRC-checked; extra records (encryption, BLAKE2sp hash, times
   to the nanosecond, versions, links and file copies, owner). The archive comment (`CMT`) is read; quick-open,
   recovery, ACL, and stream service headers are skipped.
-- **Volumes**: `name.partN.rar` and `name.rar`, `name.r00`, …, found from any volume as unrar finds them (a first
-  volume may be `name.part1.exe`); each mapped once. A missing volume is an error naming it; one that isn't the set's
+- **Volumes**: `name.partN.rar` and `name.rar`, `name.r00`, …, and sets numbered from `name.000`, found from any
+  volume as unrar finds them (a first volume may be `name.part1.exe`); each mapped once. A missing volume is an error naming it; one that isn't the set's
   (its number, its solid flag, a split file that doesn't continue) is refused. A split file's parts are checked against
   the checksums each volume records for its part.
-- **Data**: stored files from the mapping; compressed files through `RAR5Decoder` (dictionaries up to 4 GiB by default,
-  unrar's limit; RAR7's up to 64 GiB with `maximumDictionarySize`), solid streams decoded once in order. As unrar, a
+- **Data**: stored files from the mapping; compressed files through `RAR5Decoder` or `RAR4Decoder` (dictionaries up
+  to 4 GiB by default, unrar's limit; RAR7's up to 64 GiB with `maximumDictionarySize`), solid streams decoded once in order. As unrar, a
   file is right when its checksum is (a file whose data ends before its stated size, without a checksum, is written as
   far as it goes), and its data is the decoder's output up to its stated size (`UnpWriteData`): the rest of a filtered
   block written past it is dropped, and not checksummed. A compressed file with no data at all is decoded (to nothing)
   and checked.
 - **Memory**: the catalog keeps 88 bytes an entry, its names in one arena; stream tables cost their files, not the
-  sizes they claim; decoders' windows come from a budget (`decoderMemory`, 1 GiB), granted to streams in order.
-- **Encryption**: parsed, not decrypted yet. Encrypted files fail with `passwordRequired` (no password) or
-  `unsupportedFeature` (a password given); an archive with encrypted headers can't be opened. AES-256-CBC and
-  PBKDF2-HMAC-SHA256 slot in at `Decryption` (Encryption.swift).
+  sizes they claim; decoders' windows and PPMd models (each model's size peeked from its stream's first packed bytes)
+  come from a budget (`decoderMemory`, 1 GiB), granted to streams in order. Verification claims small consecutive
+  streams together, one budget ticket a batch. RAR 1.5–4.x decoders make no larger PPMd model than their share paid
+  for (a per-stream limit in `RAR4Decoder.reset`): a block asking for more (a stream switching to PPMd) fails
+  `limitExceeded`. Verification then verifies the stream again with the largest model's share after the other
+  streams; a writer decoding a file whole waits for a share with a larger model (twice the last, or what's asked for)
+  and decodes it again; a stream worker takes one from the budget if it's free at once
+  (`AsyncOrderedByteBudget.tryAcquire`, never waiting) and decodes the stream again from its start, and otherwise
+  defers the rest of the stream: its files' writers throw Disk's `deferred` (Disk removes what they wrote and parks
+  them), and after the first pass the stream is decoded again with the largest model's share while Disk queues the
+  parked files again (`Planner.deferredTags()`, `requeueDeferred(_:)`; `Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`).
+- **Encryption**: RAR5's AES-256-CBC (PBKDF2-HMAC-SHA256 keys, the password check value, checksums MAC'd with the
+  key), RAR 2.9–4.x's AES-128 (unrar's SHA-1 key derivation, its long-password quirk included), and RAR 2.0's, 1.5's,
+  and 1.3's ciphers; encrypted headers, across volumes, all on BytesCrypto's primitives. Keys are derived once per
+  salt (`KeyCache`). Without a password an encrypted file fails `passwordRequired`, with a wrong one
+  `passwordIncorrect`.
+- **What's wiped** (BytesCrypto's `secureZero`): the password's encodings (UTF-16, UTF-8, the old ciphers' bytes),
+  RAR 2.9–4.x's password-and-salt buffers (the batch of 64 copies included), the SHA-1 states and digests of its key
+  derivation, RAR5's PBKDF2 chain and its key, MAC key, and check value once the decryptor has them, and, when the
+  archive goes, the kept MAC keys, check values, and IVs. **Not wiped**: the `String` password itself (Swift gives no
+  way to), BytesCrypto's own temporaries in `PasswordEncoding`, the AES round keys inside every `CBCDecryptor` and its
+  copies (kept per salt for the archive's life, copied per file), and the old ciphers' running keys and substitution
+  tables, which live in each file's decryption until it ends.
 
 ## Extraction
 

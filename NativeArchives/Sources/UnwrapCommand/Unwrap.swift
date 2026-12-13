@@ -18,7 +18,7 @@ import System
 public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit only for internal types; `run` captures it
     public static let configuration = CommandConfiguration(
         commandName: "unwrap",
-        abstract: "Expand, extract, list, and verify archives: ZIP, 7z, RAR, Apple Archive (.aar), Apple Encrypted Archive (.aea), xip (.xip), tar, cpio, compressed files (.gz, .bz2, .xz, .zst, .lzma), and MacBinary, BinHex, uuencode, and AppleSingle.",
+        abstract: "Expand, extract, list, and verify archives: ZIP, 7z, RAR, StuffIt (.sit, .sea, .sitx), Apple Archive (.aar), Apple Encrypted Archive (.aea), xip (.xip), XAR (.xar), tar, cpio, compressed files (.gz, .bz2, .xz, .zst, .lzma, .lz, .br), and MacBinary, BinHex, uuencode, and AppleSingle.",
         discussion: """
         Without -d, each archive is expanded beside itself as Archive Utility expands it: one top-level item moved out, \
         several in a folder named after the archive, the archive's quarantine on everything. With -d, into that \
@@ -100,8 +100,8 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
     var noVerify = false
 
     // The defaults' rules are in the help; argument-parser adds this machine's values.
-    @Option(name: .long, help: "Segments decoded at once, one task each: one per active core.")
-    var decodeThreads = ProcessInfo.processInfo.activeProcessorCount
+    @Option(name: .long, help: "Decoded at once, one task each: the Apple formats' segments (default: one per active core), RAR's streams and 7z's folders (default: one per writer), ZIP's entries when verifying (default: one per active core).")
+    var decodeThreads: Int?
 
     @Option(name: .long, help: "Writers in file system calls at once: a quarter of the performance cores, 2 to 5.")
     var fileSystemWidth = DiskDefaults.fileSystemWidth
@@ -139,10 +139,24 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
         await main(nil)
     }
 
+    /// `arguments` parsed and validated as the command line would be (for tests, which don't import ArgumentParser).
+    ///
+    /// - Throws: ArgumentParser's error for arguments the command line refuses.
+    package static func parsed(_ arguments: [String]) throws -> Unwrap {
+        try parse(arguments)
+    }
+
+    /// The most decode or writer threads asked for: far past any machine's cores, and far below where counts derived
+    /// from them (buffers, batch targets) overflow.
+    static let maximumThreads = 4096
+
     public func validate() throws {
         guard !archives.isEmpty else { throw ValidationError("No archive given.") }
-        guard decodeThreads >= 1, writerThreads >= 1, fileSystemWidth >= 1 else {
+        guard (decodeThreads ?? 1) >= 1, writerThreads >= 1, fileSystemWidth >= 1 else {
             throw ValidationError("--decode-threads, --writer-threads, and --file-system-width must be at least 1.")
+        }
+        guard (decodeThreads ?? 1) <= Self.maximumThreads, writerThreads <= Self.maximumThreads else {
+            throw ValidationError("--decode-threads and --writer-threads can be at most \(Self.maximumThreads).")
         }
         guard (extraBuffers ?? 0) >= 0 else { throw ValidationError("--extra-buffers can't be negative.") }
         if rangeOffset.map({ $0 < 0 }) == true || rangeSize.map({ $0 < 0 }) == true {
@@ -327,7 +341,11 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
 
     private var options: ArchiveOptions {
         var options = ArchiveOptions()
-        options.read.decodeThreads = decodeThreads
+        // Unset, each format keeps its own default.
+        if let decodeThreads {
+            options.read.decodeThreads = decodeThreads
+            options.decoders = decodeThreads
+        }
         options.read.input = input
         options.read.extraBuffers = extraBuffers
         options.read.verifyMACs = !noVerify
@@ -457,6 +475,13 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
         case let .rar(rar):
             let volumes = rar.volumePaths.count
             Console.out("RAR5, \(rar.entries.count) entries\(volumes > 1 ? " in \(volumes) volumes" : "")\(rar.isSolid ? ", solid" : "")\(rar.isLocked ? ", locked" : "")")
+        case let .stuffIt(archive, _):
+            let entries = archive.entries
+            let forks = entries.reduce(0) { $0 + ($1.resourceFork == nil ? 0 : 1) }
+            Console.out("\(archive.format), \(entries.count) entries, \(forks) with resource forks\(archive.hasEncryptedForks ? ", encrypted" : "")")
+        case let .xar(archive):
+            let entries = archive.entries
+            Console.out("XAR, \(entries.count) entries, \(entries.reduce(0) { $0 + $1.size }) bytes")
         }
     }
 

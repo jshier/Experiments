@@ -477,3 +477,161 @@ Phase B above plus Disk's allocation-free lane jobs and Bytes' `RawStorage` and 
 Thresholds re-taken: `Open-7volumes` 191 → 168, `Open-solid` 11 → 10, `Verify-solid` 25 (unchanged: the process's first
 verification). Extract-7volumes' time: `round-after` read 1,035 ms against 415 with two samples; two quiet reruns read
 358–544 ms, so no change is claimed. Fast tests 59 pass (one known issue), bulk 4.
+
+## Parallel verification's contended reference counts (2026-12-12; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+howfar (RAR 4, 41,231 files) verified 20 times in one process (a release driver, `/usr/bin/time -l`), before and after:
+
+| Run | Wall | CPU | Instructions | Cycles | Cycles/instruction |
+|---|---|---|---|---|---|
+| 1 thread, before | 30.29 s | 30.24 s | 331.5 G | 111.0 G | 0.335 |
+| 1 thread, after | 30.00 s | 29.93 s | 330.6 G | 110.1 G | 0.333 |
+| default workers, before | 2.51 s | 53.04 s | 331.8 G | 187.8 G | 0.566 |
+| default workers, after | 1.55 s | 32.04 s | 330.7 G | 112.8 G | 0.341 |
+
+Same instructions, 40% fewer cycles in parallel: cycles per instruction within 2.5% of one thread. `Tools/profile
+--top-functions` on the parallel run put `swift_retain` and `swift_release` at 35% of every worker's samples (none on
+one thread), and stacks from `sample` named the callers: `DataReader.readDecoded` and `ArchiveStorage.ppmdModel`
+copying an `ArchiveStorage.Volume` (`archive.volumes[v].file` retains the `MappedFile` and the path's storage) once per
+slice and once per stream. Twenty-four threads retaining the same few objects bounce their cache lines. The storage
+now keeps `files` (the mappings) and `mappings` (their buffers) apart from the paths; `withBytes` makes its span from
+the buffer and touches no reference count. Removing the per-file `let catalog = archive.catalog` copies (`start`,
+`window`, the per-stream verify) changed nothing measurable but stays (it's the same hazard).
+
+## Phase 5: verification against unrar and 7-Zip (2026-12-12; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+Release `unwrap -t` (NativeArchives) against unrar 7.30 (`t -idq`) and 7-Zip's `7zz t` with its RAR codec
+(`TestData/rar-references`; Homebrew's `7zz` has none), `Tools/compare-runs --rounds 2`, interleaved. Load average
+8–13 from other agents' builds during the run: wall times are a few percent high; instructions and cycles hold.
+Fastest wall of two, CPU time, instructions, cycles, peak memory.
+
+One thread (`--decode-threads 1`, `-mt1`, `-mmt1`):
+
+| Archive | unwrap | unrar | 7zz |
+|---|---|---|---|
+| howfar (41,231 files, LZ) | 1.56 s, 16.9 G, 5.64 G cycles, 15.5 MiB | 3.42 s, 26.5 G, 12.4 G cycles, 6.6 MiB | 3.00 s, 23.8 G, 10.9 G cycles, 16.0 MiB |
+| MITgcm_c67k | 0.56 s, 5.67 G, 2.03 G cycles, 9.7 MiB | 1.09 s, 10.3 G, 3.96 G cycles, 10.8 MiB | 0.93 s, 8.68 G, 3.34 G cycles, 9.3 MiB |
+| S3 (PPMd) | 1.17 s, 11.2 G, 4.24 G cycles, 10.3 MiB | 2.00 s, 21.0 G, 7.27 G cycles, 11.5 MiB | 1.63 s, 16.2 G, 5.91 G cycles, 9.3 MiB |
+| code4bench (solid) | 3.87 s, 39.1 G, 14.1 G cycles, 9.2 MiB | 8.09 s, 53.5 G, 29.3 G cycles, 6.5 MiB | 7.70 s, 52.6 G, 27.9 G cycles, 7.4 MiB |
+
+Defaults (each tool's own threads):
+
+| Archive | unwrap (wall, CPU, cycles, peak) | unrar | 7zz |
+|---|---|---|---|
+| howfar | 0.11 s, 1.64 s, 5.82 G, 94.8 MiB | 3.63 s, 4.42 s, 15.8 G, 6.9 MiB | 2.99 s, 2.98 s, 10.9 G, 15.9 MiB |
+| MITgcm_c67k | 0.09 s, 0.59 s, 2.15 G, 100.5 MiB | 1.14 s, 1.40 s, 5.02 G, 11.0 MiB | 0.92 s, 0.91 s, 3.35 G, 9.2 MiB |
+| S3 | 0.07 s, 1.25 s, 4.34 G, 77.0 MiB | 2.04 s, 2.27 s, 8.29 G, 11.8 MiB | 1.62 s, 1.61 s, 5.90 G, 9.2 MiB |
+| code4bench | 3.06 s, 3.92 s, 14.2 G, 38.7 MiB | 7.35 s, 8.21 s, 30.5 G, 6.8 MiB | 7.65 s, 7.64 s, 27.8 G, 7.4 MiB |
+
+Single-threaded, unwrap takes 46–58% of unrar's time and 50–72% of 7zz's. In parallel it verifies independent
+streams at once (neither tool does for RAR 4: their threads work inside one stream), so howfar takes 3% of unrar's
+time; code4bench is one solid stream, which nothing splits. Parallel cycles now match one thread's (howfar 5.82 G
+against 5.64 G; 9.61 G before the reference-count fix above).
+
+## Final: verification against unrar and 7-Zip on a quiet machine (2026-12-12, after the lookahead order and the review's fixes)
+
+Apple M3 Ultra (24 performance + 8 efficiency cores), macOS 27.2.1, Xcode's Swift 6.4.4; load average 3–4, no builds
+running. Release `unwrap -t` against `TestData/rar-references/unrar t` and `7zz t`, `Tools/compare-runs` (3
+interleaved rounds, code4bench 1), minimum wall; instructions and cycles per process; peak memory.
+
+One thread each (`--decode-threads 1`, `-mt1`, `-mmt1`):
+
+| Archive | unwrap | unrar | 7zz | Instructions (unwrap / unrar / 7zz) | Cycles | Peak memory |
+|---|--:|--:|--:|---|---|---|
+| howfar | 1.32 s | 3.12 s | 2.74 s | 17.1 / 26.5 / 23.8 G | 5.25 / 12.4 / 10.8 G | 15.5 / 6.6 / 15.9 MiB |
+| MITgcm | 0.45 s | 0.99 s | 0.82 s | 5.91 / 10.3 / 8.68 G | 1.83 / 3.96 / 3.32 G | 9.8 / 10.8 / 9.1 MiB |
+| S3 (PPMd) | 1.02 s | 1.84 s | 1.47 s | 11.6 / 21.0 / 16.2 G | 4.00 / 7.27 / 5.90 G | 10.2 / 11.5 / 9.3 MiB |
+| code4bench | 3.50 s | 7.42 s | 7.07 s | 39.1 / 53.5 / 52.6 G | 12.9 / 29.2 / 27.8 G | 9.3 / 6.5 / 7.3 MiB |
+
+Each with its default threads:
+
+| Archive | unwrap | unrar | 7zz | Peak memory (unwrap / unrar / 7zz) |
+|---|--:|--:|--:|---|
+| howfar | 0.10 s | 3.37 s | 2.72 s | 96.7 / 6.8 / 15.9 MiB |
+| MITgcm | 0.07 s | 1.07 s | 0.83 s | 101 / 11.0 / 9.2 MiB |
+| S3 (PPMd) | 0.06 s | 1.91 s | 1.47 s | 80.1 / 11.8 / 9.3 MiB |
+| code4bench | 2.56 s | 6.98 s | 6.96 s | 35.8 / 6.6 / 7.4 MiB |
+
+- One thread against one thread: 2.1–2.4× unrar's speed and 1.4–2.1× 7zz's, with 26–45% fewer instructions and
+  45–56% fewer cycles than either.
+- Default against default: 2.7–32× faster (neither reference verifies RAR in parallel; code4bench is one solid stream,
+  so ours runs it on one decoder with checksums and reading beside it).
+- The stretch goal holds on every archive: our single thread beats both references' defaults.
+- Peak memory is the trade: parallel verification holds a decoder window and buffers per worker (80–101 MiB here);
+  one thread is within a few MiB of the references.
+
+## RAR 1.5–4.x PPMd budget in extraction, round 1 (2026-12-12; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The plan is in `Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`, with its "Decisions after review".
+
+**What changed:**
+- `RAR4Decoder` takes its PPMd limit per stream, in `reset(for:solid:decodedSize:maximumPPMdMemory:)`, and says what
+  a refused block asked for (`requestedPPMdMemory`). Changing the limit keeps the decoder: the writer proposal's 3%
+  came from the rebuilds this removes.
+- A writer decoding a file whole retries with the model asked for. It decodes the file again and checks the prefix
+  it already wrote.
+- A stream worker takes the model asked for from the budget if it's free at once (`tryAcquire`). It then decodes the
+  stream again from its start, comparing the bytes still in the current chunk.
+
+**S3's 34 retries.** These are the files decoded whole whose peek is 0 but that hit PPMd. Their first packed byte has
+the top bit clear (an LZ block: 0x00 in 30 files, 0x0D, 0x16, 0x1A), and their second block resets a 25 MiB model.
+They're real early switches, and the peek reads them right: it can't see past an LZ block without decoding it. All
+have known sizes of at most 8 MiB, so nothing is written before the switch (`written == 0`), and each retry costs its
+prefix's decoding once plus a 25 MiB share.
+
+**Measured.** Release `unwrap`, the commit before against this round, `Tools/compare-runs --rounds 5`, fastest of
+five. Columns: wall, CPU, instructions, cycles, peak memory.
+
+| Run | Before | After |
+|---|---|---|
+| S3 `-d` | 0.160 s, 1.83 s, 15.7 G, 6.61 G cycles, 130.7 MiB | 0.170 s, 1.88 s, 15.7 G, 6.09 G cycles, 128.3 MiB |
+| howfar `-d` | 1.91 s, 6.06 s, 52.2 G, 21.6 G cycles, 220.8 MiB | 1.37 s, 5.43 s, 46.7 G, 19.5 G cycles, 219.4 MiB |
+| S3 `-t` | 0.060 s, 1.13 s, 11.7 G, 4.09 G cycles, 80.6 MiB | 0.060 s, 1.13 s, 11.7 G, 4.09 G cycles, 77.0 MiB |
+
+- S3 extraction is unchanged within noise. The writer proposal measured +0.45 G instructions and +21 MiB peak, from
+  rebuilding decoders.
+- howfar's rows write 41,231 files and vary with the file system.
+
+## RAR 1.5–4.x PPMd budget in extraction, round 2: deferral (2026-12-13; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
+
+The plan's "Round 2 as built" (`Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`) has the details.
+
+**What changed.**
+- A stream worker that can't take a larger PPMd model from the budget at once no longer fails the stream. It defers
+  the rest of it: files from the one being decoded on (the one being drained, on that path) throw Disk's new
+  `DiskError.deferred`. Disk removes what they wrote, takes their streamed bytes back out of the progress, and parks
+  them (a `parked` job state).
+- After the first pass, each deferred stream is decoded again by the stream workers, on the pool's spare segment, at
+  the largest model's share from the same budget. Disk queues the parked files again meanwhile
+  (`Planner.deferredTags()`, `requeueDeferred(_:)`).
+- The crafted LZ→PPMd archives now extract through the stream workers at a 1 MiB budget, as `unrar x` does, which
+  they failed `limitExceeded` before. So do archive1 and simple4 with no model budgeted.
+- The round 1 review's fixes:
+  - `raise`, and the writer retry, take twice the model held (at most 257 MiB, or what's asked for if more), so a
+    stream is decoded again a few times, not once per larger reset.
+  - Replayed bytes count apart in the probe.
+
+**Replays, the review's probe.** A solid stream of 16 files whose PPMd resets ask for 2, 3, …, 17 MiB, through the
+stream workers at 1 GiB:
+- Before, it was decoded again at every file: 9.1 times the stream's bytes in all (the review's measurement).
+- Now the model is raised at 2, 4, 8, 16 and 32 MiB. `largerModelsAreTakenGeometrically` holds replays to at most
+  2.5 times the stream and first decodes to 1.25 times. Turning the doubling off fails it.
+
+**Measured.** Release `unwrap`, round 1's code against this round's, `Tools/compare-runs --rounds 5`, fastest of
+five. Columns: wall, CPU, instructions, cycles, peak memory.
+
+| Run | Before (round 1) | After (round 2) |
+|---|---|---|
+| S3 `-d` | 0.150 s, 1.80 s, 15.7 G, 6.50 G cycles, 129.3 MiB | 0.150 s, 1.71 s, 15.5 G, 6.14 G cycles, 127.8 MiB |
+| howfar `-d` | 1.27 s, 5.51 s, 47.4 G, 19.7 G cycles, 218.0 MiB | 1.31 s, 5.22 s, 46.6 G, 18.6 G cycles, 216.3 MiB |
+| S3 `-t` | 0.060 s, 1.13 s, 11.7 G, 4.09 G cycles, 77.0 MiB | 0.060 s, 1.13 s, 11.7 G, 4.08 G cycles, 76.9 MiB |
+
+Neither archive defers, so the common path costs one `isDeferred` check per chunk written and one scan of the tables
+after the first pass. The differences are within noise: howfar's rows write 41,231 files.
+
+### `Allocations-Verify-howfar-1thread`'s threshold: 35 → 42 mallocs (2026-12-13)
+
+Its three samples are 15, 15, and 42 mallocs (p90 of three is the largest). The threshold of 35 predates verification's
+batches (a few arrays per verification, `RarVerifier.batches`), which cut parallel verification's syscalls 97%; the
+trees before both PPMd budget rounds measure the same 15/42. One verification of howfar's 29,210 entries allocating
+15–42 times stays the goal; the threshold follows the measurement.

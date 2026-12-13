@@ -1002,8 +1002,14 @@ sub analyze {
         if ($innermost && $checking) {
             # An op names a mnemonic, optionally without its numeric or lane suffix: `zip` matches `zip1.16b`, `tbl`
             # matches `tbl.16b`, `ld3.16b` only itself, and `bl` matches `bl` but not `tbl` or `blr`.
+            # The verdicts are ops too: `vector128` (a q-register load prints as plain `ldr`), `vector64`, `scalar`.
             my @mnemonics = map { $_->{mnemonic} } @insns[@indexes];
-            my $present = sub { my $op = shift; scalar grep { /^\Q$op\E(?:$|[.\d])/ } @mnemonics };
+            my %verdicts = (vector128 => !!$v128, vector64 => !$v128 && !!$v64, scalar => !$v128 && !$v64);
+            my $present = sub {
+                my $op = shift;
+                return $verdicts{$op} ? 1 : 0 if exists $verdicts{$op};
+                scalar grep { /^\Q$op\E(?:$|[.\d])/ } @mnemonics;
+            };
             my $ok = !grep { !$present->($_) } keys %require;
             $ok &&= !grep { $present->($_) } keys %forbid;
             $satisfied ||= $ok;

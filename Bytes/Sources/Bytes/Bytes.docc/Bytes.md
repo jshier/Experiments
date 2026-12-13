@@ -73,7 +73,7 @@ Beyond the types below, `Bytes` extends the standard library (DocC can't link th
 `append(byteCapacity:writing:)`, `append(alignedByteCapacity:writing:)`, `append(byteCapacity:mode:writing:)`, `[UInt8](copying:)`, `append(copying:)`,
 `append(_:as:)` (an integer in an ``IntegerEncoding``, for test data), and
 `withOutputRawSpan(overwritingFrom:_:)` on `Array` (the last also on `MutableSpan<UInt8>` and
-`MutableRawSpan`); `[UInt8](hexadecimal:)` and `String(hexadecimal:uppercase:)` for hexadecimal text;
+`MutableRawSpan`); `[UInt8](hexadecimal:)`, `append(hexadecimal:)`, and `String(hexadecimal:uppercase:)` for hexadecimal text;
 `String(utf8Capacity:writing:)`, which passes an ``AlignedBytesWriter``;
 `withBytesWriter`, `withAlignedBytesWriter`, and `withBytesWriter(mode:_:)` on `OutputSpan` and `OutputRawSpan`;
 `withLentBytes(_:)` on `RawSpan` and `MutableRawSpan`, and `withLentFreeCapacity(_:)` on `OutputRawSpan` (see ``LentBytes``); `append(copying:)` and
@@ -210,6 +210,10 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 
 - ``GenericBytesWriter/write(hexadecimal:uppercase:)``
 
+### Code page 437
+
+- ``CodePage437``
+
 ### Dates and times
 
 - ``UTCDateTime``
@@ -222,6 +226,7 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``ByteLanes/matching(in:)``
 - ``ByteLanes/asciiDigits``
 - ``ByteLanes/lookup(in:)-(SIMD16<UInt8>)``
+- ``ByteLanes/lookup(in:)-(((SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>)))``
 - ``ByteLanes/deinterleave(_:_:_:)``
 - ``ByteLanes/interleave(_:_:_:)``
 
@@ -241,6 +246,9 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``HuffmanTable``
 - ``HuffmanTable/CanonicalCode``
 - ``CRC32``
+- ``CRC32/byteTable``
+- ``CarrylessFold``
+- ``CRC16ARC``
 - ``Adler32``
 - ``RunningChecksum``
 

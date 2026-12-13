@@ -195,14 +195,30 @@ notary_profile() {
   fi
 }
 
+# team_requirement IDENTIFIER TEAM: the designated requirement the app's Release builds and every build of the tool
+# sign with (UNWRAP_REQUIREMENTS_FLAGS in the project), as codesign -d -r- prints it. Not the app's Debug builds: the
+# app's flags also sign Xcode's debug and preview dylibs, whose identifiers differ, and an identifier the requirement
+# doesn't name fails verification. Privacy permissions (TCC: Downloads, Desktop, removable volumes) are kept
+# against the requirement of the build they were granted to, and the default one names the certificate kind: Developer
+# ID for releases, and each "Apple Development: NAME (ID)" certificate for local builds. With the same bundle
+# identifier, a local Release build and the release then invalidate each other's grants, and macOS asks again each time
+# the other one runs (2026-12-13). Any Apple-issued certificate of the team satisfies this one, so a grant made to a
+# local build covers releases too. Xcode's Developer ID export re-signs with its default requirement (it drops
+# --requirements: 1.2.1's export), which is the same in every release, whatever the certificate; preflight checks that
+# a release satisfies this one. The embedded tool keeps its own (the copy phase doesn't re-sign it: sign-on-copy would
+# give it the app's flags, and so the app's identifier).
+team_requirement() {
+  echo "anchor apple generic and identifier \"$1\" and certificate leaf[subject.OU] = \"$2\""
+}
+
 # preflight APP: what the notary service and Gatekeeper require of a Developer ID app, checked here (nothing is sent):
 # the Release bundle, a MAJOR.MINOR.PATCH version and a numeric build, no coverage counters, a signature codesign
-# --strict accepts, and every Mach-O signed with a Developer ID Application certificate, a secure timestamp, and the
-# Hardened Runtime, without get-task-allow (nor, on Contents/Helpers' tool, a profile's application identifier). Not `syspolicy_check notary-submission`: on macOS 27.2.1 it rejected every
+# --strict accepts, and every Mach-O signed with a Developer ID Application certificate, a secure timestamp, the
+# team's requirement satisfied (team_requirement), and the Hardened Runtime, without get-task-allow (nor, on Contents/Helpers' tool, a profile's application identifier). Not `syspolicy_check notary-submission`: on macOS 27.2.1 it rejected every
 # export ("Gatekeeper rejected this file"; SecAssessmentCreate returns -50), including 1.0.0 (1), which the notary
 # service accepted with no issues (2026-12-06).
 preflight() {
-  local app=$1 failed=0 plist id version build file info entitlements
+  local app=$1 failed=0 plist id version build file info entitlements requirement
   plist="$app/Contents/Info.plist"
   id=$(plutil -extract CFBundleIdentifier raw "$plist" 2> /dev/null)
   version=$(plutil -extract CFBundleShortVersionString raw "$plist" 2> /dev/null)
@@ -219,6 +235,9 @@ preflight() {
     grep '^Authority=Developer ID Application: ' <<< "$info" > /dev/null || { echo "preflight: not signed with a Developer ID Application certificate: $file"; failed=1; }
     grep '^Timestamp=' <<< "$info" > /dev/null || { echo "preflight: no secure timestamp: $file"; failed=1; }
     grep -E 'flags=0x[0-9a-f]+\([^)]*runtime' <<< "$info" > /dev/null || { echo "preflight: no Hardened Runtime: $file"; failed=1; }
+    requirement=$(team_requirement "$(sed -n 's/^Identifier=//p' <<< "$info")" "$(sed -n 's/^TeamIdentifier=//p' <<< "$info")")
+    codesign --verify -R "=$requirement" "$file" > /dev/null 2>&1 ||
+      { echo "preflight: doesn't satisfy the team's requirement ($requirement): $file"; failed=1; }
     entitlements=$(codesign -d --entitlements - --xml "$file" 2> /dev/null | plutil -convert json -o - - 2> /dev/null)
     if jq -e '."com.apple.security.get-task-allow" == true' > /dev/null <<< "$entitlements"; then
       echo "preflight: get-task-allow is set: $file"
@@ -964,6 +983,7 @@ if [ ${#archives[@]} -eq 0 ]; then
     sdk-shaped/sdk.7z
     sdk-compressed/sdk.tar sdk-compressed/sdk.tar.bz2 sdk-compressed/sdk.tar.xz sdk-compressed/sdk.tar.lzma
     sdk-compressed/sdk.tar.zst sdk-compressed/sdk.tar.lz4 sdk-compressed/sdk.tar.lzfse sdk-compressed/sdk.tar.Z
+    sdk-compressed/sdk.tar.br sdk-compressed/sdk.tar.lz sdk-compressed/sdk-members.tar.lz
     archive-coverage/tree-raw.aar archive-coverage/tree-zlib-4m.aar archive-coverage/tree-lzfse-1m.aar
     archive-coverage/tree-lz4-64k.aar archive-coverage/tree-lzma-256k.aar archive-coverage/tree-lzbitmap-16k.aar
     archive-coverage/tree-lzraven-1m.aar archive-coverage/tree-ditto.zip archive-coverage/tree-zip-y.zip

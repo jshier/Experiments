@@ -285,6 +285,33 @@ import Testing
         #expect(budget.largestHeld == 25)
     }
 
+    /// `tryAcquire` takes free bytes at once, outside ticket order; it's refused when they don't fit (never alone past
+    /// the capacity), while the ticket whose turn it is waits for room (that room is the ticket's), and once closed.
+    @Test func orderedBudgetTakesFreeBytesWithoutWaiting() async {
+        let budget = AsyncOrderedByteBudget(capacity: 10)
+        #expect(await budget.acquire(0, bytes: 4))
+        #expect(budget.tryAcquire(bytes: 5))
+        #expect(budget.largestHeld == 9)
+        #expect(!budget.tryAcquire(bytes: 2))
+        #expect(!budget.tryAcquire(bytes: 11))
+        await withDiscardingTaskGroup { group in
+            // Ticket 1 waits for 3: free bytes are its, so a take of 1 (which would fit) is refused until it's granted.
+            group.addTask { #expect(await budget.acquire(1, bytes: 3)) }
+            await Self.until { budget.waiting == 1 }
+            #expect(!budget.tryAcquire(bytes: 1))
+            budget.release(5)
+            await Self.until { budget.waiting == 0 }
+        }
+        // 4 + 3 held: 3 free.
+        #expect(budget.tryAcquire(bytes: 3))
+        #expect(!budget.tryAcquire(bytes: 1))
+        budget.release(10)
+        #expect(budget.tryAcquire(bytes: 10))
+        budget.release(10)
+        budget.close()
+        #expect(!budget.tryAcquire(bytes: 1))
+    }
+
     /// Closing wakes every waiter with `false`, and later requests get `false`.
     @Test func closingABudgetWakesEveryWaiter() async {
         let ordered = AsyncOrderedByteBudget(capacity: 1)
