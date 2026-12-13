@@ -443,7 +443,8 @@ cask_text() {
 #      these files (an earlier run stopped midway), otherwise refused unless REPLACE=true (a rebuild under the same
 #      version: Homebrew won't offer it as an upgrade).
 #   4. The release vVERSION on RELEASE_REPO: none yet (made, marked latest, with notes NOTES, a Markdown file, or the
-#      default: the version, its requirements, the casks; not the files, which the release lists itself); published
+#      default: the version and its requirements; not the files, which the release lists itself, nor how to install,
+#      which the README says); published
 #      with these very files (left alone); a draft
 #      (refused: an interrupted run's; delete it); published with other files (refused unless REPLACE=true, which
 #      replaces the assets and the notes). Each asset is then downloaded back from its public URL and checked.
@@ -550,11 +551,6 @@ publish_in() {
   else
     cat > "$notes" << EOF
 Unwrap $version (build $build), for macOS $minimum or later on Apple silicon. Signed with a Developer ID and notarized.
-
-## Install with Homebrew
-
-- The app, with the \`unwrap\` command-line tool inside: \`brew install --cask jshier/tap/unwrap-app\`
-- The \`unwrap\` tool alone: \`brew install --cask jshier/tap/unwrap\`
 EOF
   fi
 
@@ -726,7 +722,7 @@ flag "--bump <part>" help="first raise the build number, and for patch, minor, o
 flag "--notarize" help="then notarize the export, staple it, and zip it: uploads the app to Apple"
 flag "--publish" help="after --notarize, publish it: the GitHub release and the Homebrew casks (mise run publish)"
 flag "--tap <dir>" help="for --publish: the jshier/homebrew-tap checkout (default: ~/Code/homebrew-tap)"
-flag "--notes <file>" help="for --publish: the release's notes, Markdown (default: the version, its requirements, the casks)"
+flag "--notes <file>" help="for --publish: the release's notes, Markdown (default: the version and its requirements)"
 flag "--replace" help="for --publish: allow publishing a version the tap already has (mise run publish --replace)"
 flag "--profile <name>" help="notarytool keychain profile for --notarize (default: $UNWRAP_NOTARY_PROFILE, else unwrap, else the pre-rename nunarchiver)"
 flag "--xcode <app>" help="the Xcode to archive with (default: the selected one, or the newest release Xcode if that's a beta)"
@@ -881,7 +877,7 @@ shell = "bash -c"
 usage = '''
 flag "--dry-run" help="check the export and the casks, and show the release notes and the casks' diff, without sending anything"
 flag "--tap <dir>" help="the jshier/homebrew-tap checkout (default: ~/Code/homebrew-tap)"
-flag "--notes <file>" help="the release's notes, Markdown (default: the version, its requirements, the casks)"
+flag "--notes <file>" help="the release's notes, Markdown (default: the version and its requirements)"
 flag "--replace" help="publish files other than those the release or the casks already name for this version (a rebuild; Homebrew won't offer it as an upgrade)"
 flag "--output <dir>" help="where to look for the newest export (default: ~/Scratch/unwrap-release.noindex)"
 arg "[export]" help="the export folder holding Unwrap-VERSION.zip (default: the output directory's export with the highest build number)"
