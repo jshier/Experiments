@@ -1,3 +1,4 @@
+import Bytes
 import BytesAsync
 import Darwin
 import Synchronization
@@ -736,15 +737,17 @@ extension Planner {
             // symbolic link `ELOOP`, as `openat` with `O_DIRECTORY | O_NOFOLLOW_ANY` does (without it, `setattrlistat`
             // takes any item there but a link: a probe set an outside file's mode through a hard link).
             var attributes = destination.attributes(fix.metadata, mode: final, created: created, compressed: false)
-            // On the stack: at most 1,024 bytes (checked above), `withUnsafeTemporaryAllocation`'s limit.
-            try withUnsafeTemporaryAllocation(byteCount: fix.count + 2, alignment: 1) { buffer throws(DiskError) in
-                // Unsafe (the next three): the path's bytes, a `/`, and a NUL into the buffer, then the buffer as a C
-                // string to `apply`. Safe: `path` has `fix.count` bytes before its NUL (the arena's copy); the buffer
-                // holds exactly those and the two more; read only during the call.
-                let base = buffer.baseAddress!
-                unsafe base.copyMemory(from: path, byteCount: fix.count)
-                unsafe base.storeBytes(of: UInt16(0x002F).littleEndian, toByteOffset: fix.count, as: UInt16.self)
-                try unsafe destination.apply(&attributes, named: base.assumingMemoryBound(to: CChar.self), path: name)
+            // On the stack: at most 1,024 bytes (checked above), `withTemporaryAllocation`'s limit. The path's bytes, a
+            // `/`, and a NUL: checked appends into exactly that room.
+            try withTemporaryAllocation(byteCount: fix.count + 2, alignment: 1) { (string: inout OutputRawSpan) throws(DiskError) in
+                // Unsafe: the path's bytes as a span. Safe: `path` has `fix.count` bytes before its NUL (the arena's copy).
+                string.append(copying: unsafe RawSpan(_unsafeStart: path, byteCount: fix.count))
+                string.append(0x2F, as: UInt8.self)
+                string.append(0, as: UInt8.self)
+                try string.bytes.withUnsafeBytes { bytes throws(DiskError) in
+                    // Unsafe: the copy as a C string to `apply`. Safe: NUL-terminated just above, read only during the call.
+                    try unsafe destination.apply(&attributes, named: bytes.baseAddress!.assumingMemoryBound(to: CChar.self), path: name)
+                }
             }
             return
         }

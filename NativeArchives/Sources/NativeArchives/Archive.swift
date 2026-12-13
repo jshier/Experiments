@@ -203,7 +203,7 @@ package struct Archive: Sendable {
         // A stem that can't name an item (`..gz`, `...gz`): the whole name, as Archive Utility names it (made unique
         // beside the archive: `..gz 2`).
         if name.stem == "." || name.stem == ".." { return name.string }
-        return ["tgz", "taz", "tbz", "tbz2", "txz", "tzst", "tz", "tlz"].contains(ext) ? name.stem + ".tar" : name.stem
+        return ArchiveFormat.compressedTarExtensions.contains(ext) ? name.stem + ".tar" : name.stem
     }
 
     /// Opens `path` with what the user has entered: before anything is extracted, an archive that needs a password or

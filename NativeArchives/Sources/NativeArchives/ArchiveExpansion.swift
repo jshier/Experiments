@@ -114,16 +114,24 @@ public enum ArchiveExpansion {
     }
 
     /// The archive's name without its extension, as Archive Utility names the folder: `Archive.zip` → `Archive`,
-    /// `backup.tar.zip` → `backup.tar`; a compressed tar or cpio loses both (`site.tar.gz`, `site.tgz`, `site.cpgz` →
-    /// `site`), and so does a wrapped StuffIt archive (`old.sit.hqx`, `old.sea.bin` → `old`); a RAR volume is named
-    /// for its set (`backup.part03.rar` → `backup`, whichever volume was opened).
+    /// `backup.tar.zip` → `backup.tar`; a compressed tar or cpio loses both (`site.tar.gz`, `site.tar.lz`, `site.tgz`,
+    /// `site.cpio.gz`, `site.cpgz` → `site`; every compression ``ArchiveFormat`` reads by extension), and so does a
+    /// wrapped StuffIt archive (`old.sit.hqx`, `old.sea.bin` → `old`); a RAR volume is named for its set
+    /// (`backup.part03.rar` → `backup`, whichever volume was opened).
     public static func folderName(for archive: FilePath) -> String {
         guard let name = archive.lastComponent else { return "Archive" }
         if let set = RarArchive.volumeSet(ofFileNamed: name.string) {
             return usable(set.name, or: name.string)
         }
+        // The stem's own extension, under a compression's: `.tar` or `.cpio` go too.
+        if let ext = name.extension?.lowercased(), ArchiveFormat.compressionExtensions.contains(ext) {
+            let stem = name.stem, lowered = stem.lowercased()
+            for inner in [".tar", ".cpio"] where lowered.hasSuffix(inner) {
+                return usable(String(stem.dropLast(inner.count)), or: name.string)
+            }
+        }
         let lowered = name.string.lowercased()
-        for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma", ".tar.z", ".tar.lz4", ".tar.lzfse", ".sit.hqx", ".sit.bin", ".sea.hqx", ".sea.bin", ".sitx.hqx", ".sitx.bin"] where lowered.hasSuffix(compound) {
+        for compound in [".sit.hqx", ".sit.bin", ".sea.hqx", ".sea.bin", ".sitx.hqx", ".sitx.bin"] where lowered.hasSuffix(compound) {
             return usable(String(name.string.dropLast(compound.count)), or: name.string)
         }
         return usable(name.stem, or: name.string)

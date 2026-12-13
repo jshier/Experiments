@@ -10,7 +10,7 @@ BytesCompression	RAR4Decoder\.decodePPMd\(	-	blr	RAR PPMd blocks: no indirect ca
 BytesCompression	RAR5Decoder\.decodeFast\(	vector128,ldr,str	-	RAR5 match copies: 16-byte moves
 BytesCompression	RAR5Decoder\.decodeFast\(	vector128,ldp,stp	-	RAR5 long-match copies: q-register pairs
 BytesCompression	RAR5Decoder\.decodeFast\(	-	blr	RAR5 symbol loop: no indirect calls
-BytesCompression	RARFilters\.e8\(	vector128,cmeq	-	E8/E8E9: a 16-byte scan for the opcode bytes
+BytesCompression	RARFilters\.e8Unchecked\(	vector128,cmeq	-	E8/E8E9: a 16-byte scan for the opcode bytes
 BytesCompression	RARFilters\.deltaRows\(	vector128,tbl,add	-	delta: rows of channels transposed by tbl
 BytesCompression	RARFilters\.audio\(	vector128,abs,add	-	2.9 audio: the predictor errors as 4-lane sums
 BytesCompression	RARFilters\.greenRows\(	vector128,add	bl	RGB: the green pass on 48-byte runs

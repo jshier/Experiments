@@ -74,7 +74,6 @@ extension BigEndianBytesReader {
     ///   either, or with `detail` if it's truncated or isn't valid UTF-8. Nothing is consumed on failure.
     @inlinable @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readMQTTTopicName(_ detail: StaticString) throws(MQTTError) -> UTF8Span {
         do throws(BytesError) {
             return try read(utf8PrefixedBy: Byte2.self, excluding: Text.wildcardOrNull)
@@ -609,7 +608,6 @@ public extension BigEndianBytesWriter {
     /// - Throws: `BytesError.invalidValue` if the topic filter is longer than 65,535 bytes;
     ///   `BytesError.insufficientCapacity` if there's no room.
     @inlinable
-    @_lifetime(self: copy self)
     mutating func write(_ subscription: borrowing MQTTSubscription) throws(BytesError) {
         try writeMQTTString(subscription.topicFilter)
         try subscription.options.write(to: &self)

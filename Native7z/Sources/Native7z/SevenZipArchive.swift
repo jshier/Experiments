@@ -164,6 +164,9 @@ public struct SevenZipArchive: Sendable {
     /// password than the archive's start unverified.
     public var isPasswordVerified: Bool { storage.isPasswordVerified }
 
+    /// How many 7zAES keys this archive and its copies derived (for tests): one per salt and password.
+    package var keyDerivations: Int { storage.keys.derivations }
+
     /// Ends this copy's use of the archive: the decoders it keeps go. (The mapping goes with the last copy.)
     public func close() {}
 

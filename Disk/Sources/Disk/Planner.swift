@@ -499,16 +499,17 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         if descriptor >= 0 {
             code = quarantine.apply(descriptor)
         } else if prefix.count + count < Int(PATH_MAX) {
-            // At most `PATH_MAX` (1,024) bytes with the NUL: on the stack (`withUnsafeTemporaryAllocation`'s limit).
-            code = withUnsafeTemporaryAllocation(byteCount: prefix.count + count + 1, alignment: 1) { buffer -> Int32? in
-                // Unsafe: the prefix, the path's `count` bytes, and a NUL into the buffer, then the buffer as a C string. Safe:
-                // the buffer holds exactly those bytes (its size); the path buffer has `count` bytes; read only during
-                // `apply`.
-                let base = buffer.baseAddress!
-                prefix.withUnsafeBytes { unsafe base.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-                unsafe (base + prefix.count).copyMemory(from: path.base, byteCount: count)
-                unsafe base.storeBytes(of: 0, toByteOffset: prefix.count + count, as: UInt8.self)
-                return unsafe quarantine.apply(path: base.assumingMemoryBound(to: CChar.self))
+            // At most `PATH_MAX` (1,024) bytes with the NUL: on the stack (`withTemporaryAllocation`'s limit). The
+            // prefix, the path, and a NUL: checked appends into exactly that room.
+            code = withTemporaryAllocation(byteCount: prefix.count + count + 1, alignment: 1) { (string: inout OutputRawSpan) -> Int32? in
+                string.append(copying: prefix.span.bytes)
+                // Unsafe: the path's bytes as a span. Safe: the path buffer holds `count` bytes, unchanged during the call.
+                string.append(copying: unsafe RawSpan(_unsafeStart: path.base, byteCount: count))
+                string.append(0, as: UInt8.self)
+                return string.bytes.withUnsafeBytes { bytes in
+                    // Unsafe: the copy as a C string. Safe: NUL-terminated just above, read only during `apply`.
+                    unsafe quarantine.apply(path: bytes.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
             }
         } else {
             return false

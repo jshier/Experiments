@@ -246,13 +246,11 @@ struct XZIndexSummary: Equatable {
 extension LittleEndianBytesReader {
     /// A variable-length integer: up to 9 bytes, 7 bits each, least significant first, and minimal (no trailing
     /// zero byte): xz's multibyte integer, which is LEB128 with those limits.
-    @_lifetime(self: copy self)
     mutating func readXZInteger() throws(BytesError) -> UInt64 {
         try read(.leb128(maxByteCount: 9, requiringMinimal: true))
     }
 
     /// An index record: two integers, the unpadded size and the uncompressed size.
-    @_lifetime(self: copy self)
     mutating func readXZIndexRecord() throws(BytesError) -> XZIndexRecord {
         try atomically { reader throws(BytesError) -> XZIndexRecord in
             try XZIndexRecord(unpadded: reader.readXZInteger(), uncompressed: reader.readXZInteger())
@@ -263,7 +261,6 @@ extension LittleEndianBytesReader {
     ///
     /// - Throws: ``BytesError/invalidValue`` for a byte that isn't zero, among those there;
     ///   ``BytesError/insufficientData`` if the data ends first.
-    @_lifetime(self: copy self)
     mutating func readXZPadding(byteCount: Int) throws(BytesError) {
         let padding = remainingBytes.extracting(first: min(byteCount, remainingByteCount))
         for index in 0..<padding.byteCount where padding.load(fromByteOffset: index, as: UInt8.self) != 0 {
@@ -278,7 +275,6 @@ extension LittleEndianBytesReader {
     /// - Throws: ``BytesError/mismatch`` for records that differ from `blocks`; ``BytesError/invalidValue`` for
     ///   nonzero padding; ``BytesError/checksumMismatch`` for a wrong CRC; ``BytesError/insufficientData`` if the
     ///   index runs past the end.
-    @_lifetime(self: copy self)
     mutating func readXZIndex(from start: Position, matching blocks: XZIndexSummary) throws(BytesError) {
         guard try readXZInteger() == UInt64(blocks.count) else { throw .mismatch }
         var listed = XZIndexSummary()

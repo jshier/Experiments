@@ -139,8 +139,9 @@ let package = Package(
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
-            // Not strict memory safety: the tests call the reference libraries' C APIs.
-            swiftSettings: commonSettings + portableSwiftSettings
+            // Not strict memory safety: the tests call the reference libraries' C APIs. `@_extern(c)`: libzstd's
+            // `ZSTD_XXH64`, exported without a header.
+            swiftSettings: commonSettings + portableSwiftSettings + [.enableExperimentalFeature("Extern")]
         ),
         // Named as when it was in Bytes, so its thresholds and baselines still match. (It has BytesCrypto's rows too:
         // ciphers, hashes, ECC, RSA, TLS records, and pipelines of codecs and records.)
@@ -164,7 +165,8 @@ let package = Package(
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/CompressionBenchmarks",
-            swiftSettings: commonSettings + portableSwiftSettings,
+            // `@_extern(c)`: libzstd's `ZSTD_XXH64`, exported without a header (References.swift).
+            swiftSettings: commonSettings + portableSwiftSettings + [.enableExperimentalFeature("Extern")],
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]

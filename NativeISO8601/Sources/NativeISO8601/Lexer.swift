@@ -50,7 +50,6 @@ public struct Lexer: ~Copyable, ~Escapable {
 
     /// After a fast path took `YYYY-MM-DDThh:mm:ss` or `YYYYMMDDThhmmss`, only a fraction and an
     /// offset can follow. Inlined into each fast path so `raw` never escapes and stays in registers.
-    @_lifetime(self: copy self)
     @inline(always)
     private mutating func finishFastPath(_ raw: consuming RawComponents) throws(ISO8601ParseError) -> RawComponents {
         raw.timePrecision = .second
@@ -87,7 +86,6 @@ public struct Lexer: ~Copyable, ~Escapable {
     /// Matches the overwhelmingly common RFC 3339 prefix `YYYY-MM-DDThh:mm:ss` with three 8-byte
     /// loads and SWAR checks instead of nineteen byte comparisons. Returns `false` without moving the
     /// cursor if the input has any other shape, leaving it (and its error reporting) to the general path.
-    @_lifetime(self: copy self)
     @inline(__always)
     private mutating func lexExtendedDateTime(into raw: inout RawComponents) -> Bool {
         guard bytes.byteCount >= 19 else { return false }
@@ -123,7 +121,6 @@ public struct Lexer: ~Copyable, ~Escapable {
 
     /// The basic-format counterpart, `YYYYMMDDThhmmss` (as in iCalendar), with two overlapping
     /// 8-byte loads. Tried only after the extended form fails, so it costs that path nothing.
-    @_lifetime(self: copy self)
     @inline(__always)
     private mutating func lexBasicDateTime(into raw: inout RawComponents) -> Bool {
         guard bytes.byteCount >= 15 else { return false }
@@ -154,7 +151,6 @@ public struct Lexer: ~Copyable, ~Escapable {
 
     // MARK: Productions
 
-    @_lifetime(self: copy self)
     @inline(__always) // Into `lexGeneral`, which is itself out of line.
     private mutating func lexDate(into raw: inout RawComponents) throws(ISO8601ParseError) {
         let sign = peek()
@@ -245,7 +241,6 @@ public struct Lexer: ~Copyable, ~Escapable {
         position &+= run
     }
 
-    @_lifetime(self: copy self)
     @inline(__always) // Into `lexGeneral`, which is itself out of line.
     private mutating func lexTime(into raw: inout RawComponents) throws(ISO8601ParseError) {
         raw.hour = try UInt8(truncatingIfNeeded: digits(2))
@@ -275,7 +270,6 @@ public struct Lexer: ~Copyable, ~Escapable {
         (raw.fraction, raw.fractionDigits) = try fraction()
     }
 
-    @_lifetime(self: copy self)
     @inline(__always)
     private mutating func lexOffset(into raw: inout RawComponents) throws(ISO8601ParseError) {
         switch peek() {
@@ -304,7 +298,6 @@ public struct Lexer: ~Copyable, ~Escapable {
 
     /// Reads at least one fractional digit, returning the first nine as an integer and how many
     /// digits were kept. Further digits are consumed and truncated.
-    @_lifetime(self: copy self)
     private mutating func fraction() throws(ISO8601ParseError) -> (value: UInt32, digits: UInt8) {
         guard isDigit(at: 0) else { throw failure() }
         var value: UInt32 = 0
@@ -347,7 +340,6 @@ public struct Lexer: ~Copyable, ~Escapable {
     }
 
     /// Reads exactly `count` (1...4) ASCII digits as a decimal number.
-    @_lifetime(self: copy self)
     @inline(__always)
     private mutating func digits(_ count: Int) throws(ISO8601ParseError) -> Int {
         var value = 0
@@ -363,7 +355,6 @@ public struct Lexer: ~Copyable, ~Escapable {
         return value
     }
 
-    @_lifetime(self: copy self)
     private mutating func expect(_ byte: UInt8) throws(ISO8601ParseError) {
         guard peek() == byte else { throw failure() }
         position &+= 1

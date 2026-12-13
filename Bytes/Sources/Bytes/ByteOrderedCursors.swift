@@ -30,7 +30,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain, consuming nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type) throws(BytesError) -> I {
         let value = try peek(I.self)
         _byteOffset &+= MemoryLayout<I>.size
@@ -51,7 +50,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if `I`
     ///   can't represent the value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger, T: ByteGroup>(_ type: I.Type, as fieldType: T.Type) throws(BytesError) -> I {
         try read(I.self, as: T.self, Mode.byteOrder)
     }
@@ -65,7 +63,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain, consuming nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
         _ type: I.Type, asSigned fieldType: T.Type
     ) throws(BytesError) -> I {
@@ -81,7 +78,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if the
     ///   field isn't a valid raw value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable, T: ByteGroup>(_ type: R.Type, as fieldType: T.Type) throws(BytesError) -> R
         where R.RawValue: BinaryInteger {
         try read(R.self, as: T.self, Mode.byteOrder)
@@ -97,7 +93,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/mismatch`` if the next
     ///   value differs. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func expect<I: FixedWidthInteger & ConvertibleFromBytes>(_ expected: I) throws(BytesError) {
         guard try peek(I.self) == expected else { throw .mismatch }
         _byteOffset &+= MemoryLayout<I>.size
@@ -112,7 +107,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: As ``GenericBytesReader/read(sectionPrefixedBy:_:includingPrefix:)``.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(sectionPrefixedBy lengthType: L.Type, includingPrefix: Bool = false) throws(BytesError) -> Self {
         try read(sectionPrefixedBy: L.self, Mode.byteOrder, includingPrefix: includingPrefix)
     }
@@ -129,7 +123,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: ``BytesError/insufficientData`` if fewer whole values remain than `output` has room for,
     ///   consuming nothing and appending nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type, into output: inout OutputSpan<I>) throws(BytesError) {
         _assumeInvariant()
         let count = output.freeCapacity
@@ -180,7 +173,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     ///   ``BytesError/invalidValue`` if `count` is negative. Nothing is consumed either way; the count is checked
     ///   before anything is allocated.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type, count: Int) throws(BytesError) -> [I] {
         guard count >= 0 else { throw .invalidValue }
         guard likely((span.byteCount &- _byteOffset) / MemoryLayout<I>.size >= count) else { throw .insufficientData }
@@ -200,7 +192,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     ///   - output: Receives the values, filling its free capacity.
     /// - Throws: As ``GenericBytesReader/read(_:asSigned:_:into:)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
         _ type: I.Type, asSigned fieldType: T.Type, into output: inout OutputSpan<I>
     ) throws(BytesError) {
@@ -221,7 +212,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The values, in order.
     /// - Throws: As ``GenericBytesReader/read(_:asSigned:_:count:)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(
         _ type: I.Type, asSigned fieldType: T.Type, count: Int
     ) throws(BytesError) -> [I] {
@@ -242,7 +232,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     /// - Parameter value: The value.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     @_disfavoredOverload
     mutating func write<I: FixedWidthInteger & BitwiseCopyable>(_ value: I) throws(BytesError) {
         _assumeInvariant()
@@ -261,7 +250,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - fieldType: The byte group to store the field as, such as `Byte3.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger, T: ByteGroup>(_ value: I, as fieldType: T.Type) throws(BytesError) {
         try write(value, as: T.self, Mode.byteOrder)
     }
@@ -273,7 +261,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - fieldType: The byte group to store the field as, such as `Byte3.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger & SignedInteger, T: ByteGroup>(_ value: I, asSigned fieldType: T.Type) throws(BytesError) {
         try write(value, asSigned: T.self, Mode.byteOrder)
     }
@@ -285,7 +272,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - fieldType: The byte group to store the field as, such as `Byte2.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable, T: ByteGroup>(_ value: R, as fieldType: T.Type) throws(BytesError)
         where R.RawValue: BinaryInteger {
         try write(value, as: T.self, Mode.byteOrder)
@@ -305,7 +291,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: As ``GenericBytesReader/read(bytesPrefixedBy:_:includingPrefix:)``.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(bytesPrefixedBy lengthType: L.Type, includingPrefix: Bool = false) throws(BytesError) -> RawSpan {
         try read(bytesPrefixedBy: L.self, Mode.byteOrder, includingPrefix: includingPrefix)
     }
@@ -318,7 +303,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: As ``GenericBytesReader/read(utf8PrefixedBy:_:)``.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(utf8PrefixedBy lengthType: L.Type) throws(BytesError) -> UTF8Span {
         try read(utf8PrefixedBy: L.self, Mode.byteOrder)
     }
@@ -333,7 +317,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: As ``GenericBytesReader/read(utf8PrefixedBy:_:excluding:)``.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<L: ByteGroup>(
         utf8PrefixedBy lengthType: L.Type, excluding excluded: (ByteLanes) -> ByteMatches
     ) throws(BytesError) -> UTF8Span {
@@ -347,7 +330,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: A cursor over the section, or `nil` (consuming nothing) if it isn't all there.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readSectionIfComplete<L: ByteGroup>(prefixedBy lengthType: L.Type) -> Self? {
         readSectionIfComplete(prefixedBy: L.self, Mode.byteOrder)
     }
@@ -371,7 +353,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Throws: As ``GenericBytesReader/forEachRecord(tag:length:_:paddedTo:stoppingAtIncompleteRecord:_:)``.
     /// - Precondition: `alignment` is a power of two.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func forEachRecord<Tag: ByteGroup, Length: ByteGroup>(
         tag tagType: Tag.Type, length lengthType: Length.Type, paddedTo alignment: Int = 1,
         stoppingAtIncompleteRecord: Bool = false, _ body: (Tag.Integer, inout Self) throws(BytesError) -> Void
@@ -391,7 +372,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - lengthType: The byte group to store the count as, such as `Byte2.self`.
     /// - Throws: As ``GenericBytesWriter/write(_:prefixedBy:_:)-(RawSpan,_,_)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<L: ByteGroup>(_ bytes: RawSpan, prefixedBy lengthType: L.Type) throws(BytesError) {
         try write(bytes, prefixedBy: L.self, Mode.byteOrder)
     }
@@ -403,7 +383,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - lengthType: The byte group to store the count as, such as `Byte2.self`.
     /// - Throws: As ``GenericBytesWriter/write(_:prefixedBy:_:)-(UTF8Span,_,_)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<L: ByteGroup>(_ text: UTF8Span, prefixedBy lengthType: L.Type) throws(BytesError) {
         try write(text, prefixedBy: L.self, Mode.byteOrder)
     }
@@ -417,7 +396,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     /// - Returns: What `body` returns.
     /// - Throws: As ``GenericBytesWriter/write(sectionPrefixedBy:_:_:)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<L: ByteGroup, R: ~Copyable>(
         sectionPrefixedBy lengthType: L.Type, _ body: (inout Self) throws(BytesError) -> R
     ) throws(BytesError) -> R {

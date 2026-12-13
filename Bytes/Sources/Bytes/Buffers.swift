@@ -24,7 +24,6 @@ public extension MutableRawSpan {
     ///   - offset: Where the copy starts.
     /// - Precondition: `offset` is 0 or more, and `source` fits from there.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func copyBytes(from source: RawSpan, toByteOffset offset: Int) {
         precondition(offset >= 0 && source.byteCount <= byteCount &- offset, "Copying past the end of a span")
         // Unsafe: unchecked stores. Safe: the precondition covers `offset ..< offset + source.byteCount`.
@@ -43,7 +42,6 @@ public extension MutableRawSpan {
     ///   - offset: Where the copy starts.
     /// - Precondition: `range` is within the span, and `range.count` bytes fit from `offset`.
     @inlinable
-    @_lifetime(self: copy self)
     mutating func copyBytes(within range: Range<Int>, toByteOffset offset: Int) {
         precondition(range.lowerBound >= 0 && range.upperBound <= byteCount, "Copying from outside a span")
         precondition(offset >= 0 && range.count <= byteCount &- offset, "Copying past the end of a span")
@@ -67,7 +65,6 @@ public extension MutableSpan where Element == UInt8 {
     ///   - offset: Where the copy starts.
     /// - Precondition: `offset` is 0 or more, and `source` fits from there.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func copyBytes(from source: RawSpan, toByteOffset offset: Int) {
         var bytes = MutableRawSpan(mutating: &self)
         bytes.copyBytes(from: source, toByteOffset: offset)
@@ -81,7 +78,6 @@ public extension MutableSpan where Element == UInt8 {
     ///   - offset: Where the copy starts.
     /// - Precondition: `range` is within the span, and `range.count` bytes fit from `offset`.
     @inlinable
-    @_lifetime(self: copy self)
     mutating func copyBytes(within range: Range<Int>, toByteOffset offset: Int) {
         var bytes = MutableRawSpan(mutating: &self)
         bytes.copyBytes(within: range, toByteOffset: offset)
@@ -103,7 +99,6 @@ public extension OutputRawSpan {
     /// - Parameter bytes: The bytes to append.
     /// - Precondition: `bytes` fits the free capacity.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func append(copying bytes: RawSpan) {
         precondition(bytes.byteCount <= freeCapacity, "Appending more bytes than an output span has room for")
         // Unsafe: a span over the free capacity, which no safe API exposes, and unchecked stores into it. Safe:
@@ -121,7 +116,6 @@ public extension OutputRawSpan {
     /// - Parameter bytes: The bytes to append.
     /// - Precondition: `bytes` fits the free capacity.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func append(copying bytes: Span<UInt8>) {
         append(copying: bytes.bytes)
     }
@@ -152,7 +146,6 @@ public extension OutputRawSpan {
     /// - Precondition: `byteCount` fits the free capacity; `body` reports between 0 and the span's size, and
     ///   leaves the span it was given in place.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func withFreeCapacity<R: ~Copyable, E: Error>(
         byteCount: Int? = nil, _ body: (inout MutableRawSpan, _ written: inout Int) throws(E) -> R
     ) throws(E) -> R {
@@ -195,7 +188,6 @@ public extension MutableRawSpan {
     /// - Throws: What `body` throws.
     /// - Precondition: `offset` is within the span, and `body` leaves the output span it was given in place.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withOutputRawSpan<R, E: Error>(
         overwritingFrom offset: Int = 0, _ body: (inout OutputRawSpan) throws(E) -> R
     ) throws(E) -> R {
@@ -222,7 +214,6 @@ public extension MutableSpan where Element == UInt8 {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withOutputRawSpan<R, E: Error>(
         overwritingFrom offset: Int = 0, _ body: (inout OutputRawSpan) throws(E) -> R
     ) throws(E) -> R {

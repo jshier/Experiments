@@ -226,7 +226,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The value.
     /// - Throws: What `T`'s initializer throws, consuming nothing.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func read<T: ByteOrderedParsable>(_ type: T.Type) throws(BytesError) -> T {
         // A rewind on the catch path keeps the contract for hand-written initializers; after the macros' own
         // rewind it restores the same offset. Rebuilt, not stored: the initializer may have replaced the cursor.
@@ -246,7 +245,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     /// - Parameter value: The value to write.
     /// - Throws: What `value`'s `write(to:)` throws.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteOrderedWritable>(_ value: T) throws(BytesError) {
         try value.write(to: &self)
     }
@@ -259,7 +257,6 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: What `T`'s initializer throws, consuming nothing.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func read<T: BinaryParsable>(_ type: T.Type) throws(BytesError) -> T {
         // A rewind on the catch path keeps the contract for hand-written initializers; after the macros' own
         // rewind it restores the same position. Rebuilt, not rewound: the initializer may have replaced the cursor.
@@ -279,7 +276,6 @@ public extension GenericBytesWriter {
     /// - Parameter value: The value to write.
     /// - Throws: What `value`'s `write(to:)` throws.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func write<T: BinaryWritable>(_ value: T) throws(BytesError) {
         try value.write(to: &self)
     }
@@ -309,7 +305,6 @@ public extension GenericBytesReader {
     ///   initializer throws. Nothing is consumed either way.
     /// - Precondition: `T.byteCount` is positive.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func readArray<T: BinaryParsable & FixedSizeBinary>(of type: T.Type, count: Int) throws(BytesError) -> [T] {
         guard count > 0 else {
             guard count == 0 else { throw .invalidValue }
@@ -370,7 +365,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The records, in order.
     /// - Throws: As ``GenericBytesReader/readArray(of:count:)-1nu7h``. Nothing is consumed.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func readArray<T: ByteOrderedParsable & FixedSizeBinary>(of type: T.Type, count: Int) throws(BytesError) -> [T] {
         guard count > 0 else {
             guard count == 0 else { throw .invalidValue }

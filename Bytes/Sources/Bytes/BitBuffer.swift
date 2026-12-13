@@ -352,7 +352,6 @@ public extension BytesReader {
     /// - Throws: What `body` throws; ``BytesError/insufficientData`` if `body` consumed more bits than
     ///   remain (the cursor doesn't move).
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func withBitBuffer<R>(_ body: (inout BitBuffer) throws(BytesError) -> R) throws(BytesError) -> R {
         var buffer = BitBuffer(BytesReader(span, byteOffset: _byteOffset, bitOffset: _bitOffset, bitOrder: bitOrder))
         let result = try body(&buffer)

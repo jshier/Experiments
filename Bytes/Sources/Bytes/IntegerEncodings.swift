@@ -399,7 +399,6 @@ public extension GenericBytesReader {
     ///   ends inside the integer, ``BytesError/invalidValue`` if it breaks the encoding's rules.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<E: IntegerEncoding>(_ encoding: E) throws(BytesError) -> UInt64 {
         precondition(_bitOffset == 0, "Reading a variable-length integer requires byte alignment: call alignToByte() first")
         _assumeInvariant()
@@ -422,7 +421,6 @@ public extension GenericBytesReader {
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<E: IntegerEncoding>(bytesPrefixedBy encoding: E) throws(BytesError) -> RawSpan {
         precondition(_bitOffset == 0, "Reading a section requires byte alignment: call alignToByte() first")
         _assumeInvariant()
@@ -452,7 +450,6 @@ public extension GenericBytesReader {
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<E: IntegerEncoding>(sectionPrefixedBy encoding: E) throws(BytesError) -> Self {
         try Self(read(bytesPrefixedBy: encoding), byteOffset: 0, bitOffset: 0, bitOrder: bitOrder)
     }
@@ -476,7 +473,6 @@ public extension GenericBytesReader {
     ///   bytes unread; or whatever `body` throws.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<E: IntegerEncoding, R: ~Copyable>(
         sectionPrefixedBy encoding: E, _ body: (inout Self) throws(BytesError) -> R
     ) throws(BytesError) -> R {
@@ -501,7 +497,6 @@ public extension GenericBytesReader {
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<E: IntegerEncoding>(utf8PrefixedBy encoding: E) throws(BytesError) -> UTF8Span {
         let start = _byteOffset
         let bytes = try read(bytesPrefixedBy: encoding)
@@ -529,7 +524,6 @@ public extension GenericBytesWriter {
     ///   ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written either way.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<E: IntegerEncoding>(_ value: UInt64, as encoding: E) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing a variable-length integer requires byte alignment: call alignToByte() first")
         _assumeInvariant()
@@ -550,7 +544,6 @@ public extension GenericBytesWriter {
     ///   if there isn't room. Nothing is written either way.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<E: IntegerEncoding>(_ bytes: RawSpan, prefixedBy encoding: E) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing a span requires byte alignment: call alignToByte() first")
         let count = UInt64(bytes.byteCount)
@@ -568,7 +561,6 @@ public extension GenericBytesWriter {
     /// - Throws: As ``write(_:prefixedBy:)-(RawSpan,E)``.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<E: IntegerEncoding>(_ text: UTF8Span, prefixedBy encoding: E) throws(BytesError) {
         try write(text.span.bytes, prefixedBy: encoding)
     }
@@ -592,7 +584,6 @@ public extension GenericBytesWriter {
     ///   ``BytesError/invalidValue`` if `encoding` can't store the section's length; or whatever `body` throws.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<E: IntegerEncoding, R: ~Copyable>(
         sectionPrefixedBy encoding: E, _ body: (inout Self) throws(BytesError) -> R
     ) throws(BytesError) -> R {

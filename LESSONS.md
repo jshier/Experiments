@@ -29,7 +29,11 @@ Where to look:
 - Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization"; a borrow
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
-  storage…". Secrets (clearing, where `~Copyable` spreads): "One AEAD protocol, fixed-size keys, and secrets".
+  storage…". Secrets (clearing, where `~Copyable` spreads): "One AEAD protocol, fixed-size keys, and secrets";
+  wiping keys a cache keeps, and differences that show only at a stream's last byte: "Four small fixes, and the tests
+  that had to fail first". Buffer slices unchecked in release, entry points on `MutableRawSpan`, `@_extern(c)` over
+  `dlsym`, SE-0524 output spans, redundant `@_lifetime(self: copy self)`, the Edit tool gluing lines: "Spans that
+  carry their size, `@_extern(c)`…".
 - StuffIt (a staging decoder's `.finish`, margins in one unit, the input checked before the size, a sliding window
   for vector copies, LSB-first streams through `CanonicalCode`): "StuffIt's method 13…". Paths kept as bytes in walks;
   perl's `s|…|…|` and `\|`; build filters that hide a failed build: the same section. StuffIt 5, X, encryption,
@@ -3213,3 +3217,66 @@ signature, notarized and stapled (`Unwrap/mise.toml`, `team_requirement`).
   cask download (`01c1;…;Homebrew Cask;…` on Dash, Slack, Tower too), and a quarantined app's first launch asks once
   even when it's notarized (syspolicyd: `Prompt shown`, then `Marked application as user approved`). Apps that update
   themselves don't show it again; one installed by `brew upgrade` asks at its first launch after each update.
+
+## Four small fixes, and the tests that had to fail first (2026-12-13)
+
+StuffIt's classic padding crash, RAR5's stale staging slack, 7-Zip's key cache, and compound folder names. Each new
+test was run on the old code first: two of the four planned tests wouldn't have failed (the review found it).
+
+- **Wiping a cached key in place takes care with copy-on-write and arrays**: `guard case var .ready(keys) =
+  entries[i]`, wipe, write back (NativeRar's old `deinit`) works for a trivial value, but with an array key the bound
+  copy shares the storage, so `secureZero` copies it and clears the copy, and the write-back frees the original
+  uncleared. Removing an entry from an array (`remove(at:)`, `removeAll()`) leaves a trivial value's bytes in the
+  buffer's tail. BytesCrypto's `KeyDerivationCache` wipes through the slot itself (`wipe(&slots[i].ready!)`: an
+  in-place access, no copy), reuses a dropped slot rather than shifting, and keeps no second copy for waiters (they
+  look the key up again). Its test checks the storage address before and after the wipe.
+- **A difference that shows only when a truncated stream still finishes**: RAR5 left old bytes in the slack after a
+  compaction with no new input, but a symbol read from them reaches the output only if it completes the file (the
+  next symbol's bounds check throws first, and the window isn't flushed then). A sweep of random cuts, whole against
+  pieces, passed on the broken code; cuts in the last 16 bytes failed it (a file cut by one or two bytes "finished"
+  with different last bytes). Truncation sweeps need the stream's last bytes as cuts.
+- **A fixture can hide a race**: `aes-nonsolid` encrypts its header with the folders' salt, so opening derives the key
+  before any worker starts; the parallel duplicates showed only with a plain header (`aes-data-nonsolid`).
+- **Tests of waiting**: "8 callers derive once" passes on a cache that doesn't wait if each derivation is fast; the
+  test's derivation holds on until all 8 callers have arrived (threads of their own, not the cooperative pool).
+- **A count per round must subtract only this round's padding**: StuffIt's enciphered reader computed each 1 MiB
+  piece's valid bytes as `held − (deciphered − plainCount)`, the whole padding again each round; padding is a byte
+  (0–255, unchecked, as XADMaster takes it), so a piece ending inside it went negative and `plain[..<valid]` trapped.
+  The count is `max(0, min(deciphered, plainCount) − (deciphered − held))`.
+
+## Spans that carry their size, `@_extern(c)`, and lifetimes the compiler already infers (2026-12-13)
+
+RAR's filters on `inout MutableRawSpan`, StuffIt's buffer views checked in release, `dispatch_async_f` and
+`ZSTD_XXH64` bound by the linker instead of `dlsym`, SE-0524's `withTemporaryAllocation` for C strings, and 297
+redundant `@_lifetime(self: copy self)` lines removed.
+
+- **An unsafe buffer's slice is checked only in debug builds** (`UnsafeMutableRawBufferPointer`'s subscript and
+  `copyMemory(from:)` use `_debugPrecondition`): `RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[..<n]))`
+  reads past the buffer in release if `n` is wrong. `unsafe buffer.bytes.extracting(..<n)` is the same view with
+  `RawSpan`'s own check, which stays; for a mutable part, a helper with a `precondition`.
+- **Check once at the entry, keep the loops on pointers**: the filters take `inout MutableRawSpan` and a
+  `precondition` on what each touches (the block, or the block and the output after it), then run the unchanged
+  pointer bodies (`…Unchecked`) inside `withUnsafeMutableBytes`. Instructions unchanged to 4 digits (RAR4 audio and
+  RGB filters, MITgcm, RAR5 Braid). Codegen gates name functions, not overloads: a wrapper sharing its body's name has
+  no loop and fails the gate, so the bodies got their own names. An empty span may have no base address: guard it.
+  The traps are tested in-process with exit tests, `.signal(SIGTRAP)` (not `.failure`), and failed with the
+  precondition weakened.
+- **`@_extern(c, "name")` over `dlsym`** (the user's rule: no `dlsym` unless the question is whether a symbol is
+  loaded): for a C function Swift hides (Dispatch marks `dispatch_async_f` unavailable) or no header declares
+  (libzstd's `ZSTD_XXH64`). The target enables `.enableExperimentalFeature("Extern")`; clients needn't. It drops a
+  lazy global (`swift_once` per use), an `unsafeBitCast`, and a fallback path; `nm` shows `(undefined) external
+  _dispatch_async_f`. Not `@_silgen_name`: that's Swift's calling convention.
+- **SE-0524's `withTemporaryAllocation` with an output span** (Xcode 27.3) keeps `withUnsafeTemporaryAllocation`'s
+  stack rule (1,024 bytes) and makes the building safe: checked appends (Bytes' `append(copying:)` for a span; the
+  standard library has no span append), then `bytes.withUnsafeBytes` for the C pointer. It doesn't fit buffers
+  rewritten per chunk and read back as other types (Bytes' group shuffle and reader iteration), nor NativeRar's
+  replay scratch (an output span can't shrink to what's left each round).
+- **`@_lifetime(self: copy self)` on a `mutating` method of a `~Escapable` type restates the default**: SILGen
+  declarations identical across Bytes, BytesAsync, BytesCrypto, BytesCompression, MQTT, Native7z, NativeISO8601,
+  NativeRar, NativeStuffIt before and after removing 297 lines (compare `-emit-silgen`, not optimized SIL, which drops
+  inlined functions). Annotations naming another source (`copy span`, `copy self, copy other`) stay: without them a
+  store of the other span into `self` is an error (which only a SIL build reports, not `-typecheck`).
+- **The Edit tool can't delete a whole line by matching its leading newline**: `old_string` "\n    @attr" with an empty
+  `new_string` also took the newline *after* the line, gluing the lines around it (a doc comment onto `@inline`); the
+  diff showed it, the build would have too. Line deletions across many files: check every file is HEAD plus only your
+  intended change, then rebuild from HEAD with a line filter and confirm the diff is deletions only.

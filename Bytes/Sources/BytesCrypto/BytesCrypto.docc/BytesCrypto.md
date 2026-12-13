@@ -46,6 +46,7 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``secureZero(_:)-([UInt8])``
 - ``secureZero(_:)-(MutableRawSpan)``
 - ``PasswordEncoding``
+- ``KeyDerivationCache``
 
 ### Public keys and signatures
 

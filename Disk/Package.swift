@@ -22,6 +22,8 @@ let commonSettings: [SwiftSetting] = [
 //     swift package --traits SyscallCounting --disable-sandbox benchmark     (or ./bench syscalls)
 let librarySettings: [SwiftSetting] = commonSettings + [
     .strictMemorySafety(),
+    // `@_extern(c)`: libdispatch's `dispatch_async_f`, which Swift's Dispatch marks unavailable (Lanes.swift).
+    .enableExperimentalFeature("Extern"),
     .define("DISK_SYSCALL_COUNTING", .when(traits: ["SyscallCounting"])),
 ]
 

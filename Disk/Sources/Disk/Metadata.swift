@@ -666,34 +666,31 @@ public struct Quarantine: Sendable, Hashable {
     }
 }
 
-/// NUL-terminated copies of byte runs, on the stack up to 1,024 bytes with the NUL (`withUnsafeTemporaryAllocation`'s
-/// limit): every `EntryPath` (under `PATH_MAX`, 1,024, bytes) fits; a longer run (a symbolic link's target) is copied
-/// to the heap.
+/// NUL-terminated copies of byte runs, on the stack up to 1,024 bytes with the NUL (`withTemporaryAllocation`'s limit):
+/// every `EntryPath` (under `PATH_MAX`, 1,024, bytes) fits; a longer run (a symbolic link's target) is copied to the
+/// heap.
 enum CString {
     /// Calls `body` with a NUL-terminated copy of `count` bytes at `bytes`.
     @inline(__always)
     static func with<R, E: Error>(_ bytes: UnsafeRawPointer, count: Int, _ body: (UnsafePointer<CChar>) throws(E) -> R) throws(E) -> R {
-        // `count + 1` bytes: the caller's `count` bytes, then the NUL (on the stack up to 1,024 of them).
-        try withUnsafeTemporaryAllocation(byteCount: count + 1, alignment: 1) { buffer throws(E) -> R in
-            // Unsafe (the next two): copies the caller's bytes into the temporary buffer and stores a NUL after them.
-            // Safe: the caller keeps `count` readable bytes at `bytes` for the call (the contract; with a count of 0
-            // nothing is read); the buffer is `count + 1` bytes (at least 1, so not `nil`), valid inside this closure.
-            unsafe buffer.baseAddress!.copyMemory(from: bytes, byteCount: count)
-            unsafe buffer.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
-            // Unsafe: the buffer as a C string to `body`. Safe: NUL-terminated just above, bytes `CChar`-compatible,
-            // valid until this closure returns, which `body` (non-escaping) does first.
-            return try unsafe body(buffer.baseAddress!.assumingMemoryBound(to: CChar.self))
-        }
+        // Unsafe: the caller's bytes as a span, and `body` (it takes a pointer) passed on. Safe: the caller keeps
+        // `count` readable bytes at `bytes` for the call (the contract); `body` is called as the caller's would be.
+        try unsafe with(RawSpan(_unsafeStart: bytes, byteCount: count), body)
     }
 
     /// Calls `body` with a NUL-terminated copy of a span's bytes.
     @inline(__always)
     static func with<R, E: Error>(_ span: RawSpan, _ body: (UnsafePointer<CChar>) throws(E) -> R) throws(E) -> R {
-        // Unsafe (the line after next): the span's buffer, as a pointer and a count, to `with(_:count:_:)`. Safe: the
-        // span's own bytes, valid inside `withUnsafeBytes`, copied there; for an empty span with no address, a
-        // made-up non-null one (1) that's never read, its count being 0.
-        try span.withUnsafeBytes { bytes throws(E) -> R in
-            try unsafe with(bytes.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!, count: bytes.count, body)
+        // The span's bytes, then the NUL: checked appends into exactly that room.
+        try withTemporaryAllocation(byteCount: span.byteCount + 1, alignment: 1) { (string: inout OutputRawSpan) throws(E) -> R in
+            string.append(copying: span)
+            string.append(0, as: UInt8.self)
+            return try string.bytes.withUnsafeBytes { bytes throws(E) -> R in
+                // Unsafe: the copy as a C string to `body`. Safe: NUL-terminated just above (at least that byte, so an
+                // address), bytes `CChar`-compatible, valid until this closure returns, which `body` (non-escaping)
+                // does first.
+                try unsafe body(bytes.baseAddress!.assumingMemoryBound(to: CChar.self))
+            }
         }
     }
 }

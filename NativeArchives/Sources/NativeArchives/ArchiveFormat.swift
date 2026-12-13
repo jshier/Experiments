@@ -45,10 +45,16 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// The bytes ``init(magic:pathExtension:)`` looks at: a file's first 512 (a tar header).
     package static let magicCount = 512
 
-    /// Single compressed files' extensions, `.tgz` and its kind included (they decode to a `.tar`).
-    static let compressedExtensions: Set<String> = [
-        "gz", "gzip", "tgz", "taz", "cpgz", "bz2", "bz", "tbz", "tbz2", "xz", "txz", "zst", "tzst", "lzma", "z", "tz", "lz4", "lzfse", "br", "lz", "tlz",
-    ]
+    /// A compression's own extensions (lowercased): what follows `.tar` or `.cpio` in a compound name (`site.tar.lz`), or
+    /// ends any single compressed file's.
+    static let compressionExtensions: Set<String> = ["gz", "gzip", "bz2", "bz", "xz", "zst", "lzma", "z", "lz4", "lzfse", "br", "lz"]
+
+    /// A compressed tar's short forms, one extension for two (`site.tgz`): they decode to a `.tar`.
+    static let compressedTarExtensions: Set<String> = ["tgz", "taz", "tbz", "tbz2", "tb2", "tz2", "txz", "tzst", "tz", "tlz"]
+
+    /// Single compressed files' extensions: a compression's, a compressed tar's short form, and `.cpgz` (a compressed
+    /// cpio). The one table names and detection read (``Archive/decompressedName(for:)``, `ArchiveExpansion.folderName`).
+    static let compressedExtensions = compressionExtensions.union(compressedTarExtensions).union(["cpgz"])
 
     package var description: String {
         switch self {

@@ -117,7 +117,6 @@ public extension GenericBytesReader {
     ///   consuming nothing.
     /// - Precondition: `T.RawBytes` isn't empty.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<T: ByteRepresentable>(_ type: T.Type = T.self) throws(BytesError) -> T {
         let value = try peek(T.self)
         _byteOffset &+= MemoryLayout<T.RawBytes>.size // Whole bytes leave the bit offset unchanged.
@@ -136,7 +135,6 @@ public extension GenericBytesReader {
     /// - Throws: Whatever `body` throws.
     /// - Precondition: `T.RawBytes` isn't empty.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func forEach<T: ByteRepresentable, E: Error>(_ type: T.Type, _ body: (T) throws(E) -> Void) throws(E) {
         _assumeInvariant()
         let size = MemoryLayout<T.RawBytes>.size
@@ -176,7 +174,6 @@ public extension GenericBytesReader {
     ///   consuming nothing and appending nothing.
     /// - Precondition: `T.RawBytes` isn't empty.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<T: ByteRepresentable>(_ type: T.Type, into output: inout OutputSpan<T>) throws(BytesError) {
         _assumeInvariant()
         let size = MemoryLayout<T.RawBytes>.size
@@ -220,15 +217,12 @@ public extension GenericBytesReader {
     internal static func _unalignedRawBytes<R: ConvertibleFromBytes>(
         _: R.Type, in span: RawSpan, atByte byteOffset: Int, bit: Int, bitOrder: BitOrder
     ) -> R {
-        // Unsafe: assembles `R` in uninitialized stack memory. Safe: every one of its bytes is written before
-        // the load, and every bit pattern is a valid `R`. `R` is generic and only `ConvertibleFromBytes`,
-        // so there's no safe storage to assemble it in (that needs `ConvertibleToBytes` too).
-        withUnsafeTemporaryAllocation(of: R.self, capacity: 1) { buffer in
-            let bytes = UnsafeMutableRawBufferPointer(buffer)
+        // `R`'s bytes assembled on the stack, aligned for `R`, then loaded (every bit pattern is a valid `R`).
+        withTemporaryAllocation(byteCount: MemoryLayout<R>.size, alignment: MemoryLayout<R>.alignment) { (bytes: inout OutputRawSpan) in
             for index in 0..<MemoryLayout<R>.size {
-                unsafe bytes[index] = BytesReader._bits(8, in: span, atByte: byteOffset &+ index, bit: bit, bitOrder: bitOrder)
+                bytes.append(BytesReader._bits(8, in: span, atByte: byteOffset &+ index, bit: bit, bitOrder: bitOrder), as: UInt8.self)
             }
-            return unsafe bytes.load(as: R.self)
+            return bytes.bytes.load(fromByteOffset: 0, as: R.self)
         }
     }
 }

@@ -125,7 +125,10 @@ extension RAR4Decoder {
         if newFilter {
             let size = Int(readData(&bit))
             guard size < 0x10000, size > 0, bit &>> 3 &+ size <= codeSize else { return false }
-            // Unsafe: the program bytes. Safe: `size` < 32 KiB here (the code's check, unrar's `Overflow(3)`).
+            // Unsafe: the program bytes, written and then read by `recognize`. Safe: the area holds `codeCapacity` bytes
+            // (`Layout.program` to `Layout.programs`), and each write is at an `offset` below it: `size` may be up to 64
+            // KiB, but the loop stops (unrar's `Overflow(3)`) before `bit / 8 + 3` reaches `codeCapacity`, and `bit / 8`
+            // is at least `offset`; `recognize` reads only the `size` bytes the finished loop wrote.
             let program = unsafe program
             for offset in 0..<size {
                 guard bit &>> 3 &+ 3 < Self.codeCapacity else { return false }
@@ -274,9 +277,11 @@ extension RAR4Decoder {
             droppedFilterBlocks &+= 1
             return (0, 0)
         }
-        // Unsafe: the filters' memory. Safe: it holds `filterMemorySize` bytes and more, as `runFilter` needs.
-        return unsafe Self.runFilter(
-            filter.kind, memory: filterMemory.base!, r0: filter.r0, r1: filter.r1, r4: filter.r4,
+        // Unsafe: the filters' memory as a span. Safe: `filterMemory` holds `byteCount` bytes (`filterMemorySize` + 64),
+        // and nothing else uses it during the call.
+        var memory = unsafe MutableRawSpan(_unsafeStart: filterMemory.base!, byteCount: filterMemory.byteCount)
+        return Self.runFilter(
+            filter.kind, memory: &memory, r0: filter.r0, r1: filter.r1, r4: filter.r4,
             r6: UInt32(truncatingIfNeeded: fileWritten)
         )
     }
@@ -286,35 +291,40 @@ extension RAR4Decoder {
     ///
     /// - Precondition: `memory` holds `filterMemorySize` + 4 bytes or more.
     /// - Returns: Where its output is in the memory, and its size (`R4 & 0x3FFFF`, whether it succeeded or not).
-    @unsafe
     package static func runFilter(
-        _ kind: RAR4FilterKind, memory: UnsafeMutableRawPointer, r0: UInt32, r1: UInt32, r4: UInt32, r6: UInt32
+        _ kind: RAR4FilterKind, memory: inout MutableRawSpan, r0: UInt32, r1: UInt32, r4: UInt32, r6: UInt32
     ) -> (offset: Int, size: Int) {
+        // Every filter stays inside `filterMemorySize` bytes: E8 and Itanium in their block (at most 0x40000 bytes,
+        // checked below), delta, RGB, and audio in their block and the output after it (at most 0x20000 each).
+        precondition(memory.byteCount >= filterMemorySize + 4, "A RarVM memory smaller than the filters use")
         let dataSize = r4, fileOffset = r6
-        let succeeded: Bool
-        switch kind {
-        case .e8, .e8e9:
-            succeeded = dataSize <= 0x40000 && dataSize >= 4
-            if succeeded {
-                unsafe RARFilters.e8(memory, count: Int(dataSize), fileOffset: fileOffset, e9: kind == .e8e9, offsetMask: 0xFFFF_FFFF)
+        let succeeded = memory.withUnsafeMutableBytes { buffer -> Bool in
+            // Unsafe (the filters' calls): the memory's pointer. Safe: each filter runs only when its size passes the
+            // check beside it, which keeps what it touches inside `filterMemorySize` bytes (checked above).
+            let memory = buffer.baseAddress!
+            switch kind {
+            case .e8, .e8e9:
+                guard dataSize <= 0x40000 && dataSize >= 4 else { return false }
+                unsafe RARFilters.e8Unchecked(
+                    memory, count: Int(dataSize), fileOffset: fileOffset, e9: kind == .e8e9, offsetMask: 0xFFFF_FFFF
+                )
+            case .itanium:
+                guard dataSize <= 0x40000 && dataSize >= 21 else { return false }
+                unsafe RARFilters.itanium(memory, count: Int(dataSize), fileOffset: fileOffset)
+            case .delta:
+                guard dataSize <= 0x20000 && r0 <= 1024 && r0 != 0 else { return false }
+                unsafe RARFilters.deltaUnchecked(memory, into: memory + Int(dataSize), count: Int(dataSize), channels: Int(r0))
+            case .rgb:
+                let width = r0 &- 3
+                guard dataSize <= 0x20000 && dataSize >= 3 && width <= dataSize && r1 <= 2 else { return false }
+                unsafe RARFilters.rgb(memory, count: Int(dataSize), width: Int(width), red: Int(r1))
+            case .audio:
+                guard dataSize <= 0x20000 && r0 <= 128 && r0 != 0 else { return false }
+                unsafe RARFilters.audio(memory, count: Int(dataSize), channels: Int(r0))
+            case .none:
+                return false
             }
-        case .itanium:
-            succeeded = dataSize <= 0x40000 && dataSize >= 21
-            if succeeded { unsafe RARFilters.itanium(memory, count: Int(dataSize), fileOffset: fileOffset) }
-        case .delta:
-            succeeded = dataSize <= 0x20000 && r0 <= 1024 && r0 != 0
-            if succeeded {
-                unsafe RARFilters.delta(memory, into: memory + Int(dataSize), count: Int(dataSize), channels: Int(r0))
-            }
-        case .rgb:
-            let width = r0 &- 3
-            succeeded = dataSize <= 0x20000 && dataSize >= 3 && width <= dataSize && r1 <= 2
-            if succeeded { unsafe RARFilters.rgb(memory, count: Int(dataSize), width: Int(width), red: Int(r1)) }
-        case .audio:
-            succeeded = dataSize <= 0x20000 && r0 <= 128 && r0 != 0
-            if succeeded { unsafe RARFilters.audio(memory, count: Int(dataSize), channels: Int(r0)) }
-        case .none:
-            succeeded = false
+            return true
         }
         let size = Int(dataSize & 0x3FFFF)
         switch kind {

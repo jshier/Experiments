@@ -36,7 +36,6 @@ public extension OutputRawSpan {
     /// - Throws: What `body` throws; then nothing is counted.
     /// - Precondition: `body` returns at most the free capacity.
     @export(implementation)
-    @_lifetime(self: copy self)
     nonisolated(nonsending) mutating func withLentFreeCapacityAsync<E: Error>(
         _ body: nonisolated(nonsending) (LentMutableBytes) async throws(E) -> Int
     ) async throws(E) -> Int {

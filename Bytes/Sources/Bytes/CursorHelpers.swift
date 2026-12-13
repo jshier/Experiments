@@ -137,7 +137,6 @@ public extension GenericBytesReader {
     /// - Returns: What `body` returns, or `nil` if it threw ``BytesError/insufficientData``.
     /// - Throws: Any other error `body` throws, the cursor moved back to where it was.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func ifComplete<R>(_ body: (inout Self) throws(BytesError) -> R) throws(BytesError) -> R? {
         let start = position, span = span, bitOrder = bitOrder
         do throws(BytesError) {
@@ -163,7 +162,6 @@ public extension GenericBytesReader {
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readSectionIfComplete(byteCount: Int) throws(BytesError) -> Self? {
         precondition(_bitOffset == 0, "Reading a section requires byte alignment: call alignToByte() first")
         _assumeInvariant()
@@ -190,7 +188,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/mismatch`` if a byte present differs where `mask` is set, as ``expect(_:)-(T)`` does.
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func expectIfComplete<T: ByteGroup>(_ expected: T, mask: T? = nil) throws(BytesError) -> Bool {
         precondition(_bitOffset == 0, "Expecting bytes requires byte alignment: call alignToByte() first")
         _assumeInvariant()
@@ -240,7 +237,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if the padding runs past the end. Nothing is consumed.
     /// - Precondition: `alignment` is a power of two, and the cursor is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func skip(toMultipleOf alignment: Int, relativeTo origin: Int = 0) throws(BytesError) {
         precondition(alignment > 0 && alignment & (alignment &- 1) == 0, "An alignment that isn't a power of two")
         precondition(_bitOffset == 0, "Aligning requires byte alignment: call alignToByte() first")

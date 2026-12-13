@@ -68,7 +68,6 @@ enum StuffItX {
             self.position = position
         }
 
-        @_lifetime(self: copy self)
         mutating func bit() throws(StuffItError) -> UInt64 {
             if left == 0 {
                 guard position < bytes.byteCount else { throw .truncated("the StuffIt X headers") }
@@ -82,7 +81,6 @@ enum StuffItX {
         }
 
         /// A P2 integer: at most 63 bits of value (XADMaster's limit).
-        @_lifetime(self: copy self)
         mutating func p2() throws(StuffItError) -> UInt64 {
             var count = 1
             while try bit() == 1 {
@@ -102,7 +100,6 @@ enum StuffItX {
         }
 
         /// A P2 integer that must fit an `Int` below `limit`.
-        @_lifetime(self: copy self)
         mutating func count(below limit: Int, _ what: String) throws(StuffItError) -> Int {
             let value = try p2()
             guard value < UInt64(limit) else { throw .invalidHeader(what) }
@@ -110,7 +107,6 @@ enum StuffItX {
         }
 
         /// `count` whole bits read as bytes, most significant byte first (XADMaster's `ReadSitxUInt32`/`UInt64`).
-        @_lifetime(self: copy self)
         mutating func integer(bytes count: Int) throws(StuffItError) -> UInt64 {
             var value: UInt64 = 0
             for _ in 0..<count {
@@ -124,13 +120,11 @@ enum StuffItX {
         }
 
         /// Drops the bits left in the current byte.
-        @_lifetime(self: copy self)
         mutating func flush() {
             left = 0
         }
 
         /// `count` bytes from the next whole byte: their range, the position moved past them.
-        @_lifetime(self: copy self)
         mutating func take(_ count: Int) throws(StuffItError) -> Range<Int> {
             left = 0
             guard count <= bytes.byteCount - position else { throw .truncated("the StuffIt X headers") }

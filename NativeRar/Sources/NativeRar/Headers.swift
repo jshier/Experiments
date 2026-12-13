@@ -90,7 +90,6 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
     /// A vint: LEB128 as unrar's `RawRead::GetV` reads it (a tenth byte's bits past the 64th dropped). One that runs
     /// past the header's end, or past ten bytes, is a damaged header (unrar reads it as 0).
     @inline(__always)
-    @_lifetime(self: copy self)
     mutating func vint() throws(RarError) -> UInt64 {
         do throws(BytesError) {
             return try read(.leb128(truncatingOverflow: true))
@@ -101,7 +100,6 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
 
     /// A vint that must fit an `Int` (a size, a count).
     @inline(__always)
-    @_lifetime(self: copy self)
     mutating func size() throws(RarError) -> Int {
         guard let size = try Int(exactly: vint()) else { throw .invalidHeader("header (a size past 2^63)") }
         return size
@@ -109,7 +107,6 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
 
     /// A fixed-width little-endian field.
     @inline(__always)
-    @_lifetime(self: copy self)
     mutating func field<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type) throws(RarError) -> I {
         do throws(BytesError) {
             return try read(I.self)
@@ -121,7 +118,6 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
     /// The next `count` bytes.
     @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func fieldBytes(_ count: Int) throws(RarError) -> RawSpan {
         do throws(BytesError) {
             return try read(byteCount: count)
@@ -132,7 +128,6 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
 
     /// The next `count` bytes as their range in the volume, the cursor's section starting at `base` there.
     @inline(__always)
-    @_lifetime(self: copy self)
     mutating func range(_ count: Int, base: Int) throws(RarError) -> Range<Int> {
         let start = base + byteOffset
         do throws(BytesError) {
@@ -144,7 +139,6 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
     }
 
     /// The next `count` bytes, copied: a fixed-size field (a salt, an IV, a check value).
-    @_lifetime(self: copy self)
     mutating func inlineBytes<let count: Int>(_: InlineArray<count, UInt8>.Type = InlineArray<count, UInt8>.self) throws(RarError) -> InlineArray<count, UInt8> {
         let bytes = try fieldBytes(count)
         var result = InlineArray<count, UInt8>(repeating: 0)

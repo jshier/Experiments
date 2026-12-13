@@ -37,7 +37,6 @@ public extension BytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer than `width` bits remain;
     ///   ``BytesError/invalidValue`` if the field isn't a valid raw value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable, let width: Int>(
         _ type: R.Type, as fieldType: Bits<width>.Type
     ) throws(BytesError) -> R where R.RawValue: BinaryInteger {
@@ -57,7 +56,6 @@ public extension BytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer than 8 bits remain; ``BytesError/invalidValue`` if
     ///   the byte isn't a valid raw value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable>(_ type: R.Type, as fieldType: Byte.Type) throws(BytesError) -> R
         where R.RawValue: BinaryInteger {
         let bits = try peek(Byte.self)
@@ -78,7 +76,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains; ``BytesError/invalidValue`` if the
     ///   byte isn't a valid raw value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable>(_ type: R.Type, as fieldType: Byte.Type) throws(BytesError) -> R
         where R.RawValue: BinaryInteger {
         let byte = try peek(Byte.self)
@@ -97,7 +94,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than the field takes;
     ///   ``BytesError/invalidValue`` if the field isn't a valid raw value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable, T: ByteGroup>(
         _ type: R.Type, as fieldType: T.Type, _ byteOrder: ByteOrder
     ) throws(BytesError) -> R where R.RawValue: BinaryInteger {
@@ -125,7 +121,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than the field takes;
     ///   ``BytesError/invalidValue`` if `I` can't represent the value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger, T: ByteGroup>(
         _ type: I.Type, as fieldType: T.Type, _ byteOrder: ByteOrder
     ) throws(BytesError) -> I {
@@ -145,7 +140,6 @@ public extension BytesWriter {
     ///   - fieldType: The field's width, such as `Crumb.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable, let width: Int>(
         _ value: R, as fieldType: Bits<width>.Type
     ) throws(BytesError) where R.RawValue: BinaryInteger {
@@ -163,7 +157,6 @@ public extension BytesWriter {
     ///   - fieldType: `Byte.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable>(_ value: R, as fieldType: Byte.Type) throws(BytesError)
         where R.RawValue: BinaryInteger {
         guard let byte = Byte(exactly: value.rawValue) else { preconditionFailure("\(value.rawValue) doesn't fit in 8 bits") }
@@ -180,7 +173,6 @@ public extension GenericBytesWriter {
     ///   - fieldType: `Byte.self`.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable>(_ value: R, as fieldType: Byte.Type) throws(BytesError)
         where R.RawValue: BinaryInteger {
         guard let byte = Byte(exactly: value.rawValue) else { preconditionFailure("\(value.rawValue) doesn't fit in 8 bits") }
@@ -196,7 +188,6 @@ public extension GenericBytesWriter {
     ///   - byteOrder: The byte order of the field.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable, T: ByteGroup>(
         _ value: R, as fieldType: T.Type, _ byteOrder: ByteOrder
     ) throws(BytesError) where R.RawValue: BinaryInteger {
@@ -251,7 +242,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain than `T` takes, consuming
     ///   nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func load<T: ConvertibleFromBytes>(_ type: T.Type = T.self) throws(BytesError) -> T {
         let value = try peekLoad(T.self)
         _byteOffset &+= MemoryLayout<T>.size // Whole bytes leave the bit offset unchanged.
@@ -281,7 +271,6 @@ public extension GenericBytesReader {
     /// - Precondition: The cursor is byte-aligned.
     @export(implementation) @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read<T: ConvertibleFromBytes>(viewing type: T.Type, count: Int) throws(BytesError) -> Span<T> {
         precondition(_bitOffset == 0, "Reading a span requires byte alignment: call alignToByte() first")
         _assumeInvariant()

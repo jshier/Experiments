@@ -10,7 +10,6 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than 4 whole bytes remain, consuming nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read(_ type: Float.Type, _ byteOrder: ByteOrder) throws(BytesError) -> Float {
         try Float(bitPattern: read(Byte4.self, byteOrder))
     }
@@ -23,7 +22,6 @@ public extension GenericBytesReader {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than 8 whole bytes remain, consuming nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read(_ type: Double.Type, _ byteOrder: ByteOrder) throws(BytesError) -> Double {
         try Double(bitPattern: read(Byte8.self, byteOrder))
     }
@@ -36,7 +34,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than 4 bytes remain, consuming nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read(_ type: Float.Type) throws(BytesError) -> Float {
         try read(Float.self, Mode.byteOrder)
     }
@@ -47,7 +44,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The value.
     /// - Throws: ``BytesError/insufficientData`` if fewer than 8 bytes remain, consuming nothing.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read(_ type: Double.Type) throws(BytesError) -> Double {
         try read(Double.self, Mode.byteOrder)
     }
@@ -61,7 +57,6 @@ public extension GenericBytesWriter {
     ///   - byteOrder: The byte order of the bit pattern.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ value: Float, _ byteOrder: ByteOrder) throws(BytesError) {
         try write(value.bitPattern, as: Byte4.self, byteOrder)
     }
@@ -73,7 +68,6 @@ public extension GenericBytesWriter {
     ///   - byteOrder: The byte order of the bit pattern.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ value: Double, _ byteOrder: ByteOrder) throws(BytesError) {
         try write(value.bitPattern, as: Byte8.self, byteOrder)
     }
@@ -85,7 +79,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     /// - Parameter value: The value.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ value: Float) throws(BytesError) {
         try write(value, Mode.byteOrder)
     }
@@ -95,7 +88,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     /// - Parameter value: The value.
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ value: Double) throws(BytesError) {
         try write(value, Mode.byteOrder)
     }

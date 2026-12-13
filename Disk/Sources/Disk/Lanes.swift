@@ -166,13 +166,9 @@ final class FileSystemLanes: @unchecked Sendable {
         }
         guard starts else { return }
         let queue = DispatchQueue.global(qos: Self.currentQualityOfService)
-        guard let asyncFunction = unsafe Self.asyncFunction else {
-            queue.async { [self] in drain() }
-            return
-        }
         // Unsafe: `dispatch_async_f` with this object, retained, as its context. Safe: the function takes the context
         // back exactly once (`takeRetainedValue`), on the lane's thread; the queue is a global one (never freed).
-        unsafe asyncFunction(Unmanaged.passUnretained(queue).toOpaque(), Unmanaged.passRetained(self).toOpaque()) { context in
+        unsafe dispatchAsyncF(Unmanaged.passUnretained(queue).toOpaque(), Unmanaged.passRetained(self).toOpaque()) { context in
             // Unsafe: the context passed above. Safe: this object, retained for this call, released here.
             unsafe Unmanaged<FileSystemLanes>.fromOpaque(context!).takeRetainedValue().drain()
         }
@@ -267,21 +263,16 @@ final class FileSystemLanes: @unchecked Sendable {
             .background
         }
     }
-
-    /// `dispatch_async_f(queue, context, function)`.
-    private typealias AsyncFunction = @convention(c) (
-        UnsafeMutableRawPointer, UnsafeMutableRawPointer?, @convention(c) (UnsafeMutableRawPointer?) -> Void
-    ) -> Void
-
-    /// libdispatch's `dispatch_async_f`, which Swift's Dispatch marks unavailable ("Use DispatchQueue.async"): a
-    /// function and a context, where `DispatchQueue.async` copies a block for every call (2 allocations a lane start).
-    /// Looked up once; `nil` (never, on Darwin) falls back to `async`.
-    private static let asyncFunction: AsyncFunction? = unsafe dlsym(UnsafeMutableRawPointer(bitPattern: -2), "dispatch_async_f").map {
-        // Unsafe: the symbol's address as the function's C type. Safe: `dispatch_async_f`'s declaration in
-        // `<dispatch/queue.h>`, a queue (an object pointer), a context, and a function of the context.
-        unsafe unsafeBitCast($0, to: AsyncFunction.self)
-    }
 }
+
+/// libdispatch's `dispatch_async_f(queue, context, function)`, which Swift's Dispatch marks unavailable ("Use
+/// DispatchQueue.async"): a function and a context, where `DispatchQueue.async` copies a block for every call (2
+/// allocations a lane start). Declared as `<dispatch/queue.h>` does: a queue (an object pointer), a context, and a
+/// function of the context (`dispatch_function_t`); called directly, the C calling convention (`@_extern(c)`).
+@_extern(c, "dispatch_async_f")
+private func dispatchAsyncF(
+    _ queue: UnsafeMutableRawPointer, _ context: UnsafeMutableRawPointer?, _ work: @convention(c) (UnsafeMutableRawPointer?) -> Void
+)
 
 /// One job for a file system lane, reused: the submitter's call (its values and a body that captures nothing), its
 /// result, and the continuation the lane resumes. The submitter takes a node from the lanes' free list (or makes one:

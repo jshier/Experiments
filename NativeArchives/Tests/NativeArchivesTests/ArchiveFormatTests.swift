@@ -69,6 +69,8 @@ import Testing
         #expect(Archive.decompressedName(for: "/a/Data.BZ2") == "Data")
         #expect(Archive.decompressedName(for: "/a/site.tgz") == "site.tar")
         #expect(Archive.decompressedName(for: "/a/site.tbz2") == "site.tar")
+        #expect(Archive.decompressedName(for: "/a/site.TLZ") == "site.tar")
+        #expect(Archive.decompressedName(for: "/a/site.tar.lz") == "site.tar")
         #expect(Archive.decompressedName(for: "/a/dump.zst") == "dump")
         #expect(Archive.decompressedName(for: "/a/data") == "data.out")
         #expect(Archive.decompressedName(for: "/a/data.bin") == "data.bin.out")

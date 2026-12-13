@@ -26,8 +26,7 @@ import Testing
     /// Checks the cases whose R4 is at most `largest`, returning how many.
     static func check(largest: UInt32) -> Int {
         let memorySize = 0x40004
-        let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 0x40000 + 64, alignment: 64)
-        defer { memory.deallocate() }
+        let zeros = [UInt8](repeating: 0, count: 0x40000 + 64)
         var checked = 0
         for line in Self.cases.split(separator: "\n") {
             let fields = line.split(separator: "\t").map(String.init)
@@ -49,10 +48,12 @@ import Testing
                     bytes[index] = bytes[index] < 64 ? 0xE8 : bytes[index] < 96 ? 0xE9 : bytes[index]
                 }
             }
-            memory.initializeMemory(as: UInt8.self, repeating: 0)
-            memory.copyBytes(from: bytes)
-            let (offset, size) = unsafe RAR4Decoder.runFilter(kind, memory: memory.baseAddress!, r0: r0, r1: r1, r4: r4, r6: r6)
-            let crc = CRC32.checksum(RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: memory[offset..<(offset + size)])))
+            var memory = zeros
+            memory.replaceSubrange(0..<bytes.count, with: bytes)
+            var elements = memory.mutableSpan
+            var span = elements.mutableBytes
+            let (offset, size) = RAR4Decoder.runFilter(kind, memory: &span, r0: r0, r1: r1, r4: r4, r6: r6)
+            let crc = CRC32.checksum(memory.span.bytes.extracting(offset..<(offset + size)))
             #expect(
                 offset == Int(fields[7])! && size == Int(fields[8])! && crc == UInt32(fields[9], radix: 16)!,
                 "\(line): offset \(offset), size \(size), CRC-32 \(String(crc, radix: 16))"

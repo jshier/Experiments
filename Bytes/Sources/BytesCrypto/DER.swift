@@ -19,7 +19,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// - Throws: What ``readASN1Element(_:)`` throws.
     @inlinable
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readASN1Contents(_ tag: ASN1Tag) throws(BytesError) -> RawSpan {
         let element = try readASN1Element(tag)
         return span.extracting(element.contents)
@@ -33,7 +32,6 @@ extension GenericBytesReader where Mode == ByteAligned {
     /// - Throws: ``BytesError/invalidValue`` for a negative, empty, or non-minimal encoding, and what
     ///   ``readASN1Element(_:)`` throws.
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readASN1UnsignedInteger() throws(BytesError) -> RawSpan {
         let contents = try readASN1Contents(.integer)
         try X509Layout.checkInteger(contents)
@@ -57,7 +55,6 @@ extension GenericBytesReader where Mode == ByteAligned {
     /// - Parameter tag: ``ASN1Tag/bitString``, or an implicit context-specific tag.
     /// - Throws: ``BytesError/invalidValue`` for unused bits, and what ``readASN1Element(_:)`` throws.
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readASN1BitString(_ tag: ASN1Tag = .bitString) throws(BytesError) -> RawSpan {
         try X509Layout.readBitString(&self, tag, allowingUnusedBits: false)
     }

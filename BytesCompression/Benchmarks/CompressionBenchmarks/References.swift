@@ -228,22 +228,18 @@ enum LibDeflateChecksums {
     }
 }
 
-/// liblzma's CRC-64 (`.xz`'s), and libzstd's XXH64. libzstd exports `ZSTD_XXH64` (its bundled xxHash, namespaced) but
-/// declares it in no public header, so it's looked up once by name.
+/// libzstd's `ZSTD_XXH64(input, length, seed)` (its bundled xxHash, namespaced): exported, but declared in no public
+/// header, so declared here (bound by the linker, like the rest of libzstd).
+@_extern(c, "ZSTD_XXH64")
+func zstdXXH64(_ input: UnsafeRawPointer?, _ length: Int, _ seed: UInt64) -> UInt64
+
+/// liblzma's CRC-64 (`.xz`'s), and libzstd's XXH64.
 enum ReferenceHashes {
     static func crc64(_ bytes: [UInt8], continuing value: UInt64 = 0) -> UInt64 {
         bytes.withUnsafeBufferPointer { lzma_crc64($0.baseAddress, $0.count, value) }
     }
 
-    typealias XXH64Function = @convention(c) (UnsafeRawPointer?, Int, UInt64) -> UInt64
-
-    /// `ZSTD_XXH64(input, length, seed)`, or `nil` if this libzstd doesn't export it.
-    static let zstdXXH64: XXH64Function? = {
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ZSTD_XXH64") else { return nil } // RTLD_DEFAULT
-        return unsafeBitCast(symbol, to: XXH64Function.self)
-    }()
-
     static func xxh64(_ bytes: [UInt8], seed: UInt64 = 0) -> UInt64 {
-        bytes.withUnsafeBytes { zstdXXH64!($0.baseAddress, $0.count, seed) }
+        bytes.withUnsafeBytes { zstdXXH64($0.baseAddress, $0.count, seed) }
     }
 }

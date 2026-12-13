@@ -95,6 +95,21 @@ struct ExtractionTests {
         #expect(summary.failures.allSatisfy { $0.error.isPasswordFailure })
     }
 
+    /// Folders verified in parallel (a folder per file, the header plain) share one key, derived once: the workers
+    /// starting together each derived it before, and an extraction given the password as an option too.
+    @Test
+    func oneDerivationForTheFolders() async throws {
+        let archive = try Fixtures.archive("aes-data-nonsolid", password: Fixtures.password)
+        #expect(archive.folderCount > 8)
+        var options = SevenZipExtractionOptions()
+        options.disk.writers = 8
+        #expect(try await archive.verify(options: options).isEmpty)
+        #expect(archive.keyDerivations == 1)
+        options.password = "other"
+        #expect(try await archive.verify(options: options).allSatisfy { $0.error.isPasswordFailure })
+        #expect(archive.keyDerivations == 2)
+    }
+
     @Test
     func verifiesEveryFixture() async throws {
         for (name, password) in Fixtures.compared {

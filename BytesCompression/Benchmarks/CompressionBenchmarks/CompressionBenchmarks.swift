@@ -531,10 +531,8 @@ func registerChecksumBenchmarks() {
     register("XXH64 1 MB: Bytes", data, check: xxh64Reference) { data in
         XXHash64.hash(data.span.bytes)
     }
-    if ReferenceHashes.zstdXXH64 != nil {
-        register("XXH64 1 MB: libzstd", data, check: xxh64Reference) { data in
-            ReferenceHashes.xxh64(data)
-        }
+    register("XXH64 1 MB: libzstd", data, check: xxh64Reference) { data in
+        ReferenceHashes.xxh64(data)
     }
     let xxh64Small = { (small: [UInt8], value: UInt64) in
         value == (0..<16_384).reduce(UInt64(0)) { seed, _ in ReferenceHashes.xxh64(small, seed: seed) }
@@ -546,16 +544,12 @@ func registerChecksumBenchmarks() {
         }
         return value
     }
-    if let function = ReferenceHashes.zstdXXH64 {
-        // The function pointer captured: `ReferenceHashes.xxh64` reads a lazily initialized `static let`, whose
-        // `swift_once` token a call per message would check.
-        register("XXH64 64 B (×16 K): libzstd", small, check: xxh64Small) { small in
-            var value: UInt64 = 0
-            for _ in 0..<16_384 {
-                value = small.withUnsafeBytes { function($0.baseAddress, $0.count, value) }
-            }
-            return value
+    register("XXH64 64 B (×16 K): libzstd", small, check: xxh64Small) { small in
+        var value: UInt64 = 0
+        for _ in 0..<16_384 {
+            value = small.withUnsafeBytes { zstdXXH64($0.baseAddress, $0.count, value) }
         }
+        return value
     }
 }
 

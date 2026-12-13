@@ -1,7 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
 internal import BytesMacros
-internal import Synchronization
 
 // 7zAES: AES-256-CBC (BytesCrypto's `AES.CBCDecryptor`: `aesd`/`aesimc` on Apple silicon, the constant-time bitsliced
 // inverse cipher elsewhere) with 7-Zip's SHA-256 key derivation.
@@ -108,16 +107,18 @@ package struct AESProperties: Hashable, Sendable {
 }
 
 /// Keys derived for an archive's password, by salt and rounds: 7zAES's derivation is slow by design (2^19 SHA-256
-/// rounds by default), and an archive's folders usually share one salt, so it runs once.
+/// rounds by default), and an archive's folders usually share one salt, so it runs once, however many workers need it
+/// at once (BytesCrypto's `KeyDerivationCache`; the keys it keeps cleared when they go). The password is part of the
+/// ID: an extraction given its own password shares the archive's cache.
 final class KeyCache: Sendable {
-    private let keys = Mutex<[AESProperties.KeyID: [UInt8]]>([:])
+    private let cache = KeyDerivationCache<AESProperties.KeyID, [UInt8]> { secureZero(&$0) }
+
+    /// How many keys were derived (for tests).
+    var derivations: Int { cache.derivationCount }
 
     func key(for properties: AESProperties, password: [UInt8]) -> [UInt8] {
         let id = AESProperties.KeyID(cyclesPower: properties.cyclesPower, salt: properties.salt, password: password)
-        if let key = keys.withLock({ $0[id] }) { return key }
-        let key = properties.key(password: password)
-        keys.withLock { $0[id] = key }
-        return key
+        return cache.keys(for: id) { properties.key(password: password) }
     }
 }
 

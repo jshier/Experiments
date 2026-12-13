@@ -335,7 +335,6 @@ extension BigEndianBytesReader {
     ///   consumed on failure when `checked`.
     @inlinable @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readMQTTText(checked: Bool) throws(BytesError) -> UTF8Span {
         guard checked else {
             // Unsafe: skips UTF-8 validation, which is what makes iterating a validated packet's string lists
@@ -355,7 +354,6 @@ extension BigEndianBytesReader {
     ///   contains U+0000. Nothing is consumed on failure.
     @inlinable @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readMQTTString(_ detail: StaticString) throws(MQTTError) -> UTF8Span {
         do throws(BytesError) { return try readMQTTText(checked: true) } catch { throw .malformed(detail) }
     }
@@ -368,7 +366,6 @@ extension BigEndianBytesReader {
     ///   Nothing is consumed on failure.
     @inlinable @inline(__always)
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readMQTTBinary(_ detail: StaticString) throws(MQTTError) -> RawSpan {
         do throws(BytesError) { return try read(bytesPrefixedBy: Byte2.self) } catch { throw .malformed(detail) }
     }
@@ -379,7 +376,6 @@ extension BigEndianBytesReader {
     /// - Returns: The integer.
     /// - Throws: `MQTTError.malformed(_:)` with `detail` if fewer than 2 bytes remain.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func readMQTTUInt16(_ detail: StaticString) throws(MQTTError) -> UInt16 {
         do throws(BytesError) { return try read(UInt16.self) } catch { throw .malformed(detail) }
     }
@@ -390,7 +386,6 @@ extension BigEndianBytesReader {
     /// - Throws: `MQTTError.malformed(_:)` if fewer than 2 bytes remain; `MQTTError.protocolError(_:)`
     ///   if the identifier is 0, which is consumed.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func readMQTTPacketIdentifier() throws(MQTTError) -> UInt16 {
         let identifier = try readMQTTUInt16("packet identifier")
         guard identifier != 0 else { throw .protocolError("packet identifier 0") }
@@ -402,7 +397,6 @@ extension BigEndianBytesReader {
     /// - Returns: The reason code.
     /// - Throws: `MQTTError.malformed(_:)` if no bytes remain.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func readMQTTReasonCode() throws(MQTTError) -> MQTTReasonCode {
         do throws(BytesError) { return try read(MQTTReasonCode.self, as: Byte.self) } catch { throw .malformed("reason code") }
     }
@@ -413,7 +407,6 @@ extension BigEndianBytesReader {
     /// - Throws: `BytesError.insufficientData` if the data ends before the integer does;
     ///   `BytesError.invalidValue` for a longer or padded encoding. Nothing is consumed on failure.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func readMQTTVariableByteInteger() throws(BytesError) -> UInt64 {
         try read(.mqttVariableByteInteger)
     }
@@ -436,7 +429,6 @@ extension BigEndianBytesWriter {
     /// - Throws: `BytesError.invalidValue` if it's longer than 65,535 bytes;
     ///   `BytesError.insufficientCapacity` if there's no room. Nothing is written on failure.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeMQTTString(_ text: UTF8Span) throws(BytesError) {
         try write(text, prefixedBy: Byte2.self)
     }
@@ -447,7 +439,6 @@ extension BigEndianBytesWriter {
     /// - Throws: `BytesError.invalidValue` if it's longer than 65,535 bytes;
     ///   `BytesError.insufficientCapacity` if there's no room. Nothing is written on failure.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeMQTTBinary(_ bytes: RawSpan) throws(BytesError) {
         try write(bytes, prefixedBy: Byte2.self)
     }

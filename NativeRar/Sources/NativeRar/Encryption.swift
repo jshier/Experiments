@@ -1,8 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
 internal import Disk
-internal import Dispatch
-internal import Synchronization
 
 // Encryption, as unrar does it (`crypt.cpp`, `crypt3.cpp`, `crypt5.cpp`):
 //
@@ -88,9 +86,10 @@ struct DerivedKeys: Sendable {
 /// An archive's derived keys, by salt (and RAR5's iteration count): the key derivation runs once per salt, however
 /// many files share it (RAR 5 archives usually have one salt; RAR 4 ones one per file, or none).
 ///
-/// Each key is derived once: the first caller derives it while later callers for the same salt wait for it (workers
-/// starting together would otherwise each derive it: 8 workers took 4.66 s of CPU for one RAR5 key, one 0.53 s);
-/// different salts derive in parallel. At most ``capacity`` keys are kept, the oldest dropped (unrar keeps 4).
+/// BytesCrypto's `KeyDerivationCache`: each key derived once, however many workers need it at once; at most
+/// ``capacity`` kept (unrar keeps 4); dropped ones and those kept when the archive goes have their MAC keys, check
+/// values, and IVs cleared (the AES schedules inside `CBCDecryptor`s can't be reached from here: they, and copies of
+/// them, aren't).
 final class KeyCache: Sendable {
     /// What a key is derived from, besides the password: the salt (16 bytes for RAR5, 8 or none for RAR 2.9–4.x) and
     /// the scheme (RAR5's iteration count, or -1 for RAR 2.9–4.x, -2 for no salt). Fixed size: a lookup allocates
@@ -115,37 +114,17 @@ final class KeyCache: Sendable {
         }
     }
 
-    /// A key being derived: callers for it wait on `group`, then read `keys`.
-    private final class Pending: Sendable {
-        let group = DispatchGroup()
-        let keys = Mutex<DerivedKeys?>(nil)
-    }
-
-    private enum Entry {
-        case ready(DerivedKeys)
-        case pending(Pending)
-    }
-
     /// The most keys kept.
     static let capacity = 8
 
-    private let entries = Mutex<[(key: Key, entry: Entry)]>([])
-    /// How many keys were derived (for tests).
-    let derivations = Atomic<Int>(0)
-
-    /// The kept keys' MAC keys, check values, and IVs cleared in place (the AES schedules inside `CBCDecryptor`s can't be
-    /// reached from here: they, and copies of them, aren't).
-    deinit {
-        entries.withLock { entries in
-            for index in entries.indices {
-                guard case var .ready(keys) = entries[index].entry else { continue }
-                wipeValue(&keys.hashKey)
-                wipeValue(&keys.passwordCheck)
-                wipeValue(&keys.initializationVector)
-                entries[index].entry = .ready(keys)
-            }
-        }
+    private let cache = KeyDerivationCache<Key, DerivedKeys>(capacity: capacity) { keys in
+        wipeValue(&keys.hashKey)
+        wipeValue(&keys.passwordCheck)
+        wipeValue(&keys.initializationVector)
     }
+
+    /// How many keys were derived (for tests).
+    var derivations: Int { cache.derivationCount }
 
     /// RAR5's keys for `parameters`, derived on the first call for their salt and iteration count.
     func rar5(password: String, _ parameters: EncryptionParameters) -> DerivedKeys {
@@ -161,45 +140,8 @@ final class KeyCache: Sendable {
         }
     }
 
-    /// The keys for `key`: found, waited for (another caller is deriving them), or derived by `derive` here.
     private func keys(for key: Key, derive: () -> DerivedKeys) -> DerivedKeys {
-        enum Found {
-            case ready(DerivedKeys)
-            case wait(Pending)
-            case derive(Pending)
-        }
-        let found = entries.withLock { entries -> Found in
-            if let index = entries.firstIndex(where: { $0.key == key }) {
-                switch entries[index].entry {
-                case let .ready(keys): return .ready(keys)
-                case let .pending(pending): return .wait(pending)
-                }
-            }
-            let pending = Pending()
-            pending.group.enter()
-            if entries.count == Self.capacity, let oldest = entries.firstIndex(where: { if case .ready = $0.entry { true } else { false } }) {
-                entries.remove(at: oldest)
-            }
-            entries.append((key, .pending(pending)))
-            return .derive(pending)
-        }
-        switch found {
-        case let .ready(keys):
-            return keys
-        case let .wait(pending):
-            // Another worker derives it (tens of milliseconds); this one would only repeat the work.
-            pending.group.wait()
-            return pending.keys.withLock { $0! }
-        case let .derive(pending):
-            let derived = derive()
-            derivations.add(1, ordering: .relaxed)
-            pending.keys.withLock { $0 = derived }
-            entries.withLock { entries in
-                if let index = entries.firstIndex(where: { $0.key == key }) { entries[index].entry = .ready(derived) }
-            }
-            pending.group.leave()
-            return derived
-        }
+        cache.keys(for: key, derive: derive)
     }
 }
 

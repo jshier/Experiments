@@ -477,3 +477,22 @@ Declined: halving a 10 ms verification to 5 ms isn't worth 44–47% more CPU and
 already beats 7zz's 3.5×. Most of the extra is per-worker setup (coders, window, a 1 MiB buffer for as little as
 256 KiB of work). Revisit if worker setup becomes cheap (shared coders, smaller buffers for small folders) or the
 `Database` copy goes away.
+
+## One key derivation for parallel folders (2026-12-13, M3 Ultra, Swift 6.4.4; baselines `keycache-old` → `keycache-new`)
+
+The key cache checked, derived outside its lock, then stored: workers starting together on folders that share a salt
+each derived the same 2^19-round key. It's now BytesCrypto's `KeyDerivationCache` (NativeRar's design, shared): the
+first caller derives, the others wait for it; the keys kept are wiped when dropped or when the archive goes. The new
+fixture `aes-data-nonsolid` (a folder per file, the header plain; `aes-nonsolid`'s encrypted header derives the key
+before any worker starts, which hid this) shows it: `ExtractionTests/oneDerivationForTheFolders` (8 writers, one
+derivation) and the benchmark `Verify-aes-data-nonsolid-open` (opened and verified per iteration, the derivation
+included):
+
+| Metric | Before | After |
+|---|---|---|
+| Instructions | 328 M | 191 M (−42%) |
+| CPU | 38 ms | 16 ms (−58%) |
+| Wall | 16 ms | 15 ms |
+
+The wall barely moves (one derivation is on the critical path either way, and the load average was 11 from other
+work): what's saved is the other workers' CPU.

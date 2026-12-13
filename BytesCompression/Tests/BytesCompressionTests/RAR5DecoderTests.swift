@@ -363,19 +363,128 @@ extension Duration {
                         position += 1
                     }
                 }
-                var output = [UInt8](repeating: 0xAA, count: count)
-                source.withUnsafeBytes { input in
-                    output.withUnsafeMutableBytes { destination in
-                        // Unsafe: the filter's pointers. Safe: both buffers hold `count` bytes (none when 0: the
-                        // filter touches nothing).
-                        if let base = destination.baseAddress, let from = input.baseAddress {
-                            unsafe RARFilters.delta(from, into: base, count: count, channels: channels)
-                        }
-                    }
-                }
-                #expect(output == expected, "channels \(channels), count \(count)")
+                // The block, then room for the output after it (RAR 2.9's layout).
+                var memory = source + [UInt8](repeating: 0xAA, count: count)
+                var elements = memory.mutableSpan
+                var span = elements.mutableBytes
+                RARFilters.delta(&span, count: count, outputAt: count, channels: channels)
+                #expect(memory[count...].elementsEqual(expected), "channels \(channels), count \(count)")
             }
         }
+    }
+
+    /// The filters' memory carries its size, and a block or output past it traps (a precondition: `SIGTRAP`, not an
+    /// out-of-bounds access's `SIGBUS`/`SIGSEGV`) before the filter touches anything; exactly fitting runs.
+    @Test func filtersCheckTheirMemory() async {
+        await #expect(processExitsWith: .success) {
+            var memory = [UInt8](repeating: 0, count: 64)
+            var elements = memory.mutableSpan
+            var span = elements.mutableBytes
+            RARFilters.delta(&span, count: 32, outputAt: 32, channels: 3)
+            RARFilters.delta(&span, count: 0, outputAt: 0, channels: 1)
+        }
+        await #expect(processExitsWith: .signal(SIGTRAP)) {
+            var memory = [UInt8](repeating: 0, count: 64)
+            var elements = memory.mutableSpan
+            var span = elements.mutableBytes
+            RARFilters.delta(&span, count: 32, outputAt: 33, channels: 3)
+        }
+        await #expect(processExitsWith: .signal(SIGTRAP)) {
+            var memory = [UInt8](repeating: 0, count: 64)
+            var elements = memory.mutableSpan
+            var span = elements.mutableBytes
+            RARFilters.delta(&span, count: 33, outputAt: 32, channels: 3)
+        }
+        await #expect(processExitsWith: .signal(SIGTRAP)) {
+            // RarVM's memory is `filterMemorySize` + 4 bytes; one short traps, whatever the block's size.
+            var memory = [UInt8](repeating: 0, count: 0x40000 + 3)
+            var elements = memory.mutableSpan
+            var span = elements.mutableBytes
+            _ = RAR4Decoder.runFilter(.e8, memory: &span, r0: 0, r1: 0, r4: 16, r6: 0)
+        }
+    }
+}
+
+/// Decodes `entry` from its packed data cut to `cut` bytes, in pieces from `random` (or whole), output in `outputChunk`
+/// pieces: everything written (kept when it throws) and whether it finished.
+private func decodeCutOutput(
+    _ bytes: [UInt8], _ entry: RAR5TestEntry, cut: Int, random: inout SplitMix64?, outputChunk: Int, decoder: inout RAR5Decoder
+) -> (output: [UInt8], finished: Bool, error: BytesError?) {
+    let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: outputChunk, alignment: 16)
+    defer { buffer.deallocate() }
+    var output: [UInt8] = []
+    do throws(BytesError) {
+        try decoder.reset(for: RAR5Parameters(compressionInfo: entry.compressionInfo), solid: false, decodedSize: entry.unpackedSize)
+        let start = entry.pieces[0].range.lowerBound, end = start + cut
+        var offset = start
+        var status = TransformStatus.needsInput
+        var rounds = 0
+        while status != .finished {
+            let piece = random.map { _ in Int(random!.next() % 300) + 1 } ?? cut
+            let pieceEnd = min(offset + piece, end)
+            var span = OutputRawSpan(buffer: buffer, initializedCount: 0)
+            let progress: TransformProgress
+            do throws(BytesError) {
+                progress = try bytes.span.bytes.extracting(offset..<pieceEnd).withUnsafeBytes { input throws(BytesError) in
+                    try decoder.transform(RawSpan(_unsafeBytes: input), into: &span, flush: pieceEnd == end ? .finish : .none)
+                }
+            } catch {
+                output += buffer[..<span.finalize(for: buffer)]
+                throw error
+            }
+            output += buffer[..<span.finalize(for: buffer)]
+            offset += progress.consumed
+            status = progress.status
+            rounds += 1
+            guard rounds < 1_000_000 else { return (output, false, nil) }
+        }
+        return (output, true, nil)
+    } catch {
+        return (output, false, error)
+    }
+}
+
+extension RAR5DecoderTests {
+    /// Truncated streams decode the same whole and in random pieces, and with output in small pieces (calls with no
+    /// new input after the input's end, which compact the staging area): a reader past the data reads zeros, never
+    /// what the staging area held before it moved (RAR4's `truncatedWholeAndInPieces`).
+    @Test(.enabled(if: RAR5Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"))
+    func truncatedWholeAndInPieces() throws {
+        // Files up to 8 MiB decoded here (Rar.issue1050's showed it); every file and more cuts in the bulk set.
+        let files = try Self.truncatedSweep(maximumUnpacked: 8 << 20, randomCuts: 4, endCuts: 4)
+        #expect(files > 0)
+    }
+
+    /// Up to 8 files with more than 140 KB packed, cut at `randomCuts` points past the staging area's middle (where it
+    /// compacts) and in the last `endCuts` bytes (a symbol read past the data is written out only when it ends the
+    /// file: otherwise the next symbol's check throws first); each cut decoded whole, in pieces, and with small output.
+    static func truncatedSweep(maximumUnpacked: Int, randomCuts: Int, endCuts: Int) throws -> Int {
+        let root = try #require(RAR5Survey.samples)
+        var decoder = RAR5Decoder()
+        var files = 0
+        for name in RAR4Survey.whole where files < 8 {
+            guard let bytes = try? Array(Data(contentsOf: root.appending(path: name))), bytes.count <= 4 << 20,
+                  let entries = RAR5TestEntry.entries(bytes),
+                  let entry = entries.first(where: {
+                      !$0.isDirectory && $0.method != 0 && !$0.isEncrypted && !$0.isSplit && !$0.solid
+                          && $0.pieces[0].range.count > 140_000 && ($0.unpackedSize ?? .max) <= maximumUnpacked
+                  }) else { continue }
+            let packed = entry.pieces[0].range.count
+            files += 1
+            var seed = SplitMix64(seed: UInt64(packed))
+            for cut in (0..<randomCuts).map({ _ in 135_000 + Int(seed.next() % UInt64(packed - 135_000)) }) + ((packed - endCuts)..<packed) {
+                var whole: SplitMix64? = nil
+                var pieces: SplitMix64? = SplitMix64(seed: UInt64(cut))
+                let a = decodeCutOutput(bytes, entry, cut: cut, random: &whole, outputChunk: 4096, decoder: &decoder)
+                let b = decodeCutOutput(bytes, entry, cut: cut, random: &pieces, outputChunk: 4096, decoder: &decoder)
+                let c = decodeCutOutput(bytes, entry, cut: cut, random: &whole, outputChunk: 251, decoder: &decoder)
+                for (other, how) in [(b, "in pieces"), (c, "with small output")] {
+                    #expect(a.output == other.output && a.finished == other.finished && a.error == other.error, "\(name) cut at \(cut), \(how): \(a.output.count) and \(other.output.count) bytes, finished \(a.finished) and \(other.finished), \(String(describing: a.error)) and \(String(describing: other.error)), first difference at \(zip(a.output, other.output).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? -1)")
+                }
+            }
+        }
+        print("RAR5 truncated whole and in pieces: \(files) files")
+        return files
     }
 }
 
@@ -396,5 +505,11 @@ extension Duration {
     @Test(.enabled(if: RAR5Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"))
     func truncatedEverywhere() throws {
         try RAR5DecoderTests.checkTruncations(cutsPerFile: .max)
+    }
+
+    /// Every file of the fast set's sweep (to 4 MB archives, whatever they decode to), more cuts.
+    @Test(.enabled(if: RAR5Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"))
+    func truncatedWholeAndInPieces() throws {
+        #expect(try RAR5DecoderTests.truncatedSweep(maximumUnpacked: .max, randomCuts: 20, endCuts: 16) > 0)
     }
 }

@@ -108,7 +108,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     ///   anything DER forbids: a high tag number, an indefinite length, a length not in its shortest form, or one of
     ///   more than four bytes. Nothing is consumed then.
     @inlinable
-    @_lifetime(self: copy self)
     mutating func readASN1Element() throws(BytesError) -> ASN1Element {
         let element = try ASN1Element.parseHeader(span, at: byteOffset)
         try seek(toByteOffset: element.range.upperBound)
@@ -122,7 +121,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// - Throws: ``BytesError/mismatch`` if the next element has another tag (nothing is consumed), or what
     ///   ``readASN1Element()`` throws.
     @inlinable
-    @_lifetime(self: copy self)
     mutating func readASN1Element(_ tag: ASN1Tag) throws(BytesError) -> ASN1Element {
         let element = try ASN1Element.parseHeader(span, at: byteOffset)
         guard element.tag == tag else { throw .mismatch }
@@ -146,7 +144,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// - Throws: What ``readASN1Element(_:)`` throws. Nothing is consumed then.
     @inlinable
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func readASN1(_ tag: ASN1Tag) throws(BytesError) -> Self {
         let element = try readASN1Element(tag)
         return Self(span.extracting(element.contents))
@@ -172,7 +169,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     ///   ``BytesError/invalidValue``: the element is all there, so contents that end too soon are malformed, not
     ///   waiting for more input.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func readASN1<R: ~Copyable>(_ tag: ASN1Tag, _ body: (inout Self) throws(BytesError) -> R) throws(BytesError) -> R {
         let start = position
         var contents = try readASN1(tag)

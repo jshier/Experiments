@@ -133,6 +133,17 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // Opened and verified each iteration: the folders' key derived with the work (2^19 SHA-256 rounds). A folder per
+    // file, the header plain: the workers starting together all need the one key (derived once, the others waiting).
+    Benchmark("Verify-aes-data-nonsolid-open", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .throughput])) { benchmark in
+        let path = try Fixtures.path("aes-data-nonsolid.7z")
+        benchmark.startMeasurement()
+        for _ in benchmark.scaledIterations {
+            let archive = try SevenZipArchive(path: path, password: "secret")
+            try await blackHole(archive.verify())
+        }
+    }
+
     // One large LZMA folder no worker splits (`Tools/test-data fetch native7z-large`: 192 MiB of a VTK mesh, 16 MB
     // packed), verified: one decoder reading a long packed stream (warm: the file is in the cache after the first
     // iteration).

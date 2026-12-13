@@ -87,7 +87,6 @@ public extension GenericBytesWriter {
     ///   is written.
     /// - Precondition: The writer is byte-aligned.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func write(hexadecimal bytes: RawSpan, uppercase: Bool = false) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing hexadecimal requires byte alignment: call alignToByte() first")
         _assumeInvariant()
@@ -104,7 +103,6 @@ public extension GenericBytesWriter {
     ///   ``BytesError/invalidValue`` for a byte that isn't a hex digit. The cursor doesn't move either way (an
     ///   invalid digit leaves the bytes before it written).
     @export(implementation)
-    @_lifetime(self: copy self)
     internal mutating func _write(hexadecimalDigits text: RawSpan) throws(BytesError) {
         precondition(_bitOffset == 0 && text.byteCount & 1 == 0)
         _assumeInvariant()

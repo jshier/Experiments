@@ -23,6 +23,9 @@ enum ClassicWriter {
         var modified: UInt32 = 0xB000_0000
         /// Stored CRCs, when the test wants them wrong.
         var dataCRC: UInt16?
+        /// The data fork's packed bytes, when they aren't `data` (an encrypted fork's), and its padding byte.
+        var dataPacked: [UInt8]?
+        var dataPadding: UInt8 = 0
     }
 
     static func file(_ name: String, data: [UInt8], resource: [UInt8] = []) -> Item {
@@ -54,12 +57,13 @@ enum ClassicWriter {
                 put(UInt32(item.resource.count), at: 84, in: &header)
                 put(UInt32(item.data.count), at: 88, in: &header)
                 put(UInt32(item.resource.count), at: 92, in: &header)
-                put(UInt32(item.data.count), at: 96, in: &header)
+                put(UInt32((item.dataPacked ?? item.data).count), at: 96, in: &header)
                 put16(CRC16ARC.checksum(item.resource.span), at: 100, in: &header)
                 put16(item.dataCRC ?? CRC16ARC.checksum(item.data.span), at: 102, in: &header)
+                header[105] = item.dataPadding
             }
             put16(CRC16ARC.checksum(header[0..<110].span), at: 110, in: &header)
-            body += header + item.resource + item.data
+            body += header + item.resource + (item.dataPacked ?? item.data)
         }
         var archive = magic + [UInt8(items.count >> 8), UInt8(truncatingIfNeeded: items.count)] + [0, 0, 0, 0] + Array("rLau".utf8) + [1] + [UInt8](repeating: 0, count: 7)
         put(UInt32(totalSize ?? 22 + body.count), at: 6, in: &archive)

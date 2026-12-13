@@ -7,12 +7,63 @@ internal import Bytes
 // permitted, provided that full text of this paragraph, starting from "UnRAR source code" words, is included in
 // license, or in documentation if license is not available, and in source code comments of resulting package."
 package enum RARFilters {
+    // The filters on memory that carries its size: what each touches is checked once here, and the bodies below
+    // (`…Unchecked`, the loops the codegen gates name) run on its pointer. A filter of 0 bytes touches nothing (an
+    // empty span may have no address).
+
+    /// ``e8Unchecked(_:count:fileOffset:e9:offsetMask:)`` on the first `count` bytes of `memory`, which it reads and
+    /// writes in place.
+    ///
+    /// - Precondition: `0 <= count <= memory.byteCount`.
+    @inline(__always)
+    static func e8(_ memory: inout MutableRawSpan, count: Int, fileOffset: UInt32, e9: Bool, offsetMask: UInt32 = 0xFF_FFFF) {
+        precondition(count >= 0 && count <= memory.byteCount, "A filter's block past its memory")
+        memory.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            // Unsafe: the filter's pointer. Safe: it touches only the first `count` bytes, inside the span (checked).
+            unsafe e8Unchecked(base, count: count, fileOffset: fileOffset, e9: e9, offsetMask: offsetMask)
+        }
+    }
+
+    /// ``armUnchecked(_:count:fileOffset:)`` on the first `count` bytes of `memory`, in place.
+    ///
+    /// - Precondition: `0 <= count <= memory.byteCount`.
+    @inline(__always)
+    static func arm(_ memory: inout MutableRawSpan, count: Int, fileOffset: UInt32) {
+        precondition(count >= 0 && count <= memory.byteCount, "A filter's block past its memory")
+        memory.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            // Unsafe: the filter's pointer. Safe: it touches only the first `count` bytes, inside the span (checked).
+            unsafe armUnchecked(base, count: count, fileOffset: fileOffset)
+        }
+    }
+
+    /// ``deltaUnchecked(_:into:count:channels:)`` from the first `count` bytes of `memory` into the `count` bytes at
+    /// `outputAt`.
+    ///
+    /// - Precondition: `0 <= count <= outputAt` and `outputAt + count <= memory.byteCount` (the block and the output
+    ///   don't overlap).
+    @inline(__always)
+    package static func delta(_ memory: inout MutableRawSpan, count: Int, outputAt: Int, channels: Int) {
+        precondition(
+            count >= 0 && count <= outputAt && outputAt <= memory.byteCount && count <= memory.byteCount - outputAt,
+            "A filter's block or output past its memory"
+        )
+        memory.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            // Unsafe: the filter's pointers. Safe: it reads `0..<count` and writes `outputAt..<(outputAt + count)`, apart
+            // and inside the span (checked).
+            unsafe deltaUnchecked(base, into: base + outputAt, count: count, channels: channels)
+        }
+    }
+
     /// x86 calls (and jumps, with `e9`): each 0xE8 (or 0xE9) byte's following 32-bit address is made relative again.
     /// Offsets are taken modulo 2^24 (RAR5's: `offsetMask` 0xFFFFFF); RAR 2.9's E8 filter has no modulus (0xFFFFFFFF).
     ///
     /// The candidates are found 16 bytes at a time; each one consumes its 4 address bytes, so they're visited in order.
+    /// Reads and writes only `data[0..<count]`.
     @unsafe
-    static func e8(_ data: UnsafeMutableRawPointer, count: Int, fileOffset: UInt32, e9: Bool, offsetMask: UInt32 = 0xFF_FFFF) {
+    static func e8Unchecked(_ data: UnsafeMutableRawPointer, count: Int, fileOffset: UInt32, e9: Bool, offsetMask: UInt32) {
         let fileSize: UInt32 = 0x100_0000
         var position = 0
         // A byte at `position` is examined while `position + 4 < count` (unrar's `CurPos + 4 < DataSize`).
@@ -49,9 +100,9 @@ package enum RARFilters {
     }
 
     /// ARM `BL` instructions: each 32-bit word whose top byte is 0xEB has its 24-bit target made relative again.
-    /// Four words a vector, adjusted where they match.
+    /// Four words a vector, adjusted where they match. Reads and writes only `data[0..<count]`.
     @unsafe
-    static func arm(_ data: UnsafeMutableRawPointer, count: Int, fileOffset: UInt32) {
+    private static func armUnchecked(_ data: UnsafeMutableRawPointer, count: Int, fileOffset: UInt32) {
         var position = 0
         let laneOffsets = SIMD4<UInt32>(0, 4, 8, 12)
         let top = SIMD4<UInt32>(repeating: 0xEB00_0000), lowMask = SIMD4<UInt32>(repeating: 0x00FF_FFFF)
@@ -91,9 +142,10 @@ package enum RARFilters {
     /// Each channel's bytes are a running difference: `previous -= byte`, stored every `channels` bytes. For 1–4
     /// channels, 16 rows at a time: each channel's 16 differences summed in a vector (four lane shifts and adds),
     /// subtracted from the channel's previous byte, and the channels' vectors interleaved into the output (`zip`s, or
-    /// lookups for 2 and 3). Rows past the last 16 and wider blocks a byte at a time.
+    /// lookups for 2 and 3). Rows past the last 16 and wider blocks a byte at a time. Reads `source[0..<count]`, writes
+    /// `destination[0..<count]`.
     @unsafe
-    package static func delta(_ source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int, channels: Int) {
+    static func deltaUnchecked(_ source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int, channels: Int) {
         // The rows every channel has: channel c has `(count - c + channels - 1) / channels` bytes, the first ones `rows`
         // or one more.
         let rows = count / channels

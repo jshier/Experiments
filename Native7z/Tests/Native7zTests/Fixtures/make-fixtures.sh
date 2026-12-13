@@ -89,6 +89,8 @@ make filter-bcj2-ppmd exe "" -- -mf=BCJ2 -m0=PPMd -ms=off
 make aes sample secret -- -mhe=off
 make aes-header sample secret -- -mhe=on
 make aes-nonsolid sample secret -- -mhe=on -ms=off
+# A folder per file, the header plain: workers starting together all need the folders' one key.
+make aes-data-nonsolid sample secret -- -mhe=off -ms=off
 make aes-copy sample secret -- -m0=Copy -mhe=on
 make aes-ppmd sample secret -- -m0=PPMd -mhe=off
 make aes-bcj2 exe secret -- -mf=BCJ2 -mhe=on

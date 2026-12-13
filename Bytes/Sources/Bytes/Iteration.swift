@@ -143,7 +143,6 @@ public struct ByteGroupValues<T: ByteGroup>: Iterable, ~Escapable {
         /// - Returns: The next values, valid until the next call; empty at the end.
         @export(implementation)
         @_lifetime(&self)
-        @_lifetime(self: copy self)
         public mutating func nextSpan(maxCount: Int) -> Span<T.Integer> {
             var output = buffer.mutableSpan
             var count = 0
@@ -218,7 +217,6 @@ public struct BitsValues<let width: Int>: Iterable, ~Escapable {
         /// - Returns: The next values, valid until the next call; empty at the end.
         @export(implementation)
         @_lifetime(&self)
-        @_lifetime(self: copy self)
         public mutating func nextSpan(maxCount: Int) -> Span<Bits<width>> {
             var output = buffer.mutableSpan
             var count = 0

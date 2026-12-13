@@ -483,7 +483,8 @@ public struct RAR5Decoder: ~Copyable {
     private mutating func stage(_ input: RawSpan) -> Int {
         // (At the input's end, a symbol can take the reader past the data, into the zeros after it.)
         let byte = min(bits.bitPosition &>> 3, stagingData)
-        if byte > Self.stagingCapacity / 2 {
+        let compacts = byte > Self.stagingCapacity / 2
+        if compacts {
             // Unsafe: a move within the staging area. Safe: both ranges are inside it (`byte` <= `stagingData`).
             unsafe staging.copyMemory(from: staging + byte, byteCount: stagingData &- byte)
             bits.nextByte &-= byte
@@ -491,14 +492,20 @@ public struct RAR5Decoder: ~Copyable {
             stagingData &-= byte
         }
         let take = min(Self.stagingCapacity &- stagingData, input.byteCount)
-        guard take > 0 else { return 0 }
-        input.withUnsafeBytes { source in
-            // Unsafe: a copy into the staging area. Safe: `take` bytes fit after `stagingData`.
-            unsafe (staging + stagingData).copyMemory(from: source.baseAddress!, byteCount: take)
+        if take > 0 {
+            input.withUnsafeBytes { source in
+                // Unsafe: a copy into the staging area. Safe: `take` bytes fit after `stagingData`.
+                unsafe (staging + stagingData).copyMemory(from: source.baseAddress!, byteCount: take)
+            }
+            stagingData &+= take
         }
-        stagingData &+= take
-        // Unsafe: zeros after the data. Safe: the staging area has `stagingSlack` bytes past its capacity.
-        unsafe (staging + stagingData).initializeMemory(as: UInt8.self, repeating: 0, count: Self.stagingSlack)
+        // Whenever the data's end moved, a compaction with no new input included (the moved bytes are left there, and
+        // a file cut short can end on a symbol read from them): a reader past the data reads zeros, whatever pieces the
+        // input came in. Otherwise the slack is as the last call left it (this runs every pass of the decoding loop).
+        if compacts || take > 0 {
+            // Unsafe: zeros after the data. Safe: the staging area has `stagingSlack` bytes past its capacity.
+            unsafe (staging + stagingData).initializeMemory(as: UInt8.self, repeating: 0, count: Self.stagingSlack)
+        }
         return take
     }
 
@@ -1335,13 +1342,16 @@ public struct RAR5Decoder: ~Copyable {
             unsafe (memory + first).copyMemory(from: windowBase, byteCount: blockEnd)
         }
         pendingStart = 0
+        // Unsafe: the filter memory as a span. Safe: it holds `byteCount` bytes (`2 * maximumFilterBlock + 64`), and
+        // nothing else uses it during the call.
+        var span = unsafe MutableRawSpan(_unsafeStart: memory, byteCount: filterMemory.byteCount)
         switch filter.kind {
         case .e8, .e8e9:
-            unsafe RARFilters.e8(memory, count: length, fileOffset: fileOffset, e9: filter.kind == .e8e9)
+            RARFilters.e8(&span, count: length, fileOffset: fileOffset, e9: filter.kind == .e8e9)
         case .arm:
-            unsafe RARFilters.arm(memory, count: length, fileOffset: fileOffset)
+            RARFilters.arm(&span, count: length, fileOffset: fileOffset)
         case .delta:
-            unsafe RARFilters.delta(memory, into: memory + Self.maximumFilterBlock, count: length, channels: Int(filter.channels))
+            RARFilters.delta(&span, count: length, outputAt: Self.maximumFilterBlock, channels: Int(filter.channels))
             pendingStart = Self.maximumFilterBlock
         case .unknown, .done:
             break

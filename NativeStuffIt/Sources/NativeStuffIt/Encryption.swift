@@ -103,24 +103,14 @@ struct ClassicCipher {
 
 /// StuffIt's DES variant (no initial or final permutation, rotations instead, its own key schedule): used only to
 /// derive classic keys.
-enum StuffItDES {
-    typealias Block = InlineArray<8, UInt8>
-    typealias Schedule = InlineArray<32, UInt32>
+package enum StuffItDES {
+    package typealias Block = InlineArray<8, UInt8>
+    package typealias Schedule = InlineArray<32, UInt32>
 
     /// The archive's key and IV from the password (high bits cleared) and the `MKey` resource, or `nil` if the verifier
-    /// says the password is wrong. The password is taken 8 bytes at a time (at least one block, the last zero-filled),
-    /// each XORed into the key and encrypted with the initial key's schedule: XADMaster since its PR #156, without its
-    /// extra zero block for a password of exactly 8 bytes (which rejects the samples' "password").
-    static func archiveKey(password: [UInt8], masterKey: Block) -> (key: Block, iv: Block)? {
-        let initial: Block = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]
-        let initialSchedule = schedule(initial)
-        var key = initial
-        for start in stride(from: 0, to: max(1, password.count), by: 8) {
-            for index in 0..<8 where start + index < password.count {
-                key[index] ^= password[start + index] & 0x7F
-            }
-            crypt(&key, initialSchedule, encrypting: true)
-        }
+    /// says the password is wrong.
+    package static func archiveKey(password: [UInt8], masterKey: Block) -> (key: Block, iv: Block)? {
+        let key = passwordKey(password)
         var iv = masterKey
         let schedule = schedule(key)
         crypt(&iv, schedule, encrypting: false)
@@ -132,8 +122,25 @@ enum StuffItDES {
         return (key, iv)
     }
 
+    /// The key a password gives, before the `MKey`: the password taken 8 bytes at a time (at least one block, the last
+    /// zero-filled, high bits cleared), each XORed into the key and encrypted with the initial key's schedule: XADMaster
+    /// since its PR #156, without its extra zero block for a password of exactly 8 bytes (which rejects the samples'
+    /// "password").
+    package static func passwordKey(_ password: [UInt8]) -> Block {
+        let initial: Block = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]
+        let initialSchedule = schedule(initial)
+        var key = initial
+        for start in stride(from: 0, to: max(1, password.count), by: 8) {
+            for index in 0..<8 where start + index < password.count {
+                key[index] ^= password[start + index] & 0x7F
+            }
+            crypt(&key, initialSchedule, encrypting: true)
+        }
+        return key
+    }
+
     /// A fork's 16-byte key and IV from its entry key (the packed fork's last 16 bytes) and the archive's.
-    static func forkKey(entryKey: InlineArray<16, UInt8>, archive: (key: Block, iv: Block)) -> InlineArray<16, UInt8> {
+    package static func forkKey(entryKey: InlineArray<16, UInt8>, archive: (key: Block, iv: Block)) -> InlineArray<16, UInt8> {
         var key = Block(repeating: 0), iv = Block(repeating: 0)
         for index in 0..<8 {
             key[index] = entryKey[index]
@@ -157,7 +164,7 @@ enum StuffItDES {
         UInt32(key[(n & 0x0F) >> 1] >> (((n ^ 1) & 1) << 2)) & 0x0F
     }
 
-    static func schedule(_ key: Block) -> Schedule {
+    package static func schedule(_ key: Block) -> Schedule {
         var schedule = Schedule(repeating: 0)
         for i in 0..<16 {
             var one = (nibble(key, i) >> 2) | (nibble(key, i + 13) << 2)
@@ -184,7 +191,7 @@ enum StuffItDES {
             ^ table[320 + Int((t >> 18) & 0x3F)] ^ table[448 + Int((t >> 26) & 0x3F)]
     }
 
-    static func crypt(_ block: inout Block, _ schedule: Schedule, encrypting: Bool) {
+    package static func crypt(_ block: inout Block, _ schedule: Schedule, encrypting: Bool) {
         func word(_ at: Int) -> UInt32 {
             UInt32(block[at]) << 24 | UInt32(block[at + 1]) << 16 | UInt32(block[at + 2]) << 8 | UInt32(block[at + 3])
         }

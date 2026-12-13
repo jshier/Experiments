@@ -121,7 +121,7 @@ import Disk
                 consumed += progress.consumed
                 if count > 0 {
                     // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
-                    let piece = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
+                    let piece = unsafe buffer.bytes.extracting(..<count)
                     crc.update(piece)
                     try await body(piece)
                     produced += count
@@ -158,7 +158,7 @@ import Disk
             var take = min(plain.count - held, packedCount - deciphered)
             if deciphered + take < packedCount { take -= take % block }
             guard take > 0 else { return }
-            let target = unsafe UnsafeMutableRawBufferPointer(rebasing: plain[held..<(held + take)])
+            let target = unsafe Self.region(plain, held..<(held + take))
             // Unsafe: the cipher's bytes copied into the buffer, deciphered there. Safe: `take` bytes fit past `held`.
             input.extracting(deciphered..<(deciphered + take)).withUnsafeBytes { unsafe target.copyMemory(from: $0) }
             unsafe cipher.apply(target)
@@ -170,9 +170,11 @@ import Disk
             while deciphered < packedCount {
                 held = 0
                 topUp(&cipher)
-                let valid = held - max(0, deciphered - plainCount)
+                let valid = Self.plainCount(held: held, deciphered: deciphered, plainCount: plainCount)
+                // Only padding (a piece ending inside it: padding is 0–255, unchecked, as in XADMaster).
+                guard valid > 0 else { continue }
                 // Unsafe: a view of the bytes just deciphered. Safe: `valid` bytes initialized; the view ends with the call.
-                let piece = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: plain[..<valid]))
+                let piece = unsafe plain.bytes.extracting(..<valid)
                 crc.update(piece)
                 try await body(piece)
                 produced += valid
@@ -189,14 +191,14 @@ import Disk
         }
         while true {
             topUp(&cipher)
-            let valid = held - max(0, deciphered - plainCount)
+            let valid = Self.plainCount(held: held, deciphered: deciphered, plainCount: plainCount)
             let ends = deciphered == packedCount
             // Unsafe: an output span over the buffer. Safe: the buffer outlives it; it's finalized before the piece is read.
             var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
             let progress: TransformProgress
             do throws(BytesError) {
                 // Unsafe: the deciphered bytes. Safe: `valid` bytes initialized; the view ends with the call.
-                let given = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: plain[..<valid]))
+                let given = unsafe plain.bytes.extracting(..<valid)
                 progress = try decompressor.transform(given, into: &output, flush: ends ? .finish : .none)
             } catch {
                 throw error == .insufficientData ? .truncated("the data of '\(path)'") : .decoding(error, path)
@@ -211,7 +213,7 @@ import Disk
             }
             if count > 0 {
                 // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
-                let piece = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
+                let piece = unsafe buffer.bytes.extracting(..<count)
                 crc.update(piece)
                 try await body(piece)
                 produced += count
@@ -222,6 +224,22 @@ import Disk
             case .needsInput: guard !ends else { throw .truncated("the data of '\(path)'") }
             }
         }
+    }
+
+    /// `range` of one of the reader's buffers, checked in every build (a buffer pointer's slice is checked only in debug
+    /// builds); the reading views are spans' `extracting`, checked the same way.
+    @inline(__always)
+    static func region(_ buffer: UnsafeMutableRawBufferPointer, _ range: Range<Int>) -> UnsafeMutableRawBufferPointer {
+        precondition(range.lowerBound >= 0 && range.upperBound <= buffer.count, "A region past the reader's buffer")
+        // Unsafe: a part of the buffer, rebased. Safe: inside it (checked above).
+        return unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[range])
+    }
+
+    /// How many of the `held` bytes at the buffer's front are the fork's, not padding: they're the stream's bytes
+    /// `deciphered - held ..< deciphered`, and the fork's end at `plainCount`. Never negative: a piece can end inside
+    /// the padding (more than a block of it), and the next then holds none of the fork's bytes.
+    static func plainCount(held: Int, deciphered: Int, plainCount: Int) -> Int {
+        max(0, min(deciphered, plainCount) - (deciphered - held))
     }
 
     /// The decoder a StuffIt X stream needs, or `nil` for a stored one.
@@ -309,8 +327,8 @@ import Disk
                     // Unsafe: the stored bytes copied into the buffer, deciphered there. Safe: at most `pieceSize` bytes,
                     // the buffer's size; the view of it ends with this iteration.
                     piece.withUnsafeBytes { unsafe buffer.copyMemory(from: $0) }
-                    unsafe rc4!.apply(UnsafeMutableRawBufferPointer(rebasing: buffer[..<count]))
-                    piece = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
+                    unsafe rc4!.apply(Self.region(buffer, 0..<count))
+                    piece = unsafe buffer.bytes.extracting(..<count)
                 }
                 if checks { crc.update(piece) }
                 let wanted = Self.overlap(start..<end, pieceAt: position, count: count)
@@ -338,7 +356,7 @@ import Disk
                 lastStart = position - last.count
                 // Unsafe: a view of bytes decoded for the last fork. Safe: initialized then, untouched since (any other use
                 // of the buffer clears `resume`); the view ends with the call.
-                let piece = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[last]))
+                let piece = unsafe buffer.bytes.extracting(last)
                 let wanted = Self.overlap(start..<end, pieceAt: lastStart, count: piece.byteCount)
                 if !wanted.isEmpty { try await body(piece.extracting(wanted)) }
             } else {
@@ -388,7 +406,7 @@ import Disk
                 cursor.advance(progress.consumed, in: blocks)
                 if count > 0 {
                     // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
-                    let piece = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
+                    let piece = unsafe buffer.bytes.extracting(..<count)
                     // The CRC over every byte of the stream (bytes past its size are a mismatch, below), so a later fork
                     // can go on with it.
                     if stream.crc != nil { crc.update(piece.extracting(..<max(0, min(count, stream.size - position)))) }

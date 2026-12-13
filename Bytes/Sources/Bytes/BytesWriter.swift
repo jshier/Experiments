@@ -300,7 +300,6 @@ public extension GenericBytesWriter {
     /// - Parameter position: A ``position`` this writer returned earlier.
     /// - Precondition: `position` is at or before the current position.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func rewind(to position: Position) {
         // Keeps the invariant: a position no later than this writer's is within its span, and a `Position`
         // only comes from a writer, so its bit offset is 0 through 7.
@@ -312,7 +311,6 @@ public extension GenericBytesWriter {
 
     /// Pads with zero bits to the start of the next byte, unless already at the start of one.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func alignToByte() {
         // Bit writes zero the rest of the byte they end in, so the padding is already there.
         if _bitOffset != 0 {
@@ -340,7 +338,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `T.byteCount` whole bytes remain.
     ///   Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteGroup>(_ value: T) throws(BytesError) {
         _assumeInvariant()
         if likely(_bitOffset == 0) {
@@ -369,7 +366,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `T.byteCount` whole bytes remain.
     ///   Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteGroup>(_ value: T.Integer, as _: T.Type, _ byteOrder: ByteOrder) throws(BytesError) {
         precondition(value <= T._mask, "\(value) doesn't fit in \(T.byteCount) bytes")
         try write(T(value, byteOrder))
@@ -382,7 +378,6 @@ public extension GenericBytesWriter {
     /// - Parameter value: The byte to write.
     /// - Throws: ``BytesError/insufficientCapacity`` if no whole byte remains. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ value: Byte) throws(BytesError) {
         _assumeInvariant()
         if likely(_bitOffset == 0) {
@@ -401,7 +396,6 @@ public extension GenericBytesWriter {
     ///   - value: The bits, already masked to `count` bits.
     ///   - count: The number of bits, 1 through 57.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     internal mutating func _writeBits(_ value: UInt64, count: Int) {
         (_byteOffset, _bitOffset, _partial) = BytesWriter._writeBits(
             value, count: count, to: &_bytes, at: (_byteOffset, _bitOffset, _partial), bitOrder: bitOrder
@@ -449,7 +443,6 @@ public extension BytesWriter {
     /// - Parameter value: The bits to write.
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `width` bits remain. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<let width: Int>(_ value: Bits<width>) throws(BytesError) {
         Bits<width>._checkWidth()
         _assumeInvariant()
@@ -496,7 +489,6 @@ public extension BytesWriter {
     /// - Parameter flag: The flag to write.
     /// - Throws: ``BytesError/insufficientCapacity`` if no bit remains. Nothing is written.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ flag: Bool) throws(BytesError) {
         try write(Bit(flag))
     }
@@ -512,7 +504,6 @@ public extension BytesWriter {
     ///   written.
     /// - Precondition: `bitCount` is 0 through 64.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ value: UInt64, bitCount: Int) throws(BytesError) {
         precondition(bitCount >= 0 && bitCount <= 64, "Bit count must be 0 through 64")
         _assumeInvariant()
@@ -584,7 +575,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer whole bytes remain than `value`'s raw bytes.
     ///   Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteRepresentable>(_ value: T) throws(BytesError) where T.RawBytes: ConvertibleToBytes {
         try store(value.rawBytes)
     }
@@ -596,7 +586,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `MemoryLayout<T>.size` whole bytes
     ///   remain. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func store<T: ConvertibleToBytes & BitwiseCopyable>(_ value: T) throws(BytesError) {
         _assumeInvariant()
         let size = MemoryLayout<T>.size
@@ -624,7 +613,6 @@ public extension GenericBytesWriter {
     ///   written.
     /// - Precondition: The writer is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ bytes: RawSpan) throws(BytesError) {
         precondition(_bitOffset == 0, "Writing a span requires byte alignment: call alignToByte() first")
         _assumeInvariant()
@@ -728,7 +716,6 @@ public extension GenericBytesWriter {
     ///   written.
     /// - Precondition: The writer is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write(_ bytes: Span<UInt8>) throws(BytesError) {
         try write(bytes.bytes)
     }
@@ -745,7 +732,6 @@ public extension GenericBytesWriter {
     ///   doesn't move.
     /// - Precondition: `byteCount` isn't negative, and the writer is byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func skip(byteCount: Int) throws(BytesError) {
         precondition(byteCount >= 0, "Negative byte count")
         precondition(_bitOffset == 0, "Skipping requires byte alignment: call alignToByte() first")
@@ -776,7 +762,6 @@ public extension GenericBytesWriter {
     ///   ``BytesError/insufficientCapacity`` if fewer than `count` bytes remain. Nothing is written.
     /// - Precondition: `count` isn't negative, and the writer is byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func copy(fromDistance distance: Int, count: Int) throws(BytesError) {
         precondition(count >= 0, "Negative count")
         precondition(_bitOffset == 0, "Copying requires byte alignment: call alignToByte() first")
@@ -801,7 +786,6 @@ public extension GenericBytesWriter {
     ///   written.
     /// - Precondition: `byteCount` is 0 through 8, and the writer is byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func write(_ value: UInt64, byteCount: Int, allowingOverrun: Bool) throws(BytesError) {
         precondition(byteCount >= 0 && byteCount <= 8, "Byte count must be 0 through 8")
         precondition(_bitOffset == 0, "Writing bytes requires byte alignment: call alignToByte() first")
@@ -837,7 +821,6 @@ public extension GenericBytesWriter {
     ///   ``BytesError/insufficientCapacity`` if fewer than `count` bytes remain. Nothing is written.
     /// - Precondition: `count` isn't negative, and the writer is byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func copy(fromDistance distance: Int, count: Int, allowingOverrun: Bool) throws(BytesError) {
         guard allowingOverrun, distance >= 16 || (distance > 0 && _byteOffset >= 16),
               // Unsigned, where `count + copyOverrun` can't wrap (signed, it did for a count near `Int.max`, and let
@@ -1073,7 +1056,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `count` bytes remain. Nothing is written.
     /// - Precondition: `count` isn't negative, and the writer is byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func write(repeating byte: Byte, count: Int) throws(BytesError) {
         try write(repeating: UInt64(byte.rawValue), byteCount: 1, count: count)
     }
@@ -1091,7 +1073,6 @@ public extension GenericBytesWriter {
     ///   Nothing is written.
     /// - Precondition: `count` isn't negative, and the writer is byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteGroup>(repeating value: T, count: Int) throws(BytesError) {
         try _write(repeating: UInt128(truncatingIfNeeded: value.littleEndian), period: T.byteCount, count: count)
     }
@@ -1112,7 +1093,6 @@ public extension GenericBytesWriter {
     ///   product overflows). Nothing is written.
     /// - Precondition: `byteCount` is 1 through 8, `count` isn't negative, and the writer is byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func write(repeating value: UInt64, byteCount: Int, count: Int) throws(BytesError) {
         precondition(byteCount >= 1 && byteCount <= 8, "Byte count must be 1 through 8")
         let element = value.keepingLowBits(8 &* byteCount)
@@ -1132,7 +1112,6 @@ public extension GenericBytesWriter {
     ///   - count: The number of copies.
     /// - Throws: ``BytesError/insufficientCapacity`` if the run doesn't fit. Nothing is written.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     internal mutating func _write(repeating element: UInt128, period: Int, count: Int) throws(BytesError) {
         precondition(count >= 0, "Negative count")
         precondition(_bitOffset == 0, "Writing a run requires byte alignment: call alignToByte() first")
@@ -1251,7 +1230,6 @@ public extension GenericBytesWriter {
     ///   is written.
     /// - Precondition: `byteCount` isn't negative, and both cursors are byte-aligned.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     @_lifetime(reader: copy reader)
     mutating func write<ReaderMode: BytesCursorMode>(
         from reader: inout GenericBytesReader<ReaderMode>, byteCount: Int, allowingOverrun: Bool
@@ -1312,7 +1290,6 @@ public extension GenericBytesWriter {
     ///   Nothing is written and `value` isn't called.
     /// - Precondition: `count` isn't negative.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteGroup>(
         _: T.Type, _ byteOrder: ByteOrder, count: Int, _ value: (Int) -> T.Integer
     ) throws(BytesError) {
@@ -1385,7 +1362,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `values.count * T.byteCount` whole bytes
     ///   remain. Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteGroup>(_ values: Span<T.Integer>, as _: T.Type, _ byteOrder: ByteOrder) throws(BytesError) {
         try write(T.self, byteOrder, count: values.count) { unsafe values[unchecked: $0] }
     }
@@ -1407,7 +1383,6 @@ public extension BytesWriter {
     ///   written and `value` isn't called.
     /// - Precondition: `count` isn't negative.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<let width: Int>(
         _: Bits<width>.Type, count: Int, _ value: (Int) -> Bits<width>
     ) throws(BytesError) {
@@ -1462,7 +1437,6 @@ public extension BytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer than `values.count * width` bits remain.
     ///   Nothing is written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<let width: Int>(_ values: Span<Bits<width>>) throws(BytesError) {
         try write(Bits<width>.self, count: values.count) { unsafe values[unchecked: $0] }
     }
@@ -1479,7 +1453,6 @@ public extension GenericBytesWriter {
     ///   is written and `value` isn't called.
     /// - Precondition: `count` isn't negative.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteRepresentable>(
         _: T.Type, count: Int, _ value: (Int) -> T
     ) throws(BytesError) where T.RawBytes: ConvertibleToBytes {
@@ -1507,7 +1480,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room for all of them. Nothing is
     ///   written.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ByteRepresentable>(_ values: Span<T>) throws(BytesError) where T.RawBytes: ConvertibleToBytes {
         try write(T.self, count: values.count) { unsafe values[unchecked: $0] }
     }
@@ -1539,7 +1511,6 @@ public extension GenericBytesWriter {
     ///   `InlineArray<N, UInt8>`). Either way, `body` isn't called and nothing is written.
     /// - Precondition: `count` isn't negative, and the writer is byte-aligned.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<T: ConvertibleFromBytes & ConvertibleToBytes, R: ~Copyable>(
         _: T.Type, count: Int, filling body: (inout MutableSpan<T>) -> R
     ) throws(BytesError) -> R {
@@ -1581,7 +1552,6 @@ public extension OutputSpan where Element == UInt8 {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withBytesWriter<R: ~Copyable, E: Error>(
         bitOrder: BitOrder = .mostSignificantFirst,
         _ body: (inout BytesWriter) throws(E) -> R
@@ -1609,7 +1579,6 @@ public extension OutputRawSpan {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withBytesWriter<R: ~Copyable, E: Error>(
         bitOrder: BitOrder = .mostSignificantFirst,
         _ body: (inout BytesWriter) throws(E) -> R
@@ -1697,7 +1666,6 @@ extension OutputSpan where Element == UInt8 {
     ///   - body: Receives a writer over the free capacity. If it throws, nothing is added.
     /// - Throws: What `body` throws.
     @export(implementation) @inline(always)
-    @_lifetime(self: copy self)
     mutating func _withBytesWriter<Mode: BytesCursorMode, E: Error>(
         bitOrder: BitOrder, _ body: (inout GenericBytesWriter<Mode>) throws(E) -> Void
     ) throws(E) {
@@ -1725,7 +1693,6 @@ public extension OutputSpan where Element == UInt8 {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withAlignedBytesWriter<R: ~Copyable, E: Error>(
         _ body: (inout AlignedBytesWriter) throws(E) -> R
     ) throws(E) -> R {
@@ -1747,7 +1714,6 @@ public extension OutputRawSpan {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withAlignedBytesWriter<R: ~Copyable, E: Error>(
         _ body: (inout AlignedBytesWriter) throws(E) -> R
     ) throws(E) -> R {
@@ -1859,7 +1825,6 @@ public extension OutputSpan where Element == UInt8 {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withBytesWriter<Mode: ByteAlignedCursorMode, R: ~Copyable, E: Error>(
         mode: Mode.Type, _ body: (inout GenericBytesWriter<Mode>) throws(E) -> R
     ) throws(E) -> R {
@@ -1883,7 +1848,6 @@ public extension OutputRawSpan {
     /// - Returns: What `body` returns.
     /// - Throws: What `body` throws.
     @export(implementation)
-    @_lifetime(self: copy self)
     mutating func withBytesWriter<Mode: ByteAlignedCursorMode, R: ~Copyable, E: Error>(
         mode: Mode.Type, _ body: (inout GenericBytesWriter<Mode>) throws(E) -> R
     ) throws(E) -> R {

@@ -176,7 +176,6 @@ extension BigEndianBytesWriter {
     /// - Throws: `BytesError.invalidValue` if a string or binary value is longer than 65,535 bytes, or a
     ///   Subscription Identifier above 268,435,455; `BytesError.insufficientCapacity` if there's no room.
     @inlinable
-    @_lifetime(self: copy self)
     public mutating func write(_ property: borrowing MQTTProperty) throws(BytesError) {
         switch property {
         case let .payloadFormatIndicator(value): try writeProperty(0x01, byte: value)
@@ -215,35 +214,30 @@ extension BigEndianBytesWriter {
 
     // Every defined identifier is below 128, so it's a one-byte Variable Byte Integer.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeProperty(_ identifier: Byte, byte value: UInt8) throws(BytesError) {
         try write(identifier)
         try write(Byte(value))
     }
 
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeProperty(_ identifier: Byte, two value: UInt16) throws(BytesError) {
         try write(identifier)
         try write(value, as: Byte2.self)
     }
 
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeProperty(_ identifier: Byte, four value: UInt32) throws(BytesError) {
         try write(identifier)
         try write(value, as: Byte4.self)
     }
 
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeProperty(_ identifier: Byte, string value: UTF8Span) throws(BytesError) {
         try write(identifier)
         try writeMQTTString(value)
     }
 
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeProperty(_ identifier: Byte, binary value: RawSpan) throws(BytesError) {
         try write(identifier)
         try writeMQTTBinary(value)
@@ -436,7 +430,6 @@ public extension BigEndianBytesWriter {
     /// - Throws: `BytesError.invalidValue` if it's longer than a Variable Byte Integer can describe
     ///   (268,435,455 bytes); `BytesError.insufficientCapacity` if there's no room.
     @inlinable
-    @_lifetime(self: copy self)
     mutating func write(_ properties: borrowing MQTTProperties) throws(BytesError) {
         try write(properties.bytes, prefixedBy: .mqttVariableByteInteger)
     }

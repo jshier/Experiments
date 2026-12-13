@@ -133,7 +133,7 @@ public struct RarArchive: Sendable {
     static let passwordProofLimit: UInt64 = 1 << 20
 
     /// How many keys the archive's password has been derived into (for tests: once per salt).
-    package var keyDerivations: Int { storage.keyCache.derivations.load(ordering: .relaxed) }
+    package var keyDerivations: Int { storage.keyCache.derivations }
 
     /// The PPMd model entry `index`'s data starts by asking for, or 0: what its stream's decoder memory adds to the
     /// window (for tests).

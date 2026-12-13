@@ -22,7 +22,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain than the field takes;
     ///   ``BytesError/invalidValue`` if `I` can't represent the value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger, T: ByteGroup>(
         _ type: I.Type, asField fieldType: T.Type, _ byteOrder: ByteOrder
     ) throws(BytesError) -> I {
@@ -43,7 +42,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain than the field takes;
     ///   ``BytesError/invalidValue`` if the field isn't a valid raw value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable, T: ByteGroup>(
         _ type: R.Type, asField fieldType: T.Type, _ byteOrder: ByteOrder
     ) throws(BytesError) -> R where R.RawValue: FixedWidthInteger {
@@ -63,7 +61,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains; ``BytesError/invalidValue`` if `I`
     ///   can't represent the value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, asField fieldType: Byte.Type) throws(BytesError) -> I {
         let byte = try peek(Byte.self).rawValue
         guard let value = Self._fieldValue(I.self, byte, byteCount: 1) else { throw .invalidValue }
@@ -80,7 +77,6 @@ public extension GenericBytesReader {
     /// - Throws: ``BytesError/insufficientData`` if no whole byte remains; ``BytesError/invalidValue`` if the
     ///   byte isn't a valid raw value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable>(_ type: R.Type, asField fieldType: Byte.Type) throws(BytesError) -> R
         where R.RawValue: FixedWidthInteger {
         let byte = try peek(Byte.self).rawValue
@@ -122,7 +118,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The value.
     /// - Throws: As ``GenericBytesReader/read(_:asField:_:)-(I.Type,_,_)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<I: FixedWidthInteger, T: ByteGroup>(_ type: I.Type, asField fieldType: T.Type) throws(BytesError) -> I {
         try read(I.self, asField: T.self, Mode.byteOrder)
     }
@@ -135,7 +130,6 @@ public extension GenericBytesReader where Mode: ByteOrderedCursorMode {
     /// - Returns: The value.
     /// - Throws: As ``GenericBytesReader/read(_:asField:_:)-(R.Type,_,_)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func read<R: RawRepresentable, T: ByteGroup>(_ type: R.Type, asField fieldType: T.Type) throws(BytesError) -> R
         where R.RawValue: FixedWidthInteger {
         try read(R.self, asField: T.self, Mode.byteOrder)
@@ -153,7 +147,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if the field can't hold `value`; ``BytesError/insufficientCapacity``
     ///   if there isn't room. Nothing is written either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger, T: ByteGroup>(
         _ value: I, asField fieldType: T.Type, _ byteOrder: ByteOrder
     ) throws(BytesError) {
@@ -170,7 +163,6 @@ public extension GenericBytesWriter {
     ///   - byteOrder: The byte order of the field.
     /// - Throws: As ``write(_:asField:_:)-(I,_,_)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable, T: ByteGroup>(
         _ value: R, asField fieldType: T.Type, _ byteOrder: ByteOrder
     ) throws(BytesError) where R.RawValue: FixedWidthInteger {
@@ -185,7 +177,6 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/invalidValue`` if a byte can't hold `value`; ``BytesError/insufficientCapacity`` if
     ///   there isn't room. Nothing is written either way.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger>(_ value: I, asField fieldType: Byte.Type) throws(BytesError) {
         guard let field = Self._field(value, byteCount: 1, as: UInt8.self) else { throw .invalidValue }
         try write(Byte(_unchecked: field))
@@ -198,7 +189,6 @@ public extension GenericBytesWriter {
     ///   - fieldType: `Byte.self`.
     /// - Throws: As ``write(_:asField:)-(I,Byte.Type)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable>(_ value: R, asField fieldType: Byte.Type) throws(BytesError)
         where R.RawValue: FixedWidthInteger {
         try write(value.rawValue, asField: Byte.self)
@@ -229,7 +219,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - fieldType: The byte group to store the field as.
     /// - Throws: As ``GenericBytesWriter/write(_:asField:_:)-(I,_,_)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<I: FixedWidthInteger, T: ByteGroup>(_ value: I, asField fieldType: T.Type) throws(BytesError) {
         try write(value, asField: T.self, Mode.byteOrder)
     }
@@ -241,7 +230,6 @@ public extension GenericBytesWriter where Mode: ByteOrderedCursorMode {
     ///   - fieldType: The byte group to store the field as.
     /// - Throws: As ``GenericBytesWriter/write(_:asField:_:)-(I,_,_)``.
     @export(implementation) @inline(__always)
-    @_lifetime(self: copy self)
     mutating func write<R: RawRepresentable, T: ByteGroup>(_ value: R, asField fieldType: T.Type) throws(BytesError)
         where R.RawValue: FixedWidthInteger {
         try write(value.rawValue, asField: T.self, Mode.byteOrder)

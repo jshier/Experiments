@@ -196,30 +196,25 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     // Each primitive maps a read's `BytesError` to ``malformed``, read once the read has failed (the cursor where it
     // stopped).
 
-    @_lifetime(self: copy self)
     mutating func byte() throws(SevenZipError) -> UInt8 {
         try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(Byte.self).rawValue }
     }
 
-    @_lifetime(self: copy self)
     mutating func uint32() throws(SevenZipError) -> UInt32 {
         try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(Byte4.self, .littleEndian) }
     }
 
-    @_lifetime(self: copy self)
     mutating func uint64() throws(SevenZipError) -> UInt64 {
         try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(Byte8.self, .littleEndian) }
     }
 
     /// 7z's variable-length number (``SevenZipNumber``).
     @inline(__always)
-    @_lifetime(self: copy self)
     package mutating func number() throws(SevenZipError) -> UInt64 {
         try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(.sevenZip) }
     }
 
     /// A number used as a count or index: at most `Int32.max` (7-Zip's own limit, `kNumMax`).
-    @_lifetime(self: copy self)
     mutating func count() throws(SevenZipError) -> Int {
         let value = try number()
         guard value <= UInt64(Int32.max) else { throw .unsupportedFeature("a count of \(value)") }
@@ -227,7 +222,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// A count of items each taking at least `bytesEach` bytes of what's left: no larger than the header can hold.
-    @_lifetime(self: copy self)
     mutating func boundedCount(bytesEach: Int = 1) throws(SevenZipError) -> Int {
         let value = try count()
         guard value <= remaining / max(bytesEach, 1) else { throw malformed }
@@ -235,7 +229,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// A size: at most `Int.max`.
-    @_lifetime(self: copy self)
     mutating func size() throws(SevenZipError) -> Int {
         let value = try number()
         guard value <= UInt64(Int.max) else { throw malformed }
@@ -244,14 +237,12 @@ package struct HeaderParser: ~Copyable, ~Escapable {
 
     package var remaining: Int { reader.remainingByteCount }
 
-    @_lifetime(self: copy self)
     mutating func skip(_ count: Int) throws(SevenZipError) {
         try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.skip(byteCount: count) }
     }
 
     /// The next `count` bytes, borrowed from the header.
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func bytes(_ count: Int) throws(SevenZipError) -> RawSpan {
         // Not `rethrowing`: it returns only escapable values.
         do throws(BytesError) {
@@ -262,7 +253,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// A coder's flags byte.
-    @_lifetime(self: copy self)
     mutating func coderFlags() throws(SevenZipError) -> CoderFlags {
         // Bit 7 says alternative methods follow (7-Zip has never written them), bit 6 is reserved.
         try rethrowing(as: { $0 == .insufficientData ? malformed : .unsupportedFeature("alternative coder methods") }) {
@@ -271,20 +261,17 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// A coder's method ID: `byteCount` bytes (0 through 8), big-endian.
-    @_lifetime(self: copy self)
     mutating func methodID(byteCount: Int) throws(SevenZipError) -> UInt64 {
         guard byteCount > 0 else { return 0 }
         return try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(UInt64.self, byteCount: byteCount, .bigEndian) }
     }
 
     /// Skips a property's data: its size, then that many bytes.
-    @_lifetime(self: copy self)
     mutating func skipData() throws(SevenZipError) {
         try skip(size())
     }
 
     /// Skips properties until `id` (a property list's other members), failing at the list's end.
-    @_lifetime(self: copy self)
     mutating func wait(for id: UInt64) throws(SevenZipError) {
         while true {
             let type = try number()
@@ -295,7 +282,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// A bit vector of `count` items, most significant bit first.
-    @_lifetime(self: copy self)
     mutating func bits(_ count: Int) throws(SevenZipError) -> [Bool] {
         guard (count + 7) / 8 <= remaining else { throw malformed }
         var result = [Bool](repeating: false, count: count)
@@ -308,7 +294,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// A vector that's all true, or a bit vector (7-Zip's "AllAreDefined" byte first).
-    @_lifetime(self: copy self)
     mutating func definedBits(_ count: Int) throws(SevenZipError) -> [Bool] {
         let allDefined = try byte()
         if allDefined != 0 { return [Bool](repeating: true, count: count) }
@@ -316,7 +301,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// CRC-32s for `count` items, some possibly missing.
-    @_lifetime(self: copy self)
     mutating func digests(_ count: Int) throws(SevenZipError) -> [UInt32?] {
         let defined = try definedBits(count)
         guard defined.count(where: \.self) <= remaining / 4 else { throw malformed }
@@ -328,7 +312,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// The "External" byte before data that 7-Zip can keep in an additional stream: refused when set.
-    @_lifetime(self: copy self)
     mutating func notExternal() throws(SevenZipError) {
         guard try byte() == 0 else { throw .unsupportedFeature("header data kept in additional streams") }
     }
@@ -336,7 +319,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     // MARK: Streams info
 
     /// Reads a streams info (pack info, unpack info, substreams info, end) into `database`.
-    @_lifetime(self: copy self)
     mutating func streamsInfo(into database: inout Database) throws(SevenZipError) -> StreamsRanges {
         let firstPack = database.packOffsets.count
         let firstFolder = database.folders.count
@@ -370,7 +352,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
 
     /// Pack info: where the packed streams are. Appends each stream's absolute offset (and the end) to
     /// ``Database/packOffsets``. Returns the number of streams.
-    @_lifetime(self: copy self)
     mutating func packInfo(into database: inout Database) throws(SevenZipError) -> Int {
         let position = try number()
         let count = try boundedCount()
@@ -398,7 +379,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// Unpack info: the folders (coders, bindings, packed inputs) and every coder's output size.
-    @_lifetime(self: copy self)
     mutating func unpackInfo(into database: inout Database, firstPack: Int, packCount: Int) throws(SevenZipError) {
         try wait(for: PropertyID.folder)
         // A folder takes at least 3 bytes (a coder count, a flags byte, an ID byte).
@@ -450,7 +430,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     /// One folder's coders and bindings. Checks the graph: each coder's output feeds at most one input, each input
     /// is fed at most once, exactly one coder's output is left (the folder's data), and every coder can be reached from
     /// it without a loop.
-    @_lifetime(self: copy self)
     mutating func folder(into database: inout Database) throws(SevenZipError) -> Folder {
         let coderCount = try count()
         guard coderCount >= 1, coderCount <= 64 else { throw .unsupportedFeature("a folder of \(coderCount) coders") }
@@ -540,7 +519,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     }
 
     /// Substreams info: how each folder's data divides into files, their sizes, and their CRCs.
-    @_lifetime(self: copy self)
     mutating func substreamsInfo(into database: inout Database, folders: Range<Int>) throws(SevenZipError) {
         var counts = [Int](repeating: 1, count: folders.count)
         var type = try number()
@@ -625,7 +603,6 @@ package struct HeaderParser: ~Copyable, ~Escapable {
 
 extension HeaderParser {
     /// The rest of a header after its `kHeader` ID: archive properties, the main streams info, and the files.
-    @_lifetime(self: copy self)
     mutating func header() throws(SevenZipError) -> (Database, [SevenZipEntry]) {
         var database = Database()
         var type = try number()
@@ -657,7 +634,6 @@ extension HeaderParser {
     }
 
     /// Files info: the entries, matched to the substreams in order.
-    @_lifetime(self: copy self)
     mutating func files(_ database: Database) throws(SevenZipError) -> [SevenZipEntry] {
         let fileCount = try count()
         let streams = database.substreamSizes.count

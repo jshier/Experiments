@@ -184,9 +184,9 @@ final class RAR4FilterFixture {
     /// Runs `kind` on a block of `size` bytes; returns its output's first byte.
     @inline(__always)
     func run(_ kind: RAR4FilterKind, r0: UInt32, r1: UInt32 = 0, size: Int) -> UInt8 {
-        let (offset, _) = unsafe RAR4Decoder.runFilter(
-            kind, memory: memory.baseAddress!, r0: r0, r1: r1, r4: UInt32(size), r6: 0
-        )
+        // Unsafe: the fixture's memory as a span. Safe: `memory` holds `memory.count` bytes, alive with the fixture.
+        var span = unsafe memory.mutableBytes
+        let (offset, _) = RAR4Decoder.runFilter(kind, memory: &span, r0: r0, r1: r1, r4: UInt32(size), r6: 0)
         return memory[offset]
     }
 }

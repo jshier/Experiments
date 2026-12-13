@@ -39,7 +39,7 @@ enum Fixtures {
         ("filter-bcj", nil), ("filter-bcj2", nil), ("filter-arm", nil), ("filter-armt", nil), ("filter-arm64", nil),
         ("filter-ppc", nil), ("filter-sparc", nil), ("filter-ia64", nil), ("filter-riscv", nil), ("filter-delta4", nil),
         ("filter-swap2", nil), ("filter-swap4", nil), ("filter-bcj-lzma", nil), ("filter-bcj2-ppmd", nil),
-        ("aes", password), ("aes-header", password), ("aes-nonsolid", password), ("aes-copy", password), ("aes-ppmd", password),
+        ("aes", password), ("aes-header", password), ("aes-nonsolid", password), ("aes-data-nonsolid", password), ("aes-copy", password), ("aes-ppmd", password),
         ("aes-bcj2", password), ("lzma2-blocks", nil), ("empty", nil),
     ]
 

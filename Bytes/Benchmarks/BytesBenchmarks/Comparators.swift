@@ -17,7 +17,6 @@ struct ByteReader: ~Escapable {
     var count: Int { remaining.byteCount }
     var isEmpty: Bool { remaining.byteCount == 0 }
 
-    @_lifetime(self: copy self)
     mutating func read<T: FixedWidthInteger & ConvertibleFromBytes>(_: T.Type = T.self) throws(ComparatorError) -> T {
         let size = MemoryLayout<T>.size
         guard remaining.byteCount >= size else { throw .truncated }
@@ -25,20 +24,17 @@ struct ByteReader: ~Escapable {
         return remaining.load(fromByteOffset: 0, as: T.self, .littleEndian)
     }
 
-    @_lifetime(self: copy self)
     mutating func expect(_ signature: UInt32) throws(ComparatorError) {
         guard try read(UInt32.self) == signature else { throw .badSignature }
     }
 
     @_lifetime(copy self)
-    @_lifetime(self: copy self)
     mutating func read(count: Int) throws(ComparatorError) -> RawSpan {
         guard count >= 0, count <= remaining.byteCount else { throw .truncated }
         defer { remaining = remaining.extracting(droppingFirst: count) }
         return remaining.extracting(first: count)
     }
 
-    @_lifetime(self: copy self)
     mutating func skip(_ count: Int) throws(ComparatorError) {
         _ = try read(count: count)
     }
@@ -58,7 +54,6 @@ struct BitBufferReader: ~Escapable {
         self.mostSignificantFirst = mostSignificantFirst
     }
 
-    @_lifetime(self: copy self)
     mutating func read(_ count: Int) throws(ComparatorError) -> UInt64 {
         while bufferedBits < count {
             guard offset < bytes.count else { throw .truncated }

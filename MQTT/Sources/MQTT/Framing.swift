@@ -133,7 +133,6 @@ extension BigEndianBytesWriter {
     /// - Throws: `BytesError.invalidValue` if `validate` throws or the body is longer than
     ///   ``MQTTPacket/maximumRemainingLength``; `BytesError.insufficientCapacity` if the packet doesn't fit.
     @inlinable @inline(__always)
-    @_lifetime(self: copy self)
     mutating func writeMQTTPacket(
         _ type: MQTTPacketType, flags: Nibble, bodyByteCount: Int,
         validate: () throws(MQTTError) -> Void, body: (inout BigEndianBytesWriter) throws(BytesError) -> Void

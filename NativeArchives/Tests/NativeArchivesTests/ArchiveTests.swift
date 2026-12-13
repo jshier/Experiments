@@ -795,6 +795,18 @@ import Testing
         #expect(ArchiveExpansion.folderName(for: "/a/backup.tar.zip") == "backup.tar")
         #expect(ArchiveExpansion.folderName(for: "/a/site.tar.gz") == "site")
         #expect(ArchiveExpansion.folderName(for: "/a/site.TAR.XZ") == "site")
+        // Every compression a single compressed file can have, after `.tar` (one table: they drifted apart).
+        for compression in ["gz", "gzip", "bz2", "bz", "xz", "zst", "lzma", "Z", "lz4", "lzfse", "br", "lz"] {
+            #expect(ArchiveExpansion.folderName(for: FilePath("/a/site.tar.\(compression)")) == "site", "\(compression)")
+        }
+        #expect(ArchiveExpansion.folderName(for: "/a/site.cpio.gz") == "site")
+        #expect(ArchiveExpansion.folderName(for: "/a/site.CPIO.Br") == "site")
+        #expect(ArchiveExpansion.folderName(for: "/a/.tar.gz") == ".tar.gz")
+        #expect(ArchiveExpansion.folderName(for: "/a/...tar.lz") == "...tar.lz")
+        // A short form is one extension already; a compressed file that isn't a tar keeps its inner extension.
+        #expect(ArchiveExpansion.folderName(for: "/a/site.tlz") == "site")
+        #expect(ArchiveExpansion.folderName(for: "/a/site.tz2") == "site")
+        #expect(ArchiveExpansion.folderName(for: "/a/notes.txt.lz") == "notes.txt")
         #expect(ArchiveExpansion.folderName(for: "/a/README") == "README")
         // A RAR volume: its set's name.
         #expect(ArchiveExpansion.folderName(for: "/a/backup.part03.rar") == "backup")
