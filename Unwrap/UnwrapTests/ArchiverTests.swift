@@ -161,6 +161,53 @@ struct ArchiverTests {
         await store.dismount()
     }
 
+    /// Closing the window stops its poll timer: the next archive's progress isn't read before its own window delay, and
+    /// one timer reads it once per tick after that.
+    @Test(.transformEnvironment { $0.workspace = MockWorkspace(revealsExpandedItems: false) })
+    func `closing the window stops polling`() async {
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+
+        await store.send(.archivesOpened([Self.zip])) {
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(1), archive: Self.zip)]
+        }
+        #expect(await expander.waitForStart(of: Self.zip))
+        await clock.advance(by: Archiver.windowDelay)
+        await store.expect {
+            $0.isProgressWindowVisible = true
+        }
+        expander.finish(Self.zip, with: .expanded(URL(filePath: "/archives/Photos")))
+        await store.receive(\.expansions, timeout: .seconds(5)) {
+            $0.expansions = []
+            $0.isProgressWindowVisible = false
+        }?.value
+
+        await store.send(.archivesOpened([Self.xip])) {
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(2), archive: Self.xip)]
+        }
+        #expect(await expander.waitForStart(of: Self.xip))
+        expander.setProgress(ExpansionProgress(entries: 3, bytes: 3_000_000, fraction: 0.1), for: UUID(2))
+        await clock.advance(by: Archiver.pollInterval)
+        await clock.advance(by: Archiver.windowDelay - Archiver.pollInterval)
+        await store.expect {
+            $0.isProgressWindowVisible = true
+            $0.expansions[0].progress = ExpansionProgress(entries: 3, bytes: 3_000_000, fraction: 0.1)
+            $0.expansions[0].byteSamples = [3_000_000]
+        }
+        await clock.advance(by: Archiver.pollInterval)
+        await store.expect {
+            $0.expansions[0].byteSamples = [3_000_000, 3_000_000]
+        }
+
+        expander.finish(Self.xip, with: .expanded(URL(filePath: "/archives/Xcode.app")))
+        await store.receive(\.expansions, timeout: .seconds(5)) {
+            $0.expansions = []
+            $0.isProgressWindowVisible = false
+        }?.value
+        await store.dismount()
+    }
+
     @Test func `a RAR volume set expands once`() async {
         let store = await TestStoreActor(initialState: Archiver.State()) {
             Archiver()

@@ -111,30 +111,37 @@ import System
         .forEach(\.expansions) {
             Expansion()
         }
-        // `onMount(id:)` restarts only its own tasks when the id changes: the expansions keep running.
-        .onMount(id: store.expansions.isEmpty) { state in
-            guard !state.expansions.isEmpty else {
-                state.isProgressWindowVisible = false
-                return
-            }
-            guard !state.isProgressWindowVisible else { return }
-            store.addTask {
-                try await clock.sleep(for: Self.windowDelay)
-                try store.modify { $0.isProgressWindowVisible = true }
-            }
+        // The last expansion ending closes the window in the same change that removes its row.
+        .onChange(of: store.expansions.isEmpty) { state in
+            if state.expansions.isEmpty { state.isProgressWindowVisible = false }
         }
-        .onMount(id: store.isProgressWindowVisible) { state in
-            guard state.isProgressWindowVisible else { return }
-            store.addTask {
-                // NB: As in TCA26's examples, the timer goes through `AnyClock`.
-                // (`self.` is needed: `AnyClock(clock)` doesn't type-check, and SwiftFormat's redundantSelf would drop it.)
-                // swiftformat:disable:next redundantSelf
-                let clock = AnyClock(self.clock)
-                try pollProgress()
-                for await _ in clock.timer(interval: Self.pollInterval) {
-                    try pollProgress()
-                }
-            }
+        // `run(id:)` cancels its previous run when the id changes: the wait ends with the last expansion, the timer
+        // with the window. (TCA26 cancels nothing else on its own: an `addTask` runs until it ends or is cancelled.)
+        .run(id: store.expansions.isEmpty) {
+            try await showWindowAfterDelay()
+        }
+        .run(id: store.isProgressWindowVisible) {
+            try await pollWhileVisible()
+        }
+    }
+
+    /// Shows the window once something has been expanding for ``windowDelay``, unless it's already up (a prompt).
+    private func showWindowAfterDelay() async throws {
+        guard !store.expansions.isEmpty, !store.isProgressWindowVisible else { return }
+        try await clock.sleep(for: Self.windowDelay)
+        try store.modify { $0.isProgressWindowVisible = true }
+    }
+
+    /// Reads progress at once, then on every ``pollInterval`` tick, while the window is up.
+    private func pollWhileVisible() async throws {
+        guard store.isProgressWindowVisible else { return }
+        // NB: As in TCA26's examples, the timer goes through `AnyClock`.
+        // (`self.` is needed: `AnyClock(clock)` doesn't type-check, and SwiftFormat's redundantSelf would drop it.)
+        // swiftformat:disable:next redundantSelf
+        let clock = AnyClock(self.clock)
+        try pollProgress()
+        for await _ in clock.timer(interval: Self.pollInterval) {
+            try pollProgress()
         }
     }
 

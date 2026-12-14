@@ -84,6 +84,7 @@ Where to look:
   extractors fairly), "The Disk package and the Nunarchiver app", "Reviewing the Nunarchiver app",
   "Distributing and measuring the app" (Developer ID export, `mise run bench`), "Privacy permissions that survive
   updates and local builds" (TCC and designated requirements, sign-on-copy's flags, brew's quarantine prompt),
+  "TCA26 without autocancellation" (`run(id:)` for restartable work, tasks that outlive what started them),
   "Separate Debug and Release apps"
   (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments),
   "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`);
@@ -653,7 +654,8 @@ Bytes' RESULTS.md.
   resets them; with flags alone it costs 62 K more kernel instructions than `fchflags`.
 - **TCA26's `onMount(id:)` remounts the whole feature it modifies, children included**: put it on an empty `Update` of its
   own, or every child's effect restarts when the id changes. Fixed in TCA26 `96e8544` (2026-12-14 for Unwrap): it now
-  restarts only its own tasks, and Unwrap's `Archiver` puts both on its `forEach` again.
+  restarts only its own tasks, and Unwrap's `Archiver` puts both on its `forEach` again. `onMount(id:)` is gone since
+  TCA26 `9545f88`: "TCA26 without autocancellation" (2026-12-14).
 - **`NSApp.terminate` called on the main queue** (from a task or a dispatch source) hangs if it can return
   `.terminateLater`: its nested run loop doesn't drain the main queue. Request it with `RunLoop.main.perform(inModes:)`.
 - zsh has a `log` builtin: use `/usr/bin/log`.
@@ -3465,3 +3467,28 @@ with the static Linux SDK (`Tools/README.md`, "Linux").
   with an unrelated update that the list reads nothing.
 - Checks of an app target's internals, where tests would need `@testable`, can run as `-Checks YES` in the app itself
   (PASS/FAIL lines, exit status); `withObservationTracking` checks need a positive case beside each negative one.
+
+## TCA26 without autocancellation (2026-12-14)
+
+Unwrap's `Archiver`, TCA26 `b22e6c3` → `1131b24` (#360 removes autocancellation, #361 adds `run`/`run(id:)`, #363
+`taskError = nil`, #366 `TestStore.modify` rethrows, #365 and #359 TCA1 and case studies only).
+
+- **An update that removes autocancellation compiles wherever it leaks**: only the removed `onMount(id:)` failed to
+  build. Every `addTask` now runs until it ends or is cancelled: no cancelling by "location" (an `Update`'s action case,
+  an `onChange`) and none by a reused `StoreTaskID`. Read each task for what used to end it: Unwrap's window delay would
+  have shown an empty window after a quick expansion, and its poll timer would have run on with the window closed and
+  doubled each time it opened again. Concurrent tasks from one location were cancelled too, before: two expansions
+  finishing close together could cancel the first one's Finder reveal.
+- **Restartable work is `run(id: value) { … }`** (SwiftUI's `task(id:)` for a feature's lifetime): it cancels the
+  previous run when the id changes. A state change that must land in the same transaction (the window closing with
+  the last row's removal) stays in an `onChange`, since `run`'s body is asynchronous. Without `run`, the pattern is a
+  `@StoreTaskID` in the state (an identifier not installed as a feature or state property reports an issue now),
+  `store.addTask { store.id.cancel() }`, then `store.addTask(id: state.id) { … }`. `cancel()` called synchronously in a
+  body reports an issue.
+- **A multi-statement `run(id:)` closure crashed the type checker's diagnostics** ("failed to produce diagnostic for
+  expression", pointing at `var body`, Xcode 27.3): a timer loop with `let clock = AnyClock(self.clock)` and
+  `for await` inline. A three-line body compiled; the loop as a private `async throws` method compiled. Move a long
+  body into a method before suspecting the library.
+- **The tests that catch a missing cancel are exhaustive `TestStoreActor`s that advance the clock past the old
+  task's next step**: an expansion ending before the window delay, then a second of clock time; and a second archive's
+  progress set while the old timer would tick, before its own window delay. Removing the cancels failed both.
