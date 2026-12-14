@@ -1,7 +1,11 @@
 import Bytes
 import BytesAsync
-import Darwin
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The first failure of a pass spread over lanes.
 final class FirstFailure: Sendable {
@@ -464,8 +468,12 @@ extension Planner {
                         if skippedFork { context.counters.duplicateResourceForks.add(1, ordering: .relaxed) }
                     }
                     if !entry.accessControlList.isEmpty {
+                        #if canImport(Darwin)
                         // Unsafe: `path` as a `PathRef`, to `applyAccessControlList`. Safe: as above; read while it runs.
                         try unsafe EntryAttributes.applyAccessControlList(descriptor, arena.span(entry.accessControlList), path: PathRef(cString: path))
+                        #else
+                        destination.countShortfall(.withoutAccessControlList) // No extended ACLs on Linux.
+                        #endif
                     }
                 } catch {
                     if let lent { _ = Self.restoreWriting(descriptor, lent) }
@@ -526,13 +534,13 @@ extension Planner {
             var info = stat()
             let at = AT_SYMLINK_NOFOLLOW_ANY | destination.atBeneath
             if unsafe Sys.fstatat(destination.root, path, &info, at) == 0, info.st_mode & S_IFMT == S_IFREG,
-               unsafe fchmodat(destination.root, path, (info.st_mode & 0o7777) | S_IRUSR, at) == 0 {
+               unsafe Sys.fchmodat(destination.root, path, (info.st_mode & 0o7777) | S_IRUSR, at) == 0 {
                 Sys.countOther()
                 lentRead = info.st_mode & 0o7777
                 descriptor = unsafe Sys.openat(destination.root, path, O_RDONLY | flags)
                 if descriptor < 0 {
                     let code = errno
-                    _ = unsafe fchmodat(destination.root, path, info.st_mode & 0o7777, at)
+                    _ = unsafe Sys.fchmodat(destination.root, path, info.st_mode & 0o7777, at)
                     errno = code
                 }
             }
@@ -768,7 +776,11 @@ extension Planner {
                 try EntryAttributes.applyExtendedAttributes(descriptor, arena.span(attachments.extendedAttributes), path: name, skippingQuarantine: quarantine != nil, destination: destination)
             }
             if !attachments.accessControlList.isEmpty {
+                #if canImport(Darwin)
                 try EntryAttributes.applyAccessControlList(descriptor, arena.span(attachments.accessControlList), path: name)
+                #else
+                destination.countShortfall(.withoutAccessControlList) // No extended ACLs on Linux.
+                #endif
             }
         }
         var attributes = destination.attributes(fix.metadata, mode: final, created: created, compressed: false)

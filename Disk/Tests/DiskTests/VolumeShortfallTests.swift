@@ -1,11 +1,9 @@
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import System
 import Testing
 
 /// The tree the shortfall tests extract, under `data/`: what a volume without hard links, FIFOs, compression, or most
@@ -30,7 +28,7 @@ enum ShortfallTree {
     static let lockedNames = ["data/locked", "data/locked-link"]
 
     static func plan(_ planner: inout Planner<ArraySource>) async throws(DiskError) {
-        _ = try await planFile(&planner, "data/plain", index: 0, size: files[0].count, metadata: EntryMetadata(flags: UInt32(UF_NODUMP)))
+        _ = try await planFile(&planner, "data/plain", index: 0, size: files[0].count, metadata: EntryMetadata(flags: FileFlags.noDump.rawValue))
         let linked = try await planFile(
             &planner, "data/linked", index: 1, size: files[1].count, metadata: EntryMetadata(mode: 0o640, times: EntryTimes(modification: time)),
             attachments: true, hardLinked: true
@@ -39,7 +37,7 @@ enum ShortfallTree {
         blob.append(name: "com.example.shortfall", value: attribute.span.bytes)
         try planner.addExtendedAttributes(blob.bytes.span.bytes, to: linked)
         let locked = try await planFile(
-            &planner, "data/locked", index: 2, size: files[2].count, metadata: EntryMetadata(flags: UInt32(UF_IMMUTABLE)), hardLinked: true
+            &planner, "data/locked", index: 2, size: files[2].count, metadata: EntryMetadata(flags: FileFlags.immutable.rawValue), hardLinked: true
         )
         _ = try await planFile(&planner, "data/compressed", index: 3, size: files[3].count, storage: .compressed(.appleArchive))
         try withPath("data/second") { path throws(DiskError) in try planner.hardLink(path, to: linked) }
@@ -80,7 +78,7 @@ enum ShortfallTree {
         }
         for name in lockedNames {
             #expect(tree[name]?.contents == files[2], "\(name)")
-            #expect((tree[name]?.flags ?? 0) & UInt32(UF_IMMUTABLE) != 0, "\(name)")
+            #expect((tree[name]?.flags ?? 0) & FileFlags.immutable.rawValue != 0, "\(name)")
             #expect(tree[name]?.hardLinks == (copied ? [name] : lockedNames.sorted()), "\(name)")
         }
         #expect(tree["data/plain"]?.contents == files[0])
@@ -90,7 +88,7 @@ enum ShortfallTree {
     /// Unlocks the locked names, so the directory can be removed.
     static func unlock(_ root: URL) {
         for name in lockedNames {
-            _ = chflags(root.appending(path: name).path(percentEncoded: false), 0)
+            try? FileFlags.set([], onItemAt: root.appending(path: name).path(percentEncoded: false))
         }
     }
 }
@@ -98,7 +96,7 @@ enum ShortfallTree {
 #if DEBUG
 /// What a volume refuses, injected (`SyscallFaults`) on the test's own volume: the paths exFAT and FAT take, in the
 /// fast set.
-@Suite(.diskLifetimes) struct VolumeShortfallTests {
+@Suite(.diskLifetimes, .needs(.extendedAttributes, .fileFlags)) struct VolumeShortfallTests {
     /// A hard link the volume refuses (`ENOTSUP`, `EOPNOTSUPP`: exFAT, FAT; `EMLINK`: the file's last name) becomes a
     /// copy, made after the deferred pass: with the file's data, extended attribute, quarantine, mode, time, and
     /// locking flag, each copy counted.
@@ -121,7 +119,7 @@ enum ShortfallTree {
         ShortfallTree.checkNames(tree, copied: true)
         for name in ShortfallTree.linkedNames {
             let info = try #require(stat(out.appending(path: name)))
-            #expect(info.st_mode & 0o7777 == 0o640 && info.st_mtimespec.tv_sec == 1_500_000_000, "\(name)")
+            #expect(info.st_mode & 0o7777 == 0o640 && info.modificationTimespec.tv_sec == 1_500_000_000, "\(name)")
         }
         #expect(faults.doubleCloses.isEmpty && faults.leftOpen.isEmpty)
     }
@@ -221,25 +219,25 @@ enum VolumeMatrix {
         let compressedType = decmpfsType(volume.path("data/compressed"))
         if fileSystem.hasHardLinks {
             #expect(report.shortfalls.isEmpty, "\(fileSystem): \(report.shortfalls)")
-            #expect(plainFlags & UInt32(UF_NODUMP) != 0 && compressedType == 14, "\(fileSystem)")
+            #expect(plainFlags & FileFlags.noDump.rawValue != 0 && compressedType == 14, "\(fileSystem)")
             #expect(tree["data/fifo"]?.kind == .fifo, "\(fileSystem)")
         } else {
             // Three copies, the FIFO not made, `plain` without `UF_NODUMP`, `compressed` written plain.
             #expect(report.shortfalls == VolumeShortfalls(copiedHardLinks: 3, unsupportedItems: 1, itemsWithoutFlags: 1), "\(fileSystem): \(report.shortfalls)")
-            #expect(plainFlags & UInt32(UF_NODUMP) == 0 && compressedType == nil, "\(fileSystem)")
+            #expect(plainFlags & FileFlags.noDump.rawValue == 0 && compressedType == nil, "\(fileSystem)")
             #expect(tree["data/fifo"] == nil, "\(fileSystem)")
         }
     }
 }
 
-@Suite(.diskLifetimes) struct VolumeMatrixTests {
+@Suite(.diskLifetimes, .needs(.diskImages)) struct VolumeMatrixTests {
     /// exFAT, the volume a USB drive most likely has (about 2 s for the image).
     @Test(.timeLimit(.minutes(1))) func extractsOntoExFAT() async throws {
         try await VolumeMatrix.extract(onto: .exFAT)
     }
 }
 
-@Suite(.bulk, .diskLifetimes) struct VolumeMatrixBulkTests {
+@Suite(.bulk, .diskLifetimes, .needs(.diskImages)) struct VolumeMatrixBulkTests {
     @Test(.timeLimit(.minutes(1)), arguments: TestVolume.FileSystem.allCases)
     func extractsOnto(_ fileSystem: TestVolume.FileSystem) async throws {
         try await VolumeMatrix.extract(onto: fileSystem)

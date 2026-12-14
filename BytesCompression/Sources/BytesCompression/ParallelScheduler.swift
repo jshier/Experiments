@@ -1,6 +1,9 @@
 internal import Bytes
 internal import Dispatch
 internal import Synchronization
+#if canImport(Glibc)
+internal import Glibc // `sched_yield` (Dispatch brings Darwin's along, not Glibc's)
+#endif
 
 /// One lane of a parallel encoder, as the scheduler drives it: compresses a chunk, then hands its output to
 /// a slot.

@@ -1,7 +1,11 @@
 import Bytes
+#if canImport(Darwin)
 import CoreFoundation
 import Darwin
-import System
+#elseif canImport(Glibc)
+import Foundation // `NameFold`'s Unicode folding (Core Foundation's, on Darwin)
+import Glibc
+#endif
 
 // Which entries are one item on the destination's volume (``DuplicatePolicy``). No folding function matches every
 // volume (APFS folds σ/ς and ß/ss, which `lowercased()` doesn't; HFS+ keeps the Kelvin sign apart from K; exFAT keeps
@@ -25,6 +29,7 @@ package enum NameFold {
     @safe
     final class Scratch {
         var bytes: [UInt8] = []
+        #if canImport(Darwin)
         var string: CFMutableString?
         /// A mutable string over `characters`, which it folds in place (``hashUnicode(_:scratch:)``): no allocation per
         /// name. Made on the first name it takes.
@@ -36,6 +41,7 @@ package enum NameFold {
             // Unsafe: the buffer this scratch allocated; `external`, which uses it, goes with the scratch.
             unsafe characters?.deallocate()
         }
+        #endif
     }
 
     /// The longest name (UTF-8 bytes) folded in the external buffer; longer ones take the copying path.
@@ -118,6 +124,27 @@ package enum NameFold {
         return (inPlace, hashCopying(bytes, scratch: scratch))
     }
 
+    #if !canImport(Darwin)
+    /// Linux's fold, through Foundation's `String` (Core Foundation isn't public there): the same steps as Darwin's
+    /// (uppercased, then case, diacritic, and width folding, then NFKD, HFS+'s ignorables removed), a few allocations
+    /// per non-ASCII name. A generous hash is all it must be: equal hashes are only candidates the volume is asked about.
+    static func hashCopying(_ bytes: RawSpan, scratch: Scratch) -> UInt64 {
+        // Unsafe: the span's bytes, read to make a `String`. Safe: valid inside `withUnsafeBytes`.
+        guard let string = bytes.withUnsafeBytes({ unsafe String(validating: $0, as: UTF8.self) }) else { return hashLowered(bytes) }
+        let folded = string.uppercased()
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .decomposedStringWithCompatibilityMapping
+        scratch.bytes = Array(folded.utf8)
+        let count = removeIgnorables(&scratch.bytes, scratch.bytes.count)
+        let result = scratch.bytes
+        return hashLowered(result.span.bytes.extracting(0..<count))
+    }
+
+    /// Linux has no in-place fold: the copying one always.
+    static func hashInPlace(_ bytes: RawSpan, scratch: Scratch) -> UInt64? {
+        nil
+    }
+    #else
     /// The name's own string made from its bytes, then copied into the scratch's mutable string and folded there: one
     /// allocation per name. For names past ``externalNameLimit``.
     static func hashCopying(_ bytes: RawSpan, scratch: Scratch) -> UInt64 {
@@ -216,6 +243,7 @@ package enum NameFold {
         let result = scratch.bytes
         return hashLowered(result.span.bytes.extracting(0..<folded))
     }
+    #endif
 
     /// Removes, in place, the characters HFS+ ignores in names (U+200C–200F, U+202A–202E, U+206A–206F, U+FEFF: `x‍y` and
     /// `xy` are one name there) from the first `count` UTF-8 bytes: the new count.
@@ -536,6 +564,7 @@ final class ProbeDirectory: @unchecked Sendable {
                 if locked { guard Sys.fchflags(file, info.st_flags & ~locks) == 0 else { return } }
                 defer { if locked { _ = Sys.fchflags(file, info.st_flags) } }
                 if unsafe Sys.unlinkat(descriptor, hidden, 0) == 0 || (errno != EPERM && errno != EACCES) { return }
+                #if canImport(Darwin)
                 // A deny-delete ACL (the item's deferred record gave it one): lifted the same way, and put back.
                 // Unsafe (the ACL calls): `acl_get_fd_np`, `acl_init`, and `acl_free` on ACLs this closure owns. Safe:
                 // each freed once, after its last use.
@@ -546,6 +575,7 @@ final class ProbeDirectory: @unchecked Sendable {
                 guard unsafe Sys.aclSet(file, empty) == 0 else { return }
                 _ = unsafe Sys.unlinkat(descriptor, hidden, 0)
                 _ = unsafe Sys.aclSet(file, acl)
+                #endif
             }
         }
         Sys.close(descriptor)
@@ -634,7 +664,7 @@ extension Destination {
     }
 
     /// The directory at `path`'s first `count` bytes: its device and inode, or `nil` if it can't be read.
-    private func parentIdentity(_ path: UnsafePointer<CChar>, _ count: Int) -> (device: Int32, inode: UInt64)? {
+    private func parentIdentity(_ path: UnsafePointer<CChar>, _ count: Int) -> (device: dev_t, inode: ino_t)? {
         var info = stat()
         // Unsafe: the prefix's NUL-terminated copy to `fstatat`, which fills `info`. Safe: `count` bytes of the
         // caller's path, copied; `info` is a local.

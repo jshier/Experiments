@@ -1,7 +1,6 @@
 import Bytes
 public import Disk
 import Synchronization
-public import System
 
 /// The classic Mac encodings: what Archive Utility opens as MacBinary, BinHex, uuencoded, and AppleSingle archives,
 /// plus `uuencode -m`'s Base64 form and AppleDouble files on their own.

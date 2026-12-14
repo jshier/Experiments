@@ -2,11 +2,11 @@ import Bytes
 import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
 import Dispatch
 import Testing
-import zlib
 
 /// Encodes with the parallel encoder's synchronous `compressAll`.
 func parallelEncodeAll(_ encoder: inout ParallelDeflateEncoder, _ data: [UInt8]) throws(BytesError) -> [UInt8] {

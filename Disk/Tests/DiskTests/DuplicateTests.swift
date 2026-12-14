@@ -1,13 +1,11 @@
 import BytesAsync
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
-import System
 import Testing
 
 /// Entries that are one item on the destination's volume (``DuplicatePolicy``), on the boot volume (case-insensitive
@@ -153,14 +151,14 @@ import Testing
 
     /// A replaced file with attachments and locking flags: its attributes and flags don't reach the replacement, and a
     /// locked one (finished by its writer: `uchg` set) is moved aside all the same.
-    @Test(arguments: [1, 4])
+    @Test(.needs(.fileFlags, .extendedAttributes), arguments: [1, 4])
     func replacedFilesTakeTheirMetadataAlong(_ writers: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let files = (0..<4).map { Array("locked \($0)".utf8) }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        let locked = EntryMetadata(mode: 0o444, flags: UInt32(UF_IMMUTABLE))
+        let locked = EntryMetadata(mode: 0o444, flags: FileFlags.immutable.rawValue)
         // Each earlier file held until its replacement waits for it (or, with one writer, is planned; or starts, where
         // the volume tells the names apart).
         let gates = [0: AsyncLatch(count: 1), 2: AsyncLatch(count: 1)]
@@ -189,7 +187,7 @@ import Testing
         #expect(found.count == 2, "\(found)")
         for item in found.values {
             #expect(item.contents == files[1] || item.contents == files[3])
-            #expect(item.attributes?["com.example.t"] == nil && (item.flags ?? 0) & UInt32(UF_IMMUTABLE) == 0, "\(item)")
+            #expect(item.attributes?["com.example.t"] == nil && (item.flags ?? 0) & FileFlags.immutable.rawValue == 0, "\(item)")
         }
         #expect(report.duplicatesDropped == 2 && report.failures.isEmpty, "\(report.failures)")
     }
@@ -554,14 +552,14 @@ import Testing
     }
 
     /// A hidden item locked by its deferred flags: removing the probe directory doesn't clear the flags its links share.
-    @Test(arguments: [DuplicatePolicy.keepFirst, .keepLast])
+    @Test(.needs(.fileFlags), arguments: [DuplicatePolicy.keepFirst, .keepLast])
     func hiddenItemsKeepTheirLinksFlags(_ policy: DuplicatePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let files = (0..<2).map { Array("locked \($0)".utf8) }
-        let locked = EntryMetadata(flags: UInt32(UF_IMMUTABLE | UF_NODUMP))
+        let locked = EntryMetadata(flags: FileFlags([.immutable, .noDump]).rawValue)
         // `.keepFirst`: the second `h/a` drops, written hidden, `h/b` linked to it. `.keepLast`: the first is replaced,
         // hidden for `h/b`.
         let steps: [Step] = policy == .keepFirst
@@ -569,7 +567,7 @@ import Testing
             : [.file("h/a", 0, metadata: locked, hardLinked: true), .hardLink("h/b", to: 0), .file("h/A", 1)]
         let report = try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(policy))
         let tree = try readTree(directory.path("out"), including: [.contents, .flags])
-        #expect(tree["h/b"]?.flags.map { $0 & UInt32(UF_IMMUTABLE | UF_NODUMP) } == UInt32(UF_IMMUTABLE | UF_NODUMP), "\(tree)")
+        #expect(tree["h/b"]?.flags.map { $0 & FileFlags([.immutable, .noDump]).rawValue } == FileFlags([.immutable, .noDump]).rawValue, "\(tree)")
         #expect(tree["h/b"]?.contents == files[policy == .keepFirst ? 1 : 0] && report.failures.isEmpty, "\(report.failures)")
         #expect(noProbeLeft(directory.path("out")))
     }
@@ -728,12 +726,12 @@ import Testing
 
     /// Flags a volume refuses, every retry refused too: a failure, not a trap (the retries replaced flags already
     /// dropped when none were kept).
-    @Test func refusedFlagsEverywhereFail() async throws {
+    @Test(.needs(.fileFlags)) func refusedFlagsEverywhereFail() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        let metadata = EntryMetadata(times: EntryTimes(modification: Timestamp(seconds: 1_500_000_000)), flags: UInt32(UF_NODUMP))
+        let metadata = EntryMetadata(times: EntryTimes(modification: Timestamp(seconds: 1_500_000_000)), flags: FileFlags.noDump.rawValue)
         let faults = SyscallFaults(failing: [.fsetattrlist: EINVAL])
         let report = try await faults.run {
             try await extract([.file("f", 0, metadata: metadata)], source: GatedSource([Array("flags".utf8)]), into: destination, settings: duplicateSettings(.keepLast))
@@ -761,7 +759,7 @@ import Testing
     #endif
 }
 
-@Suite(.bulk, .diskLifetimes) struct DuplicateBulkTests {
+@Suite(.bulk, .diskLifetimes, .needs(.diskImages)) struct DuplicateBulkTests {
     /// On every volume type, one image each: the name pairs (and names that aren't UTF-8) collide exactly where the
     /// volume makes one item of them, and the collision cases come out as the volume's names say, in every mode and
     /// ordering.

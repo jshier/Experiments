@@ -1,6 +1,8 @@
 import Bytes
 import Testing
+#if canImport(zlib)
 import zlib
+#endif
 
 @Suite struct AdlerTests {
     /// Deterministic bytes, varied enough that column sums differ.
@@ -12,9 +14,20 @@ import zlib
         }
     }
 
+    /// zlib's `adler32` where the SDK has zlib's module (Apple's); elsewhere (Linux, where zlib has no Swift module)
+    /// the definition itself, a byte at a time, so the comparison still runs.
     static func zlibAdler(_ bytes: [UInt8], continuing value: UInt32 = 1) -> UInt32 {
+        #if canImport(zlib)
         // unsafe: zlib reads exactly `count` bytes from the buffer, which is valid for the closure.
         bytes.withUnsafeBufferPointer { unsafe UInt32(adler32(UInt(value), $0.baseAddress, UInt32($0.count))) }
+        #else
+        var low = value & 0xFFFF, high = value >> 16
+        for byte in bytes {
+            low = (low + UInt32(byte)) % 65_521
+            high = (high + low) % 65_521
+        }
+        return high << 16 | low
+        #endif
     }
 
     @Test(arguments: Array(0...70) + [127, 128, 4095, 4096, 4097, 4127, 4128, 4129, 8192, 100_000, 1 << 20])

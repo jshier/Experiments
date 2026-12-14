@@ -1,6 +1,5 @@
 import Disk
 import NativeRar
-import System
 
 /// RAR behind ``ArchiveReading``: NativeRar's archive, any volume of a set opened as the set.
 struct RarReading: ArchiveReading {

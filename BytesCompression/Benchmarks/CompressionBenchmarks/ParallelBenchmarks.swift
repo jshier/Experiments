@@ -4,29 +4,19 @@ import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
 import BytesTestSupport
-import Darwin
 import Dispatch
 
 // MARK: - Parallel compression
 
 /// The performance cores: the lane count the parallel encoders are meant to run with (efficiency cores
-/// finish their chunks last, and each round waits for them).
-let performanceCores: Int = {
-    var count: Int32 = 0
-    var size = MemoryLayout<Int32>.size
-    guard sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0, count > 0 else { return 4 }
-    return Int(count)
-}()
+/// finish their chunks last, and each round waits for them). `hw.perflevel0.physicalcpu` on Apple silicon; every
+/// core elsewhere.
+let performanceCores = Machine.performanceCores
 
 /// Every core, efficiency cores included: with several chunks or segments per lane the parallel DEFLATE codecs
 /// gain from them, and lane counts past the performance cores cut streams at other places (the parallel decoder
 /// once fell back to one segment at 32 lanes on Silesia's mozilla).
-let allCores: Int = {
-    var count: Int32 = 0
-    var size = MemoryLayout<Int32>.size
-    guard sysctlbyname("hw.physicalcpu", &count, &size, nil, 0) == 0, count > 0 else { return performanceCores }
-    return Int(count)
-}()
+let allCores = Machine.cores
 
 /// The large samples (but xml, which added nothing to dickens and samba), plus a 256 KB slice of dickens, where a
 /// round's fixed costs show.

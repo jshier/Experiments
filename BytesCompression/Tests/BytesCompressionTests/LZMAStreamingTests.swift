@@ -584,7 +584,7 @@ struct LZMAStreamingTests {
             let xz = try! [UInt8](Data(contentsOf: TestData.file(set: "nativezip-formats", name: "zeros-dict512m.xz")))
             var decompressor = XZDecoder()
             var room = [UInt8](repeating: 0, count: 1 << 20)
-            let before = physicalFootprint()
+            let before = ProcessMemory.physicalFootprint
             var consumed = 0
             for _ in 0..<8 {
                 let progress = try! room.withOutputRawSpan { span throws(BytesError) in
@@ -594,7 +594,7 @@ struct LZMAStreamingTests {
                 precondition(progress.produced == 1 << 20, "a full megabyte each call")
             }
             precondition(decompressor.windowCapacity >= 512 << 20, "the window: \(decompressor.windowCapacity) bytes")
-            let grown = physicalFootprint() - before
+            let grown = ProcessMemory.physicalFootprint - before
             precondition(grown < 32 << 20, "8 MiB decoded into a 516 MiB window grew the footprint by \(grown) bytes")
         }
     }

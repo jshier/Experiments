@@ -1,8 +1,11 @@
 import Bytes
 import BytesAsync
-import Darwin
 import Synchronization
-import System
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Settings for ``Extraction/run(into:source:settings:_:)``.
 public struct ExtractionSettings: Sendable {

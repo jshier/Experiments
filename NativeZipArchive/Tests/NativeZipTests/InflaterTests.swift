@@ -3,7 +3,6 @@ import BytesTesting
 import BytesTestSupport
 import NativeZip
 import Testing
-import zlib
 
 // NativeZip's DEFLATE decoding against zlib, a reference on the test side: streams zlib compresses (raw DEFLATE, as
 // zip stores it: BytesReferenceCodecs' `Zlib.compress`) must decode to the original, and corrupted streams must be
@@ -40,7 +39,9 @@ func zlibInflate(_ payload: [UInt8]) -> Outcome {
             let (status, produced) = chunk.withUnsafeMutableBufferPointer { buffer in
                 stream.next_out = buffer.baseAddress
                 stream.avail_out = uInt(buffer.count)
-                let status = zlib.inflate(&stream, Z_NO_FLUSH)
+                // zlib's `inflate` (by its arguments, beside this file's own `inflate(_:)`): unqualified, since its
+                // module is the SDK's `zlib` on Darwin and BytesReferenceCodecs' `CZlib` elsewhere.
+                let status = inflate(&stream, Z_NO_FLUSH)
                 return (status, buffer.count - Int(stream.avail_out))
             }
             output += chunk[..<produced]

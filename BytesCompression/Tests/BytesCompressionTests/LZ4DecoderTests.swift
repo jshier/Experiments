@@ -1,10 +1,11 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
+import BytesTesting
 import BytesTestSupport
-import Compression
 import Testing
 
-// LZ4Decoder against Apple's Compression (`COMPRESSION_LZ4_RAW` and `COMPRESSION_LZ4`), and hand-made blocks
+// LZ4Decoder against Apple's Compression (raw blocks and Apple's frame), and hand-made blocks
 // for the edges: every short offset, lengths around the copy widths, and malformed sequences.
 
 /// Decodes a raw block into exactly `capacity` bytes, `decodedSize` of them expected.
@@ -57,9 +58,9 @@ func lz4Expected(history: [UInt8], _ literals: [UInt8], offset: Int, matchLength
 }
 
 @Suite struct LZ4DecoderTests {
-    @Test func rawRoundTrips() {
+    @Test(.appleReference("Compression")) func rawRoundTrips() {
         for (name, sample) in LZSamples.all {
-            let block = appleEncode(sample, COMPRESSION_LZ4_RAW)
+            let block = appleEncode(sample, .lz4Raw)
             if sample.isEmpty { continue } // Compression encodes nothing.
             #expect(lz4DecodeRaw(block, decodedSize: sample.count) == .success(sample), "\(name)")
             // With room to spare: the fast path runs to the end.
@@ -67,19 +68,19 @@ func lz4Expected(history: [UInt8], _ literals: [UInt8], offset: Int, matchLength
         }
     }
 
-    @Test func framedRoundTrips() {
+    @Test(.appleReference("Compression")) func framedRoundTrips() {
         for (name, sample) in LZSamples.all {
-            let stream = appleEncode(sample, COMPRESSION_LZ4)
+            let stream = appleEncode(sample, .lz4)
             if sample.isEmpty { continue }
             #expect(lz4DecodeFramed(stream, capacity: sample.count) == .success(sample), "\(name)")
         }
     }
 
-    @Test func largeRoundTrips() {
+    @Test(.appleReference("Compression")) func largeRoundTrips() {
         for (name, sample) in LZSamples.large {
-            let block = appleEncode(sample, COMPRESSION_LZ4_RAW)
+            let block = appleEncode(sample, .lz4Raw)
             #expect(lz4DecodeRaw(block, decodedSize: sample.count) == .success(sample), "raw \(name)")
-            let stream = appleEncode(sample, COMPRESSION_LZ4)
+            let stream = appleEncode(sample, .lz4)
             #expect(lz4DecodeFramed(stream, capacity: sample.count) == .success(sample), "framed \(name)")
         }
     }
@@ -129,21 +130,21 @@ func lz4Expected(history: [UInt8], _ literals: [UInt8], offset: Int, matchLength
         #expect(lz4DecodeRaw(lz4Sequence([1, 2], offset: 2) + lz4Sequence([1], offset: nil), decodedSize: 7) == .success([1, 2, 1, 2, 1, 2, 1]))
     }
 
-    @Test func sizeMismatches() {
+    @Test(.appleReference("Compression")) func sizeMismatches() {
         let sample = LZSamples.text(5000, seed: 9)
-        let block = appleEncode(sample, COMPRESSION_LZ4_RAW)
+        let block = appleEncode(sample, .lz4Raw)
         #expect(lz4DecodeRaw(block, decodedSize: sample.count - 1) == .failure(.insufficientCapacity))
         #expect(lz4DecodeRaw(block, decodedSize: sample.count + 1) == .failure(.insufficientData))
         #expect(lz4DecodeRaw(block, decodedSize: sample.count, capacity: sample.count - 1) == .failure(.insufficientCapacity))
         #expect(lz4DecodeRaw(block, decodedSize: -1, capacity: 0) == .failure(.invalidValue))
-        let stream = appleEncode(sample, COMPRESSION_LZ4)
+        let stream = appleEncode(sample, .lz4)
         #expect(lz4DecodeFramed(stream, capacity: sample.count - 1) == .failure(.insufficientCapacity))
         #expect(lz4DecodeFramed(stream, capacity: sample.count + 100).map { Array($0) } == .success(sample))
     }
 
-    @Test func framedStopsAtTheEndMarker() {
+    @Test(.appleReference("Compression")) func framedStopsAtTheEndMarker() {
         let sample = LZSamples.text(3000, seed: 5)
-        let stream = appleEncode(sample, COMPRESSION_LZ4)
+        let stream = appleEncode(sample, .lz4)
         let (result, output) = withExactBuffers(stream + [1, 2, 3], capacity: sample.count) { input, output throws(BytesError) in
             try LZ4Decoder().decompressFramed(input, into: &output)
         }
@@ -152,9 +153,9 @@ func lz4Expected(history: [UInt8], _ literals: [UInt8], offset: Int, matchLength
     }
 
     /// Framed blocks whose sizes disagree with their data, and unknown magics.
-    @Test func corruptFrames() {
+    @Test(.appleReference("Compression")) func corruptFrames() {
         let sample = LZSamples.text(3000, seed: 6)
-        let stream = appleEncode(sample, COMPRESSION_LZ4)
+        let stream = appleEncode(sample, .lz4)
         #expect(Array(stream.prefix(4)) == Array("bv41".utf8))
         var larger = stream
         larger[4] &+= 1 // The decoded size, one more.
@@ -167,10 +168,10 @@ func lz4Expected(history: [UInt8], _ literals: [UInt8], offset: Int, matchLength
         #expect(lz4DecodeFramed(magic, capacity: sample.count) == .failure(.invalidValue))
     }
 
-    @Test func truncationThrows() {
+    @Test(.appleReference("Compression")) func truncationThrows() {
         for sample in [LZSamples.text(700, seed: 1), LZSamples.mixed(900, seed: 2), LZSamples.random(40, seed: 3)] {
-            let block = appleEncode(sample, COMPRESSION_LZ4_RAW)
-            let stream = appleEncode(sample, COMPRESSION_LZ4)
+            let block = appleEncode(sample, .lz4Raw)
+            let stream = appleEncode(sample, .lz4)
             for length in 0..<block.count {
                 #expect(throws: BytesError.self) { _ = try lz4DecodeRaw(Array(block.prefix(length)), decodedSize: sample.count).get() }
             }
@@ -182,11 +183,11 @@ func lz4Expected(history: [UInt8], _ literals: [UInt8], offset: Int, matchLength
 
     /// Random corruption: decoding may succeed or throw, but stays within the buffers (checked by the address
     /// sanitizer, with exact allocations).
-    @Test func corruptionNeverCrashes() {
+    @Test(.appleReference("Compression")) func corruptionNeverCrashes() {
         var generator = SplitMix64(seed: 42)
         for sample in [LZSamples.text(5000, seed: 1), LZSamples.mixed(20_000, seed: 2), LZSamples.periodic(3000, period: 5, seed: 3)] {
-            let block = appleEncode(sample, COMPRESSION_LZ4_RAW)
-            let stream = appleEncode(sample, COMPRESSION_LZ4)
+            let block = appleEncode(sample, .lz4Raw)
+            let stream = appleEncode(sample, .lz4)
             for _ in 0..<300 {
                 var corrupt = block
                 for _ in 0..<Int(generator.next() % 4 + 1) {

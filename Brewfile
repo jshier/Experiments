@@ -12,6 +12,7 @@ brew "python"      # python3 3.14 or later: test-data's nativezip-formats and ar
 brew "gh"          # GitHub: compiler bug searches, PRs
 brew "shellcheck"  # linting the Tools
 brew "mise"        # Unwrap's tasks (Unwrap/mise.toml): build, test, archive, bench, icons
+brew "container"   # Apple's Linux containers: Tools/linux (Swift on Linux arm64, swift.org's images)
 
 # Unarchivers and decompressors the archive work compares against (Writeups/Archives-Plan-2026-11-27.md): output
 # item by item, then time.

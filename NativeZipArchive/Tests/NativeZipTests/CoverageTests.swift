@@ -1,10 +1,10 @@
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// The archive-coverage set (`Tools/test-data fetch archive-coverage`, made by Disk/Fixtures/archive-coverage): one
@@ -99,7 +99,7 @@ enum ZipCoverage {
     }
 }
 
-@Suite(.diskLifetimes) struct ZipCoverageTests {
+@Suite(.diskLifetimes, .needs(.fileFlags, .extendedAttributes, .accessControlLists)) struct ZipCoverageTests {
     /// `ditto`'s archive: AppleDouble entries under `__MACOSX` merged back (attributes, resource forks, ACLs, Finder
     /// info), Unicode names as stored, links, read-only directories.
     @Test func extractsDittosArchiveAsDittoDoes() async throws {
@@ -107,7 +107,7 @@ enum ZipCoverage {
     }
 }
 
-@Suite(.bulk, .diskLifetimes) struct ZipCoverageBulkTests {
+@Suite(.bulk, .diskLifetimes, .needs(.fileFlags, .extendedAttributes)) struct ZipCoverageBulkTests {
     /// Info-ZIP's archive (links as links, no metadata).
     @Test func extractsInfoZIPsArchive() async throws {
         try await ZipCoverage.check("tree-zip-y.zip", against: "zip-y.json", expected: ZipCoverage.infoZIPDifferences)

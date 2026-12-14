@@ -4,7 +4,6 @@ import Disk
 import Foundation
 import NativeMacEncodings
 import NativeMacEncodingsTestSupport
-import System
 
 // The benchmark tool launches this executable once to list the benchmarks and again for every benchmark it runs, so
 // registration does no work: inputs are encoded in a benchmark's `setup` (into a `.noindex` directory under the user's

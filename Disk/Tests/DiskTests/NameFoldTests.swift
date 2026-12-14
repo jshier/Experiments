@@ -1,9 +1,7 @@
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import Foundation
-import System
 import Testing
 
 /// The duplicate-name fold's two paths agree (the in-place one, without an allocation per name, and the copying one it
@@ -53,7 +51,7 @@ import Testing
             var info = stat()
             #expect(lstat(directory.path(path).path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR, "\(path)")
         }
-        FileManager.default.createFile(atPath: directory.path("a/file").path, contents: Data([1]))
+        _ = FileManager.default.createFile(atPath: directory.path("a/file").path, contents: Data([1]))
         #expect(throws: DiskError.self) { try Destination(directory.filePath("a/file/z")).close() }
     }
 }

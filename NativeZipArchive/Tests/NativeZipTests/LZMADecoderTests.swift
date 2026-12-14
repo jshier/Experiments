@@ -1,7 +1,6 @@
 import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
-import Compression
 import Foundation
 import NativeZip
 import Testing
@@ -235,9 +234,9 @@ enum LZMAOutcome: Equatable {
     /// Small unencrypted LZMA and xz entries (at most the decoder's 1 MiB chunk) decode in one call straight into the
     /// output buffer, with no window: at their recorded size they decode, at any other (one short, one over, half,
     /// over 1 MiB as recorded for a stream that isn't) they're corrupt.
-    @Test func smallEntriesDecodeWhole() {
+    @Test(.appleReference("Compression")) func smallEntriesDecodeWhole() {
         let text = LZMAVector.named("text-marker").expected
-        let xz = AppleCompression.encode(text, COMPRESSION_LZMA)
+        let xz = AppleCompression.encode(text, .lzma)
         var decoder = ZipDecoder()
         func decode(_ payload: [UInt8], method: UInt16, size: Int, hasEndMarker: Bool) -> LZMAOutcome {
             LZMAOutcome { () throws(ZipError) in

@@ -1,8 +1,8 @@
 import BytesTestSupport
+import Disk
 import DiskTesting
 import Foundation
 import NativeArchives
-import System
 import Testing
 
 /// Recognizing an archive's format: by its first bytes, then its extension. (Moved from NativeAEA's `ArchiveKindTests`

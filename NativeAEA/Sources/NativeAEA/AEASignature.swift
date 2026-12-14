@@ -1,8 +1,7 @@
 import Bytes
 import BytesCrypto
-import Disk
+public import Disk
 import Foundation
-public import System
 
 /// Where the key that signed an archive comes from.
 public enum AEASigningKey: Sendable {

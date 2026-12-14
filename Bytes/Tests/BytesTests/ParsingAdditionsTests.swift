@@ -1,7 +1,11 @@
 import Bytes
 import BytesTestSupport
-import Darwin
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The 2026-12-06 parsing additions: integer encodings (LEB128's word path, QUIC), runs of integers in a cursor's
 /// own byte order, signed runs, floating-point fields, and offsets and counts beyond `Int`.

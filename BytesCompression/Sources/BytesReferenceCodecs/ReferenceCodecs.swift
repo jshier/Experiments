@@ -1,8 +1,9 @@
-public import Compression
-internal import zlib
+// Re-exported: tests and benchmarks here and in other packages call zlib directly too, and a system library target
+// isn't a product they could depend on.
+@_exported public import CZlib
 
-// The SDK's codecs as references for differential tests and comparison benchmarks: zlib's DEFLATE and Apple's
-// Compression, through their one-shot buffer APIs. Not tuned: they copy their inputs and outputs.
+// zlib's DEFLATE as a reference for differential tests and comparison benchmarks (and Apple's Compression, in
+// AppleCompression.swift), through one-shot calls. Not tuned: they copy their inputs and outputs.
 
 /// zlib's DEFLATE, in its three containers.
 public enum Zlib {
@@ -180,70 +181,5 @@ public enum Zlib {
                 }
             }
         }
-    }
-}
-
-/// Apple's Compression, through its buffer API (`compression_encode_buffer`, `compression_decode_buffer`).
-public enum AppleCompression {
-    /// Raw LZVN: `compression_encode_buffer`'s undocumented algorithm 0x900 (APFS `decmpfs` type 8).
-    package static let lzvnRaw = compression_algorithm(rawValue: 0x900)
-
-    /// Compression's encoding of `data` with `algorithm`, given room for any input.
-    ///
-    /// - Parameters:
-    ///   - data: The bytes.
-    ///   - algorithm: The codec.
-    /// - Returns: The stream. Traps if Compression fails.
-    public static func encode(_ data: [UInt8], _ algorithm: compression_algorithm) -> [UInt8] {
-        let result = encode(data, algorithm, capacity: data.count + data.count / 8 + 4096)
-        precondition(result != nil || data.isEmpty, "compression_encode_buffer failed")
-        return result ?? []
-    }
-
-    /// Compression's encoding of `data` with `algorithm` into exactly `capacity` bytes of room.
-    ///
-    /// - Parameters:
-    ///   - data: The bytes.
-    ///   - algorithm: The codec.
-    ///   - capacity: The room it gets (an encoder's output can depend on it).
-    ///   - scratch: A scratch buffer of `compression_encode_scratch_buffer_size(algorithm)` bytes, or `nil` for
-    ///     Compression to allocate one.
-    /// - Returns: The stream, or `nil` where Compression fails (returns 0).
-    public static func encode(
-        _ data: [UInt8], _ algorithm: compression_algorithm, capacity: Int, scratch: UnsafeMutableRawPointer? = nil
-    ) -> [UInt8]? {
-        var output = [UInt8](repeating: 0, count: max(capacity, 1))
-        let size = data.withUnsafeBytes { input in
-            output.withUnsafeMutableBytes { output in
-                compression_encode_buffer(
-                    output.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity,
-                    (input.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!).assumingMemoryBound(to: UInt8.self), input.count,
-                    scratch, algorithm
-                )
-            }
-        }
-        return size == 0 ? nil : Array(output[..<size])
-    }
-
-    /// Compression's decoding of `data` into at most `capacity` bytes. (Its buffer API stops when the output is
-    /// full and returns that count, so a stream missing its end still "decodes"; 0 is its only failure.)
-    ///
-    /// - Parameters:
-    ///   - data: The stream.
-    ///   - capacity: The most bytes to decode.
-    ///   - algorithm: The codec.
-    /// - Returns: The bytes Compression produced (none if it failed).
-    public static func decode(_ data: [UInt8], capacity: Int, _ algorithm: compression_algorithm) -> [UInt8] {
-        var output = [UInt8](repeating: 0, count: max(capacity, 1))
-        let size = data.withUnsafeBytes { input in
-            output.withUnsafeMutableBytes { output in
-                compression_decode_buffer(
-                    output.baseAddress!.assumingMemoryBound(to: UInt8.self), output.count,
-                    (input.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!).assumingMemoryBound(to: UInt8.self), input.count,
-                    nil, algorithm
-                )
-            }
-        }
-        return Array(output[..<size])
     }
 }

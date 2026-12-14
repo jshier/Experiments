@@ -2,7 +2,6 @@ internal import Bytes
 internal import BytesAsync
 public import Disk
 import Foundation
-public import System
 
 /// Something that happened while planning an extraction, for progress reporting: events arrive in archive order, as
 /// each entry is planned, before its file is written.
@@ -548,7 +547,7 @@ struct SevenZipExtractor: ~Copyable {
         self.record = record
         self.source = source
         self.unnamed = unnamed
-        umask = getumask()
+        umask = Umask.current
     }
 
     private consuming func finish() -> Planner<SevenZipContentSource> {

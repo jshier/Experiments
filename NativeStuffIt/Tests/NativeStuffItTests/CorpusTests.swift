@@ -5,7 +5,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeStuffIt
-import System
 import Testing
 
 /// The stuffit-samples set (`Tools/test-data fetch stuffit-samples`): real archives, checked by their own CRC-16s.

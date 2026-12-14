@@ -1,12 +1,11 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// tar archives built byte by byte: the edges the step-6 review found (numbers that overflow, sizes no input backs,
@@ -90,10 +89,7 @@ import Testing
     }
 
     static func attribute(_ url: URL, _ name: String) -> String? {
-        var value = [UInt8](repeating: 0, count: 256)
-        // Unsafe: `getxattr` writes through a pointer. Safe: the array's own storage, with its own count.
-        let count = unsafe getxattr(url.path, name, &value, value.count, 0, XATTR_NOFOLLOW)
-        return count < 0 ? nil : String(decoding: value[..<count], as: UTF8.self)
+        ExtendedAttributes.value(name, ofItemAt: FilePath(url.path), maximumCount: 256).map { String(decoding: $0, as: UTF8.self) }
     }
 
     static func info(_ url: URL) -> stat {
@@ -171,7 +167,7 @@ import Testing
         let opened = try Self.archive(bytes, in: directory)
         defer { opened.close() }
         let out = try await Self.extract(opened, in: directory)
-        #expect(Self.info(out.appending(path: "old.txt")).st_mtimespec.tv_sec == time)
+        #expect(Self.info(out.appending(path: "old.txt")).modificationTimespec.tv_sec == time)
         // A negative size is still refused.
         let negative = Self.header("f", sizeField: Self.base256(-5, width: 12)) + Self.end
         let refused = try Self.archive(negative, "negative.tar", in: directory)
@@ -252,17 +248,15 @@ import Testing
     }
 
     /// macOS tar's `tar -C dir .` writes `._.` for the root before `./`: merged into the root, not a failure.
-    @Test func theRootsAppleDouble() async throws {
+    @Test(.needs(.extendedAttributes), .systemTools("tar")) func theRootsAppleDouble() async throws {
         let directory = try TemporaryDirectory(prefix: "TarEdgeTests")
         defer { directory.remove() }
         let source = directory.url.appending(path: "root")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try Data("f\n".utf8).write(to: source.appending(path: "f.txt"))
-        let value = Array("r".utf8)
-        // Unsafe: `setxattr` reads through a pointer. Safe: the array's own storage, with its own count.
-        #expect(unsafe setxattr(source.path, "user.rootattr", value, value.count, 0, 0) == 0)
+        #expect(throws: Never.self) { try ExtendedAttributes.set("user.rootattr", to: Array("r".utf8), onItemAt: source.path) }
         let file = directory.url.appending(path: "root.tar")
-        _ = try ExternalTool.run("/usr/bin/tar", ["-c", "-f", file.path, "-C", source.path, "."], in: directory.url)
+        _ = try ExternalTool.run(ExternalTool.systemTool("tar")!, ["-c", "-f", file.path, "-C", source.path, "."], in: directory.url)
         let opened = try StreamArchive(path: FilePath(file.path(percentEncoded: false)))
         defer { opened.close() }
         let out = try await Self.extract(opened, in: directory)
@@ -271,20 +265,18 @@ import Testing
 
     /// `ditto -c` writes a file's `._NAME` after it, so its attributes come by path once the file is read-only (or
     /// locked): they're still set, and the mode and flags are what the archive says.
-    @Test func attributesAfterAReadOnlyFile() async throws {
+    @Test(.needs(.extendedAttributes), .systemTools("ditto")) func attributesAfterAReadOnlyFile() async throws {
         let directory = try TemporaryDirectory(prefix: "TarEdgeTests")
         defer { directory.remove() }
         let source = directory.url.appending(path: "Tree")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let file = source.appending(path: "readonly.txt")
         try Data("ro\n".utf8).write(to: file)
-        let value = Array("kept".utf8)
-        // Unsafe: `setxattr` reads through a pointer. Safe: the array's own storage, with its own count.
-        #expect(unsafe setxattr(file.path, "user.ro", value, value.count, 0, 0) == 0)
+        #expect(throws: Never.self) { try ExtendedAttributes.set("user.ro", to: Array("kept".utf8), onItemAt: file.path) }
         #expect(chmod(file.path, 0o444) == 0)
         for (name, arguments) in [("tree.cpio", ["-c"]), ("tree.cpgz", ["-c", "-z"])] {
             let archive = directory.url.appending(path: name)
-            _ = try ExternalTool.run("/usr/bin/ditto", arguments + ["Tree", archive.path], in: directory.url)
+            _ = try ExternalTool.run(ExternalTool.systemTool("ditto")!, arguments + ["Tree", archive.path], in: directory.url)
             let opened = try StreamArchive(path: FilePath(archive.path(percentEncoded: false)))
             defer { opened.close() }
             let out = try await Self.extract(opened, in: directory)

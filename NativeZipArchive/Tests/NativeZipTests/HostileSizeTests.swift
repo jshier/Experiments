@@ -5,9 +5,7 @@ import Disk
 import DiskTesting
 import Foundation
 import NativeZip
-import System
 import Testing
-import zlib
 
 /// Sizes and offsets the directory claims, which the archive's maker chooses: ones no file can have are rejected where
 /// the directory is parsed (below 2^62, as NativeAEA's root header bounds its sizes), so nothing after the parser sees

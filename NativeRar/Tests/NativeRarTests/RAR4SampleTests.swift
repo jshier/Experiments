@@ -1,7 +1,6 @@
 import Disk
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// Every RAR 1.4 and RAR 1.5–4.x sample: opened and listed against unrar's listing (names, kinds, sizes, attributes,

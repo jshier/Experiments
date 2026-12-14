@@ -3,7 +3,6 @@ import BytesTestSupport
 import Disk
 import Foundation
 import NativeRar
-import System
 
 /// The corpora (`TestData/rar-corpora`, `Tools/test-data fetch rar-corpora`) and where extractions go.
 enum Corpora {

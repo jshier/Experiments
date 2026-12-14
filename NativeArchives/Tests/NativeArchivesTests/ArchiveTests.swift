@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompression
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -7,7 +8,6 @@ import DiskTestSupport
 import Foundation
 import NativeArchives
 import NativeZip
-import System
 import Testing
 
 /// The archive layer over every format: opening with credentials, extracting with one set of options, listing and
@@ -23,15 +23,17 @@ import Testing
         try Data(SampleBytes.random(10_000)).write(to: source.appending(path: "Project/inner/long.txt"))
         let archive = directory.appending(path: name)
         if name.hasSuffix(".zip") {
-            try ExternalTool.run("/usr/bin/zip", ["-q", "-r"] + (password.map { ["-P", $0] } ?? []) + [archive.path, only ?? "Project"], in: source)
+            try ExternalTool.run(
+                #require(ExternalTool.systemTool("zip")), ["-q", "-r"] + (password.map { ["-P", $0] } ?? []) + [archive.path, only ?? "Project"], in: source
+            )
         } else {
-            try ExternalTool.run("/usr/bin/aa", ["archive", "-d", source.path, "-o", archive.path])
+            try ExternalTool.run(#require(ExternalTool.systemTool("aa")), ["archive", "-d", source.path, "-o", archive.path])
         }
         try FileManager.default.removeItem(at: source)
         return FilePath(archive.path(percentEncoded: false))
     }
 
-    @Test(arguments: ["Tree.zip", "Tree.aar"])
+    @Test(.systemTools("zip", "aa"), arguments: ["Tree.zip", "Tree.aar"])
     func extractsListsAndVerifies(name: String) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
         defer { directory.remove() }
@@ -64,7 +66,7 @@ import Testing
 
     /// An encrypted ZIP asks for its password before anything is made, again for a wrong one, and opens with the
     /// right one.
-    @Test func encryptedZipAsksForItsPassword() async throws {
+    @Test(.systemTools("zip")) func encryptedZipAsksForItsPassword() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
         defer { directory.remove() }
         let path = try Self.archive("Secret.zip", in: directory.url, password: "sesame")
@@ -99,7 +101,7 @@ import Testing
     /// or CRC, as damage does. With one encrypted file that's ambiguous: asked again. With two whose check bytes both
     /// pass, the password is right (1 in 65,536 otherwise): damage, reported as such, never "the password is
     /// incorrect" (the review's finding: a damaged archive asked for its right password forever).
-    @Test func damageAndWrongPasswordsAreToldApart() async throws {
+    @Test(.systemTools("zip")) func damageAndWrongPasswordsAreToldApart() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
         defer { directory.remove() }
         // One encrypted file, a password passing its check: asked again.
@@ -124,13 +126,12 @@ import Testing
     }
 
     /// Without the archive's quarantine when asked; with it otherwise.
-    @Test func expansionCopiesTheQuarantineUnlessAsked() async throws {
+    @Test(.systemTools("zip"), .needs(.extendedAttributes)) func expansionCopiesTheQuarantineUnlessAsked() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let path = try Self.archive("Tree.zip", in: directory.url)
         let quarantine = Array("0081;673e3000;Safari;11111111-2222-3333-4444-555555555555".utf8)
-        // Unsafe: `setxattr` reads through a pointer. Safe: the array's own storage, with its own count.
-        #expect(unsafe setxattr(path.string, "com.apple.quarantine", quarantine, quarantine.count, 0, 0) == 0)
+        try ExtendedAttributes.set("com.apple.quarantine", to: quarantine, onItemAt: path.string)
         let with = try await ArchiveExpansion.expand(path)
         let without = try await ArchiveExpansion.expand(path, copiesQuarantine: false)
         func attribute(_ item: FilePath) throws -> [UInt8]? {
@@ -141,7 +142,7 @@ import Testing
     }
 
     /// Cancelling an expansion ends it as a cancellation, and leaves nothing beside the archive once the removal ends.
-    @Test func cancellingAnExpansionLeavesNothing() async throws {
+    @Test(.systemTools("zip")) func cancellingAnExpansionLeavesNothing() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let source = directory.url.appending(path: "source/Many")
@@ -150,7 +151,7 @@ import Testing
             try Data(repeating: 0x61, count: 1_000).write(to: source.appending(path: "file-\(index).txt"))
         }
         let path = FilePath(directory.path("Many.zip").path(percentEncoded: false))
-        try ExternalTool.run("/usr/bin/zip", ["-q", "-r", "-1", path.string, "Many"], in: directory.url.appending(path: "source"))
+        try ExternalTool.run(#require(ExternalTool.systemTool("zip")), ["-q", "-r", "-1", path.string, "Many"], in: directory.url.appending(path: "source"))
         try FileManager.default.removeItem(at: directory.url.appending(path: "source"))
         let progress = ExtractionProgress()
         let expansion = Task { try await ArchiveExpansion.expand(path, progress: progress) }
@@ -166,7 +167,7 @@ import Testing
 
     /// Archive Utility's expansion: one top-level item moved out beside the archive, then `NAME 2`; the progress ends
     /// `done`; nothing else left beside the archive.
-    @Test(arguments: ["Tree.zip", "Tree.aar"])
+    @Test(.systemTools("zip", "aa"), arguments: ["Tree.zip", "Tree.aar"])
     func expandsBesideTheArchive(name: String) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
@@ -182,7 +183,7 @@ import Testing
     }
 
     /// A damaged archive fails, and nothing visible is left beside it (what was staged is set aside, then removed).
-    @Test func aFailedExpansionLeavesNothing() async throws {
+    @Test(.systemTools("zip")) func aFailedExpansionLeavesNothing() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let path = try Self.archive("Tree.zip", in: directory.url)
@@ -198,7 +199,7 @@ import Testing
 
     /// An archive in a folder the user can't write in says so about the folder (not the staging directory's name),
     /// with nothing made.
-    @Test func aFolderThatCantBeWrittenSaysSo() async throws {
+    @Test(.systemTools("zip")) func aFolderThatCantBeWrittenSaysSo() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let folder = directory.url.appending(path: "Shared")
@@ -243,7 +244,7 @@ import Testing
 
     /// A compressed tar or cpio is the archive it holds (found from its first decoded bytes, whatever its name):
     /// expanded as its tree, not as one `.tar` file.
-    @Test(arguments: [
+    @Test(.systemTools("ditto", "tar"), arguments: [
         ("Tree.tgz", ["-c", "-z", "-f"]), ("Tree.tar.xz", ["-c", "-J", "-f"]), ("Tree.cpgz", []),
         ("Tree.tar.lz", ["-c", "--lzip", "-f"]), ("Tree.tlz", ["-c", "--lzip", "-f"]),
         // A plain tar, compressed here: `tar` writes no Brotli.
@@ -259,9 +260,9 @@ import Testing
         let path = FilePath(directory.path(name).path(percentEncoded: false))
         if tarArguments.isEmpty {
             // `ditto`'s cpgz holds the folder's contents: `-c --keepParent` keeps `Project`.
-            try ExternalTool.run("/usr/bin/ditto", ["-c", "-z", "--keepParent", source.appending(path: "Project").path, path.string])
+            try ExternalTool.run(#require(ExternalTool.systemTool("ditto")), ["-c", "-z", "--keepParent", source.appending(path: "Project").path, path.string])
         } else {
-            try ExternalTool.run("/usr/bin/tar", tarArguments + [path.string, "Project"], in: source)
+            try ExternalTool.run(#require(ExternalTool.systemTool("tar")), tarArguments + [path.string, "Project"], in: source)
             if name.hasSuffix(".br") {
                 var compressor = try Compressor(for: .brotli())
                 let tar = try [UInt8](Data(contentsOf: URL(filePath: path.string)))
@@ -280,7 +281,7 @@ import Testing
 
     /// A plain XAR archive (bsdtar's) through the archive layer: listed, verified, expanded as its tree; the same
     /// archive named `.pkg` is an installer package, recognized and not read.
-    @Test func xar() async throws {
+    @Test(.systemTools("bsdtar")) func xar() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let source = directory.url.appending(path: "source")
@@ -288,7 +289,7 @@ import Testing
         try Data("hello\n".utf8).write(to: source.appending(path: "Project/hello.txt"))
         try Data(SampleBytes.random(10_000)).write(to: source.appending(path: "Project/inner/long.bin"))
         let path = FilePath(directory.path("Tree.xar").path(percentEncoded: false))
-        try ExternalTool.run("/usr/bin/bsdtar", ["-c", "--format", "xar", "-f", path.string, "Project"], in: source)
+        try ExternalTool.run(#require(ExternalTool.systemTool("bsdtar")), ["-c", "--format", "xar", "-f", path.string, "Project"], in: source)
         try FileManager.default.removeItem(at: source)
         let archive = try Archive.open(path)
         #expect(archive.format == .xar)
@@ -341,13 +342,13 @@ import Testing
     }
 
     /// A tar whose first member's name spells another format's magic is a tar, by its header's checksum.
-    @Test func tarsNamedLikeAMagicAreTars() throws {
+    @Test(.systemTools("tar")) func tarsNamedLikeAMagicAreTars() throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         for name in ["bvx2-notes.txt", "BZh91AY&SY", "PK\u{3}\u{4}-notes.txt", "7z-like"] {
             try Data("x\n".utf8).write(to: directory.path(name))
             let tar = directory.path("first.tar")
-            _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "ustar", "-f", tar.path, name], in: directory.url)
+            _ = try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-c", "--format", "ustar", "-f", tar.path, name], in: directory.url)
             #expect(try ArchiveFormat(detecting: FilePath(tar.path(percentEncoded: false))) == .tar, "\(name)")
         }
     }

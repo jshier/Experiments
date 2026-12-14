@@ -1,9 +1,12 @@
 internal import Bytes
 internal import BytesAsync
-internal import Darwin
 public import Disk
 internal import Foundation
-public import System
+#if canImport(Darwin)
+internal import Darwin
+#elseif canImport(Glibc)
+internal import Glibc
+#endif
 
 /// Something that happened while planning an extraction, for progress reporting: events arrive in archive order, as
 /// each entry is planned, before its file is written.
@@ -729,25 +732,18 @@ enum StreamWorkers {
     }
 }
 
-extension RarArchive {
+package extension RarArchive {
     /// The bytes the process's malloc zones gained while this archive's extraction layout was made (its stream tables,
     /// chunk pool, and decoder budget), measured with the layout alive: the fewest of `tries` (other threads'
     /// allocations only add). For tests: what an extraction holds for its streams, whatever their files claim.
-    package func layoutAllocation(options: RarExtractionOptions, tries: Int = 3) -> Int {
+    func layoutAllocation(options: RarExtractionOptions, tries: Int = 3) -> Int {
         var fewest = Int.max
         for _ in 0..<max(1, tries) {
-            let before = Self.allocatedBytes()
+            let before = HeapUsage.bytesInUse
             let layout = ExtractionLayout(storage, options: options)
-            fewest = min(fewest, Self.allocatedBytes() - before)
+            fewest = min(fewest, HeapUsage.bytesInUse - before)
             withExtendedLifetime(layout) {}
         }
         return fewest
-    }
-
-    private static func allocatedBytes() -> Int {
-        var statistics = malloc_statistics_t()
-        // Unsafe: fills a local struct. Safe: `statistics` is valid for the call, which only writes it.
-        unsafe malloc_zone_statistics(nil, &statistics)
-        return statistics.size_in_use
     }
 }

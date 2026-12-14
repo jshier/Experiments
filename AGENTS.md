@@ -36,6 +36,7 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md`, `COMPARISON.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
 | `SwiftWASMFetch` | The web Fetch API from Swift compiled to WebAssembly (JavaScriptKit); open-source toolchain `swift-6.4.3` plus its wasm Swift SDK (Xcode's can't target wasm); `./run` packages it and drives it under Node against the local Firewalk server | `README.md` |
+| `ListLaziness` | Xcode project (macOS and iOS app): what SwiftUI's `List` reads from its collection versus which row bodies it evaluates, per step; `LazyRows`, lazy row handles over any collection; `./run.sh [--ios] [--lazy indices\|ids] [MODE…]`, `--checks` | `RESULTS.md` |
 | `NativeISO8601`, `*Benchmark` | Smaller benchmarks | READMEs |
 
 Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark); baselines in each
@@ -190,6 +191,7 @@ One line each; the reference is `Tools/README.md`.
 | `socket-ceiling` | The kernel's local-socket throughput: the ceiling for networking benchmarks |
 | `cpu-probe`, `probe` | What a core can do (clock, instruction latency/throughput, memory); `probe all`/`compare` across Macs (`Tools/probes/README.md`) |
 | `toolchain` | Non-Xcode toolchains: list, install, register, run with one |
+| `linux image\|swift\|shell\|cross\|exec\|sdk\|list\|prune` | Swift on Linux arm64 in Apple's `container`, swift.org's image for the compiler in use on the newest Ubuntu: `swift PKG build\|test\|run` in the full image, `cross` with the matching static Linux SDK on the Mac, `exec` a Linux program in the slim image; `list`/`prune` what Linux work leaves (images, builds, SDKs, containers) |
 | `test-data`, `corpus` | `TestData/` sets (downloaded and pinned, or generated); the compression corpus in `~/Scratch/corpus.noindex` |
 
 ## Toolchains
@@ -417,3 +419,7 @@ timing); `Tools/sil-trace` finds the pass, `-Xllvm -sil-disable-pass` confirms i
   time.
 - Kill background processes you started (`xctrace`, drivers, servers); close Binary Ninja tabs and browser tabs you
   opened.
+- Linux work: `Tools/linux list` shows what it left (swift.org images, leftover containers, `.build-linux`
+  directories, static Linux SDKs, the cache volume) as current or stale; `Tools/linux prune` removes the stale ones
+  (`--dry-run` first; `--all` is a full reset, the user's call). Stop containers you started (`container stop ID`);
+  `Tools/doctor` notes stale items and running containers.

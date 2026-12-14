@@ -1,5 +1,4 @@
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport

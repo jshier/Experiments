@@ -4,7 +4,6 @@ import BytesCompressionAsync
 import Disk
 import Foundation
 import Synchronization
-import System
 
 public extension AEAArchive {
     /// Decrypts (and decompresses) the archive's contents to a file, as `aea decrypt` does: the raw stream, whatever

@@ -3,24 +3,12 @@ import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
 import CLZMA
-import Compression
-import Darwin
 import Testing
 
 // `Decompressor`: every format through one decoder, reset between them (the codecs' own tests cover their streams'
 // edges). Whole buffers with and without a stated size, streams in pieces, DEFLATE after history, the errors of the
-// wrong mode, raw LZMA and xz taking turns with one window, and memory given back.
-
-/// The process's physical footprint in bytes (what Activity Monitor's Memory column shows).
-func physicalFootprint() -> Int {
-    var info = rusage_info_v4()
-    let result = withUnsafeMutablePointer(to: &info) { pointer in
-        // Unsafe: `proc_pid_rusage` writes a `rusage_info_v4` into `info`, which is one.
-        unsafe pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { unsafe proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
-    }
-    precondition(result == 0, "proc_pid_rusage")
-    return Int(info.ri_phys_footprint)
-}
+// wrong mode, raw LZMA and xz taking turns with one window, and memory given back. Apple's formats (LZFSE, LZVN,
+// LZ4, LZBITMAP, LZRAVEN) are encoded by Compression, so they're in ``DecompressorTests/encodings`` only where it is.
 
 @Suite struct DecompressorTests {
     /// 200 KB of text: every encoder here takes it, and LZMA's and xz's windows matter at this size.
@@ -31,6 +19,17 @@ func physicalFootprint() -> Int {
     /// Every format's encoding of ``data`` (Deflate64's of its own data, which only Deflate64 can code).
     static let encodings: [(format: DecompressionFormat, stream: [UInt8], data: [UInt8])] = {
         let lzma = lzma1Compress(data, options: lzmaOptions(preset: 6, dictionary: 1 << 20), marker: true)
+        var apple: [(format: DecompressionFormat, stream: [UInt8], data: [UInt8])] = []
+        if AppleCompression.isAvailable {
+            apple = [
+                (.lzfse, AppleCompression.encode(data, .lzfse), data),
+                (.lzvn, AppleCompression.encode(data, .lzvnRaw), data),
+                (.lz4(framed: false), AppleCompression.encode(data, .lz4Raw), data),
+                (.lz4(framed: true), AppleCompression.encode(data, .lz4), data),
+                (.lzbitmap, lzbitmapCompress(data), data),
+                (.lzraven, lzravenCompress(data), data),
+            ]
+        }
         return [
             (.deflate(.raw), encodeAll(data, format: .raw, level: 6), data),
             (.deflate(.zlib), encodeAll(data, format: .zlib, level: 6), data),
@@ -47,12 +46,7 @@ func physicalFootprint() -> Int {
             (.lzip, Lzip.member(data), data),
             (.lzma2(dictionarySize: 1 << 23), lzmaRawCompress(data, filter: LZMAFilterID.lzma2, options: lzmaOptions(preset: 6)), data),
             (.lzma2(dictionarySize: 1 << 23, sizeHint: data.count), lzmaRawCompress(data, filter: LZMAFilterID.lzma2, options: lzmaOptions(preset: 6)), data),
-            (.lzfse, AppleCompression.encode(data, COMPRESSION_LZFSE), data),
-            (.lzvn, AppleCompression.encode(data, AppleCompression.lzvnRaw), data),
-            (.lz4(framed: false), AppleCompression.encode(data, COMPRESSION_LZ4_RAW), data),
-            (.lz4(framed: true), AppleCompression.encode(data, COMPRESSION_LZ4), data),
-            (.lzbitmap, lzbitmapCompress(data), data),
-            (.lzraven, lzravenCompress(data), data),
+        ] + apple + [
             (.stuffIt(.method13), StuffIt13DecoderTests.sample.stream, StuffIt13DecoderTests.sample.data),
             (.stuffIt(.method13, decodedSize: StuffIt13DecoderTests.sample.data.count), StuffIt13DecoderTests.sample.stream, StuffIt13DecoderTests.sample.data),
         ] + ppmd7z
@@ -320,10 +314,11 @@ func physicalFootprint() -> Int {
                 }
             }
         }
-        // A raw LZ4 block without its size; negative sizes and hints.
-        let lz4 = Self.encodings.first { $0.format == .lz4(framed: false) }!
-        #expect(Self.decodeAll(lz4.stream, format: lz4.format, decodedSize: nil, capacity: lz4.data.count, with: &decompressor).map(\.consumed) == .failure(.invalidValue))
-        #expect(Self.decodeAll(lz4.stream, format: lz4.format, decodedSize: -1, capacity: 16, with: &decompressor).map(\.consumed) == .failure(.invalidValue))
+        // A raw LZ4 block without its size (Compression's: where it is); negative sizes and hints.
+        if let lz4 = Self.encodings.first(where: { $0.format == .lz4(framed: false) }) {
+            #expect(Self.decodeAll(lz4.stream, format: lz4.format, decodedSize: nil, capacity: lz4.data.count, with: &decompressor).map(\.consumed) == .failure(.invalidValue))
+            #expect(Self.decodeAll(lz4.stream, format: lz4.format, decodedSize: -1, capacity: 16, with: &decompressor).map(\.consumed) == .failure(.invalidValue))
+        }
         #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .xz(sizeHint: -1)) }
         #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .lzma(Self.lzmaProperties, uncompressedSize: -1, endsWithMarker: true)) }
         #expect(throws: BytesError.invalidValue) { try decompressor.reset(for: .lzma2(dictionarySize: -1)) }
@@ -512,15 +507,15 @@ func physicalFootprint() -> Int {
             let (frame, decodedCount) = DecompressorTests.largeWindowFrame()
             var decompressor = Decompressor()
             try! DecompressorTests.streamLargeWindowFrame(frame, decodedCount: decodedCount, with: &decompressor)
-            let held = physicalFootprint()
+            let held = ProcessMemory.physicalFootprint
             decompressor.releaseMemory()
-            let released = physicalFootprint()
+            let released = ProcessMemory.physicalFootprint
             precondition(held - released >= 24 << 20, "releaseMemory gave back \(held - released) bytes")
             // Again after the release, then dropped.
             try! DecompressorTests.streamLargeWindowFrame(frame, decodedCount: decodedCount, with: &decompressor)
-            let heldAgain = physicalFootprint()
+            let heldAgain = ProcessMemory.physicalFootprint
             _ = consume decompressor
-            let dropped = physicalFootprint()
+            let dropped = ProcessMemory.physicalFootprint
             precondition(heldAgain - dropped >= 24 << 20, "dropping the decompressor gave back \(heldAgain - dropped) bytes")
 
             // xz with a 16 MiB dictionary over 12 MiB of zeros: the block headers state the size, so the window is
@@ -533,9 +528,9 @@ func physicalFootprint() -> Int {
                 try decoder.decompress(input, into: &output)
             }.get()
             precondition(streamed.output == zeros, "the xz stream's bytes")
-            let heldXZ = physicalFootprint()
+            let heldXZ = ProcessMemory.physicalFootprint
             decoder.releaseMemory()
-            let releasedXZ = physicalFootprint()
+            let releasedXZ = ProcessMemory.physicalFootprint
             precondition(heldXZ - releasedXZ >= 8 << 20, "releaseMemory gave back \(heldXZ - releasedXZ) bytes of xz's window")
         }
     }

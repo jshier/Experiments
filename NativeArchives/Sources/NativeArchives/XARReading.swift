@@ -1,6 +1,5 @@
 import Disk
 import NativeAEA
-import System
 
 /// A plain XAR archive (`xar`'s, bsdtar's) behind ``ArchiveReading``: NativeAEA's `XARArchive`. A `.pkg` or `.mpkg`
 /// (a XAR archive of an installer's payloads, scripts, and signature) is recognized and not read.

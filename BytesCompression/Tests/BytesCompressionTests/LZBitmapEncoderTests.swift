@@ -1,24 +1,14 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
-import Compression
 import Foundation
 import Testing
 
 /// Compression's LZBITMAP encoding of `data` into a destination of `capacity` bytes, or nil where it fails.
 func appleLZBitmapEncode(_ data: [UInt8], capacity: Int) -> [UInt8]? {
-    var output = [UInt8](repeating: 0, count: max(capacity, 1))
-    let count = data.withUnsafeBytes { input in
-        output.withUnsafeMutableBytes { output in
-            compression_encode_buffer(
-                output.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity,
-                (input.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!).assumingMemoryBound(to: UInt8.self), input.count,
-                nil, COMPRESSION_LZBITMAP
-            )
-        }
-    }
-    return count == 0 ? nil : Array(output[..<count])
+    AppleCompression.encode(data, .lzbitmap, capacity: capacity)
 }
 
 /// Bytes' encoding of `data` between exactly sized buffers of `capacity` bytes.
@@ -29,7 +19,7 @@ func lzbitmapEncode(_ data: [UInt8], capacity: Int, encoder: inout LZBitmapEncod
     return result.map { output }
 }
 
-@Suite("LZBITMAP encoder")
+@Suite("LZBITMAP encoder", .appleReference("Compression"))
 struct LZBitmapEncoderTests {
     static let sizes = [0, 1, 7, 8, 9, 63, 64, 100, 144, 145, 146, 159, 160, 161, 272, 273, 1000, 4095, 4096, 4097,
                         32767, 32768, 32769, 32775, 32912, 32913, 40000, 65535, 65536, 65537, 98_304, 100_003]
@@ -182,7 +172,7 @@ struct LZBitmapEncoderTests {
 }
 
 /// The full capacity sweep, 6 MB through one encoder, and the corpus (if present).
-@Suite(.bulk) struct LZBitmapEncoderBulkTests {
+@Suite(.bulk, .appleReference("Compression")) struct LZBitmapEncoderBulkTests {
     @Test func capacities() { LZBitmapEncoderTests.checkCapacities(sweepStep: 211) }
 
     @Test("Several megabytes, reusing the encoder")

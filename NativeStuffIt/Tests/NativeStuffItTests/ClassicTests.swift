@@ -4,7 +4,6 @@ import BytesTestSupport
 import Disk
 import Foundation
 import NativeStuffIt
-import System
 import Testing
 
 /// Classic StuffIt archives built byte by byte: entry headers with their CRCs, folders, stored forks.

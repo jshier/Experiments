@@ -1,10 +1,13 @@
 import Bytes
+import BytesTesting
 import Foundation
 import Testing
 
 /// Code page 437 against CoreFoundation's `kCFStringEncodingDOSLatinUS`, every byte, through each entry point.
 @Suite struct CodePage437Tests {
-    @Test func everyByteMatchesCoreFoundation() throws {
+    @Test(.appleReference("CoreFoundation's DOS Latin US"))
+    func everyByteMatchesCoreFoundation() throws {
+        #if canImport(Darwin)
         let encoding = String.Encoding(
             rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosLatinUS.rawValue))
         )
@@ -18,6 +21,7 @@ import Testing
             CodePage437.appendUTF8(of: bytes.span, to: &utf8)
             #expect(utf8 == [0x41] + Array(expected.utf8), "byte \(value)")
         }
+        #endif
     }
 
     @Test func mixedText() {

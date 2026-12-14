@@ -1,7 +1,6 @@
 internal import Bytes
 internal import BytesAsync
 internal import Disk
-internal import System
 
 /// Decodes every folder and checks each entry's CRC, writing nothing (`7zz t`): folders in parallel, each by one worker
 /// with its own coder objects and a 1 MiB buffer.

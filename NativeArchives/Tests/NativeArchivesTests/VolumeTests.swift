@@ -1,12 +1,10 @@
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeArchives
-import System
 import Testing
 
 // Full and read-only volumes through the archive layer, every format (Writeups/Leftovers-Plan-2026-11-27.md, Tests: "A
@@ -22,9 +20,25 @@ enum VolumeFixtures {
 
         var testDescription: String { rawValue }
 
-        /// The formats this machine can write: 7z only with `7zz`. (No `.xip`: its writer is NativeAEA's test target's
-        /// `makeXIP`, which another package's tests can't use.)
-        static var available: [Format] { CollisionFormat.sevenZipTool == nil ? allCases.filter { $0 != .sevenZip } : allCases }
+        /// The formats this machine can write: those whose ``writer`` it has (7z only with `7zz`, `.aar` and `.aea`
+        /// only with Apple's `aa`). (No `.xip`: its writer is NativeAEA's test target's `makeXIP`, which another
+        /// package's tests can't use.)
+        static var available: [Format] { allCases.filter { $0.writer != nil } }
+
+        /// The tool that writes the format: the system's own (`/usr/bin`), 7-Zip's `7zz` wherever it's installed;
+        /// `nil` where there's none. The tar formats take bsdtar's options (macOS's `tar` is a link to `bsdtar`;
+        /// GNU tar's are different).
+        var writer: String? {
+            switch self {
+            case .zip: ExternalTool.systemTool("zip")
+            case .aar: ExternalTool.systemTool("aa")
+            case .aea: ExternalTool.systemTool("aa") == nil ? nil : ExternalTool.systemTool("aea")
+            case .tar, .tarGz, .cpio: ExternalTool.systemTool("bsdtar")
+            case .sevenZip: CollisionFormat.sevenZipTool
+            case .gz: ExternalTool.systemTool("gzip")
+            case .uu: ExternalTool.systemTool("uuencode")
+            }
+        }
 
         /// One file rather than a folder.
         var isSingleFile: Bool { self == .gz || self == .uu }
@@ -84,27 +98,30 @@ enum VolumeFixtures {
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let archive = directory.appending(path: format.fileName).path(percentEncoded: false)
+        let writer = try #require(format.writer, "no writer of \(format.rawValue) here")
         switch format {
         case .zip:
-            try ExternalTool.run("/usr/bin/zip", ["-q", "-r", "-X", archive, "Fill"], in: tree)
+            try ExternalTool.run(writer, ["-q", "-r", "-X", archive, "Fill"], in: tree)
         case .aar:
-            try ExternalTool.run("/usr/bin/aa", ["archive", "-d", tree.path(percentEncoded: false), "-o", archive, "-exclude-field", "xat"])
+            try ExternalTool.run(writer, ["archive", "-d", tree.path(percentEncoded: false), "-o", archive, "-exclude-field", "xat"])
         case .aea:
             let plain = archive + ".aar"
-            try ExternalTool.run("/usr/bin/aa", ["archive", "-d", tree.path(percentEncoded: false), "-o", plain, "-exclude-field", "xat"])
-            try ExternalTool.run("/usr/bin/aea", ["encrypt", "-profile", "1", "-key-value", "hex:\(key)", "-i", plain, "-o", archive])
+            try ExternalTool.run(#require(ExternalTool.systemTool("aa")), [
+                "archive", "-d", tree.path(percentEncoded: false), "-o", plain, "-exclude-field", "xat",
+            ])
+            try ExternalTool.run(writer, ["encrypt", "-profile", "1", "-key-value", "hex:\(key)", "-i", plain, "-o", archive])
             try FileManager.default.removeItem(atPath: plain)
         case .tar, .tarGz, .cpio:
             var arguments = ["-c", "--no-mac-metadata", "-f", archive]
             arguments += format == .cpio ? ["--format", "odc"] : ["--format", "ustar"]
             if format == .tarGz { arguments.append("-z") }
-            try ExternalTool.run("/usr/bin/tar", arguments + ["Fill"], in: tree)
+            try ExternalTool.run(writer, arguments + ["Fill"], in: tree)
         case .sevenZip:
-            try ExternalTool.run(#require(CollisionFormat.sevenZipTool), ["a", "-bd", archive, "Fill"], in: tree)
+            try ExternalTool.run(writer, ["a", "-bd", archive, "Fill"], in: tree)
         case .gz:
-            try Data(ExternalTool.output("/usr/bin/gzip", ["-c", "-n", "fill.bin"], in: source)).write(to: URL(filePath: archive))
+            try Data(ExternalTool.output(writer, ["-c", "-n", "fill.bin"], in: source)).write(to: URL(filePath: archive))
         case .uu:
-            try ExternalTool.run("/usr/bin/uuencode", ["-o", archive, "fill.bin", "fill.bin"], in: source)
+            try ExternalTool.run(writer, ["-o", archive, "fill.bin", "fill.bin"], in: source)
         }
         return FilePath(archive)
     }
@@ -113,18 +130,13 @@ enum VolumeFixtures {
         format == .aea ? ArchiveCredentials(values: [.key: key]) : ArchiveCredentials()
     }
 
-    /// Paths of this process's open descriptors under any of `prefixes` (`/dev/fd`, `F_GETPATH`): other tests' files
-    /// don't count, so tests running alongside don't change it.
+    /// Paths of this process's open descriptors under any of `prefixes` (`/dev/fd`, DiskTestSupport's
+    /// `path(ofDescriptor:)`): other tests' files don't count, so tests running alongside don't change it.
     static func openDescriptors(under prefixes: [String]) -> [String] {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd") else { return [] }
         var paths: [String] = []
         for name in names {
-            guard let descriptor = Int32(name) else { continue }
-            var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
-            // Unsafe: `F_GETPATH` writes a C string of at most `MAXPATHLEN` bytes, the buffer's size.
-            let result = buffer.withUnsafeMutableBytes { unsafe fcntl(descriptor, F_GETPATH, $0.baseAddress!) }
-            guard result != -1 else { continue }
-            let path = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+            guard let descriptor = Int32(name), let path = path(ofDescriptor: descriptor) else { continue }
             if prefixes.contains(where: { path.hasPrefix($0) }) { paths.append(path) }
         }
         return paths
@@ -294,7 +306,7 @@ enum FullVolume {
 
 /// One format on a 16 MB APFS image (about 2 s to make): the full-volume path in the fast set.
 @Suite(.diskLifetimes, .timeLimit(.minutes(2))) struct FullVolumeTests {
-    @Test func aFullVolumeSaysSoAndLeavesNothing() async throws {
+    @Test(.needs(.diskImages)) func aFullVolumeSaysSoAndLeavesNothing() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let volume = try TestVolume(.apfs, in: directory.url, size: "16m")
@@ -306,7 +318,7 @@ enum FullVolume {
 /// Every format on a 16 MB APFS image and 8 MB and 256 KB exFAT ones (exFAT answers `EINVAL` when full as often as
 /// `ENOSPC`).
 @Suite(.bulk, .diskLifetimes, .timeLimit(.minutes(10))) struct FullVolumeBulkTests {
-    @Test(arguments: [(TestVolume.FileSystem.apfs, "16m"), (.exFAT, "8m"), (.exFAT, "256k")])
+    @Test(.needs(.diskImages), arguments: [(TestVolume.FileSystem.apfs, "16m"), (.exFAT, "8m"), (.exFAT, "256k")])
     func everyFormatOnAFullVolume(_ fileSystem: TestVolume.FileSystem, _ size: String) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
@@ -321,7 +333,7 @@ enum FullVolume {
 @Suite(.bulk, .diskLifetimes, .timeLimit(.minutes(5))) struct ReadOnlyBulkTests {
     private static let contents = VolumeFixtures.Contents(files: 2, size: 4_096)
 
-    @Test func aReadOnlyVolume() async throws {
+    @Test(.needs(.diskImages), .systemTools("hdiutil")) func aReadOnlyVolume() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let volume = try TestVolume(.apfs, in: directory.url, size: "32m")
@@ -333,7 +345,7 @@ enum FullVolume {
         // Attached again, read-only (TestVolume's image: `NAME.dmg` beside its mount point).
         volume.remove()
         let image = directory.url.appending(path: "APFS.dmg").path(percentEncoded: false)
-        try ExternalTool.run("/usr/bin/hdiutil", ["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", volume.url.path(percentEncoded: false), image])
+        try ExternalTool.run(#require(ExternalTool.systemTool("hdiutil")), ["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", volume.url.path(percentEncoded: false), image])
         let rootBefore = try VolumeFixtures.names(in: volume.url)
         let boxBefore = try VolumeFixtures.names(in: box)
         for format in VolumeFixtures.Format.available {

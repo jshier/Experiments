@@ -3,7 +3,6 @@ import ArgumentParser
 import Disk
 import Foundation
 import NativeZip
-import System
 
 @main
 struct NUnzip: AsyncParsableCommand {
@@ -277,11 +276,8 @@ struct NUnzip: AsyncParsableCommand {
     /// - Returns: The entries that match an include pattern (if any) and no exclude pattern; `nil` if
     ///   patterns were given and none remain.
     private func select(from entries: [ZipEntry]) -> [ZipEntry]? {
-        let flags = ignoreCase ? FNM_CASEFOLD : 0
         func matches(_ pattern: String, _ path: String) -> Bool {
-            // libc's fnmatch(3). Without FNM_PATHNAME, `*` also matches `/`, as in Info-ZIP unzip. Unsafe: C
-            // strings, bridged for the call only.
-            unsafe fnmatch(pattern, path, flags) == 0
+            NamePattern.matches(pattern, path, ignoringCase: ignoreCase)
         }
 
         var unmatched = Set(patterns)
@@ -636,21 +632,19 @@ struct NUnzip: AsyncParsableCommand {
         if code != 0 { throw ExitCode(code) }
     }
 
-    /// Writes all of `bytes` to standard output (`write(2)` until they're written, again after an interruption).
+    /// Writes all of `bytes` to standard output (`write(2)` until they're written, again after an interruption:
+    /// `FileDescriptor.writeAll`).
     private static func writeToStandardOutput(_ bytes: RawSpan) throws(Errno) {
-        // Unsafe: `write` takes a pointer. Safe: within `buffer`, which is valid for the closure.
-        try bytes.withUnsafeBytes { buffer throws(Errno) in
-            var offset = 0
-            while offset < buffer.count {
-                let written = unsafe Darwin.write(STDOUT_FILENO, buffer.baseAddress! + offset, buffer.count - offset)
-                if written < 0 {
-                    let error = Errno(rawValue: errno)
-                    if error == .interrupted { continue }
-                    throw error
-                }
-                offset += written
+        // Unsafe: `writeAll` reads the buffer. Safe: `buffer` is valid for the closure, and the call doesn't keep it.
+        let failure: Errno? = bytes.withUnsafeBytes { buffer in
+            do {
+                _ = try unsafe FileDescriptor.standardOutput.writeAll(buffer)
+                return nil
+            } catch {
+                return (error as? Errno) ?? .ioError
             }
         }
+        if let failure { throw failure }
     }
 
     // MARK: Timestamp

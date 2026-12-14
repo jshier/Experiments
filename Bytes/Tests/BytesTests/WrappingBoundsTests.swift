@@ -1,6 +1,10 @@
 import Bytes
-import Darwin
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Bounds checks whose sums could wrap: a count, offset, or length near `Int.max` must fail the check, never pass it
 /// with a wrapped sum (review 2026-12-05).

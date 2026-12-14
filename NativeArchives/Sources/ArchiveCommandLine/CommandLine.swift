@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 package import Disk
 import Dispatch
 import Foundation
@@ -58,6 +62,9 @@ package enum Console {
     /// interrupt handling is set aside meanwhile. A progress line is erased and not drawn until the answer.
     package static func readPassword(_ prompt: String) -> String? {
         ProgressLine.suspended { Interrupts.withDefaultHandling {
+            #if !canImport(Darwin)
+            return readTerminalPassword(prompt)
+            #else
             var buffer = [CChar](repeating: 0, count: 1024)
             // Unsafe: readpassphrase(3) writes a NUL-terminated string into the buffer, within its count.
             let result = buffer.withUnsafeMutableBufferPointer { buffer in
@@ -66,8 +73,64 @@ package enum Console {
             guard unsafe result != nil else { return nil }
             // Unsafe: the buffer as a C string. Safe: `readpassphrase` NUL-terminated it within the buffer.
             return buffer.withUnsafeBufferPointer { unsafe String(cString: $0.baseAddress!) }
+            #endif
         } }
     }
+
+    #if !canImport(Darwin)
+    /// Linux's `readpassphrase(prompt, …, RPP_REQUIRE_TTY)` (glibc has none): the prompt to `/dev/tty` and a line read
+    /// from it with echo off, a byte at a time (not canonical, no signals from the terminal), so Ctrl-C restores the
+    /// terminal first and then ends the process as `SIGINT` does. Backspace and Ctrl-U edit; Ctrl-D on an empty line,
+    /// or no terminal, is `nil`. At most 1,023 bytes are kept, as `readpassphrase` into a 1,024-byte buffer.
+    private static func readTerminalPassword(_ prompt: String) -> String? {
+        // Unsafe: the path's C string to `open`. Safe: a literal's, valid for the call.
+        let terminal = unsafe open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY)
+        guard terminal >= 0 else { return nil }
+        defer { close(terminal) }
+        var saved = termios()
+        // Unsafe: `tcgetattr` fills a local. Safe: `saved` is valid for the call.
+        guard unsafe tcgetattr(terminal, &saved) == 0 else { return nil }
+        var raw = saved
+        raw.c_lflag &= ~tcflag_t(ECHO | ECHONL | ICANON | ISIG | IEXTEN)
+        // Unsafe: the control characters' tuple as bytes. Safe: `VMIN` and `VTIME` index within it (`NCCS`).
+        withUnsafeMutableBytes(of: &raw.c_cc) { characters in
+            unsafe characters[Int(VMIN)] = 1
+            unsafe characters[Int(VTIME)] = 0
+        }
+        // Unsafe (the `tcsetattr` calls): read a local. Safe: valid for each call.
+        guard unsafe tcsetattr(terminal, TCSAFLUSH, &raw) == 0 else { return nil }
+        let restore = { _ = unsafe tcsetattr(terminal, TCSAFLUSH, &saved) }
+        func say(_ text: String) {
+            var bytes = Array(text.utf8)
+            // Unsafe: the bytes to `write`. Safe: the array's own, valid for the call.
+            _ = bytes.withUnsafeMutableBytes { unsafe write(terminal, $0.baseAddress, $0.count) }
+        }
+        say(prompt)
+        var line: [UInt8] = []
+        var byte: UInt8 = 0
+        // Unsafe: `read` one byte into a local. Safe: valid for the call.
+        reading: while unsafe read(terminal, &byte, 1) == 1 {
+            switch byte {
+            case 0x0A, 0x0D: break reading
+            case 0x03: // Ctrl-C: the terminal back, then the signal's default (the process ends, status 130).
+                restore()
+                say("\n")
+                signal(SIGINT, SIG_DFL)
+                raise(SIGINT)
+            case 0x04 where line.isEmpty: // Ctrl-D: no answer.
+                restore()
+                say("\n")
+                return nil
+            case 0x08, 0x7F: if !line.isEmpty { line.removeLast() }
+            case 0x15: line.removeAll() // Ctrl-U
+            default: if line.count < 1_023 { line.append(byte) }
+            }
+        }
+        restore()
+        say("\n")
+        return String(decoding: line, as: UTF8.self)
+    }
+    #endif
 
     /// Reads a line of input (a prompt's answer), Ctrl-C ending the process as at a password prompt; a progress line
     /// waits as for a password.

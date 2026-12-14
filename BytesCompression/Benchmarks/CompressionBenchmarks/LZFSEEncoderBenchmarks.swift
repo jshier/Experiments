@@ -1,8 +1,8 @@
 import Benchmark
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 import Foundation
 
 // LZFSE and LZVN encoding: Bytes' `LZFSEEncoder` and `LZVNEncoder` against Apple's Compression (`COMPRESSION_LZFSE`,
@@ -40,13 +40,19 @@ enum LZEncodeFixtures {
     }
 }
 
-/// Apple's Compression, one call per stream, its scratch buffer allocated once.
+/// Apple's Compression, one call per stream, its scratch buffer allocated once (only where Compression is: elsewhere
+/// the scratch is a byte nothing uses).
 final class ReferenceLZEncoders {
     /// Raw LZVN (`compression_encode_buffer`'s algorithm 0x900, APFS `decmpfs` type 8).
-    static let lzvn = compression_algorithm(rawValue: 0x900)
+    static let lzvn = BytesReferenceCodecs.AppleCompression.Algorithm.lzvnRaw
 
     private let appleScratch = UnsafeMutableRawPointer.allocate(
-        byteCount: max(compression_encode_scratch_buffer_size(COMPRESSION_LZFSE), compression_encode_scratch_buffer_size(lzvn), 1),
+        byteCount: BytesReferenceCodecs.AppleCompression.isAvailable
+            ? max(
+                BytesReferenceCodecs.AppleCompression.scratchByteCount(.lzfse, encoding: true),
+                BytesReferenceCodecs.AppleCompression.scratchByteCount(lzvn, encoding: true)
+            )
+            : 1,
         alignment: 64
     )
 
@@ -55,12 +61,12 @@ final class ReferenceLZEncoders {
     }
 
     /// Encodes each piece into `output` (each over the last) with `algorithm`, returning the bytes written in all.
-    func apple(_ pieces: [[UInt8]], into output: inout [UInt8], algorithm: compression_algorithm = COMPRESSION_LZFSE) -> Int {
-        output.withUnsafeMutableBufferPointer { output in
+    func apple(_ pieces: [[UInt8]], into output: inout [UInt8], algorithm: BytesReferenceCodecs.AppleCompression.Algorithm = .lzfse) -> Int {
+        output.withUnsafeMutableBytes { output in
             var total = 0
             for piece in pieces {
-                total += piece.withUnsafeBufferPointer { input in
-                    compression_encode_buffer(output.baseAddress!, output.count, input.baseAddress!, input.count, appleScratch, algorithm)
+                total += piece.withUnsafeBytes { input in
+                    BytesReferenceCodecs.AppleCompression.encode(input, into: output, algorithm, scratch: appleScratch)
                 }
             }
             return total
@@ -122,7 +128,8 @@ final class LZEncodeFixture {
     /// whether the first piece's stream is Compression's with `algorithm` (if one is given). Compression's streams are
     /// Bytes' for the whole corpus: the tests check that.
     func roundTrips(
-        _ encode: (LZEncodeFixture, [UInt8], inout [UInt8]) -> Int, decode: ([UInt8], inout [UInt8]) -> Int, algorithm: compression_algorithm?
+        _ encode: (LZEncodeFixture, [UInt8], inout [UInt8]) -> Int, decode: ([UInt8], inout [UInt8]) -> Int,
+        algorithm: BytesReferenceCodecs.AppleCompression.Algorithm?
     ) -> Bool {
         let streams = lzStreams(pieces, capacity: output.count) { piece, output in encode(self, piece, &output) }
         for (piece, stream) in zip(pieces, streams) {
@@ -136,7 +143,7 @@ final class LZEncodeFixture {
 
     /// For Compression's rows: whether its stream for each piece (made again, kept) decodes with Bytes' `decode`, and
     /// the streams add up to the measured run's `total`.
-    func referenceRoundTrips(_ total: Int, algorithm: compression_algorithm, decode: ([UInt8], inout [UInt8]) -> Int) -> Bool {
+    func referenceRoundTrips(_ total: Int, algorithm: BytesReferenceCodecs.AppleCompression.Algorithm, decode: ([UInt8], inout [UInt8]) -> Int) -> Bool {
         let streams = lzStreams(pieces, capacity: output.count) { piece, output in references.apple([piece], into: &output, algorithm: algorithm) }
         guard streams.map(\.count).reduce(0, +) == total else { return false }
         return zip(pieces, streams).allSatisfy { piece, stream in
@@ -148,6 +155,8 @@ final class LZEncodeFixture {
 
 /// Registers each encoder on each input. The Bytes benchmarks' setup checks that their streams decode back.
 func registerLZEncodeBenchmarks() {
+    // Compression's rows, and the Bytes rows' check against its streams, only where it is.
+    let apple = BytesReferenceCodecs.AppleCompression.isAvailable
     for (label, byteCount, pieces) in LZEncodeFixtures.shapes() {
         let configuration = Fixtures.configuration(forByteCount: byteCount)
         let fixture = Lazy { LZEncodeFixture(pieces: pieces.value) }
@@ -155,29 +164,33 @@ func registerLZEncodeBenchmarks() {
             var decoder = LZFSEDecoder()
             return f.roundTrips(
                 { f, piece, output in lzfseEncodeAll(&f.lzfseEncoder, [piece], into: &output) },
-                decode: { lzfseDecode(&decoder, $0, into: &$1) }, algorithm: COMPRESSION_LZFSE
+                decode: { lzfseDecode(&decoder, $0, into: &$1) }, algorithm: apple ? .lzfse : nil
             )
         }) { f in
             lzfseEncodeAll(&f.lzfseEncoder, f.pieces, into: &f.output)
         }
-        register("LZFSE encode \(label): Compression", configuration: configuration, fixture, check: { f, total in
-            var decoder = LZFSEDecoder()
-            return f.referenceRoundTrips(total, algorithm: COMPRESSION_LZFSE, decode: { lzfseDecode(&decoder, $0, into: &$1) })
-        }) { f in
-            f.references.apple(f.pieces, into: &f.output)
+        if apple {
+            register("LZFSE encode \(label): Compression", configuration: configuration, fixture, check: { f, total in
+                var decoder = LZFSEDecoder()
+                return f.referenceRoundTrips(total, algorithm: .lzfse, decode: { lzfseDecode(&decoder, $0, into: &$1) })
+            }) { f in
+                f.references.apple(f.pieces, into: &f.output)
+            }
         }
         register("LZVN encode \(label): Bytes", configuration: configuration, fixture, check: { f, _ in
             f.roundTrips(
                 { f, piece, output in lzvnEncodeAll(&f.lzvnEncoder, [piece], into: &output) },
-                decode: { lzvnDecode($0, into: &$1) }, algorithm: ReferenceLZEncoders.lzvn
+                decode: { lzvnDecode($0, into: &$1) }, algorithm: apple ? ReferenceLZEncoders.lzvn : nil
             )
         }) { f in
             lzvnEncodeAll(&f.lzvnEncoder, f.pieces, into: &f.output)
         }
-        register("LZVN encode \(label): Compression", configuration: configuration, fixture, check: { f, total in
-            f.referenceRoundTrips(total, algorithm: ReferenceLZEncoders.lzvn, decode: { lzvnDecode($0, into: &$1) })
-        }) { f in
-            f.references.apple(f.pieces, into: &f.output, algorithm: ReferenceLZEncoders.lzvn)
+        if apple {
+            register("LZVN encode \(label): Compression", configuration: configuration, fixture, check: { f, total in
+                f.referenceRoundTrips(total, algorithm: ReferenceLZEncoders.lzvn, decode: { lzvnDecode($0, into: &$1) })
+            }) { f in
+                f.references.apple(f.pieces, into: &f.output, algorithm: ReferenceLZEncoders.lzvn)
+            }
         }
         // The lzfse reference's parse on two shapes: the earlier baselines' code, and its distance from Compression's.
         guard label.hasPrefix("JSON") || label == "dickens (64 KB × 16)" else { continue }

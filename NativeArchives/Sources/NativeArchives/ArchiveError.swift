@@ -5,7 +5,6 @@ public import NativeMacEncodings
 public import NativeRar
 public import NativeStuffIt
 public import NativeZip
-public import System
 
 /// Why an archive couldn't be opened, read, or extracted: each package's error as it threw it (composed, not
 /// flattened), so what to do (ask again, report a cancellation, show a failure) is decided by case, never by message.

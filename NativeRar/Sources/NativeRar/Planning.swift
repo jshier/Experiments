@@ -1,8 +1,11 @@
 internal import Bytes
 internal import BytesAsync
-internal import Darwin
 internal import Disk
-internal import System
+#if canImport(Darwin)
+internal import Darwin
+#elseif canImport(Glibc)
+internal import Glibc
+#endif
 
 /// Plans an archive's entries into Disk's planner (on the calling task), while the stream workers decode.
 ///

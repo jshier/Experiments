@@ -1,6 +1,5 @@
 import Disk
 import Native7z
-import System
 
 /// 7z behind ``ArchiveReading``: Native7z's archive, with the password it was opened with (if it's encrypted).
 struct SevenZipReading: ArchiveReading {

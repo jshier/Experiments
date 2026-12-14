@@ -3,7 +3,9 @@ import Bytes
 import BytesCrypto
 import BytesTestSupport
 import Foundation
+#if canImport(Security)
 import Security
+#endif
 
 // RSA PKCS #1 v1.5 verification against Security (`SecKeyVerifySignature`, corecrypto underneath): 2048- and 4096-bit
 // keys (e = 65537) from `SecKeyCreateRandomKey`, a 64-byte message hashed with SHA-256 in both. One verification per
@@ -13,7 +15,10 @@ import Security
 // Security's public key is made from the PKCS #1 DER (`SecKeyCreateWithData`), as a client reading a certificate
 // makes it: the key `SecKeyCopyPublicKey` returns for a generated private key verified 7x slower (150 µs at 2048 bits
 // against 22, measured separately).
+//
+// The keys and signatures come from Security, so every row here (Bytes' too) is registered only where it is.
 
+#if canImport(Security)
 /// An RSA key pair from Security: the private key, and the public key made from its PKCS #1 DER. Generated once and
 /// cached in the corpus directory (`rsa-BITS.der`, the private key's PKCS #1 DER): a 4096-bit key takes seconds to
 /// generate, and each benchmark using it runs in a process of its own.
@@ -62,8 +67,10 @@ struct RSAFixture {
         precondition(SecKeyVerifySignature(publicKey, .rsaSignatureMessagePKCS1v15SHA256, data as CFData, signatureData, nil))
     }
 }
+#endif
 
 func registerRSABenchmarks() {
+    #if canImport(Security)
     for bits in [2048, 4096] {
         let fixture = Lazy { RSAFixture(bits: bits) }
         register("RSA verify \(bits) SHA-256: Bytes", fixture, check: { $1 }) { f in
@@ -89,12 +96,14 @@ func registerRSABenchmarks() {
             return SecKeyVerifySignature(key, .rsaSignatureMessagePKCS1v15SHA256, f.data as CFData, f.signatureData, nil)
         }
     }
+    #endif
 }
 
 /// Verification allocates nothing once the key is made:
 ///
 ///     swift package --disable-sandbox benchmark thresholds check --filter 'Allocations:RSA.*'
 func registerRSAAllocationBenchmarks() {
+    #if canImport(Security)
     let configuration = Fixtures.allocationConfiguration
     let fixture = Lazy { RSAFixture(bits: 2048, message: [UInt8](repeating: 0x61, count: 64)) }
     register("Allocations:RSA_verify_2048", configuration: configuration, fixture, check: { $1 }) { f in
@@ -103,4 +112,5 @@ func registerRSAAllocationBenchmarks() {
     register("Allocations:RSA_public_key_2048_parse", configuration: configuration, fixture) { f in
         try! RSA.PublicKey(derRepresentation: f.pkcs1.span.bytes)
     }
+    #endif
 }

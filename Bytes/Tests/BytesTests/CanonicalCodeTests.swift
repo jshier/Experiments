@@ -1,8 +1,12 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// `HuffmanTable.CanonicalCode` against ports of the references it reproduces, for any code lengths: unrar's
 /// `MakeDecodeTables`/`DecodeNumber` (`.firstPlace`, codes of up to 15 bits) and libbzip2's

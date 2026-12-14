@@ -1,7 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Testing
 
 // MD5: RFC 1321's test suite, and CryptoKit's `Insecure.MD5` at every length through two blocks and on a large message

@@ -3,7 +3,6 @@ import Disk
 import DiskTesting
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// Errors arrive composed, as the module that found them threw them: a decoder's `BytesError` with the entry
@@ -12,7 +11,7 @@ import Testing
 @Suite(.diskLifetimes) struct ErrorTests {
     /// Runs /usr/bin/zip in `directory`.
     private static func zip(_ arguments: [String], in directory: URL) throws {
-        try ExternalTool.run("/usr/bin/zip", ["-q"] + arguments, in: directory)
+        try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-q"] + arguments, in: directory)
     }
 
     /// An archive of one deflated entry `name` of `size` bytes of text whose stream starts with an invalid block type

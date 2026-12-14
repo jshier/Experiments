@@ -70,6 +70,13 @@ Where to look:
   volume, spellings on exFAT/FAT, what each tool keeps), "Disk as a whole, reviewed" (deep trees, re-opens by path,
   link chains, exact bounds), "Against xaea…" (another extractor's syscalls, file-system width re-measured).
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
+- Linux (swift.org's images in Apple's `container`, the static SDK's exact toolchain, DNS through a loopback proxy,
+  Linux's arm64 baseline, what isn't portable yet, making tests portable, swift-crypto as CryptoKit on macOS,
+  `moduleAliases` with a condition, cleaning up with `Tools/linux list`/`prune`; porting Disk and `unwrap`: Glibc
+  without `_GNU_SOURCE`, a C shim's header, `AT_EMPTY_PATH` by kernel, `openat2` against Darwin's flags, local volumes
+  by allow-list, `TZ`, `-wmo` for every error; one interface per platform difference: `System` re-exported from Disk,
+  re-exporting a system-library target, `XXH64` without libzstd's, primitives that bypass `Sys`): "Swift on Linux in
+  Apple's `container`".
 - The app (TCA26, SwiftUI, AppKit; Unwrap since 2026-12-11, Nunarchiver before): "Embedding a command-line tool in
   the app" (targets named apart by case, a tool's derived entitlements, Debug's duplicate packages, `@main` across
   modules, `Process` arguments decomposed), "Publishing: releases, casks, and measuring against other tools" (a
@@ -101,6 +108,10 @@ Where to look:
   front of the active app): "An app that doesn't take focus…". Priorities and QoS (a child task can't be raised above
   its parent, escalating the current task, raising a utility Dispatch queue for a waiter, `ps -M` against `sample`,
   a stale inlined body after a body-only change): "A child task can't be raised…".
+- SwiftUI's `List` reading its whole collection eagerly while building rows lazily, Xcode's `xcodeproj` tool for new
+  JSON projects: "What SwiftUI's List reads, and making a project with `xcodeproj`"; lazy row handles for any
+  collection, Observation and value semantics, capturing row closures that make `List` re-read everything: "Lazy rows
+  for List, and closures that defeat its diffing".
 
 ## Vectorization on ARM64
 
@@ -641,7 +652,8 @@ Bytes' RESULTS.md.
 - **`fsetattrlist` sets times, mode, and flags in one call and keeps the times** even with `UF_COMPRESSED`, where `fchflags`
   resets them; with flags alone it costs 62 K more kernel instructions than `fchflags`.
 - **TCA26's `onMount(id:)` remounts the whole feature it modifies, children included**: put it on an empty `Update` of its
-  own, or every child's effect restarts when the id changes.
+  own, or every child's effect restarts when the id changes. Fixed in TCA26 `96e8544` (2026-12-14 for Unwrap): it now
+  restarts only its own tasks, and Unwrap's `Archiver` puts both on its `forEach` again.
 - **`NSApp.terminate` called on the main queue** (from a task or a dispatch source) hangs if it can return
   `.terminateLater`: its nested run loop doesn't drain the main queue. Request it with `RunLoop.main.perform(inModes:)`.
 - zsh has a `log` builtin: use `/usr/bin/log`.
@@ -3280,3 +3292,176 @@ redundant `@_lifetime(self: copy self)` lines removed.
   `new_string` also took the newline *after* the line, gluing the lines around it (a doc comment onto `@inline`); the
   diff showed it, the build would have too. Line deletions across many files: check every file is HEAD plus only your
   intended change, then rebuild from HEAD with a line filter and confirm the diff is deletions only.
+
+## Swift on Linux in Apple's `container` (2026-12-13)
+
+`Tools/linux` runs swift.org's official images for linux/arm64 in Apple's `container` 1.7.1, on the newest Ubuntu
+base with an image (`swift:X.Y.Z-resolute`, `-slim`: Ubuntu 26.04; `noble` until the same day), and cross-compiles
+with the static Linux SDK (`Tools/README.md`, "Linux").
+
+- **Use the newest base, and choose it from Ubuntu's list, not by name**: a hardcoded `noble` gave Ubuntu 24.04's
+  OpenSSL 3.0.13, too old for the X.509 tests' certificates; `resolute` has 3.5.5. Docker Hub's tags can't order
+  bases by themselves (Debian's `trixie` sorts after `resolute`, and Ubuntu 26.10 is listed by Ubuntu before swift.org
+  has images), so the tool ranks tags by Ubuntu's own release list and takes the newest that has one. The nightlies
+  name newer bases differently: `nightly-main-ubuntu-resolute`, beside `nightly-main-noble`.
+
+- **Xcode's compiler has no image of its own**: Xcode's Swift is 6.4.4, swift.org's newest is 6.4.3 (Docker Hub
+  and the static SDK alike). The image is the newest of the same X.Y at or below Xcode's, said in a note; the static
+  SDK needs its exact open-source toolchain (`swift-6.4.3`), never Xcode's.
+- **DNS through a loopback proxy fails in the VM**: the container network's resolver (the gateway, 192.168.64.1)
+  forwards to the Mac's, which here is Cloudflare WARP's 127.0.2.2; every lookup failed and SwiftPM reported it
+  as "cannot change to '…/repositories/swift-syntax-…'", not as DNS. `--dns` with a reachable server fixed it.
+- **Linux's arm64 baseline (armv8-a) lacks CRC, AES, and DotProd**, which arm64 macOS's `apple-m1` has: Bytes'
+  `HardwareCRC` Swift code compiled but `CBytesCRC`'s header, guarded by `__ARM_FEATURE_CRC32` and the rest, left out
+  the functions it calls ("cannot find 'bytes_crc_pmull_low'"). `-Xswiftc -target-cpu -Xswiftc apple-m1 -Xcc
+  -mcpu=apple-m1` builds it as on the Mac.
+- **What isn't portable yet**: the format packages' and Disk's tests and benchmarks (`import System`, Darwin-only
+  helpers). `swift test` builds every target first (benchmark executables included), so one target that doesn't
+  compile stops the package's tests. Bytes was made portable the same day, and `unwrap` and `nunzip` (below).
+- **Porting Disk, the formats, and `unwrap`** (2026-12-13; `Writeups/Linux-Unwrap-Plan-2026-12-13.md`, "Outcome"):
+  - **Swift's Glibc module is imported without `_GNU_SOURCE`**: no `O_PATH`, `openat2`, `renameat2`, `RENAME_NOREPLACE`,
+    `copy_file_range`, `AT_EMPTY_PATH`, `UTIME_OMIT`, `FNM_CASEFOLD`, `fstatfs`, `mallinfo2`. A C target's `.c` can
+    define it before its includes, but its **header must include no system header**: one that did claimed `struct
+    stat` from Glibc ("not available due to missing import of defining module 'CDiskLinux'", under
+    `MemberImportVisibility`). Declarations and `extern const`s in the header, definitions in the `.c`.
+  - **There is no `System` module**: swift-system's `SystemPackage` has the same API, as a dependency conditioned on
+    Linux (re-exported from Disk since: below). Dispatch doesn't bring `Glibc` along as it brings `Darwin`. `URLSession` is in
+    `FoundationNetworking`.
+  - **`AT_EMPTY_PATH` depends on the call and the kernel**: `fchownat` since 2.6.39, `utimensat` 5.8, `fchmodat` only
+    through `fchmodat2` (6.6; glibc's fallback refuses the flag, `EINVAL`). An adversarial review caught it; the kernel
+    in `container` is 6.18, so nothing here would have. Old kernels are tested by making the syscall return `ENOSYS`
+    under seccomp (`~/Scratch/linux-review2.noindex/probe`, `enosys NR PROGRAM`); `/proc/self/fd/N` is the fallback
+    for an `O_PATH` descriptor.
+  - **`openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` matches Darwin's `O_NOFOLLOW_ANY | O_RESOLVE_BENEATH`** (probed
+    on 6.18): a trailing link opened `O_PATH | O_NOFOLLOW` is the link itself, `link/` is `ELOOP`, `file/` `ENOTDIR`, a
+    way out `EXDEV` (mapped to an escape only from that call). It refuses `O_PATH` with an access mode or `O_NONBLOCK`,
+    and wants `open_how.mode` 0 unless creating (`O_TMPFILE` includes `O_DIRECTORY`'s bit: test `__O_TMPFILE` alone).
+  - **Volumes by allow-list**: Linux has no `MNT_LOCAL`; a list of network file systems to skip missed the cluster ones
+    hosts share (Lustre, GPFS, OCFS2, GFS2). List the local ones by `f_type` instead.
+  - **swift-foundation's `TimeZone.current` takes `TZ` only as a zone name** (`America/Detroit`, from the image's
+    zoneinfo); a POSIX rule (`EST5EDT,M3.2.0,M11.1.0`), which glibc's `date` honours, gave UTC.
+  - **`-Xswiftc -wmo` lists every error of a module at once** (a normal build stops each module at its first failing
+    file, and swift-build stops the other jobs), with `--disable-index-store` and after the dependencies were built
+    once without it. It fails at the end ("unable to open dependencies file …/NAME.d") and **writes its objects
+    (`Disk.o`, `SwiftSyntax.o`, …) into the working directory, the repository root**: delete them after.
+  - A container volume attaches to one VM at a time: two concurrent `Tools/linux swift` runs failed "The storage
+    device attachment is invalid" until the tool chose a free `swift-linux-cache-N`. `Tools/linux exec` mounts the
+    program's own directory: `exec /usr/bin/perl` runs the Mac's (`Exec format error`); run a script instead.
+  - The slim image's `perl-base` has no `File::Find` or `Digest::SHA` (`sha256sum` is there).
+- **Making Bytes' tests portable** (2026-12-13):
+  - Platform imports as `#if canImport(Darwin) … #elseif canImport(Glibc)`; `sysconf(Int32(_SC_PAGESIZE))` for
+    `getpagesize()`; open files from `/proc/self/fd` and `readlink` instead of `proc_pidinfo`.
+  - Comparisons with Apple-only references (CommonCrypto, Security, CoreFoundation's encodings, Foundation's
+    `NSData.decompressed`) keep their `@Test` and take `.appleReference("…")` (BytesTesting: `.enabled(if:
+    hasAppleFrameworks, …)`), with the body under `#if canImport(…)`. Never wrap a whole `@Test` in `#if`: it would
+    vanish instead of being reported as skipped. `canImport` is compile-time only, so it can't go in `.enabled(if:)`.
+  - Where a portable reference is cheap, it replaces the Apple one: CBC written out over `AES.decrypt` for
+    CommonCrypto's CBC, PBKDF2 through BytesCrypto for `CCKeyDerivationPBKDF`, a byte-at-a-time Adler-32 for zlib's,
+    BytesCrypto's own `isSigned(by:)` for Security's `SecKeyVerifySignature` (nil for the algorithms Security's form
+    leaves out, and P-521).
+  - **`moduleAliases` with a platform condition doesn't work**: `.product(name: "Crypto", package: "swift-crypto",
+    moduleAliases: ["Crypto": "CryptoKit"], condition: .when(platforms: [.linux]))` still passed `-module-alias` on
+    macOS ("cannot refer to module as 'CryptoKit' because it has been aliased"), and on Linux swift-crypto's own
+    build failed under it. It isn't needed: **swift-crypto's `Crypto` is CryptoKit on Apple's platforms** (`#if
+    canImport(CryptoKit) @_exported import CryptoKit`) and CryptoKit's API over BoringSSL elsewhere, and qualified
+    lookup goes through the re-export (`Crypto.SHA256` is CryptoKit's `SHA256` on macOS). So the tests `import Crypto`
+    everywhere, unconditionally, and still compare with CryptoKit itself on macOS: no `#if`, no typealiases.
+  - **Linux work leaves gigabytes in places no other cleanup sees**: the image (1.3 GB of layers, 4 GB unpacked in
+    `~/Library/Application Support/com.apple.container/snapshots`, freed with the image), each package's
+    `.build-linux/<tag>` (1.3–1.5 GB for Bytes; a new base or version makes the old one stale), the static SDK (1 GB
+    per Swift version), and the cache volume. `Tools/linux list` and `prune` find them by what the tool would use
+    now; builds outside the repository are found because `swift`/`cross` record every build directory they use.
+  - swift-corelibs-libdispatch has no `DispatchSerialQueue`: a queue isn't an executor there. A small
+    `SerialExecutor` over a `DispatchQueue` stands in on Linux only; macOS keeps testing Dispatch's own.
+  - The `resolute` image has OpenSSL 3.5.5 (`noble`'s 3.0.13 lacks `-not_before`/`-not_after`, which need 3.4: tests
+    check `openssl version`), Mozilla's CA bundle at `/etc/ssl/certs/ca-certificates.crt` (112 roots in both, no
+    Apple ones: tests needing Apple's roots check for them by name, the rest take the first root of each kind), and
+    no `python3`, `xz`, `zstd`, `bzip2`, `7z`, or `unrar`.
+  - `RawStorage`'s `madvise` is Darwin-only, so `giveBack`/`reuse` do nothing on Linux (left as is: memory hints, not
+    behavior).
+- **One interface per platform difference, for tests and benchmarks too** (2026-12-13;
+  `Writeups/Linux-Tests-Benchmarks-Plan-2026-12-13.md`):
+  - **swift-system doesn't provide `System`**: it builds `SystemPackage`, whose `FilePath`/`FileDescriptor`/`Errno`
+    are different types even on macOS, and the app passes Apple's `FilePath` into Disk, so macOS stays on `System`.
+    One file in Disk, `@_exported public import System` (or `SystemPackage`), replaces the `#if canImport(System)` pair
+    in every file of every package: clients `import Disk` and nothing else, and only Disk depends on swift-system.
+  - **`import Foundation` re-exports Darwin and Glibc; `System` doesn't re-export Darwin.** Tests' `import Darwin`
+    goes where Foundation is imported.
+  - **A system-library target can't be in a product**, so a support library that wraps one re-exports it
+    (`BytesReferenceCodecs`'s `@_exported public import CZlib`): the SDK's `zlib` module exists only on Darwin.
+  - **Ubuntu's libzstd doesn't export `ZSTD_XXH64`** (a static symbol in its build); libxxhash's `XXH64` is the
+    reference on Linux, by `@_extern(c, …)` per platform, and the tools image adds `libxxhash-dev`, `libbz2-dev`,
+    `libdeflate-dev`.
+  - **A shared primitive calls libc itself, not Disk's counted `Sys`**: a test's own setup through `Sys` would add to
+    package-benchmark's syscall counts and trip debug fault injection meant for the extraction under test
+    (`Sys.volumeCapabilities` was split into a counted call and an uncounted reader for this).
+  - Wrappers take the platform's absence as an answer, not an `#if` at the call site: readers return none, writers
+    throw `.notSupported` (setting no flags succeeds), and `TestCapability`/`.needs(…)` skips the tests whose premise
+    is missing, naming it. glibc's `FNM_CASEFOLD` is GNU-only (hidden without `_GNU_SOURCE`): its value, `1 << 4`,
+    stands in.
+  - Linux's `umask` can be read without setting it only from `/proc/self/status` (`Umask:`, kernel 4.7+), so
+    `Umask.current` reads it on every call rather than caching what `umask(2)`'s set-and-restore would race on.
+  - What the adversarial review found that both builds passed:
+    - **`/proc/self/status` puts a tab after the colon** (`RssAnon:\t    1234 kB`, padded to 8 columns): splitting on
+      spaces alone read nil, and `physicalFootprint` would have trapped on every Linux call.
+    - **ntfs3 has its own `f_type`** (`0x7366746E`, `fs/ntfs3/super.c`), not the old driver's `0x5346544E`: Disk's
+      volume list treated ntfs3 volumes as `.other`. **virtiofs reports FUSE's number**, like every FUSE volume.
+    - **Case sensitivity can't be told by file system on Linux**: shares (virtiofs, 9p, SMB, NFS) follow the host's
+      volume, so the container's mount of a Mac folder is case-insensitive under any name; HFS+ may be HFSX, and
+      ext4/F2FS fold case per directory. `VolumeTraits.isCaseSensitive` is `Bool?`.
+    - A trait that enables a test when either of two lookups finds a tool lets the body's own lookup crash (`sysctl`
+      is in `/usr/sbin`, which `locate` didn't search; `xz` only in Homebrew): one trait per lookup.
+    - Opening a path to ask its volume (`fgetattrlist`) needs read permission; `getattrlist` on the path doesn't.
+- **`--target` of a macro target is ambiguous under the new build system**: `swift build --target BytesMacrosPlugin`
+  in Linux failed "Found multiple targets named 'BytesMacrosPlugin'" (the host and target copies); build the library
+  that uses it (`--target BytesMacros`).
+- **swift-syntax comes prebuilt** for macros in debug (13.6 s for `BytesMacros` from clean); timing a parallel build
+  needs `--disable-experimental-prebuilts`.
+- **More VM doesn't build faster**: a clean release swift-syntax build took 189–195 s with 8, 16, or 32 CPUs and 8–32
+  GB (peak 6.4 GB), against 137 s on the Mac; debug went 15.8 → 13.5 → 12.8 s for 8 → 16 → 32 CPUs. The build
+  directory on the Mac's disk through the mount cost nothing against the VM's own disk (11.14 against 11.15 s).
+- **Static and dynamic products**: `cross`'s musl executables run in any Linux image; the image's own builds link
+  `libswiftCore.so` and need the slim image (plain `ubuntu:24.04` fails to load them). BytesBase64's throughput on
+  Linux was a fraction of the Mac's in every build (encode ~1.3 against 7.0 GiB/s): unexplained so far.
+
+## What SwiftUI's List reads, and making a project with `xcodeproj` (2026-12-13)
+
+`ListLaziness/RESULTS.md`; Xcode 27.3, macOS 27.2 and the iOS 27.3 simulator.
+
+- **`List` subscripts every element and reads every id eagerly**, at first appearance and whenever the collection's
+  value changes (macOS twice per element, iOS once), whether the data is passed directly, through a `ForEach`, with a
+  key-path id, or beside static rows; only visible rows' bodies run. A key-path id skips `Identifiable.id`, not the
+  subscript. An identical collection value (rebuilt in a body that re-ran) reads nothing; the same contents as a new
+  value re-read everything. `LazyVStack` touches only visible elements, except that `scrollTo` scans ids from the start.
+- **macOS's `List` calls the row closure for every row `scrollTo` passes** (4,900 for a jump to row 5,000) and ~300 at
+  launch, without evaluating their bodies; iOS calls it only for rows it shows.
+- **Xcode 27.3 ships `xcodeproj`** (`$(xcode-select -p)/usr/bin/xcodeproj`: `init`, `target add`, `group add
+  --filesystem-path`, `group include`, `setting set`) and `xcprojformatter` (`--update` for the canonical format), so a
+  JSON project needs no template or hand-written file. `target add` makes a target with no build phases: a synchronized
+  folder's sources compile only after `target phase add --target T sources` (and `frameworks`, `resources`). It
+  seeds only `PRODUCT_NAME` and `GENERATE_INFOPLIST_FILE`; without the template's `ALWAYS_SEARCH_USER_PATHS = NO` the
+  build warns "Traditional headermap style is no longer supported". `xcodebuild` autocreates the scheme.
+- Printing per run-loop turn (a `beforeWaiting` observer at order `CFIndex.max`, after SwiftUI's own) groups each
+  update's accesses into one line; `setvbuf(stdout, nil, _IOLBF, 0)` keeps an app's `print` from sitting in a buffer
+  when stdout is a pipe.
+
+## Lazy rows for List, and closures that defeat its diffing (2026-12-14)
+
+`ListLaziness/RESULTS.md`, "LazyRows"; `ListLaziness/ListLaziness/LazyRows.swift`.
+
+- **Making `List` lazy over any collection**: hand it cheap handles (`LazyRows`: id, position, a copy of the base) and
+  read the element in the row's `body` (`Deferred`), never in the row closure. Loads fell from 10,000 to the visible
+  rows (23 on macOS, 15 on iOS) at launch and on every change; `List` still walks every handle and id, so ids must be
+  cheap. Handles copy the base, so they're values (`Sendable` when the base is) and snapshots: under Observation,
+  building the rows in `body` from the model's property tracks it, a handle's `value` tracks nothing of the model,
+  and `@Observable` elements are still tracked per row.
+- **A row closure that captures another closure makes `List(data) { … }` walk the whole collection on every parent
+  update** (all 10,000 elements and ids for an unrelated state change); `List { ForEach(data) { … } }` with the same
+  closure read nothing. A load closure capturing a value (stored in the data) re-read only when that value changed.
+  **SwiftUI compares closures by what they capture**: a row's content closure capturing an `Int` or the same object on
+  every update compared equal, one capturing a new `NSObject` per update didn't, and every visible row reloaded on
+  each unrelated update (macOS and iOS). Don't make objects in `body` that row closures capture.
+  Pass row content as function references (`ItemRow.init`), and when a generic helper forwards a row closure, check
+  with an unrelated update that the list reads nothing.
+- Checks of an app target's internals, where tests would need `@testable`, can run as `-Checks YES` in the app itself
+  (PASS/FAIL lines, exit status); `withObservationTracking` checks need a positive case beside each negative one.

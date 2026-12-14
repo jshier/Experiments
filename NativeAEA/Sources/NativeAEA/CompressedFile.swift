@@ -3,7 +3,6 @@ import BytesAsync
 public import BytesCompression
 import BytesCompressionAsync
 public import Disk
-public import System
 
 /// A single compressed file (`.gz`, `.bz2`, `.xz`, `.zst`, `.lzma`, `.Z`, `.lz4`, `.lzfse`, `.br`, `.lz`): one stream,
 /// decoded in order by BytesCompression's streaming decoders (`StreamBlockSource`) and written as one file by Disk's

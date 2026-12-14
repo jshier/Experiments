@@ -1,9 +1,50 @@
-import Darwin
+import Benchmark
+import BytesTestSupport
+import Disk
 import Dispatch
 import Foundation
 
 // Raw macOS calls, measured outside Disk before choosing among them (Disk/RESULTS.md says what was chosen and why).
-// Single-threaded, each in a fresh directory.
+// Single-threaded, each in a fresh directory. Every one is Darwin's (`fsetattrlist`, `clonefileat`, `F_NOCACHE`,
+// `F_PREALLOCATE`): registered only there.
+
+#if canImport(Darwin)
+/// Registers the probes' benchmarks.
+func registerProbes(teardown: @escaping Benchmark.BenchmarkTeardownHook) {
+    let probeBytes = SampleBytes.text(4_000, seed: 3)
+    for combined in [false, true] {
+        Benchmark("Probe: 2,000 files, mode + flags + times: \(combined ? "one fsetattrlist" : "fchmod, fchflags, fsetattrlist")") { benchmark in
+            let paths = Output.paths(benchmark.scaledIterations.count, "probe-attrs")
+            try? FileManager.default.createDirectory(at: Output.root, withIntermediateDirectories: true)
+            benchmark.startMeasurement()
+            for index in benchmark.scaledIterations {
+                Probe.smallFiles(in: paths[index].string, count: 2_000, bytes: probeBytes, combined: combined)
+            }
+        }
+    }
+    let identical = SampleBytes.text(32_768, seed: 4)
+    for clone in [false, true] {
+        Benchmark("Probe: 2,000 identical 32 KB files: \(clone ? "clonefileat" : "written")") { benchmark in
+            let paths = Output.paths(benchmark.scaledIterations.count, "probe-clone")
+            try? FileManager.default.createDirectory(at: Output.root, withIntermediateDirectories: true)
+            benchmark.startMeasurement()
+            for index in benchmark.scaledIterations {
+                Probe.identicalFiles(in: paths[index].string, count: 2_000, bytes: identical, clone: clone)
+            }
+        }
+    }
+    for method in Probe.LargeWrite.allCases {
+        Benchmark("Probe: 1 GB file: \(method.rawValue)", configuration: .init(maxIterations: 3, setup: { _ = Trees.gigabyte.value }, teardown: teardown)) { benchmark in
+            let tree = Trees.gigabyte.value
+            try? FileManager.default.createDirectory(at: Output.root, withIntermediateDirectories: true)
+            let paths = Output.paths(benchmark.scaledIterations.count, "probe-large")
+            benchmark.startMeasurement()
+            for index in benchmark.scaledIterations {
+                Probe.largeFile(at: paths[index].string, UnsafeRawBufferPointer(tree.contents), method: method)
+            }
+        }
+    }
+}
 
 enum Probe {
     /// Opens (making) a directory for a probe.
@@ -139,3 +180,7 @@ enum Probe {
         }
     }
 }
+#else
+/// No probes: every one is a Darwin call.
+func registerProbes(teardown: @escaping Benchmark.BenchmarkTeardownHook) {}
+#endif

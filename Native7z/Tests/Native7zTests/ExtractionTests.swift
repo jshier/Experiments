@@ -6,7 +6,6 @@ import DiskTesting
 import Foundation
 import Native7z
 import Synchronization
-import System
 import Testing
 
 /// Extraction compared with 7-Zip's (`7zz x`, recorded when the fixtures were made), item by item: type, mode, size,

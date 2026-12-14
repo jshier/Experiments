@@ -1,8 +1,11 @@
 import Bytes
 import BytesMacros
-import Darwin
 import Disk
-import System
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// StuffIt's split files (StuffIt's "Segment"): one Mac file, often an archive, cut into parts. Each part is a 100-byte
 /// header, then the next piece of the file: its resource fork, then its data fork, with no checksum. Read as XADMaster's
@@ -80,8 +83,9 @@ enum StuffItSplit {
         guard let stream = unsafe opendir(directory.isEmpty ? "." : directory.string) else { return [] }
         defer { unsafe closedir(stream) }
         while let entry = unsafe readdir(stream) {
-            // Unsafe: the entry's name, a C string `d_namlen` bytes long. Safe: copied before `readdir` runs again.
-            let name = unsafe withUnsafeBytes(of: entry.pointee.d_name) { unsafe [UInt8]($0.prefix(Int(entry.pointee.d_namlen))) }
+            // Unsafe: the entry's name, a C string ending at its NUL (Linux's `dirent` has no `d_namlen`). Safe: copied
+            // before `readdir` runs again.
+            let name = unsafe withUnsafeBytes(of: entry.pointee.d_name) { unsafe [UInt8]($0.prefix { $0 != 0 }) }
             guard name.starts(with: stem), let component = FilePath.Component(String(decoding: name, as: UTF8.self)) else { continue }
             let candidate = directory.appending(component)
             guard let head = Self.head(of: candidate), let fields = Self.fields(head.span.bytes), Self.identity(head.span.bytes, fields) == identity else { continue }

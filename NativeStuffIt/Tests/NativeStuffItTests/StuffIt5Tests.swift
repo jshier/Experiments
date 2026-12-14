@@ -3,7 +3,6 @@ import BytesTestSupport
 import Disk
 import Foundation
 import NativeStuffIt
-import System
 import Testing
 
 /// StuffIt 5 archives built byte by byte: the signature and archive header, entries in sequence (a folder's entries

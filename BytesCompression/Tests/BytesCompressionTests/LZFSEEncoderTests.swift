@@ -1,8 +1,8 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
-import Compression
 import Foundation
 import Testing
 
@@ -164,7 +164,7 @@ enum LZEncoderSamples {
 @Suite struct LZFSEEncoderTests {
     /// The reference's stream, byte for byte (by digest), decoded back by Bytes' and Compression's decoders. The
     /// encoder samples here; with the large inputs, against the reference's digest for both, in LZEncoderBulkTests.
-    @Test func matchesReference() throws {
+    @Test(.appleReference("Compression")) func matchesReference() throws {
         let digest = try Self.referenceDigest(LZEncoderSamples.all)
         #expect(digest == LZReferenceDigests.lzfseEncoderSamples)
     }
@@ -180,14 +180,14 @@ enum LZEncoderSamples {
             }
             streams.append(stream)
             #expect(try lzfseDecode(stream, capacity: bytes.count, decoder: &decoder).get() == bytes, "\(name)")
-            #expect(appleDecode(stream, capacity: bytes.count, COMPRESSION_LZFSE) == bytes, "\(name)")
+            #expect(appleDecode(stream, capacity: bytes.count, .lzfse) == bytes, "\(name)")
         }
         return goldenDigest(streams)
     }
 
     /// Block kinds where Compression writes them: stored under 8 bytes and where LZVN doesn't shrink the input,
     /// LZVN under 4,096 bytes, LZFSE from there.
-    @Test func blockKinds() throws {
+    @Test(.appleReference("Compression")) func blockKinds() throws {
         var encoder = LZFSEEncoder()
         func magics(_ bytes: [UInt8]) throws -> [String] {
             try lzfseBlocks(lzfseEncode(bytes, encoder: &encoder).get()).map(\.magic)
@@ -200,7 +200,7 @@ enum LZEncoderSamples {
         #expect(try magics(LZSamples.text(1 << 20, seed: 1)).dropLast().allSatisfy { $0 == "bvx2" })
         for bytes in [[], LZSamples.text(7, seed: 1), LZSamples.random(1000, seed: 1), LZSamples.text(4095, seed: 1), LZSamples.text(4096, seed: 1)] {
             #expect(try lzfseBlocks(lzfseEncode(bytes, encoder: &encoder).get()).map(\.magic)
-                == lzfseBlocks(appleEncode(bytes, COMPRESSION_LZFSE)).map(\.magic))
+                == lzfseBlocks(appleEncode(bytes, .lzfse)).map(\.magic))
         }
     }
 
@@ -231,8 +231,8 @@ enum LZEncoderSamples {
             let digests = LZReferenceDigests.corpus[name]
             #expect(goldenDigest([stream]) == digests?.lzfse, "\(name)")
             #expect(try lzfseDecode(stream, capacity: bytes.count, decoder: &decoder).get() == bytes, "\(name)")
-            #expect(appleDecode(stream, capacity: bytes.count, COMPRESSION_LZFSE) == bytes, "\(name)")
-            let apple = appleEncode(bytes, COMPRESSION_LZFSE).count
+            #expect(appleDecode(stream, capacity: bytes.count, .lzfse) == bytes, "\(name)")
+            let apple = appleEncode(bytes, .lzfse).count
             #expect(abs(stream.count - apple) * 1000 <= apple, "\(name): \(stream.count) against Compression's \(apple)")
 
             var chunked = 0
@@ -242,9 +242,9 @@ enum LZEncoderSamples {
                 let chunk = Array(bytes[start..<min(start + 65_536, bytes.count)])
                 let stream = try lzfseEncode(chunk, encoder: &encoder).get()
                 chunkStreams.append(stream)
-                #expect(appleDecode(stream, capacity: chunk.count, COMPRESSION_LZFSE) == chunk, "\(name) at \(start)")
+                #expect(appleDecode(stream, capacity: chunk.count, .lzfse) == chunk, "\(name) at \(start)")
                 chunked += stream.count
-                appleChunked += appleEncode(chunk, COMPRESSION_LZFSE).count
+                appleChunked += appleEncode(chunk, .lzfse).count
             }
             #expect(goldenDigest(chunkStreams) == digests?.lzfseChunks, "\(name) in 64 KiB chunks")
             #expect(abs(chunked - appleChunked) * 1000 <= appleChunked, "\(name) in 64 KiB chunks: \(chunked) against \(appleChunked)")
@@ -262,10 +262,10 @@ enum LZEncoderSamples {
 
     @Test func lzvnCorpus() throws { try LZVNEncoderTests.checkCorpus() }
 
-    @Test func lzfseMatchesReference() throws {
+    @Test(.appleReference("Compression")) func lzfseMatchesReference() throws {
         let digest = try LZFSEEncoderTests.referenceDigest(LZEncoderSamples.all + LZSamples.large)
         #expect(digest == LZReferenceDigests.lzfseSamples)
     }
 
-    @Test func lzfseCorpus() throws { try LZFSEEncoderTests.checkCorpus() }
+    @Test(.appleReference("Compression")) func lzfseCorpus() throws { try LZFSEEncoderTests.checkCorpus() }
 }

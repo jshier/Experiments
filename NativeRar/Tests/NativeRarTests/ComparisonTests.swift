@@ -3,7 +3,6 @@ import Disk
 import DiskTesting
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// Every RAR5 sample unrar extracts whole: extracted, and compared item by item with what unrar and unar made.
@@ -140,7 +139,7 @@ struct ComparisonTests {
         let root = directory.path("out")
         let summary = try await archive.extract(to: FilePath(root.path(percentEncoded: false)), options: options)
         #expect(summary.failures.isEmpty)
-        let umask = UInt16(getumask())
+        let umask = UInt16(Umask.current)
         let expected = try Extractions.manifest(name, tool: "unrar").map { item in
             var item = item
             item.mode = String(format: "%04o", UInt16(item.mode, radix: 8)! & ~umask)

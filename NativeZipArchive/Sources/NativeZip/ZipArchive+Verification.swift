@@ -1,6 +1,6 @@
 internal import BytesAsync
+import Disk
 import Foundation
-import System
 
 public extension ZipArchive {
     /// Decompresses every non-directory entry (in parallel) and checks its size and CRC-32 without writing

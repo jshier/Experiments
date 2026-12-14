@@ -1,7 +1,6 @@
 import Bytes
 import BytesCompression
 import BytesReferenceCodecs
-import Compression
 import NativeAEA
 
 /// Which decoder a segment benchmark measures. The names are the rows' last component, as they were when NativeAEA
@@ -11,6 +10,9 @@ enum SegmentDecoderKind: String, CaseIterable, CustomStringConvertible {
     case bytes
     /// Apple's Compression framework through its buffer API, with scratch memory made once: the reference.
     case system
+
+    /// The kinds this platform can run: `system` only where Compression is (``AppleCompression/isAvailable``).
+    static var available: [Self] { AppleCompression.isAvailable ? allCases : [.bytes] }
 
     var description: String { rawValue }
 }
@@ -42,7 +44,7 @@ final class SegmentDecoder {
             decompressor = nil
         }
         if !bytes, let algorithm = Self.algorithm(compression) {
-            scratch = RawStorage(byteCount: compression_decode_scratch_buffer_size(algorithm))
+            scratch = RawStorage(byteCount: AppleCompression.scratchByteCount(algorithm, encoding: false))
         } else {
             scratch = nil
         }
@@ -50,13 +52,13 @@ final class SegmentDecoder {
 
     /// Compression's algorithm for an AEA segment's compression (raw LZ4 blocks, not `bv41` frames), or `nil` where it
     /// has none (LZVN's is undocumented, zlib's is raw DEFLATE).
-    static func algorithm(_ compression: AppleArchiveCompression) -> compression_algorithm? {
+    static func algorithm(_ compression: AppleArchiveCompression) -> AppleCompression.Algorithm? {
         switch compression {
-        case .lzma: COMPRESSION_LZMA
-        case .lzfse: COMPRESSION_LZFSE
-        case .lzbitmap: COMPRESSION_LZBITMAP
-        case .lzraven: COMPRESSION_LZRAVEN
-        case .lz4: COMPRESSION_LZ4_RAW
+        case .lzma: .lzma
+        case .lzfse: .lzfse
+        case .lzbitmap: .lzbitmap
+        case .lzraven: .lzraven
+        case .lz4: .lz4Raw
         case .lzvn, .zlib, .none: nil
         }
     }
@@ -65,6 +67,16 @@ final class SegmentDecoder {
     /// reference the benchmarks' outputs are checked against.
     static func reference(_ stored: [UInt8], rawSize: Int, compression: AppleArchiveCompression) -> [UInt8] {
         if stored.count == rawSize { return stored }
+        guard AppleCompression.isAvailable else {
+            // No Compression here (Linux, where only the `bytes` rows run): BytesCompression's decoding is the reference.
+            var decompressor = try! Decompressor(for: DecompressionFormat(aeaSegment: compression)!)
+            var output = [UInt8](repeating: 0, count: rawSize)
+            let source = stored.span.bytes
+            _ = try! output.withOutputRawSpan { span throws(BytesError) -> Int in
+                try decompressor.decompressAll(source, into: &span, decodedSize: rawSize)
+            }
+            return output
+        }
         guard let algorithm = algorithm(compression) else {
             precondition(compression == .zlib, "no reference decoder for \(compression)")
             return Zlib.decompress(stored, windowBits: Zlib.Container.zlib.windowBits)!
@@ -102,12 +114,8 @@ final class SegmentDecoder {
         let written = stored.withUnsafeBytes { input in
             output.withUnsafeMutableBytes { output in
                 // Both arrays are held for the call, and Compression writes at most `output.count` bytes; the scratch
-                // memory is `compression_decode_scratch_buffer_size(algorithm)` bytes, as Compression asks.
-                unsafe compression_decode_buffer(
-                    output.baseAddress!.assumingMemoryBound(to: UInt8.self), output.count,
-                    input.baseAddress!.assumingMemoryBound(to: UInt8.self), input.count,
-                    scratch.base, algorithm
-                )
+                // memory is `AppleCompression.scratchByteCount(algorithm, encoding: false)` bytes, as Compression asks.
+                unsafe AppleCompression.decode(input, into: output, algorithm, scratch: scratch.base)
             }
         }
         guard written == output.count else { throw .invalidValue }

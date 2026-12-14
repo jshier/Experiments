@@ -1,8 +1,12 @@
 import Bytes
 import BytesBase64
 import BytesCompressionAsync
-import Darwin
 import Disk
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // tar: 512-byte headers, each entry's data padded to 512, two zero blocks at the end (often missing, or followed by a
 // record's padding). The forms read:

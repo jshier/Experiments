@@ -1,11 +1,9 @@
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTestSupport
 import Foundation
 import Synchronization
-import System
 import Testing
 
 // Temporary directories (`TemporaryDirectory`, removed with read-only files and ACLs) and `ExternalTool.run` are Bytes'

@@ -1,7 +1,11 @@
 import Bytes
 import BytesCompressionAsync
-import Darwin
 import Disk
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // cpio, in its two ASCII forms (what `.cpio` and `.cpgz` files hold, and an Xcode `.xip`'s `Content` once its pbzx blocks
 // are decoded):

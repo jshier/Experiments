@@ -1,13 +1,11 @@
 import BytesAsync
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
-import System
 import Testing
 
 /// The scheduler: every entry kind planned, written by writers, finished after them.
@@ -147,7 +145,7 @@ import Testing
         let destination = try Destination(out, options: options)
         defer { destination.close() }
         for name in ["whole", "streamed", "link", "fifo"] {
-            FileManager.default.createFile(atPath: out.string + "/" + name, contents: Data([9]))
+            _ = FileManager.default.createFile(atPath: out.string + "/" + name, contents: Data([9]))
         }
         let files = [[UInt8](repeating: 1, count: 2), testBytes(200_000, seed: 14, compressible: false), [3, 3, 3]]
         let progress = ExtractionProgress(expectedEntries: 5, expectedBytes: files.reduce(0) { $0 + $1.count })

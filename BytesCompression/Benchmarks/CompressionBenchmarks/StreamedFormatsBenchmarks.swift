@@ -3,7 +3,6 @@ import Bytes
 import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 import Foundation
 
 // The single-file formats added for `.Z`, `.lz4`, and `.lzfse` (Writeups/Archives-Plan-2026-11-27.md, step 6), decoded
@@ -90,7 +89,7 @@ final class StreamedFormatFixture {
 enum StreamedFormatFixtures {
     /// `compress -c` (16-bit codes) of `data`.
     static func lzw(_ data: [UInt8], key: String) -> [UInt8] {
-        Fixtures.cached("\(key).compress-b16") { try! ExternalTool.output("/usr/bin/compress", ["-c"], input: data) }
+        Fixtures.cached("\(key).compress-b16") { try! ExternalTool.output(ExternalTool.systemTool("compress")!, ["-c"], input: data) }
     }
 
     /// `lz4 OPTIONS -c` of `data` (Homebrew's lz4; its version in the key).
@@ -135,14 +134,29 @@ enum StreamedFormatFixtures {
             }
         }
 
+        /// The kinds whose encoder is here: the system's `compress`, Homebrew's (or the distribution's) `lz4`, and
+        /// Apple's Compression for its frames.
+        static var available: [Self] {
+            let compress = ExternalTool.systemTool("compress") != nil
+            let lz4 = ExternalTool.locate("lz4") != nil
+            return allCases.filter { kind in
+                switch kind {
+                case .lzw: compress
+                case .lz4Frame, .lz4FrameDependent: lz4
+                case .lzfse, .appleLZ4: BytesReferenceCodecs.AppleCompression.isAvailable
+                case .lzip, .lzma: true
+                }
+            }
+        }
+
         /// `data`'s stream, cached under `key`.
         func encode(_ data: [UInt8], key: String) -> [UInt8] {
             switch self {
             case .lzw: StreamedFormatFixtures.lzw(data, key: key)
             case .lz4Frame: StreamedFormatFixtures.lz4Frame(data, [], key: key)
             case .lz4FrameDependent: StreamedFormatFixtures.lz4Frame(data, ["-B4", "-BD"], key: key)
-            case .lzfse: Fixtures.cached("\(key).apple-lzfse") { LZFixtures.appleEncode(data, COMPRESSION_LZFSE) }
-            case .appleLZ4: Fixtures.cached("\(key).apple-lz4") { LZFixtures.appleEncode(data, COMPRESSION_LZ4) }
+            case .lzfse: Fixtures.cached("\(key).apple-lzfse") { LZFixtures.appleEncode(data, .lzfse) }
+            case .appleLZ4: Fixtures.cached("\(key).apple-lz4") { LZFixtures.appleEncode(data, .lz4) }
             case .lzip: StreamedFormatFixtures.lzip(data, key: key)
             case .lzma: Fixtures.cached("\(key).lzma1-5.8-6") { lzma1Encode(data) }
             }
@@ -159,9 +173,10 @@ func registerStreamedFormatsBenchmarks() {
         }
     }
     let samples = [Fixtures.silesia("dickens"), Fixtures.silesia("dickens", limit: 1_000_003), Fixtures.silesia("samba"), Fixtures.silesia("x-ray")]
+    let kinds = StreamedFormatFixtures.Kind.available
     for sample in samples.compactMap(\.self) {
         let configuration = Fixtures.configuration(forByteCount: sample.byteCount)
-        for kind in StreamedFormatFixtures.Kind.allCases {
+        for kind in kinds {
             let name = kind.rawValue
             let fixture = Lazy { StreamedFormatFixture(sample.bytes, kind.encode(sample.bytes, key: "\(sample.name)-\(sample.byteCount)"), kind.format) }
             let check: (StreamedFormatFixture, Int) -> Bool = { f, count in count == f.original.count }
@@ -186,7 +201,7 @@ func registerStreamedFormatsAllocationBenchmarks() {
         let text = (0..<40_000).map { _ in "word\(generator.next() % 5_000) " }.joined()
         return Array(text.utf8) + Fixtures.noise(700_000, seed: 4) + [UInt8](repeating: 7, count: 900_000) + Fixtures.json(count: 3_000)
     }
-    for kind in StreamedFormatFixtures.Kind.allCases {
+    for kind in StreamedFormatFixtures.Kind.available {
         let fixture = Lazy { () -> StreamedFormatFixture in
             let data = content.value
             return StreamedFormatFixture(data, kind.encode(data, key: "gate-\(data.count)"), kind.format)

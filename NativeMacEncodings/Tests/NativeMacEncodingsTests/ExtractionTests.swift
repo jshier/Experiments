@@ -6,7 +6,6 @@ import DiskTestSupport
 import Foundation
 import NativeMacEncodings
 import NativeMacEncodingsTestSupport
-import System
 import Testing
 
 /// What an extraction does besides decoding: the destination's quarantine, progress, cancellation, and volumes that keep
@@ -145,7 +144,7 @@ import Testing
     .enabled(if: ProcessInfo.processInfo.environment["NATIVEMACENCODINGS_INPUTS"] != nil, "set NATIVEMACENCODINGS_INPUTS to run")
 )
 struct SystemEncodedTests {
-    @Test func decodeToTheirOriginals() async throws {
+    @Test(.systemTools("cmp")) func decodeToTheirOriginals() async throws {
         let inputs = try URL(filePath: #require(ProcessInfo.processInfo.environment["NATIVEMACENCODINGS_INPUTS"]), directoryHint: .isDirectory)
         let names = try FileManager.default.contentsOfDirectory(atPath: inputs.path(percentEncoded: false)).filter { !$0.hasPrefix(".") && $0 != "plain" }
         for name in names.sorted() where name.hasSuffix(".uu") || name.hasSuffix(".hqx") || name.hasSuffix(".bin") || name.hasSuffix(".as") {
@@ -158,7 +157,7 @@ struct SystemEncodedTests {
             defer { destination.close() }
             let summary = try await file.extract(into: destination)
             let original = inputs.appending(path: "plain/\(summary.names[0])")
-            try ExternalTool.run("/usr/bin/cmp", [original.path(percentEncoded: false), out.appending(path: summary.names[0]).path(percentEncoded: false)])
+            try ExternalTool.run(#require(ExternalTool.systemTool("cmp")), [original.path(percentEncoded: false), out.appending(path: summary.names[0]).path(percentEncoded: false)])
         }
     }
 }
@@ -166,7 +165,7 @@ struct SystemEncodedTests {
 /// exFAT and FAT keep extended attributes in `._NAME` files, which the kernel makes: the resource fork and Finder info
 /// read back as on APFS.
 @Suite(.bulk, .diskLifetimes) struct VolumeBulkTests {
-    @Test(arguments: [TestVolume.FileSystem.exFAT, .fat32, .hfsPlus])
+    @Test(.needs(.diskImages), arguments: [TestVolume.FileSystem.exFAT, .fat32, .hfsPlus])
     func forksOnOtherVolumes(fileSystem: TestVolume.FileSystem) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeMacEncodingsTests")
         defer { directory.remove() }

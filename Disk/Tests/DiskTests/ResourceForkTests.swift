@@ -1,17 +1,15 @@
 import BytesAsync
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import System
 import Testing
 
 /// A resource fork the source writes (`FileOutput.writeResourceFork`): gathered and set when the file is finished, or
 /// appended by position as it comes; in any order with the data.
-@Suite(.diskLifetimes) struct ResourceForkTests {
+@Suite(.diskLifetimes, .needs(.extendedAttributes)) struct ResourceForkTests {
     static let forkName = "com.apple.ResourceFork"
 
     /// Every fork size around the limits (the exFAT minimum of 286 bytes, the gathering capacity of 1 MiB), before,
@@ -152,7 +150,7 @@ import Testing
 
     /// The fork is set before the quarantine and the attributes: a read-only mode doesn't stop it (`fsetxattr` checks
     /// the file's mode), and the times given stay (the fork doesn't touch them after they're set).
-    @Test func setsQuarantineAndTimesAfterTheFork() async throws {
+    @Test(.needs(.creationTimes)) func setsQuarantineAndTimesAfterTheFork() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let quarantine = Array("0083;673e3000;Safari;".utf8)
@@ -187,8 +185,8 @@ import Testing
             #expect(extendedAttribute("com.apple.quarantine", of: url) == quarantine, "f\(index)")
             let info = try #require(stat(url))
             #expect(info.st_mode & 0o7777 == 0o444, "f\(index)")
-            #expect(info.st_mtimespec.tv_sec == 1_000_000_000 && info.st_mtimespec.tv_nsec == 123, "f\(index)")
-            #expect(info.st_birthtimespec.tv_sec == 900_000_000, "f\(index)")
+            #expect(info.modificationTimespec.tv_sec == 1_000_000_000 && info.modificationTimespec.tv_nsec == 123, "f\(index)")
+            #expect(info.creationTimespec.tv_sec == 900_000_000, "f\(index)")
         }
     }
 
@@ -406,7 +404,7 @@ extension ResourceForkTests {
     /// exFAT and FAT32 refuse a resource fork under 286 bytes (`EINVAL` on the first write): the file is kept without
     /// it, counted as a shortfall, whether the source wrote the fork or attachments gave it. A 4 KiB fork is kept, a
     /// large one too (set a buffer at a time, its pieces as small as the source likes).
-    @Test(.timeLimit(.minutes(1)), arguments: [TestVolume.FileSystem.exFAT, .fat32])
+    @Test(.needs(.diskImages), .timeLimit(.minutes(1)), arguments: [TestVolume.FileSystem.exFAT, .fat32])
     func smallForksAreShortfallsOnFAT(_ fileSystem: TestVolume.FileSystem) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

@@ -4,7 +4,6 @@ import Disk
 import DiskTesting
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// Archives written here, a header at a time: one folder per ``Folder`` (one coder each), its substreams in order, then

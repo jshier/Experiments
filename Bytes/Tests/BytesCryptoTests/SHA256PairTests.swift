@@ -1,7 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 
@@ -142,7 +142,7 @@ import Testing
             }
             for i in 0..<3 {
                 var copy = hashes[i]
-                let expected = Array(CryptoKit.SHA256.hash(data: messages[i]))
+                let expected = Array(Crypto.SHA256.hash(data: messages[i]))
                 #expect(copy.finalize().array == expected, "round \(round), hash \(i), a copy")
                 #expect(hashes[i].finalize().array == expected, "round \(round), hash \(i)")
             }
@@ -162,7 +162,7 @@ import Testing
         let first = rng.bytes(lengths.0), second = rng.bytes(lengths.1)
         var a = HMAC<SHA256>(key: firstKey.span.bytes), b = HMAC<SHA256>(key: secondKey.span.bytes)
         HMAC.update(&a, with: first.span.bytes, &b, with: second.span.bytes)
-        #expect(a.finalize() == Array(CryptoKit.HMAC<CryptoKit.SHA256>.authenticationCode(for: first, using: SymmetricKey(data: firstKey))))
-        #expect(b.finalize() == Array(CryptoKit.HMAC<CryptoKit.SHA256>.authenticationCode(for: second, using: SymmetricKey(data: secondKey))))
+        #expect(a.finalize() == Array(Crypto.HMAC<Crypto.SHA256>.authenticationCode(for: first, using: SymmetricKey(data: firstKey))))
+        #expect(b.finalize() == Array(Crypto.HMAC<Crypto.SHA256>.authenticationCode(for: second, using: SymmetricKey(data: secondKey))))
     }
 }

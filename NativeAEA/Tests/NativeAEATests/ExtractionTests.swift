@@ -5,7 +5,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// Extraction: trees `aa archive` makes from real directories, Xcode-style streams with APFS compression (`AFT`),
@@ -48,7 +47,7 @@ import Testing
         let (source, stream) = try Self.tree.get()
         let url = try makeAEA(stream, keys: keys, in: directory, compression: "copy", blockSize: "64k")
         let expected = try readTree(source, including: .entries)
-        let before = getumask()
+        let before = Umask.current
         for round in 0..<3 {
             let destinations = (0..<8).map { directory.path("out-\(round)-\($0)") }
             try await withThrowingTaskGroup(of: Void.self) { group in
@@ -63,7 +62,7 @@ import Testing
                 }
                 try await group.waitForAll()
             }
-            #expect(getumask() == before, "round \(round)")
+            #expect(Umask.current == before, "round \(round)")
             for destination in destinations {
                 #expect(try readTree(destination, including: .entries) == expected, "\(destination.lastPathComponent)")
             }
@@ -96,8 +95,8 @@ import Testing
                 var extracted = stat(), original = stat()
                 lstat(destination.appending(path: path).path, &extracted)
                 lstat(source.appending(path: path).path, &original)
-                #expect(extracted.st_mtimespec.tv_sec == original.st_mtimespec.tv_sec, "\(path)")
-                #expect(extracted.st_mtimespec.tv_nsec == original.st_mtimespec.tv_nsec, "\(path)")
+                #expect(extracted.modificationTimespec.tv_sec == original.modificationTimespec.tv_sec, "\(path)")
+                #expect(extracted.modificationTimespec.tv_nsec == original.modificationTimespec.tv_nsec, "\(path)")
             }
         }
     }

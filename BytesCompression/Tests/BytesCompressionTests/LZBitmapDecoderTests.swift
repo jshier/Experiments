@@ -1,8 +1,8 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
-import Compression
 import Testing
 
 // MARK: - References
@@ -10,23 +10,19 @@ import Testing
 /// Compression's LZBITMAP encoding of `data` (the only encoder: there is no other source of streams).
 func lzbitmapCompress(_ data: [UInt8]) -> [UInt8] {
     if data.isEmpty { return [0x5A, 0x42, 0x4D, 0x09, 6, 0, 0, 0, 0, 0] } // Compression encodes nothing as nothing.
-    var output = [UInt8](repeating: 0, count: data.count + data.count / 1024 + 64)
-    let count = data.withUnsafeBufferPointer { input in
-        output.withUnsafeMutableBufferPointer { output in
-            compression_encode_buffer(output.baseAddress!, output.count, input.baseAddress!, input.count, nil, COMPRESSION_LZBITMAP)
-        }
+    guard let output = AppleCompression.encode(data, .lzbitmap, capacity: data.count + data.count / 1024 + 64) else {
+        preconditionFailure("compression_encode_buffer failed")
     }
-    precondition(count > 0)
-    return Array(output[..<count])
+    return output
 }
 
 /// Compression's decoding into `capacity` bytes: what it wrote (its buffer API returns 0 for corrupt input,
 /// and what fits when the output is too small; its stream API doesn't support LZBITMAP).
 func appleLZBitmapDecode(_ data: [UInt8], capacity: Int) -> [UInt8] {
     var output = [UInt8](repeating: 0, count: max(capacity, 1))
-    let count = data.withUnsafeBufferPointer { input in
-        output.withUnsafeMutableBufferPointer { output in
-            input.isEmpty ? 0 : compression_decode_buffer(output.baseAddress!, capacity, input.baseAddress!, input.count, nil, COMPRESSION_LZBITMAP)
+    let count = data.withUnsafeBytes { input in
+        output.withUnsafeMutableBytes { output in
+            input.isEmpty ? 0 : AppleCompression.decode(input, into: UnsafeMutableRawBufferPointer(rebasing: output[..<capacity]), .lzbitmap, scratch: nil)
         }
     }
     return Array(output[..<count])
@@ -226,7 +222,7 @@ struct CraftedChunk {
 
 // MARK: - Tests
 
-@Suite("LZBITMAP decoder")
+@Suite("LZBITMAP decoder", .appleReference("Compression"))
 struct LZBitmapDecoderTests {
     /// Inputs: text, random bytes, runs, short periods, and mixes, cut to `size`.
     static func content(_ kind: Int, size: Int) -> [UInt8] {
@@ -652,7 +648,7 @@ struct LZBitmapDecoderTests {
 }
 
 /// 3,600 corruption trials and 7 MB through one decoder.
-@Suite(.bulk) struct LZBitmapDecoderBulkTests {
+@Suite(.bulk, .appleReference("Compression")) struct LZBitmapDecoderBulkTests {
     @Test(arguments: [0, 3, 4])
     func corruption(kind: Int) { LZBitmapDecoderTests.checkCorruption(kind: kind, trials: 400) }
 

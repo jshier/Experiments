@@ -1,7 +1,11 @@
 import BytesAsync
-import Darwin
 import Dispatch
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// What a writer lends a lane for one job (a pointer into its buffers or its path): the writer waits for the job, so the
 /// memory stays valid and nothing else uses it until the job returns.
@@ -166,12 +170,18 @@ final class FileSystemLanes: @unchecked Sendable {
         }
         guard starts else { return }
         let queue = DispatchQueue.global(qos: Self.currentQualityOfService)
+        #if canImport(Darwin)
         // Unsafe: `dispatch_async_f` with this object, retained, as its context. Safe: the function takes the context
         // back exactly once (`takeRetainedValue`), on the lane's thread; the queue is a global one (never freed).
         unsafe dispatchAsyncF(Unmanaged.passUnretained(queue).toOpaque(), Unmanaged.passRetained(self).toOpaque()) { context in
             // Unsafe: the context passed above. Safe: this object, retained for this call, released here.
             unsafe Unmanaged<FileSystemLanes>.fromOpaque(context!).takeRetainedValue().drain()
         }
+        #else
+        // Linux: Dispatch's `DispatchQueue` is a Swift object wrapping the C queue, not the queue itself, so it can't be
+        // passed to `dispatch_async_f`: a block (2 allocations a lane start, not a job).
+        queue.async { self.drain() }
+        #endif
     }
 
     /// A lane: runs jobs until the queue is empty, with a core of the lanes' own (an idle one, or made), which it keeps
@@ -269,10 +279,12 @@ final class FileSystemLanes: @unchecked Sendable {
 /// DispatchQueue.async"): a function and a context, where `DispatchQueue.async` copies a block for every call (2
 /// allocations a lane start). Declared as `<dispatch/queue.h>` does: a queue (an object pointer), a context, and a
 /// function of the context (`dispatch_function_t`); called directly, the C calling convention (`@_extern(c)`).
+#if canImport(Darwin)
 @_extern(c, "dispatch_async_f")
 private func dispatchAsyncF(
     _ queue: UnsafeMutableRawPointer, _ context: UnsafeMutableRawPointer?, _ work: @convention(c) (UnsafeMutableRawPointer?) -> Void
 )
+#endif
 
 /// One job for a file system lane, reused: the submitter's call (its values and a body that captures nothing), its
 /// result, and the continuation the lane resumes. The submitter takes a node from the lanes' free list (or makes one:

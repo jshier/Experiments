@@ -4,7 +4,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeMacEncodings
-import System
 import Testing
 
 /// StuffIt's split files, made here as XADMaster reads them (no sample has been found): parts found beside the opened

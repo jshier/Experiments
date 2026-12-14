@@ -1,7 +1,6 @@
 internal import Bytes
 import Disk
 import Foundation
-import System
 
 /// Something that happened while planning an extraction, for progress reporting. Events arrive in archive
 /// order, as each archive is planned, before its files are written.
@@ -269,7 +268,7 @@ public struct ZipExtractor: ~Copyable {
         self.stopOnFirstError = stopOnFirstError
         self.progress = progress
         self.duplicates = duplicates
-        umask = getumask()
+        umask = Umask.current
     }
 
     /// Ends planning: the planner goes back to the extraction.

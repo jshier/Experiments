@@ -3,8 +3,10 @@ import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import Foundation
-import Security
 import Testing
+#if canImport(Security)
+import Security
+#endif
 
 // X.509 parsing: the system's root certificates, Apple's Xcode archive signing chain, and chains OpenSSL makes at
 // test time, each field checked against OpenSSL's `x509` output and Security (signatures verified with the parsed
@@ -14,9 +16,26 @@ import Testing
 /// Homebrew's OpenSSL, else the system's LibreSSL.
 let opensslPath: String? = ExternalTool.locate("openssl")
 
-/// The system's root certificates as PEM, from `security`; nil if it isn't available.
-let systemRootsPEM: String? = (try? ExternalTool.output("/usr/bin/security", ["find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain"]))
-    .map { String(decoding: $0, as: UTF8.self) }
+/// Whether `openssl` sets a certificate's dates (`-not_before`, `-not_after`: OpenSSL 3.4 and later), which
+/// `GeneratedCertificates` needs. Ubuntu 24.04's is 3.0.
+let opensslMakesCertificates: Bool = {
+    guard let openssl = opensslPath, let output = try? ExternalTool.output(openssl, ["version"]) else { return false }
+    let words = String(decoding: output, as: UTF8.self).split(separator: " ")
+    guard words.count > 1, words[0] == "OpenSSL" else { return false }
+    let version = words[1].split(separator: ".").compactMap { Int($0) }
+    return version.count >= 2 && (version[0], version[1]) >= (3, 4)
+}()
+
+/// The system's root certificates as PEM: from `security` on Apple's platforms, else the CA bundle Debian and
+/// Ubuntu install (Mozilla's roots, no Apple ones); nil if neither is available.
+let systemRootsPEM: String? = {
+    #if canImport(Darwin)
+    (try? ExternalTool.output("/usr/bin/security", ["find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain"]))
+        .map { String(decoding: $0, as: UTF8.self) }
+    #else
+    try? String(contentsOfFile: "/etc/ssl/certs/ca-certificates.crt", encoding: .utf8)
+    #endif
+}()
 
 /// The certificate chain in an Apple Encrypted Archive's authentication data: Xcode's beta archive, when it's here.
 /// The header is `AEA1`, the profile, the data's size (UInt32, little-endian), then the data: entries of a UInt32
@@ -190,6 +209,7 @@ let extendedKeyUsageNames: [ASN1ObjectIdentifier: String] = [
     .codeSigning: "Code Signing", .emailProtection: "E-mail Protection", .timeStamping: "Time Stamping", .ocspSigning: "OCSP Signing",
 ]
 
+#if canImport(Security)
 /// Security's algorithm for verifying a certificate signature, or nil for ones it can't (or the tests don't) check.
 func securityAlgorithm(_ identifier: ASN1ObjectIdentifier) -> SecKeyAlgorithm? {
     switch identifier {
@@ -223,27 +243,40 @@ func verifies(_ certificate: borrowing X509Certificate, issuedBy issuer: borrowi
     let signature = Data([UInt8](copying: certificate.signature))
     return SecKeyVerifySignature(key, algorithm, tbs as CFData, signature as CFData, nil)
 }
+#else
+/// Whether `certificate`'s signature verifies with `issuer`'s key. Without Security (Linux), BytesCrypto's own
+/// `isSigned(by:)`: no second opinion, but the expected answers (OpenSSL's chains, the wrong issuer) still hold. Nil
+/// where the Security form is nil (other algorithms) and on P-521, which Security verifies and BytesCrypto doesn't.
+func verifies(_ certificate: borrowing X509Certificate, issuedBy issuer: borrowing X509Certificate) -> Bool? {
+    let checked: [ASN1ObjectIdentifier] = [
+        .ecdsaWithSHA256, .ecdsaWithSHA384, .ecdsaWithSHA512,
+        .sha1WithRSAEncryption, .sha256WithRSAEncryption, .sha384WithRSAEncryption, .sha512WithRSAEncryption,
+    ]
+    guard checked.contains(certificate.signatureAlgorithm), issuer.namedCurve != .secp521r1 else { return nil }
+    return certificate.isSigned(by: issuer)
+}
+#endif
 
-/// Checks every field of `der` against OpenSSL's output and Security's parse of the same certificate.
+/// Checks every field of `der` against OpenSSL's output and (on Apple's platforms) Security's parse of the same
+/// certificate.
 func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) throws {
     let certificate = try X509Certificate(derEncoded: der.span.bytes)
     #expect([UInt8](copying: certificate.der) == der)
     let base64 = Data(der).base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
     let pem = "-----BEGIN CERTIFICATE-----\n\(base64)\n-----END CERTIFICATE-----\n"
     let fields = try #require(OpenSSLFields(pem: pem, openssl: openssl, scratch: scratch), "\(label): openssl x509 failed")
-    let secCertificate = try #require(SecCertificateCreateWithData(nil, Data(der) as CFData), "\(label): Security rejects it")
+    #if canImport(Security)
+    try crossCheckWithSecurity(certificate, der: der, label: label)
+    #endif
 
-    // Serial number: OpenSSL prints the magnitude's hex; Security returns the contents.
+    // Serial number: OpenSSL prints the magnitude's hex.
     let serial = [UInt8](copying: certificate.serialNumber)
-    #expect(Data(serial) == SecCertificateCopySerialNumberData(secCertificate, nil) as Data?, "\(label): serial")
     let serialHex = serial.drop { $0 == 0 }.map { String(format: "%02X", $0) }.joined()
     #expect(serialHex == fields.serialHex || (serialHex.isEmpty && fields.serialHex == "00"), "\(label): serial \(serialHex) vs \(fields.serialHex)")
 
     // Validity.
     #expect(fields.notBefore?.timeIntervalSince1970 == TimeInterval(certificate.notBefore.secondsSince1970), "\(label): notBefore \(certificate.notBefore)")
     #expect(fields.notAfter?.timeIntervalSince1970 == TimeInterval(certificate.notAfter.secondsSince1970), "\(label): notAfter \(certificate.notAfter)")
-    #expect(SecCertificateCopyNotValidBeforeDate(secCertificate).map { ($0 as Date).timeIntervalSince1970 } == TimeInterval(certificate.notBefore.secondsSince1970))
-    #expect(SecCertificateCopyNotValidAfterDate(secCertificate).map { ($0 as Date).timeIntervalSince1970 } == TimeInterval(certificate.notAfter.secondsSince1970))
 
     // Algorithms and the key.
     if let names = opensslNames[certificate.signatureAlgorithm] {
@@ -260,14 +293,7 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
     } else {
         #expect(certificate.namedCurve == nil)
     }
-    if let key = SecCertificateCopyKey(secCertificate), let external = SecKeyCopyExternalRepresentation(key, nil) {
-        #expect([UInt8](copying: certificate.publicKey) == [UInt8](external as Data), "\(label): public key")
-    }
-
-    // Names: the common name as Security reads it, and in OpenSSL's RFC 2253 subject.
-    var commonName: CFString?
-    SecCertificateCopyCommonName(secCertificate, &commonName)
-    #expect(certificate.subject.commonName == commonName as String?, "\(label): common name")
+    // Names: the common name in OpenSSL's RFC 2253 subject.
     if let name = certificate.subject.commonName {
         #expect(fields.subjectRFC2253.contains("CN=" + name.replacingOccurrences(of: ",", with: "\\,").replacingOccurrences(of: "+", with: "\\+")),
                 "\(label): \(name) in \(fields.subjectRFC2253)")
@@ -317,6 +343,23 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
     }
 }
 
+#if canImport(Security)
+/// `crossCheck`'s Security half: the serial number, validity, public key, and common name as Security reads `der`.
+func crossCheckWithSecurity(_ certificate: borrowing X509Certificate, der: [UInt8], label: String) throws {
+    let secCertificate = try #require(SecCertificateCreateWithData(nil, Data(der) as CFData), "\(label): Security rejects it")
+    // Serial number: Security returns the contents.
+    #expect(Data([UInt8](copying: certificate.serialNumber)) == SecCertificateCopySerialNumberData(secCertificate, nil) as Data?, "\(label): serial")
+    #expect(SecCertificateCopyNotValidBeforeDate(secCertificate).map { ($0 as Date).timeIntervalSince1970 } == TimeInterval(certificate.notBefore.secondsSince1970))
+    #expect(SecCertificateCopyNotValidAfterDate(secCertificate).map { ($0 as Date).timeIntervalSince1970 } == TimeInterval(certificate.notAfter.secondsSince1970))
+    if let key = SecCertificateCopyKey(secCertificate), let external = SecKeyCopyExternalRepresentation(key, nil) {
+        #expect([UInt8](copying: certificate.publicKey) == [UInt8](external as Data), "\(label): public key")
+    }
+    var commonName: CFString?
+    SecCertificateCopyCommonName(secCertificate, &commonName)
+    #expect(certificate.subject.commonName == commonName as String?, "\(label): common name")
+}
+#endif
+
 @Suite struct X509Tests {
     /// Every system root parses, and over 100 are self-signed (by Security, with the parsed key); one root of each
     /// kind (`systemRootSample`) is checked field by field against OpenSSL and Security. `X509BulkTests` checks every
@@ -335,7 +378,11 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         }
         #expect(selfSigned > 100)
         try Self.crossCheckRoots(systemRootSample)
-        try Self.checkAppleRootCAG3(roots)
+    }
+
+    /// Apple Root CA - G3's fields: a root Apple's platforms have, and Mozilla's bundle doesn't.
+    @Test(.enabled(if: systemRoot(named: "Apple Root CA - G3") != nil, "needs Apple's roots")) func appleRootCAG3() throws {
+        try Self.checkAppleRootCAG3(X509Certificate.decodePEM(#require(systemRootsPEM)))
     }
 
     /// Each root against OpenSSL's and Security's reading of it (`crossCheck`), returning how many are self-signed.
@@ -407,7 +454,7 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         }
     }
 
-    @Test(.enabled(if: opensslPath != nil)) func generatedCertificates() throws {
+    @Test(.enabled(if: opensslMakesCertificates, "needs OpenSSL 3.4 or later")) func generatedCertificates() throws {
         let generated = try #require(GeneratedCertificates(), "openssl couldn't make the test certificates")
         defer { generated.remove() }
         for name in generated.files.keys.sorted() {
@@ -513,9 +560,11 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
 
     /// Every prefix of real certificates throws; random byte flips throw or parse, and whatever parses can be read
     /// in full. Nothing traps.
-    @Test func truncationsAndFlips() throws {
+    @Test(.enabled(if: opensslMakesCertificates || systemRootsPEM != nil || xcodeArchiveChainPEM != nil,
+                   "needs certificates: OpenSSL 3.4 or later, the system roots, or the Xcode archive"))
+    func truncationsAndFlips() throws {
         var samples: [[UInt8]] = []
-        if let generated = GeneratedCertificates() {
+        if opensslMakesCertificates, let generated = GeneratedCertificates() {
             defer { generated.remove() }
             for name in generated.files.keys.sorted() {
                 try samples.append(generated.der(name))

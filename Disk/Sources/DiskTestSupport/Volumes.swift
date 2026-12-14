@@ -34,9 +34,16 @@ public final class TestVolume: Sendable {
     /// Where it's mounted.
     public let url: URL
 
+    /// Whether disk images can be made and attached here: `hdiutil` is (macOS). Tests that need one carry DiskTesting's
+    /// `.needs(.diskImages)`.
+    public static let isSupported = FileManager.default.isExecutableFile(atPath: "/usr/bin/hdiutil")
+
     /// Makes a `size` image of `fileSystem` in `directory` and attaches it there (`-nobrowse`: the Finder doesn't
     /// show it).
+    ///
+    /// - Throws: ``Unsupported`` where ``isSupported`` is `false`; what `hdiutil` fails with.
     public init(_ fileSystem: FileSystem, in directory: URL, size: String = "64m") throws {
+        guard Self.isSupported else { throw Unsupported(.diskImages) }
         self.fileSystem = fileSystem
         let name = fileSystem.rawValue.filter(\.isLetter)
         let image = directory.appending(path: "\(name).dmg").path(percentEncoded: false)

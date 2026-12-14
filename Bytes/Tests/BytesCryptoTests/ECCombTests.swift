@@ -1,6 +1,6 @@
 import BytesCrypto
 import BytesTesting
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 
@@ -69,18 +69,18 @@ import Testing
     @Test func publicKeysMatchCryptoKit() throws {
         for scalar in Self.scalars {
             let ours = try BytesCrypto.P256.PrivateKey(rawRepresentation: scalar.span.bytes).publicKey.x963Representation
-            let theirs = try CryptoKit.P256.Signing.PrivateKey(rawRepresentation: scalar).publicKey.x963Representation
+            let theirs = try Crypto.P256.Signing.PrivateKey(rawRepresentation: scalar).publicKey.x963Representation
             #expect(ours == Array(theirs), "\(Self.hex(scalar))")
         }
     }
 
     /// The variable-base ladder (ECDH) over the edge scalars, against a fixed peer.
     @Test func p256SharedSecretsMatchCryptoKit() throws {
-        let peer = try CryptoKit.P256.KeyAgreement.PrivateKey(rawRepresentation: Self.scalars[Self.scalars.count - 1]).publicKey
+        let peer = try Crypto.P256.KeyAgreement.PrivateKey(rawRepresentation: Self.scalars[Self.scalars.count - 1]).publicKey
         let ourPeer = try BytesCrypto.P256.PublicKey(x963Representation: Array(peer.x963Representation).span.bytes)
         for scalar in Self.scalars {
             let ours = try BytesCrypto.P256.PrivateKey(rawRepresentation: scalar.span.bytes).sharedSecret(with: ourPeer).array
-            let theirs = try CryptoKit.P256.KeyAgreement.PrivateKey(rawRepresentation: scalar)
+            let theirs = try Crypto.P256.KeyAgreement.PrivateKey(rawRepresentation: scalar)
                 .sharedSecretFromKeyAgreement(with: peer).withUnsafeBytes { Array($0) }
             #expect(ours == theirs, "\(Self.hex(scalar))")
         }
@@ -100,12 +100,12 @@ import Testing
 
     /// P-384 has no comb: its public keys come from the ladder too.
     static func p384Check(_ scalars: [[UInt8]]) throws {
-        let peer = try CryptoKit.P384.KeyAgreement.PrivateKey(rawRepresentation: Self.scalars384[Self.scalars384.count - 1])
+        let peer = try Crypto.P384.KeyAgreement.PrivateKey(rawRepresentation: Self.scalars384[Self.scalars384.count - 1])
             .publicKey
         let ourPeer = try BytesCrypto.P384.PublicKey(x963Representation: Array(peer.x963Representation).span.bytes)
         for scalar in scalars {
             let ours = try BytesCrypto.P384.PrivateKey(rawRepresentation: scalar.span.bytes)
-            let theirs = try CryptoKit.P384.KeyAgreement.PrivateKey(rawRepresentation: scalar)
+            let theirs = try Crypto.P384.KeyAgreement.PrivateKey(rawRepresentation: scalar)
             #expect(ours.publicKey.x963Representation == Array(theirs.publicKey.x963Representation), "\(Self.hex(scalar))")
             let secret = try theirs.sharedSecretFromKeyAgreement(with: peer).withUnsafeBytes { Array($0) }
             #expect(ours.sharedSecret(with: ourPeer).array == secret, "\(Self.hex(scalar))")

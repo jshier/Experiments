@@ -1,6 +1,10 @@
 import BytesAsync
-import Darwin
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The write jobs' states, for ``DuplicatePolicy/keepLast``: a later entry that replaces an earlier file supersedes it
 /// while it's queued (its writer skips it), or waits until it's done and then sets it aside.
@@ -280,10 +284,10 @@ final class FileIdentities: @unchecked Sendable {
     // Unchecked: the directory and chunks are written by the planner only, before any job naming their slots is pushed;
     // each slot by one writer (or the planner), read only after the writers end. See above.
     struct Identity: Equatable {
-        var device: Int32
+        var device: dev_t
         /// Whether it was recorded: a slot whose file wasn't made (skipped, failed) stays zero.
         var recorded: Bool
-        var inode: UInt64
+        var inode: ino_t
     }
 
     static var chunkShift: Int { 12 }

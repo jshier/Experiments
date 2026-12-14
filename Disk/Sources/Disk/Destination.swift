@@ -1,8 +1,12 @@
 import Bytes
 import BytesAsync
+#if canImport(Darwin)
 import CoreFoundation
 import Darwin
-public import System
+#elseif canImport(Glibc)
+import Foundation // names' Unicode normalization forms (Core Foundation's, on Darwin)
+import Glibc
+#endif
 
 /// What to do when something is already where an entry goes.
 public enum ExistingItemPolicy: Sendable, Hashable {
@@ -17,7 +21,7 @@ public enum ExistingItemPolicy: Sendable, Hashable {
 
 /// How an entry's permissions are applied.
 public enum PermissionPolicy: Sendable, Hashable {
-    /// The archived mode less the process's umask (read with `getumask()`, never set), as `tar` and `cp` apply it.
+    /// The archived mode less the process's umask (read with ``Umask/current``, never set), as `tar` and `cp` apply it.
     case umask
     /// The archived mode exactly, as `aa extract` and `xip --expand` restore it.
     case exact
@@ -108,7 +112,7 @@ public final class Destination: Sendable {
     /// whose inode numbers change after a file is written), so the passes after the writers can check that what they
     /// reopen by path is what was made there (``FileIdentities``). Where they don't, files have no other names either.
     let identifiesFiles: Bool
-    /// The process's umask, read once without setting it (`getumask()`): setting and restoring it raced between
+    /// The process's umask, read once without setting it (``Umask/current``): setting and restoring it raced between
     /// concurrent extractions (NativeAEA, 2026-11-19).
     let umask: mode_t
     let isRoot: Bool
@@ -146,14 +150,23 @@ public final class Destination: Sendable {
         else { DescriptorSlot(empty: .stagingParent) }
         stagingName = staging?.name
         shortfallCounters = RelaxedCounters(count: VolumeShortfalls.Kind.allCases.count)
+        #if canImport(Darwin)
         // Unknown capabilities (the call failed): assumed present, as before they were read.
         let capabilities = Sys.volumeCapabilities(root)
         compresses = capabilities.map { $0.format & UInt32(VOL_CAP_FMT_DECMPFS_COMPRESSION) != 0 } ?? true
         hasNativeExtendedAttributes = capabilities.map { $0.interfaces & UInt32(VOL_CAP_INT_EXTENDED_ATTR) != 0 } ?? true
         identifiesFiles = capabilities.map { $0.format & UInt32(VOL_CAP_FMT_PERSISTENTOBJECTIDS) != 0 } ?? false
+        #else
+        // Linux: no `decmpfs` (files plain); "native" attributes, so no AppleDouble `._` files are written beside
+        // entries (Darwin's attributes are refused and counted instead); inode numbers that stay with a file on the
+        // local file systems `VolumeKind` lists, not vfat's and exFAT's (made up as files are seen).
+        compresses = false
+        hasNativeExtendedAttributes = true
+        identifiesFiles = VolumeKind(root) == .local
+        #endif
         self.path = path
         self.options = options
-        umask = getumask()
+        umask = Umask.current
         isRoot = geteuid() == 0
         openBeneath = options.resolvesBeneath ? O_RESOLVE_BENEATH : 0
         atBeneath = options.resolvesBeneath ? AT_RESOLVE_BENEATH : 0
@@ -480,7 +493,7 @@ public final class Destination: Sendable {
                 // `CString.with`'s NUL-terminated copy, valid inside each body; `info` is a local `stat`.
                 let found = unsafe CString.with(source.span.bytes) { unsafe Sys.fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW) }
                 guard found == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_mode & S_IWUSR == 0,
-                      unsafe CString.with(source.span.bytes, { unsafe fchmodat(root, $0, (info.st_mode & 0o7777) | S_IWUSR, 0) }) == 0
+                      unsafe CString.with(source.span.bytes, { unsafe Sys.fchmodat(root, $0, (info.st_mode & 0o7777) | S_IWUSR, AT_SYMLINK_NOFOLLOW) }) == 0
                 else { throw .system("rename", path: path.appending(text).string, code: EACCES) }
                 lentWrite = info.st_mode & 0o7777
                 // Unsafe: as for the first rename.
@@ -491,13 +504,13 @@ public final class Destination: Sendable {
             }
             if moved == 0 {
                 // Unsafe: the new name to `fchmodat`. Safe: `withCString`'s, valid inside the closure.
-                if let lentWrite { _ = candidate.withCString { unsafe fchmodat(staging.parent, $0, lentWrite, 0) } }
+                if let lentWrite { _ = candidate.withCString { unsafe Sys.fchmodat(staging.parent, $0, lentWrite, AT_SYMLINK_NOFOLLOW) } }
                 discardEmptied()
                 return parentPath.appending(candidate)
             }
             guard code == EEXIST else {
                 // Unsafe: the item's name to `fchmodat`. Safe: `CString.with`'s NUL-terminated copy, valid in the body.
-                if let lentWrite { _ = unsafe CString.with(source.span.bytes) { unsafe fchmodat(root, $0, lentWrite, 0) } }
+                if let lentWrite { _ = unsafe CString.with(source.span.bytes) { unsafe Sys.fchmodat(root, $0, lentWrite, AT_SYMLINK_NOFOLLOW) } }
                 throw .system("rename", path: path.appending(text).string, code: code)
             }
         }
@@ -604,6 +617,16 @@ public final class Destination: Sendable {
     /// item by when its listing gives another. Empty for an ASCII name; a name that isn't UTF-8 has none.
     static func otherSpellings(of name: [UInt8]) -> [[UInt8]] {
         guard name.contains(where: { $0 >= 0x80 }) else { return [] }
+        #if !canImport(Darwin)
+        // Linux: Foundation's normalization (Core Foundation isn't public there).
+        guard let string = String(validating: name, as: UTF8.self) else { return [] }
+        var spellings: [[UInt8]] = []
+        for form in [string.precomposedStringWithCanonicalMapping, string.decomposedStringWithCanonicalMapping] {
+            let bytes = Array(form.utf8)
+            if bytes != name, !spellings.contains(bytes) { spellings.append(bytes) }
+        }
+        return spellings
+        #else
         let utf8 = CFStringBuiltInEncodings.UTF8.rawValue
         // Unsafe: the name's bytes to `CFStringCreateWithBytes`, which copies them. Safe: the buffer is valid inside the
         // closure, `count` bytes long.
@@ -623,6 +646,7 @@ public final class Destination: Sendable {
             if bytes != name, !spellings.contains(bytes) { spellings.append(bytes) }
         }
         return spellings
+        #endif
     }
 
     /// Renames `from` (in `fromDirectory`) to `to` (in `toDirectory`) without replacing anything: `renameatx_np` with
@@ -976,7 +1000,7 @@ public final class Destination: Sendable {
         if info.st_mode & S_IFMT == S_IFDIR {
             guard info.st_mode & 0o700 != 0o700 else { return .existed }
             // Unsafe: `name` to `fchmodat`. Safe: the caller's NUL-terminated name; read only during the call.
-            let lent = unsafe fchmodat(directory, name, (info.st_mode & 0o7777) | 0o700, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0
+            let lent = unsafe Sys.fchmodat(directory, name, (info.st_mode & 0o7777) | 0o700, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0
             Sys.countOther()
             return lent ? .lent(info.st_mode & 0o7777) : .existed
         }
@@ -1129,7 +1153,7 @@ public final class Destination: Sendable {
         // Unsafe: the path's NUL-terminated copy and the array's buffer to `readlinkat`. Safe: both valid inside their
         // closures; it writes at most `PATH_MAX` bytes, the buffer's size.
         let count = unsafe CString.with(path.span.bytes) { name in
-            target.withUnsafeMutableBytes { unsafe readlinkat(root, name, $0.baseAddress!.assumingMemoryBound(to: CChar.self), $0.count) }
+            target.withUnsafeMutableBytes { unsafe Sys.readlinkat(root, name, $0.baseAddress!.assumingMemoryBound(to: CChar.self), $0.count) }
         }
         guard count >= 0 else { return nil }
         target.removeLast(target.count - count)
@@ -1382,12 +1406,16 @@ public final class Destination: Sendable {
 
     /// Copies an open file's extended ACL (if it has one) to another.
     private static func copyAccessControlList(from source: Int32, to target: Int32, path: PathRef) throws(DiskError) {
+        #if !canImport(Darwin)
+        return // Linux: no extended ACLs (and Disk set none on the source).
+        #else
         // Unsafe: `acl_get_fd_np` returns a new ACL or `nil`. Safe: checked for `nil`; freed once, by the `defer`.
         guard let acl = unsafe acl_get_fd_np(source, ACL_TYPE_EXTENDED) else { return }
         // Unsafe: frees the ACL. Safe: the one just read, freed once, after its last use.
         defer { unsafe acl_free(UnsafeMutableRawPointer(acl)) }
         // Unsafe: the ACL to `aclSet`. Safe: live until the `defer` above.
         if unsafe Sys.aclSet(target, acl) != 0 { throw .system("acl_set", path: path, code: errno) }
+        #endif
     }
 
     /// A refused hard link to a symbolic link at `target`: a symbolic link at `path` with the same target (counted in
@@ -1399,7 +1427,7 @@ public final class Destination: Sendable {
         // Unsafe: `target` (its length) to `withParent`, its name and the buffer to `readlinkat`. Safe: NUL-terminated;
         // the buffer's 1,025 bytes, of which `readlinkat` writes at most 1,024, leaving the NUL.
         let length = try unsafe withParent(of: target, count: strlen(target)) { directory, name throws(DiskError) -> Int in
-            span.withUnsafeMutableBufferPointer { unsafe Darwin.readlinkat(directory, name, $0.baseAddress!, 1_024) }
+            span.withUnsafeMutableBufferPointer { unsafe Sys.readlinkat(directory, name, $0.baseAddress!, 1_024) }
         }
         Sys.countOther()
         // Unsafe: `target` as a `PathRef`. Safe: NUL-terminated; read at once, into the error.

@@ -2,8 +2,10 @@ import Bytes
 import BytesCrypto
 import BytesTesting
 import BytesTestSupport
-import CommonCrypto
 import Testing
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
 
 // `PBKDF2.Chain`: read at every iteration count, reached in steps of any size, against `deriveKey` and CommonCrypto,
 // and RFC 7914's PBKDF2-HMAC-SHA256 vectors through both.
@@ -25,8 +27,12 @@ import Testing
         return bytes
     }
 
-    /// CommonCrypto's PBKDF2-HMAC-SHA256.
+    /// CommonCrypto's PBKDF2-HMAC-SHA256. Where there's no CommonCrypto (Linux), `deriveKey` (RFC 7914's vectors check
+    /// it), so the chain is still compared with the one-shot derivation.
     static func reference(_ password: [UInt8], _ salt: [UInt8], _ iterations: Int, _ count: Int) -> [UInt8] {
+        #if !canImport(CommonCrypto)
+        return derive(SHA256.self, password, salt, iterations, count)
+        #else
         var key = [UInt8](repeating: 0, count: count)
         // Unsafe: CommonCrypto's pointers and lengths, each describing an array valid for the call.
         let status = password.withUnsafeBytes { p in salt.withUnsafeBytes { s in key.withUnsafeMutableBytes { k in
@@ -37,6 +43,7 @@ import Testing
         } } }
         precondition(status == kCCSuccess)
         return key
+        #endif
     }
 
     /// One iteration at a time from 1 to 40, each count's value `deriveKey`'s at that count, SHA-1 and SHA-256.

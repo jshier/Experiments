@@ -1,10 +1,10 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
 import CBrotli
 import CLZMA
-import Compression
 import Foundation
 import Testing
 
@@ -20,6 +20,9 @@ import Testing
     enum Kind: String, CaseIterable, CustomTestStringConvertible {
         case deflate, zlib, gzip, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, appleLZ4, lz4Frame, lzw
         var testDescription: String { rawValue }
+
+        /// Every kind whose sample can be made here: Apple's frames only where Compression is (every kind on macOS).
+        static let available = allCases.filter { AppleCompression.isAvailable || ($0 != .lzfse && $0 != .appleLZ4) }
 
         /// The format, a stream of it, and what the stream decodes to.
         func sample() throws -> (format: DecompressionFormat, stream: [UInt8], decoded: [UInt8]) {
@@ -39,8 +42,8 @@ import Testing
                 let properties = try LZMAProperties(byte: 0x5D, dictionarySize: 8 << 20) // liblzma's preset 6
                 return (.lzma(properties), lzma1Compress(text, options: lzmaOptions(preset: 6), marker: true), text)
             case .xz: return (.xz(), xzCompress(text, preset: 6), text)
-            case .lzfse: return (.lzfse, appleEncode(text, COMPRESSION_LZFSE), text)
-            case .appleLZ4: return (.lz4(framed: true), appleEncode(text, COMPRESSION_LZ4), text)
+            case .lzfse: return (.lzfse, appleEncode(text, .lzfse), text)
+            case .appleLZ4: return (.lz4(framed: true), appleEncode(text, .lz4), text)
             // Without the tools, the reference encoder's LZW and an empty skippable frame.
             case .lz4Frame:
                 guard ReferenceTools.lz4 != nil else { return (.lz4Frame, [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0], []) }
@@ -126,7 +129,7 @@ import Testing
     }
 
     /// Fed a byte at a time, no decoder ever holds back as much as its declared unit.
-    @Test(arguments: Kind.allCases)
+    @Test(arguments: Kind.available)
     func heldBackStaysUnderTheUnit(_ kind: Kind) throws {
         let (format, stream, decoded) = try kind.sample()
         let unit = try #require(format.maximumUnitByteCount)

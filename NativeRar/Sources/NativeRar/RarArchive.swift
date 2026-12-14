@@ -1,7 +1,6 @@
 internal import Bytes
-internal import Disk
+public import Disk
 internal import Synchronization
-public import System
 
 /// A RAR archive, opened: every volume found and mapped, its headers read, its entries listed. Read with
 /// ``extract(into:options:observer:)``, ``verify(password:)``, and ``contents(of:)``.

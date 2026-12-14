@@ -1,6 +1,9 @@
 import Bytes
+#if canImport(Darwin)
 import Darwin
-public import System
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A file opened for reading at a path of the caller's choosing: an archive's headers and blocks, read with positioned
 /// reads, or mapped (``map(access:)``). Close it with ``close()`` when the last read is done (destroying it unclosed

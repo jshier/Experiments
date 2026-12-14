@@ -1,5 +1,5 @@
 import BytesTestSupport
-import Darwin
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
@@ -16,7 +16,7 @@ import Testing
         guard descriptor >= 0 else { throw TestFailure(description: "open \(path): \(errno)") }
         defer { close(descriptor) }
         let bytes = Array(contents.utf8)
-        guard Darwin.write(descriptor, bytes, bytes.count) == bytes.count else { throw TestFailure(description: "write \(path)") }
+        guard Foundation.write(descriptor, bytes, bytes.count) == bytes.count else { throw TestFailure(description: "write \(path)") }
     }
 
     private static func makeTree(at root: URL) throws {
@@ -28,11 +28,11 @@ import Testing
         #expect(link(root.path + "/nfc/caf\u{E9}", root.path + "/second") == 0)
         try manager.createSymbolicLink(atPath: root.appending(path: "link").path, withDestinationPath: "second")
         let value = Array("value".utf8)
-        #expect(setxattr(root.appending(path: "second").path, "com.example.test", value, value.count, 0, 0) == 0)
+        try ExtendedAttributes.set("com.example.test", to: value, onItemAt: root.appending(path: "second").path)
         try manager.setAttributes([.posixPermissions: 0o4755], ofItemAtPath: root.appending(path: "second").path)
     }
 
-    @Test func recordsAndRoundTrips() throws {
+    @Test(.needs(.extendedAttributes)) func recordsAndRoundTrips() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let root = directory.path("tree")
@@ -54,7 +54,7 @@ import Testing
     }
 
     /// A name in the other normalization form is a different item (Swift's `==` on strings would call them equal).
-    @Test func matchesNamesByTheirBytes() throws {
+    @Test(.needs(.extendedAttributes)) func matchesNamesByTheirBytes() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let root = directory.path("tree")

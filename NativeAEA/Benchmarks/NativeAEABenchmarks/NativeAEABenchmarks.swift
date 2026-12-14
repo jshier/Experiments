@@ -4,7 +4,6 @@ import BytesTestSupport
 import Disk
 import Foundation
 import NativeAEA
-import System
 
 // How package-benchmark runs this executable: once to list the benchmarks, then once more for each benchmark it runs,
 // and every start runs the registration closure (`benchmarks`, below). So registration only names benchmarks;
@@ -192,7 +191,7 @@ let benchmarks: @Sendable () -> Void = {
 
         // "bytes": BytesCompression's decoder, as NativeAEA runs it. "system": Apple's Compression, the reference (until
         // 2026-11-22 NativeAEA's other backend; since then called here, through the same buffer API and scratch memory).
-        for kind in SegmentDecoderKind.allCases {
+        for kind in SegmentDecoderKind.available {
             // One 16 MiB segment, decoded: throughput is 16 MiB per iteration.
             let state = DecodeState()
             Benchmark(
@@ -226,7 +225,7 @@ let benchmarks: @Sendable () -> Void = {
         }
 
         // A decoder's state, made once per decoding task (Compression's: its scratch memory).
-        for kind in SegmentDecoderKind.allCases {
+        for kind in SegmentDecoderKind.available {
             Benchmark(
                 "Make segment decoder: \(name): \(kind)",
                 configuration: .init(setup: { _ = fixture.archive }, teardown: { fixture.close() })

@@ -1,17 +1,15 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import System
 import Testing
 
 /// APFS compression against Apple's tools: `aa extract` on the same files (LZBITMAP byte for byte; LZFSE form and
 /// contents), and `xip --expand`'s rules (LZVN) checked rule by rule (a signed `.xip` can't be made in a test).
-@Suite(.diskLifetimes) struct DecmpfsTests {
+@Suite(.diskLifetimes, .needs(.fileCompression)) struct DecmpfsTests {
     /// Writes Apple Archive streams with exactly the fields asked for, including Xcode's `AFT` (what `aa archive` can't
     /// make).
     struct ArchiveStreamWriter {
@@ -67,7 +65,7 @@ import Testing
         return files
     }
 
-    @Test(arguments: [(UInt8(14), StoragePolicy.appleArchive), (12, .appleArchiveLZFSE)])
+    @Test(.systemTools("aa"), arguments: [(UInt8(14), StoragePolicy.appleArchive), (12, .appleArchiveLZFSE)])
     func compressesAsAaExtractDoes(_ type: UInt8, _ policy: StoragePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -80,7 +78,7 @@ import Testing
         let stream = directory.path("files.aar")
         try Data(writer.bytes).write(to: stream)
         let reference = directory.path("reference")
-        try ExternalTool.run("/usr/bin/aa", ["extract", "-i", stream.path, "-d", reference.path])
+        try ExternalTool.run(#require(ExternalTool.systemTool("aa")), ["extract", "-i", stream.path, "-d", reference.path])
 
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
@@ -535,7 +533,7 @@ private final class RepeatingSource: ContentSource, @unchecked Sendable {
     func release(_ contents: Int) {}
 }
 
-@Suite(.bulk, .diskLifetimes) struct DecmpfsBulkTests {
+@Suite(.bulk, .diskLifetimes, .needs(.fileCompression)) struct DecmpfsBulkTests {
     /// zlib forks at every chunk count up to three batches, each a byte short of the boundary, on it, and a byte past
     /// it: written whole (one batch or several), streamed in three writes, and gathered (the 64 KiB staging) all read
     /// back and store the same bytes.

@@ -5,7 +5,9 @@ import Disk
 import Foundation
 import NativeAEA
 import NativeArchives
-import System
+#if canImport(FoundationNetworking)
+import FoundationNetworking // Linux's `URLSession`
+#endif
 
 /// One unarchiver for every format `NativeArchives` reads: ZIP, 7z, RAR, Apple Archive (`.aar`), Apple Encrypted
 /// Archive (`.aea`), `.xip`, tar, cpio, compressed files, and the classic Mac encodings. Without `-d`, each archive is

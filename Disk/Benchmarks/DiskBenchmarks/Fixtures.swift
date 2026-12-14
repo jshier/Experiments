@@ -1,7 +1,6 @@
 import BytesTestSupport
 import Disk
 import Foundation
-import System
 
 // How package-benchmark runs this executable: once to list the benchmarks, then once for each benchmark it runs, and
 // every start runs the registration closure. So registration only names benchmarks: trees are made lazily

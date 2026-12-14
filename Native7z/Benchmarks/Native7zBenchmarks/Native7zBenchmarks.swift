@@ -3,7 +3,6 @@ import BytesTestSupport
 import Disk
 import Foundation
 import Native7z
-import System
 
 /// The fixtures (`TestData/native7z-formats`, `Tools/test-data fetch native7z-formats`) and where extractions go.
 enum Fixtures {

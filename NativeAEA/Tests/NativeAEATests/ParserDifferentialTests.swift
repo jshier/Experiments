@@ -1,11 +1,11 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTesting
 import Foundation
 import NativeAEA
 import Synchronization
-import System
 import Testing
 
 /// The parsers rewritten on Bytes' readers (2026-12-06: tar's header record and numbers, the pax raw-attribute search,

@@ -570,6 +570,114 @@ Tool honor it), and never on PATH (the shell profile doesn't add them).
   Package.swift from `TOOLCHAIN_RUNTIME` or `TOOLCHAINS` (see SocketStream/Package.swift: no path is
   hardcoded); tests run through `Tools/toolchain NAME test`, which drives `swiftpm-testing-helper` itself.
 
+## Linux: `Tools/linux` and Apple's `container`
+
+Swift on Linux arm64, in lightweight VMs from Apple's `container` (`brew install container`; `container system start
+--enable-kernel-install` once per boot: `Tools/doctor` says whether it's running). The images are swift.org's
+official ones, always `linux/arm64`, on the newest Ubuntu that has one: `swift:X.Y.Z-resolute` (Ubuntu 26.04, the
+whole toolchain) to build, test, and run in Linux; `swift:X.Y.Z-resolute-slim` (only the runtime) to run what was
+built. `--distro noble` and the like pick another.
+
+```sh
+Tools/linux image [--slim]                       # the image for Xcode's compiler (pulls nothing)
+Tools/linux image --tools                        # the tools image `swift` and `shell` use (built on demand)
+Tools/linux swift Bytes build --target BytesBase64   # swift build/test/run/package in the tools image
+Tools/linux shell Bytes                          # bash in the tools image, in the package
+Tools/linux sdk                                  # install the matching static Linux SDK (once)
+bin="$(Tools/linux cross PACKAGE -c release)"    # build on the Mac for aarch64-swift-linux-musl: prints the bin path
+Tools/linux exec "$bin/PROGRAM" ARGS             # run a Linux program in the slim image
+Tools/linux list                                 # what Linux work left, current or stale, with sizes
+Tools/linux prune [--dry-run] [--all]            # remove the stale items (--all: everything)
+```
+
+- **The compiler decides the image.** `--toolchain NAME` (a `Tools/toolchains.json` name), else the package's
+  `.swift-toolchain`, else Xcode's. A release uses the image of its version; swift.org has none for Xcode's compiler
+  when Apple's is a patch ahead (Xcode's 6.4.4 against swift.org's 6.4.3), so the newest image of the same X.Y at or
+  below it, with a note.
+- **The newest base**: of that patch's images, the newest Ubuntu's, in the order of Ubuntu's own release list
+  (`changelogs.ubuntu.com/meta-release`, remembered a day in `~/Scratch/tools-cache.noindex/ubuntu-releases.txt`, a
+  built-in list when unreachable), so a new Ubuntu is used once swift.org publishes images for it, and one without
+  images (26.10, `stonking`, in 2026-12) or Debian's (`trixie`) is never picked. The compiler's patch comes before a
+  newer base. The choice is remembered a day (`linux-images.tsv` beside it); with Docker Hub unreachable, the best
+  image already pulled, with a note. Snapshot toolchains (`main`, `release-6.5`) use the latest nightly the same way,
+  `swiftlang/swift:nightly-main-ubuntu-resolute`/`nightly-6.5.x-ubuntu-resolute` (the newer bases' naming; older
+  ones are `nightly-main-noble`), not the snapshot's own date.
+- **The tools image** (`swift`, `shell`): the full image plus what tests and benchmarks need that it lacks, from
+  `Tools/lib/linux-tools.Containerfile`: the reference libraries' headers (`libbz2-dev`, `libdeflate-dev`,
+  `libxxhash-dev`: Ubuntu's libzstd doesn't export `ZSTD_XXH64`) and the command-line tools tests compare with or make
+  fixtures with (`zip`, `unzip`, `bsdtar`, `cpio`, `xz`, `bzip2`, `zstd`, `brotli`, `openssl`). It's named
+  `experiments-swift:<full tag>-tools-<hash of the Containerfile>`, so editing the file makes a new one, and built
+  locally on first use (`container build`, about 45 s; the builder is started with the same DNS as the VMs and stopped
+  after, unless it was already running). `--image` uses the image given and builds nothing.
+- **Building in the image** (`swift`): the Experiments directory and the package are mounted at their own paths
+  (so diagnostics' paths are the Mac's, and `../Bytes` dependencies resolve), the build goes to
+  `PACKAGE/.build-linux/IMAGE_TAG` (ignored by `.build*/`, kept between runs), and SwiftPM's repository cache to the
+  `swift-linux-cache` volume. `--scratch-path` and the target-CPU flags go right after the subcommand.
+- **Cross-compiling** (`cross`): the static Linux SDK needs the open-source toolchain of exactly its version, never
+  Xcode's, so Xcode's X.Y picks the newest registered `swift-X.Y.N` release (`swift-6.4.3`); `Tools/linux sdk`
+  installs that version's SDK from swift.org with its published checksum. The products are static (musl):
+  they run in the slim image, or any Linux arm64. Builds go to `PACKAGE/.build-linux/static-VERSION`.
+- **Target CPU** (`--cpu`): `apple-m1` by default, as arm64 macOS builds assume, so Linux and macOS code compare like
+  for like; `native` for this Mac's (`apple-m3`); `generic` for Linux's armv8-a baseline. Bytes' default traits
+  need it: the baseline has no CRC, AES, or DotProd, so `CBytesCRC`'s header leaves out what `HardwareCRC` code calls.
+- **Resources** (measured below): builds and shells get 16 CPUs and 16 GB (at most a quarter of the Mac's memory);
+  `exec` gets every CPU and 8 GB. `--cpus`/`--memory` change them.
+- **DNS:** the container network's resolver forwards to the Mac's, and a loopback proxy such as Cloudflare WARP's
+  (127.0.2.2, this Mac's) doesn't answer it: every lookup in the VM fails ("Could not resolve host"). When all the
+  Mac's resolvers are loopback, the tool passes `--dns $EXPERIMENTS_LINUX_DNS` (default 1.1.1.1); `--dns` overrides.
+- **Cleaning up** (`list`, `prune`): Linux work leaves swift.org's images (1.3 GB of layers each, about 4 GB unpacked,
+  freed with the image), the tools images built on them (stale once the Containerfile or the base changes), the
+  image builder (`container builder`, stopped after a build: listed as stale to delete, or "in use?" while running,
+  which `prune` leaves alone), each package's `.build-linux/<tag>` and `static-<version>` (1–1.5 GB for Bytes), static
+  Linux SDKs (1 GB per version), the `swift-linux-cache` volume, the lookups in `tools-cache.noindex`, and any
+  container a killed run left. `Tools/linux list` shows each with its size and status: *current* (what the tool would
+  use now, for Xcode's compiler or an installed registered toolchain), *stale* (an older image, base, or version),
+  *custom* (a build directory named by `--scratch-path`), *running* or *stopped*. Build directories come from the
+  Experiments directory, `~/Scratch`'s packages (three levels down), and `linux-builds.txt` (every directory `swift`
+  and `cross` used). `Tools/linux prune` removes the stale items and stopped containers; `--dry-run` says what it
+  would; `--all` also removes the current ones, custom builds in a `.build-linux`, the volume, and the caches (a full
+  reset). It never stops a running container or deletes a directory outside a `.build-linux`; other images (say
+  `ubuntu:24.04`) and SDKs (wasm) aren't its own and aren't listed. `Tools/doctor` notes stale items and running
+  containers.
+
+The repository's packages are macOS-first: what fails on Linux is code, not the tool. As of 2026-12-13, Bytes
+builds and passes its fast tests on Linux in all three builds (`Tools/linux swift Bytes test`, and with `--traits
+Portable` or `--disable-default-traits` and a `--scratch-path` of their own); tests comparing with Apple-only
+references are skipped there by name (`.appleReference(…)`). All of Bytes builds in release in all three builds, and
+`unwrap` and `nunzip` build and run (`Tools/linux swift NativeArchives build --product unwrap`; Disk's Linux layer:
+`Writeups/Linux-Unwrap-Plan-2026-12-13.md`), extracting the same trees as on macOS. The archive packages' tests and
+benchmarks build there through platform-neutral helpers (`Writeups/Linux-Tests-Benchmarks-Plan-2026-12-13.md`); they
+haven't been run on Linux yet. `swift test` builds every target first, benchmarks included, so one target that
+doesn't compile on Linux stops the package's tests. For a module's whole error list at once, add `--disable-index-store
+-Xswiftc -wmo` to the `build` (after one normal build of the dependencies); it writes `.o` files into the repository
+root, to delete after. The full `resolute` image has OpenSSL 3.5.5 and Mozilla's CA bundle, and no `python3`:
+tests that need more say so and are skipped.
+
+Building swift-syntax from source in release (`swift build -c release --target BytesMacros
+--disable-experimental-prebuilts` in Bytes, clean, in the full image), 2026-12-13, M3 Ultra (32 cores, 256 GB):
+
+| CPUs | Memory | Build | Peak memory |
+|---:|---:|---:|---:|
+| 16 | 16 GB | 193.5 s | 6.1 GB |
+| 32 | 32 GB | 195.0 s | 6.4 GB |
+| 16 | 8 GB | 194.8 s | 6.1 GB |
+| 32 | 12 GB | 189.5 s | 6.4 GB |
+| 8 | 8 GB | 195.3 s | 5.5 GB |
+| the Mac (Xcode's 6.4.4) | | 137.4 s | |
+
+The release build is a chain of whole-module compiles, so neither CPUs past 8 nor memory past its peak changed it.
+The debug build of the same (`-c debug`), which compiles files in parallel: 15.8 s with 8 CPUs, 13.5 s with 16,
+12.8 s with 32, peaking under 5 GB. Hence 16 CPUs and 16 GB (2.5× the largest peak): more memory buys nothing,
+whatever the Mac has. Linux in the VM was ~40% slower than the Mac on the release build (a different compiler
+build and C library as well as the VM). The build directory on the Mac's disk through the mount costs nothing: a
+debug BytesCrypto build took 11.14 s there and 11.15 s on the container's own disk; a no-op rebuild takes 3 s.
+
+Checked end to end with a scratch package using BytesBase64 (`~/Scratch/linux-swift.noindex/base64-probe`: 306
+round trips against Foundation's Base64, then 64 MiB each way): `Tools/linux swift … run -c release` in the full
+image; its dynamically linked program in the slim image (plain `ubuntu:24.04` lacks `libswiftCore.so`); and `cross`
+(15 s, a 50 MB static ELF) in the slim image and plain Ubuntu alike. Its throughput on Linux was a fraction of the
+Mac's (encode ~1.3 GiB/s against 7.0, decode ~3.9 against 8.2) in every build; not yet explained.
+
 ## Swift's LLVM vs Homebrew's
 
 There are two different LLVMs on this machine; don't mix up what they tell you.

@@ -1,9 +1,9 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
 import Testing
-import zlib
 
 // The DEFLATE decoder against zlib: what zlib encodes must decode to the original, one-shot and in pieces,
 // and corrupted streams must be rejected (never trap) exactly when zlib rejects them.

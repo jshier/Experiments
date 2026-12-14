@@ -1,8 +1,11 @@
 import Bytes
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
-import CommonCrypto
 import Testing
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
 
 // SHA-224 (SHA-256's block function from other initial values): FIPS 180-4's examples, RFC 4231's HMAC vectors, and
 // CommonCrypto (CryptoKit has no SHA-224) at every length through two blocks, on a large message in pieces, and for
@@ -13,6 +16,7 @@ import Testing
         hashed(BytesCrypto.SHA224.self, bytes, splits: [])
     }
 
+    #if canImport(CommonCrypto)
     func commonCrypto(_ bytes: [UInt8]) -> [UInt8] {
         var expected = [UInt8](repeating: 0, count: Int(CC_SHA224_DIGEST_LENGTH))
         _ = bytes.withUnsafeBytes { b in
@@ -22,6 +26,7 @@ import Testing
         }
         return expected
     }
+    #endif
 
     @Test func publishedVectors() {
         #expect(digest([]) == hex("d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"))
@@ -35,22 +40,28 @@ import Testing
     }
 
     /// Every length through two blocks and a bit: the length field in the last block or one more.
-    @Test func matchesCommonCryptoAtEveryLength() {
+    @Test(.appleReference("CommonCrypto's SHA-224"))
+    func matchesCommonCryptoAtEveryLength() {
+        #if canImport(CommonCrypto)
         var rng = SplitMix64(seed: 224)
         let bytes = rng.bytes(200)
         for length in 0...200 {
             let message = Array(bytes.prefix(length))
             #expect(digest(message) == commonCrypto(message), "\(length) bytes")
         }
+        #endif
     }
 
-    @Test func matchesCommonCryptoOnALargeMessageInPieces() {
+    @Test(.appleReference("CommonCrypto's SHA-224"))
+    func matchesCommonCryptoOnALargeMessageInPieces() {
+        #if canImport(CommonCrypto)
         var rng = SplitMix64(seed: 225)
         let bytes = rng.bytes((1 << 20) + 77)
         let expected = commonCrypto(bytes)
         for splits in [[], [1], [63, 64 * 1000 + 3], [bytes.count / 2], [bytes.count - 1]] {
             #expect(hashed(BytesCrypto.SHA224.self, bytes, splits: splits) == expected, "split at \(splits)")
         }
+        #endif
     }
 
     /// RFC 4231's test cases 1 and 2.
@@ -64,8 +75,9 @@ import Testing
     }
 
     /// HMAC-SHA224 against CommonCrypto, keys around the 64-byte block.
-    @Test(arguments: [0, 1, 28, 63, 64, 65, 200])
+    @Test(.appleReference("CommonCrypto's HMAC"), arguments: [0, 1, 28, 63, 64, 65, 200])
     func hmacMatchesCommonCrypto(keyLength: Int) {
+        #if canImport(CommonCrypto)
         var rng = SplitMix64(seed: UInt64(keyLength) &+ 226)
         let key = rng.bytes(keyLength)
         let message = rng.bytes(1000)
@@ -80,5 +92,6 @@ import Testing
             }
         }
         #expect(mac.finalize() == expected)
+        #endif
     }
 }

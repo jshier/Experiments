@@ -1,14 +1,14 @@
 import Benchmark
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 import Foundation
 
 // LZBITMAP decoding: Bytes' `LZBitmapDecoder` against Apple's Compression (`COMPRESSION_LZBITMAP`, which also
 // made every stream). Single-threaded, one call per stream, into a buffer of exactly the decompressed size.
 // (libzbitmap, an open-source decoder, was compared here until 2026-11-19, then removed: RESULTS-lzbitmap.md has the
-// last comparison and how to build it again.)
+// last comparison and how to build it again.) Every stream is Compression's, so these rows exist only where it is.
 //
 // Two shapes, from where LZBITMAP is used:
 // - "16 MB": the first 16 MiB of a Silesia file (or all of it) as one stream, as an Apple Encrypted Archive
@@ -20,17 +20,14 @@ import Foundation
 /// Apple's Compression, one call, with a scratch buffer allocated once.
 final class AppleLZBitmap {
     private let scratch = UnsafeMutableRawPointer.allocate(
-        byteCount: max(compression_decode_scratch_buffer_size(COMPRESSION_LZBITMAP), 1), alignment: 64
+        byteCount: BytesReferenceCodecs.AppleCompression.scratchByteCount(.lzbitmap, encoding: false), alignment: 64
     )
 
     deinit { scratch.deallocate() }
 
     func decode(_ input: [UInt8], into output: UnsafeMutableRawBufferPointer) -> Int {
-        input.withUnsafeBufferPointer { input in
-            compression_decode_buffer(
-                output.baseAddress!.assumingMemoryBound(to: UInt8.self), output.count, input.baseAddress!, input.count, scratch,
-                COMPRESSION_LZBITMAP
-            )
+        input.withUnsafeBytes { input in
+            BytesReferenceCodecs.AppleCompression.decode(input, into: output, .lzbitmap, scratch: scratch)
         }
     }
 }
@@ -41,14 +38,10 @@ enum LZBitmapFixtures {
     /// Compression's encoding of `data`.
     static func compress(_ data: some Collection<UInt8>) -> [UInt8] {
         let input = Array(data)
-        var output = [UInt8](repeating: 0, count: input.count + input.count / 1024 + 64)
-        let count = input.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer { output in
-                compression_encode_buffer(output.baseAddress!, output.count, input.baseAddress!, input.count, nil, COMPRESSION_LZBITMAP)
-            }
+        guard let output = BytesReferenceCodecs.AppleCompression.encode(input, .lzbitmap, capacity: input.count + input.count / 1024 + 64) else {
+            preconditionFailure("compression_encode_buffer failed")
         }
-        precondition(count > 0)
-        return Array(output[..<count])
+        return output
     }
 }
 
@@ -105,7 +98,7 @@ func lzbitmapPieces(_ content: [UInt8], piece: Int?) -> [ArraySlice<UInt8>] {
 /// Registers both decoders on each input; each benchmark's setup checks that its decoder decodes it exactly.
 func registerLZBitmapBenchmarks() {
     let apple = Lazy { AppleLZBitmap() }
-    for name in LZBitmapFixtures.files {
+    for name in LZBitmapFixtures.files where BytesReferenceCodecs.AppleCompression.isAvailable {
         guard let large = Fixtures.silesia(name, limit: 16 << 20), let small = Fixtures.silesia(name, limit: 1 << 20) else { continue }
         for (label, sample, piece) in [(large.label, large, nil), ("\(name) (64 KB × 16)", small, 1 << 16)] as [(String, Fixtures.Sample, Int?)] {
             let configuration = Fixtures.configuration(forByteCount: sample.byteCount)
@@ -133,7 +126,7 @@ func registerLZBitmapBenchmarks() {
 ///
 ///     swift package --disable-sandbox benchmark thresholds check --filter 'Allocations:LZBITMAP.*'
 func registerLZBitmapAllocationBenchmarks() {
-    for (label, piece) in [("one", nil), ("64KB", 1 << 16)] as [(String, Int?)] {
+    for (label, piece) in [("one", nil), ("64KB", 1 << 16)] as [(String, Int?)] where BytesReferenceCodecs.AppleCompression.isAvailable {
         let fixture = Lazy {
             let content = Array(Fixtures.json(count: 1_200)) + Array(Fixtures.json(count: 16))
             let pieces = lzbitmapPieces(content, piece: piece)

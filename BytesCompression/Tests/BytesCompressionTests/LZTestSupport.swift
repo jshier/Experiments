@@ -1,32 +1,29 @@
 import Bytes
 import BytesCompression
+import BytesCrypto
 import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
-import CryptoKit
 import Foundation
 
 // Shared by the LZ4, LZVN, and LZFSE tests: reference encodings (Apple's Compression, and the lzfse reference's
 // LZFSE and LZVN streams), sample inputs, and a driver that decodes between exactly sized allocations, so that
-// any access past either buffer is a heap overflow (run with `--sanitize=address` to catch one).
+// any access past either buffer is a heap overflow (run with `--sanitize=address` to catch one). Tests calling
+// Compression carry `.appleReference("Compression")`.
 
 /// Compression's encoding of `data` with `algorithm`, through its buffer API.
-func appleEncode(_ data: [UInt8], _ algorithm: compression_algorithm) -> [UInt8] {
+func appleEncode(_ data: [UInt8], _ algorithm: AppleCompression.Algorithm) -> [UInt8] {
     AppleCompression.encode(data, algorithm)
 }
 
 /// Compression's decoding of `data` into at most `capacity` bytes.
-func appleDecode(_ data: [UInt8], capacity: Int, _ algorithm: compression_algorithm) -> [UInt8] {
+func appleDecode(_ data: [UInt8], capacity: Int, _ algorithm: AppleCompression.Algorithm) -> [UInt8] {
     AppleCompression.decode(data, capacity: capacity, algorithm)
 }
 
 /// Compression's encoding of `data` with `algorithm` into `capacity` bytes, or `nil` where it fails (returns 0).
-func appleEncode(_ data: [UInt8], _ algorithm: compression_algorithm, capacity: Int) -> [UInt8]? {
+func appleEncode(_ data: [UInt8], _ algorithm: AppleCompression.Algorithm, capacity: Int) -> [UInt8]? {
     AppleCompression.encode(data, algorithm, capacity: capacity)
 }
-
-/// Compression's raw LZVN (`compression_encode_buffer`'s undocumented algorithm 0x900: APFS `decmpfs` type 8).
-let COMPRESSION_LZVN_RAW = AppleCompression.lzvnRaw
 
 /// The lzfse reference encoder's LZFSE stream for `data`, written by Bytes' encoder with the reference's parse (its
 /// bytes, checked by digest in LZFSEEncoderTests: the reference itself isn't built).
@@ -57,10 +54,12 @@ func lzvnReferenceEncode(_ data: [UInt8]) throws(BytesError) -> [UInt8] {
 func goldenDigest(_ streams: [[UInt8]]) -> String {
     var hash = SHA256()
     for stream in streams {
-        withUnsafeBytes(of: UInt64(stream.count).littleEndian) { hash.update(bufferPointer: $0) }
-        hash.update(data: stream)
+        let length = withUnsafeBytes(of: UInt64(stream.count).littleEndian) { Array($0) }
+        hash.update(length.span.bytes)
+        hash.update(stream.span.bytes)
     }
-    return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    let digest = hash.finalize()
+    return (0..<SHA256.digestByteCount).map { String(format: "%02x", digest[$0]) }.joined()
 }
 
 /// Runs `body` with a span over an exact copy of `input` and an output span over exactly `capacity` fresh bytes.

@@ -5,7 +5,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// An archive's own duplicates: entries that are one item on the destination's volume (one name twice, names that

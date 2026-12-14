@@ -1,8 +1,10 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CommonCrypto
 import Testing
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
 
 // AES decryption and CBC: FIPS 197's and SP 800-38A's vectors, CommonCrypto's CBC over every block count in pieces,
 // in place and not, Wycheproof's CBC vectors, and the bitsliced inverse cipher against the forward ones (it runs in
@@ -14,8 +16,20 @@ import Testing
 
     static func bytes(_ block: SIMD16<UInt8>) -> [UInt8] { (0..<16).map { block[$0] } }
 
-    /// CommonCrypto's AES-CBC decryption without padding.
+    /// CommonCrypto's AES-CBC decryption without padding. Where there's no CommonCrypto (Linux), CBC written out over
+    /// the single-block inverse cipher (which `publishedBlockVectors` checks against FIPS 197): not the batched
+    /// decryptor under test.
     static func reference(key: [UInt8], iv: [UInt8], _ ciphertext: [UInt8]) -> [UInt8] {
+        #if !canImport(CommonCrypto)
+        let aes = AES(key: key.span.bytes)
+        var previous = block(iv), output: [UInt8] = []
+        for start in stride(from: 0, to: ciphertext.count, by: 16) {
+            let encrypted = block(Array(ciphertext[start..<start + 16]))
+            output += bytes(aes.decrypt(encrypted) ^ previous)
+            previous = encrypted
+        }
+        return output
+        #else
         var output = [UInt8](repeating: 0, count: ciphertext.count)
         var moved = 0
         // Unsafe: CommonCrypto's pointers and lengths, each describing an array valid for the call.
@@ -27,6 +41,7 @@ import Testing
         } } }
         precondition(status == kCCSuccess && moved == ciphertext.count)
         return output
+        #endif
     }
 
     /// Decrypts `ciphertext` in pieces cut at `cuts` (block offsets), in place or not.

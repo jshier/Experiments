@@ -1,6 +1,5 @@
 import Disk
 import NativeZip
-import System
 
 /// ZIP behind ``ArchiveReading``: NativeZip's archive, with the password it was opened with.
 struct ZipReading: ArchiveReading {

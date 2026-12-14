@@ -1,6 +1,9 @@
 import Bytes
+#if canImport(Darwin)
 import Darwin
-import System
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// How a file ended up stored.
 package enum StoredForm: Sendable, Hashable {

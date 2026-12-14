@@ -3,7 +3,6 @@ import BytesTestSupport
 import Disk
 import DiskTesting
 import Foundation
-import System
 import Testing
 
 @Suite(.diskLifetimes) struct InputFileTests {

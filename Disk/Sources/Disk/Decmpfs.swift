@@ -2,7 +2,11 @@
 package import Bytes
 import BytesCompression
 import BytesMacros
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // APFS transparent compression (`decmpfs`), as `ditto --hfsCompression`, `aa extract`, and `xip --expand` write it. A
 // compressed file has an empty data fork, the `UF_COMPRESSED` flag, and a `com.apple.decmpfs` attribute:

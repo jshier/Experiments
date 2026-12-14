@@ -2,14 +2,19 @@ import Benchmark
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CommonCrypto
-import CryptoKit
 import Foundation
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 // BytesCrypto's primitives against Apple's: SHA-1, SHA-256, and SHA-512 (CryptoKit), HMAC-SHA1 and HMAC-SHA256
 // (CryptoKit), HKDF-SHA256 (CryptoKit), AES-128 and AES-256 in counter mode and CBC decryption (CommonCrypto), and PBKDF2-HMAC-SHA1 with
 // WinZip's 1,000 iterations (CommonCrypto). 1 MB per iteration for the bulk ones; 64-byte messages 16,384 times (1 MB
-// too), where per-call costs show.
+// too), where per-call costs show. Apple's rows, and the Bytes rows' checks against CryptoKit, only where its
+// frameworks are.
 
 /// 1 MB of input, a 64-byte message, and the keys.
 struct PrimitiveFixture {
@@ -55,12 +60,20 @@ func registerPrimitiveBenchmarks() {
     let fixture = Lazy { PrimitiveFixture() }
 
     register("SHA-1 1 MB: Bytes", fixture) { f in SHA1.hash(f.message.span.bytes) }
+    #if canImport(CryptoKit)
     register("SHA-1 1 MB: CryptoKit", fixture) { f in Insecure.SHA1.hash(data: f.data) }
+    #endif
     register("SHA-256 1 MB: Bytes", fixture) { f in BytesCrypto.SHA256.hash(f.message.span.bytes) }
+    #if canImport(CryptoKit)
     register("SHA-256 1 MB: CryptoKit", fixture) { f in CryptoKit.SHA256.hash(data: f.data) }
+    #endif
     // (SHA-224, `package`, is measured in Bytes' BytesBenchmarks.)
-    let sha512Matches = { (f: PrimitiveFixture, digest: InlineArray<64, UInt8>) in
+    let sha512Matches = { (f: PrimitiveFixture, digest: InlineArray<64, UInt8>) -> Bool in
+        #if canImport(CryptoKit)
         (0..<64).map { digest[$0] } == Array(CryptoKit.SHA512.hash(data: f.data))
+        #else
+        true // Nothing to compare with.
+        #endif
     }
     register("SHA-512 1 MB: Bytes", fixture, check: sha512Matches) { f in
         var hash = BytesCrypto.SHA512()
@@ -71,10 +84,16 @@ func registerPrimitiveBenchmarks() {
         hash.finalize(into: &raw)
         return digest
     }
+    #if canImport(CryptoKit)
     register("SHA-512 1 MB: CryptoKit", fixture) { f in CryptoKit.SHA512.hash(data: f.data) }
+    #endif
     // 64-byte messages: a block and the padding block each.
-    register("SHA-256 64 B (x16384): Bytes", fixture, check: { f, digest in
+    register("SHA-256 64 B (x16384): Bytes", fixture, check: { (f: PrimitiveFixture, digest: InlineArray<32, UInt8>) -> Bool in
+        #if canImport(CryptoKit)
         (0..<32).map { digest[$0] } == Array(CryptoKit.SHA256.hash(data: f.smallData))
+        #else
+        true // Nothing to compare with.
+        #endif
     }) { f in
         var digest = InlineArray<32, UInt8>(repeating: 0)
         for _ in 0..<16_384 {
@@ -82,6 +101,7 @@ func registerPrimitiveBenchmarks() {
         }
         return digest
     }
+    #if canImport(CryptoKit)
     register("SHA-256 64 B (x16384): CryptoKit", fixture) { f in
         var last: CryptoKit.SHA256.Digest?
         for _ in 0..<16_384 {
@@ -89,17 +109,24 @@ func registerPrimitiveBenchmarks() {
         }
         return last
     }
+    #endif
     let hmacMatches = { (message: Data) in
-        { (f: PrimitiveFixture, mac: InlineArray<32, UInt8>) in
+        { (f: PrimitiveFixture, mac: InlineArray<32, UInt8>) -> Bool in
+            #if canImport(CryptoKit)
             (0..<32).map { mac[$0] } == Array(CryptoKit.HMAC<CryptoKit.SHA256>.authenticationCode(for: message, using: SymmetricKey(data: f.key)))
+            #else
+            true // Nothing to compare with.
+            #endif
         }
     }
     register("HMAC-SHA256 1 MB: Bytes", fixture, check: { hmacMatches($0.data)($0, $1) }) { f in
         into32 { BytesCrypto.HMAC<BytesCrypto.SHA256>.authenticationCode(for: f.message.span.bytes, key: f.key.span.bytes, into: &$0) }
     }
+    #if canImport(CryptoKit)
     register("HMAC-SHA256 1 MB: CryptoKit", fixture) { f in
         CryptoKit.HMAC<CryptoKit.SHA256>.authenticationCode(for: f.data, using: SymmetricKey(data: f.key))
     }
+    #endif
     // The key's pads hashed per message too, as a protocol authenticating records with a fresh `HMAC` does.
     register("HMAC-SHA256 64 B (x16384): Bytes", fixture, check: { hmacMatches($0.smallData)($0, $1) }) { f in
         var mac = InlineArray<32, UInt8>(repeating: 0)
@@ -108,6 +135,7 @@ func registerPrimitiveBenchmarks() {
         }
         return mac
     }
+    #if canImport(CryptoKit)
     register("HMAC-SHA256 64 B (x16384): CryptoKit", fixture) { f in
         let key = SymmetricKey(data: f.key)
         var last: CryptoKit.HMAC<CryptoKit.SHA256>.MAC?
@@ -116,12 +144,17 @@ func registerPrimitiveBenchmarks() {
         }
         return last
     }
+    #endif
     // Extract and expand to one 32-byte key, from a 32-byte secret: 1,000 per iteration.
-    register("HKDF-SHA256 32 B (x1000): Bytes", fixture, check: { (f: PrimitiveFixture, key: InlineArray<32, UInt8>) in
+    register("HKDF-SHA256 32 B (x1000): Bytes", fixture, check: { (f: PrimitiveFixture, key: InlineArray<32, UInt8>) -> Bool in
+        #if canImport(CryptoKit)
         let reference = CryptoKit.HKDF<CryptoKit.SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: f.key256), salt: f.salt, info: f.info, outputByteCount: 32
         )
         return (0..<32).map { key[$0] } == reference.withUnsafeBytes { Array($0) }
+        #else
+        return true // Nothing to compare with.
+        #endif
     }) { f in
         var key = InlineArray<32, UInt8>(repeating: 0)
         for _ in 0..<1_000 {
@@ -129,6 +162,7 @@ func registerPrimitiveBenchmarks() {
         }
         return key
     }
+    #if canImport(CryptoKit)
     register("HKDF-SHA256 32 B (x1000): CryptoKit", fixture) { f in
         let secret = SymmetricKey(data: f.key256)
         var last: SymmetricKey?
@@ -137,6 +171,7 @@ func registerPrimitiveBenchmarks() {
         }
         return last
     }
+    #endif
     Benchmark("HMAC-SHA1 1 MB: Bytes") { benchmark in
         let f = fixture.value
         let mac = BytesCrypto.HMAC<SHA1>(key: f.key.span.bytes)
@@ -150,6 +185,7 @@ func registerPrimitiveBenchmarks() {
             blackHole(tag[0])
         }
     } setup: { _ = fixture.value }
+    #if canImport(CryptoKit)
     Benchmark("HMAC-SHA1 1 MB: CryptoKit") { benchmark in
         let f = fixture.value
         let symmetric = SymmetricKey(data: f.key)
@@ -157,10 +193,11 @@ func registerPrimitiveBenchmarks() {
             blackHole(CryptoKit.HMAC<Insecure.SHA1>.authenticationCode(for: f.data, using: symmetric))
         }
     } setup: { _ = fixture.value }
+    #endif
 
     // Made by setup.
     var output: [UInt8] = []
-    for (bits, key) in [(128, \PrimitiveFixture.key), (256, \PrimitiveFixture.key256)] {
+    for bits in [128, 256] {
         let aes = bits == 128 ? \PrimitiveFixture.aes : \PrimitiveFixture.aes256
         Benchmark("AES-\(bits)-CTR 1 MB: Bytes") { benchmark in
             let f = fixture.value
@@ -173,6 +210,8 @@ func registerPrimitiveBenchmarks() {
             }
             blackHole(output[0])
         } setup: { output = [UInt8](repeating: 0, count: fixture.value.message.count) }
+        #if canImport(CommonCrypto)
+        let key = bits == 128 ? \PrimitiveFixture.key : \PrimitiveFixture.key256
         Benchmark("AES-\(bits)-CTR 1 MB: CommonCrypto") { benchmark in
             let f = fixture.value
             let keyBytes = f[keyPath: key]
@@ -190,12 +229,13 @@ func registerPrimitiveBenchmarks() {
             }
             blackHole(output[0])
         } setup: { output = [UInt8](repeating: 0, count: fixture.value.message.count) }
+        #endif
     }
 
     // CBC decryption (7z's and RAR's): 1 MB, and 64-byte messages 16,384 times, each from its own IV (the decryptor
     // reset, CommonCrypto's cryptor reset), against CommonCrypto's CBC without padding.
     let iv = [UInt8](repeating: 0x17, count: 16)
-    for (bits, key) in [(128, \PrimitiveFixture.key), (256, \PrimitiveFixture.key256)] {
+    for bits in [128, 256] {
         let aes = bits == 128 ? \PrimitiveFixture.aes : \PrimitiveFixture.aes256
         Benchmark("AES-\(bits)-CBC decrypt 1 MB: Bytes") { benchmark in
             let f = fixture.value
@@ -208,6 +248,8 @@ func registerPrimitiveBenchmarks() {
             }
             blackHole(output[0])
         } setup: { output = [UInt8](repeating: 0, count: fixture.value.message.count) }
+        #if canImport(CommonCrypto)
+        let key = bits == 128 ? \PrimitiveFixture.key : \PrimitiveFixture.key256
         Benchmark("AES-\(bits)-CBC decrypt 1 MB: CommonCrypto") { benchmark in
             let f = fixture.value
             let keyBytes = f[keyPath: key]
@@ -221,6 +263,7 @@ func registerPrimitiveBenchmarks() {
             }
             blackHole(output[0])
         } setup: { output = [UInt8](repeating: 0, count: fixture.value.message.count) }
+        #endif
     }
     Benchmark("AES-256-CBC decrypt 64 B x16384: Bytes") { benchmark in
         let f = fixture.value
@@ -236,6 +279,7 @@ func registerPrimitiveBenchmarks() {
         }
         blackHole(output[0])
     } setup: { output = [UInt8](repeating: 0, count: 64) }
+    #if canImport(CommonCrypto)
     Benchmark("AES-256-CBC decrypt 64 B x16384: CommonCrypto") { benchmark in
         let f = fixture.value
         var cryptor: CCCryptorRef?
@@ -253,6 +297,7 @@ func registerPrimitiveBenchmarks() {
         CCCryptorRelease(cryptor)
         blackHole(output[0])
     } setup: { output = [UInt8](repeating: 0, count: 64) }
+    #endif
 
     // Made by setup, not in the measured closure.
     var derived: [UInt8] = []
@@ -268,6 +313,7 @@ func registerPrimitiveBenchmarks() {
         _ = fixture.value
         derived = [UInt8](repeating: 0, count: 34)
     }
+    #if canImport(CommonCrypto)
     Benchmark("PBKDF2-HMAC-SHA1 x1000, 34 bytes: CommonCrypto") { benchmark in
         let f = fixture.value
         for _ in benchmark.scaledIterations {
@@ -284,4 +330,5 @@ func registerPrimitiveBenchmarks() {
         _ = fixture.value
         derived = [UInt8](repeating: 0, count: 34)
     }
+    #endif
 }

@@ -1,7 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 
@@ -275,8 +275,8 @@ func exampleDigest(_ hash: String, _ message: String) -> [UInt8] {
         let message = rng.bytes(round &* 97)
         let key = P256.PrivateKey()
         let signature = key.signature(for: message.span.bytes)
-        let theirKey = try CryptoKit.P256.Signing.PublicKey(x963Representation: key.publicKey.x963Representation)
-        let theirs = try CryptoKit.P256.Signing.ECDSASignature(rawRepresentation: signature.rawRepresentation)
+        let theirKey = try Crypto.P256.Signing.PublicKey(x963Representation: key.publicKey.x963Representation)
+        let theirs = try Crypto.P256.Signing.ECDSASignature(rawRepresentation: signature.rawRepresentation)
         #expect(theirKey.isValidSignature(theirs, for: Data(message)))
         let ours = key.publicKey.isValidSignature(signature, for: message.span.bytes)
         #expect(ours)
@@ -292,8 +292,8 @@ func exampleDigest(_ hash: String, _ message: String) -> [UInt8] {
 
         let key384 = P384.PrivateKey()
         let signature384 = key384.signature(for: message.span.bytes)
-        let theirKey384 = try CryptoKit.P384.Signing.PublicKey(x963Representation: key384.publicKey.x963Representation)
-        let theirs384 = try CryptoKit.P384.Signing.ECDSASignature(rawRepresentation: signature384.rawRepresentation)
+        let theirKey384 = try Crypto.P384.Signing.PublicKey(x963Representation: key384.publicKey.x963Representation)
+        let theirs384 = try Crypto.P384.Signing.ECDSASignature(rawRepresentation: signature384.rawRepresentation)
         #expect(theirKey384.isValidSignature(theirs384, for: Data(message)))
         let ours384 = key384.publicKey.isValidSignature(signature384, for: message.span.bytes)
         #expect(ours384)

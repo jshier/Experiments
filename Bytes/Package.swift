@@ -119,6 +119,9 @@ let package = Package(
         // Through 604 (Swift 6.4's), as TCA26, swift-case-paths, and swift-macro-testing allow it.
         .package(url: "https://github.com/swiftlang/swift-syntax", "603.0.0"..<"605.0.0"),
         .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.6.5"),
+        // BytesCryptoTests' reference: swift-crypto's `Crypto`, which is CryptoKit re-exported on Apple's platforms and
+        // CryptoKit's API over BoringSSL elsewhere.
+        .package(url: "https://github.com/apple/swift-crypto", from: "5.2.0"),
     ],
     targets: [
         // NEON instruction wrappers (`tbl`, `uzp`, `zip`, `addp`) Swift inlines; empty elsewhere.
@@ -189,7 +192,13 @@ let package = Package(
         ),
         .testTarget(
             name: "BytesCryptoTests",
-            dependencies: ["Bytes", "BytesCrypto", "BytesTestSupport", "BytesTesting"],
+            dependencies: [
+                "Bytes", "BytesCrypto", "BytesTestSupport", "BytesTesting",
+                // `import Crypto` on every platform: CryptoKit itself on Apple's (an `@_exported import`), so the
+                // tests compare with CryptoKit there and with BoringSSL on Linux, written once (`Crypto.SHA256` apart
+                // from BytesCrypto's own `SHA256`).
+                .product(name: "Crypto", package: "swift-crypto"),
+            ],
             // Not strict memory safety: CryptoKit, the reference, takes `Data`.
             swiftSettings: commonSettings + portableSwiftSettings
         ),

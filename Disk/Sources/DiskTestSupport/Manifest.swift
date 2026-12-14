@@ -1,7 +1,6 @@
-import CryptoKit
-import Darwin
+import BytesCrypto
+import Disk
 public import Foundation
-import System
 
 // Manifests of extracted trees: what an extraction made, item by item, as hashes rather than bytes, so a tree can be
 // compared with one made long before (the archive-coverage set's expected output, made by Apple's extractors when the
@@ -134,14 +133,15 @@ public struct TreeManifest: Codable, Equatable, Sendable {
             case S_IFIFO: .fifo
             default: .other
             }
-            let nanoseconds = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+            let modification = info.modificationTime
+            let nanoseconds = Int64(modification.seconds) * 1_000_000_000 + Int64(modification.nanoseconds)
             let mtime = nowAfter.map { nanoseconds >= Int64($0) * 1_000_000_000 } == true
-                ? "now" : Self.time(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
-            var item = Item(path: relative, type: kind.rawValue, mode: Self.octal(UInt16(info.st_mode & 0o7777)), flags: info.st_flags, mtime: mtime)
+                ? "now" : Self.time(seconds: modification.seconds, nanoseconds: modification.nanoseconds)
+            var item = Item(path: relative, type: kind.rawValue, mode: Self.octal(UInt16(info.st_mode & 0o7777)), flags: info.fileFlags, mtime: mtime)
             if kind == .file {
-                item.size = info.st_size
+                item.size = Int64(info.st_size)
                 item.sha256 = try Self.digest(ofFile: path)
-                inodes[info.st_ino, default: []].append(items.count)
+                inodes[UInt64(info.st_ino), default: []].append(items.count)
             }
             if kind == .symbolicLink {
                 do {
@@ -152,7 +152,7 @@ public struct TreeManifest: Codable, Equatable, Sendable {
             }
             let attributes = extendedAttributes(of: path, ignoring: ignoringAttributes)
             if !attributes.isEmpty {
-                item.xattrs = attributes.mapValues { Attribute(size: $0.count, sha256: Self.hex(SHA256.hash(data: $0))) }
+                item.xattrs = attributes.mapValues { Attribute(size: $0.count, sha256: Self.hex(SHA256.hash($0.span.bytes))) }
             }
             item.acl = accessControlListText(of: path)
             items.append(item)
@@ -266,9 +266,9 @@ public struct TreeManifest: Codable, Equatable, Sendable {
         a.utf8.lexicographicallyPrecedes(b.utf8)
     }
 
-    private static func hex(_ digest: SHA256.Digest) -> String {
-        digest.map { byte in
-            let digits = String(byte, radix: 16)
+    private static func hex(_ digest: InlineArray<32, UInt8>) -> String {
+        digest.indices.map { index in
+            let digits = String(digest[index], radix: 16)
             return digits.count == 1 ? "0" + digits : digits
         }.joined()
     }
@@ -279,7 +279,7 @@ public struct TreeManifest: Codable, Equatable, Sendable {
             defer { try? handle.close() }
             var hasher = SHA256()
             while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-                hasher.update(data: chunk)
+                hasher.update([UInt8](chunk).span.bytes)
             }
             return hex(hasher.finalize())
         } catch {

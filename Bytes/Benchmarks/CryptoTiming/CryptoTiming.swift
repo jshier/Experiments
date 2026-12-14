@@ -1,7 +1,9 @@
 import ArgumentParser
 import Bytes
 import BytesCrypto
+#if canImport(Darwin)
 import Darwin
+#endif
 
 // Runs one of BytesCrypto's secret-handling operations many times with a chosen secret and prints what the loop
 // retired (`count NAME VALUE` lines, from `proc_pid_rusage`): `Tools/ct-check` runs it once per secret and compares.
@@ -107,14 +109,14 @@ struct CryptoTiming: ParsableCommand {
         let digest = [UInt8](repeating: 0xA5, count: count)
         var sink: UInt8 = 0
         let operation = operation
-        #if HardwareCrypto && arch(arm64) && !Portable
+        #if HardwareCrypto && arch(arm64) && !Portable && canImport(Darwin)
         let previous: UInt64? = dit ? DataIndependentTiming.setRegister() : nil
         defer {
             if let previous { DataIndependentTiming.restoreRegister(previous) }
         }
         if dit { precondition(DataIndependentTiming.isSet, "PSTATE.DIT didn't set") }
         #else
-        if dit { throw ValidationError("--dit needs the HardwareCrypto trait on ARM64") }
+        if dit { throw ValidationError("--dit needs the HardwareCrypto trait on ARM64, on Darwin") }
         #endif
         // A warm-up pass first, unmeasured: page faults and first-use costs land there, not in the counts.
         for (index, iterations) in [max(iterations / 10, 1), iterations].enumerated() {
@@ -304,14 +306,19 @@ struct CryptoTiming: ParsableCommand {
         return bytes
     }
 
-    /// The process's retired instructions and cycles so far.
+    /// The process's retired instructions and cycles so far. (Darwin's `proc_pid_rusage`: elsewhere, such as Linux,
+    /// where counting needs `perf_event_open`, the tool builds but stops here.)
     static func retired() -> (instructions: UInt64, cycles: UInt64) {
+        #if !canImport(Darwin)
+        fatalError("CryptoTiming counts retired instructions with Darwin's proc_pid_rusage; none here")
+        #else
         var info = rusage_info_v4()
         let rc = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
         }
         precondition(rc == 0, "proc_pid_rusage failed")
         return (info.ri_instructions, info.ri_cycles)
+        #endif
     }
 
     /// The named or hex secret, `count` bytes big-endian.

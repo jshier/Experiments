@@ -1,9 +1,9 @@
 import Bytes
 import BytesTestSupport
+import Disk
 import DiskTesting
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// Hand-made RAR 1.5–4.x and RAR 1.4 archives with valid (or deliberately wrong) header CRCs.

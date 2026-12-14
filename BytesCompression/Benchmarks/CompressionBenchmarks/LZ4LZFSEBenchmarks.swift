@@ -3,12 +3,11 @@ import Bytes
 import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 import Foundation
 
 // LZ4, LZFSE, and LZVN decoding: Bytes' `LZ4Decoder`, `LZFSEDecoder`, and `LZVNDecoder` against Apple's
 // Compression (`COMPRESSION_LZ4_RAW`, `COMPRESSION_LZ4`, `COMPRESSION_LZFSE`, and raw LZVN, the undocumented
-// algorithm 0x900), single-threaded,
+// algorithm 0x900; only where Compression is: elsewhere only the LZVN decoder's row), single-threaded,
 // one call each, whole stream into an exactly sized buffer. (The lzfse reference's decoders were compared here until
 // 2026-11-19, then removed: RESULTS-lz4-lzfse.md has the last comparison and how to build it again.)
 //
@@ -20,7 +19,7 @@ enum LZFixtures {
     static let files = ["dickens", "mozilla", "xml", "x-ray", "samba"]
 
     /// Compression's encoding of `data` with `algorithm`.
-    static func appleEncode(_ data: [UInt8], _ algorithm: compression_algorithm) -> [UInt8] {
+    static func appleEncode(_ data: [UInt8], _ algorithm: BytesReferenceCodecs.AppleCompression.Algorithm) -> [UInt8] {
         // Qualified: References.swift's `AppleCompression` is the benchmarked coder.
         BytesReferenceCodecs.AppleCompression.encode(data, algorithm)
     }
@@ -87,9 +86,11 @@ final class LZDecodeFixture {
     init(_ sample: Fixtures.Sample) {
         let key = "\(sample.name)-\(sample.byteCount)"
         original = sample.bytes
-        lz4Raw = Fixtures.cached("\(key).apple-lz4raw") { LZFixtures.appleEncode(sample.bytes, COMPRESSION_LZ4_RAW) }
-        lz4 = Fixtures.cached("\(key).apple-lz4") { LZFixtures.appleEncode(sample.bytes, COMPRESSION_LZ4) }
-        lzfse = Fixtures.cached("\(key).apple-lzfse") { LZFixtures.appleEncode(sample.bytes, COMPRESSION_LZFSE) }
+        // Compression's encodings only where it is (elsewhere only the LZVN rows are registered).
+        let apple = BytesReferenceCodecs.AppleCompression.isAvailable
+        lz4Raw = apple ? Fixtures.cached("\(key).apple-lz4raw") { LZFixtures.appleEncode(sample.bytes, .lz4Raw) } : []
+        lz4 = apple ? Fixtures.cached("\(key).apple-lz4") { LZFixtures.appleEncode(sample.bytes, .lz4) } : []
+        lzfse = apple ? Fixtures.cached("\(key).apple-lzfse") { LZFixtures.appleEncode(sample.bytes, .lzfse) } : []
         lzvn = Fixtures.cached("\(key).lzvn-ref") { LZFixtures.lzvnEncode(sample.bytes) }
         output = [UInt8](repeating: 0, count: sample.byteCount)
     }
@@ -103,38 +104,44 @@ final class LZDecodeFixture {
 
 /// Registers each decoder on each input; each benchmark's setup checks that its decoder decodes the input exactly.
 func registerLZBenchmarks() {
-    let appleLZ4Raw = Lazy { AppleCompression(algorithm: COMPRESSION_LZ4_RAW) }
-    let appleLZ4 = Lazy { AppleCompression(algorithm: COMPRESSION_LZ4) }
-    let appleLZFSE = Lazy { AppleCompression(algorithm: COMPRESSION_LZFSE) }
-    let appleLZVN = Lazy { AppleCompression(algorithm: ReferenceLZEncoders.lzvn) }
+    let appleLZ4Raw = Lazy { AppleCompression(algorithm: .lz4Raw) }
+    let appleLZ4 = Lazy { AppleCompression(algorithm: .lz4) }
+    let appleLZFSE = Lazy { AppleCompression(algorithm: .lzfse) }
+    let appleLZVN = Lazy { AppleCompression(algorithm: .lzvnRaw) }
+    // The LZ4 and LZFSE inputs are Compression's encodings: those rows only where it is.
+    let apple = BytesReferenceCodecs.AppleCompression.isAvailable
     for sample in LZFixtures.samples() {
         let configuration = Fixtures.configuration(forByteCount: sample.byteCount)
         let fixture = Lazy { LZDecodeFixture(sample) }
         let check = { (f: LZDecodeFixture, produced: Int) in f.decoded(produced) }
-        register("LZ4 raw decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
-            lz4DecodeRaw(f.lz4Raw, into: &f.output)
-        }
-        register("LZ4 raw decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
-            appleLZ4Raw.value.decompress(f.lz4Raw, into: &f.output)
-        }
-        register("LZ4 framed decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
-            lz4DecodeFramed(f.lz4, into: &f.output)
-        }
-        register("LZ4 framed decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
-            appleLZ4.value.decompress(f.lz4, into: &f.output)
-        }
-        register("LZFSE decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
-            lzfseDecode(&f.decoder, f.lzfse, into: &f.output)
-        }
-        register("LZFSE decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
-            appleLZFSE.value.decompress(f.lzfse, into: &f.output)
+        if apple {
+            register("LZ4 raw decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
+                lz4DecodeRaw(f.lz4Raw, into: &f.output)
+            }
+            register("LZ4 raw decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
+                appleLZ4Raw.value.decompress(f.lz4Raw, into: &f.output)
+            }
+            register("LZ4 framed decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
+                lz4DecodeFramed(f.lz4, into: &f.output)
+            }
+            register("LZ4 framed decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
+                appleLZ4.value.decompress(f.lz4, into: &f.output)
+            }
+            register("LZFSE decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
+                lzfseDecode(&f.decoder, f.lzfse, into: &f.output)
+            }
+            register("LZFSE decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
+                appleLZFSE.value.decompress(f.lzfse, into: &f.output)
+            }
         }
         register("LZVN decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
             lzvnDecode(f.lzvn, into: &f.output)
         }
-        // Compression's raw LZVN (APFS `decmpfs` type 8), undocumented: setup's check is the proof it decodes these streams.
-        register("LZVN decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
-            appleLZVN.value.decompress(f.lzvn, into: &f.output)
+        if apple {
+            // Compression's raw LZVN (APFS `decmpfs` type 8), undocumented: setup's check is the proof it decodes these streams.
+            register("LZVN decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
+                appleLZVN.value.decompress(f.lzvn, into: &f.output)
+            }
         }
     }
 }
@@ -153,20 +160,23 @@ func registerLZAllocationBenchmarks() {
         }
     }
     let check = { (f: DecodeFixture<LZFSEDecoder>, produced: Int) in f.decodedAll(produced) }
-    register("Allocations:LZ4_decode_raw", configuration: configuration, fixture { LZFixtures.appleEncode($0, COMPRESSION_LZ4_RAW) }, check: check) { f in
-        lz4DecodeRaw(f.compressed, into: &f.output)
-    }
-    register("Allocations:LZ4_decode_framed", configuration: configuration, fixture { LZFixtures.appleEncode($0, COMPRESSION_LZ4) }, check: check) { f in
-        lz4DecodeFramed(f.compressed, into: &f.output)
-    }
-    register("Allocations:LZFSE_decode", configuration: configuration, fixture { LZFixtures.appleEncode($0, COMPRESSION_LZFSE) }, check: check) { f in
-        lzfseDecode(&f.decoder, f.compressed, into: &f.output)
-    }
-    register(
-        "Allocations:LZFSE_decode_small", configuration: configuration, fixture({ LZFixtures.appleEncode($0, COMPRESSION_LZFSE) }, small: true),
-        check: check
-    ) { f in
-        lzfseDecode(&f.decoder, f.compressed, into: &f.output)
+    // The LZ4 and LZFSE inputs are Compression's encodings: those rows only where it is.
+    if BytesReferenceCodecs.AppleCompression.isAvailable {
+        register("Allocations:LZ4_decode_raw", configuration: configuration, fixture { LZFixtures.appleEncode($0, .lz4Raw) }, check: check) { f in
+            lz4DecodeRaw(f.compressed, into: &f.output)
+        }
+        register("Allocations:LZ4_decode_framed", configuration: configuration, fixture { LZFixtures.appleEncode($0, .lz4) }, check: check) { f in
+            lz4DecodeFramed(f.compressed, into: &f.output)
+        }
+        register("Allocations:LZFSE_decode", configuration: configuration, fixture { LZFixtures.appleEncode($0, .lzfse) }, check: check) { f in
+            lzfseDecode(&f.decoder, f.compressed, into: &f.output)
+        }
+        register(
+            "Allocations:LZFSE_decode_small", configuration: configuration, fixture({ LZFixtures.appleEncode($0, .lzfse) }, small: true),
+            check: check
+        ) { f in
+            lzfseDecode(&f.decoder, f.compressed, into: &f.output)
+        }
     }
     register("Allocations:LZVN_decode", configuration: configuration, fixture { LZFixtures.lzvnEncode($0) }, check: check) { f in
         lzvnDecode(f.compressed, into: &f.output)

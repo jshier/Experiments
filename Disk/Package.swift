@@ -48,6 +48,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `FilePath`, `FileDescriptor`, `Errno` on Linux, whose toolchain has no `System` (Apple's, on macOS).
+        .package(url: "https://github.com/apple/swift-system", from: "1.6.0"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
     ],
@@ -55,6 +57,10 @@ let package = Package(
         .target(
             name: "Disk",
             dependencies: [
+                // Linux: swift-system's `FilePath` (Apple's `System` on macOS), and the calls Swift's Glibc module
+                // doesn't export (`openat2`, `renameat2`, `copy_file_range`, `O_PATH`).
+                .product(name: "SystemPackage", package: "swift-system", condition: .when(platforms: [.linux])),
+                .target(name: "CDiskLinux", condition: .when(platforms: [.linux])),
                 // Spans, `ByteLanes` (path validation), readers for the Apple Archive metadata blobs, `RawStorage`.
                 .product(name: "Bytes", package: "Bytes"),
                 // The records: AppleSingle's and AppleDouble's headers and entries, `copyfile`'s attribute header,
@@ -68,10 +74,15 @@ let package = Package(
             ],
             swiftSettings: librarySettings
         ),
+        .target(name: "CDiskLinux"),
         .target(
             name: "DiskTestSupport",
-            // BytesTestSupport: `ExternalTool` for `hdiutil` (`TestVolume`); Bytes: reading `decmpfs` headers.
-            dependencies: ["Disk", .product(name: "Bytes", package: "Bytes"), .product(name: "BytesTestSupport", package: "Bytes")],
+            // BytesTestSupport: `ExternalTool` for `hdiutil` (`TestVolume`); Bytes: reading `decmpfs` headers;
+            // BytesCrypto: manifests' SHA-256s.
+            dependencies: [
+                "Disk", .product(name: "Bytes", package: "Bytes"), .product(name: "BytesCrypto", package: "Bytes"),
+                .product(name: "BytesTestSupport", package: "Bytes"),
+            ],
             swiftSettings: commonSettings + [.strictMemorySafety()]
         ),
         .target(

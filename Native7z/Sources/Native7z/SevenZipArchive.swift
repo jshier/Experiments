@@ -1,7 +1,6 @@
 internal import Bytes
-internal import Disk
+public import Disk
 internal import Synchronization
-public import System
 
 /// A 7z archive, opened: its header read, its entries listed. Read with ``extract(into:options:observer:)``,
 /// ``verify()``, and ``contents(of:)``.

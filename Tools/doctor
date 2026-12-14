@@ -91,6 +91,22 @@ if have swiftly; then
 else
     row swift swiftly missing "optional: brew install swiftly, for Tools/toolchain install of {\"swiftly\": SPEC} entries (releases and snapshots)"
 fi
+if have container; then
+    if container system status > /dev/null 2>&1; then
+        row swift container ok "$(container --version 2>/dev/null | head -1); running: Tools/linux (Swift on Linux arm64)"
+    else
+        row swift container note "installed, not running: container system start (for Tools/linux)"
+    fi
+    # What Linux work left: stale images, builds, SDKs, and leftover containers (Tools/linux list).
+    if have jq && linux="$("$TOOLS_DIR/linux" list 2> /dev/null)"; then
+        stale="$(awk -F'\t' 'NR > 1 && ($4 == "stale" || $4 == "stopped") { n++; gb += $3 } END { if (n) printf "%d (%.1f GB)", n, gb }' <<< "$linux")"
+        running="$(awk -F'\t' 'NR > 1 && $4 == "running" { n++ } END { if (n) print n }' <<< "$linux")"
+        [[ -n "$stale" ]] && row swift "linux leftovers" note "$stale stale Linux images, builds, SDKs, or stopped containers: Tools/linux prune (Tools/linux list shows them)"
+        [[ -n "$running" ]] && row swift "linux containers" note "$running swift.org containers running: Tools/linux list (stop yours when done)"
+    fi
+else
+    row swift container missing "optional: brew install container, for Tools/linux (Swift on Linux arm64)"
+fi
 
 # Xcode tools
 for tool in objdump otool nm swift-demangle dsymutil lldb xctrace; do

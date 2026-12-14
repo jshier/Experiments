@@ -1,7 +1,11 @@
 import Bytes
 import BytesAsync
-import Darwin
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // Disk's waits (a job, room in the queue, a large-file slot, a fork's turn, the writers' end) are BytesAsync's: `Mutex`
 // state plus a `Continuation`, taken synchronously under the lock when nothing has to wait (a file system lane's work is

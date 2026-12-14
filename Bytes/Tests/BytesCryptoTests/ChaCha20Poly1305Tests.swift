@@ -1,7 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 

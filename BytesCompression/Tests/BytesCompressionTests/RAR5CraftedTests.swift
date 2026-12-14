@@ -439,9 +439,9 @@ struct RAR5CraftedTests {
                 status = progress.status
             }
             precondition(produced == count, "decoded \(produced)")
-            let held = physicalFootprint()
+            let held = ProcessMemory.physicalFootprint
             decoder.releaseMemory()
-            let released = physicalFootprint()
+            let released = ProcessMemory.physicalFootprint
             precondition(held - released >= 10 << 20, "releaseMemory gave back \(held - released) bytes")
         }
     }

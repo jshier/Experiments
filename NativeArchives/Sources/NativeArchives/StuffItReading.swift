@@ -1,7 +1,6 @@
 import Disk
 import NativeMacEncodings
 import NativeStuffIt
-import System
 
 /// StuffIt behind ``ArchiveReading``: NativeStuffIt's archive (the classic, StuffIt 5, and StuffIt X containers).
 struct StuffItReading: ArchiveReading {

@@ -1,7 +1,6 @@
 import Bytes
 import BytesCompression
 public import Disk
-public import System
 
 /// A XAR archive (`xar`'s, bsdtar's), opened: mapped, its table of contents decoded, checked against its checksum, and
 /// read into a catalog. Read with ``entries``, ``contents(of:)``, ``verify()``, and ``extract(into:options:)``.

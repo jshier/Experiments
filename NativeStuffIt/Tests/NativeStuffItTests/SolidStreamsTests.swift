@@ -5,7 +5,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeStuffIt
-import System
 import Testing
 
 @Suite(.diskLifetimes)

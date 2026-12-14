@@ -2,7 +2,7 @@ import Bytes
 import BytesCrypto
 import BytesTesting
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 
@@ -37,8 +37,8 @@ import Testing
                     #expect(parallel == serial, "\(label)")
                     #expect(parallelTag == serialTag, "\(label)")
                     // And against CryptoKit, so a defect the two forms share can't pass.
-                    let reference = try CryptoKit.AES.GCM.seal(
-                        plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad
+                    let reference = try Crypto.AES.GCM.seal(
+                        plaintext, using: SymmetricKey(data: key), nonce: Crypto.AES.GCM.Nonce(data: nonce), authenticating: aad
                     )
                     #expect(parallel == Array(reference.ciphertext) && parallelTag == Array(reference.tag), "\(label): CryptoKit")
                     // A forged tag: refused, the ciphertext as it was; the real one opens.

@@ -1,0 +1,600 @@
+#!/bin/bash
+# linux — Swift on Linux (arm64) through Apple's `container`: the official swift.org images for the compiler
+# in use, to build, test, and run packages in Linux; cross-compiled builds with the matching static Linux SDK on the
+# Mac, run in the slim (runtime) image.
+#
+# usage: Tools/linux image [OPTIONS] [--slim | --tools] [PACKAGE_DIR]
+#        Tools/linux swift [OPTIONS] PACKAGE_DIR [SWIFT_ARGS...]
+#        Tools/linux shell [OPTIONS] [PACKAGE_DIR]
+#        Tools/linux cross [OPTIONS] PACKAGE_DIR [SWIFT_BUILD_ARGS...]
+#        Tools/linux exec [OPTIONS] PROGRAM [ARGS...]
+#        Tools/linux sdk [OPTIONS] [PACKAGE_DIR]
+#        Tools/linux list
+#        Tools/linux prune [--all] [--dry-run]
+#
+#   image   the image's reference (full, the slim run image with --slim, or the tools image `swift` and `shell` use
+#           with --tools) for the compiler: pulls and builds nothing
+#   swift   `swift SWIFT_ARGS` (default: build) in PACKAGE_DIR inside the tools image: swift.org's full image, which
+#           has the whole toolchain (build, test, run, package), plus the reference libraries and tools the packages'
+#           tests and benchmarks use (Tools/lib/linux-tools.Containerfile), built from it on first use (~40 s) and
+#           tagged experiments-swift:IMAGE_TAG-tools-HASH (HASH: the Containerfile's, so editing it makes a new
+#           one). Builds go to PACKAGE_DIR/.build-linux/IMAGE_TAG (the full image's tag; kept between runs);
+#           SwiftPM's caches to the `swift-linux-cache` volume (`swift-linux-cache-N` while another run holds it: a
+#           volume attaches to one VM at a time). The build's target-CPU flags (--cpu) and
+#           --scratch-path follow the subcommand; a --scratch-path in SWIFT_ARGS replaces the tool's (an absolute
+#           path under the package, which the container sees at the same path)
+#   shell   an interactive shell in the tools image, in PACKAGE_DIR (default: the current directory)
+#   cross   `swift build` on the Mac with the open-source toolchain matching the compiler and its static Linux SDK
+#           (aarch64-swift-linux-musl): static executables that run on any Linux, the slim image included. Builds
+#           go to PACKAGE_DIR/.build-linux/static-VERSION; prints the products' directory on stdout
+#   exec    PROGRAM (a Linux executable: from `cross`, or built in the image) in the slim run image
+#   sdk     install the static Linux SDK for the toolchain's version (checksum from swift.org), if missing
+#   list    what Linux work leaves on the Mac, tab-separated: kind, item, size (GB), status, how to remove it. Kinds:
+#           image (swift.org's and the tools images, local; size: its compressed layers), container (those images',
+#           left over), builder (container's image builder, which building the tools image starts), volume
+#           (swift-linux-cache), build (PACKAGE/.build-linux/* in the Experiments directory, ~/Scratch's
+#           packages, and wherever `swift` or `cross` built; custom --scratch-paths), sdk (static Linux SDKs), cache
+#           (the image lookups).
+#           Status: current (what the tool would use now, for Xcode's compiler or any installed registered
+#           toolchain), stale (an older image, version, or base), custom (a build directory not named for an image),
+#           stopped or running (containers), cache
+#   prune   removes the stale items and stopped containers; --all also the current ones, custom build directories under
+#           .build-linux, the volume, and the caches (a full reset). Never a running container, nor a directory outside
+#           a .build-linux. --dry-run says what it would remove
+#
+# The compiler, so the image: --toolchain NAME (a Tools/toolchains.json name, as for Tools/toolchain), else
+# PACKAGE_DIR's .swift-toolchain, else Xcode's. A release X.Y.Z uses swift:X.Y.Z-DISTRO; when swift.org has no
+# such image (Xcode's compiler is often a patch ahead), the newest X.Y patch that has one, with a note. DISTRO is the
+# newest Ubuntu with an image for that patch (Ubuntu's own release list: resolute, 26.04, in 2026-12), unless
+# --distro names one. `cross` needs an open-source toolchain: Xcode's version picks the newest registered release
+# with the same X.Y. Snapshot toolchains (main, release-6.5) use swiftlang/swift:nightly-BRANCH-DISTRO (or
+# nightly-BRANCH-ubuntu-DISTRO, the newer bases' naming), the latest nightly rather than the snapshot's own date (a
+# note says so); `cross` doesn't take them. The choice is remembered a day; with Docker Hub unreachable, the best
+# local image, with a note. Images are always linux/arm64.
+#
+# options:
+#   --toolchain NAME   the compiler (above)
+#   --distro NAME      the image's distribution (default: the newest Ubuntu that has one, above)
+#   --image REF        use this image instead of the tools image or the slim one (still linux/arm64; nothing built)
+#   --cpus N           the container's CPUs (default: swift, shell: 16; exec: all)
+#   --memory SIZE      the container's memory, e.g. 16G (default: swift, shell: 16G, or a quarter of the Mac's if
+#                      less; exec: 8G)
+#   --cpu NAME         the target CPU for Swift and C: apple-m1 (default, what arm64 macOS builds assume),
+#                      native (this Mac's, e.g. apple-m3), generic (no flags: Linux's armv8-a baseline)
+#   --dns IP           the containers' DNS server (default: the container network's, unless the Mac's resolvers are
+#                      all loopback proxies the VM can't reach, such as Cloudflare WARP's 127.0.2.2: then
+#                      $EXPERIMENTS_LINUX_DNS, else 1.1.1.1)
+#   --mount DIR        also mount DIR at its own path (repeatable). Always mounted, read-write at their own paths:
+#                      the Experiments directory, PACKAGE_DIR, and exec's program's directory and the current
+#                      directory, which is the working directory when mounted
+#
+# Exit status: the command's in the container (or the build's); 2 bad usage, no `container`, a host that isn't
+# arm64, or no image or SDK for the compiler.
+#
+# The defaults come from clean swift-syntax builds in the image on the M3 Ultra (32 cores, 256 GB; Tools/README.md,
+# "Linux"): release took the same time with 8, 16, or 32 CPUs and 8–32 GB (peak 6.4 GB); debug gained 15% from 8 to 16
+# CPUs and 5% more at 32. Memory past the peak changed nothing, so the Mac's size only caps it.
+#
+# examples:
+#   Tools/linux image --slim
+#   Tools/linux swift Bytes build --target BytesBase64
+#   Tools/linux swift ~/Scratch/linux-swift.noindex/base64-probe run -c release
+#   Tools/linux exec "$(Tools/linux cross ~/Scratch/linux-swift.noindex/base64-probe -c release)/base64-probe"
+source "$(dirname "$0")/lib/common.sh" || exit 2
+[[ "${1:-}" == -h || "${1:-}" == --help ]] && usage
+[[ $# -gt 0 ]] || usage 2
+
+COMMAND="$1"; shift
+case "$COMMAND" in image | swift | shell | cross | exec | sdk | list | prune) ;; *) usage 2 ;; esac
+have container || die "needs Apple's container: brew install container (then: container system start)"
+have jq || die "needs jq: brew install jq"
+[[ "$(uname -m)" == arm64 ]] || die "images here are linux/arm64, which needs an arm64 Mac"
+
+TOOLCHAIN_NAME='' DISTRO='' IMAGE='' CPUS='' MEMORY='' CPU=apple-m1 DNS='' SLIM=0 TOOLS=0 MOUNTS=() ALL=0 DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --toolchain) need_value "$@"; TOOLCHAIN_NAME="$2"; shift 2 ;;
+        --distro) need_value "$@"; DISTRO="$2"; shift 2 ;;
+        --image) need_value "$@"; IMAGE="$2"; shift 2 ;;
+        --cpus) need_value "$@"; need_number --cpus "$2"; CPUS="$2"; shift 2 ;;
+        --memory) need_value "$@"; [[ "$2" =~ ^[1-9][0-9]*[MGT]$ ]] || die "--memory takes a size such as 16G, not '$2'"
+            MEMORY="$2"; shift 2 ;;
+        --cpu) need_value "$@"; CPU="$2"; shift 2 ;;
+        --dns) need_value "$@"; DNS="$2"; shift 2 ;;
+        --mount) need_value "$@"; [[ -d "$2" ]] || die "--mount: no directory $2"; MOUNTS+=("$(cd "$2" && pwd)"); shift 2 ;;
+        --slim) [[ "$COMMAND" == image ]] || die "--slim is for image"; SLIM=1; shift ;;
+        --tools) [[ "$COMMAND" == image ]] || die "--tools is for image"; TOOLS=1; shift ;;
+        --all) [[ "$COMMAND" == prune ]] || die "--all is for prune"; ALL=1; shift ;;
+        --dry-run) [[ "$COMMAND" == prune ]] || die "--dry-run is for prune"; DRY_RUN=1; shift ;;
+        -h | --help) usage ;;
+        --) shift; break ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+
+# PACKAGE_DIR, for the commands that take one: an absolute path; a name works from anywhere, as for Tools/toolchain.
+PACKAGE=''
+package_arg() {
+    local name="$1"
+    [[ ! -e "$name" && -f "$EXPERIMENTS_DIR/$name/Package.swift" ]] && name="$EXPERIMENTS_DIR/$name"
+    [[ -f "$name/Package.swift" ]] || die "$name isn't a package directory (no Package.swift)"
+    PACKAGE="$(cd "$name" && pwd)"
+}
+case "$COMMAND" in
+    swift | cross) [[ $# -gt 0 ]] || usage 2; package_arg "$1"; shift ;;
+    image | shell | sdk) if [[ $# -gt 0 ]]; then package_arg "$1"; shift; fi
+        [[ $# -eq 0 ]] || die "$COMMAND takes no arguments after the package" ;;
+    exec) [[ $# -gt 0 ]] || usage 2 ;;
+    list | prune) [[ $# -eq 0 ]] || die "$COMMAND takes no arguments" ;;
+esac
+[[ -z "$TOOLCHAIN_NAME" && -n "$PACKAGE" && -f "$PACKAGE/.swift-toolchain" ]] &&
+    TOOLCHAIN_NAME="$(tr -d '[:space:]' < "$PACKAGE/.swift-toolchain")"
+
+# --- The compiler: VERSION (X.Y.Z), or BRANCH (main, 6.5.x) for a snapshot; SWIFT, the host's swift for `cross`.
+
+SWIFT='' VERSION='' BRANCH='' OPEN_SOURCE=0
+compiler_from() { # compiler_from TOOLCHAIN_DIR: sets SWIFT, VERSION or BRANCH, OPEN_SOURCE
+    local dir="$1" text
+    SWIFT="$dir/usr/bin/swift"
+    [[ -x "$SWIFT" ]] || die "no swift in $dir"
+    case "$(basename "$dir")" in
+        swift-DEVELOPMENT-SNAPSHOT-*) BRANCH=main ;;
+        swift-[0-9]*.x-DEVELOPMENT-SNAPSHOT-*) BRANCH="$(basename "$dir" | perl -ne 'print $1 if /^swift-(\d+\.\d+)\.x-/').x" ;;
+    esac
+    text="$("$SWIFT" --version 2>&1)" || die "$SWIFT --version failed"
+    [[ -z "$BRANCH" ]] && VERSION="$(perl -ne 'if (/Swift version (\d+\.\d+(?:\.\d+)?)\b/) { $v = $1; $v .= ".0" if $v !~ /\.\d+\./; print $v; exit }' <<< "$text")"
+    [[ -n "$BRANCH" || -n "$VERSION" ]] || die "can't read the Swift version from: $text"
+    [[ "$text" == *"Apple Swift"* ]] || OPEN_SOURCE=1
+}
+use_toolchain() { # use_toolchain NAME: a registry name, through Tools/toolchain (which says what's missing)
+    local env_line
+    env_line="$("$TOOLS_DIR/toolchain" "$1" env)" || exit 2
+    compiler_from "$(perl -ne 'print $1 if /\bTOOLCHAIN=(\S+)/' <<< "$env_line")"
+}
+if [[ -n "$TOOLCHAIN_NAME" ]]; then
+    use_toolchain "$TOOLCHAIN_NAME"
+else
+    compiler_from "$(xcrun --find swift | perl -pe 's{/usr/bin/swift$}{}')"
+fi
+
+# --- Images
+
+hub_tags() { # hub_tags REPOSITORY NAME_PREFIX: tag names, one per line (Docker Hub's API, newest pages first)
+    curl -fsS --max-time 20 "https://hub.docker.com/v2/repositories/$1/tags?page_size=100&name=$2" | jq -r '.results[].name'
+}
+local_image() { container image list -q 2>/dev/null | grep -qx "$1"; }
+local_tags() { container image list -q 2>/dev/null | perl -ne "print if s{^\Q$1\E:}{}"; } # local_tags REPOSITORY
+# Ubuntu's codenames, newest first: Ubuntu's own release list, remembered a day in TOOLS_CACHE (an older copy, then a
+# built-in list, when it's unreachable). Includes releases Swift has no image for: the choice below skips them.
+ubuntu_codenames() {
+    local file="$TOOLS_CACHE/ubuntu-releases.txt" names=''
+    if [[ -f "$file" ]] && (( $(date +%s) - $(stat -f %m "$file") < 86400 )); then cat "$file"; return; fi
+    names="$(curl -fsS --max-time 20 https://changelogs.ubuntu.com/meta-release 2> /dev/null |
+        perl -ne 'push @n, $1 if /^Dist: (\w+)/; END { print map { "$_\n" } reverse @n }')" || names=''
+    if [[ -n "$names" ]]; then
+        mkdir -p "$TOOLS_CACHE" && printf '%s\n' "$names" > "$file" && cat "$file"
+    elif [[ -f "$file" ]]; then
+        cat "$file"
+    else
+        printf '%s\n' resolute noble jammy focal
+    fi
+}
+# The distributions to choose among, best first: --distro's, else Ubuntu's newest first.
+distros() { if [[ -n "$DISTRO" ]]; then echo "$DISTRO"; else ubuntu_codenames | tr '\n' ' '; fi; }
+# pick KIND SUFFIX: from tags on stdin, the best image. release: X.Y.N-DISTRO with the largest N <= Z, and for that N
+# the first distribution in distros(); nightly: nightly-BRANCH-DISTRO or nightly-BRANCH-ubuntu-DISTRO (the newer
+# bases' naming), the first distribution that has one.
+pick() {
+    KIND="$1" SUFFIX="$2" MINOR="${VERSION%.*}" PATCH="${VERSION##*.}" BRANCH="$BRANCH" DISTROS="$(distros)" perl -ne '
+        BEGIN { my $i = 0; %rank = map { $_ => $i++ } split " ", $ENV{DISTROS} }
+        chomp;
+        my ($patch, $distro);
+        if ($ENV{KIND} eq "release") {
+            next unless /^\Q$ENV{MINOR}\E\.(\d+)-(.+)\Q$ENV{SUFFIX}\E$/ && $1 <= $ENV{PATCH};
+            ($patch, $distro) = ($1, $2);
+        } else {
+            next unless /^nightly-\Q$ENV{BRANCH}\E-(?:ubuntu-)?(.+)$/;
+            ($patch, $distro) = (0, $1);
+        }
+        next unless exists $rank{$distro};
+        ($best, $bp, $br) = ($_, $patch, $rank{$distro}) if !defined $best || $patch > $bp || ($patch == $bp && $rank{$distro} < $br);
+        END { print $best if defined $best }'
+}
+# The image for KIND (release or nightly) and SUFFIX (-slim or nothing): Docker Hub's tags, the choice remembered a
+# day in TOOLS_CACHE; the local images, with a note, when Docker Hub is unreachable.
+choose_image() {
+    local kind="$1" suffix="$2" repository query key cache="$TOOLS_CACHE/linux-images.tsv" now tag=''
+    if [[ "$kind" == release ]]; then
+        repository=library/swift query="${VERSION%.*}." key="$VERSION-${DISTRO:-ubuntu}$suffix"
+    else
+        repository=swiftlang/swift query="nightly-$BRANCH-" key="nightly-$BRANCH-${DISTRO:-ubuntu}"
+    fi
+    now="$(date +%s)"
+    [[ -f "$cache" ]] && tag="$(KEY="$key" NOW="$now" \
+        perl -F'\t' -lane 'print $F[2] if $F[0] eq $ENV{KEY} && $ENV{NOW} - $F[1] < 86400' "$cache" | tail -1)"
+    if [[ -z "$tag" ]]; then
+        tag="$(hub_tags "$repository" "$query" | pick "$kind" "$suffix")" || tag=''
+        if [[ -n "$tag" ]]; then
+            mkdir -p "$TOOLS_CACHE" && printf '%s\t%s\t%s\n' "$key" "$now" "$tag" >> "$cache"
+        else
+            tag="$(local_tags "${repository#library/}" | pick "$kind" "$suffix")" || tag=''
+            [[ -n "$tag" ]] || die "no ${repository#library/} image for $key on Docker Hub (or it's unreachable) or here"
+            note "note: Docker Hub unreachable: using the local ${repository#library/}:$tag, which may not be the newest"
+        fi
+    fi
+    if [[ "$kind" == release ]]; then
+        [[ "$tag" == "$VERSION-"* ]] || note "note: swift.org has no image for Swift $VERSION: using $tag"
+        echo "swift:$tag"
+    else
+        note "note: swiftlang/swift:$tag is the latest $BRANCH nightly, not this snapshot's date"
+        echo "swiftlang/swift:$tag"
+    fi
+}
+image_for() { # image_for full|slim
+    if [[ -n "$IMAGE" ]]; then echo "$IMAGE"; return; fi
+    if [[ -n "$BRANCH" ]]; then
+        choose_image nightly '' # (no slim nightlies: the full image runs programs too)
+    elif [[ "$1" == slim ]]; then
+        choose_image release -slim
+    else
+        choose_image release ''
+    fi
+}
+# Pulls REF for linux/arm64 unless present. (`container run` would too, but with progress on stdout.)
+pull() {
+    local_image "$1" && return 0
+    note "pulling $1 (linux/arm64)"
+    container image pull --platform linux/arm64 --progress none "$1" >&2 || die "couldn't pull $1"
+}
+# The tools image for FULL (a full image's reference): its name, from the Containerfile's hash.
+TOOLS_FILE="$TOOLS_DIR/lib/linux-tools.Containerfile"
+tools_image() {
+    local hash
+    hash="$(shasum -a 256 "$TOOLS_FILE" | cut -c1-8)" || die "can't read $TOOLS_FILE"
+    echo "experiments-swift:${1##*:}-tools-$hash"
+}
+# Builds the tools image REF from FULL unless present. The builder (a VM of container's) resolves names with the
+# containers' DNS (dns_args); one this starts is stopped after, one already running is left as it was.
+build_tools_image() { # build_tools_image REF FULL
+    local ref="$1" full="$2" state started=0 context line args=() rc=0
+    local_image "$ref" && return 0
+    pull "$full"
+    while IFS= read -r line; do args+=("$line"); done < <(dns_args)
+    state="$(container builder status --format json 2> /dev/null | jq -r '.[0].status.state // .[0].status // empty' 2> /dev/null)" || state=''
+    if [[ "$state" != running ]]; then
+        note "starting container's image builder"
+        container builder start ${args[@]+"${args[@]}"} > /dev/null 2>&1 || die "couldn't start container's image builder"
+        started=1
+    fi
+    context="$(mktemp -d)" || die "can't make a build context"
+    note "building $ref from $full (Tools/lib/linux-tools.Containerfile)"
+    container build --progress plain ${args[@]+"${args[@]}"} --platform linux/arm64 --build-arg "BASE=$full" \
+        --tag "$ref" --file "$TOOLS_FILE" "$context" >&2 || rc=$?
+    rmdir "$context"
+    [[ "$started" == 1 ]] && { container builder stop > /dev/null 2>&1 || true; }
+    [[ "$rc" == 0 ]] || die "couldn't build $ref"
+}
+
+# --- Containers
+
+host_cpus="$(sysctl -n hw.ncpu)"
+host_gigabytes=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+# Defaults for building, from the measurements in the usage text: 16 CPUs are within 5% of 32, and memory past the
+# build's peak (~6 GB) doesn't help. A quarter of the Mac's memory caps it on small Macs.
+default_resources() {
+    local cpus="$1" gigabytes="$2"
+    [[ -n "$CPUS" ]] || CPUS=$(( cpus < host_cpus ? cpus : host_cpus ))
+    if [[ -z "$MEMORY" ]]; then
+        (( gigabytes > host_gigabytes / 4 && host_gigabytes / 4 >= 4 )) && gigabytes=$(( host_gigabytes / 4 ))
+        MEMORY="${gigabytes}G"
+    fi
+}
+# DNS: the network's own resolver forwards to the Mac's, which a loopback proxy (WARP's 127.0.2.2) doesn't answer.
+dns_args() {
+    local servers
+    if [[ -z "$DNS" ]]; then
+        servers="$(scutil --dns | perl -ne 'print "$1\n" if /^\s*nameserver\[\d+\] : (\S+)/' | sort -u)"
+        if [[ -n "$servers" ]] && ! grep -qvE '^(127\.|::1$|::ffff:127\.)' <<< "$servers"; then
+            DNS="${EXPERIMENTS_LINUX_DNS:-1.1.1.1}"
+        fi
+    fi
+    [[ -n "$DNS" ]] && printf '%s\n' --dns "$DNS"
+    return 0
+}
+# Target-CPU flags for Swift and C (clang importer included): Bytes' default traits need CRC, AES, and DotProd,
+# which Linux's arm64 baseline lacks and arm64 macOS's (apple-m1) has.
+if [[ "$CPU" == native ]]; then
+    CPU="$(sysctl -n machdep.cpu.brand_string | perl -ne 'print "apple-m$1" if /Apple M(\d+)/')"
+    [[ -n "$CPU" ]] || die "--cpu native: can't name this Mac's CPU ($(sysctl -n machdep.cpu.brand_string)); give one"
+fi
+[[ "$CPU" =~ ^[a-z0-9.+-]+$ ]] || die "--cpu takes a CPU name such as apple-m1, not '$CPU'"
+cpu_flags() {
+    [[ "$CPU" == generic ]] || printf '%s\n' -Xswiftc -target-cpu -Xswiftc "$CPU" -Xcc "-mcpu=$CPU"
+}
+mount_args() { # each directory once, at its own path; the Experiments directory always
+    local dir seen=$'\n'
+    for dir in "$EXPERIMENTS_DIR" "$@" ${MOUNTS[@]+"${MOUNTS[@]}"}; do
+        [[ -n "$dir" && "$seen" != *$'\n'"$dir"$'\n'* ]] || continue
+        # (A directory inside one mounted already is reachable through it.)
+        [[ "$dir" == "$EXPERIMENTS_DIR"/* ]] && continue
+        seen+="$dir"$'\n'
+        printf '%s\n' --volume "$dir:$dir"
+    done
+}
+# SwiftPM's cache volume: swift-linux-cache, or swift-linux-cache-N while running containers hold it (a volume is a
+# disk image one VM attaches at a time: a second run with the same one fails "The storage device attachment is
+# invalid"), created when missing.
+cache_volume() {
+    local used name=swift-linux-cache n=1
+    used="$(container list --format json 2> /dev/null | jq -r '.[].configuration.mounts[]?.type.volume.name // empty' 2> /dev/null)" || used=''
+    while grep -qxF "$name" <<< "$used"; do n=$((n + 1)) name="swift-linux-cache-$n"; done
+    if ! container volume list --format json 2> /dev/null | jq -e --arg n "$name" 'any(.[]; .configuration.name == $n)' > /dev/null 2>&1; then
+        container volume create "$name" > /dev/null 2>&1 || true
+    fi
+    [[ "$name" == swift-linux-cache ]] || note "note: swift-linux-cache is in use by another run: using $name"
+    echo "$name"
+}
+run_container() { # run_container IMAGE WORKDIR [container-run options...] -- COMMAND...
+    local image="$1" workdir="$2" options=() args=()
+    shift 2
+    while [[ $# -gt 0 && "$1" != -- ]]; do options+=("$1"); shift; done
+    shift
+    pull "$image"
+    while IFS= read -r line; do args+=("$line"); done < <(dns_args)
+    exec container run --rm --progress none --platform linux/arm64 --cpus "$CPUS" --memory "$MEMORY" \
+        ${args[@]+"${args[@]}"} --workdir "$workdir" ${options[@]+"${options[@]}"} "$image" "$@"
+}
+
+# --- What Linux work leaves behind: list and prune
+
+BUILDS_FILE="$TOOLS_CACHE/linux-builds.txt" # every build directory `swift` and `cross` used, one per line
+SDKS_DIR="${EXPERIMENTS_SWIFT_SDKS:-$HOME/Library/org.swift.swiftpm/swift-sdks}"
+remember_build() {
+    mkdir -p "$TOOLS_CACHE" || return 0
+    grep -qxF -- "$1" "$BUILDS_FILE" 2> /dev/null || echo "$1" >> "$BUILDS_FILE" || true
+}
+gigabytes() { perl -e 'printf "%.1f", $ARGV[0] / 1073741824' "${1:-0}"; } # bytes
+disk_gigabytes() { du -sk "$1" 2> /dev/null | perl -ane 'printf "%.1f", $F[0] / 1048576' || echo 0.0; } # in use (sparse files too)
+short_ref() { local ref="${1#docker.io/}"; echo "${ref#library/}"; }
+is_swift_ref() { case "$(short_ref "$1")" in swift:* | swiftlang/swift:* | experiments-swift:*) return 0 ;; *) return 1 ;; esac; }
+# The images the tool would use now: Xcode's compiler's and each installed registered toolchain's, full, slim, and
+# tools.
+current_images() {
+    local name
+    {
+        "$TOOLS_DIR/linux" image || true
+        "$TOOLS_DIR/linux" image --slim || true
+        "$TOOLS_DIR/linux" image --tools || true
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            "$TOOLS_DIR/linux" image --toolchain "$name" || true
+            "$TOOLS_DIR/linux" image --slim --toolchain "$name" || true
+            "$TOOLS_DIR/linux" image --tools --toolchain "$name" || true
+        done < <(if [[ -n "${EXPERIMENTS_LINUX_TOOLCHAINS+set}" ]]; then # (tests: these names instead)
+                     tr ' ' '\n' <<< "$EXPERIMENTS_LINUX_TOOLCHAINS"
+                 else
+                     "$TOOLS_DIR/toolchain" list 2> /dev/null | awk -F'\t' 'NR > 1 && $2 == "installed" { print $1 }'
+                 fi)
+    } 2> /dev/null | sort -u
+}
+# Rows: kind, item, GB, status, how to remove it ("-": by hand).
+list_rows() {
+    local current tags versions ref bytes short status id state file dir name version bundle
+    current=$'\n'"$(current_images)"$'\n'
+    tags=$'\n'"$(perl -ne 'print "$1\n" if /:(.+)$/' <<< "$current")"$'\n'
+    versions=$'\n'"$(perl -ne 'print "$1\n" if m{^swift:(\d+\.\d+\.\d+)-}' <<< "$current")"$'\n'
+    while IFS=$'\t' read -r ref bytes; do
+        is_swift_ref "$ref" || continue
+        short="$(short_ref "$ref")" status=stale
+        [[ "$current" == *$'\n'"$short"$'\n'* ]] && status=current
+        printf 'image\t%s\t%s\t%s\t%s\n' "$short" "$(gigabytes "$bytes")" "$status" "container image delete $short"
+    done < <(container image list --format json 2> /dev/null | jq -r '.[] | [.configuration.name, ([.variants[]?.size] | add // 0)] | @tsv' 2> /dev/null)
+    while IFS=$'\t' read -r id ref state; do
+        is_swift_ref "$ref" || continue
+        if [[ "$state" == running ]]; then
+            printf 'container\t%s\t-\trunning\t%s\n' "$id" "- (in use? container stop $id)"
+        else
+            printf 'container\t%s\t-\tstopped\t%s\n' "$id" "container delete $id"
+        fi
+    done < <(container list --all --format json 2> /dev/null | jq -r '.[] | [.configuration.id, .configuration.image.reference, .status.state] | @tsv' 2> /dev/null)
+    state="$(container builder status --format json 2> /dev/null | jq -r '.[0].status.state // .[0].status // empty' 2> /dev/null)" || state=''
+    if [[ "$state" == running ]]; then
+        printf 'builder\tbuildkit\t-\trunning\t%s\n' "- (in use? container builder stop)"
+    elif [[ -n "$state" ]]; then
+        printf 'builder\tbuildkit\t-\tstopped\t%s\n' "container builder delete"
+    fi
+    while IFS=$'\t' read -r name file; do
+        printf 'volume\t%s\t%s\tcache\t%s\n' "$name" "$(disk_gigabytes "$file")" "container volume delete $name"
+    done < <(container volume list --format json 2> /dev/null |
+        jq -r '.[] | select(.configuration.name | test("^swift-linux-cache(-[0-9]+)?$")) | [.configuration.name, .configuration.source] | @tsv' 2> /dev/null)
+    while IFS= read -r dir; do
+        [[ -n "$dir" && -d "$dir" ]] || continue
+        name="$(basename "$dir")"
+        if [[ "$(basename "$(dirname "$dir")")" != .build-linux ]]; then
+            printf 'build\t%s\t%s\tcustom\t%s\n' "$dir" "$(disk_gigabytes "$dir")" "- (not in a .build-linux: by hand)"
+            continue
+        fi
+        if [[ "$tags" == *$'\n'"$name"$'\n'* || ( "$name" == static-* && "$versions" == *$'\n'"${name#static-}"$'\n'* ) ]]; then
+            status=current
+        elif [[ "$name" =~ ^([0-9]+\.[0-9]+\.[0-9]+-|nightly-|static-) ]]; then
+            status=stale
+        else
+            status=custom
+        fi
+        printf 'build\t%s\t%s\t%s\t%s\n' "$dir" "$(disk_gigabytes "$dir")" "$status" "rm -rf $dir"
+    done < <({
+        cat "$BUILDS_FILE" 2> /dev/null || true
+        # (Tests search a directory of their own: EXPERIMENTS_LINUX_SEARCH.)
+        for dir in ${EXPERIMENTS_LINUX_SEARCH:-"$EXPERIMENTS_DIR" "$HOME/Scratch"}; do echo "$dir"; done |
+            while IFS= read -r dir; do
+                find "$dir" -maxdepth 3 -type d -name .build-linux -not -path '*/.build*/.build-linux' 2> /dev/null || true
+            done |
+            while IFS= read -r dir; do find "$dir" -mindepth 1 -maxdepth 1 -type d; done
+    } | sort -u)
+    for bundle in "$SDKS_DIR"/swift-*-RELEASE_static-linux-*.artifactbundle; do
+        [[ -d "$bundle" ]] || continue
+        id="$(basename "$bundle" .artifactbundle)"
+        version="$(perl -ne 'print $1 if /^swift-(\d+\.\d+\.\d+)-RELEASE/' <<< "$id")" status=stale
+        [[ "$versions" == *$'\n'"$version"$'\n'* ]] && status=current
+        printf 'sdk\t%s\t%s\t%s\t%s\n' "$id" "$(disk_gigabytes "$bundle")" "$status" "swift sdk remove $id"
+    done
+    for file in linux-images.tsv ubuntu-releases.txt; do
+        [[ -f "$TOOLS_CACHE/$file" ]] && printf 'cache\t%s\t0.0\tcache\t%s\n' "$TOOLS_CACHE/$file" "rm $TOOLS_CACHE/$file"
+    done
+    return 0
+}
+# Removes one row's item. Build directories only as a .build-linux's child.
+remove_row() {
+    local kind="$1" item="$2"
+    case "$kind" in
+        image) container image delete "$item" > /dev/null ;;
+        container) container delete "$item" > /dev/null ;;
+        builder) container builder delete > /dev/null ;;
+        volume) container volume delete "$item" > /dev/null ;;
+        build)
+            [[ "$item" == /* && "$(basename "$(dirname "$item")")" == .build-linux && "$item" != *..* && -n "$(basename "$item")" ]] ||
+                { note "not removing $item: not a .build-linux's directory"; return 1; }
+            rm -rf "$item" ;;
+        sdk)
+            if [[ -n "${EXPERIMENTS_SWIFT_SDKS:-}" ]]; then # (tests: a directory of their own, which `swift sdk` can't take)
+                [[ "$item" =~ ^swift-[0-9.]+-RELEASE_static-linux-[0-9.]+$ ]] || return 1
+                rm -rf "${SDKS_DIR:?}/$item.artifactbundle"
+            else
+                xcrun swift sdk remove "$item" > /dev/null
+            fi ;;
+        cache) rm -f "$item" ;;
+    esac
+}
+
+case "$COMMAND" in
+image)
+    [[ "$SLIM" == 1 && "$TOOLS" == 1 ]] && die "--slim and --tools name different images: give one"
+    if [[ "$TOOLS" == 1 && -z "$IMAGE" ]]; then
+        full="$(image_for full)" || exit 2
+        tools_image "$full"
+    else
+        image_for "$([[ $SLIM == 1 ]] && echo slim || echo full)"
+    fi
+    ;;
+list)
+    container system status > /dev/null 2>&1 || note "note: container isn't running: no images, containers, or volume listed"
+    printf 'kind\titem\tGB\tstatus\tremove with\n'
+    list_rows
+    ;;
+prune)
+    container system status > /dev/null 2>&1 || note "note: container isn't running: images, containers, and the volume are left"
+    failed=0 removed=0
+    while IFS=$'\t' read -r kind item size status action; do
+        case "$status" in
+            stale | stopped) ;;
+            current | custom | cache) [[ "$ALL" == 1 ]] || continue ;;
+            *) continue ;;
+        esac
+        [[ "$action" == -* ]] && continue
+        if [[ "$DRY_RUN" == 1 ]]; then
+            printf 'would remove\t%s\t%s\t%s GB\t%s\n' "$kind" "$item" "$size" "$status"
+            removed=$((removed + 1))
+        elif remove_row "$kind" "$item"; then
+            printf 'removed\t%s\t%s\t%s GB\t%s\n' "$kind" "$item" "$size" "$status"
+            removed=$((removed + 1))
+        else
+            note "couldn't remove $kind $item"
+            failed=1
+        fi
+    done < <(list_rows)
+    if [[ "$DRY_RUN" == 0 && -f "$BUILDS_FILE" ]]; then # Forget the build directories that are gone.
+        kept="$(while IFS= read -r dir; do if [[ -d "$dir" ]]; then echo "$dir"; fi; done < "$BUILDS_FILE")"
+        if [[ -n "$kept" ]]; then printf '%s\n' "$kept" > "$BUILDS_FILE"; else rm -f "$BUILDS_FILE"; fi
+    fi
+    [[ "$removed" -gt 0 ]] || note "nothing to remove$([[ "$ALL" == 1 ]] || echo ' (--all: the current items too)')"
+    exit "$failed"
+    ;;
+swift)
+    default_resources 16 16
+    image="$(image_for full)" || exit 2
+    scratch="$PACKAGE/.build-linux/${image##*:}"
+    if [[ -n "$IMAGE" ]]; then
+        scratch="$PACKAGE/.build-linux/$(tr -c 'A-Za-z0-9._-' _ <<< "$IMAGE")"
+    else
+        full="$image" image="$(tools_image "$full")"
+        build_tools_image "$image" "$full"
+    fi
+    [[ $# -gt 0 ]] || set -- build
+    subcommand="$1"; shift
+    flags=(--scratch-path "$scratch")
+    previous=''
+    for arg in "$@"; do # Theirs wins, remembered as it is (relative to the package) for list and prune.
+        if [[ "$previous" == --scratch-path || "$arg" == --scratch-path=* ]]; then
+            flags=() scratch="${arg#--scratch-path=}"
+            [[ "$scratch" == /* ]] || scratch="$PACKAGE/$scratch"
+        fi
+        previous="$arg"
+    done
+    remember_build "$scratch"
+    while IFS= read -r line; do flags+=("$line"); done < <(cpu_flags)
+    mounts=(); while IFS= read -r line; do mounts+=("$line"); done < <(mount_args "$PACKAGE")
+    tty=(); [[ -t 0 && -t 1 ]] && tty=(--interactive --tty)
+    volume="$(cache_volume)"
+    run_container "$image" "$PACKAGE" ${mounts[@]+"${mounts[@]}"} --volume "$volume:/root/.cache" \
+        ${tty[@]+"${tty[@]}"} -- swift "$subcommand" "${flags[@]}" "$@"
+    ;;
+shell)
+    default_resources 16 16
+    image="$(image_for full)" || exit 2
+    if [[ -z "$IMAGE" ]]; then
+        full="$image" image="$(tools_image "$full")"
+        build_tools_image "$image" "$full"
+    fi
+    directory="${PACKAGE:-$PWD}"
+    mounts=(); while IFS= read -r line; do mounts+=("$line"); done < <(mount_args "$directory")
+    volume="$(cache_volume)"
+    run_container "$image" "$directory" ${mounts[@]+"${mounts[@]}"} --volume "$volume:/root/.cache" \
+        --interactive --tty -- bash
+    ;;
+exec)
+    default_resources "$host_cpus" 8
+    program="$1"; shift
+    [[ "$program" == */* ]] || die "exec takes a path to a Linux executable, not '$program'"
+    [[ -f "$program" ]] || die "no program $program"
+    program="$(cd "$(dirname "$program")" && pwd)/$(basename "$program")"
+    image="$(image_for slim)"
+    mounts=(); while IFS= read -r line; do mounts+=("$line"); done < <(mount_args "$(dirname "$program")" "$PWD")
+    tty=(); [[ -t 0 && -t 1 ]] && tty=(--interactive --tty)
+    run_container "$image" "$PWD" ${mounts[@]+"${mounts[@]}"} ${tty[@]+"${tty[@]}"} -- "$program" "$@"
+    ;;
+sdk | cross)
+    # The open-source toolchain: the one named, else the newest registered release with Xcode's X.Y.
+    if [[ -n "$BRANCH" ]]; then die "$COMMAND takes a release toolchain, not a $BRANCH snapshot"; fi
+    if [[ "$OPEN_SOURCE" == 0 ]]; then
+        minor="${VERSION%.*}"
+        name="$(jq -r --arg m "$minor" '.toolchains | to_entries[] | select((.value.install.swiftly // "") | test("^" + ($m | gsub("\\."; "\\.")) + "\\.[0-9]+$")) | "\(.value.install.swiftly)\t\(.key)"' "$TOOLS_DIR/toolchains.json" |
+            sort -t. -k3,3n | tail -1 | cut -f2)"
+        [[ -n "$name" ]] || die "Xcode's Swift $VERSION can't use a static Linux SDK and no open-source $minor.N release is registered: Tools/toolchain register swift-$minor.N --swiftly $minor.N, then Tools/toolchain install swift-$minor.N"
+        note "note: Xcode's Swift $VERSION can't use the static Linux SDK: using the $name toolchain"
+        TOOLCHAIN_NAME="$name"; BRANCH='' VERSION=''
+        use_toolchain "$TOOLCHAIN_NAME"
+    fi
+    sdk_id() { "$SWIFT" sdk list 2>/dev/null | grep -F "swift-$VERSION-RELEASE_static-linux-" | sort -V | tail -1; }
+    sdk="$(sdk_id)"
+    if [[ -z "$sdk" ]]; then
+        [[ "$COMMAND" == cross ]] && die "no static Linux SDK for Swift $VERSION: Tools/linux sdk --toolchain $TOOLCHAIN_NAME"
+        release="$(curl -fsS --max-time 20 https://www.swift.org/api/v1/install/releases.json |
+            jq -c --arg v "$VERSION" '.[] | select(.name == $v) | .platforms[] | select(.platform == "static-sdk")')" ||
+            die "couldn't read swift.org's release list"
+        [[ -n "$release" ]] || die "swift.org lists no static Linux SDK for Swift $VERSION"
+        sdk_version="$(jq -r .version <<< "$release")" checksum="$(jq -r .checksum <<< "$release")"
+        url="https://download.swift.org/swift-$VERSION-release/static-sdk/swift-$VERSION-RELEASE/swift-$VERSION-RELEASE_static-linux-$sdk_version.artifactbundle.tar.gz"
+        note "installing $url"
+        "$SWIFT" sdk install "$url" --checksum "$checksum" >&2 || die "swift sdk install failed"
+        sdk="$(sdk_id)"
+    fi
+    if [[ "$COMMAND" == sdk ]]; then echo "$sdk"; exit 0; fi
+    scratch="$PACKAGE/.build-linux/static-$VERSION"
+    remember_build "$scratch"
+    flags=(--package-path "$PACKAGE" --scratch-path "$scratch" --swift-sdk aarch64-swift-linux-musl)
+    while IFS= read -r line; do flags+=("$line"); done < <(cpu_flags)
+    "$SWIFT" build "${flags[@]}" "$@" >&2 || exit 1
+    "$SWIFT" build "${flags[@]}" "$@" --show-bin-path
+    ;;
+esac

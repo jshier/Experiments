@@ -1,8 +1,6 @@
 import Bytes
-import Darwin
 import Disk
 public import Foundation
-import System
 
 // Reading what an extraction left on disk, for Disk's, NativeAEA's, and NativeZip's tests (and anything else that
 // compares extracted trees): items by relative path, with as much of each as a test asks for. No Swift Testing, like
@@ -98,7 +96,7 @@ public struct TreeItem: Equatable, Sendable, CustomStringConvertible {
     }
 
     /// Whether the file is APFS-compressed (`UF_COMPRESSED`); `nil` if the flags weren't read.
-    public var isCompressed: Bool? { flags.map { $0 & UInt32(UF_COMPRESSED) != 0 } }
+    public var isCompressed: Bool? { flags.map { FileFlags(rawValue: $0).contains(.compressed) } }
 
     public var description: String {
         var parts = [kind.rawValue, String(mode, radix: 8)]
@@ -166,8 +164,9 @@ public enum SystemAttributes {
         // A Swift string passed as a C string, valid for the call.
         defer { unsafe unlink(path) }
         let probe: [UInt8] = [0x01, 0x02, 0x00, 0x50, 0x52, 0x4F, 0x42, 0x45, 0x00, 0x00, 0x01]
-        // The value's bytes for the call.
-        _ = probe.withUnsafeBytes { unsafe setxattr(path, provenance, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW) }
+        // (Without extended attributes, as on Linux, nothing tracks provenance either.)
+        guard ExtendedAttributes.isSupported else { return false }
+        try? ExtendedAttributes.set(provenance, to: probe, onItemAt: path)
         return extendedAttribute(provenance, of: path) != probe
     }
 }
@@ -192,7 +191,7 @@ public func readTree(
         let path = rootPath + "/" + relative
         let (item, info) = try readItem(path: path, including: parts, ignoringAttributes: ignoringAttributes)
         result[relative] = item
-        if parts.contains(.hardLinks), item.kind == .file { inodes[info.st_ino, default: []].append(relative) }
+        if parts.contains(.hardLinks), item.kind == .file { inodes[UInt64(info.st_ino), default: []].append(relative) }
     }
     if parts.contains(.hardLinks) {
         for path in result.keys {
@@ -275,10 +274,11 @@ private func readItem(path: String, including parts: TreeParts, ignoringAttribut
     default: .other
     }
     var item = TreeItem(kind: kind, mode: UInt16(info.st_mode & 0o7777))
-    if parts.contains(.flags) { item.flags = info.st_flags }
-    if parts.contains(.size), kind == .file { item.size = info.st_size }
+    // (Flags stay `nil` where the platform has none: ``TestCapability/fileFlags``.)
+    if parts.contains(.flags), FileFlags.isSupported { item.flags = info.fileFlags }
+    if parts.contains(.size), kind == .file { item.size = Int64(info.st_size) }
     if parts.contains(.modification) {
-        item.modification = TreeItem.Time(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+        item.modification = info.modificationTime
     }
     if parts.contains(.contents), kind == .file {
         do {
@@ -306,15 +306,8 @@ private func readItem(path: String, including parts: TreeParts, ignoringAttribut
 ///   - ignoring: Attributes to leave out; empty for every one.
 /// - Returns: The attributes; empty if it has none or can't be read.
 public func extendedAttributes(of path: String, ignoring: Set<String> = SystemAttributes.ignoredByDefault) -> [String: [UInt8]] {
-    // The size passed is `nil`'s 0: the call only reports the names' total length.
-    let size = unsafe listxattr(path, nil, 0, XATTR_NOFOLLOW)
-    guard size > 0 else { return [:] }
-    var names = [UInt8](repeating: 0, count: size)
-    // The buffer and its size, valid for the call.
-    let read = names.withUnsafeMutableBytes { unsafe listxattr(path, $0.baseAddress, $0.count, XATTR_NOFOLLOW) }
-    guard read > 0 else { return [:] }
     var result: [String: [UInt8]] = [:]
-    for name in names.prefix(read).split(separator: 0).map({ String(decoding: $0, as: UTF8.self) }) where !ignoring.contains(name) {
+    for name in ExtendedAttributes.names(ofItemAt: path) where !ignoring.contains(name) {
         if let value = extendedAttribute(name, of: path) { result[name] = value }
     }
     return result
@@ -337,7 +330,7 @@ public func extendedAttributes(of url: URL, ignoring: Set<String> = SystemAttrib
 ///   - path: The item.
 /// - Returns: Its value, or `nil` if the item doesn't have it.
 public func extendedAttribute(_ name: String, of path: String) -> [UInt8]? {
-    attributeValue(name, of: path, options: XATTR_NOFOLLOW)
+    ExtendedAttributes.value(name, ofItemAt: path)
 }
 
 /// One extended attribute's value, not following a symbolic link.
@@ -350,28 +343,21 @@ public func extendedAttribute(_ name: String, of url: URL) -> [UInt8]? {
     extendedAttribute(name, of: url.path(percentEncoded: false))
 }
 
-private func attributeValue(_ name: String, of path: String, options: Int32) -> [UInt8]? {
-    // The size passed is `nil`'s 0: the call only reports the value's length.
-    let size = unsafe getxattr(path, name, nil, 0, 0, options)
-    guard size >= 0 else { return nil }
-    var value = [UInt8](repeating: 0, count: size)
-    // The buffer and its size, valid for the call.
-    let read = value.withUnsafeMutableBytes { unsafe getxattr(path, name, $0.baseAddress, $0.count, 0, options) }
-    guard read >= 0 else { return nil }
-    return Array(value.prefix(read))
-}
-
 /// An item's ACL as `acl_to_text` writes it, not following a symbolic link.
 ///
 /// - Parameter path: The item.
-/// - Returns: The text, or `nil` if it has no ACL.
+/// - Returns: The text, or `nil` if it has no ACL (always on Linux: ``TestCapability/accessControlLists``).
 public func accessControlListText(of path: String) -> String? {
+    #if canImport(Darwin)
     // The ACL and its text are the library's allocations, freed once read; the text is NUL-terminated.
     guard let acl = unsafe acl_get_link_np(path, ACL_TYPE_EXTENDED) else { return nil }
     defer { unsafe acl_free(UnsafeMutableRawPointer(acl)) }
     guard let text = unsafe acl_to_text(acl, nil) else { return nil }
     defer { unsafe acl_free(text) }
     return unsafe String(cString: text)
+    #else
+    return nil
+    #endif
 }
 
 /// An item's ACL as `acl_to_text` writes it, not following a symbolic link.
@@ -386,10 +372,9 @@ public func accessControlListText(of url: URL) -> String? {
 /// LZBITMAP: odd inline, even in the resource fork), or `nil` for a plain file.
 ///
 /// - Parameter url: The file.
-/// - Returns: The type from its `com.apple.decmpfs` header.
+/// - Returns: The type from its `com.apple.decmpfs` header (never on Linux: ``TestCapability/fileCompression``).
 public func decmpfsType(_ url: URL) -> UInt32? {
-    // Room for inline data too: a smaller buffer gets `ERANGE`.
-    guard let value = attributeValue("com.apple.decmpfs", of: url.path(percentEncoded: false), options: XATTR_SHOWCOMPRESSION | XATTR_NOFOLLOW)
+    guard let value = ExtendedAttributes.value("com.apple.decmpfs", ofItemAt: url.path(percentEncoded: false), showingCompression: true)
     else { return nil }
     var reader = AlignedBytesReader(value.span.bytes)
     return try? reader.read(DecmpfsHeader.self).type
@@ -404,7 +389,7 @@ public func decmpfsStoredBytes(_ url: URL) -> [UInt8] {
     let path = url.path(percentEncoded: false)
     var stored: [UInt8] = []
     for name in ["com.apple.decmpfs", "com.apple.ResourceFork"] {
-        stored += attributeValue(name, of: path, options: XATTR_SHOWCOMPRESSION | XATTR_NOFOLLOW) ?? []
+        stored += ExtendedAttributes.value(name, ofItemAt: path, showingCompression: true) ?? []
     }
     return stored
 }

@@ -1,10 +1,10 @@
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// The sdk-shaped set (`Tools/test-data fetch sdk-shaped`, made by NativeArchives/Fixtures/sdk-shaped): a fixed part of

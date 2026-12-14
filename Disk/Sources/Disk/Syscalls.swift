@@ -1,7 +1,11 @@
 #if DISK_SYSCALL_COUNTING
 import BytesAsync
 #endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if DEBUG
 import Synchronization
 #endif
@@ -192,8 +196,10 @@ public enum SyscallCounter {
     }
 }
 
+#if canImport(Darwin)
 /// The wrapped calls. Each takes C strings and buffers the caller keeps valid for the call. Unsafe throughout: each
-/// passes the caller's pointers on to the call, which reads or writes them only during it.
+/// passes the caller's pointers on to the call, which reads or writes them only during it. (Linux's, with the same
+/// signatures: `SyscallsLinux.swift`.)
 enum Sys {
     @inline(__always)
     static func openat(_ directory: Int32, _ path: UnsafePointer<CChar>, _ flags: Int32, _ mode: mode_t = 0) -> Int32 {
@@ -401,6 +407,28 @@ enum Sys {
     /// interfaces' bits, or `nil` if the call fails.
     static func volumeCapabilities(_ descriptor: Int32) -> (format: UInt32, interfaces: UInt32)? {
         if enterSyscall(.other) { return nil }
+        return readVolumeCapabilities(descriptor)
+    }
+
+    /// ``volumeCapabilities(_:)``'s call, uncounted and never failed on purpose: for ``VolumeTraits``, which tests use.
+    static func readVolumeCapabilities(_ descriptor: Int32) -> (format: UInt32, interfaces: UInt32)? {
+        // Unsafe: the list and the reply, to `fgetattrlist`. Safe: `askVolumeCapabilities`'s locals, valid for the
+        // call, which writes at most `size` bytes.
+        unsafe askVolumeCapabilities { unsafe Darwin.fgetattrlist(descriptor, $0, $1, $2, 0) }
+    }
+
+    /// `readVolumeCapabilities(_:)` for the volume holding `path` (followed if a symbolic link), with `getattrlist`:
+    /// no descriptor, so no read permission needed.
+    static func readVolumeCapabilities(atPath path: UnsafePointer<CChar>) -> (format: UInt32, interfaces: UInt32)? {
+        // Unsafe: the caller's C string, the list, and the reply, to `getattrlist`. Safe: valid for the call, which
+        // writes at most `size` bytes.
+        unsafe askVolumeCapabilities { unsafe Darwin.getattrlist(path, $0, $1, $2, 0) }
+    }
+
+    /// Asks `call` (an `attrlist` call given the list, the reply's buffer, and its size) for the volume's capabilities.
+    private static func askVolumeCapabilities(
+        _ call: (UnsafeMutableRawPointer, UnsafeMutableRawPointer, Int) -> Int32
+    ) -> (format: UInt32, interfaces: UInt32)? {
         struct Reply {
             var length: UInt32 = 0
             var capabilities = vol_capabilities_attr_t()
@@ -409,9 +437,12 @@ enum Sys {
         list.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         list.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_CAPABILITIES)
         var reply = Reply()
-        // Unsafe: pointers to the list and the reply, to `fgetattrlist`. Safe: both locals, valid for the call, which
-        // writes at most `MemoryLayout<Reply>.size` bytes (the length and the one attribute asked for).
-        guard unsafe Darwin.fgetattrlist(descriptor, &list, &reply, MemoryLayout<Reply>.size, 0) == 0 else { return nil }
+        // Unsafe: pointers to the two locals, valid inside the closures, where `call` is made; the size passed is the
+        // reply's, and the call writes at most that (the length and the one attribute asked for).
+        let result = withUnsafeMutableBytes(of: &list) { list in
+            withUnsafeMutableBytes(of: &reply) { unsafe call(list.baseAddress!, $0.baseAddress!, $0.count) }
+        }
+        guard result == 0 else { return nil }
         let format = reply.capabilities.capabilities.0 & reply.capabilities.valid.0
         let interfaces = reply.capabilities.capabilities.1 & reply.capabilities.valid.1
         return (format, interfaces)
@@ -430,7 +461,7 @@ enum Sys {
 
     /// `closedir`, which closes the descriptor `fdopendir` took (`descriptor`, recorded as closed in debug builds).
     @inline(__always)
-    static func closedir(_ stream: UnsafeMutablePointer<DIR>, descriptor: Int32) {
+    static func closedir(_ stream: DirectoryStream, descriptor: Int32) {
         countSyscall(.close)
         #if DEBUG
         SyscallFaults.recordClose(descriptor)
@@ -443,4 +474,24 @@ enum Sys {
     static func countOther() {
         countSyscall(.other)
     }
+
+    /// `fchmodat`: the mode of `path` in `directory` (with `AT_SYMLINK_NOFOLLOW_ANY` and `AT_RESOLVE_BENEATH` as the
+    /// flags ask; not counted, as before it was wrapped).
+    @inline(__always)
+    static func fchmodat(_ directory: Int32, _ path: UnsafePointer<CChar>, _ mode: mode_t, _ flags: Int32) -> Int32 {
+        // Unsafe: `path` to `fchmodat`. Safe: the caller's NUL-terminated string, read only during the call.
+        unsafe Darwin.fchmodat(directory, path, mode, flags)
+    }
+
+    /// `readlinkat`: the target of the link at `path` in `directory`, at most `count` bytes into `buffer` (not counted).
+    @inline(__always)
+    static func readlinkat(_ directory: Int32, _ path: UnsafePointer<CChar>, _ buffer: UnsafeMutablePointer<CChar>, _ count: Int) -> Int {
+        // Unsafe: `path` and `buffer` to `readlinkat`. Safe: the caller's NUL-terminated string and `count` writable
+        // bytes, used only during the call.
+        unsafe Darwin.readlinkat(directory, path, buffer, count)
+    }
 }
+
+/// A directory stream, as `opendir`/`fdopendir` return it (Linux's: `SyscallsLinux.swift`).
+typealias DirectoryStream = UnsafeMutablePointer<DIR>
+#endif

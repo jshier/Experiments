@@ -6,7 +6,6 @@ import DiskTestSupport
 import Foundation
 import NativeMacEncodings
 import NativeMacEncodingsTestSupport
-import System
 import Testing
 
 /// Damaged and hostile inputs: every cut, wrong CRCs, sizes no input can hold, names that would leave the destination.

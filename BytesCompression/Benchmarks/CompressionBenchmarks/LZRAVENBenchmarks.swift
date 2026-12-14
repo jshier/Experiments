@@ -1,8 +1,8 @@
 import Benchmark
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 import Foundation
 
 // LZRAVEN decoding (`COMPRESSION_LZRAVEN`, macOS 27): Bytes' `LZRAVENDecoder` against Apple's Compression, one
@@ -13,28 +13,22 @@ import Foundation
 /// Apple's Compression, one call, with a scratch buffer allocated once.
 final class AppleLZRAVEN {
     private let scratch = UnsafeMutableRawPointer.allocate(
-        byteCount: compression_decode_scratch_buffer_size(COMPRESSION_LZRAVEN), alignment: 64
+        byteCount: BytesReferenceCodecs.AppleCompression.scratchByteCount(.lzraven, encoding: false), alignment: 64
     )
 
     deinit { scratch.deallocate() }
 
     func decode(_ input: [UInt8], into output: inout [UInt8]) -> Int {
-        input.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer { output in
-                compression_decode_buffer(output.baseAddress!, output.count, input.baseAddress!, input.count, scratch, COMPRESSION_LZRAVEN)
+        input.withUnsafeBytes { input in
+            output.withUnsafeMutableBytes { output in
+                BytesReferenceCodecs.AppleCompression.decode(input, into: output, .lzraven, scratch: scratch)
             }
         }
     }
 
     static func encode(_ data: [UInt8]) -> [UInt8] {
-        var output = [UInt8](repeating: 0, count: data.count + data.count / 8 + 4096)
-        let size = data.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer { out in
-                compression_encode_buffer(out.baseAddress!, out.count, input.baseAddress!, input.count, nil, COMPRESSION_LZRAVEN)
-            }
-        }
-        precondition(size > 0)
-        return Array(output[..<size])
+        // Traps if Compression fails.
+        BytesReferenceCodecs.AppleCompression.encode(data, .lzraven)
     }
 }
 
@@ -62,7 +56,8 @@ enum LZRAVENFixtures {
 /// Registers both decoders on each input; each benchmark's setup checks that its decoder decodes it exactly.
 func registerLZRAVENBenchmarks() {
     let apple = Lazy { AppleLZRAVEN() }
-    for (label, sample) in LZRAVENFixtures.inputs() {
+    // Every input is Compression's encoding: these rows only where it is.
+    for (label, sample) in LZRAVENFixtures.inputs() where BytesReferenceCodecs.AppleCompression.isAvailable {
         let configuration = Fixtures.configuration(forByteCount: sample.byteCount)
         let fixture = Lazy {
             let compressed = Fixtures.cached("\(sample.name)-\(sample.byteCount).lzraven-macos27") { AppleLZRAVEN.encode(sample.bytes) }
@@ -88,6 +83,8 @@ func registerLZRAVENAllocationBenchmarks() {
         let content = Array(Fixtures.json(count: 1_200)) + random + Array(Fixtures.json(count: 16))
         return DecodeFixture(original: content, compressed: AppleLZRAVEN.encode(content), outputCount: content.count, decoder: LZRAVENDecoder())
     }
+    // The input is Compression's encoding: only where it is.
+    guard BytesReferenceCodecs.AppleCompression.isAvailable else { return }
     register("Allocations:LZRAVEN_decode", configuration: Fixtures.allocationConfiguration, fixture, check: { $0.decodedAll($1) }) { f in
         lzravenDecode(&f.decoder, f.compressed, into: &f.output)
     }

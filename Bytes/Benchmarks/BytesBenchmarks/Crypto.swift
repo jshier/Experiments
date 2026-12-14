@@ -2,6 +2,7 @@ import Benchmark
 import Bytes
 import BytesCrypto
 import BytesTestSupport
+#if canImport(CommonCrypto) && canImport(CryptoKit) && canImport(Security)
 import CommonCrypto
 import CryptoKit
 import Foundation
@@ -141,3 +142,9 @@ func cryptoAllocationWorkloads() -> [(name: String, run: () -> Void)] { [
         blackHole(f.rsaKey.isValidPSSSignature(f.pssSignature.span.bytes, for: f.message.span.bytes, parameters: RSA.PSSParameters(digestAlgorithm: .sha256)))
     }),
 ] }
+#else
+// The rows compare with CryptoKit, Security, and CommonCrypto, and the fixture's RSA key comes from Security: only on
+// Apple's platforms. Elsewhere (Linux) there are none of these rows.
+func registerCryptoBenchmarks() {}
+func cryptoAllocationWorkloads() -> [(name: String, run: () -> Void)] { [] }
+#endif

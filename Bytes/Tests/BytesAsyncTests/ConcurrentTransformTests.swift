@@ -16,18 +16,43 @@ import Testing
     }
 }
 
+#if canImport(Darwin)
+/// Apple's Dispatch: the queue is the executor.
+typealias QueueExecutor = DispatchSerialQueue
+#else
+/// A serial executor running jobs on a Dispatch queue: swift-corelibs-libdispatch's queues aren't executors (no
+/// `DispatchSerialQueue`).
+final class QueueExecutor: SerialExecutor {
+    let queue: DispatchQueue
+
+    init(label: String) {
+        queue = DispatchQueue(label: label)
+    }
+
+    func setSpecific(key: DispatchSpecificKey<Bool>, value: Bool) {
+        queue.setSpecific(key: key, value: value)
+    }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        // Unsafe: running the job on this executor. Safe: the executor outlives it (its actor holds it).
+        queue.async { unsafe job.runSynchronously(on: self.asUnownedSerialExecutor()) }
+    }
+}
+#endif
+
 /// An actor whose executor is a Dispatch queue with a marker, so a stage can tell whether it runs there.
 actor QueueActor {
     static let key = DispatchSpecificKey<Bool>()
-    let queue: DispatchSerialQueue
+    let executor: QueueExecutor
 
     init() {
-        queue = DispatchSerialQueue(label: "QueueActor")
-        queue.setSpecific(key: Self.key, value: true)
+        executor = QueueExecutor(label: "QueueActor")
+        executor.setSpecific(key: Self.key, value: true)
     }
 
-    // Unsafe: an unowned reference to the queue. Safe: the actor holds the queue for its lifetime.
-    nonisolated var unownedExecutor: UnownedSerialExecutor { unsafe queue.asUnownedSerialExecutor() }
+    // Unsafe: an unowned reference to the executor. Safe: the actor holds the executor for its lifetime.
+    nonisolated var unownedExecutor: UnownedSerialExecutor { unsafe executor.asUnownedSerialExecutor() }
 
     /// Whether each adapter ran its stage on this actor's queue.
     func runStages() async -> (synchronous: Bool, concurrent: Bool) {

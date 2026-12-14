@@ -2,15 +2,19 @@ import Benchmark
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 // Elliptic curves against CryptoKit (corecrypto's assembly): ECDSA verification and ECDH on P-256 and P-384, and
 // HPKE opening (DHKEM(P-256, HKDF-SHA256), AES-256-GCM) of a 32-byte key, as Apple's firmware archives wrap theirs.
-// One operation per iteration, keys parsed beforehand. Allocation counts in single-operation benchmarks below.
+// One operation per iteration, keys parsed beforehand. Allocation counts in single-operation benchmarks below. The
+// keys and signatures come from CryptoKit, so every row here (Bytes' too) is registered only where it is.
 
 let eccMessage = [UInt8]((0..<64).map { UInt8(truncatingIfNeeded: $0 &* 29) })
 
+#if canImport(CryptoKit)
 /// The same keys and signatures in every process and run, as for RSA: private keys are hashes of a label (each a
 /// valid scalar), and what's randomized (ECDSA signatures, HPKE's ephemeral key) is made once and cached in the corpus
 /// directory (`ecc-*`). Verification's work depends on the values, so random ones made the instruction counts vary.
@@ -109,8 +113,10 @@ struct P384Fixture {
         peer = try! BytesCrypto.P384.PublicKey(x963Representation: Array(theirs.x963Representation).span.bytes)
     }
 }
+#endif
 
 func registerECCBenchmarks() {
+    #if canImport(CryptoKit)
     // P-256.
     let p256 = Lazy { P256Fixture() }
     register("ECDSA verify P-256: Bytes", p256, check: { $1 }) { f in
@@ -160,6 +166,7 @@ func registerECCBenchmarks() {
     register("ECDH P-384: CryptoKit", p384) { f in
         try! f.mine.sharedSecretFromKeyAgreement(with: f.theirs)
     }
+    #endif
 }
 
 /// Decapsulates and opens `sealed` (ciphertext ‖ tag, at most 64 bytes) in a stack buffer: no allocation.
@@ -179,6 +186,7 @@ func hpkeOpen(_ key: BytesCrypto.P256.PrivateKey, _ enc: [UInt8], _ sealed: [UIn
 /// Verification, ECDH, and HPKE opening allocate nothing once keys are parsed:
 ///
 ///     swift package --disable-sandbox benchmark thresholds check --filter 'Allocations:(ECDSA|ECDH|HPKE).*'
+#if canImport(CryptoKit)
 struct ECCAllocationFixture {
     let message = [UInt8](repeating: 0x61, count: 64)
     let der256: [UInt8]
@@ -217,8 +225,10 @@ struct ECCAllocationFixture {
         sealed = Array(encAndSealed.dropFirst(65))
     }
 }
+#endif
 
 func registerECCAllocationBenchmarks() {
+    #if canImport(CryptoKit)
     let configuration = Fixtures.allocationConfiguration
     let fixture = Lazy { ECCAllocationFixture() }
     register("Allocations:ECDSA_verify_P256", configuration: configuration, fixture, check: { $1 }) { f in
@@ -240,4 +250,5 @@ func registerECCAllocationBenchmarks() {
     register("Allocations:HPKE_open_P256", configuration: configuration, fixture) { f in
         hpkeOpen(f.private256, f.enc, f.sealed, f.empty)
     }
+    #endif
 }

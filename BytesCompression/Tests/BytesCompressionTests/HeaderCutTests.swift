@@ -1,9 +1,9 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
 import CLZMA
-import Compression
 import Testing
 
 /// The headers and trailers read with Bytes' readers: xz's stream and block headers, index, and footer, and LZMA2's
@@ -15,6 +15,9 @@ import Testing
     enum Kind: String, CaseIterable, CustomTestStringConvertible {
         case gzipFields, xzBlocks, xzSHA256, zstdFrames, lzfse, appleLZ4, lz4Frame, bzip2
         var testDescription: String { rawValue }
+
+        /// Every kind whose sample can be made here: Apple's frames only where Compression is (every kind on macOS).
+        static let available = allCases.filter { AppleCompression.isAvailable || ($0 != .lzfse && $0 != .appleLZ4) }
 
         /// The format, a stream of it, what it decodes to, and the cuts that end a valid stream (between frames).
         func sample() throws -> (format: DecompressionFormat, stream: [UInt8], decoded: [UInt8], whole: Set<Int>) {
@@ -33,8 +36,8 @@ import Testing
                 let plain = try HeaderCutTests.zstd(text, checksum: false)
                 let whole: Set = [skippable.count, skippable.count + checked.count]
                 return (.zstd(), skippable + checked + plain, text + text, whole)
-            case .lzfse: return (.lzfse, appleEncode(text, COMPRESSION_LZFSE), text, [])
-            case .appleLZ4: return (.lz4(framed: true), appleEncode(text, COMPRESSION_LZ4), text, [])
+            case .lzfse: return (.lzfse, appleEncode(text, .lzfse), text, [])
+            case .appleLZ4: return (.lz4(framed: true), appleEncode(text, .lz4), text, [])
             case .lz4Frame:
                 // Without the tool, an empty skippable frame.
                 guard ReferenceTools.lz4 != nil else { return (.lz4Frame, [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0], [], []) }
@@ -112,13 +115,13 @@ import Testing
         }
     }
 
-    @Test(arguments: Kind.allCases)
+    @Test(arguments: Kind.available)
     func cutsAndSplits(_ kind: Kind) throws {
         try Self.checkCutsAndSplits(kind, every: false)
     }
 
     /// A byte at a time: each header arrives in pieces.
-    @Test(arguments: Kind.allCases)
+    @Test(arguments: Kind.available)
     func trickled(_ kind: Kind) throws {
         let (format, stream, decoded, _) = try kind.sample()
         let result = StreamingUnitTests.trickle(stream, format)
@@ -226,7 +229,7 @@ import Testing
 
 /// Every cut and split, and every byte of the trickled streams.
 @Suite(.bulk) struct HeaderCutBulkTests {
-    @Test(arguments: HeaderCutTests.Kind.allCases)
+    @Test(arguments: HeaderCutTests.Kind.available)
     func everyCutAndSplit(_ kind: HeaderCutTests.Kind) throws {
         try HeaderCutTests.checkCutsAndSplits(kind, every: true)
     }

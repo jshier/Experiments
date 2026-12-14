@@ -2,7 +2,6 @@ public import Disk
 import Foundation
 import NativeRar
 import Synchronization
-public import System
 
 /// Archive Utility's expansion, on Disk's staging directories: what the Unwrap app and `unwrap` (without `-d`)
 /// do. (Moved from the app, 2026-11-27.)

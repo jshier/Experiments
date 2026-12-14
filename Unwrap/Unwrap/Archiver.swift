@@ -111,35 +111,31 @@ import System
         .forEach(\.expansions) {
             Expansion()
         }
-        // `onMount(id:)` remounts the feature it modifies when the id changes, children included, so the two below
-        // modify empty features of their own: on the `forEach` above they cancelled and restarted every expansion when
-        // the window appeared.
-        Update { _, _ in }
-            .onMount(id: store.expansions.isEmpty) { state in
-                guard !state.expansions.isEmpty else {
-                    state.isProgressWindowVisible = false
-                    return
-                }
-                guard !state.isProgressWindowVisible else { return }
-                store.addTask {
-                    try await clock.sleep(for: Self.windowDelay)
-                    try store.modify { $0.isProgressWindowVisible = true }
-                }
+        // `onMount(id:)` restarts only its own tasks when the id changes: the expansions keep running.
+        .onMount(id: store.expansions.isEmpty) { state in
+            guard !state.expansions.isEmpty else {
+                state.isProgressWindowVisible = false
+                return
             }
-        Update { _, _ in }
-            .onMount(id: store.isProgressWindowVisible) { state in
-                guard state.isProgressWindowVisible else { return }
-                store.addTask {
-                    // NB: As in TCA26's examples, the timer goes through `AnyClock`.
-                    // (`self.` is needed: `AnyClock(clock)` doesn't type-check, and SwiftFormat's redundantSelf would drop it.)
-                    // swiftformat:disable:next redundantSelf
-                    let clock = AnyClock(self.clock)
+            guard !state.isProgressWindowVisible else { return }
+            store.addTask {
+                try await clock.sleep(for: Self.windowDelay)
+                try store.modify { $0.isProgressWindowVisible = true }
+            }
+        }
+        .onMount(id: store.isProgressWindowVisible) { state in
+            guard state.isProgressWindowVisible else { return }
+            store.addTask {
+                // NB: As in TCA26's examples, the timer goes through `AnyClock`.
+                // (`self.` is needed: `AnyClock(clock)` doesn't type-check, and SwiftFormat's redundantSelf would drop it.)
+                // swiftformat:disable:next redundantSelf
+                let clock = AnyClock(self.clock)
+                try pollProgress()
+                for await _ in clock.timer(interval: Self.pollInterval) {
                     try pollProgress()
-                    for await _ in clock.timer(interval: Self.pollInterval) {
-                        try pollProgress()
-                    }
                 }
             }
+        }
     }
 
     /// The volume set `archive` belongs to, by its name (a RAR set's `name.partN.rar`, or `name.rar` and `name.r00` …):

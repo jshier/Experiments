@@ -6,7 +6,6 @@ import DiskTesting
 import Foundation
 import NativeRar
 import Synchronization
-import System
 import Testing
 
 /// Streams that start with LZ and switch to PPMd past their first block, as WinRAR writes them (S3 has 34 files whose

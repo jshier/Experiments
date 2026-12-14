@@ -67,7 +67,8 @@ func referenceScrypt(_ cases: [(password: [UInt8], salt: [UInt8], n: Int, r: Int
         ))
     }
 
-    @Test func matchesOpenSSL() throws {
+    @Test(.enabled(if: ExternalTool.locate("python3") != nil, "compares with python3's hashlib.scrypt"))
+    func matchesOpenSSL() throws {
         var rng = SplitMix64(seed: 7914)
         var cases: [(password: [UInt8], salt: [UInt8], n: Int, r: Int, p: Int, length: Int)] = []
         for _ in 0..<40 {

@@ -1,9 +1,12 @@
 import Bytes
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
 import Foundation
-import Security
 import Testing
+#if canImport(Security)
+import Security
+#endif
 
 // RSASSA-PSS verification: every vector of Wycheproof's 16 PSS sets (keys of 2048 to 4096 bits; every hash with every
 // MGF1 hash in the misc sets; salts of 0 to 64 bytes; `id-RSASSA-PSS` keys with parameters, which must match), Security's
@@ -96,8 +99,9 @@ extension RSA.PublicKey {
 
     /// Security's PSS signatures (salt as long as the digest, MGF1 over the same hash) verify; a changed message,
     /// signature, salt length, or hash doesn't.
-    @Test(arguments: [2048, 3072])
+    @Test(.appleReference("Security's RSA signatures"), arguments: [2048, 3072])
     func security(bits: Int) throws {
+        #if canImport(Security)
         let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: bits] as CFDictionary
         let privateKey = try #require(SecKeyCreateRandomKey(attributes, nil))
         let publicKey = try #require(SecKeyCopyPublicKey(privateKey))
@@ -126,6 +130,7 @@ extension RSA.PublicKey {
             #expect(!key.verifies(signature, message: message, algorithm))
             #expect(!key.isPSSOnly)
         }
+        #endif
     }
 
     /// A DER element: tag, definite length, contents.
@@ -150,7 +155,9 @@ extension RSA.PublicKey {
     /// An `id-RSASSA-PSS` key's parameters bind the hashes exactly and the salt as a minimum (RFC 4055, 3.3): Security's
     /// signatures (SHA-256, salt 32) verify with keys stating salt 20 or 32, not 48, nor SHA-384; a key without
     /// parameters takes any.
-    @Test func keyRestrictions() throws {
+    @Test(.appleReference("Security's RSA signatures"))
+    func keyRestrictions() throws {
+        #if canImport(Security)
         let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048] as CFDictionary
         let privateKey = try #require(SecKeyCreateRandomKey(attributes, nil))
         let publicKey = try #require(SecKeyCopyPublicKey(privateKey))
@@ -174,6 +181,7 @@ extension RSA.PublicKey {
         #expect(anyKey.verifiesPSS(signature, message: message, used))
         // A salt length past anything a modulus holds is false, not a trap.
         #expect(!anyKey.verifiesPSS(signature, message: message, RSA.PSSParameters(digestAlgorithm: .sha256, saltByteCount: .max)))
+        #endif
     }
 
     /// RSASSA-PSS-params: defaults (SHA-1, MGF1-SHA-1, salt 20), every field, and malformed ones.

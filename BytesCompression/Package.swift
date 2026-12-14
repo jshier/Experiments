@@ -98,11 +98,18 @@ let package = Package(
         ),
         .target(
             name: "BytesReferenceCodecs",
-            // Not strict memory safety: it's C calls through and through.
-            swiftSettings: commonSettings
+            // zlib (re-exported) and XXH64: libzstd's copy on macOS, libxxhash's on Linux, where Ubuntu's libzstd
+            // links the system's libxxhash rather than exporting its own.
+            dependencies: ["CZlib", "CZstd"],
+            // Not strict memory safety: it's C calls through and through. `@_extern(c)`: XXH64, declared in no header
+            // Swift can import alone (XXHash64Reference.swift).
+            swiftSettings: commonSettings + [.enableExperimentalFeature("Extern")],
+            linkerSettings: [.linkedLibrary("xxhash", .when(platforms: [.linux]))]
         ),
         // Reference implementations, for differential tests and comparison benchmarks only. Found through
-        // pkg-config: `brew install libdeflate brotli zstd xz`. (zlib and Apple's Compression come with the SDK.)
+        // pkg-config: `brew install libdeflate brotli zstd xz`; on Linux, Tools/linux's image has them. (zlib, bzip2,
+        // and Apple's Compression come with the SDK on macOS.)
+        .systemLibrary(name: "CZlib"),
         .systemLibrary(name: "CLibDeflate", pkgConfig: "libdeflate", providers: [.brew(["libdeflate"])]),
         .systemLibrary(name: "CBrotli", pkgConfig: "libbrotlienc", providers: [.brew(["brotli"])]),
         .systemLibrary(name: "CZstd", pkgConfig: "libzstd", providers: [.brew(["zstd"])]),
@@ -139,9 +146,8 @@ let package = Package(
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
-            // Not strict memory safety: the tests call the reference libraries' C APIs. `@_extern(c)`: libzstd's
-            // `ZSTD_XXH64`, exported without a header.
-            swiftSettings: commonSettings + portableSwiftSettings + [.enableExperimentalFeature("Extern")]
+            // Not strict memory safety: the tests call the reference libraries' C APIs.
+            swiftSettings: commonSettings + portableSwiftSettings
         ),
         // Named as when it was in Bytes, so its thresholds and baselines still match. (It has BytesCrypto's rows too:
         // ciphers, hashes, ECC, RSA, TLS records, and pipelines of codecs and records.)
@@ -165,8 +171,7 @@ let package = Package(
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/CompressionBenchmarks",
-            // `@_extern(c)`: libzstd's `ZSTD_XXH64`, exported without a header (References.swift).
-            swiftSettings: commonSettings + portableSwiftSettings + [.enableExperimentalFeature("Extern")],
+            swiftSettings: commonSettings + portableSwiftSettings,
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]

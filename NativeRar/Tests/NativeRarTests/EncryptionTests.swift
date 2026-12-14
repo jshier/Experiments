@@ -1,7 +1,7 @@
 import BytesTestSupport
+import Disk
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// Encrypted samples with their passwords (`passwords.tsv`), against unrar's verdicts with each password

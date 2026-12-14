@@ -1,10 +1,10 @@
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// The sdk-shaped set (`Tools/test-data fetch sdk-shaped`, made by NativeArchives/Fixtures/sdk-shaped): a fixed part of
@@ -72,7 +72,7 @@ enum SDKShaped {
     }
 }
 
-@Suite(.bulk, .diskLifetimes, .enabled(if: SDKShaped.isAvailable, "the sdk-shaped set: run Tools/test-data fetch sdk-shaped"))
+@Suite(.bulk, .diskLifetimes, .needs(.fileFlags, .extendedAttributes), .enabled(if: SDKShaped.isAvailable, "the sdk-shaped set: run Tools/test-data fetch sdk-shaped"))
 struct SDKShapedBulkTests {
     /// Finder's Compress: AppleDouble entries under `__MACOSX` merged into their items.
     @Test func extractsDittosArchiveAsDittoDoes() async throws {

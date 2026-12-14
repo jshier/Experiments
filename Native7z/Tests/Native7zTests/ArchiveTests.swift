@@ -5,7 +5,6 @@ import Disk
 import DiskTesting
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// Listing and reading entries, against 7-Zip's own listing of each fixture.

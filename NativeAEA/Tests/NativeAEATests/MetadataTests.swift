@@ -4,7 +4,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// What extraction restores besides contents and modes, checked against Apple's `aa extract` on the same stream:
@@ -19,8 +18,11 @@ import Testing
         }
         func xattr(_ path: String, _ name: String, _ size: Int, link: Bool = false) throws {
             let value = testBytes(size, seed: UInt64(size), compressible: false)
-            let result = setxattr(root.appending(path: path).path, name, value, value.count, 0, link ? XATTR_NOFOLLOW : 0)
-            guard result == 0 else { throw TestFailure(description: "setxattr \(path) \(name): \(errno)") }
+            do {
+                try ExtendedAttributes.set(name, to: value, onItemAt: root.appending(path: path).path)
+            } catch {
+                throw TestFailure(description: "setxattr \(path) \(name): \(error)")
+            }
         }
         try write("plain", 1_000, seed: 1)
         try write("attributes", 5_000, seed: 2)
@@ -58,7 +60,7 @@ import Testing
         // A downloaded archive: both extractors copy its quarantine onto everything.
         let quarantine = Array("0081;6720ab00;Safari;".utf8)
         for file in [stream, url] {
-            #expect(setxattr(file.path, "com.apple.quarantine", quarantine, quarantine.count, 0, 0) == 0)
+            #expect(throws: Never.self) { try ExtendedAttributes.set("com.apple.quarantine", to: quarantine, onItemAt: file.path) }
         }
 
         let reference = directory.path("reference")

@@ -1,7 +1,6 @@
 import Bytes
 public import Disk
 import Foundation
-public import System
 
 /// Settings for ``XARArchive/extract(into:options:)``.
 public struct XARExtractionOptions: Sendable {

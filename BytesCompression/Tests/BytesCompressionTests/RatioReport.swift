@@ -1,11 +1,10 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
 import CLibDeflate
-import Compression
 import Foundation
 import Testing
-import zlib
 
 /// Compressed sizes of the benchmark corpus with each encoder and level, for `Benchmarks/RESULTS.md`.
 /// Opt in: `COMPRESSION_REPORT=1 swift test -c release --filter RatioReport` prints a tab-separated table.
@@ -24,13 +23,10 @@ struct RatioReport {
         }
     }
 
+    /// Compression's raw DEFLATE size, or 0 where it fails or Compression isn't here (Linux).
     static func appleSize(_ data: [UInt8]) -> Int {
-        var output = [UInt8](repeating: 0, count: data.count + data.count / 100 + 1024)
-        return data.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer {
-                compression_encode_buffer($0.baseAddress!, $0.count, input.baseAddress!, input.count, nil, COMPRESSION_ZLIB)
-            }
-        }
+        guard AppleCompression.isAvailable else { return 0 }
+        return AppleCompression.encode(data, .zlib, capacity: data.count + data.count / 100 + 1024)?.count ?? 0
     }
 
     @Test func deflateSizes() {

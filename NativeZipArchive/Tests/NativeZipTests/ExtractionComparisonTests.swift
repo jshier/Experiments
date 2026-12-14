@@ -1,13 +1,10 @@
+import BytesTesting
 import BytesTestSupport
-import enum Disk.DiskError
-
-// Only what's needed: Disk has an `ZipExtractionOptions` of its own.
-import class Disk.ExtractionProgress
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// Extraction against Info-ZIP's `unzip` (`/usr/bin/unzip`): the same tree, item for item (type, mode, size, contents,
@@ -46,7 +43,7 @@ import Testing
         try fileManager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source.appending(path: "ro").path)
         let archive = directory.appending(path: "tree.zip")
         // `-y`: links as links; `-n .bin`: the random file stored.
-        try ExternalTool.run("/usr/bin/zip", ["-qry", "-n", ".bin", archive.path, "."], in: source)
+        try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-qry", "-n", ".bin", archive.path, "."], in: source)
         return archive
     }
 
@@ -60,13 +57,13 @@ import Testing
         }
     }
 
-    @Test(arguments: [[String](), ["-K"], ["-LL"], ["-X"]])
+    @Test(.systemTools("zip", "unzip"), arguments: [[String](), ["-K"], ["-LL"], ["-X"]])
     func matchesUnzip(_ flags: [String]) async throws {
         let temporary = try TemporaryDirectory(prefix: "NativeZipTests")
         defer { temporary.remove() }
         let archive = try Self.makeArchive(in: temporary.url)
         let reference = temporary.url.appending(path: "unzip")
-        try ExternalTool.run("/usr/bin/unzip", ["-q"] + flags + [archive.path, "-d", reference.path], in: temporary.url)
+        try ExternalTool.run(ExternalTool.systemTool("unzip")!, ["-q"] + flags + [archive.path, "-d", reference.path], in: temporary.url)
 
         var options = ZipExtractionOptions()
         options.keepsSpecialBits = flags.contains("-K")

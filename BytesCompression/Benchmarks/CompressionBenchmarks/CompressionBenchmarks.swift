@@ -3,7 +3,6 @@ import Bytes
 import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 
 // Every fixture is made by the setup of a benchmark that uses it, not while registering: see Fixtures.swift.
 let benchmarks: @Sendable () -> Void = {
@@ -184,7 +183,7 @@ func registerBrotliDecodeBenchmarks() {
                 }
                 return DecodeFixture(original: sample.bytes, compressed: compressed, outputCount: sample.byteCount + 64, decoder: BrotliDecoder())
             }
-            let apple = Lazy { AppleCompression(algorithm: COMPRESSION_BROTLI) }
+            let apple = Lazy { AppleCompression(algorithm: .brotli) }
             let name = "Brotli decode q\(quality) \(sample.label)"
             register("\(name): Bytes", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
                 brotliDecodeAll(&f.decoder, f.compressed, into: &f.output)
@@ -201,8 +200,10 @@ func registerBrotliDecodeBenchmarks() {
             register("\(name): Google", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
                 GoogleBrotli.decompress(f.compressed, into: &f.output)
             }
-            register("\(name): Apple Compression", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
-                apple.value.decompress(f.compressed, into: &f.output)
+            if BytesReferenceCodecs.AppleCompression.isAvailable {
+                register("\(name): Apple Compression", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
+                    apple.value.decompress(f.compressed, into: &f.output)
+                }
             }
         }
     }
@@ -307,11 +308,13 @@ func registerDeflateBenchmarks() {
         guard !random else { continue }
         // Apple's has no levels.
         let fixture = Lazy { DeflateFixture(sample, level: 6) }
-        let apple = Lazy { AppleCompression(algorithm: COMPRESSION_ZLIB) }
-        register("Deflate \(sample.label): Apple Compression", configuration: configuration, fixture, check: { f, count in
-            Fixtures.inflates(f.output[..<count], to: f.input)
-        }) { f in
-            apple.value.compress(f.input, into: &f.output)
+        let apple = Lazy { AppleCompression(algorithm: .zlib) }
+        if BytesReferenceCodecs.AppleCompression.isAvailable {
+            register("Deflate \(sample.label): Apple Compression", configuration: configuration, fixture, check: { f, count in
+                Fixtures.inflates(f.output[..<count], to: f.input)
+            }) { f in
+                apple.value.compress(f.input, into: &f.output)
+            }
         }
         if sample.name == "Main.js" {
             let fixture = Lazy { ZlibFormatFixture(sample) }
@@ -547,7 +550,7 @@ func registerChecksumBenchmarks() {
     register("XXH64 64 B (×16 K): libzstd", small, check: xxh64Small) { small in
         var value: UInt64 = 0
         for _ in 0..<16_384 {
-            value = small.withUnsafeBytes { zstdXXH64($0.baseAddress, $0.count, value) }
+            value = small.withUnsafeBytes { XXHash64Reference.hash($0.baseAddress, count: $0.count, seed: value) }
         }
         return value
     }
@@ -574,7 +577,7 @@ func registerInflateBenchmarks() {
         let zlibGzip = Lazy { ZlibInflater(windowBits: 31) }
         let libdeflateRaw = Lazy { LibDeflate(format: .raw) }
         let libdeflateGzip = Lazy { LibDeflate(format: .gzip) }
-        let apple = Lazy { AppleCompression(algorithm: COMPRESSION_ZLIB) }
+        let apple = Lazy { AppleCompression(algorithm: .zlib) }
 
         register("Inflate \(sample.label): Bytes", configuration: configuration, raw, check: { $0.decodedAll($1) }) { f in
             decodeAll(&f.decoder, f.compressed, into: &f.output)
@@ -595,8 +598,10 @@ func registerInflateBenchmarks() {
         register("Inflate \(sample.label): zlib", configuration: configuration, raw, check: { $0.decodedAll($1) }) { f in
             zlibRaw.value.decompress(f.compressed, into: &f.output)
         }
-        register("Inflate \(sample.label): Apple Compression", configuration: configuration, raw, check: { $0.decodedAll($1) }) { f in
-            apple.value.decompress(f.compressed, into: &f.output)
+        if BytesReferenceCodecs.AppleCompression.isAvailable {
+            register("Inflate \(sample.label): Apple Compression", configuration: configuration, raw, check: { $0.decodedAll($1) }) { f in
+                apple.value.decompress(f.compressed, into: &f.output)
+            }
         }
         register("Inflate gzip \(sample.label): Bytes", configuration: configuration, gzip, check: { $0.decodedAll($1) }) { f in
             decodeAll(&f.decoder, f.compressed, into: &f.output)

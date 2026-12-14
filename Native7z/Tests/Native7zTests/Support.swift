@@ -4,7 +4,6 @@ import Disk
 import DiskTestSupport
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// The fixtures: `TestData/native7z-formats` (`Tools/test-data fetch native7z-formats`), made by 7-Zip's own `7zz`

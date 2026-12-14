@@ -1,11 +1,9 @@
 import Bytes
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTestSupport
 import Foundation
 import NativeArchives
-import System
 import Testing
 
 // The cross-format collision matrix (Writeups/Leftovers-Plan-2026-11-27.md, Tests: "Collisions, fast" and "bulk"):
@@ -77,8 +75,25 @@ enum CollisionFormat: String, CaseIterable, Sendable, CustomTestStringConvertibl
     /// Homebrew's 7-Zip (`brew install sevenzip`), if installed.
     static let sevenZipTool = ExternalTool.locate("7zz")
 
-    /// The formats this machine can write: 7z only with `7zz`.
-    static var available: [CollisionFormat] { sevenZipTool == nil ? everyMac : allCases }
+    /// The system's bsdtar, whose `-s` renames the placeholders (macOS's `tar` is a link to it; GNU tar's options are
+    /// different).
+    static let tarTool = ExternalTool.systemTool("bsdtar")
+
+    /// Apple Archive's `aa` (macOS only).
+    static let appleArchiveTool = ExternalTool.systemTool("aa")
+
+    /// The tool that writes the format; `nil` where there's none. (A zip is written here, byte by byte.)
+    var writer: String? {
+        switch self {
+        case .zip: "zip"
+        case .aar: Self.appleArchiveTool
+        case .tar, .tarGz, .cpio: Self.tarTool
+        case .sevenZip: Self.sevenZipTool
+        }
+    }
+
+    /// The formats this machine can write: every Mac's (where their tools are), 7z only with `7zz`.
+    static var available: [CollisionFormat] { allCases.filter { $0.writer != nil } }
 }
 
 /// What a row extracts: a file (its contents) or a directory, at a path of bytes.
@@ -344,12 +359,13 @@ enum CollisionMatrix {
             for (placeholder, name) in renames {
                 arguments += ["-s", ",^\(placeholder)$,\(name),"]
             }
-            try runExactly("/usr/bin/tar", arguments + placeholders, in: source)
+            try runExactly(#require(CollisionFormat.tarTool), arguments + placeholders, in: source)
         case .aar:
             var bytes: [UInt8] = []
+            let tool = try #require(CollisionFormat.appleArchiveTool)
             for (placeholder, name) in renames {
                 let part = source.appending(path: "\(placeholder).aar").path(percentEncoded: false)
-                try runExactly("/usr/bin/aa", [
+                try runExactly(tool, [
                     "archive", "-a", "raw", "-exclude-field", "xat,ctm,btm", "-d", source.path(percentEncoded: false),
                     "-i", placeholder, "-rename", placeholder, name, "-o", part,
                 ])

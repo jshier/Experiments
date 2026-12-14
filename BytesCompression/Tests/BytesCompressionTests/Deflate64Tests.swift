@@ -1,9 +1,9 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
 import Testing
-import zlib
 
 // Deflate64 (zip method 9) and decoding into the caller's buffers with the history in front
 // (`decompress(_:into:historyCount:)`). No library writes Deflate64, so the streams come from a small encoder here:

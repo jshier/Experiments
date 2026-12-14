@@ -1,8 +1,8 @@
 import Bytes
+import BytesReferenceCodecs
 import BytesTestSupport
 import Foundation
 import NativeZip
-import zlib
 
 /// Deterministic benchmark archives, generated once and cached in a fixed temporary directory.
 enum Fixtures {

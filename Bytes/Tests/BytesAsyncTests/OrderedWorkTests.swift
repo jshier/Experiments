@@ -1,9 +1,13 @@
 import Bytes
 import BytesAsync
 import BytesTesting
-import Darwin
 import Synchronization
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The segment buffer pool, the byte budgets, `forEachClaimed`, and `withBackgroundWork`: orders forced with gates
 /// (a task is started, and the test waits until it's queued) rather than repetition.

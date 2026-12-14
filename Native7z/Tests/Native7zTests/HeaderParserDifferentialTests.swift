@@ -1,9 +1,9 @@
 import Bytes
 import BytesTestSupport
+import Disk
 import DiskTesting
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// The header parsers rewritten on Bytes' readers (2026-12-06: the variable-length number as one read, the signature

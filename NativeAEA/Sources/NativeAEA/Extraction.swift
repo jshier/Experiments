@@ -1,10 +1,13 @@
 import Bytes
 import BytesAsync
 import BytesCompressionAsync
-import Darwin
 public import Disk
 import Foundation
-public import System
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// How extracted files are stored.
 public enum DiskCompressionMode: Sendable, Hashable {

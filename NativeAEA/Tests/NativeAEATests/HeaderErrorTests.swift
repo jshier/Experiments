@@ -3,11 +3,11 @@
 // finding 8).
 import Bytes
 import BytesTestSupport
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 @Suite(.diskLifetimes) struct HeaderErrorTests {

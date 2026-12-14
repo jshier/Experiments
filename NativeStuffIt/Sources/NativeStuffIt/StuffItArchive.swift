@@ -1,8 +1,11 @@
 import Bytes
 import BytesCompression
-import Darwin
 public import Disk
-public import System
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A StuffIt archive, opened: mapped, its headers read, its entries listed. Read with ``contents(of:fork:)`` and
 /// ``verify()``.
@@ -70,19 +73,12 @@ public struct StuffItArchive: Sendable {
     }
 
     /// The `com.apple.ResourceFork` extended attribute of the file at `path`, up to 1 MiB; `nil` without one.
+    /// (None on Linux, which has no resource forks: ``ExtendedAttributes``.)
     static func resourceFork(of path: FilePath) -> [UInt8]? {
-        let name = "com.apple.ResourceFork"
-        // Unsafe: C strings for the call. Safe: valid for the call; a null buffer asks only the size.
-        let size = unsafe path.withPlatformString { unsafe getxattr($0, name, nil, 0, 0, 0) }
-        guard size > 0, size <= 1 << 20 else { return nil }
-        var bytes = [UInt8](repeating: 0, count: size)
-        // Unsafe: the array's storage. Safe: `getxattr` writes at most `size` bytes, the array's count.
-        let read = bytes.withUnsafeMutableBytes { buffer in
-            unsafe path.withPlatformString { unsafe getxattr($0, name, buffer.baseAddress, size, 0, 0) }
-        }
-        guard read > 0 else { return nil }
-        bytes.removeLast(size - min(size, read))
-        return bytes
+        guard let fork = ExtendedAttributes.value(
+            "com.apple.ResourceFork", ofItemAt: path, followingSymbolicLink: true, maximumCount: 1 << 20
+        ), !fork.isEmpty else { return nil }
+        return fork
     }
 
     /// The 8 bytes of a resource fork's `MKey` resource 0, if it has one of that size.

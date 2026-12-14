@@ -1,6 +1,10 @@
 import Bytes
+#if canImport(Darwin)
 import Darwin
-public import System
+#elseif canImport(Glibc)
+import CDiskLinux
+import Glibc
+#endif
 
 // Single files outside a destination: the archive an extractor reads (mapped), and one file written at a path of the
 // caller's choosing (a decrypted stream). Their errors are `Errno` and `DiskError` as the kernel gave them: these are
@@ -106,6 +110,11 @@ public final class MappedFile: Sendable {
     /// Whether a mapping of `descriptor`'s file can fault when someone else truncates it: true except on APFS and HFS+
     /// (and when the volume can't be asked).
     static func truncationFaults(_ descriptor: Int32) -> Bool {
+        #if !canImport(Darwin)
+        // Linux: a mapping faults past a truncated end on every file system, but archives are mapped directly, as
+        // Linux's own tools map them: a private copy of every archive costs its size in time and space.
+        return false
+        #else
         var volume = statfs()
         Sys.countOther()
         // Unsafe: a pointer to `volume` to `fstatfs`. Safe: it writes one `statfs` into the local, during the call.
@@ -114,6 +123,7 @@ public final class MappedFile: Sendable {
         // terminated within `MFSTYPENAMELEN` bytes; read only inside the closure.
         let name = withUnsafeBytes(of: volume.f_fstypename) { unsafe String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
         return name != "apfs" && name != "hfs"
+        #endif
     }
 
     /// An open descriptor (read and write) on a new, empty file in the user's temporary directory, unlinked at once: no
@@ -123,11 +133,29 @@ public final class MappedFile: Sendable {
     ///
     /// - Throws: ``DiskError/system(_:path:_:)`` with `mkstemp`'s error, or `ENOENT` if there's no temporary directory.
     public static func unlinkedTemporaryFile() throws(DiskError) -> FileDescriptor {
+        #if !canImport(Darwin)
+        // Linux: `$TMPDIR` (or `/tmp`); an `O_TMPFILE` there, never named, where the file system makes them.
+        // Unsafe: `getenv`'s string, copied at once. Safe: NUL-terminated, read before anything could change the
+        // environment.
+        let variable = unsafe getenv("TMPDIR").flatMap { unsafe String(validatingCString: $0) } ?? ""
+        let directory = variable.isEmpty ? "/tmp" : variable
+        // Unsafe: the directory's C string to `open`. Safe: Swift's temporary, valid for the call.
+        let unnamed = unsafe Glibc.open(directory, disk_O_TMPFILE | O_RDWR | O_CLOEXEC, 0o600)
+        if unnamed >= 0 {
+            #if DEBUG
+            SyscallFaults.recordOpen(unnamed)
+            #endif
+            Sys.countOther()
+            return FileDescriptor(rawValue: unnamed)
+        }
+        var template = Array((directory.hasSuffix("/") ? directory : directory + "/").utf8CString.dropLast()) + Array("Disk-mapped-XXXXXX".utf8CString)
+        #else
         var directory = [CChar](repeating: 0, count: Int(PATH_MAX))
         // Unsafe: the array's buffer to `confstr`. Safe: `PATH_MAX` bytes, the most it writes with that size.
         let length = directory.withUnsafeMutableBufferPointer { unsafe confstr(_CS_DARWIN_USER_TEMP_DIR, $0.baseAddress, $0.count) }
         guard length > 0 else { throw .system("confstr", path: "the temporary directory", .noSuchFileOrDirectory) }
         var template = Array(directory.prefix { $0 != 0 }) + Array("Disk-mapped-XXXXXX".utf8CString)
+        #endif
         // Unsafe: the template to `mkstemp`, which replaces its X's in place. Safe: NUL-terminated, the array's own.
         let file = template.withUnsafeMutableBufferPointer { unsafe mkstemp($0.baseAddress!) }
         guard file >= 0 else { throw .system("mkstemp", path: String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self), Errno(rawValue: errno)) }
@@ -151,8 +179,13 @@ public final class MappedFile: Sendable {
     /// if one can't be made.
     static func privateCopy(of descriptor: Int32) -> Int32 {
         guard let copy = try? unlinkedTemporaryFile().rawValue else { return -1 }
+        #if canImport(Darwin)
         // Two open descriptors; no state (`nil`, which `fcopyfile` allows).
-        guard fcopyfile(descriptor, copy, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else {
+        let copied = fcopyfile(descriptor, copy, nil, copyfile_flags_t(COPYFILE_DATA)) == 0
+        #else
+        let copied = Sys.fcopyfile(descriptor, copy, COPYFILE_DATA) == 0
+        #endif
+        guard copied else {
             Sys.close(copy)
             return -1
         }
@@ -415,6 +448,11 @@ public extension Destination {
     /// Whether the destination's volume tells names apart by case (APFS volumes usually don't): a client that plans
     /// two entries whose names differ only in case needs to know they're one item.
     var isCaseSensitive: Bool {
+        #if canImport(Darwin)
         fpathconf(root, _PC_CASE_SENSITIVE) == 1
+        #else
+        // Linux: vfat and exFAT fold case; the rest (ext4's and others' casefolding directories aside) don't.
+        VolumeKind(root) != .fat
+        #endif
     }
 }

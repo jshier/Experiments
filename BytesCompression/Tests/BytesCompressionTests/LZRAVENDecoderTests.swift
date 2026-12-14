@@ -1,8 +1,8 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
-import Compression
 import Foundation
 import Testing
 
@@ -10,27 +10,15 @@ import Testing
 
 /// Compression's LZRAVEN encoding of `data`.
 func lzravenCompress(_ data: [UInt8]) -> [UInt8] {
-    var output = [UInt8](repeating: 0, count: data.count + data.count / 8 + 4096)
-    let size = data.withUnsafeBufferPointer { input in
-        output.withUnsafeMutableBufferPointer { out in
-            compression_encode_buffer(
-                out.baseAddress!, out.count, input.baseAddress ?? UnsafePointer(bitPattern: 1)!, input.count, nil, COMPRESSION_LZRAVEN
-            )
-        }
+    guard let output = AppleCompression.encode(data, .lzraven, capacity: data.count + data.count / 8 + 4096) else {
+        preconditionFailure("compression_encode_buffer failed")
     }
-    precondition(size > 0)
-    return Array(output[..<size])
+    return output
 }
 
 /// Compression's decoding of an LZRAVEN buffer into at most `capacity` bytes (0 when it fails).
 func lzravenReferenceDecompress(_ data: [UInt8], capacity: Int) -> [UInt8] {
-    var output = [UInt8](repeating: 0, count: max(capacity, 1))
-    let size = data.withUnsafeBufferPointer { input in
-        output.withUnsafeMutableBufferPointer { out in
-            compression_decode_buffer(out.baseAddress!, out.count, input.baseAddress!, input.count, nil, COMPRESSION_LZRAVEN)
-        }
-    }
-    return Array(output[..<size])
+    AppleCompression.decode(data, capacity: capacity, .lzraven)
 }
 
 /// Decodes with ``LZRAVENDecoder/decompressAll(_:decodedSize:into:)``, into exactly `count` bytes.
@@ -83,7 +71,7 @@ enum LZRAVENSamples {
     static var x86Code: [UInt8]? { corpus("silesia/ooffice", prefix: 3 << 20) }
 }
 
-@Suite struct LZRAVENDecoderTests {
+@Suite(.appleReference("Compression")) struct LZRAVENDecoderTests {
     static func checkRoundTrip(_ data: [UInt8], _ label: String, decoder: inout LZRAVENDecoder) {
         let compressed = lzravenCompress(data)
         let decoded = lzravenDecode(compressed, count: data.count, decoder: &decoder)
@@ -273,7 +261,7 @@ enum LZRAVENSamples {
 }
 
 /// Sizes to 4 MiB, x86 code, the corpus (if present), and the full damage trials.
-@Suite(.bulk) struct LZRAVENBulkTests {
+@Suite(.bulk, .appleReference("Compression")) struct LZRAVENBulkTests {
     @Test func sizesAcrossPowersOfTwo() { LZRAVENDecoderTests.checkSizesAcrossPowersOfTwo(20...22) }
 
     @Test func x86BranchFilter() {

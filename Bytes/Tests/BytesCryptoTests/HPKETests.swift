@@ -2,7 +2,7 @@ import Bytes
 import BytesCrypto
 import BytesTesting
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 
@@ -98,19 +98,19 @@ func unwrapArchiveKey(privateKeyPEM: String, encRequest: [UInt8], wrappedKey: [U
     func cryptoKit(aead: HPKE.AEAD) throws { try Self.cryptoKit(aead: aead, rounds: 0..<2) }
 
     static func cryptoKit(aead: HPKE.AEAD, rounds: Range<Int>) throws {
-        let cryptoKitAEAD: CryptoKit.HPKE.AEAD = switch aead {
+        let cryptoKitAEAD: Crypto.HPKE.AEAD = switch aead {
         case .aes128GCM: .AES_GCM_128
         case .aes256GCM: .AES_GCM_256
         case .chaCha20Poly1305: .chaChaPoly
         }
-        let suite = CryptoKit.HPKE.Ciphersuite(kem: .P256_HKDF_SHA256, kdf: .HKDF_SHA256, aead: cryptoKitAEAD)
+        let suite = Crypto.HPKE.Ciphersuite(kem: .P256_HKDF_SHA256, kdf: .HKDF_SHA256, aead: cryptoKitAEAD)
         for round in rounds {
             let info = [UInt8]((0..<(round * 5)).map { UInt8($0) })
             let aad = [UInt8]((0..<(round * 3)).map { UInt8($0 ^ 0x5A) })
             let messages = (0..<3).map { index in [UInt8]((0..<(round * 41 + index)).map { UInt8(truncatingIfNeeded: $0 &* 13) }) }
             // CryptoKit seals, Bytes opens.
-            let cryptoKitKey = CryptoKit.P256.KeyAgreement.PrivateKey()
-            var cryptoKitSender = try CryptoKit.HPKE.Sender(recipientKey: cryptoKitKey.publicKey, ciphersuite: suite, info: Data(info))
+            let cryptoKitKey = Crypto.P256.KeyAgreement.PrivateKey()
+            var cryptoKitSender = try Crypto.HPKE.Sender(recipientKey: cryptoKitKey.publicKey, ciphersuite: suite, info: Data(info))
             let key = try P256.PrivateKey(rawRepresentation: Array(cryptoKitKey.rawRepresentation).span.bytes)
             var recipient = try HPKE.Recipient(privateKey: key, aead: aead, info: info.span.bytes,
                                                encapsulatedKey: Array(cryptoKitSender.encapsulatedKey).span.bytes)
@@ -120,8 +120,8 @@ func unwrapArchiveKey(privateKeyPEM: String, encRequest: [UInt8], wrappedKey: [U
             }
             // Bytes seals, CryptoKit opens.
             var sender = HPKE.Sender(recipientKey: key.publicKey, aead: aead, info: info.span.bytes)
-            var cryptoKitRecipient = try CryptoKit.HPKE.Recipient(privateKey: cryptoKitKey, ciphersuite: suite, info: Data(info),
-                                                                  encapsulatedKey: Data(sender.encapsulatedKey))
+            var cryptoKitRecipient = try Crypto.HPKE.Recipient(privateKey: cryptoKitKey, ciphersuite: suite, info: Data(info),
+                                                               encapsulatedKey: Data(sender.encapsulatedKey))
             for message in messages {
                 let sealed = sender.seal(message.span.bytes, authenticating: aad.span.bytes)
                 #expect(try Array(cryptoKitRecipient.open(Data(sealed), authenticating: Data(aad))) == message)
@@ -182,7 +182,7 @@ func unwrapArchiveKey(privateKeyPEM: String, encRequest: [UInt8], wrappedKey: [U
         #expect(Data(key).base64EncodedString() == "ZIGckWI8dne7bMxiSoVb7zjwCPjDWo0b7DOuary9W0w=")
         // The wrong key fails to open it.
         #expect(throws: BytesError.mismatch) {
-            _ = try unwrapArchiveKey(privateKeyPEM: CryptoKit.P256.KeyAgreement.PrivateKey().pemRepresentation, encRequest: enc, wrappedKey: wrapped)
+            _ = try unwrapArchiveKey(privateKeyPEM: Crypto.P256.KeyAgreement.PrivateKey().pemRepresentation, encRequest: enc, wrappedKey: wrapped)
         }
     }
 

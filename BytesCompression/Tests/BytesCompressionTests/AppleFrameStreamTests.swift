@@ -1,8 +1,8 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
-import Compression
 import Testing
 
 /// Apple's LZFSE and LZ4 frames decoded a block at a time (`compression_tool`'s `.lzfse` and `.lz4`, Compression's
@@ -13,13 +13,13 @@ import Testing
         case lzfse, lz4
         var testDescription: String { rawValue }
         var format: DecompressionFormat { self == .lzfse ? .lzfse : .lz4(framed: true) }
-        var algorithm: compression_algorithm { self == .lzfse ? COMPRESSION_LZFSE : COMPRESSION_LZ4 }
+        var algorithm: AppleCompression.Algorithm { self == .lzfse ? .lzfse : .lz4 }
     }
 
     static let sizes = [0, 1, 3_000, 4_095, 4_096, 65_535, 65_536, 65_537, 1_048_575, 1_048_577, 3_000_001]
 
     /// Compression's buffer API's streams at sizes around its blocks' and the chunks' edges.
-    @Test(arguments: Family.allCases)
+    @Test(.appleReference("Compression"), arguments: Family.allCases)
     func compressionStreams(_ family: Family) throws {
         for size in Self.sizes {
             for (name, data) in [("text", SampleBytes.text(size, seed: UInt64(size))), ("mixed", StreamedSamples.mixed(size, seed: 1))] {
@@ -54,7 +54,7 @@ import Testing
 
     /// Matches reaching into earlier blocks, up to LZFSE's 262,139 bytes and LZ4's 65,535 back: a random stretch
     /// repeated after more than a block.
-    @Test(arguments: Family.allCases)
+    @Test(.appleReference("Compression"), arguments: Family.allCases)
     func matchesIntoEarlierBlocks(_ family: Family) throws {
         let distance = family == .lzfse ? 250_000 : 60_000
         let stretch = SampleBytes.random(distance, seed: 6)
@@ -90,7 +90,7 @@ import Testing
 
     /// Long matches at every offset under 16 (runs of every period, written as a 16-byte pattern stored every multiple
     /// of the period), of every length to 300, through LZ4 (raw and framed), LZFSE, and LZVN.
-    @Test func runsOfEveryShortPeriod() throws {
+    @Test(.appleReference("Compression")) func runsOfEveryShortPeriod() throws {
         var data: [UInt8] = []
         for period in 1...15 {
             for length in [17, 18, 31, 32, 33, 47, 100, 255, 300] {
@@ -99,11 +99,11 @@ import Testing
                 data += SampleBytes.random(23, seed: UInt64(length)) // a literal run between matches
             }
         }
-        for (algorithm, format) in [(COMPRESSION_LZ4, DecompressionFormat.lz4(framed: true)), (COMPRESSION_LZFSE, .lzfse)] {
+        for (algorithm, format) in [(AppleCompression.Algorithm.lz4, DecompressionFormat.lz4(framed: true)), (.lzfse, .lzfse)] {
             let stream = appleEncode(data, algorithm)
             try StreamedDecoding.checkAll(stream, format, expected: data, "\(format)")
         }
-        let raw = appleEncode(data, COMPRESSION_LZ4_RAW)
+        let raw = appleEncode(data, .lz4Raw)
         var decompressor = try Decompressor(for: .lz4(framed: false))
         var output: [UInt8] = []
         try output.append(writingUpTo: data.count) { (span: inout OutputRawSpan) throws(BytesError) in
@@ -114,11 +114,11 @@ import Testing
     }
 
     /// `bvx1` blocks (the plain header) and stored blocks among `bvx2` and `bvxn` ones, in one stream.
-    @Test func everyLZFSEBlockKind() throws {
+    @Test(.appleReference("Compression")) func everyLZFSEBlockKind() throws {
         let text = SampleBytes.text(200_000, seed: 9)
-        let blocks = lzfseBlocks(appleEncode(text, COMPRESSION_LZFSE))
+        let blocks = lzfseBlocks(appleEncode(text, .lzfse))
         let small = SampleBytes.text(2_000, seed: 10)
-        let lzvn = lzfseBlocks(appleEncode(small, COMPRESSION_LZFSE))
+        let lzvn = lzfseBlocks(appleEncode(small, .lzfse))
         #expect(lzvn.first?.magic == "bvxn")
         let raw = SampleBytes.random(70_000, seed: 11)
         let stored = Array("bvx-".utf8) + Self.le32(raw.count) + raw
@@ -145,7 +145,7 @@ import Testing
     }
 
     /// A byte at a time through staged input and `transform`, and output a byte at a time.
-    @Test(.timeLimit(.minutes(1)), arguments: Family.allCases)
+    @Test(.appleReference("Compression"), .timeLimit(.minutes(1)), arguments: Family.allCases)
     func tricklesAByteAtATime(_ family: Family) throws {
         let data = StreamedSamples.mixed(150_000, seed: 13)
         let stream = appleEncode(data, family.algorithm)
@@ -155,7 +155,7 @@ import Testing
     }
 
     /// Every cut of a small stream is too short.
-    @Test(arguments: Family.allCases)
+    @Test(.appleReference("Compression"), arguments: Family.allCases)
     func everyCutIsTooShort(_ family: Family) {
         let data = StreamedSamples.mixed(6_000, seed: 14)
         let stream = appleEncode(data, family.algorithm)
@@ -165,7 +165,7 @@ import Testing
     }
 
     /// The stream ends at its end block, as Compression's does: bytes after it are left (a second stream too).
-    @Test(arguments: Family.allCases)
+    @Test(.appleReference("Compression"), arguments: Family.allCases)
     func endsAtTheEndBlock(_ family: Family) throws {
         let data = SampleBytes.text(100_000, seed: 15)
         let stream = appleEncode(data, family.algorithm)
@@ -186,7 +186,7 @@ import Testing
 
     /// Blocks streaming refuses: LZ4 and LZVN blocks over 256 KiB compressed or 24 MiB decoded (a limit), an LZFSE
     /// block larger than its counts allow, and an unknown block.
-    @Test func streamingLimits() {
+    @Test(.appleReference("Compression")) func streamingLimits() {
         let tooLong = Array("bv41".utf8) + Self.le32(1_000) + Self.le32((256 << 10) + 1)
         #expect(throws: BytesError.limitExceeded) { _ = try StreamedDecoding.staged(tooLong, .lz4(framed: true)) }
         let tooLarge = Array("bvxn".utf8) + Self.le32((24 << 20) + 1) + Self.le32(100)
@@ -196,14 +196,14 @@ import Testing
         #expect(throws: BytesError.invalidValue) { _ = try StreamedDecoding.staged(Array("bv4$".utf8), .lzfse) }
         #expect(throws: BytesError.invalidValue) { _ = try StreamedDecoding.staged(Array("bvx$".utf8), .lz4(framed: true)) }
         // A `bvx2` block whose lmd payload claims a megabyte.
-        var block = Array(lzfseBlocks(appleEncode(SampleBytes.text(50_000, seed: 16), COMPRESSION_LZFSE))[0].bytes)
+        var block = Array(lzfseBlocks(appleEncode(SampleBytes.text(50_000, seed: 16), .lzfse))[0].bytes)
         block[23] |= 0x0F // v1's bits 56–59, the top of its bits 40–59: the lmd payload size
         #expect(throws: BytesError.invalidValue) { _ = try StreamedDecoding.staged(block + Array("bvx$".utf8), .lzfse) }
     }
 
     /// An LZFSE header can't claim more output than its literals and matches make, streaming or whole.
-    @Test func decodedSizeBoundedByCounts() {
-        var block = Array(lzfseBlocks(appleEncode(SampleBytes.text(50_000, seed: 17), COMPRESSION_LZFSE))[0].bytes)
+    @Test(.appleReference("Compression")) func decodedSizeBoundedByCounts() {
+        var block = Array(lzfseBlocks(appleEncode(SampleBytes.text(50_000, seed: 17), .lzfse))[0].bytes)
         // The decoded size, at bytes 4–7: past 40,000 + 10,000 × 2,359.
         block.replaceSubrange(4..<8, with: Self.le32(23_630_005))
         let stream = block + Array("bvx$".utf8)
@@ -228,7 +228,7 @@ import Testing
     }
 
     /// Every size from 0 to 400 bytes, and every cut of a stream of several blocks.
-    @Test(arguments: AppleFrameStreamTests.Family.allCases)
+    @Test(.appleReference("Compression"), arguments: AppleFrameStreamTests.Family.allCases)
     func everySmallSizeAndCut(_ family: AppleFrameStreamTests.Family) throws {
         for size in 0...400 {
             let data = SampleBytes.mixed(size, seed: UInt64(size))

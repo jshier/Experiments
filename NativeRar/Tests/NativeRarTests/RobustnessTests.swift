@@ -1,13 +1,11 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import Foundation
 import NativeRar
 import Synchronization
-import System
 import Testing
 
 /// Hand-made archives for what a review found: hostile times, sizes, dictionaries, and streams; stopping; copies;
@@ -96,7 +94,7 @@ struct RobustnessTests {
         let out = Self.output(directory)
         let summary = try await archive.extract(to: out, options: options)
         #expect(summary.failures.isEmpty, "\(summary.failures)")
-        let umask = UInt16(getumask())
+        let umask = UInt16(Umask.current)
         let special: UInt16 = keepsSpecialBits ? 0o7777 : 0o777
         let expected: [(String, UInt16)] = [
             ("setuid", 0o4755 & special & ~umask), ("sticky", 0o1757 & special & ~umask), ("plain", 0o777 & ~umask),
@@ -535,26 +533,6 @@ struct RobustnessBulkTests {
     /// these 256 MiB windows are that large among the tests' decoders (the corpora's are 32 MiB), so other tests don't
     /// count, as they would in the process's footprint (3–4 GB of them while the bulk set runs).
     static func windowsResident() -> Int {
-        var address: mach_vm_address_t = 0
-        var total = 0
-        while true {
-            var size: mach_vm_size_t = 0
-            var depth: natural_t = 0
-            var info = vm_region_submap_info_data_64_t()
-            var count = mach_msg_type_number_t(MemoryLayout<vm_region_submap_info_data_64_t>.size / MemoryLayout<natural_t>.size)
-            // Unsafe: the region query writes `info` through a rebound pointer. Safe: `count` is `info`'s size in the
-            // words the call takes, and `info` outlives the call.
-            let result = withUnsafeMutablePointer(to: &info) { pointer in
-                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                    mach_vm_region_recurse(mach_task_self_, &address, &size, &depth, $0, &count)
-                }
-            }
-            guard result == KERN_SUCCESS else { break }
-            if info.is_submap == 0, info.user_tag == 0, info.external_pager == 0, size >= 128 << 20 {
-                total += Int(info.pages_resident + info.pages_swapped_out) * Int(getpagesize())
-            }
-            address += size
-        }
-        return total
+        ProcessMemory.residentBytes(inAnonymousMappingsOfAtLeast: 128 << 20)
     }
 }

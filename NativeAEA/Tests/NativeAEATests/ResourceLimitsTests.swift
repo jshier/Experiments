@@ -4,13 +4,16 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
-import Darwin
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
+#if canImport(FoundationXML)
+// `XMLParser`, the reference parser: in Foundation on Darwin, its own module elsewhere.
+import FoundationXML
+#endif
 
 @Suite(.diskLifetimes) struct ResourceLimitsTests {
     // MARK: Buffers (B1)
@@ -404,7 +407,7 @@ import Testing
 
     /// An 80,000,000-byte extended attribute, which Apple's tools carry (`aa archive`, then `aa extract`): extracted
     /// under the default limit.
-    @Test(.timeLimit(.minutes(5))) func extractsAnAttributeAppleWrites() async throws {
+    @Test(.timeLimit(.minutes(5)), .needs(.extendedAttributes), .systemTools("aa")) func extractsAnAttributeAppleWrites() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let source = directory.path("source")
@@ -412,8 +415,7 @@ import Testing
         let file = source.appending(path: "attributed")
         try Data([1, 2, 3]).write(to: file)
         let value = testBytes(80_000_000, seed: 6, compressible: false)
-        let result = setxattr(file.path, "com.example.large", value, value.count, 0, 0)
-        try #require(result == 0, "setxattr: \(errno)")
+        try ExtendedAttributes.set("com.example.large", to: value, onItemAt: file.path)
         let archive = directory.path("attributed.aar")
         try ExternalTool.run("/usr/bin/aa", ["archive", "-d", source.path, "-o", archive.path])
         let aar = try AppleArchiveFile(path: FilePath(archive.path))

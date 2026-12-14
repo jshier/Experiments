@@ -3,7 +3,6 @@ import Disk
 import DiskTestSupport
 import Foundation
 import NativeMacEncodings
-import System
 
 /// TestData/mac-encodings: the fixtures and what the reference tools made of them (Fixtures/make-fixtures.sh).
 enum Fixtures {

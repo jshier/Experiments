@@ -1,7 +1,10 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Dispatch
 import Synchronization
-public import System
 
 /// Staging directories' names, their removal in the background, and the sweep of ones a process left behind.
 ///
@@ -37,6 +40,51 @@ package enum StagingName {
         return "\(hostTag).\(pid).\(String(start, radix: 16))"
     }()
 
+    #if !canImport(Darwin)
+    /// Linux's tag: 24 bits of a hash of the machine (`/etc/machine-id`, stable across boots) and the process's PID
+    /// namespace (its inode, unique among live namespaces: a container's PIDs are its own), in hex; `nil` if the
+    /// namespace can't be read, and then nothing is swept. A process in another namespace or on another machine sharing
+    /// the volume never matches (but for a 24-bit collision, as Darwin's three UUID bytes).
+    package static let linuxHostTag: String? = {
+        // `/proc` must be this PID namespace's (`unshare -p` without `--mount-proc` leaves the parent's, where
+        // `/proc/PID` is another process): its `self` is this process's PID.
+        guard let own = readSmallFile("/proc/self/stat"), let space = own.firstIndex(of: 0x20),
+              Int32(String(decoding: own[..<space], as: UTF8.self)) == getpid()
+        else { return nil }
+        var namespace = stat()
+        // Unsafe: `fstatat` writes through a pointer to `namespace`. Safe: a local `stat`. (The link followed: the
+        // namespace's own inode.)
+        guard unsafe fstatat(AT_FDCWD, "/proc/self/ns/pid", &namespace, 0) == 0 else { return nil }
+        var bytes = readSmallFile("/etc/machine-id") ?? []
+        var inode = UInt64(namespace.st_ino)
+        for _ in 0..<8 {
+            bytes.append(UInt8(truncatingIfNeeded: inode))
+            inode >>= 8
+        }
+        var hash: UInt64 = 0xCBF2_9CE4_8422_2325
+        for byte in bytes {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01B3
+        }
+        let tag = String((hash ^ hash >> 24 ^ hash >> 48) & 0xFF_FFFF, radix: 16)
+        return String(repeating: "0", count: 6 - tag.count) + tag
+    }()
+
+    /// This machine's tag (``linuxHostTag``; `000000` if it can't be read).
+    package static let hostTag: String = linuxHostTag ?? "000000"
+
+    /// Process `pid`'s state, from `/proc/PID/stat`: its start time in clock ticks since boot (field 22, counted after
+    /// the command's last `)`: a command may hold spaces and parentheses), which a reused PID doesn't repeat within a
+    /// boot. A start of another boot can't be told from this boot's: such a PID is kept (the safe way to be wrong).
+    package static func state(of pid: Int32) -> ProcessState {
+        // No such file: no such process (`ESRCH`: one that ended while being read).
+        guard let stat = readSmallFile("/proc/\(pid)/stat") else { return errno == ENOENT || errno == ESRCH ? .gone : .unknown }
+        guard let close = stat.lastIndex(of: 0x29) else { return .unknown }
+        let fields = stat[(close + 1)...].split(separator: 0x20)
+        // Fields 3… follow the `)`: field 22 is the 20th.
+        guard fields.count >= 20, let start = UInt64(String(decoding: fields[19], as: UTF8.self)) else { return .unknown }
+        return .running(start: start)
+    }
+    #else
     /// This Mac's tag: its hardware UUID's first three bytes, in hex (`000000` if it can't be read).
     package static let hostTag: String = {
         var uuid: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -63,6 +111,7 @@ package enum StagingName {
         let time = unsafe info.kp_proc.p_un.__p_starttime
         return .running(start: UInt64(max(0, time.tv_sec)) * 1_000_000 + UInt64(max(0, time.tv_usec)))
     }
+    #endif
 
     /// `.NAME.KIND-MARKER.RANDOM`, with `NAME` truncated to fit.
     package static func make(base: String, kind: String) -> [UInt8] {
@@ -173,7 +222,12 @@ public final class Removal: Sendable {
         // the waiter's QoS with `.enforceQoS` raises the queue, the removal running included, until it has run (a
         // removal measured at thread priority 20 went to 31: Unwrap/RESULTS.md, 2026-12-11, "priority").
         let qos = DispatchQoS(qosClass: FileSystemLanes.currentQualityOfService, relativePriority: 0)
-        if qos.qosClass.rawValue.rawValue > DispatchQoS.QoSClass.utility.rawValue.rawValue {
+        // Above utility (by name: Linux's Dispatch keeps the classes' raw values internal).
+        let aboveUtility = switch qos.qosClass {
+        case .default, .userInitiated, .userInteractive: true
+        default: false
+        }
+        if aboveUtility {
             Self.queue.async(qos: qos, flags: .enforceQoS) {}
         }
         await withCheckedContinuation { continuation in
@@ -203,9 +257,15 @@ public extension Destination {
         let parent = unsafe directory.withPlatformString { unsafe Sys.openat(AT_FDCWD, $0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
         guard parent >= 0 else { return [] }
         defer { Sys.close(parent) }
+        #if !canImport(Darwin)
+        // Linux: a local volume (one `VolumeKind` lists), and a namespace to tell this machine's processes by.
+        let kind = VolumeKind(parent)
+        guard kind == .local || kind == .fat, StagingName.linuxHostTag != nil else { return [] }
+        #else
         var volume = statfs()
         // Unsafe: `fstatfs` writes through a pointer to `volume`. Safe: a local `statfs`.
         guard unsafe fstatfs(parent, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else { return [] }
+        #endif
         var abandoned: [[UInt8]] = []
         let listing = Sys.duplicate(parent)
         guard listing >= 0 else { return [] }

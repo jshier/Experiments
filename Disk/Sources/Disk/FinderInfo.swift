@@ -1,5 +1,9 @@
 import Bytes
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A file's Finder information as the `com.apple.FinderInfo` extended attribute holds it: 32 bytes, the classic `FInfo`
 /// (type, creator, flags, location, folder) then `FXInfo` (icon, script, extended flags, comment, put-away folder),

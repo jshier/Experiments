@@ -1,9 +1,10 @@
+import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// AppleDouble entries (`ditto -c -k`'s, the Finder's Compress) merged into their items, against `ditto -x -k`: the
@@ -23,7 +24,7 @@ import Testing
         }
         try fileManager.createSymbolicLink(atPath: tree.appending(path: "link").path, withDestinationPath: "plain.txt")
         func set(_ name: String, _ value: [UInt8], on path: String) throws {
-            guard setxattr(tree.appending(path: path).path, name, value, value.count, 0, XATTR_NOFOLLOW) == 0 else { throw Errno(rawValue: errno) }
+            try ExtendedAttributes.set(name, to: value, onItemAt: tree.appending(path: path).path)
         }
         try set("com.example.note", Array("a note".utf8), on: "attrs.txt")
         try set("com.apple.FinderInfo", Array("TEXTttxt".utf8) + [UInt8](repeating: 0, count: 24), on: "attrs.txt")
@@ -32,7 +33,7 @@ import Testing
         try set("com.example.link", Array("on a link".utf8), on: "link")
         var generator = SplitMix64(seed: 3)
         try set("com.apple.ResourceFork", generator.bytes(70_000), on: "fork.txt")
-        try ExternalTool.run("/bin/chmod", ["+a", "everyone deny delete", tree.appending(path: "acl.txt").path])
+        try ExternalTool.run(ExternalTool.systemTool("chmod")!, ["+a", "everyone deny delete", tree.appending(path: "acl.txt").path])
         return tree
     }
 
@@ -41,15 +42,18 @@ import Testing
 
     /// `ditto`'s archives of the tree, AppleDouble files under `__MACOSX` or beside their items, with and without the
     /// parent: NativeZip's extraction is `ditto -x -k`'s, but for a symbolic link's own attributes.
-    @Test(arguments: [["--sequesterRsrc", "--keepParent"], ["--sequesterRsrc"], ["--keepParent"], [String]()])
+    @Test(
+        .systemTools("ditto"), .needs(.extendedAttributes, .accessControlLists),
+        arguments: [["--sequesterRsrc", "--keepParent"], ["--sequesterRsrc"], ["--keepParent"], [String]()]
+    )
     func matchesDitto(_ flags: [String]) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeZipTests")
         defer { directory.remove() }
         let source = try Self.makeTree(in: directory.url)
         let archive = directory.path("tree.zip")
-        try ExternalTool.run("/usr/bin/ditto", ["-c", "-k"] + flags + [source.path, archive.path])
+        try ExternalTool.run(ExternalTool.systemTool("ditto")!, ["-c", "-k"] + flags + [source.path, archive.path])
         let reference = directory.path("reference"), ours = directory.path("ours")
-        try ExternalTool.run("/usr/bin/ditto", ["-x", "-k", archive.path, reference.path])
+        try ExternalTool.run(ExternalTool.systemTool("ditto")!, ["-x", "-k", archive.path, reference.path])
         try await ZipArchive(url: archive).extract(to: FilePath(ours.path))
 
         let expected = try readTree(reference, including: Self.parts), actual = try readTree(ours, including: Self.parts)
@@ -76,12 +80,13 @@ import Testing
     }
 
     /// Off, the entries are files, as Info-ZIP's `unzip` extracts them.
-    @Test func extractsThemAsFilesWhenOff() async throws {
+    @Test(.systemTools("ditto"), .needs(.extendedAttributes, .accessControlLists))
+    func extractsThemAsFilesWhenOff() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeZipTests")
         defer { directory.remove() }
         let source = try Self.makeTree(in: directory.url)
         let archive = directory.path("tree.zip")
-        try ExternalTool.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", source.path, archive.path])
+        try ExternalTool.run(ExternalTool.systemTool("ditto")!, ["-c", "-k", "--sequesterRsrc", "--keepParent", source.path, archive.path])
         var options = ZipExtractionOptions()
         options.mergesAppleDouble = false
         try await ZipArchive(url: archive).extract(to: FilePath(directory.path("out").path), options: options)
@@ -96,12 +101,13 @@ import Testing
     /// the archive (beside it or under `__MACOSX`). A symbolic link's is merged into the link itself. A plain file under
     /// `__MACOSX` is extracted there. (Archive Utility refuses such an archive outright, error 79; `ditto` and `unzip`
     /// extract.)
-    @Test func leavesWhatItCannotMerge() async throws {
+    @Test(.systemTools("ditto", "zip"), .needs(.extendedAttributes, .accessControlLists))
+    func leavesWhatItCannotMerge() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeZipTests")
         defer { directory.remove() }
         // A real AppleDouble file's bytes: `ditto`'s, extracted unmerged.
         let source = try Self.makeTree(in: directory.url)
-        try ExternalTool.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", source.path, directory.path("tree.zip").path])
+        try ExternalTool.run(ExternalTool.systemTool("ditto")!, ["-c", "-k", "--sequesterRsrc", "--keepParent", source.path, directory.path("tree.zip").path])
         var raw = ZipExtractionOptions()
         raw.mergesAppleDouble = false
         try await ZipArchive(url: directory.path("tree.zip")).extract(to: FilePath(directory.path("raw").path), options: raw)
@@ -122,7 +128,7 @@ import Testing
         try appleDouble.write(to: edge.appending(path: "._lnk"))
         // A resource fork for a directory (it can't have one): its other attributes are set, the fork left out.
         try Data(contentsOf: directory.path("raw/__MACOSX/Tree/._fork.txt")).write(to: edge.appending(path: "__MACOSX/._d"))
-        try ExternalTool.run("/usr/bin/zip", ["-qry", directory.path("edge.zip").path, "."], in: edge)
+        try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-qry", directory.path("edge.zip").path, "."], in: edge)
 
         try await ZipArchive(url: directory.path("edge.zip")).extract(to: FilePath(directory.path("out").path))
         let tree = try readTree(directory.path("out"), including: Self.parts)
@@ -169,7 +175,7 @@ import Testing
     /// A link's own AppleDouble entry restores its attributes on the link, not its target, `com.apple.provenance`
     /// included (as `aa extract` restores it). Provenance reads back only in a process macOS doesn't track: in a tracked
     /// one the kernel owns the attribute, and setting it changes nothing.
-    @Test func restoresALinksAttributes() async throws {
+    @Test(.systemTools("zip"), .needs(.extendedAttributes)) func restoresALinksAttributes() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeZipTests")
         defer { directory.remove() }
         let source = directory.path("source")
@@ -181,7 +187,7 @@ import Testing
         let provenance: [UInt8] = [0x01, 0x02, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
         let entry = Self.appleDouble([("com.example.l", custom), (SystemAttributes.provenance, provenance)])
         try Data(entry).write(to: source.appending(path: "._l"))
-        try ExternalTool.run("/usr/bin/zip", ["-qry", directory.path("link.zip").path, "."], in: source)
+        try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-qry", directory.path("link.zip").path, "."], in: source)
         try await ZipArchive(url: directory.path("link.zip")).extract(to: FilePath(directory.path("out").path))
 
         let tree = try readTree(directory.path("out"), including: .attributes, ignoringAttributes: [])
@@ -201,7 +207,7 @@ import Testing
     }
 
     /// Links get the archive's times only when asked (Archive Utility sets them; Info-ZIP's `unzip` doesn't).
-    @Test(arguments: [false, true])
+    @Test(.systemTools("touch", "zip"), arguments: [false, true])
     func restoresLinkTimes(_ restores: Bool) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeZipTests")
         defer { directory.remove() }
@@ -210,8 +216,8 @@ import Testing
         try Data("x".utf8).write(to: source.appending(path: "file"))
         try FileManager.default.createSymbolicLink(atPath: source.appending(path: "link").path, withDestinationPath: "file")
         // 2019-12-11: the link's own time (`-h`), not its target's.
-        try ExternalTool.run("/usr/bin/touch", ["-h", "-t", "201912111009.08", source.appending(path: "link").path])
-        try ExternalTool.run("/usr/bin/zip", ["-qry", directory.path("links.zip").path, "."], in: source)
+        try ExternalTool.run(ExternalTool.systemTool("touch")!, ["-h", "-t", "201912111009.08", source.appending(path: "link").path])
+        try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-qry", directory.path("links.zip").path, "."], in: source)
         var options = ZipExtractionOptions()
         options.restoresLinkTimestamps = restores
         try await ZipArchive(url: directory.path("links.zip")).extract(to: FilePath(directory.path("out").path), options: options)

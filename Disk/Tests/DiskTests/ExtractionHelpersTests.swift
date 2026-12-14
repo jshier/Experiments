@@ -1,10 +1,13 @@
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import Synchronization
-import System
 import Testing
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// What the formats' drivers share: `WriterLocal`, `ExpectedWork`, `Extraction.run(…mappingDisk:)`,
 /// `EntryError.flattened`, `MappedFile.ReadAhead`, `Timestamp(windowsFileTime:)`.

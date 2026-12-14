@@ -1,5 +1,8 @@
+#if canImport(Darwin)
 import Darwin
-public import System
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// What failed writing a tree to disk. Every Disk call throws this (typed throws); its strings are made only when
 /// something fails.
@@ -104,12 +107,16 @@ package enum VolumeSpace {
 
     /// The free bytes and the cluster size of the volume holding `descriptor`, if it's exFAT or FAT.
     private static func fatSpace(_ descriptor: Int32) -> (free: Int, cluster: Int)? {
+        #if !canImport(Darwin)
+        return nil // Linux's vfat and exFAT answer `ENOSPC` themselves.
+        #else
         var info = statfs()
         // Unsafe: `fstatfs` writes `info`. Safe: a local `statfs`.
         guard unsafe fstatfs(descriptor, &info) == 0 else { return nil }
         // Unsafe: the name's bytes, a fixed array of `CChar`. Safe: read inside the closure, up to its NUL.
         let type = withUnsafeBytes(of: info.f_fstypename) { unsafe String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         return fatSpace(type: type, blocks: info.f_blocks, available: info.f_bavail, blockSize: Int(info.f_bsize))
+        #endif
     }
 
     /// The free bytes and the cluster size of a volume of `type` (`statfs`'s name), if it's exFAT or FAT, from its size

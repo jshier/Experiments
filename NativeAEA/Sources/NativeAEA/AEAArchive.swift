@@ -1,8 +1,7 @@
 import Bytes
 import BytesCrypto
-import Disk
+public import Disk
 import Foundation
-public import System
 
 /// An opened Apple Encrypted Archive: its prologue verified, its segments indexed.
 ///

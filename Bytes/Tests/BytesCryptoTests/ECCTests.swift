@@ -2,7 +2,7 @@ import Bytes
 import BytesCrypto
 import BytesTesting
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 
@@ -418,7 +418,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
 
     static func p256Round(_ round: Int) throws {
         do {
-            let signer = CryptoKit.P256.Signing.PrivateKey()
+            let signer = Crypto.P256.Signing.PrivateKey()
             let message = [UInt8]((0..<(round * 37)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ round) })
             let signature = try signer.signature(for: Data(message))
             let key = try P256.PublicKey(x963Representation: Array(signer.publicKey.x963Representation).span.bytes)
@@ -428,7 +428,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
             #expect(raw.rawRepresentation == Array(signature.rawRepresentation))
             #expect(key.verifies(der, message))
             #expect(key.verifies(raw, message))
-            #expect(key.verifies(der, digest: Array(CryptoKit.SHA256.hash(data: message))))
+            #expect(key.verifies(der, digest: Array(Crypto.SHA256.hash(data: message))))
             var forged = message + [1]
             #expect(!key.verifies(der, forged))
             forged = Array(signature.rawRepresentation)
@@ -442,8 +442,8 @@ enum ECDHFile: String, CaseIterable, Sendable {
                 .x963Representation == key.x963Representation)
 
             // Key agreement, and public keys derived from private ones.
-            let mine = CryptoKit.P256.KeyAgreement.PrivateKey()
-            let theirs = CryptoKit.P256.KeyAgreement.PrivateKey()
+            let mine = Crypto.P256.KeyAgreement.PrivateKey()
+            let theirs = Crypto.P256.KeyAgreement.PrivateKey()
             let expected = try mine.sharedSecretFromKeyAgreement(with: theirs.publicKey).withUnsafeBytes { Array($0) }
             let privateKey = try P256.PrivateKey(rawRepresentation: Array(mine.rawRepresentation).span.bytes)
             #expect(privateKey.publicKey.x963Representation == Array(mine.publicKey.x963Representation))
@@ -460,7 +460,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
 
     static func p384Round(_ round: Int) throws {
         do {
-            let signer = CryptoKit.P384.Signing.PrivateKey()
+            let signer = Crypto.P384.Signing.PrivateKey()
             let message = [UInt8]((0..<(round * 53)).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ round) })
             let signature = try signer.signature(for: Data(message))
             let key = try P384.PublicKey(x963Representation: Array(signer.publicKey.x963Representation).span.bytes)
@@ -468,14 +468,14 @@ enum ECDHFile: String, CaseIterable, Sendable {
             #expect(key.verifies(der, message))
             #expect(!key.verifies(der, message + [0]))
             // A P-384 key verifying a SHA-256 digest (ecdsa-with-SHA256 certificates).
-            let sha256Signature = try signer.signature(for: CryptoKit.SHA256.hash(data: message))
-            let digest = Array(CryptoKit.SHA256.hash(data: message))
+            let sha256Signature = try signer.signature(for: Crypto.SHA256.hash(data: message))
+            let digest = Array(Crypto.SHA256.hash(data: message))
             #expect(try key.verifies(P384.Signature(rawRepresentation: Array(sha256Signature.rawRepresentation).span.bytes), digest: digest))
             #expect(try P384.PublicKey(compressedRepresentation: Array(signer.publicKey.compressedRepresentation).span.bytes)
                 .x963Representation == key.x963Representation)
 
-            let mine = CryptoKit.P384.KeyAgreement.PrivateKey()
-            let theirs = CryptoKit.P384.KeyAgreement.PrivateKey()
+            let mine = Crypto.P384.KeyAgreement.PrivateKey()
+            let theirs = Crypto.P384.KeyAgreement.PrivateKey()
             let expected = try mine.sharedSecretFromKeyAgreement(with: theirs.publicKey).withUnsafeBytes { Array($0) }
             let privateKey = try P384.PrivateKey(pemRepresentation: mine.pemRepresentation)
             #expect(privateKey.publicKey.x963Representation == Array(mine.publicKey.x963Representation))
@@ -486,10 +486,10 @@ enum ECDHFile: String, CaseIterable, Sendable {
 
     @Test func randomKeys() throws {
         let key = P256.PrivateKey()
-        let cryptoKit = try CryptoKit.P256.KeyAgreement.PrivateKey(rawRepresentation: key.rawRepresentation)
+        let cryptoKit = try Crypto.P256.KeyAgreement.PrivateKey(rawRepresentation: key.rawRepresentation)
         #expect(Array(cryptoKit.publicKey.x963Representation) == key.publicKey.x963Representation)
         let key384 = P384.PrivateKey()
-        let cryptoKit384 = try CryptoKit.P384.KeyAgreement.PrivateKey(rawRepresentation: key384.rawRepresentation)
+        let cryptoKit384 = try Crypto.P384.KeyAgreement.PrivateKey(rawRepresentation: key384.rawRepresentation)
         #expect(Array(cryptoKit384.publicKey.x963Representation) == key384.publicKey.x963Representation)
     }
 }
@@ -543,7 +543,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
         #expect(try key384.publicKey.x963Representation == (P384.PublicKey(pemRepresentation: Self.openSSLP384Public)).x963Representation)
         // A P-384 key isn't a P-256 one, nor the reverse.
         #expect(throws: BytesError.self) { _ = try P256.PrivateKey(pemRepresentation: Self.openSSLP384) }
-        #expect(throws: BytesError.self) { _ = try P384.PublicKey(pemRepresentation: CryptoKit.P256.Signing.PrivateKey().publicKey.pemRepresentation) }
+        #expect(throws: BytesError.self) { _ = try P384.PublicKey(pemRepresentation: Crypto.P256.Signing.PrivateKey().publicKey.pemRepresentation) }
     }
 
     @Test func rejectedKeys() throws {
@@ -575,7 +575,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
     }
 
     @Test func paddedDERSignatures() throws {
-        let signer = CryptoKit.P256.Signing.PrivateKey()
+        let signer = Crypto.P256.Signing.PrivateKey()
         let message: [UInt8] = Array("Apple Encrypted Archive".utf8)
         let der = try Array(signer.signature(for: Data(message)).derRepresentation)
         let key = try P256.PublicKey(x963Representation: Array(signer.publicKey.x963Representation).span.bytes)
@@ -624,7 +624,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
 
     static func keyAndSignatureOutputs() throws {
         do {
-            let theirs = CryptoKit.P256.Signing.PrivateKey()
+            let theirs = Crypto.P256.Signing.PrivateKey()
             let key = try P256.PrivateKey(rawRepresentation: theirs.rawRepresentation.span.bytes)
             #expect(key.publicKey.derRepresentation == Array(theirs.publicKey.derRepresentation))
             #expect(key.publicKey.pemRepresentation == theirs.publicKey.pemRepresentation + "\n")
@@ -638,7 +638,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
             #expect(mine.derRepresentation == Array(signature.derRepresentation))
             #expect(try P256.Signature(derRepresentation: mine.derRepresentation.span.bytes) == mine)
 
-            let big = CryptoKit.P384.Signing.PrivateKey()
+            let big = Crypto.P384.Signing.PrivateKey()
             let bigKey = try P384.PrivateKey(rawRepresentation: big.rawRepresentation.span.bytes)
             #expect(bigKey.publicKey.derRepresentation == Array(big.publicKey.derRepresentation))
             #expect(try P384.PrivateKey(pemRepresentation: bigKey.pemRepresentation).rawRepresentation == bigKey.rawRepresentation)
@@ -650,7 +650,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
 
     /// The fixed-size forms hold CryptoKit's bytes, and the scoped raw export d's.
     @Test func fixedSizeForms() throws {
-        let theirs = CryptoKit.P256.Signing.PrivateKey()
+        let theirs = Crypto.P256.Signing.PrivateKey()
         let key = try P256.PrivateKey(rawRepresentation: theirs.rawRepresentation.span.bytes)
         #expect(key.publicKey.x963Bytes.array == Array(theirs.publicKey.x963Representation))
         #expect(key.publicKey.compressedBytes.array == Array(theirs.publicKey.compressedRepresentation))
@@ -659,7 +659,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
         let mine = try P256.Signature(rawRepresentation: signature.rawRepresentation.span.bytes)
         #expect(mine.rawBytes.array == Array(signature.rawRepresentation))
 
-        let big = CryptoKit.P384.Signing.PrivateKey()
+        let big = Crypto.P384.Signing.PrivateKey()
         let bigKey = try P384.PrivateKey(rawRepresentation: big.rawRepresentation.span.bytes)
         #expect(bigKey.publicKey.x963Bytes.array == Array(big.publicKey.x963Representation))
         #expect(bigKey.publicKey.compressedBytes.array == Array(big.publicKey.compressedRepresentation))

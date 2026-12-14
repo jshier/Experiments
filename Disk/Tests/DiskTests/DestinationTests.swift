@@ -1,18 +1,16 @@
 import BytesAsync
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import System
 import Testing
 
 /// Every entry kind and metadata item through the synchronous API (``Destination``, ``FileWriter``), and the call
 /// ordering rules.
 @Suite(.diskLifetimes) struct DestinationTests {
-    @Test func writesFilesWithParentsModesAndTimes() throws {
+    @Test(.needs(.creationTimes)) func writesFilesWithParentsModesAndTimes() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         var options = DestinationOptions()
@@ -30,20 +28,20 @@ import Testing
         #expect(item.contents == bytes)
         #expect(item.mode == 0o640)
         let info = stat(url)!
-        #expect(info.st_mtimespec.tv_sec == 1_000_000_000 && info.st_mtimespec.tv_nsec == 123)
-        #expect(info.st_birthtimespec.tv_sec == 900_000_000)
+        #expect(info.modificationTimespec.tv_sec == 1_000_000_000 && info.modificationTimespec.tv_nsec == 123)
+        #expect(info.creationTimespec.tv_sec == 900_000_000)
     }
 
     @Test func appliesTheUmaskWithoutChangingIt() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let mask = getumask()
+        let mask = Umask.current
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         var writer = FileWriter(destination)
         try withPath("f") { try writer.writeFile($0, contents: ([1, 2, 3] as [UInt8]).span.bytes, metadata: EntryMetadata(mode: 0o777)) }
         #expect(try readItem(at: directory.path("out/f")).mode == 0o777 & ~UInt16(mask))
-        #expect(getumask() == mask)
+        #expect(Umask.current == mask)
     }
 
     @Test(arguments: [false, true])
@@ -79,7 +77,7 @@ import Testing
 
     /// `UF_COMPRESSED` sets the modification time to now when set by `fchflags`: in Disk's one `fsetattrlist` the
     /// archived time stays, for every codec and form; and locking flags don't stop the times.
-    @Test(arguments: [StoragePolicy.appleArchive, .appleArchiveLZFSE, .lzvnForks, .zlibInline])
+    @Test(.needs(.fileFlags, .fileCompression), arguments: [StoragePolicy.appleArchive, .appleArchiveLZFSE, .lzvnForks, .zlibInline])
     func timesSurviveFlags(_ policy: StoragePolicy) throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -90,29 +88,29 @@ import Testing
         for (name, size) in [("small", 2_000), ("fork", 300_000), ("batches", 1_100_000)] {
             let bytes = testBytes(size, seed: UInt64(size), compressible: true)
             let form = try withPath(name) {
-                try writer.writeFile($0, contents: bytes.span.bytes, metadata: EntryMetadata(times: times, flags: UInt32(UF_HIDDEN)), storage: .compressed(policy))
+                try writer.writeFile($0, contents: bytes.span.bytes, metadata: EntryMetadata(times: times, flags: FileFlags.hidden.rawValue), storage: .compressed(policy))
             }
             let url = directory.path("out/\(name)")
             let info = stat(url)!
-            #expect(info.st_mtimespec.tv_sec == 1_234_567_890, "\(name) \(form)")
-            #expect(info.st_flags & UInt32(UF_HIDDEN) != 0)
+            #expect(info.modificationTimespec.tv_sec == 1_234_567_890, "\(name) \(form)")
+            #expect(info.fileFlags & FileFlags.hidden.rawValue != 0)
             #expect(try readItem(at: url).contents == bytes, "\(name)")
-            if form != .plain { #expect(info.st_flags & UInt32(UF_COMPRESSED) != 0) }
+            if form != .plain { #expect(info.fileFlags & FileFlags.compressed.rawValue != 0) }
         }
         try withPath("locked") {
-            try writer.writeFile($0, contents: ([1, 2] as [UInt8]).span.bytes, metadata: EntryMetadata(times: times, flags: UInt32(UF_IMMUTABLE)))
+            try writer.writeFile($0, contents: ([1, 2] as [UInt8]).span.bytes, metadata: EntryMetadata(times: times, flags: FileFlags.immutable.rawValue))
         }
         let locked = stat(directory.path("out/locked"))!
-        #expect(locked.st_mtimespec.tv_sec == 1_234_567_890)
-        #expect(locked.st_flags & UInt32(UF_IMMUTABLE) != 0)
+        #expect(locked.modificationTimespec.tv_sec == 1_234_567_890)
+        #expect(locked.fileFlags & FileFlags.immutable.rawValue != 0)
         // So the directory can be removed.
-        #expect(chflags(directory.path("out/locked").path, 0) == 0)
+        #expect(throws: Never.self) { try FileFlags.set([], onItemAt: directory.path("out/locked").path) }
     }
 
     /// Flags alone (a compressed file with no times) go through `fchflags`; with attachments, the writer sets only
     /// `UF_COMPRESSED` (alone: `fchflags`, which sets the modification time to now) and the pass after the writers sets
     /// the times afterwards, in one `fsetattrlist`: the archived time stays.
-    @Test func flagsAloneThenTimes() async throws {
+    @Test(.needs(.fileFlags, .fileCompression, .extendedAttributes)) func flagsAloneThenTimes() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let destination = try Destination(directory.filePath("out"))
@@ -121,7 +119,7 @@ import Testing
         let bytes = testBytes(2_000, seed: 5, compressible: true)
         let form = try withPath("bare") { try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(.appleArchive)) }
         #expect(form == .inline)
-        #expect(stat(directory.path("out/bare"))!.st_flags & UInt32(UF_COMPRESSED) != 0)
+        #expect(stat(directory.path("out/bare"))!.fileFlags & FileFlags.compressed.rawValue != 0)
         #expect(try readItem(at: directory.path("out/bare")).contents == bytes)
 
         var blob = ExtendedAttributeBlob()
@@ -139,8 +137,8 @@ import Testing
         for (index, name) in ["inline", "fork"].enumerated() {
             let url = directory.path("out/\(name)")
             let info = stat(url)!
-            #expect(info.st_mtimespec.tv_sec == 1_234_567_890, "\(name)")
-            #expect(info.st_flags & UInt32(UF_COMPRESSED) != 0, "\(name)")
+            #expect(info.modificationTimespec.tv_sec == 1_234_567_890, "\(name)")
+            #expect(info.fileFlags & FileFlags.compressed.rawValue != 0, "\(name)")
             #expect(extendedAttribute("com.example.tag", of: url) == [7])
             #expect(try readItem(at: url).contents == source.files[index])
         }
@@ -223,7 +221,7 @@ import Testing
                 throw .refused("the plan's own failure")
             }
         }
-        for (name, mode) in [("docs", mode_t(0o555)), ("docs/deeper", 0o555), ("listed", 0o750 & ~getumask()), ("failing", 0o555)] {
+        for (name, mode) in [("docs", mode_t(0o555)), ("docs/deeper", 0o555), ("listed", 0o750 & ~Umask.current), ("failing", 0o555)] {
             #expect(stat(directory.path("out/" + name)).map { $0.st_mode & 0o7777 } == mode, "\(name)")
         }
         #expect(try readItem(at: directory.path("out/docs/deeper/more.txt")).contents == [2])
@@ -251,13 +249,13 @@ import Testing
         #expect(throws: DiskError.self) { try withPath("null") { try destination.makeSpecialFile($0, .characterDevice(0x0300_0002)) } }
     }
 
-    @Test func quarantinesEverythingAsTheArchive() throws {
+    @Test(.needs(.extendedAttributes)) func quarantinesEverythingAsTheArchive() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let archive = directory.path("archive.aar")
         try Data([1, 2, 3]).write(to: archive)
         let value = Array("0081;6720ab00;Safari;".utf8)
-        #expect(setxattr(archive.path, "com.apple.quarantine", value, value.count, 0, 0) == 0)
+        #expect(throws: Never.self) { try ExtendedAttributes.set("com.apple.quarantine", to: value, onItemAt: archive.path) }
         var options = DestinationOptions()
         options.quarantine = Quarantine(copyingFrom: FilePath(archive.path))
         options.quarantinesDestination = true
@@ -381,7 +379,7 @@ import Testing
 
     /// On exFAT, `.automatic` maps a private copy: the file truncated under it, every page still reads its bytes (the
     /// file itself mapped would raise `SIGBUS` on 675 of 676 pages past the new end: RESULTS.md, 2026-11-23).
-    @Test(.timeLimit(.minutes(1))) func mapsACopyWhereTruncationFaults() throws {
+    @Test(.needs(.diskImages), .timeLimit(.minutes(1))) func mapsACopyWhereTruncationFaults() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         // `TestVolume`: its `hdiutil create` and `attach` are retried (they fail now and then while parallel suites make
@@ -409,7 +407,10 @@ import Testing
         let tree = directory.path("tree")
         try FileManager.default.createDirectory(at: tree.appending(path: "a/b"), withIntermediateDirectories: true)
         try Data([1]).write(to: tree.appending(path: "a/b/locked"))
-        #expect(chflags(tree.appending(path: "a/b/locked").path, UInt32(UF_IMMUTABLE)) == 0)
+        // Locked where the platform has flags; read-only directories and links everywhere.
+        if FileFlags.isSupported {
+            #expect(throws: Never.self) { try FileFlags.set(.immutable, onItemAt: tree.appending(path: "a/b/locked").path) }
+        }
         try FileManager.default.createSymbolicLink(atPath: tree.appending(path: "a/out").path, withDestinationPath: outside.path)
         #expect(chmod(tree.appending(path: "a/b").path, 0o500) == 0)
         #expect(chmod(tree.appending(path: "a").path, 0o500) == 0)
@@ -540,7 +541,7 @@ import Testing
         #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out")) == nil)
         #expect(stat(directory.path("out/a/b")).map { $0.st_mode & 0o777 } == 0o750)
         // An unlisted parent keeps the mode `mkdir` gave it.
-        #expect(stat(directory.path("out/a/b/c")).map { $0.st_mode & 0o777 } == 0o755 & ~getumask())
+        #expect(stat(directory.path("out/a/b/c")).map { $0.st_mode & 0o777 } == 0o755 & ~Umask.current)
     }
 
     #if DEBUG
@@ -686,7 +687,7 @@ import Testing
         defer { directory.remove() }
         let path = directory.path("big").path(percentEncoded: false)
         for delay in delays {
-            FileManager.default.createFile(atPath: path, contents: Data(count: 64 << 20))
+            _ = FileManager.default.createFile(atPath: path, contents: Data(count: 64 << 20))
             let cut = DispatchSemaphore(value: 0)
             let thread = Thread {
                 usleep(useconds_t(delay))
@@ -770,7 +771,7 @@ import Testing
             try output.close()
         }
         #expect(try [UInt8](Data(contentsOf: directory.path("out.bin"))) == bytes)
-        #expect(stat(directory.path("out.bin")).map { $0.st_mode & 0o777 } == 0o644 & ~getumask())
+        #expect(stat(directory.path("out.bin")).map { $0.st_mode & 0o777 } == 0o644 & ~Umask.current)
         #expect(throws: DiskError.exists(path.string)) { _ = try OutputFile(path, replacing: false) }
         do {
             let output = try OutputFile(path, replacing: true, mode: [.ownerReadWrite])
@@ -810,6 +811,9 @@ import Testing
         defer { directory.remove() }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        #expect(destination.isCaseSensitive == (pathconf(directory.path("out").path, _PC_CASE_SENSITIVE) == 1))
+        // Compared where the volume says (not on Linux's shares, such as a container's virtiofs mount).
+        if let expected = VolumeTraits(at: directory.path("out").path).isCaseSensitive {
+            #expect(destination.isCaseSensitive == expected)
+        }
     }
 }

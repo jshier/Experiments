@@ -1,6 +1,10 @@
 import Bytes
-import Darwin
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Small whole files a writer has compressed and not made yet: it makes them together, in one file system lane's job
 /// (`Writer.makePrepared()`), instead of handing a lane one job per file.

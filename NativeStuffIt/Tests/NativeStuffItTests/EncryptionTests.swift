@@ -5,7 +5,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeStuffIt
-import System
 import Testing
 
 /// Opens a sample: a MacBinary one (`.bin`) as its data fork with its resource fork (whose `MKey` classic encryption
@@ -99,7 +98,7 @@ struct EncryptionSampleTests {
 
     /// A classic archive without its `MKey` (the bare `.sit`, its resource fork lost) can't be decrypted; with its
     /// resource fork as the file's `com.apple.ResourceFork` (copied from a Mac disk), it decodes.
-    @Test func bareClassicArchive() async throws {
+    @Test(.needs(.extendedAttributes)) func bareClassicArchive() async throws {
         let bare = try openSample("/ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit")
         defer { bare.close() }
         #expect(bare.passwordMatches("password") == nil)
@@ -115,8 +114,7 @@ struct EncryptionSampleTests {
         let directory = try TemporaryDirectory()
         let copy = directory.url.appending(path: "copy.sit")
         try FileManager.default.copyItem(at: StuffItSamples.directory.appending(path: "ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit"), to: copy)
-        let written = resource.withUnsafeBytes { unsafe setxattr(copy.path(percentEncoded: false), "com.apple.ResourceFork", $0.baseAddress, $0.count, 0, 0) }
-        try #require(written == 0)
+        try ExtendedAttributes.set("com.apple.ResourceFork", to: resource, onItemAt: copy.path(percentEncoded: false))
         let mac = try StuffItArchive(path: FilePath(copy.path(percentEncoded: false)))
         defer { mac.close() }
         #expect(mac.passwordMatches("password") == true)

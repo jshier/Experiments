@@ -2,15 +2,15 @@
 // stored), in a XAR written below, as Xcode's `.xip`s are, signed with a test chain or not (this macOS's `xar` no
 // longer signs).
 import Bytes
+import BytesCrypto
+import BytesReferenceCodecs
+import BytesTesting
 import BytesTestSupport
-import Compression
-import CryptoKit
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// A cpio "odc" stream, built entry by entry.
@@ -58,9 +58,8 @@ func pbzx(_ contents: [UInt8], blockSize: Int, store: Bool = false) -> [UInt8] {
     var offset = 0
     while offset < contents.count {
         let block = Array(contents[offset..<min(offset + blockSize, contents.count)])
-        var encoded = [UInt8](repeating: 0, count: block.count + 4096)
-        let count = store ? 0 : compression_encode_buffer(&encoded, encoded.count, block, block.count, nil, COMPRESSION_LZMA)
-        let stored = count > 0 && count < block.count ? Array(encoded[0..<count]) : block
+        let encoded = store ? [] : AppleCompression.encode(block, .lzma, capacity: block.count + 4096) ?? []
+        let stored = !encoded.isEmpty && encoded.count < block.count ? encoded : block
         output.append(UInt64(block.count), as: Byte8.self, .bigEndian)
         output.append(UInt64(stored.count), as: Byte8.self, .bigEndian)
         output += stored
@@ -128,17 +127,22 @@ struct XIPSigningChain {
     }
 }
 
+/// SHA-1 of `bytes` (BytesCrypto's), as bytes.
+private func sha1(_ bytes: [UInt8]) -> [UInt8] {
+    let digest = SHA1.hash(bytes.span.bytes)
+    return (0..<20).map { digest[$0] }
+}
+
 /// zlib (RFC 1950) of `bytes`: libcompression's raw DEFLATE between the header and the Adler-32.
 private func zlib(_ bytes: [UInt8]) -> [UInt8] {
-    var encoded = [UInt8](repeating: 0, count: bytes.count + 1024)
-    let count = compression_encode_buffer(&encoded, encoded.count, bytes, bytes.count, nil, COMPRESSION_ZLIB)
+    let encoded = AppleCompression.encode(bytes, .zlib, capacity: bytes.count + 1024) ?? []
     var a: UInt32 = 1, b: UInt32 = 0
     for byte in bytes {
         a = (a + UInt32(byte)) % 65_521
         b = (b + a) % 65_521
     }
     let adler = b << 16 | a
-    return [0x78, 0x9C] + encoded[0..<count] + [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: adler >> $0) }
+    return [0x78, 0x9C] + encoded + [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: adler >> $0) }
 }
 
 /// A `.xip` of `content` (the pbzx stream) and a small `Metadata` member, laid out as Xcode's: the TOC's SHA-1 at the
@@ -184,8 +188,8 @@ func makeXIP(
     ] {
         members += """
         <file id="\(id)"><data><length>\(bytes.count)</length><offset>\(offset)</offset><size>\(decoded.count)</size>\
-        <encoding style="\(encoding)"/><archived-checksum style="sha1">\(hex(Insecure.SHA1.hash(data: bytes)))</archived-checksum>\
-        <extracted-checksum style="sha1">\(hex(Insecure.SHA1.hash(data: decoded)))</extracted-checksum></data><name>\(member)</name><type>file</type></file>
+        <encoding style="\(encoding)"/><archived-checksum style="sha1">\(hex(sha1(bytes)))</archived-checksum>\
+        <extracted-checksum style="sha1">\(hex(sha1(decoded)))</extracted-checksum></data><name>\(member)</name><type>file</type></file>
         """
         offset += bytes.count
     }
@@ -210,7 +214,7 @@ func makeXIP(
     </xar>
     """.utf8)
     let toc = zlib(xml)
-    let checksum = Array(Insecure.SHA1.hash(data: toc))
+    let checksum = sha1(toc)
     // The XAR header: magic, header size, version, the TOC's compressed and uncompressed sizes, checksum (SHA-1).
     var file = Array("xar!".utf8)
     file.append(28, as: Byte2.self, .bigEndian)
@@ -226,10 +230,10 @@ func makeXIP(
     return url
 }
 
-@Suite(.diskLifetimes) struct XIPTests {
+@Suite(.diskLifetimes, .appleReference("Compression")) struct XIPTests {
     /// The tree the tests archive, and what `xip --expand` makes of it.
     /// What `tree()` expects of an item, read with `TreeParts.entries`: flags only `UF_COMPRESSED`, when compressed.
-    static func flags(compressed: Bool) -> UInt32 { compressed ? UInt32(UF_COMPRESSED) : 0 }
+    static func flags(compressed: Bool) -> UInt32 { compressed ? FileFlags.compressed.rawValue : 0 }
 
     static func tree() -> (cpio: [UInt8], expected: [String: TreeItem], compressed: Set<String>) {
         var cpio = CpioBuilder()

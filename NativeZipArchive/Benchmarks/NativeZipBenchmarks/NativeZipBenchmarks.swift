@@ -4,12 +4,9 @@ import BytesReferenceCodecs
 
 // `TestData`, for the archive-coverage row.
 import BytesTestSupport
-import Compression
 import Disk
 import Foundation
 import NativeZip
-import System
-import zlib
 
 /// Disk's file system calls per iteration (the `SyscallCounting` trait: `swift package --traits SyscallCounting
 /// --scratch-path .build-syscalls --disable-sandbox benchmark`); not recorded without it.
@@ -275,16 +272,18 @@ let benchmarks: @Sendable () -> Void = {
     // Compression's one-shot raw DEFLATE decoder (`COMPRESSION_ZLIB`) through BytesReferenceCodecs, on the text row's
     // payload, copied to an array once. Since 2026-11-22 each call also allocates its 32 MB output and copies it once
     // (BytesReferenceCodecs' `AppleCompression.decode`); before, the library's hook decoded into one reused array.
-    Benchmark("Backend: Compression.framework one-shot 32 MB", configuration: large) { benchmark in
-        let archive = try ZipArchive(url: Fixtures.largeText)
-        let entry = firstFile(archive)
-        let data = try Data(contentsOf: Fixtures.largeText, options: .alwaysMapped)
-        let payload = [UInt8](data[PayloadLocator.payloadRange(of: entry, in: data)])
-        let size = Int(entry.uncompressedSize)
-        benchmark.startMeasurement()
-        for _ in benchmark.scaledIterations {
-            let output = AppleCompression.decode(payload, capacity: size, COMPRESSION_ZLIB)
-            precondition(output.count == size)
+    if AppleCompression.isAvailable {
+        Benchmark("Backend: Compression.framework one-shot 32 MB", configuration: large) { benchmark in
+            let archive = try ZipArchive(url: Fixtures.largeText)
+            let entry = firstFile(archive)
+            let data = try Data(contentsOf: Fixtures.largeText, options: .alwaysMapped)
+            let payload = [UInt8](data[PayloadLocator.payloadRange(of: entry, in: data)])
+            let size = Int(entry.uncompressedSize)
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                let output = AppleCompression.decode(payload, capacity: size, .zlib)
+                precondition(output.count == size)
+            }
         }
     }
 

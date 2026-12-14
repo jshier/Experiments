@@ -1,11 +1,10 @@
 import Bytes
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
+import DiskTestSupport
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// File copies, hard links, and redirection records, against what unrar 7.30 (`x -mt1`, `-o+` or `-o-`) made of the same
@@ -33,7 +32,7 @@ struct CopyTests {
         guard lstat(path, &info) == 0 else { return nil }
         let data = FileManager.default.contents(atPath: path).map { [UInt8]($0) } ?? []
         return Item(
-            inode: info.st_ino, links: Int(info.st_nlink), mode: info.st_mode & 0o7777, modification: info.st_mtimespec.tv_sec, data: data
+            inode: UInt64(info.st_ino), links: Int(info.st_nlink), mode: UInt16(info.st_mode & 0o7777), modification: info.modificationTimespec.tv_sec, data: data
         )
     }
 

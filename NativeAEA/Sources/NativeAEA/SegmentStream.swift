@@ -4,7 +4,6 @@ import BytesCompression
 import BytesCompressionAsync
 import Disk
 import Foundation
-import System
 
 // An archive's segments are decoded by BytesCompressionAsync's `ParallelBlockDecoder` (ARCHITECTURE.md §4): decoder
 // tasks, the buffer pool, order, failure, and cancellation are the engine's, shared with `pbz` blocks; what's AEA's is

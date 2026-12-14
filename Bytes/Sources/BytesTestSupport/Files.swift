@@ -77,8 +77,9 @@ public enum ExternalTool {
     }
 
     /// Where `name` is installed: Homebrew's prefix (`HOMEBREW_PREFIX`, else `/opt/homebrew`), then `/usr/local`,
-    /// then the system's `/usr/bin` and `/bin`. So Homebrew's OpenSSL wins over the system's LibreSSL, and a newer
-    /// `xz` or `zstd` over none.
+    /// then the system's `/usr/bin`, `/bin`, `/usr/sbin`, and `/sbin`. So Homebrew's OpenSSL wins over the system's
+    /// LibreSSL, and a newer `xz` or `zstd` over none. BytesTesting's `.tools(…)` skips a test when this finds nothing;
+    /// for the system's own copy, ``systemTool(_:)`` and `.systemTools(…)`.
     ///
     /// ```swift
     /// let openssl = ExternalTool.locate("openssl")
@@ -89,7 +90,19 @@ public enum ExternalTool {
     /// - Returns: Its absolute path, or `nil` if it isn't in any of them.
     public static func locate(_ name: String) -> String? {
         let homebrew = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"].flatMap { $0.isEmpty ? nil : $0 } ?? "/opt/homebrew"
-        return ["\(homebrew)/bin", "/usr/local/bin", "/usr/bin", "/bin"].lazy
+        return ["\(homebrew)/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].lazy
+            .map { "\($0)/\(name)" }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// The system's own copy of `name` (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`), never Homebrew's: for tests that
+    /// compare with what the OS ships (`ditto`, `aa`, `bsdtar`, `unzip`), where a newer Homebrew tool would answer
+    /// differently.
+    ///
+    /// - Parameter name: The tool's file name.
+    /// - Returns: Its absolute path, or `nil` if the system has none.
+    public static func systemTool(_ name: String) -> String? {
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].lazy
             .map { "\($0)/\(name)" }
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }

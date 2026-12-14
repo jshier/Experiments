@@ -1,12 +1,10 @@
 import BytesAsync
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import System
 import Testing
 
 /// Cancelling midway: the extraction stops promptly, every content is released once, no descriptor is left open, and

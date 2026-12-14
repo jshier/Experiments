@@ -1,8 +1,8 @@
 import Bytes
 import BytesBase64
 import BytesCrypto
+import Disk
 import Foundation
-import System
 
 /// The key of an iOS IPSW's encrypted disk image (`.dmg.aea`, profile 1), from its auth data.
 ///

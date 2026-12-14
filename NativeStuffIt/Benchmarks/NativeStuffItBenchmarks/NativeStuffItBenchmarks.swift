@@ -3,7 +3,6 @@ import BytesTestSupport
 import Disk
 import Foundation
 import NativeStuffIt
-import System
 
 /// The samples (`TestData/stuffit-samples`, `Tools/test-data fetch stuffit-samples`) and where extractions go.
 enum Samples {

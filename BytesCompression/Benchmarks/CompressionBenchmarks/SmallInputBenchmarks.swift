@@ -3,7 +3,6 @@ import Bytes
 import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 
 // Small inputs, where a coder's per-stream setup is most of the work (Phase C of the 2026-11-23 fix plan):
 // - DEFLATE levels 1 and 6 on pieces of dickens of 64 B, 1 KB, and 4 KB, one reused encoder, against libdeflate;
@@ -96,10 +95,12 @@ func registerSmallInputBenchmarks() {
         register("LZBITMAP encode small streams \(label): Bytes", fixture, check: { f, _ in f.matchesCompression() }) { f in
             lzbitmapEncodeAll(&f.encoder, f.pieces, capacities: f.capacities, into: &f.output)
         }
-        register("LZBITMAP encode small streams \(label): Compression", fixture, check: { f, total in
-            total == lzbitmapEncodeAll(&f.encoder, f.pieces, capacities: f.capacities, into: &f.output)
-        }) { f in
-            appleLZBitmapEncodeAll(apple.value, f.pieces, capacities: f.capacities, into: &f.output)
+        if BytesReferenceCodecs.AppleCompression.isAvailable {
+            register("LZBITMAP encode small streams \(label): Compression", fixture, check: { f, total in
+                total == lzbitmapEncodeAll(&f.encoder, f.pieces, capacities: f.capacities, into: &f.output)
+            }) { f in
+                appleLZBitmapEncodeAll(apple.value, f.pieces, capacities: f.capacities, into: &f.output)
+            }
         }
     }
     registerConstructionBenchmarks(data)
@@ -163,19 +164,23 @@ func registerConstructionBenchmarks(_ data: Lazy<[UInt8]>) {
     }, make: { ZstdEncoder(level: 3) }) {
         zstdEncodeAll(&$0, $1, into: &$2)
     }
-    let appleDecodes = { (algorithm: compression_algorithm) in
+    // Apple's formats' coders: checked against Compression, or given its streams, so only where it is.
+    let apple = BytesReferenceCodecs.AppleCompression.isAvailable
+    let appleDecodes = { (algorithm: BytesReferenceCodecs.AppleCompression.Algorithm) in
         { (original: [UInt8], output: ArraySlice<UInt8>) in
             BytesReferenceCodecs.AppleCompression.decode(Array(output), capacity: original.count, algorithm) == original
         }
     }
-    registerConstruction("LZFSEEncoder", piece, check: appleDecodes(COMPRESSION_LZFSE), make: { LZFSEEncoder() }) {
-        lzfseEncodeAll(&$0, [$1], into: &$2)
-    }
-    registerConstruction("LZVNEncoder", piece, check: appleDecodes(ReferenceLZEncoders.lzvn), make: { LZVNEncoder() }) {
-        lzvnEncodeAll(&$0, [$1], into: &$2)
-    }
-    registerConstruction("LZBitmapEncoder", piece, check: appleDecodes(COMPRESSION_LZBITMAP), make: { LZBitmapEncoder() }) {
-        lzbitmapEncodeAll(&$0, [$1[...]], capacities: [1 << 16], into: &$2)
+    if apple {
+        registerConstruction("LZFSEEncoder", piece, check: appleDecodes(.lzfse), make: { LZFSEEncoder() }) {
+            lzfseEncodeAll(&$0, [$1], into: &$2)
+        }
+        registerConstruction("LZVNEncoder", piece, check: appleDecodes(ReferenceLZEncoders.lzvn), make: { LZVNEncoder() }) {
+            lzvnEncodeAll(&$0, [$1], into: &$2)
+        }
+        registerConstruction("LZBitmapEncoder", piece, check: appleDecodes(.lzbitmap), make: { LZBitmapEncoder() }) {
+            lzbitmapEncodeAll(&$0, [$1[...]], capacities: [1 << 16], into: &$2)
+        }
     }
 
     // Decoders: each decodes its format's encoding of the 64 bytes back to them.
@@ -213,10 +218,11 @@ func registerConstructionBenchmarks(_ data: Lazy<[UInt8]>) {
     registerConstruction("BZip2Decoder", piece, input: { BZip2Fixtures.compress($0, level: 9) }, check: decodes, make: { BZip2Decoder() }) {
         bzip2Decode(&$0, $1, into: &$2)
     }
-    registerConstruction("LZFSEDecoder", piece, input: { LZFixtures.appleEncode($0, COMPRESSION_LZFSE) }, check: decodes, make: { LZFSEDecoder() }) {
+    guard apple else { return }
+    registerConstruction("LZFSEDecoder", piece, input: { LZFixtures.appleEncode($0, .lzfse) }, check: decodes, make: { LZFSEDecoder() }) {
         lzfseDecode(&$0, $1, into: &$2)
     }
-    let lzbitmapInput = { (original: [UInt8]) in LZFixtures.appleEncode(original, COMPRESSION_LZBITMAP) }
+    let lzbitmapInput = { (original: [UInt8]) in LZFixtures.appleEncode(original, .lzbitmap) }
     registerConstruction("LZBitmapDecoder", piece, input: lzbitmapInput, check: decodes, make: { LZBitmapDecoder() }) { decoder, input, output in
         output.withOutputRawSpan { span in
             _ = try! decoder.decompressAll(input.span.bytes, into: &span)

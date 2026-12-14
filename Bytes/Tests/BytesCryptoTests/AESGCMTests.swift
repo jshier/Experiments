@@ -1,7 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
 
@@ -56,7 +56,7 @@ import Testing
         let aead = AESGCM(key: key.span.bytes)
         for (plaintext, aad) in [([UInt8](), [UInt8]()), ([], rng.bytes(13)), (rng.bytes(17), [])] {
             let ours = seal(key, nonce, plaintext, aad)
-            let theirs = try CryptoKit.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad)
+            let theirs = try Crypto.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: Crypto.AES.GCM.Nonce(data: nonce), authenticating: aad)
             let label = "\(plaintext.count)-byte plaintext, \(aad.count)-byte AAD"
             #expect(ours.ciphertext == Array(theirs.ciphertext), "\(label)")
             #expect(ours.tag == Array(theirs.tag), "\(label)")
@@ -82,7 +82,7 @@ import Testing
             let aad = rng.bytes(length % 37)
             let plaintext = rng.bytes(length)
             let ours = seal(key, nonce, plaintext, aad)
-            let theirs = try CryptoKit.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad)
+            let theirs = try Crypto.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: Crypto.AES.GCM.Nonce(data: nonce), authenticating: aad)
             #expect(ours.ciphertext == Array(theirs.ciphertext), "\(length) bytes")
             #expect(ours.tag == Array(theirs.tag), "\(length) bytes")
 
@@ -107,7 +107,7 @@ import Testing
                 let aad = rng.bytes(aadLength)
                 let plaintext = rng.bytes(length)
                 let ours = seal(key, nonce, plaintext, aad)
-                let theirs = try CryptoKit.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad)
+                let theirs = try Crypto.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: Crypto.AES.GCM.Nonce(data: nonce), authenticating: aad)
                 #expect(ours.ciphertext == Array(theirs.ciphertext), "\(length) bytes, \(aadLength) of AAD")
                 #expect(ours.tag == Array(theirs.tag), "\(length) bytes, \(aadLength) of AAD")
                 let aead = AESGCM(key: key.span.bytes)
@@ -238,7 +238,7 @@ import Testing
         let key = rng.bytes(keyLength)
         let aead = AESGCM(key: key.span.bytes)
         try checkAEADTailsInPlace(aead, lengths: Array(0...160) + Array(240...272), rng: &rng) { plaintext, nonce, aad in
-            let sealed = try CryptoKit.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad)
+            let sealed = try Crypto.AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: Crypto.AES.GCM.Nonce(data: nonce), authenticating: aad)
             return (Array(sealed.ciphertext), Array(sealed.tag))
         }
     }

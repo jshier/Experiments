@@ -1,10 +1,11 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
+import BytesTesting
 import BytesTestSupport
-import Compression
 import Testing
 
-// LZFSEDecoder against Apple's Compression (`COMPRESSION_LZFSE`) and the lzfse reference encoder's streams, and
+// LZFSEDecoder against Apple's Compression (its LZFSE) and the lzfse reference encoder's streams, and
 // LZVNDecoder against the reference's LZVN streams and results, the `bvxn` blocks Compression writes for small
 // inputs, and hand-made opcodes. The reference's streams come from Bytes' encoders, which write its bytes (checked by
 // digest in LZFSEEncoderTests); its decoder's results are recorded digests.
@@ -145,11 +146,11 @@ enum LZVNOp {
 }
 
 @Suite struct LZFSEDecoderTests {
-    @Test func appleRoundTrips() {
+    @Test(.appleReference("Compression")) func appleRoundTrips() {
         var decoder = LZFSEDecoder()
         var magics: Set<String> = []
         for (name, sample) in LZSamples.all where !sample.isEmpty {
-            let stream = appleEncode(sample, COMPRESSION_LZFSE)
+            let stream = appleEncode(sample, .lzfse)
             magics.formUnion(lzfseBlocks(stream).map(\.magic))
             #expect(lzfseDecode(stream, capacity: sample.count, decoder: &decoder) == .success(sample), "\(name)")
         }
@@ -165,10 +166,10 @@ enum LZVNOp {
         }
     }
 
-    @Test func largeRoundTrips() {
+    @Test(.appleReference("Compression")) func largeRoundTrips() {
         var decoder = LZFSEDecoder()
         for (name, sample) in LZSamples.large {
-            let stream = appleEncode(sample, COMPRESSION_LZFSE)
+            let stream = appleEncode(sample, .lzfse)
             #expect(lzfseBlocks(stream).count > 2, "\(name)")
             #expect(lzfseDecode(stream, capacity: sample.count, decoder: &decoder) == .success(sample), "\(name)")
             #expect(lzfseDecode(stream, capacity: sample.count + 77, decoder: &decoder) == .success(sample), "\(name)")
@@ -176,22 +177,22 @@ enum LZVNOp {
     }
 
     /// `bvx1` blocks: Compression's `bvx2` blocks with their headers rewritten in the plain form.
-    @Test func plainHeaders() {
+    @Test(.appleReference("Compression")) func plainHeaders() {
         var decoder = LZFSEDecoder()
         for sample in [LZSamples.text(100_000, seed: 1), LZSamples.mixed(300_000, seed: 2)] {
-            let stream = appleEncode(sample, COMPRESSION_LZFSE)
+            let stream = appleEncode(sample, .lzfse)
             let rewritten = lzfseBlocks(stream).flatMap { $0.magic == "bvx2" ? lzfseBlockAsV1($0.bytes) : Array($0.bytes) }
             #expect(lzfseBlocks(stream).contains { $0.magic == "bvx2" })
             #expect(lzfseDecode(rewritten, capacity: sample.count, decoder: &decoder) == .success(sample))
         }
     }
 
-    @Test func emptyAndStopsAtTheEnd() {
+    @Test(.appleReference("Compression")) func emptyAndStopsAtTheEnd() {
         var decoder = LZFSEDecoder()
         #expect(lzfseDecode(Array("bvx$".utf8), capacity: 0, decoder: &decoder) == .success([]))
         #expect(lzfseDecode([], capacity: 0, decoder: &decoder) == .failure(.insufficientData))
         let sample = LZSamples.text(10_000, seed: 3)
-        let stream = appleEncode(sample, COMPRESSION_LZFSE)
+        let stream = appleEncode(sample, .lzfse)
         let (result, output) = withExactBuffers(stream + [0x62, 0x76], capacity: sample.count) { input, output throws(BytesError) in
             try decoder.decompressAll(input, into: &output)
         }
@@ -199,10 +200,10 @@ enum LZVNOp {
         #expect(output == sample)
     }
 
-    @Test func sizeMismatches() {
+    @Test(.appleReference("Compression")) func sizeMismatches() {
         var decoder = LZFSEDecoder()
         for sample in [LZSamples.text(10_000, seed: 4), LZSamples.text(1000, seed: 5), LZSamples.random(500, seed: 6)] {
-            let stream = appleEncode(sample, COMPRESSION_LZFSE)
+            let stream = appleEncode(sample, .lzfse)
             #expect(lzfseDecode(stream, capacity: sample.count - 1, decoder: &decoder) == .failure(.insufficientCapacity))
             #expect(lzfseDecode(stream, capacity: sample.count + 1, decoder: &decoder) == .success(sample))
             // A block whose decoded size disagrees with its data (a stored block's then runs into the end marker).
@@ -213,10 +214,10 @@ enum LZVNOp {
         }
     }
 
-    @Test func truncationThrows() {
+    @Test(.appleReference("Compression")) func truncationThrows() {
         var decoder = LZFSEDecoder()
         for sample in [LZSamples.text(6000, seed: 1), LZSamples.text(800, seed: 2), LZSamples.random(60, seed: 3)] {
-            let stream = appleEncode(sample, COMPRESSION_LZFSE)
+            let stream = appleEncode(sample, .lzfse)
             for length in 0..<stream.count {
                 #expect(throws: BytesError.self) {
                     _ = try lzfseDecode(Array(stream.prefix(length)), capacity: sample.count, decoder: &decoder).get()
@@ -227,12 +228,12 @@ enum LZVNOp {
 
     /// Random corruption of every block type: decoding may succeed or throw, but stays within the buffers
     /// (checked by the address sanitizer, with exact allocations).
-    @Test func corruptionNeverCrashes() {
+    @Test(.appleReference("Compression")) func corruptionNeverCrashes() {
         var decoder = LZFSEDecoder()
         var generator = SplitMix64(seed: 7)
         let samples = [LZSamples.text(30_000, seed: 1), LZSamples.text(2000, seed: 2), LZSamples.mixed(50_000, seed: 3)]
         for sample in samples {
-            let stream = appleEncode(sample, COMPRESSION_LZFSE)
+            let stream = appleEncode(sample, .lzfse)
             let v1 = lzfseBlocks(stream).flatMap { $0.magic == "bvx2" ? lzfseBlockAsV1($0.bytes) : Array($0.bytes) }
             for encoded in [stream, v1] {
                 for _ in 0..<300 {
@@ -245,7 +246,7 @@ enum LZVNOp {
             }
         }
         // The decoder still works.
-        #expect(lzfseDecode(appleEncode(samples[0], COMPRESSION_LZFSE), capacity: samples[0].count, decoder: &decoder) == .success(samples[0]))
+        #expect(lzfseDecode(appleEncode(samples[0], .lzfse), capacity: samples[0].count, decoder: &decoder) == .success(samples[0]))
     }
 }
 
@@ -259,10 +260,10 @@ enum LZVNOp {
     }
 
     /// The `bvxn` blocks Compression writes for small inputs, decoded as raw LZVN.
-    @Test func appleBlocks() {
+    @Test(.appleReference("Compression")) func appleBlocks() {
         var count = 0
         for (name, sample) in LZSamples.all where !sample.isEmpty {
-            for block in lzfseBlocks(appleEncode(sample, COMPRESSION_LZFSE)) where block.magic == "bvxn" {
+            for block in lzfseBlocks(appleEncode(sample, .lzfse)) where block.magic == "bvxn" {
                 count += 1
                 #expect(lzvnDecode(Array(block.bytes.dropFirst(12)), capacity: sample.count) == .success(sample), "\(name)")
             }

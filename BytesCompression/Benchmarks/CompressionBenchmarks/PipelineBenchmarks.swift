@@ -4,11 +4,13 @@ import BytesAsync
 import BytesCompression
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
-// Encryption against CryptoKit, and pipelines: compression and encryption composed, as a server sending
-// HTTP-compressed bodies over TLS does, and back.
+// Encryption against CryptoKit (where Apple's frameworks are: elsewhere only Bytes' rows), and pipelines: compression
+// and encryption composed, as a server sending HTTP-compressed bodies over TLS does, and back.
 
 /// Keys, nonces, and a message of one size, for each AEAD; and the message sealed by each, to open.
 struct SealFixture {
@@ -19,16 +21,20 @@ struct SealFixture {
     let aead: ChaCha20Poly1305
     let gcm: AESGCM
     let gcm256: AESGCM
+    #if canImport(CryptoKit)
     let chachaKey: SymmetricKey
     let gcmKey: SymmetricKey
     let gcm256Key: SymmetricKey
     let chachaNonce: ChaChaPoly.Nonce
     let gcmNonce: CryptoKit.AES.GCM.Nonce
+    #endif
     /// The message sealed by Bytes (ciphertext, then tag) and by CryptoKit, with `nonce` and `aad`.
     let chachaSealed: (ciphertext: [UInt8], tag: [UInt8])
     let gcmSealed: (ciphertext: [UInt8], tag: [UInt8])
+    #if canImport(CryptoKit)
     let chachaBox: ChaChaPoly.SealedBox
     let gcmBox: CryptoKit.AES.GCM.SealedBox
+    #endif
 
     init(size: Int) {
         let key = [UInt8](repeating: 0x42, count: 32)
@@ -38,6 +44,7 @@ struct SealFixture {
         let gcmKeyBytes = Array(key.prefix(16))
         gcm = AESGCM(key: gcmKeyBytes.span.bytes)
         gcm256 = AESGCM(key: key.span.bytes)
+        #if canImport(CryptoKit)
         chachaKey = SymmetricKey(data: key)
         gcmKey = SymmetricKey(data: key.prefix(16))
         gcm256Key = SymmetricKey(data: key)
@@ -45,6 +52,7 @@ struct SealFixture {
         gcmNonce = try! CryptoKit.AES.GCM.Nonce(data: nonce)
         chachaBox = try! ChaChaPoly.seal(data, using: chachaKey, nonce: chachaNonce, authenticating: aad)
         gcmBox = try! CryptoKit.AES.GCM.seal(data, using: gcmKey, nonce: gcmNonce, authenticating: aad)
+        #endif
         let (plaintext, aead, gcm, nonce, aad) = (message, aead, gcm, nonce, aad)
         let seal = { (body: (inout MutableRawSpan) -> InlineArray<16, UInt8>) -> (ciphertext: [UInt8], tag: [UInt8]) in
             var ciphertext = plaintext
@@ -55,9 +63,11 @@ struct SealFixture {
         }
         chachaSealed = seal { aead.seal(&$0, nonce: nonce.span.bytes, authenticating: aad.span.bytes) }
         gcmSealed = seal { gcm.seal(&$0, nonce: nonce.span.bytes, authenticating: aad.span.bytes) }
+        #if canImport(CryptoKit)
         // Bytes seals as CryptoKit does.
         precondition(chachaSealed.ciphertext + chachaSealed.tag == Array(chachaBox.ciphertext + chachaBox.tag))
         precondition(gcmSealed.ciphertext + gcmSealed.tag == Array(gcmBox.ciphertext + gcmBox.tag))
+        #endif
     }
 }
 
@@ -83,7 +93,9 @@ func registerCryptoBenchmarks() {
         var message: [UInt8] = []
         // 1 MB per iteration, in messages of `size`: per-call costs show for short messages.
         let repeats = max(1, (1 << 20) / size)
+        #if canImport(CryptoKit)
         let references = size != 1_500 // The odd size: Bytes' tail handling, no comparison.
+        #endif
         Benchmark("ChaCha20-Poly1305 seal \(label) (x\(repeats)): Bytes") { benchmark in
             let f = fixture.value
             let aead = f.aead, nonce = f.nonce, aad = f.aad
@@ -95,6 +107,7 @@ func registerCryptoBenchmarks() {
                 }
             }
         } setup: { message = fixture.value.message }
+        #if canImport(CryptoKit)
         if references {
             Benchmark("ChaCha20-Poly1305 seal \(label) (x\(repeats)): CryptoKit") { benchmark in
                 let f = fixture.value
@@ -106,6 +119,7 @@ func registerCryptoBenchmarks() {
                 }
             } setup: { _ = fixture.value }
         }
+        #endif
         Benchmark("AES-128-GCM seal \(label) (x\(repeats)): Bytes") { benchmark in
             let f = fixture.value
             let gcm = f.gcm, nonce = f.nonce, aad = f.aad
@@ -117,6 +131,7 @@ func registerCryptoBenchmarks() {
                 }
             }
         } setup: { message = fixture.value.message }
+        #if canImport(CryptoKit)
         if references {
             Benchmark("AES-128-GCM seal \(label) (x\(repeats)): CryptoKit") { benchmark in
                 let f = fixture.value
@@ -128,6 +143,7 @@ func registerCryptoBenchmarks() {
                 }
             } setup: { _ = fixture.value }
         }
+        #endif
 
         // AES-256 (14 rounds against 10), at one size.
         if size == 16_384 {
@@ -142,6 +158,7 @@ func registerCryptoBenchmarks() {
                     }
                 }
             } setup: { message = fixture.value.message }
+            #if canImport(CryptoKit)
             Benchmark("AES-256-GCM seal \(label) (x\(repeats)): CryptoKit") { benchmark in
                 let f = fixture.value
                 let data = f.data, key = f.gcm256Key, gcmNonce = f.gcmNonce, aad = f.aad
@@ -151,6 +168,7 @@ func registerCryptoBenchmarks() {
                     }
                 }
             } setup: { _ = fixture.value }
+            #endif
         }
 
         // Opening: the tag checked over the ciphertext, then decrypted. Bytes opens in place, so each message is copied
@@ -173,6 +191,7 @@ func registerCryptoBenchmarks() {
                 try f.aead.open(&raw, nonce: f.nonce.span.bytes, authenticating: f.aad.span.bytes, tag: tag)
             } && message == f.message)
         }
+        #if canImport(CryptoKit)
         Benchmark("ChaCha20-Poly1305 open \(label) (x\(repeats)): CryptoKit") { benchmark in
             let f = fixture.value
             let box = f.chachaBox, key = f.chachaKey, aad = f.aad
@@ -182,6 +201,7 @@ func registerCryptoBenchmarks() {
                 }
             }
         } setup: { _ = fixture.value }
+        #endif
         Benchmark("AES-128-GCM open \(label) (x\(repeats)): Bytes") { benchmark in
             let f = fixture.value
             let gcm = f.gcm, nonce = f.nonce, aad = f.aad, sealed = f.gcmSealed
@@ -199,6 +219,7 @@ func registerCryptoBenchmarks() {
                 try f.gcm.open(&raw, nonce: f.nonce.span.bytes, authenticating: f.aad.span.bytes, tag: tag)
             } && message == f.message)
         }
+        #if canImport(CryptoKit)
         Benchmark("AES-128-GCM open \(label) (x\(repeats)): CryptoKit") { benchmark in
             let f = fixture.value
             let box = f.gcmBox, key = f.gcmKey, aad = f.aad
@@ -208,6 +229,7 @@ func registerCryptoBenchmarks() {
                 }
             }
         } setup: { _ = fixture.value }
+        #endif
     }
 
     // TLS records from 4 MB handed to the sealer at once (as a socket writer with a large buffer does): one lane,

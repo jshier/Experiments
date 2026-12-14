@@ -1,7 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Testing
 
 // SHA-384 and SHA-512, whose block function uses ARM's SHA-512 instructions where the build has them: FIPS 180-4's
@@ -52,8 +52,8 @@ import Testing
         let bytes = rng.bytes(300)
         for length in 0...300 {
             let message = Array(bytes.prefix(length))
-            #expect(digest(BytesCrypto.SHA512.self, message) == Array(CryptoKit.SHA512.hash(data: message)), "SHA-512, \(length) bytes")
-            #expect(digest(BytesCrypto.SHA384.self, message) == Array(CryptoKit.SHA384.hash(data: message)), "SHA-384, \(length) bytes")
+            #expect(digest(BytesCrypto.SHA512.self, message) == Array(Crypto.SHA512.hash(data: message)), "SHA-512, \(length) bytes")
+            #expect(digest(BytesCrypto.SHA384.self, message) == Array(Crypto.SHA384.hash(data: message)), "SHA-384, \(length) bytes")
         }
     }
 
@@ -67,14 +67,14 @@ import Testing
         var hash = BytesCrypto.SHA384()
         hash.update(message.span.bytes)
         let finalized = hash.finalize()
-        #expect((0..<48).map { finalized[$0] } == Array(CryptoKit.SHA384.hash(data: message)))
+        #expect((0..<48).map { finalized[$0] } == Array(Crypto.SHA384.hash(data: message)))
     }
 
     @Test func matchesCryptoKitOnALargeMessageInPieces() {
         var rng = SplitMix64(seed: 513)
         let bytes = rng.bytes((1 << 20) + 77)
-        let sha512 = Array(CryptoKit.SHA512.hash(data: bytes))
-        let sha384 = Array(CryptoKit.SHA384.hash(data: bytes))
+        let sha512 = Array(Crypto.SHA512.hash(data: bytes))
+        let sha384 = Array(Crypto.SHA384.hash(data: bytes))
         for splits in [[], [1], [127, 128 * 1000 + 3], [bytes.count / 2], [bytes.count - 1]] {
             #expect(hashed(BytesCrypto.SHA512.self, bytes, splits: splits) == sha512, "SHA-512, split at \(splits)")
             #expect(hashed(BytesCrypto.SHA384.self, bytes, splits: splits) == sha384, "SHA-384, split at \(splits)")
@@ -106,6 +106,6 @@ import Testing
         let message = rng.bytes(1000)
         var mac = BytesCrypto.HMAC<BytesCrypto.SHA512>(key: key.span.bytes)
         mac.update(message.span.bytes)
-        #expect(mac.finalize() == Array(CryptoKit.HMAC<CryptoKit.SHA512>.authenticationCode(for: message, using: SymmetricKey(data: key))))
+        #expect(mac.finalize() == Array(Crypto.HMAC<Crypto.SHA512>.authenticationCode(for: message, using: SymmetricKey(data: key))))
     }
 }

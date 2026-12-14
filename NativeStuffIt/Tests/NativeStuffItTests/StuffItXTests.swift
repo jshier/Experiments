@@ -4,7 +4,6 @@ import Disk
 import DiskTesting
 import Foundation
 import NativeStuffIt
-import System
 import Testing
 
 /// Writes StuffIt X archives as `XADStuffItXParser` reads them: elements of P2 integers, bits least significant first.

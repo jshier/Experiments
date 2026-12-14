@@ -4,7 +4,6 @@ import Disk
 import Foundation
 import NativeMacEncodings
 import NativeMacEncodingsTestSupport
-import System
 import Testing
 
 /// Detection by a file's first bytes (then its extension): strict enough that other files aren't taken for these, as

@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Removes a directory tree through descriptors, never following a link: each directory opened with `O_NOFOLLOW`
 /// relative to its parent, its entries unlinked relative to it. Read-only directories and locking flags (what
@@ -46,7 +50,7 @@ package enum TreeRemoval {
 
     /// Removes `name` in `parent` if it's still the directory `device`/`inode` (emptied by the caller), clearing its
     /// flags if they stop that.
-    private static func removeEmptied(_ parent: Int32, _ name: UnsafePointer<CChar>, device: Int32, inode: UInt64) -> Bool {
+    private static func removeEmptied(_ parent: Int32, _ name: UnsafePointer<CChar>, device: dev_t, inode: ino_t) -> Bool {
         // The caller's contract: `name` NUL-terminated, valid for the call.
         var now = stat()
         // Unsafe (the calls below): `name` to `fstatat`, `unlinkat`, and `clearFlags`. Safe: as above; `now` is a local.
@@ -85,7 +89,7 @@ package enum TreeRemoval {
         let directory = unsafe Sys.openat(parent, name, flags)
         if directory >= 0 || errno != EACCES { return directory }
         // Unreadable: made the owner's, then opened again.
-        _ = unsafe fchmodat(parent, name, 0o700, AT_SYMLINK_NOFOLLOW)
+        _ = unsafe Sys.fchmodat(parent, name, 0o700, AT_SYMLINK_NOFOLLOW)
         Sys.countOther()
         return unsafe Sys.openat(parent, name, flags)
     }
@@ -112,17 +116,17 @@ package enum TreeRemoval {
     private struct Level {
         /// Its descriptor (the stream's, once it has one), or -1 while it's closed.
         var descriptor: Int32
-        var stream: UnsafeMutablePointer<DIR>?
+        var stream: DirectoryStream?
         /// Its name in its parent: bytes of `names` (empty for the top).
         var nameStart: Int
         var nameCount: Int
-        var device: Int32
-        var inode: UInt64
+        var device: dev_t
+        var inode: ino_t
         /// This listing's entries read so far, and of those removed: a level opened again skips the ones it kept.
         var consumed = 0
         var removed = 0
 
-        init(descriptor: Int32, nameStart: Int, nameCount: Int, device: Int32, inode: UInt64) {
+        init(descriptor: Int32, nameStart: Int, nameCount: Int, device: dev_t, inode: ino_t) {
             self.descriptor = descriptor
             // Unsafe: stores a `nil` pointer. Safe: nothing to point at until `listing` makes the stream.
             unsafe stream = nil

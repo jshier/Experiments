@@ -2,7 +2,6 @@ import Bytes
 import BytesAsync
 public import Disk
 import Synchronization
-import System
 
 /// How a Mac-encoded file is extracted.
 public struct MacEncodingOptions: Sendable {

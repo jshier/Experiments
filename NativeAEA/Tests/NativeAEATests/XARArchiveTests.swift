@@ -8,7 +8,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// XAR archives: what `xar` and bsdtar write, extracted as they extract them; damaged archives and forged TOCs.
@@ -122,7 +121,7 @@ import Testing
         #expect(extracted == expected, "\(writer): \(Self.difference(extracted, expected))")
         // `xar` archives `nodump` (bsdtar writes `<flags/>`, and neither archives `hidden`: flags are compared with the
         // tool's own extraction, above).
-        if writer.rawValue.hasPrefix("xar") { #expect(extracted["odd/nodump"]?.flags == UInt32(UF_NODUMP)) }
+        if writer.rawValue.hasPrefix("xar") { #expect(extracted["odd/nodump"]?.flags == FileFlags.noDump.rawValue) }
         // And the source's contents, links, and attributes (its times aren't the archive's to second precision;
         // `--link-same` makes identical files links).
         let sourceParts: TreeParts = writer == .xarLinkSame ? [.contents, .attributes] : [.contents, .attributes, .hardLinks]

@@ -1,6 +1,5 @@
 import Bytes
 public import Disk
-import System
 
 /// Reading the file inside: an archive wrapped for the classic Mac's transfers (`.sit.hqx`, `.sit.bin`, an AppleSingle
 /// `.sit`), read as the archive, as StuffIt Expander reads it.

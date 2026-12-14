@@ -3,7 +3,6 @@ internal import Disk
 internal import Dispatch
 internal import Foundation
 internal import Synchronization
-internal import System
 
 // A multi-volume archive's volumes, found from any of them (unrar 7.3.2's `pathfn.cpp` and `volume.cpp`):
 //

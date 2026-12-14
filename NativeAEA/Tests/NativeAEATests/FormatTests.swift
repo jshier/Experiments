@@ -1,14 +1,16 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
+import Disk
 import DiskTesting
 import Foundation
 import NativeAEA
+import Testing
 
 // Security only checks BytesCrypto's verdict on a chain.
+#if canImport(Security)
 import Security
-import System
-import Testing
+#endif
 
 /// The container: prologue, signature, MACs, checksums, segment compressions; checked against archives Apple's
 /// `aea` writes.
@@ -183,11 +185,13 @@ import Testing
         #expect(chain.count == 3)
         try CertificateChain.verify(chain, anchors: nil, at: Date())
 
-        // Security's evaluation of the same chain agrees.
+        // Security's evaluation of the same chain agrees, where there's Security.
+        #if canImport(Security)
         let certificates = chain.compactMap { SecCertificateCreateWithData(nil, Data($0) as CFData) }
         var trust: SecTrust?
         #expect(SecTrustCreateWithCertificates(certificates as CFArray, SecPolicyCreateBasicX509(), &trust) == errSecSuccess)
         #expect(try SecTrustEvaluateWithError(#require(trust), nil))
+        #endif
 
         // Damage: the intermediate's signature (its last bytes), the leaf's issuer name, and the root's key.
         for (index, offset) in [(1, chain[1].count - 5), (0, 60), (2, chain[2].count - 120)] {

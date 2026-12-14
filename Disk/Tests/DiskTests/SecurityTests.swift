@@ -1,10 +1,8 @@
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import System
 import Testing
 
 /// Each attack an archive (or what's already in the destination) can make: nothing is ever made or changed outside
@@ -244,7 +242,7 @@ import Testing
         for byPath in [false, true] {
             for prepared in [false, true] {
                 let original = directory.path("victim-\(byPath)-\(prepared).txt").path(percentEncoded: false)
-                FileManager.default.createFile(atPath: original, contents: Data("secret".utf8))
+                _ = FileManager.default.createFile(atPath: original, contents: Data("secret".utf8))
                 #expect(chmod(original, 0o600) == 0)
                 var options = DestinationOptions()
                 options.permissions = .exact
@@ -275,7 +273,7 @@ import Testing
                 } else {
                     #expect(report.failures.map(\.path) == ["f"], "by path: \(byPath)")
                 }
-                var info = Darwin.stat()
+                var info = Foundation.stat()
                 #expect(lstat(victim, &info) == 0 && info.st_mode & 0o7777 == 0o600, "by path: \(byPath), prepared: \(prepared)")
                 #expect(extendedAttribute("user.planted", of: victim) == nil, "by path: \(byPath), prepared: \(prepared)")
             }
@@ -286,13 +284,13 @@ import Testing
         let kept = directory.filePath("kept")
         let destination = try Destination(kept, options: options)
         defer { destination.close() }
-        FileManager.default.createFile(atPath: kept.string + "/f", contents: Data([9]))
+        _ = FileManager.default.createFile(atPath: kept.string + "/f", contents: Data([9]))
         #expect(chmod(kept.string + "/f", 0o600) == 0)
         try await Extraction.run(into: destination, source: ArraySource([[1, 2, 3]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
             let token = try await planFile(&planner, "f", index: 0, size: 3, metadata: EntryMetadata(mode: 0o644), attachments: true)
             try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
         }
-        var info = Darwin.stat()
+        var info = Foundation.stat()
         #expect(lstat(kept.string + "/f", &info) == 0 && info.st_mode & 0o7777 == 0o600)
         #expect(extendedAttribute("user.planted", of: kept.string + "/f") == nil)
     }
@@ -328,12 +326,12 @@ import Testing
             try withPath("a/b") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o711, times: times)) }
             _ = try await planFile(&planner, "a/b/f", index: 0, size: 3)
         }
-        var info = Darwin.stat()
-        #expect(stat(outside, &info) == 0 && info.st_mode & 0o7777 == 0o755 && info.st_mtimespec.tv_sec != 1_000_000_000)
-        #expect(stat(inner.path, &info) == 0 && info.st_mode & 0o7777 == 0o755 && info.st_mtimespec.tv_sec != 1_000_000_000)
+        var info = Foundation.stat()
+        #expect(stat(outside, &info) == 0 && info.st_mode & 0o7777 == 0o755 && info.modificationTimespec.tv_sec != 1_000_000_000)
+        #expect(stat(inner.path, &info) == 0 && info.st_mode & 0o7777 == 0o755 && info.modificationTimespec.tv_sec != 1_000_000_000)
         // By path, what's beneath the link fails; the real ones, moved aside, aren't reached through it either. With
         // descriptors, the directories made are reached through their own, wherever they moved.
-        let moved = lstat(out.string + "/moved/b", &info) == 0 ? info.st_mtimespec.tv_sec : -1
+        let moved = lstat(out.string + "/moved/b", &info) == 0 ? info.modificationTimespec.tv_sec : -1
         if resolution == .paths {
             #expect(report.failures.contains { $0.path == "a/b" }, "\(report.failures.map(\.path))")
             #expect(moved >= 0 && moved != 1_000_000_000)
@@ -374,8 +372,8 @@ import Testing
             try withPath("c") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o777, times: times)) }
             _ = try await planFile(&planner, "a/b/f", index: 0, size: 3)
         }
-        var info = Darwin.stat()
-        #expect(stat(victim, &info) == 0 && info.st_mode & 0o7777 == 0o600 && info.st_mtimespec.tv_sec != 1_000_000_000)
+        var info = Foundation.stat()
+        #expect(stat(victim, &info) == 0 && info.st_mode & 0o7777 == 0o600 && info.modificationTimespec.tv_sec != 1_000_000_000)
         if resolution == .paths {
             #expect(report.failures.contains { $0.path == "a/b" } && report.failures.contains { $0.path == "c" }, "\(report.failures.map(\.path))")
         }
@@ -406,7 +404,7 @@ import Testing
     @Test func concurrentExtractionsKeepTheUmask() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let mask = getumask()
+        let mask = Umask.current
         try await withThrowingTaskGroup { group in
             for index in 0..<8 {
                 group.addTask {
@@ -417,7 +415,7 @@ import Testing
             }
             try await group.waitForAll()
         }
-        #expect(getumask() == mask)
+        #expect(Umask.current == mask)
         #expect(try readItem(at: directory.path("out3/f7")).mode == 0o666 & ~UInt16(mask))
     }
 }

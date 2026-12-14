@@ -1,12 +1,9 @@
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import ObjectiveC
 import Synchronization
-import System
 import Testing
 
 /// `ExtractionProgress`' finished and stored bytes and codecs, on every path a file is finished by, against what's on

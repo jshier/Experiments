@@ -1,11 +1,11 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
 import DiskTesting
 import Foundation
 import NativeZip
 import Testing
-import zlib
 
 /// Encrypted entries decode from staged input: each fill decrypts as much as the staging buffer takes. A Zstandard entry
 /// of two frames whose first ends exactly where the first fill does was refused ("Size mismatch … expected 263132

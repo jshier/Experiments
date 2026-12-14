@@ -3,7 +3,9 @@ import Bytes
 import BytesCrypto
 import BytesTestSupport
 import Foundation
+#if canImport(Security)
 import Security
+#endif
 
 // scrypt at N = 2^14 through 2^20, r = 8, p = 1, in caller scratch memory and allocating (OpenSSL's times, from
 // Python's `hashlib.scrypt` in one process, are in Bytes' RESULTS-scrypt-x509.md: no C reference is linked here); and X.509
@@ -98,7 +100,7 @@ func registerScryptBenchmarks() {
 
 /// A system root certificate as PEM, from `security`.
 func systemRootCertificatePEM(named name: String) -> [UInt8] {
-    try! ExternalTool.output("/usr/bin/security", ["find-certificate", "-c", name, "-p", "/System/Library/Keychains/SystemRootCertificates.keychain"])
+    try! ExternalTool.output(ExternalTool.systemTool("security")!, ["find-certificate", "-c", name, "-p", "/System/Library/Keychains/SystemRootCertificates.keychain"])
 }
 
 /// A system root certificate's DER, from `security`.
@@ -107,6 +109,8 @@ func systemRootCertificate(named name: String) -> [UInt8] {
 }
 
 func registerX509Benchmarks() {
+    // The certificates are the system's roots, from its keychain through `security`: only on Apple's platforms.
+    guard hasAppleFrameworks, ExternalTool.systemTool("security") != nil else { return }
     // Apple Root CA - G3: ECDSA P-384, 583 bytes, 3 extensions. ACCVRAIZ1: RSA 4096, 2,007 bytes, 9 extensions (the most
     // of the system's roots).
     let samples = [("Apple Root CA - G3", "G3"), ("ACCVRAIZ1", "ACCVRAIZ1")]
@@ -123,7 +127,6 @@ func registerX509Benchmarks() {
             precondition(checked.tbsCertificate.byteCount > 0 && checked.publicKey.byteCount > 0)
             return der
         }
-        let data = Lazy { Data(certificate.value) }
         Benchmark("X.509 parse \(label) (x1000): Bytes", configuration: configuration) { benchmark in
             let der = certificate.value
             for _ in benchmark.scaledIterations {
@@ -162,12 +165,15 @@ func registerX509Benchmarks() {
                 blackHole(certificate.notAfter.year)
             }
         } setup: { _ = pem.value }
+        #if canImport(Security)
+        let data = Lazy { Data(certificate.value) }
         Benchmark("X.509 parse \(label) (x1000): Security", configuration: configuration) { benchmark in
             let data = data.value
             for _ in benchmark.scaledIterations {
                 blackHole(SecCertificateCreateWithData(nil, data as CFData))
             }
         } setup: { _ = data.value }
+        #endif
         Benchmark("Allocations:X509_parse_and_read_\(label)", configuration: allocationConfiguration) { benchmark in
             let der = certificate.value
             for _ in benchmark.scaledIterations {

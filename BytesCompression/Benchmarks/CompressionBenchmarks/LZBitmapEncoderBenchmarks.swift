@@ -1,8 +1,8 @@
 import Benchmark
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
-import Compression
 import Foundation
 
 // LZBITMAP encoding: Bytes' `LZBitmapEncoder` against Apple's Compression (`COMPRESSION_LZBITMAP`, whose bytes it
@@ -16,17 +16,14 @@ import Foundation
 /// Apple's Compression, one call, with a scratch buffer allocated once.
 final class AppleLZBitmapEncoder {
     private let scratch = UnsafeMutableRawPointer.allocate(
-        byteCount: max(compression_encode_scratch_buffer_size(COMPRESSION_LZBITMAP), 1), alignment: 64
+        byteCount: BytesReferenceCodecs.AppleCompression.scratchByteCount(.lzbitmap, encoding: true), alignment: 64
     )
 
     deinit { scratch.deallocate() }
 
     func encode(_ input: ArraySlice<UInt8>, into output: UnsafeMutableRawBufferPointer) -> Int {
-        input.withUnsafeBufferPointer { input in
-            compression_encode_buffer(
-                output.baseAddress!.assumingMemoryBound(to: UInt8.self), output.count, input.baseAddress!, input.count, scratch,
-                COMPRESSION_LZBITMAP
-            )
+        input.withUnsafeBytes { input in
+            BytesReferenceCodecs.AppleCompression.encode(input, into: output, .lzbitmap, scratch: scratch)
         }
     }
 }
@@ -76,8 +73,10 @@ final class LZBitmapEncodeFixture {
         output = [UInt8](repeating: 0, count: outputCount)
     }
 
-    /// Whether Bytes' stream for each piece is Compression's, byte for byte.
+    /// Whether Bytes' stream for each piece is Compression's, byte for byte (`true` where Compression isn't: nothing to
+    /// compare with).
     func matchesCompression() -> Bool {
+        guard BytesReferenceCodecs.AppleCompression.isAvailable else { return true }
         let apple = AppleLZBitmapEncoder()
         var ours = output
         var theirs = output
@@ -114,10 +113,12 @@ func registerLZBitmapEncodeBenchmarks() {
             lzbitmapEncodeAll(&f.encoder, f.pieces, capacities: f.capacities, into: &f.output)
         }
         // Compression's streams are Bytes' (checked in the Bytes row's setup): the same total.
-        register("LZBITMAP encode \(label): Compression", configuration: configuration, fixture, check: { f, total in
-            total == lzbitmapEncodeAll(&f.encoder, f.pieces, capacities: f.capacities, into: &f.output)
-        }) { f in
-            appleLZBitmapEncodeAll(apple.value, f.pieces, capacities: f.capacities, into: &f.output)
+        if BytesReferenceCodecs.AppleCompression.isAvailable {
+            register("LZBITMAP encode \(label): Compression", configuration: configuration, fixture, check: { f, total in
+                total == lzbitmapEncodeAll(&f.encoder, f.pieces, capacities: f.capacities, into: &f.output)
+            }) { f in
+                appleLZBitmapEncodeAll(apple.value, f.pieces, capacities: f.capacities, into: &f.output)
+            }
         }
     }
 }

@@ -2,7 +2,6 @@ import Bytes
 import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
-import zlib
 
 // Shared helpers: reference streams from zlib (BytesReferenceCodecs), sample data, and drivers that run the codecs
 // one-shot and in pieces.

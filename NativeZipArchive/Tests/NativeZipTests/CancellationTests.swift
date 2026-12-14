@@ -1,8 +1,8 @@
 import BytesTestSupport
+import Disk
 import DiskTesting
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// Cancellation reaches the worker pools: extraction throws ``ZipError/cancelled`` (never a damaged entry's error), and

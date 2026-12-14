@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Synchronization
 
 // Descriptors with explicit lifetimes. A descriptor is closed where the code decides its use ends (an extraction's last
@@ -49,8 +53,9 @@ public enum DescriptorAudit {
         scope?.dropped.add(1, ordering: .relaxed)
         #if DEBUG
         let message = "Disk: \(kind) descriptor \(descriptor) was never closed (closed at deinit)\n"
-        // Unsafe: `fputs` with a C string. Safe: `withCString`'s, valid for the call.
-        _ = message.withCString { unsafe fputs($0, stderr) }
+        // Unsafe: `write` with the message's bytes. Safe: `withCString`'s, `strlen` of them, valid for the call. (Not
+        // `fputs` to `stderr`: Glibc's `stderr` is a mutable global, which strict concurrency refuses.)
+        _ = message.withCString { unsafe write(2, $0, strlen($0)) }
         #endif
     }
 }

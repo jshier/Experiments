@@ -1,12 +1,10 @@
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
-import System
 import Testing
 
 /// File copies by path (`Planner.fileCopy`, RAR's): a file of its own with the source's data and its own metadata,

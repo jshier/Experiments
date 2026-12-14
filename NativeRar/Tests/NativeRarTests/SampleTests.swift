@@ -1,7 +1,7 @@
 import BytesTestSupport
+import Disk
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// Every RAR5 sample: opened, listed, verified, and compared with unrar's verdict on it (`unrar t -p-`) and its

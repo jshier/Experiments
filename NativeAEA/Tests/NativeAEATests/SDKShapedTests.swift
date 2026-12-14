@@ -5,7 +5,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// The sdk-shaped set (`Tools/test-data fetch sdk-shaped`, made by NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh):
@@ -71,7 +70,7 @@ enum SDKShaped {
     }
 }
 
-@Suite(.bulk, .diskLifetimes, .enabled(if: SDKShaped.available, "run `Tools/test-data fetch sdk-shaped` for the SDK-shaped set"))
+@Suite(.bulk, .diskLifetimes, .needs(.fileFlags, .extendedAttributes), .enabled(if: SDKShaped.available, "run `Tools/test-data fetch sdk-shaped` for the SDK-shaped set"))
 struct SDKShapedBulkTests {
     /// Each archive, compared item by item with its reference extractor's manifest: exactly the listed differences.
     @Test(arguments: SDKShaped.archives)

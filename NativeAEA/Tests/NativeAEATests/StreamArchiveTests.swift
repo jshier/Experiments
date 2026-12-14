@@ -1,12 +1,10 @@
 import Bytes
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// tar and cpio archives, plain and compressed, made by the system's own archivers (`/usr/bin/tar`, bsdtar 3.7;
@@ -72,9 +70,9 @@ import Testing
         #expect(link(tree.appending(path: "hello.txt").path, tree.appending(path: "hard.txt").path) == 0)
         if fifo { #expect(mkfifo(tree.appending(path: "fifo").path, 0o644) == 0) }
         try Data("noted\n".utf8).write(to: tree.appending(path: "attr.txt"))
-        let note = Array("a note".utf8)
-        // Unsafe: `setxattr` reads through a pointer. Safe: the array's own storage, with its own count.
-        #expect(unsafe setxattr(tree.appending(path: "attr.txt").path, "com.example.note", note, note.count, 0, 0) == 0)
+        #expect(throws: Never.self) {
+            try ExtendedAttributes.set("com.example.note", to: Array("a note".utf8), onItemAt: tree.appending(path: "attr.txt").path)
+        }
         // Every path, parents first, for cpio's stdin.
         return ["Tree", "Tree/hello.txt", "Tree/empty.txt", "Tree/big.bin", "Tree/café.txt", "Tree/link", "Tree/hard.txt", "Tree/attr.txt"]
             + (fifo ? ["Tree/fifo"] : [])

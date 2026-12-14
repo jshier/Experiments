@@ -1,7 +1,11 @@
 import Bytes
 import BytesAsync
-import Darwin
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A scheduled file's destination, given to its source (``ContentSource/write(_:to:)``): write the file's bytes in
 /// order, in one call or several.

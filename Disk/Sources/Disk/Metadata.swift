@@ -1,11 +1,16 @@
 // `ExtendedAttributeBlob`'s reading API throws `BytesError`.
 public import Bytes
 import BytesMacros
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // User and group lookups for ACL qualifiers: an explicit submodule.
+#if canImport(Darwin)
 import Darwin.membership
-public import System
+#endif
 
 /// A point in time as the file system stores it: seconds since 1970 and nanoseconds.
 public struct Timestamp: Sendable, Hashable {
@@ -96,6 +101,7 @@ public struct EntryMetadata: Sendable, Hashable {
 
 // MARK: - Applying metadata in one call
 
+#if canImport(Darwin)
 /// The attributes `fsetattrlist` sets in one call: creation, modification, and access times, owner, group, mode, and
 /// flags, packed in their bits' order (`ATTR_CMN_CRTIME` … `ATTR_CMN_FLAGS`).
 ///
@@ -213,6 +219,71 @@ struct AttributeList {
         }
     }
 }
+#else
+/// Linux's: what Darwin's `fsetattrlist` sets in one call, set by `Sys.setAttributes` in three on one inode (owner,
+/// mode, times). Linux has no creation time (dropped) and none of Darwin's flags: any flags but `UF_COMPRESSED` (which
+/// Linux never sets: no volume compresses) fail `ENOTSUP` before any call, so ``Destination``'s retry drops them and
+/// counts `withoutFlags`.
+struct AttributeList {
+    var modification: timespec?
+    var access: timespec?
+    var owner: Owner?
+    var mode: mode_t?
+    private(set) var flags: UInt32?
+
+    init() {}
+
+    var isEmpty: Bool { modification == nil && access == nil && owner == nil && mode == nil && flags == nil }
+
+    private static func timespec(_ time: Timestamp) -> Glibc.timespec {
+        Glibc.timespec(tv_sec: Int(time.seconds), tv_nsec: Int(time.nanoseconds))
+    }
+
+    /// The attributes for `times`, `owner`, `mode` and `flags` (each `nil` to leave alone; a creation time dropped).
+    init(times: EntryTimes, owner: Owner?, mode: mode_t?, flags: UInt32?) {
+        modification = times.modification.map(Self.timespec)
+        access = times.access.map(Self.timespec)
+        self.owner = owner
+        self.mode = mode
+        let flags = flags.map { $0 & ~UInt32(UF_COMPRESSED) }
+        self.flags = flags == 0 ? nil : flags
+    }
+
+    /// Replaces the flags it sets (there must be some), or drops them for `nil`.
+    mutating func replaceFlags(with flags: UInt32?) {
+        precondition(self.flags != nil, "no flags to replace")
+        let flags = flags.map { $0 & ~UInt32(UF_COMPRESSED) }
+        self.flags = flags == 0 ? nil : flags
+    }
+
+    /// Sets them on an open file or directory.
+    mutating func apply(_ descriptor: Int32) -> Int32 {
+        if isEmpty { return 0 }
+        if flags != nil {
+            errno = ENOTSUP
+            return -1
+        }
+        return unsafe Sys.setAttributes(
+            descriptor, nil, beneath: false, owner: owner.map { ($0.user, $0.group) }, mode: mode, modification: modification, access: access
+        )
+    }
+
+    /// Sets them on `name` in `directory` (a path resolved without following links, beneath `directory` if `options`
+    /// has `FSOPT_RESOLVE_BENEATH`), on a symbolic link itself (its mode left: Linux links have none).
+    mutating func apply(_ directory: Int32, _ name: UnsafePointer<CChar>, options: UInt32 = 0) -> Int32 {
+        if isEmpty { return 0 }
+        if flags != nil {
+            errno = ENOTSUP
+            return -1
+        }
+        // Unsafe: `name` to `setAttributes`. Safe: the caller's NUL-terminated string, valid for the call.
+        return unsafe Sys.setAttributes(
+            directory, name, beneath: options & UInt32(FSOPT_RESOLVE_BENEATH) != 0,
+            owner: owner.map { ($0.user, $0.group) }, mode: mode, modification: modification, access: access
+        )
+    }
+}
+#endif
 
 // MARK: - Extended attributes and ACLs
 
@@ -339,6 +410,9 @@ public struct AccessControlListBlob: Sendable {
 
     /// Parses `text` (`acl_from_text`); `nil` if it isn't an ACL's text, or has no entries.
     public init?(text: RawSpan) {
+        #if !canImport(Darwin)
+        return nil // Linux: no extended ACLs to parse into (Darwin's `acl_from_text`).
+        #else
         // Unsafe: `CString.with` hands the body a pointer. Safe: its NUL-terminated copy of the text's bytes, valid
         // inside the body, which keeps nothing.
         let parsed: [UInt8]? = unsafe CString.with(text) { string -> [UInt8]? in
@@ -387,6 +461,7 @@ public struct AccessControlListBlob: Sendable {
         }
         guard let parsed, !parsed.isEmpty else { return nil }
         bytes = parsed
+        #endif
     }
 }
 
@@ -440,6 +515,12 @@ enum EntryAttributes {
         _ descriptor: Int32, _ blob: RawSpan, path: PathRef, skippingQuarantine: Bool, skippingResourceFork: Bool = false, destination: Destination
     ) throws(DiskError) -> Bool {
         var skippedFork = false
+        #if !canImport(Darwin)
+        // Linux holds none of Darwin's attributes (`Sys.fsetxattr` refuses with `ENOTSUP`): the item is kept without
+        // them, counted once.
+        var refused = false
+        defer { if refused { destination.countShortfall(.withoutExtendedAttributes) } }
+        #endif
         var reader = AlignedBytesReader(blob)
         // What stopped the walk when it wasn't an entry's size: a name with no NUL, or `fsetxattr`'s error.
         var failure: DiskError?
@@ -479,6 +560,12 @@ enum EntryAttributes {
                         destination.resourceForkRefused()
                         return 0
                     }
+                    #if !canImport(Darwin)
+                    if Destination.isUnsupported(code) {
+                        refused = true
+                        return 0
+                    }
+                    #endif
                     return code
                 }
                 guard result != 0 else { return }
@@ -493,6 +580,7 @@ enum EntryAttributes {
         return skippedFork
     }
 
+    #if canImport(Darwin)
     /// Sets an open file's ACL from an Apple Archive `ACL` blob: entries of a 32-bit size (22 + the qualifier's), type
     /// (`A` allow, `D` deny), 64-bit flags and permissions (`acl_flag_t` and `acl_perm_t` bits), the qualifier's type
     /// (`U` user name, `G` group name, `I` UUID, `S` SID), and the qualifier. The `acl_*` functions allocate: only
@@ -613,6 +701,7 @@ enum EntryAttributes {
         // keeps it so), still live: the `defer` frees it only after this.
         if unsafe Sys.aclSet(descriptor, acl!) != 0 { throw .system("acl_set_fd", path: path, code: errno) }
     }
+    #endif
 }
 
 // MARK: - Quarantine
@@ -629,16 +718,11 @@ public struct Quarantine: Sendable, Hashable {
     }
 
     /// The quarantine attribute of the file at `path` (the archive), or `nil` if it has none.
+    /// (At most 1,024 bytes, as the system writes them; none on Linux, which has no quarantine: ``ExtendedAttributes``.)
     public init?(copyingFrom path: FilePath) {
-        var value = [UInt8](repeating: 0, count: 1024)
-        // Unsafe (the next two lines): the path's C string and the array's buffer to `getxattr`, which writes the value
-        // there. Safe: `withPlatformString`'s NUL-terminated string and the array's 1,024 bytes (its `count` is the
-        // size passed), each valid inside its closure, where the call is; the name is a string constant's C string.
-        let count = unsafe path.withPlatformString { path in
-            value.withUnsafeMutableBytes { unsafe getxattr(path, EntryAttributes.quarantine, $0.baseAddress, $0.count, 0, 0) }
-        }
-        guard count > 0 else { return nil }
-        value.removeLast(value.count - count)
+        guard let value = ExtendedAttributes.value(
+            EntryAttributes.quarantine, ofItemAt: path, followingSymbolicLink: true, maximumCount: 1024
+        ), !value.isEmpty else { return nil }
         self.value = value
     }
 

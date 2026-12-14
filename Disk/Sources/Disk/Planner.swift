@@ -1,7 +1,11 @@
 import Bytes
 import BytesAsync
-import Darwin
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The calling task's side of an extraction: describes the tree, entry by entry, in archive order.
 ///

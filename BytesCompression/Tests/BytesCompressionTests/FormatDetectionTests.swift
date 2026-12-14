@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompression
+import BytesTesting
 import BytesTestSupport
 import Foundation
 import Testing
@@ -162,8 +163,8 @@ import Testing
 
     /// Every field written and read back; the streams decode (Bytes' decoder, whole and cut at every header byte, and
     /// the system's gzip).
-    @Test(arguments: [GzipHeaderTests.full, GzipHeader(name: [0x80, 0xFF, 0x41]), GzipHeader(comment: []), GzipHeader(hasHeaderCRC: true),
-                      GzipHeader(extraField: [])])
+    @Test(.systemTools("gzip"), arguments: [GzipHeaderTests.full, GzipHeader(name: [0x80, 0xFF, 0x41]), GzipHeader(comment: []), GzipHeader(hasHeaderCRC: true),
+                                            GzipHeader(extraField: [])])
     func roundTrips(_ header: GzipHeader) throws {
         for (name, stream) in try Self.encodings(header) {
             let (parsed, size) = try GzipHeader.parse(stream.span.bytes)
@@ -172,7 +173,7 @@ import Testing
             for (way, result) in gunzipEveryWay(stream, cuts: Array(1..<size)) {
                 #expect(result == .success(Self.text), "\(name), \(way)")
             }
-            #expect(try ExternalTool.output("/usr/bin/gzip", ["-dc"], input: stream) == Self.text, "\(name): gzip")
+            #expect(try ExternalTool.output(#require(ExternalTool.systemTool("gzip")), ["-dc"], input: stream) == Self.text, "\(name): gzip")
         }
     }
 
@@ -189,13 +190,13 @@ import Testing
     }
 
     /// The system's `gzip` stores the file's name and time (`-N`, its default): both read back.
-    @Test func systemGzipsName() throws {
+    @Test(.systemTools("gzip")) func systemGzipsName() throws {
         let directory = try TemporaryDirectory()
         let file = directory.path("field notes.txt")
         try Data(Self.text).write(to: file)
         let time = Date(timeIntervalSince1970: 1_700_000_123)
         try FileManager.default.setAttributes([.modificationDate: time], ofItemAtPath: file.path)
-        let stream = try ExternalTool.output("/usr/bin/gzip", ["-N", "-c", file.path])
+        let stream = try ExternalTool.output(#require(ExternalTool.systemTool("gzip")), ["-N", "-c", file.path])
         let (header, size) = try GzipHeader.parse(stream.span.bytes)
         #expect(header.name == Array("field notes.txt".utf8))
         #expect(header.modificationTime == 1_700_000_123)

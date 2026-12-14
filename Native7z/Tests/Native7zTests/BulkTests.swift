@@ -6,7 +6,6 @@ import Disk
 import DiskTesting
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// The long sweeps: a file over 4 GiB, many files, every writer and decoder count, every cut of the small archives.

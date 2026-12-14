@@ -1,7 +1,6 @@
 import Disk
 import Foundation
 import NativeAEA
-import System
 
 /// What NativeAEA's archive readers share (`.aea`, `.aar`, `.xip`, tar and cpio): ``AppleReading``'s reader.
 protocol AppleArchiveFormat: Sendable {

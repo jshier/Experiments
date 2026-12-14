@@ -1,9 +1,9 @@
 import BytesTestSupport
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// The third-party conformance check: Xcode's own archives (the user's downloads in ~/Scratch, read only), extracted by

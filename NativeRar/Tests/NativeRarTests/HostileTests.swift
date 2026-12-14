@@ -1,10 +1,10 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTesting
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// Damaged archives: every cut, bytes flipped, hand-made headers. Each either fails cleanly, or verifies; what verifies

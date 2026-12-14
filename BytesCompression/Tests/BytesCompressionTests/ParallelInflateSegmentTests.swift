@@ -5,7 +5,6 @@ import BytesTesting
 import BytesTestSupport
 import Foundation
 import Testing
-import zlib
 
 @Suite struct ParallelInflateSegmentTests {
     /// More segments than lanes: a megabyte in 32 KB independent chunks on 2 and 3 lanes is cut into up to 4

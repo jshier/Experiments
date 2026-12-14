@@ -1,12 +1,18 @@
+#if canImport(Darwin)
 internal import Darwin
+#elseif canImport(Glibc)
+internal import Glibc
+#elseif canImport(Musl)
+internal import Musl
+#endif
 
 /// Three pages, the outer two inaccessible: a buffer placed flush against either guard page faults on any read or
 /// write outside its bytes. That catches over-reads too, which a guard band of bytes in an array, compared after
 /// the call, can't (review 2026-12-05).
 @safe
 public final class GuardedRegion {
-    /// The page size: the most a buffer can take.
-    public let page = Int(getpagesize())
+    /// The page size: the most a buffer can take. (Apple silicon's 16 KiB; Linux arm64's 4 KiB or 64 KiB.)
+    public let page = sysconf(Int32(_SC_PAGESIZE))
     let base: UnsafeMutableRawPointer
 
     /// Maps the three pages.

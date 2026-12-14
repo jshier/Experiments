@@ -4,7 +4,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeMacEncodings
-import System
 import Testing
 
 /// Every fixture (Fixtures/make-fixtures.sh) extracted and compared, file by file, with what the reference tools made
@@ -24,7 +23,7 @@ struct FixtureTests {
 
     /// An AppleDouble file as `copyfile` writes one (from `ditto -c -k --sequesterRsrc`): its extended attributes after
     /// the Finder info, read by Disk's AppleDouble reader, on an empty file named without the `._`.
-    @Test func copyfileAppleDouble() async throws {
+    @Test(.needs(.extendedAttributes)) func copyfileAppleDouble() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeMacEncodingsTests")
         defer { directory.remove() }
         let file = try MacEncodedFile(path: Fixtures.path("._note.txt"))
@@ -40,7 +39,7 @@ struct FixtureTests {
         #expect(item.attributes?["com.example.tag"] == Array("a value".utf8))
     }
 
-    @Test(arguments: fixtures)
+    @Test(.needs(.extendedAttributes, .creationTimes), arguments: fixtures)
     func matchesTheReferenceTools(fixture: String) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeMacEncodingsTests")
         defer { directory.remove() }
@@ -80,7 +79,7 @@ struct FixtureTests {
     }
 
     /// The fixtures no reference tool reads, against the data the others decode to.
-    @Test(arguments: ["sample-base64-cr.uu", "multi-junk-begin.uu", "applesingle2-spec.as", "applesingle1.as"])
+    @Test(.needs(.creationTimes), arguments: ["sample-base64-cr.uu", "multi-junk-begin.uu", "applesingle2-spec.as", "applesingle1.as"])
     func decodesWhatAReferenceRefuses(fixture: String) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeMacEncodingsTests")
         defer { directory.remove() }
@@ -135,11 +134,7 @@ struct FixtureTests {
         #expect(extracted.items["sample"].map { $0.mode & 0o777 } == 0o644 & ~Self.umask)
     }
 
-    static let umask: UInt16 = {
-        let mask = Darwin.umask(0o022)
-        _ = Darwin.umask(mask)
-        return UInt16(mask)
-    }()
+    static let umask = UInt16(Umask.current)
 
     /// The headers as `files` lists them.
     @Test func listsTheFiles() throws {

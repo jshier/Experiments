@@ -5,7 +5,6 @@ import Disk
 import DiskTesting
 import Foundation
 import Native7z
-import System
 import Testing
 
 /// Archives that are damaged or made to hurt: cut short, flipped, and headers built by hand with loops, counts, and

@@ -1,9 +1,7 @@
+import BytesReferenceCodecs
 import CBrotli
 import CLibDeflate
 import CLZMA
-import Compression
-import Darwin
-import zlib
 
 // The reference codecs, each holding its state across iterations as the Bytes codecs do, so benchmarks
 // measure coding, not setup. Inputs and outputs are preallocated arrays.
@@ -127,40 +125,23 @@ final class LibDeflate {
     }
 }
 
-/// Apple's Compression framework, buffer API with a preallocated scratch buffer. `COMPRESSION_ZLIB` is raw
-/// DEFLATE.
+/// Apple's Compression framework, buffer API with a preallocated scratch buffer (BytesReferenceCodecs' `Codec`).
+/// `.zlib` is raw DEFLATE. Only where Compression is (`BytesReferenceCodecs.AppleCompression.isAvailable`).
 final class AppleCompression {
-    private let algorithm: compression_algorithm
-    private let decodeScratch: UnsafeMutableRawPointer
-    private let encodeScratch: UnsafeMutableRawPointer
+    private let codec: BytesReferenceCodecs.AppleCompression.Codec
 
-    init(algorithm: compression_algorithm) {
-        self.algorithm = algorithm
-        decodeScratch = .allocate(byteCount: max(1, compression_decode_scratch_buffer_size(algorithm)), alignment: 16)
-        encodeScratch = .allocate(byteCount: max(1, compression_encode_scratch_buffer_size(algorithm)), alignment: 16)
-    }
-
-    deinit {
-        decodeScratch.deallocate()
-        encodeScratch.deallocate()
+    init(algorithm: BytesReferenceCodecs.AppleCompression.Algorithm) {
+        codec = BytesReferenceCodecs.AppleCompression.Codec(algorithm)
     }
 
     func decompress(_ input: [UInt8], into output: inout [UInt8]) -> Int {
-        let size = input.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer { output in
-                compression_decode_buffer(output.baseAddress!, output.count, input.baseAddress!, input.count, decodeScratch, algorithm)
-            }
-        }
+        let size = codec.decode(input, into: &output)
         precondition(size > 0)
         return size
     }
 
     func compress(_ input: [UInt8], into output: inout [UInt8]) -> Int {
-        let size = input.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer { output in
-                compression_encode_buffer(output.baseAddress!, output.count, input.baseAddress!, input.count, encodeScratch, algorithm)
-            }
-        }
+        let size = codec.encode(input, into: &output)
         precondition(size > 0)
         return size
     }
@@ -210,11 +191,11 @@ enum GoogleBrotli {
 
 enum ZlibChecksums {
     static func adler32(_ bytes: [UInt8], continuing value: UInt32 = 1) -> UInt32 {
-        bytes.withUnsafeBufferPointer { UInt32(zlib.adler32(uLong(value), $0.baseAddress, uInt($0.count))) }
+        bytes.withUnsafeBufferPointer { UInt32(CZlib.adler32(uLong(value), $0.baseAddress, uInt($0.count))) }
     }
 
     static func crc32(_ bytes: [UInt8], continuing value: UInt32 = 0) -> UInt32 {
-        bytes.withUnsafeBufferPointer { UInt32(zlib.crc32(uLong(value), $0.baseAddress, uInt($0.count))) }
+        bytes.withUnsafeBufferPointer { UInt32(CZlib.crc32(uLong(value), $0.baseAddress, uInt($0.count))) }
     }
 }
 
@@ -228,18 +209,14 @@ enum LibDeflateChecksums {
     }
 }
 
-/// libzstd's `ZSTD_XXH64(input, length, seed)` (its bundled xxHash, namespaced): exported, but declared in no public
-/// header, so declared here (bound by the linker, like the rest of libzstd).
-@_extern(c, "ZSTD_XXH64")
-func zstdXXH64(_ input: UnsafeRawPointer?, _ length: Int, _ seed: UInt64) -> UInt64
-
-/// liblzma's CRC-64 (`.xz`'s), and libzstd's XXH64.
+/// liblzma's CRC-64 (`.xz`'s), and the C library's XXH64 (`XXHash64Reference`: libzstd's on macOS, libxxhash's on
+/// Linux).
 enum ReferenceHashes {
     static func crc64(_ bytes: [UInt8], continuing value: UInt64 = 0) -> UInt64 {
         bytes.withUnsafeBufferPointer { lzma_crc64($0.baseAddress, $0.count, value) }
     }
 
     static func xxh64(_ bytes: [UInt8], seed: UInt64 = 0) -> UInt64 {
-        bytes.withUnsafeBytes { zstdXXH64($0.baseAddress, $0.count, seed) }
+        bytes.withUnsafeBytes { XXHash64Reference.hash($0.baseAddress, count: $0.count, seed: seed) }
     }
 }

@@ -1,9 +1,9 @@
 import BytesTestSupport
+import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// What the Unwrap app asks for to match Archive Utility (off by default, as `aa extract` and `xip --expand` behave), and
@@ -33,7 +33,7 @@ import Testing
         var info = stat()
         #expect(lstat(output.path, &info) == 0)
         #expect(info.st_mode & 0o7777 == (restores ? 0o750 : 0o700))
-        #expect((info.st_mtimespec.tv_sec == 1_600_000_000) == restores)
+        #expect((info.modificationTimespec.tv_sec == 1_600_000_000) == restores)
         #expect(try FileManager.default.contentsOfDirectory(atPath: output.path).sorted() == ["one", "two"])
     }
 

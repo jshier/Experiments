@@ -1,7 +1,6 @@
 public import BytesCompression
 import BytesCompressionAsync
 public import Disk
-public import System
 
 /// A tar or cpio archive, plain or inside a compressed stream (`.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`,
 /// `.tar.zst`, `.cpio`, `.cpgz`, …): walked by NativeAEA's tar and cpio walkers into Disk's extraction, as `.aar` files

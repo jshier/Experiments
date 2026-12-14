@@ -1,9 +1,8 @@
 import Bytes
 import BytesBase64
 import BytesCrypto
-import Disk
+public import Disk
 import Foundation
-public import System
 
 /// What decrypts an encrypted archive (profiles 1–5).
 public enum AEADecryptionKey: Sendable {

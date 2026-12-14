@@ -1,9 +1,9 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
 import CLZMA
-import Compression
 import Foundation
 import Testing
 
@@ -159,14 +159,10 @@ func xzReferenceDecompress(_ data: [UInt8], capacity: Int) -> [UInt8]? {
 
 /// Apple's Compression encoding of `data` with `COMPRESSION_LZMA` (an `.xz` file).
 func appleLZMACompress(_ data: [UInt8]) -> [UInt8] {
-    var output = [UInt8](repeating: 0, count: data.count + data.count / 2 + 4096)
-    let size = data.withUnsafeBufferPointer { input in
-        output.withUnsafeMutableBufferPointer { out in
-            compression_encode_buffer(out.baseAddress!, out.count, input.baseAddress ?? UnsafePointer(bitPattern: 1)!, input.count, nil, COMPRESSION_LZMA)
-        }
+    guard let output = AppleCompression.encode(data, .lzma, capacity: data.count + data.count / 2 + 4096) else {
+        preconditionFailure("compression_encode_buffer failed")
     }
-    precondition(size > 0)
-    return Array(output[..<size])
+    return output
 }
 
 // MARK: - Drivers
@@ -315,7 +311,7 @@ struct LZMADecoderTests {
         }
     }
 
-    @Test func roundTripsAppleCompression() {
+    @Test(.appleReference("Compression")) func roundTripsAppleCompression() {
         let text = samples().first { $0.name == "text" }!.bytes
         let large = samples().first { $0.name == "large" }!.bytes
         for size in [0, 1, 2, 15, 16, 17, 1_000, 65_537, 199_999] {

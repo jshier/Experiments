@@ -1,7 +1,11 @@
 import Bytes
 import BytesTestSupport
-import Darwin
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The 2026-12-10 additions the archive formats share: RAR5's lenient LEB128, records that stop at an incomplete one,
 /// error mapping, and appending variable-length integers to arrays. (`utf8ValidPrefixByteCount` is tested with the

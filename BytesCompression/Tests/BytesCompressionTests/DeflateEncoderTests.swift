@@ -1,9 +1,9 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
 import Testing
-import zlib
 
 /// Encodes with `compressAll`.
 func encodeAll(_ data: [UInt8], format: DeflateFormat, level: Int) -> [UInt8] {

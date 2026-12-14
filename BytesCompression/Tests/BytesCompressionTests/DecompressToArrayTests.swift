@@ -3,7 +3,6 @@ import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
 import CLZMA
-import Compression
 import CZstd
 import Testing
 
@@ -57,7 +56,7 @@ import Testing
             try compressor.reset(for: format)
             return try compressor.compressAll(zeros.span.bytes)
         }
-        let streams: [(DecompressionFormat, [UInt8])] = try [
+        var streams: [(DecompressionFormat, [UInt8])] = try [
             (.deflate(.raw), encodeAll(zeros, format: .raw, level: 6)),
             (.deflate(.zlib), encodeAll(zeros, format: .zlib, level: 1)),
             (.deflate(.gzip), encodeAll(zeros, format: .gzip, level: 1)),
@@ -70,9 +69,11 @@ import Testing
             (.lzfse, encoded(.lzfse)),
             (.lzvn, encoded(.lzvn)),
             (.lzbitmap, encoded(.lzbitmap)),
-            (.lz4(framed: true), AppleCompression.encode(zeros, COMPRESSION_LZ4)),
-            (.lzraven, lzravenCompress(zeros)),
         ]
+        // Apple's LZ4 frame and LZRAVEN, which only Compression writes.
+        if AppleCompression.isAvailable {
+            streams += [(.lz4(framed: true), AppleCompression.encode(zeros, .lz4)), (.lzraven, lzravenCompress(zeros))]
+        }
         for (format, stream) in streams {
             #expect(Self.decode(stream, format, maximumSize: 64 << 20) == .success(zeros), "\(format)")
             #expect(Self.decode(stream, format, maximumSize: zeros.count - 1) == .failure(.limitExceeded), "\(format)")

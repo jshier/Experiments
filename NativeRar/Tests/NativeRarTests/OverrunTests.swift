@@ -5,7 +5,6 @@ import Disk
 import DiskTesting
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// A file whose last write-out has a filtered block runs past its size: the decoder writes the block whole, as unrar

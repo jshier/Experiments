@@ -2,7 +2,6 @@ import Benchmark
 import BytesReferenceCodecs
 import BytesTestSupport
 import Foundation
-import zlib
 
 // How these benchmarks keep a run short:
 //

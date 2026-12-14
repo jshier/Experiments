@@ -1,9 +1,13 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
-import Darwin
+import Crypto
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The AEADs' and counter mode's partial blocks (padded loads, at most four stores, pending keystream) with every
 /// message and AAD flush against a guard page on either side, in place and out of place: CryptoKit's results, and no
@@ -15,8 +19,8 @@ import Testing
         let key = rng.bytes(keyLength)
         let aead = AESGCM(key: key.span.bytes)
         try checkAtPageEdges(lengths: 0...300, aadLengths: [0, 1, 3, 7, 13, 15, 17, 31], rng: &rng) { plaintext, nonce, aad in
-            let sealed = try CryptoKit.AES.GCM.seal(
-                plaintext, using: SymmetricKey(data: key), nonce: CryptoKit.AES.GCM.Nonce(data: nonce), authenticating: aad
+            let sealed = try Crypto.AES.GCM.seal(
+                plaintext, using: SymmetricKey(data: key), nonce: Crypto.AES.GCM.Nonce(data: nonce), authenticating: aad
             )
             return (Array(sealed.ciphertext), Array(sealed.tag))
         } seal: { message, nonce, aad in

@@ -1,9 +1,9 @@
 import Benchmark
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
 import CLZMA
-import Compression
 import Foundation
 
 // .xz decoding: Bytes' `LZMA2Decoder` against liblzma 5.8 (Homebrew's XZ Utils) and Apple's Compression
@@ -30,14 +30,16 @@ func liblzmaDecode(_ input: [UInt8], into output: inout [UInt8]) -> Int {
 
 /// Apple's Compression, one call, with a scratch buffer allocated once.
 final class AppleLZMA {
-    private let scratch = UnsafeMutableRawPointer.allocate(byteCount: compression_decode_scratch_buffer_size(COMPRESSION_LZMA), alignment: 64)
+    private let scratch = UnsafeMutableRawPointer.allocate(
+        byteCount: BytesReferenceCodecs.AppleCompression.scratchByteCount(.lzma, encoding: false), alignment: 64
+    )
 
     deinit { scratch.deallocate() }
 
     func decode(_ input: [UInt8], into output: inout [UInt8]) -> Int {
-        input.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer { output in
-                compression_decode_buffer(output.baseAddress!, output.count, input.baseAddress!, input.count, scratch, COMPRESSION_LZMA)
+        input.withUnsafeBytes { input in
+            output.withUnsafeMutableBytes { output in
+                BytesReferenceCodecs.AppleCompression.decode(input, into: output, .lzma, scratch: scratch)
             }
         }
     }
@@ -117,8 +119,10 @@ func registerLZMABenchmarks() {
         register("LZMA decode \(label): liblzma", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
             liblzmaDecode(f.compressed, into: &f.output)
         }
-        register("LZMA decode \(label): Compression", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
-            apple.value.decode(f.compressed, into: &f.output)
+        if BytesReferenceCodecs.AppleCompression.isAvailable {
+            register("LZMA decode \(label): Compression", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
+                apple.value.decode(f.compressed, into: &f.output)
+            }
         }
     }
 }

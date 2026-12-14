@@ -6,7 +6,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// Single compressed files: each streaming format decoded into one file by Disk's writers, whole or in pieces, empty,

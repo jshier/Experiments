@@ -5,7 +5,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// The archive-coverage set (`Tools/test-data fetch archive-coverage`, made by Disk/Fixtures/archive-coverage): one
@@ -96,7 +95,7 @@ enum Coverage {
 
 @Suite(.diskLifetimes) struct CoverageTests {
     /// One archive in the fast set: signed and encrypted (profile 2), LZ4 in 1 MiB segments.
-    @Test func extractsTheCoverageTreeAsAaDoes() async throws {
+    @Test(.needs(.fileFlags, .extendedAttributes)) func extractsTheCoverageTreeAsAaDoes() async throws {
         try await Coverage.check("tree-p2-lz4-1m.aea")
     }
 
@@ -107,7 +106,7 @@ enum Coverage {
     }
 }
 
-@Suite(.bulk, .diskLifetimes) struct CoverageBulkTests {
+@Suite(.bulk, .diskLifetimes, .needs(.fileFlags, .extendedAttributes)) struct CoverageBulkTests {
     /// Every codec, from the plain `.aar`.
     @Test(arguments: Coverage.appleArchives)
     func extractsAppleArchives(_ name: String) async throws {

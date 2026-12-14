@@ -1,8 +1,8 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
-import Compression
 import Foundation
 import Testing
 
@@ -62,7 +62,7 @@ enum LZParitySamples {
 @Suite struct LZVNCompressionParityTests {
     /// Compression's stream, or its failure, for `bytes` into `capacity` bytes, against `encoder`'s.
     static func compare(_ bytes: [UInt8], capacity: Int, encoder: inout LZVNEncoder, _ name: String) {
-        let apple = appleEncode(bytes, COMPRESSION_LZVN_RAW, capacity: capacity)
+        let apple = appleEncode(bytes, .lzvnRaw, capacity: capacity)
         let ours = lzvnEncode(bytes, encoder: &encoder, capacity: capacity)
         if bytes.count < 8 {
             // Compression fails under 8 bytes, whatever the room; this writes a literal (the reference's stream),
@@ -86,7 +86,7 @@ enum LZParitySamples {
 
     /// The fast samples and the encoder samples, with room to spare: Compression's bytes, decoded back. The other
     /// sizes and the large inputs in LZCompressionParityBulkTests.
-    @Test func samples() {
+    @Test(.appleReference("Compression")) func samples() {
         Self.checkSamples(LZParitySamples.fast + LZEncoderSamples.all)
     }
 
@@ -126,7 +126,7 @@ enum LZParitySamples {
     /// Room around what each stream needs: Compression's checks keep up to 18 bytes free, so a stream of its own size
     /// doesn't fit, and the smallest room that does is where Compression's is. Sizes to 5,000 and 40 random mixes;
     /// 64 KiB and 70,000 bytes in LZCompressionParityBulkTests.
-    @Test func room() {
+    @Test(.appleReference("Compression")) func room() {
         var generator = SplitMix64(seed: 77)
         var samples: [(String, [UInt8])] = []
         for size in Self.roomSizes where size <= 5000 {
@@ -151,14 +151,14 @@ enum LZParitySamples {
         var encoder = LZVNEncoder()
         var smallest: [Int: Int] = [:]
         for (name, bytes) in samples {
-            let full = appleEncode(bytes, COMPRESSION_LZVN_RAW, capacity: LZVNEncoder.maximumCompressedSize(forByteCount: bytes.count))!
+            let full = appleEncode(bytes, .lzvnRaw, capacity: LZVNEncoder.maximumCompressedSize(forByteCount: bytes.count))!
             let capacities = bytes.count <= 300
                 ? Set(0...(full.count + 40)) : Set(Array(0...24) + Array(max(0, full.count - 40)...(full.count + 40)))
             for capacity in capacities.sorted() {
                 compare(bytes, capacity: capacity, encoder: &encoder, name)
             }
             // The least room Compression's stream takes, past its own size.
-            let least = (full.count...(full.count + 40)).first { appleEncode(bytes, COMPRESSION_LZVN_RAW, capacity: $0) != nil }!
+            let least = (full.count...(full.count + 40)).first { appleEncode(bytes, .lzvnRaw, capacity: $0) != nil }!
             smallest[least - full.count, default: 0] += 1
         }
         // The extra room: at least 1 byte (after a match), at most 10 (after a literal's 1-byte-opcode piece: its
@@ -203,9 +203,9 @@ enum LZParitySamples {
     }
 }
 
-@Suite struct LZFSECompressionParityTests {
+@Suite(.appleReference("Compression")) struct LZFSECompressionParityTests {
     static func compare(_ bytes: [UInt8], capacity: Int, encoder: inout LZFSEEncoder, _ name: String) {
-        let apple = appleEncode(bytes, COMPRESSION_LZFSE, capacity: capacity)
+        let apple = appleEncode(bytes, .lzfse, capacity: capacity)
         let ours = lzfseEncode(bytes, encoder: &encoder, capacity: capacity)
         switch (apple, ours) {
         case let (apple?, .success(stream)):
@@ -277,7 +277,7 @@ enum LZParitySamples {
         var encoder = LZFSEEncoder()
         for (name, bytes) in inputs {
             let size = bytes.count
-            let full = appleEncode(bytes, COMPRESSION_LZFSE, capacity: LZFSEEncoder.maximumCompressedSize(forByteCount: size))!
+            let full = appleEncode(bytes, .lzfse, capacity: LZFSEEncoder.maximumCompressedSize(forByteCount: size))!
             // Every capacity near the stream's and the input's sizes, and every ninth up to 800 past the stream's.
             let around = Set(
                 Array(0...40) + Array(max(0, full.count - 60)...(full.count + 60))
@@ -293,11 +293,11 @@ enum LZParitySamples {
 /// The parity sweeps the fast tests sample: the other sizes and the large inputs, room around 64 KiB inputs and
 /// corpus chunks, every room for the reference's parse, and the corpus (if present).
 @Suite(.bulk) struct LZCompressionParityBulkTests {
-    @Test func lzvnSamples() { LZVNCompressionParityTests.checkSamples(LZParitySamples.bulk) }
+    @Test(.appleReference("Compression")) func lzvnSamples() { LZVNCompressionParityTests.checkSamples(LZParitySamples.bulk) }
 
-    @Test func lzvnCorpus() { LZVNCompressionParityTests.checkCorpus() }
+    @Test(.appleReference("Compression")) func lzvnCorpus() { LZVNCompressionParityTests.checkCorpus() }
 
-    @Test func lzvnRoom() {
+    @Test(.appleReference("Compression")) func lzvnRoom() {
         LZVNCompressionParityTests.checkRoom(LZVNCompressionParityTests.roomSizes.filter { $0 > 5000 }.flatMap(LZVNCompressionParityTests.roomSamples))
     }
 
@@ -305,11 +305,11 @@ enum LZParitySamples {
         try LZVNCompressionParityTests.checkReferenceRoom { full, _ in Array(0...(full + 40)) }
     }
 
-    @Test func lzfseSamples() { LZFSECompressionParityTests.checkSamples(LZParitySamples.bulk) }
+    @Test(.appleReference("Compression")) func lzfseSamples() { LZFSECompressionParityTests.checkSamples(LZParitySamples.bulk) }
 
-    @Test func lzfseCorpus() { LZFSECompressionParityTests.checkCorpus() }
+    @Test(.appleReference("Compression")) func lzfseCorpus() { LZFSECompressionParityTests.checkCorpus() }
 
-    @Test func lzfseRoom() {
+    @Test(.appleReference("Compression")) func lzfseRoom() {
         LZFSECompressionParityTests.checkRoom(
             LZFSECompressionParityTests.roomSizes.filter { $0 > 5000 }.flatMap(LZFSECompressionParityTests.roomSamples)
                 + LZFSECompressionParityTests.corpusRoomSamples

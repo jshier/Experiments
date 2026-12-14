@@ -5,7 +5,6 @@ import Disk
 import DiskTesting
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// Extraction's paths: every compressed file through the stream workers in small chunks, `contents(of:)`, failures,

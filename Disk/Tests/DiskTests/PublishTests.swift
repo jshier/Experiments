@@ -1,11 +1,9 @@
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import System
 import Testing
 
 /// Publishing a staging destination as Archive Utility publishes an expansion (``Destination/publishUnwrapped(as:)``),
@@ -36,7 +34,7 @@ import Testing
         // Nothing else is left: no folder, no staging directory.
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["hello 2.txt", "hello 3.txt", "hello.txt"])
         #expect(try readItem(at: directory.path("hello 3.txt")).contents == [2])
-        #expect(try readItem(at: directory.path("hello 3.txt")).mode == 0o640 & ~UInt16(getumask()))
+        #expect(try readItem(at: directory.path("hello 3.txt")).mode == 0o640 & ~UInt16(Umask.current))
         #expect(extendedAttribute("com.apple.quarantine", of: directory.path("hello.txt")) == Self.quarantine.value)
     }
 
@@ -53,7 +51,7 @@ import Testing
             #expect(published == directory.filePath(expected))
             let info = try #require(stat(directory.path(expected)))
             #expect(info.st_mode & 0o7777 == 0o555)
-            #expect(info.st_mtimespec.tv_sec == 1_500_000_000)
+            #expect(info.modificationTimespec.tv_sec == 1_500_000_000)
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["Tree", "Tree 2"])
     }
@@ -61,24 +59,24 @@ import Testing
     /// Locked items (`uchg`, as an archive's flags make them) aren't renamed (`EPERM`): a single file, a read-only
     /// locked directory, and a folder its root entry locked are published with their flags lifted for the rename and
     /// put back after.
-    @Test func publishesLockedItems() async throws {
+    @Test(.needs(.fileFlags)) func publishesLockedItems() async throws {
         let directory = try TemporaryDirectory()
         defer {
             for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.url.path)) ?? [] {
-                _ = chflags(directory.path(name).path(percentEncoded: false), 0)
+                try? FileFlags.set([], onItemAt: directory.path(name).path(percentEncoded: false))
             }
             directory.remove()
         }
-        let locked = UInt32(UF_IMMUTABLE)
+        let locked = FileFlags.immutable.rawValue
         let file = try staging(for: directory.filePath("File"), quarantined: false)
         try await extract([("only.txt", [1, 2, 3])], into: file, metadata: EntryMetadata(flags: locked))
         #expect(try file.publishUnwrapped(as: directory.filePath("File")) == directory.filePath("only.txt"))
-        #expect(stat(directory.path("only.txt")).map { $0.st_flags & locked } == locked)
+        #expect(stat(directory.path("only.txt")).map { $0.fileFlags & locked } == locked)
         let tree = try staging(for: directory.filePath("Tree"), quarantined: false)
         try withPath("Tree/inner") { try tree.makeDirectory($0) }
         try withPath("Tree") { try tree.finishDirectory($0, metadata: EntryMetadata(mode: 0o555, flags: locked)) }
         #expect(try tree.publishUnwrapped(as: directory.filePath("Tree")) == directory.filePath("Tree"))
-        #expect(stat(directory.path("Tree")).map { ($0.st_flags & locked, $0.st_mode & 0o7777) } ?? (0, 0) == (locked, 0o555))
+        #expect(stat(directory.path("Tree")).map { ($0.fileFlags & locked, $0.st_mode & 0o7777) } ?? (0, 0) == (locked, 0o555))
         let folder = try staging(for: directory.filePath("Folder"), quarantined: false)
         try await Extraction.run(into: folder, source: ArraySource([[1], [2]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
             _ = try planner.directory(EntryPath(), metadata: EntryMetadata(flags: locked))
@@ -86,7 +84,7 @@ import Testing
             _ = try await planFile(&planner, "b", index: 1, size: 1)
         }
         #expect(try folder.publish(as: directory.filePath("Folder")) == directory.filePath("Folder"))
-        #expect(stat(directory.path("Folder")).map { $0.st_flags & locked } == locked)
+        #expect(stat(directory.path("Folder")).map { $0.fileFlags & locked } == locked)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["Folder", "Tree", "only.txt"])
     }
 
@@ -190,7 +188,7 @@ import Testing
         let published = try staging.publishUnwrapped(as: directory.filePath("Archive"))
         let info = try #require(stat(URL(filePath: published.string)))
         #expect(info.st_mode & 0o7777 == 0o755)
-        #expect(info.st_mtimespec.tv_sec == 1_600_000_000)
+        #expect(info.modificationTimespec.tv_sec == 1_600_000_000)
     }
 
     /// AppleDouble's `com.apple.acl.text` becomes the blob the planner takes, and the file gets the ACL.
@@ -253,7 +251,7 @@ import Testing
     /// A single item named with a non-ASCII character, composed and decomposed, is moved out on every volume: FAT lists
     /// a composed name decomposed but renames it only through the composed spelling (step 7's matrix found 7z's `é.txt`
     /// failing there).
-    @Test(.timeLimit(.minutes(1)), arguments: TestVolume.FileSystem.allCases)
+    @Test(.needs(.diskImages), .timeLimit(.minutes(1)), arguments: TestVolume.FileSystem.allCases)
     func movesOutANonASCIIItem(_ fileSystem: TestVolume.FileSystem) throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

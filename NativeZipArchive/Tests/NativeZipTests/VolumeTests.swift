@@ -1,10 +1,10 @@
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// Extraction onto exFAT (an `hdiutil` image, about 2 s), the volume a USB drive most likely has.
@@ -12,7 +12,7 @@ import Testing
     /// A zip with a file, a directory, and a symbolic link, extracted into a quarantined staging directory on exFAT
     /// and published as Archive Utility publishes (one top-level item, unwrapped past its AppleDouble `._` file):
     /// everything made, quarantined (in AppleDouble files), nothing counted short.
-    @Test(.timeLimit(.minutes(1))) func extractsOntoExFAT() async throws {
+    @Test(.timeLimit(.minutes(1)), .needs(.diskImages), .systemTools("zip")) func extractsOntoExFAT() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let source = directory.path("source")
@@ -22,7 +22,7 @@ import Testing
         try Data("inner".utf8).write(to: source.appending(path: "data/inner/text"))
         try FileManager.default.createSymbolicLink(atPath: source.appending(path: "data/sym").path, withDestinationPath: "file")
         let archive = directory.path("tree.zip")
-        try ExternalTool.run("/usr/bin/zip", ["-qry", archive.path, "data"], in: source)
+        try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-qry", archive.path, "data"], in: source)
 
         let volume = try TestVolume(.exFAT, in: directory.url)
         defer { volume.remove() }

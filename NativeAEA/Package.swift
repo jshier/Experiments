@@ -63,6 +63,8 @@ let package = Package(
                 .product(name: "BytesCompressionAsync", package: "BytesCompression"),
                 // Encoders for single compressed files' fixtures (gzip, Zstandard: CompressedFileTests).
                 .product(name: "BytesCompression", package: "BytesCompression"),
+                // Compression's encoders (`AppleCompression`) for the xip fixtures' pbzx blocks and TOC (XIPTests).
+                .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),

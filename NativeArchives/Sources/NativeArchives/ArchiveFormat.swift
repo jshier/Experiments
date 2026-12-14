@@ -1,12 +1,11 @@
 import Bytes
 import BytesCompression
-import Disk
+package import Disk
 import Native7z
 import NativeAEA
 package import NativeMacEncodings
 import NativeRar
 import NativeStuffIt
-package import System
 
 /// The archive formats `NativeArchives` reads, recognized by their first bytes (then by extension): which reader opens
 /// a file. (Moved from NativeAEA's `ArchiveKind`, 2026-11-27.)

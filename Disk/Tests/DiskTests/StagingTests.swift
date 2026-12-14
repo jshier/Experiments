@@ -1,13 +1,11 @@
 import BytesAsync
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import Synchronization
-import System
 import Testing
 
 /// Staging directories: discarded at once (removed in the background), named so a sweep takes only what an ended
@@ -97,7 +95,7 @@ import Testing
             try withPath(prefix + "e") { try staging.finishDirectory($0, metadata: EntryMetadata(mode: 0o500)) }
         }
         let nearlyDeepest = (0..<505).map { _ in "d/" }.joined()
-        try withPath(nearlyDeepest + "locked") { try writer.writeFile($0, contents: ([4] as [UInt8]).span.bytes, metadata: EntryMetadata(flags: UInt32(UF_IMMUTABLE))) }
+        try withPath(nearlyDeepest + "locked") { try writer.writeFile($0, contents: ([4] as [UInt8]).span.bytes, metadata: EntryMetadata(flags: FileFlags.immutable.rawValue)) }
         return deepest
     }
 
@@ -244,7 +242,7 @@ import Testing
 /// A volume that fills mid-extraction (a 16 MB APFS image): the extraction fails saying the volume is full, and the
 /// staging directory's discard leaves nothing behind.
 @Suite(.diskLifetimes) struct FullVolumeTests {
-    @Test(.timeLimit(.minutes(1))) func aFullVolumeFailsAndLeavesNothing() async throws {
+    @Test(.needs(.diskImages), .timeLimit(.minutes(1))) func aFullVolumeFailsAndLeavesNothing() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let volume = try TestVolume(.apfs, in: directory.url, size: "16m")

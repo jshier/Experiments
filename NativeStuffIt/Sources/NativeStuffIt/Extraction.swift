@@ -2,7 +2,6 @@ import Bytes
 import BytesCompression
 public import Disk
 import Foundation
-public import System
 
 /// Settings for ``StuffItArchive/extract(into:options:)``.
 public struct StuffItExtractionOptions: Sendable {

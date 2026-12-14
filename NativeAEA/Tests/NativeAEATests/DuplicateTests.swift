@@ -1,12 +1,10 @@
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// Entries that are one item on the destination's volume, in `.aar`, tar, and cpio archives: Disk decides
@@ -276,10 +274,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
 
 @Suite(.diskLifetimes, .timeLimit(.minutes(2))) struct DuplicateTests {
     /// Whether the temporary directory's volume folds case (the boot volume's case-insensitive APFS does).
-    static let foldsCase: Bool = {
-        let url = FileManager.default.temporaryDirectory
-        return pathconf(url.path(percentEncoded: false), _PC_CASE_SENSITIVE) == 0
-    }()
+    static let foldsCase = TestCapability.caseInsensitiveTemporaryDirectory.isAvailable
 
     /// Every case, in every format, under every policy, on the boot volume: exact names (the later's spelling under
     /// `.keepLast`, as bsdtar gives it), modes, counts, progress.
@@ -488,7 +483,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
 
     /// `ditto -c`'s layout, `._NAME` after `NAME`: the AppleDouble entry after a dropped (or refused) entry goes with
     /// it, and a replaced entry's goes with that; the survivor has its own attributes only.
-    @Test(arguments: Duplicates.policies)
+    @Test(.needs(.extendedAttributes), arguments: Duplicates.policies)
     func appleDoubleAfterADroppedOrReplacedEntry(_ policy: DuplicatePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -520,23 +515,20 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
         let packed = directory.path("ad-packed-\(UUID().uuidString)")
         try Data().write(to: source)
         for (name, value) in attributes {
-            let bytes = Array(value.utf8)
-            // Unsafe: `setxattr` reads the value through a pointer. Safe: the array's own storage and count.
-            guard unsafe setxattr(source.path(percentEncoded: false), name, bytes, bytes.count, 0, 0) == 0 else {
-                throw TestFailure(description: "setxattr \(name): \(errno)")
+            do {
+                try ExtendedAttributes.set(name, to: Array(value.utf8), onItemAt: source.path(percentEncoded: false))
+            } catch {
+                throw TestFailure(description: "setxattr \(name): \(error)")
             }
         }
-        // Unsafe: `copyfile` with C strings from Swift strings. Safe: valid for the call; no state.
-        guard unsafe copyfile(source.path(percentEncoded: false), packed.path(percentEncoded: false), nil, copyfile_flags_t(COPYFILE_PACK | COPYFILE_XATTR)) == 0 else {
-            throw TestFailure(description: "copyfile pack: \(errno)")
-        }
+        try packAppleDouble(source, into: packed)
         return try [UInt8](Data(contentsOf: packed))
     }
 
     /// A replaced entry with attributes and `uchg` (made by `aa archive`, each entry alone, the two concatenated): its
     /// attributes and flags don't reach the replacement, and the locked first is set aside all the same. (`aa extract`
     /// leaves the first's attributes on the later's contents: probed, `~/Scratch/step7-aea.noindex/probes/aafields.sh`.)
-    @Test(arguments: Duplicates.policies)
+    @Test(.needs(.extendedAttributes, .fileFlags), .systemTools("xattr", "chflags", "aa"), arguments: Duplicates.policies)
     func replacedEntriesTakeTheirAttachmentsAndFlags(_ policy: DuplicatePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -545,9 +537,9 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try Data(Duplicates.first).write(to: source.appending(path: "one"))
         try Data(Duplicates.second).write(to: source.appending(path: "two"))
-        try ExternalTool.run("/usr/bin/xattr", ["-w", "user.first", "1", source.appending(path: "one").path(percentEncoded: false)])
-        try ExternalTool.run("/usr/bin/xattr", ["-w", "user.second", "2", source.appending(path: "two").path(percentEncoded: false)])
-        try ExternalTool.run("/usr/bin/chflags", ["uchg", source.appending(path: "one").path(percentEncoded: false)])
+        try ExternalTool.run(ExternalTool.systemTool("xattr")!, ["-w", "user.first", "1", source.appending(path: "one").path(percentEncoded: false)])
+        try ExternalTool.run(ExternalTool.systemTool("xattr")!, ["-w", "user.second", "2", source.appending(path: "two").path(percentEncoded: false)])
+        try ExternalTool.run(ExternalTool.systemTool("chflags")!, ["uchg", source.appending(path: "one").path(percentEncoded: false)])
         var bytes: [UInt8] = []
         for name in ["one", "two"] {
             let part = directory.path("\(name).aar")
@@ -563,7 +555,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
         let tree = try readTree(out, including: [.contents, .attributes, .flags])
         let item = tree["dup.txt"]
         #expect(tree.count == 1, "\(tree)")
-        let locked = (item?.flags ?? 0) & UInt32(UF_IMMUTABLE) != 0
+        let locked = (item?.flags ?? 0) & FileFlags.immutable.rawValue != 0
         if policy == .keepLast {
             #expect(item?.contents == Duplicates.second && item?.attributes == ["user.second": Array("2".utf8)] && !locked, "\(tree)")
         } else {

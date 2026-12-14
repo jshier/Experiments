@@ -1,7 +1,7 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import CryptoKit
+import Crypto
 import Testing
 
 // HKDF's expander (one keyed HMAC for many outputs) against RFC 5869, `HKDF.expand`, CryptoKit, and Wycheproof; and
@@ -29,7 +29,7 @@ func expanded<H: BytesCrypto.HashFunction>(_ expander: BytesCrypto.HKDF<H>.Expan
     }
 
     /// One expander, many outputs: each the same as a fresh `HKDF.expand` and as CryptoKit's.
-    func checkReuse<H: BytesCrypto.HashFunction, C: CryptoKit.HashFunction>(_ hash: H.Type, _ reference: C.Type) {
+    func checkReuse<H: BytesCrypto.HashFunction, C: Crypto.HashFunction>(_ hash: H.Type, _ reference: C.Type) {
         var rng = SplitMix64(seed: UInt64(H.digestByteCount))
         let ikm = rng.bytes(40), salt = rng.bytes(H.digestByteCount)
         let expander = HKDF<H>.Expander(salt: salt.span.bytes, inputKeyMaterial: ikm.span.bytes)
@@ -46,15 +46,15 @@ func expanded<H: BytesCrypto.HashFunction>(_ expander: BytesCrypto.HKDF<H>.Expan
             HKDF<H>.expand(pseudorandomKey: prk.span.bytes, info: info.span.bytes, into: &freshRaw)
             #expect(output == fresh, "\(H.self), \(count) bytes")
             guard count > 0 else { continue }
-            let key = CryptoKit.HKDF<C>.deriveKey(inputKeyMaterial: SymmetricKey(data: ikm), salt: salt, info: info, outputByteCount: count)
+            let key = Crypto.HKDF<C>.deriveKey(inputKeyMaterial: SymmetricKey(data: ikm), salt: salt, info: info, outputByteCount: count)
             #expect(output == key.withUnsafeBytes { Array($0) }, "\(H.self), \(count) bytes, against CryptoKit")
         }
     }
 
     @Test func reuseMatchesFreshExpansion() {
-        checkReuse(SHA256.self, CryptoKit.SHA256.self)
-        checkReuse(BytesCrypto.SHA384.self, CryptoKit.SHA384.self)
-        checkReuse(BytesCrypto.SHA512.self, CryptoKit.SHA512.self)
+        checkReuse(SHA256.self, Crypto.SHA256.self)
+        checkReuse(BytesCrypto.SHA384.self, Crypto.SHA384.self)
+        checkReuse(BytesCrypto.SHA512.self, Crypto.SHA512.self)
     }
 
     /// Wycheproof's HKDF vectors through one expander per vector.

@@ -1,10 +1,13 @@
 import Bytes
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
-import CommonCrypto
-import CryptoKit
+import Crypto
 import Foundation
 import Testing
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
 
 // SHA-1, SHA-256, HMAC, HKDF, PBKDF2, and AES: published test vectors, then differential tests against CryptoKit
 // and CommonCrypto over many lengths and split points. The hardware and portable block functions are also
@@ -51,9 +54,9 @@ func hashed<H: HashFunction>(_ type: H.Type, _ bytes: [UInt8], splits: [Int]) ->
         var rng = SplitMix64(seed: UInt64(length))
         let bytes = rng.bytes(length)
         let sha1 = Array(Insecure.SHA1.hash(data: bytes))
-        let sha256 = Array(CryptoKit.SHA256.hash(data: bytes))
-        let sha384 = Array(CryptoKit.SHA384.hash(data: bytes))
-        let sha512 = Array(CryptoKit.SHA512.hash(data: bytes))
+        let sha256 = Array(Crypto.SHA256.hash(data: bytes))
+        let sha384 = Array(Crypto.SHA384.hash(data: bytes))
+        let sha512 = Array(Crypto.SHA512.hash(data: bytes))
         for splits in [[], [1], [63], [64, 65], [127, 128], [length / 3, 2 * length / 3]] {
             #expect(hashed(SHA1.self, bytes, splits: splits) == sha1, "SHA-1, \(length) bytes, split at \(splits)")
             #expect(hashed(SHA256.self, bytes, splits: splits) == sha256, "SHA-256, \(length) bytes, split at \(splits)")
@@ -136,29 +139,37 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
         var sha1 = HMAC<SHA1>(key: key.span.bytes)
         sha1.update(message.span.bytes.extracting(0..<100))
         sha1.update(message.span.bytes.extracting(100...))
-        #expect(sha1.finalize() == Array(CryptoKit.HMAC<Insecure.SHA1>.authenticationCode(for: message, using: SymmetricKey(data: key))))
+        #expect(sha1.finalize() == Array(Crypto.HMAC<Insecure.SHA1>.authenticationCode(for: message, using: SymmetricKey(data: key))))
         var sha256 = HMAC<SHA256>(key: key.span.bytes)
         sha256.update(message.span.bytes)
-        #expect(sha256.finalize() == Array(CryptoKit.HMAC<CryptoKit.SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key))))
+        #expect(sha256.finalize() == Array(Crypto.HMAC<Crypto.SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key))))
         var sha384 = HMAC<BytesCrypto.SHA384>(key: key.span.bytes)
         sha384.update(message.span.bytes)
-        #expect(sha384.finalize() == Array(CryptoKit.HMAC<CryptoKit.SHA384>.authenticationCode(for: message, using: SymmetricKey(data: key))))
+        #expect(sha384.finalize() == Array(Crypto.HMAC<Crypto.SHA384>.authenticationCode(for: message, using: SymmetricKey(data: key))))
     }
 
-    /// RFC 6070's PBKDF2-HMAC-SHA1 vectors, and CommonCrypto for WinZip's sizes.
+    static func derivePBKDF2(_ password: [UInt8], _ salt: [UInt8], _ iterations: Int, _ count: Int) -> [UInt8] {
+        var key = [UInt8](repeating: 0, count: count)
+        var span = key.mutableSpan
+        var raw = MutableRawSpan(mutating: &span)
+        PBKDF2.deriveKey(SHA1.self, password: password.span.bytes, salt: salt.span.bytes, iterations: iterations, into: &raw)
+        return key
+    }
+
+    /// RFC 6070's PBKDF2-HMAC-SHA1 vectors.
     @Test func pbkdf2() {
-        func derive(_ password: [UInt8], _ salt: [UInt8], _ iterations: Int, _ count: Int) -> [UInt8] {
-            var key = [UInt8](repeating: 0, count: count)
-            var span = key.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
-            PBKDF2.deriveKey(SHA1.self, password: password.span.bytes, salt: salt.span.bytes, iterations: iterations, into: &raw)
-            return key
-        }
+        let derive = Self.derivePBKDF2
         #expect(derive(Array("password".utf8), Array("salt".utf8), 1, 20) == hex("0c60c80f961f0e71f3a9b524af6012062fe037a6"))
         #expect(derive(Array("password".utf8), Array("salt".utf8), 4096, 20) == hex("4b007901b765489abead49d926f721d065a429c1"))
         #expect(derive(Array("passwordPASSWORDpassword".utf8), Array("saltSALTsaltSALTsaltSALTsaltSALTsalt".utf8), 4096, 25)
             == hex("3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"))
+    }
 
+    /// PBKDF2-HMAC-SHA1 against CommonCrypto for WinZip's sizes.
+    @Test(.appleReference("CommonCrypto's PBKDF2"))
+    func pbkdf2MatchesCommonCrypto() {
+        #if canImport(CommonCrypto)
+        let derive = Self.derivePBKDF2
         var rng = SplitMix64(seed: 7)
         for (keyBits, password) in [(128, "secret"), (192, "a longer pass phrase"), (256, "")] {
             let salt = rng.bytes(keyBits / 16)
@@ -175,6 +186,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
             #expect(status == kCCSuccess)
             #expect(derive(utf8, salt, 1000, count) == expected, "\(keyBits)-bit")
         }
+        #endif
     }
 
     /// RFC 5869's first test case.
@@ -241,8 +253,17 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
         }
     }
 
-    /// CommonCrypto's AES-ECB of each counter block, as the reference for both counter layouts.
+    /// CommonCrypto's AES-ECB of each counter block, as the reference for both counter layouts. Where there's no
+    /// CommonCrypto (Linux), the field-arithmetic cipher one block at a time (FIPS 197's vectors check it): not the
+    /// batched counter mode under test.
     static func referenceKeystream(key: [UInt8], counterBlocks: [[UInt8]]) -> [UInt8] {
+        #if !canImport(CommonCrypto)
+        let aes = AES(key: key.span.bytes)
+        return counterBlocks.flatMap { block in
+            let encrypted = aes.encryptPortably(SIMD16<UInt8>(block))
+            return (0..<16).map { encrypted[$0] }
+        }
+        #else
         let input = counterBlocks.flatMap(\.self)
         var output = [UInt8](repeating: 0, count: input.count)
         var moved = 0
@@ -253,6 +274,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
         } } }
         precondition(status == kCCSuccess)
         return output
+        #endif
     }
 
     @Test(arguments: [16, 24, 32])
@@ -385,8 +407,9 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
     /// The 64-bit big-endian counter against CommonCrypto's own CTR mode, from IVs whose low 32 bits (a carry GCM's
     /// layout wouldn't make) and low 64 bits (a wrap with no carry further) are about to overflow, across batch
     /// boundaries and in pieces.
-    @Test(arguments: [16, 32])
+    @Test(.appleReference("CommonCrypto's CTR mode"), arguments: [16, 32])
     func bigEndianLowWordCounterMatchesCommonCrypto(keyLength: Int) {
+        #if canImport(CommonCrypto)
         var rng = SplitMix64(seed: UInt64(keyLength) &+ 77)
         let key = rng.bytes(keyLength)
         let message = rng.bytes(5_000)
@@ -426,11 +449,15 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                 #expect(output == expected, "IV \(iv.suffix(8)), split at \(splits)")
             }
         }
+        #endif
     }
 
     /// Random keys of each size against CommonCrypto's AES-ECB, the hardware cipher and the portable one: the key
     /// schedule (SubWord with `aese` on hardware builds, the arithmetic S-box on portable ones) for every key size.
-    @Test func keyScheduleMatchesCommonCrypto() {
+    /// (Not elsewhere: `referenceKeystream`'s fallback shares the key schedule under test.)
+    @Test(.appleReference("CommonCrypto's AES"))
+    func keyScheduleMatchesCommonCrypto() {
+        #if canImport(CommonCrypto)
         var rng = SplitMix64(seed: 0x5B0D)
         for keyLength in [16, 24, 32] {
             for _ in 0..<100 {
@@ -443,6 +470,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                 #expect((0..<16).map { portable[$0] } == expected, "\(keyLength * 8)-bit key, portable")
             }
         }
+        #endif
     }
 
     /// Two calls whose first leaves every amount of keystream pending (0–15 bytes, after 0–2 whole blocks), and a

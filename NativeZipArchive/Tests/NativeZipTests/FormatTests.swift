@@ -4,7 +4,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
-import System
 import Testing
 
 // Archives from other tools (TestData/nativezip-formats, made by Fixtures/formats/make-fixtures.sh through
@@ -22,7 +21,7 @@ private func contents(_ url: URL) throws -> String {
 
 /// Runs /usr/bin/zip in `directory` with `arguments`.
 private func zip(_ arguments: [String], in directory: URL) throws {
-    try ExternalTool.run("/usr/bin/zip", ["-q"] + arguments, in: directory)
+    try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-q"] + arguments, in: directory)
 }
 
 /// One archive per method (and cipher) with a single entry of 3.3 to 6 MB: output over several of the decoder's 1 MB

@@ -1,12 +1,10 @@
 import BytesTesting
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 /// Extraction onto exFAT (an `hdiutil` image, about 2 s): a USB drive's volume, without hard links or APFS
@@ -20,7 +18,8 @@ import Testing
     /// An `aa archive` of a tree with a hard link, an extended attribute, and a symbolic link, onto exFAT: everything
     /// `aa extract` makes on the same volume is made the same (names, contents, attributes), and the hard link `aa`
     /// fails to make (it carries on and exits 1) is a copy, counted.
-    @Test(.timeLimit(.minutes(1))) func extractsAnAaArchiveOntoExFAT() async throws {
+    @Test(.timeLimit(.minutes(1)), .needs(.diskImages, .extendedAttributes), .systemTools("aa"))
+    func extractsAnAaArchiveOntoExFAT() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let source = directory.path("source")
@@ -30,8 +29,9 @@ import Testing
         try Data(linked).write(to: source.appending(path: "data/linked"))
         #expect(link(source.appending(path: "data/linked").path, source.appending(path: "data/second").path) == 0)
         try Data([1, 2, 3]).write(to: source.appending(path: "data/attributed"))
-        let value: [UInt8] = [7, 8]
-        #expect(setxattr(source.appending(path: "data/attributed").path, "com.example.volume", value, value.count, 0, 0) == 0)
+        #expect(throws: Never.self) {
+            try ExtendedAttributes.set("com.example.volume", to: [7, 8], onItemAt: source.appending(path: "data/attributed").path)
+        }
         try FileManager.default.createSymbolicLink(atPath: source.appending(path: "data/sym").path, withDestinationPath: "file")
         let stream = directory.path("tree.aar")
         try ExternalTool.run("/usr/bin/aa", ["archive", "-d", source.path, "-o", stream.path])

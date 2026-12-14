@@ -1,14 +1,9 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import BytesTestSupport
-import CZstd
 import Foundation
 import Testing
-
-/// libzstd's `ZSTD_XXH64(input, length, seed)`: exported, but declared in no public header, so declared here (bound by
-/// the linker, like the rest of libzstd).
-@_extern(c, "ZSTD_XXH64")
-private func zstdXXH64(_ input: UnsafeRawPointer?, _ length: Int, _ seed: UInt64) -> UInt64
 
 @Suite struct XXHash64Tests {
     /// The one-shot hash (its own path, no buffer) agrees with the streaming hasher fed in pieces, and with libzstd's
@@ -30,7 +25,7 @@ private func zstdXXH64(_ input: UnsafeRawPointer?, _ length: Int, _ seed: UInt64
                     step = step * 5 % 37 + 1
                 }
                 #expect(hasher.digest == oneShot, "length \(length), seed \(seed)")
-                let expected = data.withUnsafeBytes { zstdXXH64($0.baseAddress, $0.count, seed) }
+                let expected = XXHash64Reference.hash(data, seed: seed)
                 #expect(oneShot == expected, "length \(length), seed \(seed)")
             }
         }

@@ -1,4 +1,9 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import CDiskLinux
+import Glibc
+#endif
 import Synchronization
 
 /// How far an extraction has got: entries and bytes written so far, against the totals the caller expects (an
@@ -384,6 +389,11 @@ public final class ExtractionProgress: @unchecked Sendable {
 public enum DiskDefaults {
     /// Performance cores (`hw.perflevel0.physicalcpu`; all cores where there are no levels).
     static let performanceCores: Int = {
+        #if !canImport(Darwin)
+        // Linux: the CPUs this process may run on (`sched_getaffinity`: a container's or `taskset`'s share).
+        let count = disk_cpu_count()
+        return count > 0 ? Int(count) : 4
+        #else
         var count: Int32 = 0
         var size = MemoryLayout<Int32>.size
         // Unsafe: `sysctlbyname` writes through pointers to `count` and `size`. Safe: locals that outlive the call;
@@ -392,6 +402,7 @@ public enum DiskDefaults {
         // Unsafe: `sysctlbyname` again, the same pointers. Safe: as above (`size` is still at most 4).
         if unsafe sysctlbyname("hw.physicalcpu", &count, &size, nil, 0) == 0, count > 0 { return Int(count) }
         return 4
+        #endif
     }()
 
     /// Writers: one per performance core (compression is CPU work; queue-fed workers gain from more).
@@ -408,6 +419,15 @@ public enum DiskDefaults {
     /// Raises the process's soft descriptor limit as far as the system allows (directory descriptors).
     static func raiseDescriptorLimit() {
         var limit = rlimit()
+        #if !canImport(Darwin)
+        // Linux: the hard limit is the whole allowance (no per-process ceiling below it).
+        let resource = __rlimit_resource_t(RLIMIT_NOFILE.rawValue)
+        // Unsafe: `getrlimit` writes through a pointer to `limit`. Safe: a local `rlimit`, the type the call fills.
+        guard unsafe getrlimit(resource, &limit) == 0, limit.rlim_cur < limit.rlim_max else { return }
+        limit.rlim_cur = limit.rlim_max
+        // Unsafe: `setrlimit` reads through a pointer to `limit`. Safe: the local `rlimit`, read during the call.
+        _ = unsafe setrlimit(resource, &limit)
+        #else
         // Unsafe: `getrlimit` writes through a pointer to `limit`. Safe: a local `rlimit`, the type the call fills.
         guard unsafe getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
         var perProcess: Int32 = 0
@@ -421,5 +441,6 @@ public enum DiskDefaults {
             // Unsafe: `setrlimit` reads through a pointer to `limit`. Safe: the local `rlimit`, read during the call.
             _ = unsafe setrlimit(RLIMIT_NOFILE, &limit)
         }
+        #endif
     }
 }

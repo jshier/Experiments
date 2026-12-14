@@ -1,9 +1,9 @@
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTestSupport
 import Foundation
 import NativeRar
-import System
 import Testing
 
 /// The RAR samples: `TestData/rar-samples` (`Tools/test-data fetch rar-samples`), or the directory `RAR_SAMPLES`

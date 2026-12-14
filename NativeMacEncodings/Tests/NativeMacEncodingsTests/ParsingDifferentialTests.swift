@@ -1,8 +1,8 @@
 import Bytes
 import BytesTestSupport
-import Darwin
 import Disk
 import DiskTesting
+import Foundation
 import NativeMacEncodings
 import NativeMacEncodingsTestSupport
 import Testing

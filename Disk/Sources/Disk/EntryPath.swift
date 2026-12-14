@@ -1,5 +1,9 @@
 import Bytes
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A path inside a destination, checked: relative, one canonical form, and short enough for the kernel. Made from the
 /// caller's bytes without copying them (a view: `~Escapable`), so naming an entry allocates nothing.

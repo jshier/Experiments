@@ -3,8 +3,10 @@ import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import Foundation
-import Security
 import Testing
+#if canImport(Security)
+import Security
+#endif
 
 // RSA PKCS #1 v1.5 verification: Wycheproof's vectors (every one, valid and invalid), Security on random keys and
 // messages, OpenSSL's keys and signatures, the system's RSA root certificates, and the signature and certificate chain
@@ -43,6 +45,7 @@ func rsaDigestAlgorithm(_ name: String) -> RSA.DigestAlgorithm? {
     }
 }
 
+#if canImport(Security)
 /// Security's algorithms for PKCS #1 v1.5 over a message and over a digest.
 func securityAlgorithms(_ algorithm: RSA.DigestAlgorithm) -> (message: SecKeyAlgorithm, digest: SecKeyAlgorithm) {
     switch algorithm {
@@ -54,6 +57,8 @@ func securityAlgorithms(_ algorithm: RSA.DigestAlgorithm) -> (message: SecKeyAlg
     }
 }
 
+#endif
+
 /// A digest of `message` with `algorithm`.
 func rsaDigest(_ message: [UInt8], _ algorithm: RSA.DigestAlgorithm) -> [UInt8] {
     var digest = InlineArray<64, UInt8>(repeating: 0)
@@ -61,11 +66,13 @@ func rsaDigest(_ message: [UInt8], _ algorithm: RSA.DigestAlgorithm) -> [UInt8] 
     return (0..<algorithm.digestByteCount).map { digest[$0] }
 }
 
+#if canImport(Security)
 /// A Security public key from PKCS #1 RSAPublicKey DER.
 func securityRSAKey(_ pkcs1: [UInt8]) -> SecKey? {
     let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary
     return SecKeyCreateWithData(Data(pkcs1) as CFData, attributes, nil)
 }
+#endif
 
 // MARK: - Xcode archives
 
@@ -92,9 +99,8 @@ struct XIPSignature {
         guard checksumAlgorithm == 1, compressedSize < 1 << 24 else { return nil } // 1: SHA-1.
         try? handle.seek(toOffset: UInt64(headerSize))
         guard let toc = try? handle.read(upToCount: compressedSize), toc.count == compressedSize,
-              let heap = try? handle.read(upToCount: 4096), heap.count == 4096 else { return nil }
-        // zlib: a 2-byte header, raw DEFLATE (what Foundation's `.zlib` decodes), and an Adler-32.
-        guard let xmlData = try? (Data(toc.dropFirst(2)) as NSData).decompressed(using: .zlib) as Data else { return nil }
+              let heap = try? handle.read(upToCount: 4096), heap.count == 4096,
+              let xmlData = Self.inflate(toc) else { return nil }
         let xml = String(decoding: xmlData, as: UTF8.self)
         func element(_ name: String, in text: Substring) -> Substring? {
             guard let start = text.range(of: "<\(name)"), let open = text[start.upperBound...].firstIndex(of: ">"),
@@ -114,11 +120,21 @@ struct XIPSignature {
             rest = rest[base64.endIndex...].dropFirst("</X509Certificate>".count)
         }
         let heapBytes = [UInt8](heap)
-        name = (path as NSString).lastPathComponent
+        name = URL(fileURLWithPath: path).lastPathComponent
         compressedTOC = [UInt8](toc)
         checksum = Array(heapBytes[checksumOffset..<checksumOffset + checksumSize])
         signature = Array(heapBytes[signatureOffset..<signatureOffset + signatureSize])
         self.certificates = certificates
+    }
+
+    /// zlib: a 2-byte header, raw DEFLATE (what Foundation's `.zlib` decodes), and an Adler-32. Apple's Foundation
+    /// only: elsewhere nil, so no archive is read and the test that needs one is skipped.
+    static func inflate(_ zlib: Data) -> Data? {
+        #if canImport(Darwin)
+        try? (Data(zlib.dropFirst(2)) as NSData).decompressed(using: .zlib) as Data
+        #else
+        nil
+        #endif
     }
 }
 
@@ -152,6 +168,14 @@ let systemRootSample: [[UInt8]] = {
 /// The DER of the system root certificate with common name `name`.
 func systemRoot(named name: String) -> [UInt8]? {
     systemRoots.first { der in (try? X509Certificate(derEncoded: der.span.bytes))?.subject.commonName == name }
+}
+
+/// The DER of the first self-issued system root signed with `algorithm`.
+func systemRoot(signedWith algorithm: ASN1ObjectIdentifier) -> [UInt8]? {
+    systemRoots.first { der in
+        guard let certificate = try? X509Certificate(derEncoded: der.span.bytes) else { return false }
+        return certificate.isSelfIssued && certificate.signatureAlgorithm == algorithm
+    }
 }
 
 /// Array forms of the API, for `#expect` (which doesn't take spans).
@@ -267,9 +291,14 @@ enum RSAFile: String, CaseIterable, Sendable {
     /// (and digests) verify with every hash; modified signatures, messages, and hashes don't, and Security agrees on
     /// each; random signatures fail in both. One round of messages here, with the edge signatures; seven more in
     /// `RSABulkTests`.
-    @Test(arguments: [1024, 1536, 2048, 3072, 4096])
-    func security(bits: Int) throws { try Self.security(bits: bits, rounds: 0..<1, edges: true) }
+    @Test(.appleReference("Security's RSA keys and signatures"), arguments: [1024, 1536, 2048, 3072, 4096])
+    func security(bits: Int) throws {
+        #if canImport(Security)
+        try Self.security(bits: bits, rounds: 0..<1, edges: true)
+        #endif
+    }
 
+    #if canImport(Security)
     static func security(bits: Int, rounds: Range<Int>, edges: Bool) throws {
         let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: bits] as CFDictionary
         var error: Unmanaged<CFError>?
@@ -330,6 +359,7 @@ enum RSAFile: String, CaseIterable, Sendable {
             #expect(!securityAccepts)
         }
     }
+    #endif
 
     // MARK: OpenSSL
 
@@ -403,8 +433,9 @@ enum RSAFile: String, CaseIterable, Sendable {
 
     /// Certificates whose issuer's key doesn't fit their algorithm, or whose signature has been changed.
     @Test(.enabled(if: !systemRoots.isEmpty)) func mismatchedCertificates() throws {
-        let rsaRoot = try #require(systemRoot(named: "Apple Root CA"))
-        let ecRoot = try #require(systemRoot(named: "Apple Root CA - G3"))
+        // Apple's roots where they're there, else (Mozilla's bundle) the first of each kind.
+        let rsaRoot = try #require(systemRoot(named: "Apple Root CA") ?? systemRoot(signedWith: .sha256WithRSAEncryption))
+        let ecRoot = try #require(systemRoot(named: "Apple Root CA - G3") ?? systemRoot(signedWith: .ecdsaWithSHA384))
         let rsa = try X509Certificate(derEncoded: rsaRoot.span.bytes)
         let ec = try X509Certificate(derEncoded: ecRoot.span.bytes)
         // (Results bound first: `#expect` doesn't take `~Escapable` values.)
@@ -454,9 +485,11 @@ enum RSAFile: String, CaseIterable, Sendable {
             let key = try RSA.PublicKey(certificate: leaf)
             #expect(key.modulusBitCount == 2048)
             #expect(key.verifies(archive.signature, digest: archive.checksum, .sha1), "\(archive.name)")
+            #if canImport(Security)
             let securityKey = try #require(securityRSAKey([UInt8](copying: leaf.publicKey)))
             #expect(SecKeyVerifySignature(securityKey, .rsaSignatureDigestPKCS1v15SHA1, Data(archive.checksum) as CFData,
                                           Data(archive.signature) as CFData, nil))
+            #endif
             var changed = archive.checksum
             changed[19] ^= 1
             #expect(!key.verifies(archive.signature, digest: changed, .sha1))
@@ -491,7 +524,9 @@ enum RSAFile: String, CaseIterable, Sendable {
     /// 48), and Security's own keys; values 0, 1, 2, n − 1, n − 2, random ones, and one whose first quotient digit
     /// is one too big even after Knuth's correction (the add-back: Hacker's Delight's divmnu case, normalized x's top
     /// limbs 2⁶³ − 1 and 2⁶³ over n′'s 2⁶³, 0, …, its low limb nonzero).
-    @Test func publicOperationMatchesSecurity() throws {
+    @Test(.appleReference("Security's raw RSA"))
+    func publicOperationMatchesSecurity() throws {
+        #if canImport(Security)
         func power(of two: Int) -> [UInt8] {
             // 2^two + 1, big-endian.
             var bytes = [UInt8](repeating: 0, count: two / 8 + 1)
@@ -558,6 +593,7 @@ enum RSAFile: String, CaseIterable, Sendable {
             let atN = key.publicOperation(n.span.bytes)
             #expect(atN == nil)
         }
+        #endif
     }
 
     /// Keys outside the supported ranges, and malformed or mislabeled DER.
@@ -627,8 +663,12 @@ enum RSAFile: String, CaseIterable, Sendable {
         try file.check(VectorSplit.shard(file.split.bulk, shard, of: Self.shards))
     }
 
-    @Test(arguments: [1024, 1536, 2048, 3072, 4096])
-    func security(bits: Int) throws { try RSATests.security(bits: bits, rounds: 1..<8, edges: false) }
+    @Test(.appleReference("Security's RSA keys and signatures"), arguments: [1024, 1536, 2048, 3072, 4096])
+    func security(bits: Int) throws {
+        #if canImport(Security)
+        try RSATests.security(bits: bits, rounds: 1..<8, edges: false)
+        #endif
+    }
 
     /// Every system root certificate signed with RSA: its self-signature verifies natively exactly when Security
     /// says it does (and ECDSA roots on P-256 and P-384 the same, through the same API; P-521 isn't implemented, and

@@ -1,10 +1,10 @@
 import Bytes
 import BytesTesting
 import BytesTestSupport
+import Disk
 import DiskTestSupport
 import Foundation
 import NativeAEA
-import System
 import Testing
 
 // Temporary directories (`TemporaryDirectory`, removed with their read-only files and ACLs), running tools

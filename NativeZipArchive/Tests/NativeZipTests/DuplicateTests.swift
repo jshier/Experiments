@@ -4,7 +4,6 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
-import System
 import Testing
 
 /// An archive's own duplicates: entries that are one item on the destination's volume (one name twice, a case pair,

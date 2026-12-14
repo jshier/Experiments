@@ -6,7 +6,6 @@ import DiskTestSupport
 import Foundation
 import NativeMacEncodings
 import NativeMacEncodingsTestSupport
-import System
 import Testing
 
 /// Every format encoded by the tests' encoders (checked against the Perl ones' fixtures in `EncoderTests`) and decoded:

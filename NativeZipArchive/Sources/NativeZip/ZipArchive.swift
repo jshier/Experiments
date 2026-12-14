@@ -4,7 +4,6 @@ internal import BytesFoundation
 import Disk
 import Foundation
 import Synchronization
-import System
 
 // MARK: - Model
 

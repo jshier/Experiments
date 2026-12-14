@@ -6,7 +6,6 @@ import NativeMacEncodings
 public import NativeRar
 public import NativeStuffIt
 public import NativeZip
-public import System
 
 /// How an archive is extracted: the same choices for every format, with ZIP's own in ``zip`` and the Apple formats'
 /// reading in ``read``.

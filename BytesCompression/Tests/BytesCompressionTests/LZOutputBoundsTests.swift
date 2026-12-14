@@ -1,6 +1,7 @@
 import Bytes
 import BytesCompression
-import Compression
+import BytesReferenceCodecs
+import BytesTesting
 import Testing
 
 // The LZ decoders near the ends of small outputs: real streams decoded into exactly sized outputs of 0 to 80 bytes
@@ -49,9 +50,9 @@ func guardedDecode(
     /// Exactly sized, one byte short, and half.
     static func capacities(_ size: Int) -> [Int] { Array(Set([size, max(size - 1, 0), size / 2])) }
 
-    @Test func lz4Raw() {
+    @Test(.appleReference("Compression")) func lz4Raw() {
         for (name, bytes) in Self.inputs {
-            let stream = appleEncode(bytes, COMPRESSION_LZ4_RAW)
+            let stream = appleEncode(bytes, .lz4Raw)
             for capacity in Self.capacities(bytes.count) {
                 let (result, output, intact) = guardedDecode(stream, capacity: capacity) { input, output throws(BytesError) in
                     try LZ4Decoder().decompressRaw(input, into: &output, decodedSize: bytes.count)
@@ -65,12 +66,12 @@ func guardedDecode(
 
     /// A raw block told to decode to fewer bytes than it holds, into exactly that many: the fast paths must not run
     /// past the end before the decoder finds out. (Into 20 bytes, the shortcut wrote 5 past; into 8, 8.)
-    @Test func lz4RawShortDecodedSize() {
+    @Test(.appleReference("Compression")) func lz4RawShortDecodedSize() {
         // Short sequences from the start (1 literal, a 4-byte match at offset 1, 20 times, then 5 literals): what the
         // shortcut takes, in a stream long enough for its input bound.
         let shortSequences = (0..<20).flatMap { _ in [0x10, 0x61, 0x01, 0x00] as [UInt8] } + [0x50] + Array("tail.".utf8)
-        let streams = Self.inputs.map { ($0.name, appleEncode($0.bytes, COMPRESSION_LZ4_RAW), $0.bytes.count) }
-            + [("short sequences", shortSequences, 105), ("text 300", appleEncode(LZSamples.text(300, seed: 1), COMPRESSION_LZ4_RAW), 300)]
+        let streams = Self.inputs.map { ($0.name, appleEncode($0.bytes, .lz4Raw), $0.bytes.count) }
+            + [("short sequences", shortSequences, 105), ("text 300", appleEncode(LZSamples.text(300, seed: 1), .lz4Raw), 300)]
         for (name, stream, size) in streams {
             for capacity in 0..<min(size, 80) {
                 let (result, _, intact) = guardedDecode(stream, capacity: capacity) { input, output throws(BytesError) in
@@ -85,14 +86,14 @@ func guardedDecode(
 
     /// The last block of a stream ending a few bytes before the output's end: LZ4 framed and LZFSE streams of a
     /// 64 KiB block and a small one.
-    @Test func smallLastBlocks() {
+    @Test(.appleReference("Compression")) func smallLastBlocks() {
         var decoder = LZFSEDecoder()
         for extra in [0, 1, 5, 15, 16, 17, 40] {
             let bytes = LZSamples.text(65_536 + extra, seed: UInt64(extra))
-            for (algorithm, label) in [(COMPRESSION_LZ4, "LZ4"), (COMPRESSION_LZFSE, "LZFSE")] {
+            for (algorithm, label) in [(AppleCompression.Algorithm.lz4, "LZ4"), (.lzfse, "LZFSE")] {
                 let stream = appleEncode(bytes, algorithm)
                 let (result, output, intact) = guardedDecode(stream, capacity: bytes.count) { input, output throws(BytesError) in
-                    algorithm == COMPRESSION_LZ4 ? try LZ4Decoder().decompressFramed(input, into: &output) : try decoder.decompressAll(input, into: &output)
+                    algorithm == .lz4 ? try LZ4Decoder().decompressFramed(input, into: &output) : try decoder.decompressAll(input, into: &output)
                 }
                 #expect(intact, "\(label) 65536 + \(extra)")
                 #expect(result == .success(stream.count) && output == bytes, "\(label) 65536 + \(extra)")
@@ -129,9 +130,9 @@ func guardedDecode(
         #expect(result == .success(stream.count) && output == Array("0123456789".utf8))
     }
 
-    @Test func lz4Framed() {
+    @Test(.appleReference("Compression")) func lz4Framed() {
         for (name, bytes) in Self.inputs {
-            let stream = appleEncode(bytes, COMPRESSION_LZ4)
+            let stream = appleEncode(bytes, .lz4)
             for capacity in Self.capacities(bytes.count) {
                 let (result, output, intact) = guardedDecode(stream, capacity: capacity) { input, output throws(BytesError) in
                     try LZ4Decoder().decompressFramed(input, into: &output)
@@ -142,12 +143,12 @@ func guardedDecode(
         }
     }
 
-    @Test func lzfse() throws {
+    @Test(.appleReference("Compression")) func lzfse() throws {
         var decoder = LZFSEDecoder()
         var encoder = LZFSEEncoder()
         for (name, bytes) in Self.inputs {
             let ours = try lzfseEncode(bytes, encoder: &encoder).get()
-            for stream in [appleEncode(bytes, COMPRESSION_LZFSE), ours] {
+            for stream in [appleEncode(bytes, .lzfse), ours] {
                 for capacity in Self.capacities(bytes.count) {
                     let (result, output, intact) = guardedDecode(stream, capacity: capacity) { input, output throws(BytesError) in
                         try decoder.decompressAll(input, into: &output)
