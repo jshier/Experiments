@@ -103,6 +103,9 @@ import Testing
         let valid = name.utf8ValidPrefixByteCount
         let text = String(copying: UTF8Span(validating: name.extracting(0..<valid))!)
         #expect(text == "café/漢")
+        #expect(String(validUTF8PrefixOf: name) == "café/漢")
+        #expect(String(validUTF8PrefixOf: Array("whole".utf8).span.bytes) == "whole")
+        #expect(String(validUTF8PrefixOf: [0xFF, 0x41].span.bytes).isEmpty)
     }
 
     /// Every one- and two-byte input's valid prefix, alone and after a valid character.

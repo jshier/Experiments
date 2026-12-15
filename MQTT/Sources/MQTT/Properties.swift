@@ -65,7 +65,7 @@ public enum MQTTProperty: ~Escapable {
     @_lifetime(reader: copy reader)
     static func read(_ identifier: UInt64, from reader: inout BigEndianBytesReader, checked: Bool) throws(BytesError) -> MQTTProperty {
         switch identifier {
-        case 0x01: try .payloadFormatIndicator(reader.read(Byte.self).rawValue)
+        case 0x01: try .payloadFormatIndicator(reader.read(UInt8.self))
         case 0x02: try .messageExpiryInterval(reader.read(UInt32.self))
         case 0x03: try .contentType(reader.readMQTTText(checked: checked))
         case 0x08: try .responseTopic(reader.readMQTTText(checked: checked))
@@ -77,23 +77,23 @@ public enum MQTTProperty: ~Escapable {
         case 0x13: try .serverKeepAlive(reader.read(UInt16.self))
         case 0x15: try .authenticationMethod(reader.readMQTTText(checked: checked))
         case 0x16: try .authenticationData(reader.read(bytesPrefixedBy: Byte2.self))
-        case 0x17: try .requestProblemInformation(reader.read(Byte.self).rawValue)
+        case 0x17: try .requestProblemInformation(reader.read(UInt8.self))
         case 0x18: try .willDelayInterval(reader.read(UInt32.self))
-        case 0x19: try .requestResponseInformation(reader.read(Byte.self).rawValue)
+        case 0x19: try .requestResponseInformation(reader.read(UInt8.self))
         case 0x1A: try .responseInformation(reader.readMQTTText(checked: checked))
         case 0x1C: try .serverReference(reader.readMQTTText(checked: checked))
         case 0x1F: try .reasonString(reader.readMQTTText(checked: checked))
         case 0x21: try .receiveMaximum(reader.read(UInt16.self))
         case 0x22: try .topicAliasMaximum(reader.read(UInt16.self))
         case 0x23: try .topicAlias(reader.read(UInt16.self))
-        case 0x24: try .maximumQoS(reader.read(Byte.self).rawValue)
-        case 0x25: try .retainAvailable(reader.read(Byte.self).rawValue)
+        case 0x24: try .maximumQoS(reader.read(UInt8.self))
+        case 0x25: try .retainAvailable(reader.read(UInt8.self))
         case 0x26:
             try .userProperty(name: reader.readMQTTText(checked: checked), value: reader.readMQTTText(checked: checked))
         case 0x27: try .maximumPacketSize(reader.read(UInt32.self))
-        case 0x28: try .wildcardSubscriptionAvailable(reader.read(Byte.self).rawValue)
-        case 0x29: try .subscriptionIdentifierAvailable(reader.read(Byte.self).rawValue)
-        case 0x2A: try .sharedSubscriptionAvailable(reader.read(Byte.self).rawValue)
+        case 0x28: try .wildcardSubscriptionAvailable(reader.read(UInt8.self))
+        case 0x29: try .subscriptionIdentifierAvailable(reader.read(UInt8.self))
+        case 0x2A: try .sharedSubscriptionAvailable(reader.read(UInt8.self))
         default: throw .invalidValue
         }
     }
@@ -299,8 +299,9 @@ public struct MQTTProperties: ~Escapable {
         var reader = BigEndianBytesReader(bytes)
         var seen = PropertySet.none
         while !reader.isAtEnd {
-            let identifier: UInt64
-            do throws(BytesError) { identifier = try reader.readMQTTVariableByteInteger() } catch { throw .malformed("property") }
+            let identifier = try rethrowing(as: { _ in MQTTError.malformed("property") }) { () throws(BytesError) in
+                try reader.readMQTTVariableByteInteger()
+            }
             // An unknown identifier is in no packet's set, so it's malformed too.
             guard allowed.contains(identifier) else { throw .malformed("property not allowed in this packet") }
             guard !seen.contains(identifier) || repeatable.contains(identifier) else { throw .protocolError("duplicate property") }
@@ -332,8 +333,9 @@ public struct MQTTProperties: ~Escapable {
         var reader = BigEndianBytesReader(bytes)
         var seen = PropertySet.none
         while !reader.isAtEnd {
-            let identifier: UInt64
-            do throws(BytesError) { identifier = try reader.readMQTTVariableByteInteger() } catch { throw .malformed("property") }
+            let identifier = try rethrowing(as: { _ in MQTTError.malformed("property") }) { () throws(BytesError) in
+                try reader.readMQTTVariableByteInteger()
+            }
             // An unknown identifier is in no packet's set, so it's malformed too.
             guard allowed.contains(identifier) else { throw .malformed("property not allowed in this packet") }
             guard !seen.contains(identifier) || repeatable.contains(identifier) else { throw .protocolError("duplicate property") }

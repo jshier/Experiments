@@ -104,11 +104,7 @@ struct RarContentSource: ContentSource {
                 state.packedChecks.record(entry: index, piece: pieceIndex)
             }
         }
-        do throws(RarError) {
-            try checksum.check()
-        } catch {
-            throw .source(error)
-        }
+        try rethrowing(as: EntryError<RarError>.source) { () throws(RarError) in try checksum.check() }
     }
 
     /// A compressed file alone in its stream, decoded by its writer a buffer at a time.
@@ -139,11 +135,7 @@ struct RarContentSource: ContentSource {
         // on asking for more (`limitExceeded`) has the file decoded again from its start with that model budgeted, below.
         let rar4 = data.rar4Version != nil
         if rar4 { slot.value.reader.limitPPMd(to: model) }
-        do throws(RarError) {
-            try slot.value.reader.start(index, continuing: false)
-        } catch {
-            throw .source(error)
-        }
+        try rethrowing(as: EntryError<RarError>.source) { () throws(RarError) in try slot.value.reader.start(index, continuing: false) }
         // What's been written: decoding again, the bytes up to here are decoded, checked against what was written (the
         // checksum so far), and dropped; the checksum, over what was written and what follows, checks the whole file.
         var written = 0
@@ -298,22 +290,14 @@ struct RarContentSource: ContentSource {
     private nonisolated(nonsending) static func finish(
         _ checksum: DataChecksum, overrun: Overrun, to output: inout FileOutput
     ) async throws(EntryError<RarError>) {
-        do throws(RarError) {
-            try checksum.check(overrun: overrun)
-        } catch {
-            throw .source(error)
-        }
+        try rethrowing(as: EntryError<RarError>.source) { () throws(RarError) in try checksum.check(overrun: overrun) }
         guard overrun.count > 0 else { return }
         try await write(overrun.bytes.span.bytes, to: &output)
     }
 
     @inline(__always)
     private nonisolated(nonsending) static func write(_ bytes: RawSpan, to output: inout FileOutput) async throws(EntryError<RarError>) {
-        do throws(DiskError) {
-            try await output.write(bytes)
-        } catch {
-            throw .disk(error)
-        }
+        try await rethrowingAsync(as: EntryError<RarError>.disk) { () async throws(DiskError) in try await output.write(bytes) }
     }
 }
 

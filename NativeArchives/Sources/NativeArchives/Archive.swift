@@ -1,3 +1,4 @@
+import Bytes
 public import Disk
 import Foundation
 public import Native7z
@@ -227,18 +228,25 @@ package struct Archive: Sendable {
         case .zip: reader = try ZipReading.open(path, credentials: credentials)
         case .appleEncryptedArchive: reader = try .appleEncryptedArchive(openEncryptedArchive(path, credentials: credentials))
         case .appleArchive:
-            do throws(AEAError) { reader = try .appleArchive(AppleArchiveFile(path: path)) } catch { throw .appleArchive(error) }
+            reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
+                try Reader.appleArchive(AppleArchiveFile(path: path))
+            }
         case .xip:
-            do throws(AEAError) { reader = try .xip(XIPArchive(path: path)) } catch { throw .appleArchive(error) }
+            reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in try Reader.xip(XIPArchive(path: path)) }
         case .compressedFile:
             // A compressed tar or cpio (by its first decoded bytes) is extracted as the archive it holds.
             if let archive = try? StreamArchive(path: path) { return Archive(path: path, reader: .stream(archive)) }
-            do throws(AEAError) { reader = try .compressedFile(CompressedFile(path: path)) } catch { throw .appleArchive(error) }
+            reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
+                try Reader.compressedFile(CompressedFile(path: path))
+            }
         case .tar, .cpio:
-            do throws(AEAError) { reader = try .stream(StreamArchive(path: path)) } catch { throw .appleArchive(error) }
+            reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
+                try Reader.stream(StreamArchive(path: path))
+            }
         case .macEncoded:
-            let file: MacEncodedFile
-            do throws(MacEncodingError) { file = try MacEncodedFile(path: path) } catch { throw .macEncoding(error) }
+            let file = try rethrowing(as: { ArchiveError.macEncoding($0) }) { () throws(MacEncodingError) in
+                try MacEncodedFile(path: path)
+            }
             // A StuffIt archive inside is read through; anything else (or one this can't read) is the wrapped file.
             reader = try StuffItReading.openWrapped(in: file, path: path, credentials: credentials) ?? .macEncoded(file)
         case .sevenZip: reader = try SevenZipReading.open(path, credentials: credentials)

@@ -51,11 +51,8 @@ public extension XARArchive {
     ///   if the destination can't be used.
     @concurrent @discardableResult
     func extract(into destination: Destination, options: XARExtractionOptions = .init()) async throws(XARError) -> XARSummary {
-        let target: Destination
-        do throws(DiskError) {
-            target = try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
-        } catch {
-            throw XARError(error)
+        let target = try rethrowing(as: { XARError($0) }) { () throws(DiskError) in
+            try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
         }
         return try await XARExtractor.extract(self, into: target, options: options)
     }
@@ -65,11 +62,8 @@ public extension XARArchive {
     @concurrent @discardableResult
     func extract(to path: FilePath, options: XARExtractionOptions = .init()) async throws(XARError) -> XARSummary {
         let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
-        let target: Destination
-        do throws(DiskError) {
-            target = try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
-        } catch {
-            throw XARError(error)
+        let target = try rethrowing(as: { XARError($0) }) { () throws(DiskError) in
+            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await XARExtractor.extract(self, into: target, options: options)
     }
@@ -132,15 +126,13 @@ struct XARContentSource: ContentSource {
         var stepper = XARStepper(data: data)
         // Unsafe: a piece in the reader's buffer or the mapping. Safe: read below, before the next step reuses the buffer.
         while let piece = try unsafe stepper.next(with: &reader, in: archive) {
-            do throws(DiskError) {
+            try await rethrowingAsync(as: { XARError.disk($0) }) { () async throws(DiskError) in
                 // Unsafe: the piece's bytes, in the reader's buffer or the mapping, valid until the next step.
                 if resourceFork {
                     try await output.writeResourceFork(unsafe RawSpan(_unsafeBytes: piece))
                 } else {
                     try await output.write(unsafe RawSpan(_unsafeBytes: piece))
                 }
-            } catch {
-                throw .disk(error)
             }
         }
     }
@@ -180,11 +172,7 @@ struct XARStepper {
             if let (format, skip) = try XARMemberReader.format(data, input, in: catalog) {
                 compressed = true
                 consumed = skip
-                do throws(BytesError) {
-                    try reader.decompressor.reset(for: format)
-                } catch {
-                    throw .decoding(error, "")
-                }
+                try rethrowing(as: { XARError.decoding($0, "") }) { () throws(BytesError) in try reader.decompressor.reset(for: format) }
             } else {
                 guard data.length == data.size else { throw .sizeMismatch("") }
             }
@@ -374,7 +362,7 @@ enum XARExtractor {
             blob.append(name: name, value: attributeBytes.span.bytes)
         }
         let hasAttributes = !blob.bytes.isEmpty
-        do throws(DiskError) {
+        return try await rethrowingAsync(as: { XARError($0) }) { () async throws(DiskError) -> EntryToken? in
             let path = try EntryPath(validating: bytes.span.bytes)
             let token: EntryToken
             switch record.kind {
@@ -399,8 +387,6 @@ enum XARExtractor {
             }
             if hasAttributes { try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token) }
             return token
-        } catch {
-            throw XARError(error)
         }
     }
 }

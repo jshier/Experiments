@@ -251,10 +251,8 @@ package struct GzipFixedHeader: Hashable, Sendable {
         guard reader.remainingByteCount >= 10 else {
             let start = reader.position
             defer { reader.rewind(to: start) }
-            do throws(BytesError) {
-                guard try reader.expectIfComplete(magic) else { return nil }
-            } catch {
-                throw .invalidValue
+            guard try rethrowing(as: { _ in BytesError.invalidValue }, { () throws(BytesError) in try reader.expectIfComplete(magic) }) else {
+                return nil
             }
             if let flags = try? reader.read(Byte.self), !flags.isZero(GzipFlags.reserved) { throw .unsupported }
             return nil

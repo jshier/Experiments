@@ -77,10 +77,10 @@ public struct HTTPEntityTag: ~Escapable {
                 .| (vector .== SIMD16(repeating: 0x22)))
         }) else { throw .invalidEntityTag }
         do throws(BytesError) {
-            if isWeak { try writer.write(0x2F57 as UInt16, as: Byte2.self, .littleEndian) }
-            try writer.write(0x22 as UInt8)
+            if isWeak { try writer.write("W/") }
+            try writer.write("\"")
             try writer.write(opaque)
-            try writer.write(0x22 as UInt8)
+            try writer.write("\"")
         } catch {
             throw .outputTooSmall
         }

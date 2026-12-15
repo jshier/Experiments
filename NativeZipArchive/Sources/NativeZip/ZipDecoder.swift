@@ -262,11 +262,8 @@ public struct ZipDecoder: ~Copyable {
         }
         // Unsafe: a span over the payload, in the mapped archive and valid for the entry.
         let source = unsafe RawSpan(_unsafeBytes: payload)
-        let count: Int
-        do throws(BytesError) {
-            count = try chunks.fillInput { span in decryptor.decryptNext(from: source, into: &span) }
-        } catch {
-            throw ZipError(decoding: error, name.string)
+        let count = try rethrowing(as: { ZipError(decoding: $0, name.string) }) { () throws(BytesError) in
+            try chunks.fillInput { span in decryptor.decryptNext(from: source, into: &span) }
         }
         self.decryptor = decryptor
         return count
@@ -303,12 +300,10 @@ public struct ZipDecoder: ~Copyable {
             }
             format = mapped
         }
-        do throws(BytesError) {
-            // A small unencrypted entry decodes in one call into the output buffer (no window); a wrong size in the
-            // header makes it throw, as corrupt data.
+        // A small unencrypted entry decodes in one call into the output buffer (no window); a wrong size in the header
+        // makes it throw, as corrupt data.
+        try rethrowing(as: { ZipError(decoding: $0, name.string) }) { () throws(BytesError) in
             try chunks.start(format, decodedSize: size.flatMap { Int(exactly: $0) })
-        } catch {
-            throw ZipError(decoding: error, name.string)
         }
     }
 
@@ -328,11 +323,8 @@ public struct ZipDecoder: ~Copyable {
         // Unsafe: the pending input, read before it's consumed or refilled (see `ChunkedDecompressor.pendingInput`).
         let header = unsafe RawSpan(_unsafeBytes: chunks.pendingInput)
         guard header.byteCount >= headerSize else { throw .truncated("LZMA header for '\(name.string)'") }
-        let properties: LZMAProperties
-        do throws(BytesError) {
-            properties = try LZMAProperties(zipHeader: header)
-        } catch {
-            throw .unsupportedMethod(ZipArchive.Method.lzma, name.string)
+        let properties = try rethrowing(as: { _ in ZipError.unsupportedMethod(ZipArchive.Method.lzma, name.string) }) {
+            () throws(BytesError) in try LZMAProperties(zipHeader: header)
         }
         chunks.consumeInput(headerSize)
         guard let size, let count = Int(exactly: size) else { throw .decoding(.invalidValue, name.string) }

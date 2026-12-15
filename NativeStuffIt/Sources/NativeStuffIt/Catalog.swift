@@ -44,18 +44,3 @@ struct Record: Sendable {
         }
     }
 }
-
-/// Big-endian reads from the mapped archive (every StuffIt container is big-endian). The callers check bounds first.
-enum BigEndian {
-    static func byte(_ bytes: RawSpan, _ offset: Int) -> UInt8 {
-        bytes.load(fromByteOffset: offset, as: UInt8.self)
-    }
-
-    static func u16(_ bytes: RawSpan, _ offset: Int) -> UInt16 {
-        UInt16(byte(bytes, offset)) << 8 | UInt16(byte(bytes, offset + 1))
-    }
-
-    static func u32(_ bytes: RawSpan, _ offset: Int) -> UInt32 {
-        UInt32(u16(bytes, offset)) << 16 | UInt32(u16(bytes, offset + 2))
-    }
-}

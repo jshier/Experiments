@@ -1,3 +1,5 @@
+internal import Bytes
+
 /// Builds length-limited canonical Huffman codes from symbol frequencies, for the DEFLATE and Brotli
 /// encoders.
 ///
@@ -240,18 +242,6 @@ enum HuffmanCodeBuilder {
     /// `code`'s low `length` bits in reverse order.
     @inline(__always)
     static func reversed(_ code: UInt32, length: Int) -> UInt32 {
-        length == 0 ? 0 : code.bitSwapped &>> UInt32(32 &- length)
-    }
-}
-
-extension UInt32 {
-    /// The bits in reverse order: `rbit` on ARM.
-    @inline(__always)
-    var bitSwapped: UInt32 {
-        var value = self
-        value = (value & 0x5555_5555) &<< 1 | (value &>> 1) & 0x5555_5555
-        value = (value & 0x3333_3333) &<< 2 | (value &>> 2) & 0x3333_3333
-        value = (value & 0x0F0F_0F0F) &<< 4 | (value &>> 4) & 0x0F0F_0F0F
-        return value.byteSwapped
+        length == 0 ? 0 : code.bitReversed &>> UInt32(32 &- length)
     }
 }

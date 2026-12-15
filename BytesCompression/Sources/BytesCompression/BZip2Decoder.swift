@@ -136,10 +136,9 @@ enum BZip2Stream {
     static func startsStreamIfComplete(_ input: UnsafeRawPointer, count: Int, at start: Int) throws(BytesError) -> Bool {
         // Unsafe: a span over the input after `start`. Safe: `count` bytes at `input`, `start` at most `count`.
         var reader = unsafe LittleEndianBytesReader(RawSpan(_unsafeStart: input + start, byteCount: count &- start))
-        do throws(BytesError) {
-            guard try reader.expectIfComplete(streamMagic) else { return false }
-        } catch {
-            throw .invalidValue // Not bzip2.
+        // Any failure: not bzip2.
+        guard try rethrowing(as: { _ in BytesError.invalidValue }, { () throws(BytesError) in try reader.expectIfComplete(streamMagic) }) else {
+            return false
         }
         return reader.remainingByteCount >= 1
     }

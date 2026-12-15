@@ -194,6 +194,10 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 ### ASCII: tags, characters, and digits
 
 - ``ByteGroup/init(ascii:)``
+- ``ByteGroup/init(stringLiteral:)``
+- ``Bits/init(unicodeScalarLiteral:)``
+- ``GenericBytesWriter/write(_:)-(StaticString)``
+- ``GenericBytesReader/expect(_:)-(StaticString)``
 - ``GenericBytesReader/expect(_:_:)``
 - ``GenericBytesReader/read(_:asciiDigits:)``
 - ``GenericBytesReader/read(_:asciiDigitsUpTo:)``

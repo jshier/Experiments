@@ -66,13 +66,10 @@ public struct MQTTFrame: ~Copyable, ~Escapable {
         // Type and flags (the high and low nibbles of a byte), then the remaining length: `nil`, consuming
         // nothing, until both are there. Only these reads are on the stream's own cursor, where running out
         // means waiting; the body's are on its section, where it means malformed.
-        let fixedHeader: (byte: Byte, remainingLength: UInt64)?
-        do throws(BytesError) {
-            fixedHeader = try reader.ifComplete { reader throws(BytesError) in
+        let fixedHeader = try rethrowing(as: { _ in MQTTError.malformed("remaining length") }) { () throws(BytesError) in
+            try reader.ifComplete { reader throws(BytesError) in
                 try (reader.read(Byte.self), reader.readMQTTVariableByteInteger())
             }
-        } catch {
-            throw .malformed("remaining length")
         }
         guard let (header, length) = fixedHeader else { return nil }
         let remainingLength = Int(truncatingIfNeeded: length) // At most 268,435,455: 4 bytes of 7 bits.

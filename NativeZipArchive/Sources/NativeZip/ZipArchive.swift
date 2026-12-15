@@ -258,12 +258,7 @@ public struct ZipArchive: Sendable {
         self.path = path
         // Memory-map the archive (Disk's `MappedFile`) so large files aren't read into RAM up front. Everything
         // below parses `file.bytes` (a RawSpan) in place.
-        let file: MappedFile
-        do throws(DiskError) {
-            file = try MappedFile(path: path)
-        } catch {
-            throw ZipError(error)
-        }
+        let file = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in try MappedFile(path: path) }
         self.file = file
         (entries, comment, leadingByteCount) = try Self.readDirectory(file)
     }

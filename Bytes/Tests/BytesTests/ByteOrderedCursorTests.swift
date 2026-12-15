@@ -5,6 +5,35 @@ import Testing
 @Suite struct ByteOrderedCursorTests {
     enum Kind: UInt16 { case data = 0x0102, control = 0x0304 }
 
+    /// A byte read and written as an integer, spelled by its field type, on both kinds of cursor.
+    @Test func bytesAsIntegers() throws {
+        var storage = [UInt8](repeating: 0, count: 3)
+        var output = storage.mutableSpan
+        var writer = BigEndianBytesWriter(&output)
+        try writer.write(200, as: Byte.self)
+        try writer.write(UInt16(7), as: Byte.self)
+        try writer.write(Int8(5), as: Byte.self)
+        #expect(throws: BytesError.insufficientCapacity) { try writer.write(1, as: Byte.self) }
+        _ = consume writer
+        #expect(storage == [200, 7, 5])
+
+        var reader = BigEndianBytesReader(storage.span)
+        #expect(try reader.read(UInt32.self, as: Byte.self) == 200)
+        #expect(try reader.read(Int.self, as: Byte.self) == 7)
+        #expect(try reader.read(Int16.self, as: Byte.self) == 5)
+        #expect(throws: BytesError.insufficientData) { _ = try reader.read(Int.self, as: Byte.self) }
+
+        let bytes = try [UInt8](byteCapacity: 2) { (writer) throws(BytesError) in
+            try writer.write(UInt8(3), as: Bits<3>.self)
+            try writer.write(0xAB, as: Byte.self) // Mid-byte: the next 8 bits.
+            try writer.write(0, as: Bits<5>.self)
+        }
+        #expect(bytes == [0b0111_0101, 0b0110_0000])
+        var bits = BytesReader(bytes.span)
+        _ = try bits.read(Bits<3>.self)
+        #expect(try bits.read(Int.self, as: Byte.self) == 0xAB)
+    }
+
     @Test func bigEndianRoundTrip() throws {
         var storage = [UInt8](repeating: 0, count: 26)
         var output = storage.mutableSpan

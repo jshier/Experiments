@@ -34,21 +34,21 @@ func parseASCIILog(_ bytes: RawSpan) throws(BytesError) -> Int {
     var sum = 0
     while !reader.isAtEnd {
         sum &+= try reader.read(Int.self, asciiDigits: 4)
-        try reader.expect(Byte(ascii: "-"))
+        try reader.expect("-")
         sum &+= try reader.read(Int.self, asciiDigits: 2)
-        try reader.expect(Byte(ascii: "-"))
+        try reader.expect("-")
         sum &+= try reader.read(Int.self, asciiDigits: 2)
-        try reader.expect(Byte(ascii: "T"))
+        try reader.expect("T")
         sum &+= try reader.read(Int.self, asciiDigits: 2)
-        try reader.expect(Byte(ascii: ":"))
+        try reader.expect(":")
         sum &+= try reader.read(Int.self, asciiDigits: 2)
-        try reader.expect(Byte(ascii: ":"))
+        try reader.expect(":")
         sum &+= try reader.read(Int.self, asciiDigits: 2)
-        try reader.expect(Byte(ascii: " "))
+        try reader.expect(" ")
         sum &+= try reader.read(Int.self, asciiDigits: 3)
-        try reader.expect(Byte(ascii: " "))
+        try reader.expect(" ")
         sum &+= try reader.read(Int.self, asciiDigits: 6)
-        try reader.expect(Byte(ascii: "\n"))
+        try reader.expect("\n")
     }
     return sum
 }

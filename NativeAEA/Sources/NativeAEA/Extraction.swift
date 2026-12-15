@@ -244,20 +244,16 @@ public enum Extractor {
     ///   - quarantinesDestination: Whether the destination directory gets it too.
     public static func open(_ path: FilePath, options: AEAExtractionOptions, archivePath: FilePath, quarantinesDestination: Bool) throws(AEAError) -> Destination {
         let quarantine = options.copiesQuarantine ? Quarantine(copyingFrom: archivePath) : nil
-        do throws(DiskError) {
-            return try Destination(path, options: options.destination(quarantine: quarantine, quarantinesDestination: quarantinesDestination))
-        } catch {
-            throw AEAError(error)
+        return try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
+            try Destination(path, options: options.destination(quarantine: quarantine, quarantinesDestination: quarantinesDestination))
         }
     }
 
     /// The destination for the forms that take one: the caller's directory with the options' policies and the
     /// caller's quarantine.
     static func reopen(_ destination: Destination, options: AEAExtractionOptions) throws(AEAError) -> Destination {
-        do throws(DiskError) {
-            return try destination.reopened(with: options.destination(quarantine: destination.options.quarantine, quarantinesDestination: false))
-        } catch {
-            throw AEAError(error)
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
+            try destination.reopened(with: options.destination(quarantine: destination.options.quarantine, quarantinesDestination: false))
         }
     }
 
@@ -374,7 +370,7 @@ public struct SegmentContents: PieceSource, Sendable {
     }
 
     public func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<Never>) {
-        do throws(DiskError) {
+        try await rethrowingAsync(as: { EntryError<Never>.disk($0) }) { () async throws(DiskError) in
             if contents.buffer >= 0 {
                 // The job's reference keeps the buffer's bytes until `release`, after the write.
                 try await output.write(pool.bytes(contents.buffer, at: contents.offset, count: contents.count))
@@ -383,8 +379,6 @@ public struct SegmentContents: PieceSource, Sendable {
                 // Same, for the second buffer.
                 try await output.write(pool.bytes(contents.secondBuffer, at: contents.secondOffset, count: contents.secondCount))
             }
-        } catch {
-            throw .disk(error)
         }
     }
 
@@ -546,7 +540,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         blobByteCount = attributesCount + aclCount
         if type == .symbolicLink, entry.linkTarget == nil { throw .invalidArchive("a link without a target") }
         let pathStorage = path
-        do throws(DiskError) {
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
             let entryPath = try EntryPath(validating: pathStorage.span.bytes.extracting(0..<pathCount))
             switch type {
             case .regularFile where entry.hardLinkTarget != nil:
@@ -609,8 +603,6 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 statistics.otherEntries += 1
                 statistics.skippedEntries += 1
             }
-        } catch {
-            throw AEAError(error)
         }
     }
 
@@ -646,14 +638,12 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 SegmentContents(pool: pool).release(contents)
                 throw .invalidArchive("a small file spans more than two segments")
             }
-            do throws(DiskError) {
+            try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
                 try await planFile(size: size, contents: contents)
-            } catch {
-                throw AEAError(error)
             }
             return
         }
-        do throws(DiskError) {
+        try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
             if fileOffset == 0, count == size {
                 // The whole file in one buffer: one job.
                 pool.retain(buffer)
@@ -681,8 +671,6 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             guard let largeFile else { return }
             pool.retain(buffer)
             try await planner.piece(SegmentContents.Contents(buffer: buffer, offset: offset, count: count), of: largeFile, at: fileOffset, count: count)
-        } catch {
-            throw AEAError(error)
         }
     }
 
@@ -705,15 +693,13 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError) {
         // The root's (`._.` with no root entry to merge into): the folder is the extraction's, as Disk leaves it.
         guard path.byteCount > 0 else { return }
-        do throws(DiskError) {
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
             try planner.addAttachments(attributes: attributes, accessControlList: accessControlList, toPath: EntryPath(validating: path))
-        } catch {
-            throw AEAError(error)
         }
     }
 
     nonisolated(nonsending) mutating func endEntry() async throws(AEAError) {
-        do throws(DiskError) {
+        try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
             if entry.type == .regularFile, !skipContents, (entry.data?.count ?? 0) == 0 {
                 // An empty file: no data callbacks came.
                 try await planFile(size: 0, contents: SegmentContents.Contents())
@@ -721,8 +707,6 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             guard acceptsBlobs, token != EntryToken.none, !blobs.isEmpty else { return }
             if !extendedAttributes.isEmpty { try planner.addExtendedAttributes(blobs.span.bytes.extracting(extendedAttributes), to: token) }
             if !accessControlList.isEmpty { try planner.addAccessControlList(blobs.span.bytes.extracting(accessControlList), to: token) }
-        } catch {
-            throw AEAError(error)
         }
     }
 }

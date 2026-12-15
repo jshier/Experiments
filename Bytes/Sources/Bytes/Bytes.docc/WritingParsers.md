@@ -313,21 +313,25 @@ Tags, signatures, and numbers written as digits have their own reads, written th
 parser needs no hex constants or bit tricks for them:
 
 ```swift
-try reader.expect(Byte4(ascii: "qoif"))                 // a signature, as its characters
+try reader.expect("qoif")                               // a signature, as its characters
 switch try reader.read(Byte4.self) {                    // a PNG chunk type
-case Byte4(ascii: "IHDR"): …
-case Byte4(ascii: "IEND"): …
+case "IHDR": …
+case "IEND": …
 default: …
 }
 try reader.expect(0x184D_2204 as UInt32, .littleEndian) // a magic number as the specification writes it
 
 let year = try reader.read(Int.self, asciiDigits: 4)    // "2026": one load, checked and combined at once
-try reader.expect(Byte(ascii: "-"))
+try reader.expect("-")                                  // a `Byte`
 try writer.write(month, asciiDigits: 2)                 // "07"
+try writer.write("\r\n")                                // a `Byte2`, stored as one constant
 ```
 
-``ByteGroup/init(ascii:)`` folds to the integer you'd otherwise write in hex, in memory order (use it where it's
-evaluated, or in a computed property; a `static let` of it is initialized lazily). Single bytes have character
+ASCII literals are bytes: a one-character literal is a ``Byte``, and a longer one is a ``ByteGroup`` where its type
+is known (`case "IHDR":`, `let crlf: Byte2 = "\r\n"`) or text that ``GenericBytesWriter/write(_:)-(StaticString)``
+and ``GenericBytesReader/expect(_:)-(StaticString)`` take apart into groups. They fold to the integers you'd
+otherwise write in hex, in memory order, as ``ByteGroup/init(ascii:)`` does (use them where they're evaluated, or
+in a computed property; a `static let` of one is initialized lazily). Single bytes have character
 classes as `UInt8` properties (`isASCIIDigit`, `asciiDigitValue`, `asciiHexDigitValue`, `isASCIIWhitespace`,
 `asciiLowercased`), each a subtraction and one unsigned compare with no branch, and
 ``ByteLanes`` has the same classes for 16 bytes at once (``ByteLanes/asciiDigits``,

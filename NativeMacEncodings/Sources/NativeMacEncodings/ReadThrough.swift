@@ -86,11 +86,8 @@ public extension MacEncodedFile {
     /// The data fork decoded into an unlinked temporary file, mapped; the resource fork after it, if it's small and
     /// whole.
     private static func decodeBinHexData(_ mapped: MappedFile, textStart: Int) throws(MacEncodingError) -> (MappedFile, [UInt8]?) {
-        let descriptor: FileDescriptor
-        do throws(DiskError) {
-            descriptor = try MappedFile.unlinkedTemporaryFile()
-        } catch {
-            throw .disk(error)
+        let descriptor = try rethrowing(as: { MacEncodingError.disk($0) }) { () throws(DiskError) in
+            try MappedFile.unlinkedTemporaryFile()
         }
         defer { MappedFile.closeTemporaryFile(descriptor) }
         let pieceSize = 1 << 20
@@ -119,10 +116,8 @@ public extension MacEncodedFile {
         }
         try decoder.finishData()
         let resourceFork = decoder.header.resourceLength > 0 ? try? decoder.readResourceFork(limit: maximumResourceForkSize) : nil
-        do throws(Errno) {
-            return try (MappedFile(descriptor, count: total, access: .random), resourceFork)
-        } catch {
-            throw .disk(.system("mmap", path: "a temporary file", error))
+        return try rethrowing(as: { MacEncodingError.disk(.system("mmap", path: "a temporary file", $0)) }) { () throws(Errno) in
+            try (MappedFile(descriptor, count: total, access: .random), resourceFork)
         }
     }
 }

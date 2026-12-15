@@ -92,6 +92,25 @@ import Testing
         #expect(Array(buffer[..<6]) == [1, 2, 3, 4, 7, 8])
     }
 
+    /// Byte groups of every storage shape appended as exactly their bytes: 3-, 6-, and 15-byte groups are stored
+    /// wider than they are.
+    @Test func outputSpanAppendsByteGroups() {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let produced = buffer.withOutputRawSpan { output in
+            output.append(Byte2(ascii: "\r\n"))
+            output.append(Byte3(ascii: ", i"))
+            output.append(Byte4(ascii: "W/\"x"))
+            output.append(Byte6(ascii: "bytes "))
+            output.append(Byte8(ascii: "HTTP/1.1"))
+            output.append(Byte15(ascii: "0123456789abcde"))
+            output.append(Byte16(ascii: "fghijklmnopqrstu"))
+            return output.byteCount
+        }
+        let expected = Array("\r\n, iW/\"xbytes HTTP/1.10123456789abcdefghijklmnopqrstu".utf8)
+        #expect(produced == expected.count)
+        #expect(Array(buffer[..<produced]) == expected)
+    }
+
     @Test func withFreeCapacityAppendsNothingWhenItThrows() {
         var buffer = [UInt8](repeating: 0, count: 8)
         let produced = buffer.withOutputRawSpan { output in

@@ -99,32 +99,24 @@ extension Planner {
         }
     }
 
-    /// Runs `body` for items `0..<count` in `width` lanes (child tasks), each taking every `width`-th item and checking
-    /// for cancellation and a stop between items. Their work is file system calls, each blocking its thread: `width`
-    /// is the file system width.
+    /// Runs `body` for items `0..<count` on up to `width` workers (`forEachClaimed`), each claiming the next item and
+    /// checking for cancellation and a stop before it. Their work is file system calls, each blocking its thread:
+    /// `width` is the file system width. Claimed, not strided: the calls' costs vary widely (a hard link, a copy).
     private func inLanes(_ count: Int, width: Int, _ body: @escaping @Sendable (Int) throws(DiskError) -> Void) async throws(DiskError) {
         guard count > 0 else { return }
         let failure = FirstFailure()
         let context = context
-        let lanes = max(1, min(width, count))
-        await withDiscardingTaskGroup { group in
-            for lane in 0..<lanes {
-                group.addTask {
-                    var index = lane
-                    while index < count {
-                        if Task.isCancelled {
-                            failure.record(.cancelled)
-                            return
-                        }
-                        if context.isStopped { return }
-                        do throws(DiskError) {
-                            try body(index)
-                        } catch {
-                            if context.options.stopsOnFirstFailure { failure.record(error) }
-                        }
-                        index += lanes
-                    }
-                }
+        // Every item is claimed after cancellation too (`forEachClaimed`): each returns at once.
+        await forEachClaimed(count, workers: width, state: {}) { index, _ in
+            if Task.isCancelled {
+                failure.record(.cancelled)
+                return
+            }
+            if context.isStopped { return }
+            do throws(DiskError) {
+                try body(index)
+            } catch {
+                if context.options.stopsOnFirstFailure { failure.record(error) }
             }
         }
         if let error = failure.error {

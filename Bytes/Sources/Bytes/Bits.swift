@@ -4,7 +4,8 @@
 /// Use the aliases for the common widths: ``Bit``, ``Crumb``, ``Nibble``, and ``Byte``. Any other width
 /// works too, such as `Bits<3>` for a 3-bit field.
 ///
-/// Write values as integer or binary string literals, and work with single bits and halves directly:
+/// Write values as integer literals (a ``Byte`` also as a one-character ASCII literal, `"/"`), and work with
+/// single bits and halves directly:
 ///
 /// ```swift
 /// var flags: Byte = 0b1010_0000
@@ -12,7 +13,7 @@
 /// flags.toggleBit(at: 7)                // 0b0010_0001
 /// let type = flags.highHalf             // Nibble 0b0010
 /// flags.lowHalf = 0b1111                // 0b0010_1111
-/// let version: Nibble = "0100"
+/// let version: Nibble = 0b0100
 /// ```
 ///
 /// Bits are numbered from the least significant, bit 0, regardless of the ``BitOrder`` they're read in.
@@ -139,11 +140,14 @@ extension Bits: ExpressibleByIntegerLiteral {
     }
 }
 
-extension Bits: LosslessStringConvertible, ExpressibleByStringLiteral {
+extension Bits: LosslessStringConvertible {
     /// Parses binary digits, such as `"1010"`, `"0b1010"`, or `"1111_0000"`.
     ///
     /// Leading zeros are allowed, and so is `_` after the first digit, as in Swift literals. Returns `nil`
     /// if `description` has no digits, has any other character, or its value doesn't fit in `width` bits.
+    ///
+    /// For a ``Byte``, `Byte("1")` with a one-character literal is the ASCII literal (`0x31`), by literal
+    /// coercion; pass a `String` value to parse digits.
     ///
     /// - Parameter description: The binary digits, with an optional `0b` prefix.
     /// - Returns: The value, or `nil` if `description` isn't valid.
@@ -167,21 +171,6 @@ extension Bits: LosslessStringConvertible, ExpressibleByStringLiteral {
         }
         guard digits > 0 else { return nil }
         self.init(_unchecked: UInt8(value))
-    }
-
-    /// Creates a value from binary digits, such as `"1010"`. Traps if the string isn't valid.
-    ///
-    /// `Nibble("1010")` with a literal argument is this initializer (literal coercion), so it traps on invalid
-    /// input. Parse strings that aren't literals with ``init(_:)-(String)``, which returns `nil` instead.
-    ///
-    /// - Parameter value: The binary digits, as ``init(_:)-(String)`` accepts them.
-    /// - Precondition: `value` is valid binary digits that fit in `width` bits.
-    @export(implementation)
-    public init(stringLiteral value: String) {
-        guard let bits = Self(value) else {
-            preconditionFailure("\"\(value)\" isn't a binary value that fits in \(width) bits")
-        }
-        self = bits
     }
 
     /// The value as exactly `width` binary digits, such as `"0101"`.

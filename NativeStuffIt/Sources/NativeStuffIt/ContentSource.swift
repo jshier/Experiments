@@ -35,20 +35,12 @@ struct StuffItContentSource: ContentSource {
             // The resource fork first, as the archive stores it (Disk takes the forks in either order).
             if let fork = contents.resourceFork {
                 try await decode(fork, with: &slot.value) { (piece: RawSpan) throws(StuffItError) in
-                    do throws(DiskError) {
-                        try await output.writeResourceFork(piece)
-                    } catch {
-                        throw .disk(error)
-                    }
+                    try await rethrowingAsync(as: StuffItError.disk) { () throws(DiskError) in try await output.writeResourceFork(piece) }
                 }
             }
             if let fork = contents.dataFork {
                 try await decode(fork, with: &slot.value) { (piece: RawSpan) throws(StuffItError) in
-                    do throws(DiskError) {
-                        try await output.write(piece)
-                    } catch {
-                        throw .disk(error)
-                    }
+                    try await rethrowingAsync(as: StuffItError.disk) { () throws(DiskError) in try await output.write(piece) }
                 }
             }
         } catch {

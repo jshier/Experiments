@@ -117,21 +117,15 @@ enum StuffItSplit {
     static func join(_ parts: [FilePath], fields: Fields) throws(MacEncodingError) -> (file: MappedFile, header: MacBinary.Header) {
         let header = Self.header(fields)
         let total = header.resource.count + header.data.count
-        let descriptor: FileDescriptor
-        do throws(DiskError) {
-            descriptor = try MappedFile.unlinkedTemporaryFile()
-        } catch {
-            throw .disk(error)
+        let descriptor = try rethrowing(as: { MacEncodingError.disk($0) }) { () throws(DiskError) in
+            try MappedFile.unlinkedTemporaryFile()
         }
         defer { MappedFile.closeTemporaryFile(descriptor) }
         var written = 0
         for part in parts {
             if Task.isCancelled { throw .cancelled }
-            let mapped: MappedFile
-            do throws(DiskError) {
-                mapped = try MappedFile(path: part, access: .sequential)
-            } catch {
-                throw MacEncodingError(error)
+            let mapped = try rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in
+                try MappedFile(path: part, access: .sequential)
             }
             let piece = mapped.count - headerSize
             guard piece >= 0, written + piece <= total else { throw .invalid("StuffIt split file: the parts hold more than its forks") }
@@ -144,10 +138,8 @@ enum StuffItSplit {
             written += piece
         }
         guard written == total else { throw .truncated("StuffIt split file (\(parts.count) parts found)") }
-        do throws(Errno) {
-            return try (MappedFile(descriptor, count: total, access: .random), header)
-        } catch {
-            throw .disk(.system("mmap", path: "a temporary file", error))
+        return try rethrowing(as: { MacEncodingError.disk(.system("mmap", path: "a temporary file", $0)) }) { () throws(Errno) in
+            try (MappedFile(descriptor, count: total, access: .random), header)
         }
     }
 }

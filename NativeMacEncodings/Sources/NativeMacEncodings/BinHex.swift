@@ -292,14 +292,11 @@ struct BinHexDecoder: ~Copyable {
         // The name's length, the name, the fields; the CRC of all three after them.
         var reader = AlignedBytesReader(bytes.span.bytes)
         let start = reader.position
-        let fields: BinHex.Fields, expected: UInt16
-        do throws(BytesError) {
+        // 1 + 63 + 19 + 2 bytes, read from as many: can't throw.
+        let (fields, expected) = try rethrowing(as: { _ in MacEncodingError.invalid("BinHex header") }) {
+            () throws(BytesError) -> (BinHex.Fields, UInt16) in
             try reader.skip(byteCount: 1 + nameLength)
-            fields = try reader.read(BinHex.Fields.self)
-            expected = try reader.peek(Byte2.self, .bigEndian)
-        } catch {
-            // 1 + 63 + 19 + 2 bytes, read from as many: can't happen.
-            throw .invalid("BinHex header")
+            return try (reader.read(BinHex.Fields.self), reader.peek(Byte2.self, .bigEndian))
         }
         // The CRC follows the bytes it covers: checked where it starts.
         guard (try? reader.expectChecksum(CRC16.self, since: start, equals: expected)) != nil else {

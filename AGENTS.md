@@ -58,6 +58,11 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   and OS calls Swift's modules don't export. No algorithms, arithmetic chains, or fallbacks in C. "Swift compiles it
   worse" is a codegen problem to fix (Builtin, UInt128 carries, unrolling) or report, not a reason for C. Reference C
   libraries (zlib, brotli, zstd, xz, bzip2; unrar/7-Zip in scratch probes) only in tests, benchmarks, comparisons.
+- **Bytes first, then new shared API, custom code last**: start from what the Bytes libraries already offer (readers
+  and writers, `@BinaryRecord`, `BitFlag`, `ByteN(ascii:)`, `rethrowing(as:)`, BytesAsync's waits and loops, the
+  "Shared designs" primitives below); when they lack something a second user could need, add it to Bytes (or the
+  shared package its users reach) rather than to the client; write a custom helper only when it can't be reusable,
+  and say why in a comment. `Writeups/Bytes-API-Review-2026-12-15.md` lists the known gaps.
 - Don't touch project READMEs beyond what the user asks. Don't commit unless asked.
 - **Access control follows usage, not API stability**: nothing here is stable. `public` for what another package or
   the app uses, `package` for the package's own targets, `internal` otherwise; reshape public API freely, no

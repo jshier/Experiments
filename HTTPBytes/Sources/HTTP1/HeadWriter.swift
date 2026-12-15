@@ -16,11 +16,11 @@ public enum HTTP1HeadWriter {
         guard target.byteCount > 0, !target.containsByte(where: HTTPCharacters.targetStop) else { throw .invalidTarget }
         do {
             try method.withBytes { bytes throws(BytesError) in try writer.write(bytes) }
-            try writer.write(0x20 as UInt8)
+            try writer.write(" ")
             try writer.write(target)
-            try writer.write(0x20 as UInt8)
+            try writer.write(" ")
             try writeVersion(version, to: &writer)
-            try writer.write(0x0A0D as UInt16, as: Byte2.self, .littleEndian)
+            try writer.write("\r\n")
         } catch { throw .outOfRoom }
     }
 
@@ -36,14 +36,14 @@ public enum HTTP1HeadWriter {
             let digits = UInt32(0x20) | UInt32(0x30 &+ code / 100) &<< 8 | UInt32(0x30 &+ code / 10 % 10) &<< 16
                 | UInt32(0x30 &+ code % 10) &<< 24
             try writer.write(digits, as: Byte4.self, .littleEndian)
-            try writer.write(0x20 as UInt8)
+            try writer.write(" ")
             if let reasonPhrase {
                 try writer.write(reasonPhrase)
             } else {
                 let phrase = status.reasonPhrase
                 try writer.write(phrase.bytes)
             }
-            try writer.write(0x0A0D as UInt16, as: Byte2.self, .littleEndian)
+            try writer.write("\r\n")
         } catch { throw .outOfRoom }
     }
 
@@ -56,9 +56,9 @@ public enum HTTP1HeadWriter {
         guard !value.containsByte(where: HTTPCharacters.fieldValueStop) else { throw .invalidFieldValue }
         do {
             try writer.write(name)
-            try writer.write(0x203A as UInt16, as: Byte2.self, .littleEndian)
+            try writer.write(": ")
             try writer.write(value)
-            try writer.write(0x0A0D as UInt16, as: Byte2.self, .littleEndian)
+            try writer.write("\r\n")
         } catch { throw .outOfRoom }
     }
 
@@ -81,13 +81,13 @@ public enum HTTP1HeadWriter {
     /// Writes the empty line that ends a head.
     @inlinable
     public static func writeEnd(to writer: inout AlignedBytesWriter) throws(HTTP1HeadWriterError) {
-        do { try writer.write(0x0A0D as UInt16, as: Byte2.self, .littleEndian) } catch { throw .outOfRoom }
+        do { try writer.write("\r\n") } catch { throw .outOfRoom }
     }
 
     @inlinable
     static func writeVersion(_ version: HTTPVersion, to writer: inout AlignedBytesWriter) throws(BytesError) {
         // `HTTP/1.1` or `HTTP/1.0` as one little-endian word.
-        try writer.write(version == .http1_0 ? 0x302E_312F_5054_5448 as UInt64 : 0x312E_312F_5054_5448, as: Byte8.self, .littleEndian)
+        try writer.write(version == .http1_0 ? Byte8(ascii: "HTTP/1.0") : Byte8(ascii: "HTTP/1.1"))
     }
 }
 

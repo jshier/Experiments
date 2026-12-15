@@ -120,6 +120,31 @@ public extension OutputRawSpan {
         append(copying: bytes.bytes)
     }
 
+    /// Appends `group`'s `T.byteCount` bytes, in order: a tag or separator written as its bytes.
+    ///
+    /// ```swift
+    /// output.append(Byte2(ascii: "\r\n"))
+    /// ```
+    ///
+    /// The standard library's `append(_:as:)` can't take a byte group safely (a group isn't
+    /// `ConvertibleToBytes`, and a 3-, 5-, 6-, or 7-byte group's storage is wider than its bytes); this
+    /// stores exactly its bytes, as a writer's ``GenericBytesWriter/write(_:)-(T)`` does.
+    ///
+    /// - Parameter group: The bytes to append.
+    /// - Precondition: `group` fits the free capacity.
+    @inlinable @inline(__always)
+    mutating func append<T: ByteGroup>(_ group: T) {
+        precondition(T.byteCount <= freeCapacity, "Appending more bytes than an output span has room for")
+        // Unsafe: a span over the free capacity, which no safe API exposes, and an unchecked store into it. Safe:
+        // the span covers exactly the free capacity and ends with the closure, the group fits it (checked above),
+        // and exactly its bytes are counted as initialized.
+        unsafe withUnsafeMutableBytes { buffer, initializedCount in
+            var free = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: buffer[initializedCount...]))
+            unsafe Store.group(group, to: &free, at: 0)
+            initializedCount &+= T.byteCount
+        }
+    }
+
     /// Runs `body` with a span over the free capacity (or its first `byteCount` bytes), then appends the
     /// bytes `body` reports writing at the span's start: for code that writes through a `MutableRawSpan`, such
     /// as a decoder writing at its own offsets, or a cipher that encrypts in place and keeps fewer bytes than

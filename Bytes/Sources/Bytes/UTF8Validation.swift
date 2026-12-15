@@ -68,8 +68,10 @@ public extension RawSpan {
     ///
     /// ```swift
     /// let valid = name.utf8ValidPrefixByteCount
-    /// let text = String(copying: UTF8Span(validating: name.extracting(0..<valid))!) // Valid: can't be nil.
+    /// guard valid == name.byteCount else { … }
     /// ```
+    ///
+    /// For the prefix as a string, use `String(validUTF8PrefixOf:)`.
     ///
     /// What `UTF8Span(validating:)` accepts is valid: no overlong forms, surrogates, code points past U+10FFFF, or
     /// stray continuation bytes; a character the bytes end inside isn't counted. The bytes are validated at
@@ -80,6 +82,22 @@ public extension RawSpan {
         let ascii = _asciiPrefixBound
         if ascii == byteCount || _isValidUTF8(afterASCII: ascii) { return byteCount }
         return _utf8ErrorOffset(afterASCII: ascii)
+    }
+}
+
+public extension String {
+    /// `bytes` as far as they're valid UTF-8 (``Swift/RawSpan/utf8ValidPrefixByteCount``): a name, owner, or comment
+    /// from an archive kept as its tool keeps it, up to the first invalid character.
+    ///
+    /// ```swift
+    /// let owner = String(validUTF8PrefixOf: field)
+    /// ```
+    ///
+    /// - Parameter bytes: The bytes, valid UTF-8 or not.
+    @inlinable
+    init(validUTF8PrefixOf bytes: RawSpan) {
+        // Can't be nil: the prefix is valid.
+        self.init(copying: UTF8Span(validating: bytes.extracting(0..<bytes.utf8ValidPrefixByteCount))!)
     }
 }
 

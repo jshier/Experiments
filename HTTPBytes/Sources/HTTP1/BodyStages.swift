@@ -158,7 +158,7 @@ public struct HTTP1Chunker: Sendable, ByteTransform, ResettableByteTransform {
             guard take > 0 else { return TransformProgress(consumed: 0, produced: 0, status: .needsOutput) }
             Self.appendSizeLine(take, to: &output)
             output.append(copying: input.extracting(0..<take))
-            output.append((0x0A0D as UInt16).littleEndian, as: UInt16.self)
+            output.append(Byte2(ascii: "\r\n"))
             consumed = take
             if take < input.byteCount {
                 return TransformProgress(consumed: consumed, produced: output.byteCount &- start, status: .needsOutput)
@@ -169,8 +169,7 @@ public struct HTTP1Chunker: Sendable, ByteTransform, ResettableByteTransform {
                 return TransformProgress(consumed: consumed, produced: output.byteCount &- start, status: .needsOutput)
             }
             // "0" CR LF CR LF: the last chunk and an empty trailer section.
-            output.append(0x30 as UInt8, as: UInt8.self)
-            output.append((0x0A0D_0A0D as UInt32).littleEndian, as: UInt32.self)
+            output.append(Byte5(ascii: "0\r\n\r\n"))
             ended = true
             return TransformProgress(consumed: consumed, produced: output.byteCount &- start, status: .finished)
         }
@@ -186,6 +185,6 @@ public struct HTTP1Chunker: Sendable, ByteTransform, ResettableByteTransform {
             output.append(nibble < 10 ? 0x30 &+ nibble : 0x57 &+ nibble, as: UInt8.self)
             shift &-= 4
         }
-        output.append((0x0A0D as UInt16).littleEndian, as: UInt16.self)
+        output.append(Byte2(ascii: "\r\n"))
     }
 }

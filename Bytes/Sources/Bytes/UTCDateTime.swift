@@ -7,7 +7,7 @@
 ///
 /// ```swift
 /// let year = try reader.read(Int.self, asciiDigits: 4)
-/// try reader.expect(Byte(ascii: "-"))
+/// try reader.expect("-")
 /// …
 /// let time = try UTCDateTime(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
 /// let date = Date(timeIntervalSince1970: TimeInterval(time.secondsSince1970))

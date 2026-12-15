@@ -554,7 +554,7 @@ import Glibc
                 let bytes = Array(text.utf8) + [0x0A] + Array("next".utf8)
                 var reader = AlignedBytesReader(bytes.span)
                 #expect(try String(copying: reader.read(utf8TerminatedBy: 0x0A)) == text)
-                #expect(try reader.read(Byte4.self) == Byte4(ascii: "next"))
+                #expect(try reader.read(Byte4.self) == "next")
             }
         }
         let invalid: [UInt8] = [0x61, 0xC3, 0x28, 0x00]

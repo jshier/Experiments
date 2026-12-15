@@ -62,7 +62,7 @@ public extension GenericBytesReader {
     ///   can't represent the value. Nothing is consumed either way.
     @export(implementation) @inline(__always)
     mutating func read<I: FixedWidthInteger>(_ type: I.Type, asField fieldType: Byte.Type) throws(BytesError) -> I {
-        let byte = try peek(Byte.self).rawValue
+        let byte = try peek(UInt8.self)
         guard let value = Self._fieldValue(I.self, byte, byteCount: 1) else { throw .invalidValue }
         _advance(bitCount: 8)
         return value
@@ -79,7 +79,7 @@ public extension GenericBytesReader {
     @export(implementation) @inline(__always)
     mutating func read<R: RawRepresentable>(_ type: R.Type, asField fieldType: Byte.Type) throws(BytesError) -> R
         where R.RawValue: FixedWidthInteger {
-        let byte = try peek(Byte.self).rawValue
+        let byte = try peek(UInt8.self)
         guard let rawValue = Self._fieldValue(R.RawValue.self, byte, byteCount: 1),
               let value = R(rawValue: rawValue) else { throw .invalidValue }
         _advance(bitCount: 8)

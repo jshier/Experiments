@@ -50,12 +50,7 @@ public struct SevenZipArchive: Sendable {
     ///   ``SevenZipError/incorrectPassword(_:)`` (`"header"`) for an encrypted header; ``SevenZipError/unsupportedMethod(_:_:)``
     ///   and ``SevenZipError/unsupportedFeature(_:)`` for a header this reader can't decode.
     public init(path: FilePath, password: String? = nil) throws(SevenZipError) {
-        let file: MappedFile
-        do throws(DiskError) {
-            file = try MappedFile(path: path)
-        } catch {
-            throw SevenZipError(error)
-        }
+        let file = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in try MappedFile(path: path) }
         self.path = path
         storage = try ArchiveStorage.open(file, path: path, password: password.map(AESProperties.passwordBytes))
     }

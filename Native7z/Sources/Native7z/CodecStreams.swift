@@ -19,10 +19,8 @@ final class DecoderStream: ByteStream {
 
     /// Starts a stream of `format` with `size` bytes of output.
     func reset(format: DecompressionFormat, size: Int) throws(SevenZipError) {
-        do throws(BytesError) {
+        try rethrowing(as: { _ in SevenZipError.unsupportedFeature("the coder's properties") }) { () throws(BytesError) in
             try decompressor.reset(for: format)
-        } catch {
-            throw .unsupportedFeature("the coder's properties")
         }
         remaining = size
         inputEnded = false

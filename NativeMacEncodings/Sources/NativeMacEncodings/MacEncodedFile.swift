@@ -140,11 +140,8 @@ public final class MacEncodedFile: Sendable {
     ///   header that's cut short, malformed, or fails its CRC; ``MacEncodingError/disk(_:)`` if it can't be opened or
     ///   mapped.
     public init(path: FilePath) throws(MacEncodingError) {
-        let mapped: MappedFile
-        do throws(DiskError) {
-            mapped = try MappedFile(path: path, access: .sequential)
-        } catch {
-            throw MacEncodingError(error)
+        let mapped = try rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in
+            try MappedFile(path: path, access: .sequential)
         }
         let fallback = MacNames.fallback(archiveName: path.lastComponent?.string ?? "")
         let bytes = mapped.bytes

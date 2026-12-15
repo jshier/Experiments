@@ -209,11 +209,8 @@ public extension RarArchive {
     func extract(
         into destination: Destination, options: RarExtractionOptions = .init(), observer: RarExtractionObserver = .init()
     ) async throws(RarError) -> RarSummary {
-        let target: Destination
-        do throws(DiskError) {
-            target = try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
-        } catch {
-            throw RarError(error)
+        let target = try rethrowing(as: RarError.init) { () throws(DiskError) in
+            try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
         }
         return try await RarExtractor.extract(storage.with(password: options.password), into: target, options: options, observer: observer)
     }
@@ -225,11 +222,8 @@ public extension RarArchive {
         to path: FilePath, options: RarExtractionOptions = .init(), observer: RarExtractionObserver = .init()
     ) async throws(RarError) -> RarSummary {
         let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
-        let target: Destination
-        do throws(DiskError) {
-            target = try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
-        } catch {
-            throw RarError(error)
+        let target = try rethrowing(as: RarError.init) { () throws(DiskError) in
+            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await RarExtractor.extract(storage.with(password: options.password), into: target, options: options, observer: observer)
     }

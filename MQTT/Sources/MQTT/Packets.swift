@@ -181,20 +181,17 @@ public struct MQTTConnect: ~Escapable {
     @_lifetime(body: copy body)
     init(reading body: inout BigEndianBytesReader) throws(MQTTError) {
         // A server answers another protocol name or version with CONNACK 0x84 [MQTT-3.1.2-2].
-        do throws(BytesError) { try body.expect(Self.protocolName) } catch {
-            throw error == .mismatch ? MQTTError(.unsupportedProtocolVersion, "protocol name") : .malformed("protocol name")
+        try rethrowing(as: { $0 == .mismatch ? MQTTError(.unsupportedProtocolVersion, "protocol name") : .malformed("protocol name") }) {
+            () throws(BytesError) in try body.expect(Self.protocolName)
         }
-        do throws(BytesError) { try body.expect(Self.protocolVersion) } catch {
-            throw error == .mismatch ? MQTTError(.unsupportedProtocolVersion, "protocol version") : .malformed("protocol version")
+        try rethrowing(as: { $0 == .mismatch ? MQTTError(.unsupportedProtocolVersion, "protocol version") : .malformed("protocol version") }) {
+            () throws(BytesError) in try body.expect(Self.protocolVersion)
         }
         // The connect flags (`ConnectFlags`), then the keep-alive.
-        let connectFlags: Byte
-        do throws(BytesError) {
-            connectFlags = try body.read(Byte.self)
-            keepAlive = try body.read(UInt16.self)
-        } catch {
-            throw .malformed("connect header")
+        let (connectFlags, keepAlive) = try rethrowing(as: { _ in MQTTError.malformed("connect header") }) { () throws(BytesError) in
+            try (body.read(Byte.self), body.read(UInt16.self))
         }
+        self.keepAlive = keepAlive
         guard connectFlags.isClear(ConnectFlags.reserved) else { throw .malformed("reserved connect flag") }
         cleanStart = connectFlags[ConnectFlags.cleanStart]
         let flags = (
@@ -305,13 +302,10 @@ public struct MQTTConnectAcknowledgement: ~Escapable {
     @_lifetime(body: copy body)
     init(reading body: inout BigEndianBytesReader) throws(MQTTError) {
         // The flags (`ConnectAcknowledgeFlags`).
-        let flags: Byte
-        do throws(BytesError) {
-            flags = try body.read(Byte.self)
-            reasonCode = try body.read(MQTTReasonCode.self, as: Byte.self)
-        } catch {
-            throw .malformed("connect acknowledge flags")
+        let (flags, reasonCode) = try rethrowing(as: { _ in MQTTError.malformed("connect acknowledge flags") }) { () throws(BytesError) in
+            try (body.read(Byte.self), body.read(MQTTReasonCode.self, as: Byte.self))
         }
+        self.reasonCode = reasonCode
         guard flags.isZero(ConnectAcknowledgeFlags.reserved) else { throw .malformed("reserved connect acknowledge flags") }
         sessionPresent = flags[ConnectAcknowledgeFlags.sessionPresent]
         try Self.check(reasonCode, sessionPresent: sessionPresent)

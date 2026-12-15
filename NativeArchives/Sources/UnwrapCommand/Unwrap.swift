@@ -390,10 +390,8 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
         if format == .xip, noVerify || untrustedChain {
             // `--no-verify` skips what `xip --expand` skips: the signature and the content's SHA-1.
             let check: XIPSignatureCheck = noVerify ? .none : .untrustedCertificateChain
-            do throws(AEAError) {
-                return try Archive(path: path, reader: .xip(XIPArchive(path: path, signature: check)))
-            } catch {
-                throw .appleArchive(error)
+            return try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
+                try Archive(path: path, reader: .xip(XIPArchive(path: path, signature: check)))
             }
         }
         return try Archive.open(path, credentials: credentials)
@@ -423,10 +421,8 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
 
     /// A key or password file's bytes.
     private static func contents(of file: String) throws(ArchiveError) -> [UInt8] {
-        do throws(DiskError) {
-            return try InputFile.contents(of: FilePath(file), maximumCount: keyFileLimit)
-        } catch {
-            throw .disk(error)
+        try rethrowing(as: { ArchiveError.disk($0) }) { () throws(DiskError) in
+            try InputFile.contents(of: FilePath(file), maximumCount: keyFileLimit)
         }
     }
 
@@ -498,10 +494,8 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
             // `validate()` checked that the sum fits.
             range = start..<(rangeSize.map { start + $0 } ?? max(start, aea.rootHeader.rawSize))
         }
-        do throws(AEAError) {
-            _ = try await aea.decrypt(to: output, range: range, overwrite: overwrite, options: options.read)
-        } catch {
-            throw .appleArchive(error)
+        _ = try await rethrowingAsync(as: { ArchiveError.appleArchive($0) }) { () async throws(AEAError) in
+            try await aea.decrypt(to: output, range: range, overwrite: overwrite, options: options.read)
         }
         return true
     }
@@ -511,13 +505,11 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
         guard case let .appleEncryptedArchive(aea) = archive.reader else {
             throw .option("--authenticate checks an Apple Encrypted Archive (.aea), and this is \(archive.format)")
         }
-        do throws(AEAError) {
-            let statistics = try await aea.authenticate(options: options.read)
-            if verbose {
-                Console.out("\(aea.segments.count) segments authenticated (\(statistics.fileBytes) bytes) in \(Int((statistics.seconds * 1_000).rounded())) ms")
-            }
-        } catch {
-            throw .appleArchive(error)
+        let statistics = try await rethrowingAsync(as: { ArchiveError.appleArchive($0) }) { () async throws(AEAError) in
+            try await aea.authenticate(options: options.read)
+        }
+        if verbose {
+            Console.out("\(aea.segments.count) segments authenticated (\(statistics.fileBytes) bytes) in \(Int((statistics.seconds * 1_000).rounded())) ms")
         }
         return true
     }

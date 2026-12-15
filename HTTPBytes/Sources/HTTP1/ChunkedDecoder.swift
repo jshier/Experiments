@@ -294,19 +294,18 @@ public enum HTTP1ChunkedEncoder {
     public static func writeSizeLine(_ byteCount: Int, to writer: inout AlignedBytesWriter) throws(BytesError) {
         precondition(byteCount > 0, "a chunk's size; the last chunk is `writeLastChunk`")
         try writer.write(byteCount, asciiHexDigits: (Int.bitWidth &- byteCount.leadingZeroBitCount &+ 3) / 4)
-        try writer.write(0x0A0D as UInt16, as: Byte2.self, .littleEndian)
+        try writer.write("\r\n")
     }
 
     /// Writes the CR LF after a chunk's data.
     @inlinable
     public static func writeChunkEnd(to writer: inout AlignedBytesWriter) throws(BytesError) {
-        try writer.write(0x0A0D as UInt16, as: Byte2.self, .littleEndian)
+        try writer.write("\r\n")
     }
 
     /// Writes the last chunk and an empty trailer section: `0` CR LF CR LF.
     @inlinable
     public static func writeLastChunk(to writer: inout AlignedBytesWriter) throws(BytesError) {
-        try writer.write(0x30 as UInt8)
-        try writer.write(0x0A0D_0A0D as UInt32, as: Byte4.self, .littleEndian)
+        try writer.write("0\r\n\r\n")
     }
 }

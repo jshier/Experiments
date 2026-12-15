@@ -56,11 +56,8 @@ struct SignatureHeader {
         guard hasMagic(bytes) else { throw .notA7zArchive }
         var reader = AlignedBytesReader(bytes)
         let start = reader.position
-        let header: SignatureHeader
-        do throws(BytesError) {
-            header = try reader.read(SignatureHeader.self)
-        } catch {
-            throw .truncated("the signature header")
+        let header = try rethrowing(as: { _ in SevenZipError.truncated("the signature header") }) { () throws(BytesError) in
+            try reader.read(SignatureHeader.self)
         }
         // The start header's CRC comes before the start header's bytes (the last 20 of the record): their own compare,
         // not `expectChecksum`'s bytes-then-checksum order.
@@ -197,7 +194,7 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     // stopped).
 
     mutating func byte() throws(SevenZipError) -> UInt8 {
-        try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(Byte.self).rawValue }
+        try rethrowing(as: { _ in malformed }) { () throws(BytesError) in try reader.read(UInt8.self) }
     }
 
     mutating func uint32() throws(SevenZipError) -> UInt32 {

@@ -92,14 +92,158 @@ public extension ByteGroup {
     init(ascii text: StaticString) {
         precondition(text.hasPointerRepresentation && text.utf8CodeUnitCount == Self.byteCount,
                      "An ASCII literal must have exactly as many characters as the group has bytes")
+        self = Self._ascii(text, from: 0)
+    }
+
+    /// The group written as its ASCII text: `let crlf: Byte2 = "\r\n"`, `case "IHDR":` in a switch over a
+    /// ``Byte4``. The same as ``init(ascii:)``, and as cheap.
+    ///
+    /// - Parameter text: Exactly ``byteCount`` ASCII characters.
+    /// - Precondition: `text` is ``byteCount`` bytes of UTF-8, each below 0x80.
+    @export(implementation) @inline(__always)
+    init(stringLiteral text: StaticString) {
+        self.init(ascii: text)
+    }
+}
+
+extension ByteGroup {
+    /// The ``byteCount`` ASCII bytes of `text` from `offset`, first byte least significant.
+    ///
+    /// - Precondition: `text` has a pointer representation and at least `offset + byteCount` code units (the
+    ///   caller checks); each byte is below 0x80.
+    @export(implementation) @inline(__always)
+    static func _ascii(_ text: StaticString, from offset: Int) -> Self {
         var value: Integer = 0
-        for index in 0..<Self.byteCount {
-            // Unsafe: reads the literal's UTF-8. Safe: it has `byteCount` code units (checked above).
-            let byte = unsafe text.utf8Start[index]
+        for index in 0..<byteCount {
+            // Unsafe: reads the literal's UTF-8. Safe: the caller checked it has `offset + byteCount` code units.
+            let byte = unsafe text.utf8Start[offset &+ index]
             precondition(byte < 0x80, "An ASCII literal must be ASCII")
             value |= Integer(truncatingIfNeeded: byte) &<< (8 &* index)
         }
-        self.init(littleEndian: value)
+        return Self(littleEndian: value)
+    }
+}
+
+extension Bits: ExpressibleByUnicodeScalarLiteral where width == 8 {
+    /// A byte written as its ASCII character: `let separator: Byte = "/"`, `writer.write("/")`, `case "5":`.
+    /// The same as ``init(ascii:)-(Unicode.Scalar)``, and as cheap: it folds to the constant.
+    ///
+    /// - Parameter character: An ASCII character.
+    /// - Precondition: `character` is ASCII.
+    @export(implementation) @inline(__always)
+    public init(unicodeScalarLiteral character: Unicode.Scalar) {
+        self.init(ascii: character)
+    }
+}
+
+public extension GenericBytesWriter {
+    /// Writes the ASCII bytes of `text`: `writer.write("\r\n")`, `writer.write("HTTP/1.1")`. With a literal it
+    /// stores constants, as writing ``ByteGroup/init(ascii:)`` groups does; a one-character literal is a ``Byte``
+    /// (``write(_:)-(Byte)``). Works mid-byte after a bit-level write.
+    ///
+    /// - Parameter text: ASCII text, usually a literal.
+    /// - Throws: ``BytesError/insufficientCapacity`` if fewer whole bytes remain than `text` has. Nothing is
+    ///   written.
+    /// - Precondition: every byte of `text` is below 0x80.
+    @export(implementation) @inline(__always) @_disfavoredOverload
+    mutating func write(_ text: StaticString) throws(BytesError) {
+        guard text.hasPointerRepresentation else { return try write(Byte(ascii: text.unicodeScalar)) }
+        let count = text.utf8CodeUnitCount
+        var offset = 0
+        if count > 16 {
+            // Whole 16-byte groups first, each with room (checked once, so nothing is written on failure).
+            guard remainingByteCount >= count else { throw .insufficientCapacity }
+            while count &- offset > 16 {
+                try write(Byte16._ascii(text, from: offset))
+                offset &+= 16
+            }
+        }
+        switch count &- offset {
+        case 0: break
+        case 1:
+            // Unsafe: reads the literal's UTF-8. Safe: `offset` is below its count (this case).
+            let byte = unsafe text.utf8Start[offset]
+            precondition(byte < 0x80, "An ASCII literal must be ASCII")
+            try write(Byte(_unchecked: byte))
+        case 2: try write(Byte2._ascii(text, from: offset))
+        case 3: try write(Byte3._ascii(text, from: offset))
+        case 4: try write(Byte4._ascii(text, from: offset))
+        case 5: try write(Byte5._ascii(text, from: offset))
+        case 6: try write(Byte6._ascii(text, from: offset))
+        case 7: try write(Byte7._ascii(text, from: offset))
+        case 8: try write(Byte8._ascii(text, from: offset))
+        case 9: try write(Byte9._ascii(text, from: offset))
+        case 10: try write(Byte10._ascii(text, from: offset))
+        case 11: try write(Byte11._ascii(text, from: offset))
+        case 12: try write(Byte12._ascii(text, from: offset))
+        case 13: try write(Byte13._ascii(text, from: offset))
+        case 14: try write(Byte14._ascii(text, from: offset))
+        case 15: try write(Byte15._ascii(text, from: offset))
+        default: try write(Byte16._ascii(text, from: offset))
+        }
+    }
+}
+
+public extension GenericBytesReader {
+    /// Consumes `text`'s ASCII bytes if they're next: `try reader.expect("qoif")`. With a literal it compares
+    /// against a constant, as expecting a ``ByteGroup/init(ascii:)`` group does; a one-character literal is a
+    /// ``Byte`` (``expect(_:)-(Byte)``).
+    ///
+    /// - Parameter text: ASCII text, usually a literal.
+    /// - Throws: ``BytesError/insufficientData`` if fewer whole bytes remain; ``BytesError/mismatch`` if the
+    ///   next bytes differ. Nothing is consumed either way.
+    /// - Precondition: every byte of `text` is below 0x80.
+    @export(implementation) @inline(__always) @_disfavoredOverload
+    mutating func expect(_ text: StaticString) throws(BytesError) {
+        guard text.hasPointerRepresentation else { return try expect(Byte(ascii: text.unicodeScalar)) }
+        let count = text.utf8CodeUnitCount
+        if count <= 16 { return try _expectASCII(text, from: 0, count: count) }
+        // Longer text: whole 16-byte groups, then the rest, back to the start on a mismatch (groups consume
+        // whole bytes, so the byte offset is all that moves).
+        guard remainingByteCount >= count else { throw .insufficientData }
+        let start = _byteOffset
+        do throws(BytesError) {
+            var offset = 0
+            while count &- offset > 16 {
+                try expect(Byte16._ascii(text, from: offset))
+                offset &+= 16
+            }
+            try _expectASCII(text, from: offset, count: count &- offset)
+        } catch {
+            _byteOffset = start
+            throw error
+        }
+    }
+
+    /// Expects `count` (0 through 16) of `text`'s ASCII bytes from `offset`, as one group.
+    ///
+    /// - Precondition: `text` has a pointer representation and at least `offset + count` code units (the caller
+    ///   checks); each byte is below 0x80.
+    @export(implementation) @inline(__always)
+    mutating func _expectASCII(_ text: StaticString, from offset: Int, count: Int) throws(BytesError) {
+        switch count {
+        case 0: break
+        case 1:
+            // Unsafe: reads the literal's UTF-8. Safe: the caller checked it has `offset + 1` code units.
+            let byte = unsafe text.utf8Start[offset]
+            precondition(byte < 0x80, "An ASCII literal must be ASCII")
+            try expect(Byte(_unchecked: byte))
+        case 2: try expect(Byte2._ascii(text, from: offset))
+        case 3: try expect(Byte3._ascii(text, from: offset))
+        case 4: try expect(Byte4._ascii(text, from: offset))
+        case 5: try expect(Byte5._ascii(text, from: offset))
+        case 6: try expect(Byte6._ascii(text, from: offset))
+        case 7: try expect(Byte7._ascii(text, from: offset))
+        case 8: try expect(Byte8._ascii(text, from: offset))
+        case 9: try expect(Byte9._ascii(text, from: offset))
+        case 10: try expect(Byte10._ascii(text, from: offset))
+        case 11: try expect(Byte11._ascii(text, from: offset))
+        case 12: try expect(Byte12._ascii(text, from: offset))
+        case 13: try expect(Byte13._ascii(text, from: offset))
+        case 14: try expect(Byte14._ascii(text, from: offset))
+        case 15: try expect(Byte15._ascii(text, from: offset))
+        default: try expect(Byte16._ascii(text, from: offset))
+        }
     }
 }
 
@@ -256,7 +400,7 @@ public extension GenericBytesReader {
     ///
     /// ```swift
     /// let year = try reader.read(Int.self, asciiDigits: 4)
-    /// try reader.expect(Byte(ascii: "-"))
+    /// try reader.expect("-")
     /// let month = try reader.read(Int.self, asciiDigits: 2)
     /// ```
     ///
@@ -356,7 +500,7 @@ public extension GenericBytesReader {
     ///
     /// ```swift
     /// let length = try reader.read(Int.self, asciiDigitsUpTo: 10)
-    /// try reader.expect(0x0D_0A as Byte2)   // "\r\n"
+    /// try reader.expect("\r\n")
     /// ```
     ///
     /// Up to 8 digits are one 8-byte load while 8 bytes remain, as for ``read(_:asciiDigits:)``.
@@ -392,7 +536,7 @@ public extension GenericBytesReader {
             var count = 0
             while count < maximumDigitCount, remainingByteCount > 0 {
                 // Can't throw: a byte remains (just checked).
-                let digit = try peek(Byte.self).rawValue &- 0x30
+                let digit = try peek(UInt8.self) &- 0x30
                 guard digit < 10 else { break }
                 try skip(byteCount: 1)
                 number = number &* 10 &+ UInt64(digit) // 19 digits fit in a `UInt64`.
@@ -577,7 +721,7 @@ public extension GenericBytesReader {
     ///
     /// ```swift
     /// let size = try reader.read(Int.self, asciiHexDigitsUpTo: 16)
-    /// try reader.expect(0x0D_0A as Byte2)   // "\r\n", after any chunk extensions
+    /// try reader.expect("\r\n")   // after any chunk extensions
     /// ```
     ///
     /// Up to 8 digits are one 8-byte load while 8 bytes remain, as for ``read(_:asciiHexDigits:)``; 9 to 16, a
@@ -629,7 +773,7 @@ public extension GenericBytesReader {
             var count = 0
             while count < maximumDigitCount, remainingByteCount > 0 {
                 // Can't throw: a byte remains (just checked).
-                let byte = try peek(Byte.self).rawValue
+                let byte = try peek(UInt8.self)
                 let digit: UInt8 = switch byte {
                 case 0x30...0x39: byte &- 0x30
                 case 0x41...0x46: byte &- 0x37

@@ -229,11 +229,7 @@ public final class AEAArchive: Sendable {
 
     /// Opens `path` for reading.
     static func open(_ path: FilePath) throws(AEAError) -> InputFile {
-        do throws(DiskError) {
-            return try InputFile(path)
-        } catch {
-            throw AEAError(error)
-        }
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try InputFile(path) }
     }
 
     /// The prologue: its fixed part read onto the stack, then the whole of it into one buffer its fields are ranges
@@ -252,44 +248,30 @@ public final class AEAArchive: Sendable {
         var fixed = InlineArray<12, UInt8>(repeating: 0)
         var span = fixed.mutableSpan
         var bytes = MutableRawSpan(mutating: &span)
-        do throws(DiskError) {
-            try file.read(at: 0, into: &bytes)
-        } catch {
-            throw AEAError(error)
-        }
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try file.read(at: 0, into: &bytes) }
         return try AEAPrologue.Head(parsing: fixed.span.bytes)
     }
 
     /// `count` bytes from `offset`, checked against the file's size before anything is allocated.
     static func read(_ file: InputFile, at offset: Int, count: Int) throws(AEAError) -> [UInt8] {
-        do throws(DiskError) {
-            return try file.read(at: offset, count: count)
-        } catch {
-            throw AEAError(error)
-        }
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try file.read(at: offset, count: count) }
     }
 
     /// Fills `buffer` from `offset`, with as many positioned reads as it takes.
     static func read(_ file: InputFile, at offset: Int, into buffer: inout [UInt8]) throws(AEAError) {
         var span = buffer.mutableSpan
         var bytes = MutableRawSpan(mutating: &span)
-        do throws(DiskError) {
-            try file.read(at: offset, into: &bytes)
-        } catch {
-            throw AEAError(error)
-        }
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try file.read(at: offset, into: &bytes) }
     }
 
     /// Fills `buffer` from `offset` with positioned reads: a pool's buffer, read into in place.
     ///
     /// - Precondition: `buffer` is valid for writes for the call's duration.
     static func readFully(_ file: InputFile, at offset: Int, into buffer: UnsafeMutableRawBufferPointer) throws(AEAError) {
-        do throws(DiskError) {
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
             // Unsafe: the caller's buffer to `InputFile`'s raw read. Safe: valid for writes for this call (the
             // precondition).
             try unsafe file.read(at: offset, into: buffer)
-        } catch {
-            throw AEAError(error)
         }
     }
 

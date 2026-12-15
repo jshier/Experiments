@@ -1940,7 +1940,7 @@ public extension RawSpan {
     /// shorter.
     ///
     /// ```swift
-    /// let isShared = topic.span.bytes.hasPrefix(0x24_73_68_61_72_65_2F as Byte7)   // "$share/"
+    /// let isShared = topic.span.bytes.hasPrefix(Byte7(ascii: "$share/"))
     /// ```
     ///
     /// - Parameter prefix: The bytes to compare with the start of the span.
@@ -1968,7 +1968,7 @@ public extension RawSpan {
     /// shorter.
     ///
     /// ```swift
-    /// let padded = text.hasSuffix(0x3D_3D as Byte2)   // "=="
+    /// let padded = text.hasSuffix(Byte2(ascii: "=="))
     /// ```
     ///
     /// - Parameter suffix: The bytes to compare with the end of the span.

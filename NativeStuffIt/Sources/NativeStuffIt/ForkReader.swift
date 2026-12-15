@@ -101,11 +101,7 @@ import Disk
             guard let format = DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) else {
                 throw .unsupportedMethod(fork.method, path)
             }
-            do throws(BytesError) {
-                try decompressor.reset(for: format)
-            } catch {
-                throw .decoding(error, path)
-            }
+            try rethrowing(as: { StuffItError.decoding($0, path) }) { () throws(BytesError) in try decompressor.reset(for: format) }
             var consumed = 0
             while true {
                 // Unsafe: an output span over the buffer. Safe: the buffer outlives it; it's finalized before the piece is read.
@@ -184,11 +180,7 @@ import Disk
         guard let format = DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) else {
             throw .unsupportedMethod(fork.method, path)
         }
-        do throws(BytesError) {
-            try decompressor.reset(for: format)
-        } catch {
-            throw .decoding(error, path)
-        }
+        try rethrowing(as: { StuffItError.decoding($0, path) }) { () throws(BytesError) in try decompressor.reset(for: format) }
         while true {
             topUp(&cipher)
             let valid = Self.plainCount(held: held, deciphered: deciphered, plainCount: plainCount)
@@ -311,13 +303,16 @@ import Disk
         var parameters = InlineArray<3, UInt8>(repeating: 0)
         for index in 0..<Self.prefixCount(of: fork.method) {
             guard cursor.index < blocks.count else { throw .truncated("the data of '\(path)'") }
-            parameters[index] = BigEndian.byte(bytes, blocks[cursor.index].lowerBound + cursor.offset)
+            parameters[index] = try rethrowing(as: { _ in StuffItError.truncated("the data of '\(path)'") }) { () throws(BytesError) in
+                var reader = try AlignedBytesReader(bytes, atByteOffset: blocks[cursor.index].lowerBound + cursor.offset)
+                return try reader.read(UInt8.self)
+            }
             cursor.advance(1, in: blocks)
         }
         if fork.method == .deflateX, parameters[0] != 15 { throw .unsupportedMethod(fork.method, path) }
         if format == nil {
             // RC4 over the stored bytes (StuffIt X's "obscured": a one-byte key), from the stream's first byte.
-            var rc4 = fork.method == .obscured ? RC4(key: [parameters[2]].span.bytes) : nil
+            var rc4 = fork.method == .obscured ? RC4(key: [parameters[2]].span) : nil
             while position < stopsAt, cursor.index < blocks.count {
                 let block = blocks[cursor.index]
                 let from = block.lowerBound + cursor.offset
@@ -360,11 +355,7 @@ import Disk
                 let wanted = Self.overlap(start..<end, pieceAt: lastStart, count: piece.byteCount)
                 if !wanted.isEmpty { try await body(piece.extracting(wanted)) }
             } else {
-                do throws(BytesError) {
-                    try decompressor.reset(for: format)
-                } catch {
-                    throw .decoding(error, path)
-                }
+                try rethrowing(as: { StuffItError.decoding($0, path) }) { () throws(BytesError) in try decompressor.reset(for: format) }
             }
             // The carry's storage, moved here while it's input (a span of `self.carry` couldn't outlive its access).
             var staged: [UInt8] = []

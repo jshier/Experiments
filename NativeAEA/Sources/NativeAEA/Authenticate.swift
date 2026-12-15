@@ -26,7 +26,7 @@ public extension AEAArchive {
         let stage = try AEASegmentStage(archive: self, verifyMACs: true, verifyChecksums: false, input: options.input)
         let count = segments.count
         let chunk = min(Self.authenticationChunk, max(1, segments.lazy.map(\.compressedSize).max() ?? 0))
-        let next = RelaxedCounter(), checked = RelaxedCounter(), bytes = RelaxedCounter()
+        let checked = RelaxedCounter(), bytes = RelaxedCounter()
         let busy = RelaxedCounter(), reading = RelaxedCounter()
         // The lowest failing segment and its failure. Claims go in order, so every segment before it is claimed already,
         // and none after it is needed.
@@ -36,29 +36,25 @@ public extension AEAArchive {
         // 4 MiB on 8 threads: 1.9–2.3 ms alone, 2.4–2.7 ms paired).
         let threads = max(1, options.decodeThreads)
         let step = count > threads ? 2 : 1
-        await withDiscardingTaskGroup { group in
-            for _ in 0..<max(1, min(threads, (count + step - 1) / step)) {
-                group.addTask {
-                    let buffer = stage.mapping == nil ? RawStorage(byteCount: 2 * chunk) : nil
-                    while !Task.isCancelled {
-                        // Segments `index` and, in pairs, `index + 1`, one claim: a task's two are adjacent in the file.
-                        let index = next.atomic.wrappingAdd(step, ordering: .relaxed).oldValue
-                        guard index < count else { return }
-                        if let failed = failure.withLock({ $0?.segment }), index > failed { return }
-                        let paired = step == 2 && index + 1 < count
-                        let start = MonotonicClock.now
-                        if let failed = Self.authenticate(index, paired: paired, stage: stage, buffer: buffer, chunk: chunk, reading: reading) {
-                            failure.withLock { lowest in
-                                if lowest.map({ failed.segment < $0.segment }) ?? true { lowest = failed }
-                            }
-                            return
-                        }
-                        busy.add(MonotonicClock.nanoseconds(since: start))
-                        bytes.add(stage.block(index).storedSize + (paired ? stage.block(index + 1).storedSize : 0))
-                        checked.add(paired ? 2 : 1)
-                    }
+        // A claim is segment `index` and, in pairs, `index + 1`: a worker's two are adjacent in the file. Every claim is
+        // made after cancellation or a failure too (`forEachClaimed`), each returning at once.
+        await forEachClaimed((count + step - 1) / step, workers: threads, state: {
+            stage.mapping == nil ? RawStorage(byteCount: 2 * chunk) : nil
+        }) { claim, buffer in
+            guard !Task.isCancelled else { return }
+            let index = claim * step
+            if let failed = failure.withLock({ $0?.segment }), index > failed { return }
+            let paired = step == 2 && index + 1 < count
+            let start = MonotonicClock.now
+            if let failed = Self.authenticate(index, paired: paired, stage: stage, buffer: buffer, chunk: chunk, reading: reading) {
+                failure.withLock { lowest in
+                    if lowest.map({ failed.segment < $0.segment }) ?? true { lowest = failed }
                 }
+                return
             }
+            busy.add(MonotonicClock.nanoseconds(since: start))
+            bytes.add(stage.block(index).storedSize + (paired ? stage.block(index + 1).storedSize : 0))
+            checked.add(paired ? 2 : 1)
         }
         if let failure = failure.withLock({ $0 }) { throw failure.error }
         // Stopped before every segment was checked.

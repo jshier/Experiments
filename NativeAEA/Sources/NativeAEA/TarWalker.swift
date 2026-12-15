@@ -80,10 +80,8 @@ public enum Tar {
     package static func number(_ field: RawSpan, signed: Bool = false) throws(AEAError) -> Int {
         if field.load(fromByteOffset: 0, as: UInt8.self) & 0x80 != 0 { return try base256(field, signed: signed) }
         var reader = AlignedBytesReader(field)
-        do throws(BytesError) {
-            return try reader.read(Int.self, asciiOctalField: field.byteCount)
-        } catch {
-            throw .invalidArchive("a tar field that isn't an octal number (or one past 63 bits)")
+        return try rethrowing(as: { _ in AEAError.invalidArchive("a tar field that isn't an octal number (or one past 63 bits)") }) {
+            () throws(BytesError) in try reader.read(Int.self, asciiOctalField: field.byteCount)
         }
     }
 
@@ -121,7 +119,7 @@ package struct TarHeader: ~Escapable {
     package var size: RawSpan
     package var modificationTime: RawSpan
     /// The entry's type, an ASCII letter or digit (or 0, v7's regular file).
-    package var type: UInt8
+    package var type: Byte
     package var linkName: RawSpan
     package var deviceMajor: RawSpan
     package var deviceMinor: RawSpan
@@ -147,7 +145,7 @@ package struct TarHeader: ~Escapable {
             size = try reader.read(byteCount: 12)
             modificationTime = try reader.read(byteCount: 12)
             checksum = try reader.read(byteCount: 8)
-            type = try reader.read(Byte.self).rawValue
+            type = try reader.read(Byte.self)
             linkName = try reader.read(bytesPaddedTo: 100)
             isPOSIX = try reader.read(byteCount: 8).hasPrefix(Byte6(ascii: "ustar\0")) // The magic, then the version.
             try reader.skip(byteCount: 64) // The user and group names (the ids decide).
@@ -396,13 +394,13 @@ struct TarWalker: ~Copyable {
             return headerSize
         }
         switch type {
-        case UInt8(ascii: "x"): return try gather(.paxLocal, limit: maximumMetadataByteCount)
-        case UInt8(ascii: "g"): return try gather(.paxGlobal, limit: maximumMetadataByteCount)
-        case UInt8(ascii: "L"): return try gather(.longName, limit: Self.maximumLongName)
-        case UInt8(ascii: "K"): return try gather(.longLink, limit: Self.maximumLongName)
-        case UInt8(ascii: "S"): throw .invalidArchive("sparse files (GNU tar's type S) aren't supported")
-        case UInt8(ascii: "M"): throw .invalidArchive("multivolume tar archives aren't supported")
-        case UInt8(ascii: "V"), UInt8(ascii: "N"):
+        case "x": return try gather(.paxLocal, limit: maximumMetadataByteCount)
+        case "g": return try gather(.paxGlobal, limit: maximumMetadataByteCount)
+        case "L": return try gather(.longName, limit: Self.maximumLongName)
+        case "K": return try gather(.longLink, limit: Self.maximumLongName)
+        case "S": throw .invalidArchive("sparse files (GNU tar's type S) aren't supported")
+        case "M": throw .invalidArchive("multivolume tar archives aren't supported")
+        case "V", "N":
             // A volume label, an old GNU long-name record: nothing to make.
             body = .skipped
             return headerSize
@@ -436,13 +434,13 @@ struct TarWalker: ~Copyable {
 
         let entryType: AAEntryType = switch type {
         // A v7 directory: a regular file's type with a name ending in `/` (as bsdtar reads it).
-        case UInt8(ascii: "0"), 0, UInt8(ascii: "7"): isDirectoryName && type != UInt8(ascii: "7") ? .directory : .regularFile
-        case UInt8(ascii: "1"): .regularFile
-        case UInt8(ascii: "2"): .symbolicLink
-        case UInt8(ascii: "3"): .characterDevice
-        case UInt8(ascii: "4"): .blockDevice
-        case UInt8(ascii: "5"), UInt8(ascii: "D"): .directory
-        case UInt8(ascii: "6"): .fifo
+        case "0", 0, "7": isDirectoryName && type != "7" ? .directory : .regularFile
+        case "1": .regularFile
+        case "2": .symbolicLink
+        case "3": .characterDevice
+        case "4": .blockDevice
+        case "5", "D": .directory
+        case "6": .fifo
         // Other types are regular files (POSIX's rule for readers).
         default: .regularFile
         }
@@ -451,7 +449,7 @@ struct TarWalker: ~Copyable {
         // magic, is the file it is.)
         let path = entryBytes[pathOffset..<(pathOffset + pathCount)]
         let pathBytes = entryBytes
-        if entryType == .regularFile, type != UInt8(ascii: "1"), size >= 4, size <= maximumMetadataByteCount,
+        if entryType == .regularFile, type != "1", size >= 4, size <= maximumMetadataByteCount,
            Self.appleDoubleTarget(pathBytes.span.bytes.extracting(pathOffset..<(pathOffset + pathCount)), into: &targetBuffer) {
             guard following.byteCount >= 4 else { return nil }
             if AppleDouble.hasMagic(following) {
@@ -483,7 +481,7 @@ struct TarWalker: ~Copyable {
         }
         entry.creationTime = pending.creationTime
         switch entryType {
-        case .regularFile where type == UInt8(ascii: "1"):
+        case .regularFile where type == "1":
             let (offset, count) = Self.normalized(entryBytes, linkOffset, linkCount)
             entry.hardLinkTarget = AAHeaderRange(offset: offset, count: count)
         case .regularFile:
@@ -503,12 +501,10 @@ struct TarWalker: ~Copyable {
         var accessControlList: [UInt8] = []
         if let appleDouble, appleDouble.target.elementsEqual(path) {
             // Re-encoded attribute by attribute (the blob takes only what it encodes): a well-formed blob of Disk's.
-            do throws(BytesError) {
+            try rethrowing(as: { _ in AEAError.invalidArchive("an AppleDouble entry's attributes that don't parse") }) { () throws(BytesError) in
                 try ExtendedAttributeBlob.forEach(in: appleDouble.attributes.span.bytes) { name, value throws(BytesError) in
                     pendingAttributes.append(name: name, value: value)
                 }
-            } catch {
-                throw .invalidArchive("an AppleDouble entry's attributes that don't parse")
             }
             accessControlList = appleDouble.accessControlList
             self.appleDouble = nil
@@ -668,11 +664,8 @@ struct TarWalker: ~Copyable {
             guard let name = Self.percentDecoded(key.dropFirst(17)) else { throw .invalidArchive("a pax attribute name that isn't encoded") }
             guard !pendingAttributes.contains(name: name) else { return }
             let text = Array(value)
-            let decoded: [UInt8]
-            do throws(LocatedBytesError) {
-                decoded = try Base64.decodedBytes(text.span.bytes, padding: text.count % 4 == 0)
-            } catch {
-                throw .invalidArchive("a pax attribute value that isn't Base64")
+            let decoded = try rethrowing(as: { _ in AEAError.invalidArchive("a pax attribute value that isn't Base64") }) { () throws(LocatedBytesError) in
+                try Base64.decodedBytes(text.span.bytes, padding: text.count % 4 == 0)
             }
             pendingAttributes.append(name: name, value: decoded.span.bytes)
         } else if key.starts(with: "GNU.sparse.".utf8) {

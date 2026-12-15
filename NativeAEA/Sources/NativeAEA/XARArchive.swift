@@ -47,12 +47,7 @@ public struct XARArchive: Sendable {
     ///   header or TOC; ``XARError/checksumMismatch(_:_:)`` for the TOC's; ``XARError/unsupported(_:)`` for a TOC
     ///   checksum in a style this can't compute; ``XARError/limitExceeded(_:)`` past `maximumTOCSize`.
     public init(path: FilePath, maximumTOCSize: Int = defaultMaximumTOCSize) throws(XARError) {
-        let file: MappedFile
-        do throws(DiskError) {
-            file = try MappedFile(path: path)
-        } catch {
-            throw .disk(error)
-        }
+        let file = try rethrowing(as: { XARError.disk($0) }) { () throws(DiskError) in try MappedFile(path: path) }
         try self.init(file: file, path: path, maximumTOCSize: maximumTOCSize)
     }
 
@@ -84,11 +79,8 @@ public struct XARArchive: Sendable {
         }
         heapStart = header.headerSize + header.tocCompressedSize
         let compressed = bytes.extracting(header.headerSize..<heapStart)
-        let xml: [UInt8]
-        do throws(BytesError) {
-            xml = try XAR.tableOfContents(compressed, size: header.tocSize)
-        } catch {
-            throw .invalidArchive("table of contents (\(error))")
+        let xml = try rethrowing(as: { XARError.invalidArchive("table of contents (\($0))") }) { () throws(BytesError) in
+            try XAR.tableOfContents(compressed, size: header.tocSize)
         }
         let heapSize = bytes.byteCount - heapStart
         catalog = try XARCatalog.parse(xml.span.bytes, heapSize: heapSize, maximumByteCount: maximumTOCSize)
@@ -140,11 +132,7 @@ public struct XARArchive: Sendable {
     ///   without its original); ``XARError/unsupportedEncoding(_:_:)``, ``XARError/decoding(_:_:)``,
     ///   ``XARError/checksumMismatch(_:_:)``, ``XARError/sizeMismatch(_:)``.
     public func contents(of entry: XAREntry) throws(XARError) -> [UInt8] {
-        do throws(XARError) {
-            try catalog.check(entry.index)
-        } catch {
-            throw error.named(entry.path)
-        }
+        try rethrowing(as: { $0.named(entry.path) }) { () throws(XARError) in try catalog.check(entry.index) }
         let record = catalog.records[entry.index]
         let holder = record.kind == .hardLink && record.original >= 0 ? catalog.records[Int(record.original)] : record
         guard let data = holder.data else { return [] }
@@ -152,10 +140,8 @@ public struct XARArchive: Sendable {
         var bytes: [UInt8] = []
         // The TOC's size, believed up to 16 MiB: past it the array grows as the member decodes.
         bytes.reserveCapacity(min(data.size, 1 << 24))
-        do throws(XARError) {
+        try rethrowing(as: { $0.named(entry.path) }) { () throws(XARError) in
             try reader.decode(data, in: self) { (piece: RawSpan) throws(XARError) in bytes.append(copying: piece) }
-        } catch {
-            throw error.named(entry.path)
         }
         return bytes
     }
@@ -351,18 +337,12 @@ struct XARPathWalker {
         case .xz: return (.xz(sizeHint: data.size), 0)
         case .lzma:
             if starts(with: [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) { return (.xz(sizeHint: data.size), 0) }
-            let header: LZMAAloneHeader
-            do throws(BytesError) {
+            let header = try rethrowing(as: { _ in XARError.decoding(.insufficientData, "") }) { () throws(BytesError) in
                 var reader = AlignedBytesReader(input)
-                header = try reader.read(LZMAAloneHeader.self)
-            } catch {
-                throw .decoding(.insufficientData, "")
+                return try reader.read(LZMAAloneHeader.self)
             }
-            let properties: LZMAProperties
-            do throws(BytesError) {
-                properties = try LZMAProperties(byte: header.properties, dictionarySize: Int(header.dictionarySize))
-            } catch {
-                throw .decoding(error, "")
+            let properties = try rethrowing(as: { XARError.decoding($0, "") }) { () throws(BytesError) in
+                try LZMAProperties(byte: header.properties, dictionarySize: Int(header.dictionarySize))
             }
             let size = header.decodedSize == .max ? nil : Int(exactly: header.decodedSize)
             return (.lzma(properties, uncompressedSize: size), LZMAAloneHeader.byteCount)

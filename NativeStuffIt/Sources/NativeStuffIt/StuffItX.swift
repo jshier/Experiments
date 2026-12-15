@@ -25,7 +25,7 @@ enum StuffItX {
 
     /// Whether `bytes` start with StuffIt X's signature, `StuffIt!` (`StuffIt?`, its text encoding, is another format).
     static func hasMagic(_ bytes: RawSpan) -> Bool {
-        bytes.byteCount >= 8 && BigEndian.u32(bytes, 0) == 0x5374_7566 && BigEndian.u32(bytes, 4) == 0x6649_7421
+        bytes.hasPrefix(Byte8(ascii: "StuffIt!"))
     }
 
     /// An element's keys: attributes 1–10 and algorithms 1–6, -1 where absent.
@@ -70,8 +70,10 @@ enum StuffItX {
 
         mutating func bit() throws(StuffItError) -> UInt64 {
             if left == 0 {
-                guard position < bytes.byteCount else { throw .truncated("the StuffIt X headers") }
-                current = BigEndian.byte(bytes, position)
+                current = try rethrowing(as: { _ in StuffItError.truncated("the StuffIt X headers") }) { () throws(BytesError) in
+                    var reader = try AlignedBytesReader(bytes, atByteOffset: position)
+                    return try reader.read(UInt8.self)
+                }
                 position += 1
                 left = 8
             }
@@ -172,7 +174,8 @@ enum StuffItX {
         var size = try bits.count(below: bits.bytes.byteCount, "a StuffIt X block's size")
         if size == 4 {
             let range = try bits.take(4)
-            crc = BigEndian.u32(bits.bytes, range.lowerBound)
+            // In bounds: `take` checked it.
+            crc = try? bits.bytes.read(Byte4.self, .bigEndian, at: range.lowerBound)
             size = try bits.count(below: bits.bytes.byteCount, "a StuffIt X block's size")
         }
         while size > 0 {
@@ -237,7 +240,8 @@ extension StuffItX {
     ///   numbers past 64 bits, sizes past the file, a stream missing a fork its others place, fork lengths that
     ///   disagree, fork indexes past the forks declared, an unknown catalog key, element type 10; ``StuffItError/unsupportedFormat(_:)`` for a catalog this can't decode.
     static func listing(_ bytes: RawSpan, base: Int) throws(StuffItError) -> Listing {
-        guard base + 8 <= bytes.byteCount, BigEndian.byte(bytes, base + 7) == 0x21 else {
+        // `StuffIt` the caller found; `!` after it.
+        guard bytes.bytes(from: base + 7).hasPrefix(Byte(ascii: "!")) else {
             throw .unsupportedFormat("StuffIt X (StuffIt? variant)")
         }
         var bits = Bits(bytes, at: base + 8)
@@ -448,12 +452,11 @@ extension StuffItX {
         guard let coding = Self.coding(of: method) else { throw .unsupportedFormat("StuffIt X") }
         // A catalog is names and metadata: past 256 MiB, it's a hostile size, not an archive.
         guard stream.size <= maximumCatalogSize else { throw .decoding(.limitExceeded, "the StuffIt X catalog") }
-        do throws(BytesError) {
+        return try rethrowing(as: { $0 == .insufficientData ? StuffItError.truncated("the StuffIt X catalog") : .decoding($0, "the StuffIt X catalog") }) {
+            () throws(BytesError) in
             var decompressor = Decompressor()
             try decompressor.reset(for: .stuffIt(coding, decodedSize: stream.size))
             return try decompressor.decompressAll(packed.span.bytes, maximumSize: maximumCatalogSize, decodedSize: stream.size)
-        } catch {
-            throw error == .insufficientData ? .truncated("the StuffIt X catalog") : .decoding(error, "the StuffIt X catalog")
         }
     }
 

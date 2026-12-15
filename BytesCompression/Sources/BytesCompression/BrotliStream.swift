@@ -653,15 +653,15 @@ package struct BrotliStream: ~Copyable {
         // Fields are checked only once the header is known to be all there: past the end, zeros are read, and
         // a truncated header isn't an invalid one.
         var invalid = false
-        let nibbles = Int(bits.read(Crumb.self).rawValue)
+        let nibbles = bits.read(Int.self, as: Crumb.self)
         if nibbles == 3 {
             // Metadata: a reserved bit, the skip length's byte count, the length, then padding. Google's decoder
             // accepts metadata as the last meta-block, ending the stream after it, so this does too.
             invalid = bits.read(Bool.self)
-            let byteCount = Int(bits.read(Crumb.self).rawValue)
+            let byteCount = bits.read(Int.self, as: Crumb.self)
             var skip = 0
             for index in 0..<byteCount {
-                let byte = Int(bits.read(Byte.self).rawValue)
+                let byte = bits.read(Int.self, as: Byte.self)
                 if index == byteCount &- 1 && byteCount > 1 && byte == 0 { invalid = true }
                 skip |= byte &<< (8 &* index)
             }
@@ -677,7 +677,7 @@ package struct BrotliStream: ~Copyable {
         let nibbleCount = 4 &+ nibbles
         var length = 0
         for index in 0..<nibbleCount {
-            let nibble = Int(bits.read(Nibble.self).rawValue)
+            let nibble = bits.read(Int.self, as: Nibble.self)
             if index == nibbleCount &- 1 && nibbleCount > 4 && nibble == 0 { invalid = true }
             length |= nibble &<< (4 &* index)
         }

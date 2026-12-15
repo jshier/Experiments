@@ -191,12 +191,7 @@ enum VolumeSet {
 
     /// Maps and parses the volume at `path`.
     static func open(_ path: FilePath, index: Int, keys: HeaderKeys? = nil) throws(RarError) -> OpenedVolume {
-        let file: MappedFile
-        do throws(DiskError) {
-            file = try MappedFile(path: path)
-        } catch {
-            throw RarError(error)
-        }
+        let file = try rethrowing(as: RarError.init) { () throws(DiskError) in try MappedFile(path: path) }
         let headers = try HeaderParser.volume(file.bytes, index: index)
         guard headers.headerEncryption != nil, let keys, keys.password != nil else { return OpenedVolume(path: path, file: file, headers: headers) }
         // Encrypted headers, and a password: read again, decrypted into a shadow of the volume.

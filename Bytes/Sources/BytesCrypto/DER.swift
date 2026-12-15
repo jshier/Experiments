@@ -256,7 +256,7 @@ public enum PEM {
             while start < der.byteCount {
                 let lineEnd = min(der.byteCount, start &+ 48)
                 try! Base64.encode(der.extracting(start..<lineEnd), into: &writer)
-                try! writer.write(0x0A as Byte) // "\n"
+                try! writer.write("\n")
                 start = lineEnd
             }
             try! writer.write(end.utf8Span.span.bytes)
@@ -264,9 +264,9 @@ public enum PEM {
     }
 
     // The boundary lines' fixed parts, as byte groups (constants once inlined), found with Bytes' SIMD search.
-    static var beginPrefix: Byte11 { Byte11(ascii: "-----BEGIN ") }
-    static var endPrefix: Byte9 { Byte9(ascii: "-----END ") }
-    static var dashes: Byte5 { Byte5(ascii: "-----") }
+    static var beginPrefix: Byte11 { "-----BEGIN " }
+    static var endPrefix: Byte9 { "-----END " }
+    static var dashes: Byte5 { "-----" }
 
     /// Strict Base64 (RFC 4648, 4, the standard alphabet) with whitespace ignored: padding only at the end and only
     /// as much as the last group needs, and the padding bits zero. BytesBase64's decoder; every way the text can be

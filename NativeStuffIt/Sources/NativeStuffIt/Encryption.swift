@@ -1,5 +1,6 @@
 import Bytes
 import BytesCrypto
+import BytesMacros
 import Disk
 import Foundation
 
@@ -46,11 +47,11 @@ struct RC4 {
     var i: UInt8 = 0
     var j: UInt8 = 0
 
-    init(key: RawSpan) {
-        precondition(key.byteCount > 0, "an RC4 key has at least one byte")
+    init(key: Span<UInt8>) {
+        precondition(!key.isEmpty, "an RC4 key has at least one byte")
         var j: UInt8 = 0
         for index in 0..<256 {
-            j &+= state[index] &+ BigEndian.byte(key, index % key.byteCount)
+            j &+= state[index] &+ key[index % key.count]
             state.swapAt(index, Int(j))
         }
     }
@@ -286,15 +287,6 @@ package enum StuffItDES {
 
 extension UInt32 {
     @inline(__always) func rotatedRight(_ count: Int) -> UInt32 { self >> UInt32(count) | self << UInt32(32 - count) }
-
-    /// The bits in reverse order.
-    @inline(__always) var bitReversed: UInt32 {
-        var value = self
-        value = (value >> 1 & 0x5555_5555) | (value & 0x5555_5555) << 1
-        value = (value >> 2 & 0x3333_3333) | (value & 0x3333_3333) << 2
-        value = (value >> 4 & 0x0F0F_0F0F) | (value & 0x0F0F_0F0F) << 4
-        return value.byteSwapped
-    }
 }
 
 extension StuffItArchive {
@@ -336,23 +328,23 @@ extension StuffItArchive {
             guard let masterKey else { throw .encrypted(path) }
             guard let password else { throw .passwordRequired(path) }
             guard let archiveKey = StuffItDES.archiveKey(password: password, masterKey: masterKey) else { throw .incorrectPassword(path) }
-            guard fork.keyOffset + 16 <= range.upperBound else { throw .truncated("the key of '\(path)'") }
-            var entryKey = InlineArray<16, UInt8>(repeating: 0)
-            for index in 0..<16 {
-                entryKey[index] = BigEndian.byte(file.bytes, fork.keyOffset + index)
+            let entryKey = try rethrowing(as: { _ in StuffItError.truncated("the key of '\(path)'") }) { () throws(BytesError) in
+                try file.bytes.extracting(..<range.upperBound).read(ClassicEntryKey.self, at: fork.keyOffset).bytes
             }
             return .classic(ClassicCipher(StuffItDES.forkKey(entryKey: entryKey, archive: archiveKey)))
         case .stuffIt5:
             guard let passwordHash, fork.keyCount == 5, fork.keyOffset >= 0 else { throw .encrypted(path) }
             guard let password else { throw .passwordRequired(path) }
             guard let archiveKey = Self.stuffIt5Key(password, matching: passwordHash) else { throw .incorrectPassword(path) }
-            guard fork.keyOffset + 5 <= range.upperBound else { throw .truncated("the key of '\(path)'") }
+            let entryKey = try rethrowing(as: { _ in StuffItError.truncated("the key of '\(path)'") }) { () throws(BytesError) in
+                try file.bytes.extracting(..<range.upperBound).read(StuffIt5EntryKey.self, at: fork.keyOffset).bytes
+            }
             var key = [UInt8](repeating: 0, count: 10)
             for index in 0..<5 {
                 key[index] = archiveKey[index]
-                key[5 + index] = BigEndian.byte(file.bytes, fork.keyOffset + index)
+                key[5 + index] = entryKey[index]
             }
-            return .rc4(RC4(key: key.span.bytes))
+            return .rc4(RC4(key: key.span))
         case .stuffItX:
             throw .encrypted(path)
         }
@@ -381,29 +373,79 @@ extension StuffItArchive {
 enum ResourceFork {
     /// The bytes of resource `type` with `id`, or `nil` if the fork doesn't have it or is damaged.
     static func resource(_ type: UInt32, id: Int16, in fork: RawSpan) -> Range<Int>? {
-        guard fork.byteCount >= 16 else { return nil }
-        let dataStart = Int(BigEndian.u32(fork, 0)), mapStart = Int(BigEndian.u32(fork, 4))
-        guard mapStart <= fork.byteCount - 30, dataStart <= fork.byteCount else { return nil }
-        let typeList = mapStart + Int(BigEndian.u16(fork, mapStart + 24))
-        guard typeList <= fork.byteCount - 2 else { return nil }
-        let typeCount = (Int(BigEndian.u16(fork, typeList)) + 1) & 0xFFFF
+        guard let header = try? fork.read(Header.self, at: 0), let map = try? fork.read(MapHeader.self, at: header.mapStart),
+              header.dataStart <= fork.byteCount else { return nil }
+        let typeList = header.mapStart + map.typeListOffset
+        guard let typeCountLess1 = try? fork.read(Byte2.self, .bigEndian, at: typeList) else { return nil }
+        let typeCount = (Int(typeCountLess1) + 1) & 0xFFFF
         for index in 0..<typeCount {
-            let entry = typeList + 2 + 8 * index
-            guard entry <= fork.byteCount - 8 else { return nil }
-            guard BigEndian.u32(fork, entry) == type else { continue }
-            let count = (Int(BigEndian.u16(fork, entry + 4)) + 1) & 0xFFFF
-            let references = typeList + Int(BigEndian.u16(fork, entry + 6))
-            for reference in 0..<count {
-                let at = references + 12 * reference
-                guard at <= fork.byteCount - 12 else { return nil }
-                guard Int16(bitPattern: BigEndian.u16(fork, at)) == id else { continue }
-                let offset = dataStart + Int(BigEndian.u32(fork, at + 4) & 0xFF_FFFF)
-                guard offset <= fork.byteCount - 4 else { return nil }
-                let length = Int(BigEndian.u32(fork, offset))
-                guard length <= fork.byteCount - offset - 4 else { return nil }
+            guard let entry = try? fork.read(TypeEntry.self, at: typeList + 2 + 8 * index) else { return nil }
+            guard entry.type == type else { continue }
+            let count = (entry.countLess1 + 1) & 0xFFFF
+            let references = typeList + entry.referencesOffset
+            for index in 0..<count {
+                guard let reference = try? fork.read(Reference.self, at: references + 12 * index) else { return nil }
+                guard reference.id == id else { continue }
+                let offset = header.dataStart + reference.dataOffset
+                guard let length = (try? fork.read(Byte4.self, .bigEndian, at: offset)).map(Int.init),
+                      length <= fork.byteCount - offset - 4 else { return nil }
                 return (offset + 4)..<(offset + 4 + length)
             }
         }
         return nil
     }
+
+    /// The fork's header.
+    @BinaryRecord(.bigEndian)
+    struct Header {
+        @Field(Byte4.self) var dataStart: Int
+        @Field(Byte4.self) var mapStart: Int
+        var dataLength: Padding<Byte4>
+        var mapLength: Padding<Byte4>
+    }
+
+    /// The map's header, through the type list's count.
+    @BinaryRecord(.bigEndian)
+    struct MapHeader {
+        var copy: Padding<Byte16>
+        var handle: Padding<Byte4>
+        var fileReference: Padding<Byte2>
+        var attributes: Padding<Byte2>
+        /// From the map's start.
+        @Field(Byte2.self) var typeListOffset: Int
+        var nameListOffset: Padding<Byte2>
+        var typeCount: Padding<Byte2>
+    }
+
+    /// A type list entry.
+    @BinaryRecord(.bigEndian)
+    struct TypeEntry {
+        @Field(Byte4.self) var type: UInt32
+        @Field(Byte2.self) var countLess1: Int
+        /// From the type list's start.
+        @Field(Byte2.self) var referencesOffset: Int
+    }
+
+    /// A reference list entry.
+    @BinaryRecord(.bigEndian)
+    struct Reference {
+        @Field(Byte2.self) var id: Int16
+        var nameOffset: Padding<Byte2>
+        @Field(Byte.self) var attributes: UInt8
+        /// From the resource data's start.
+        @Field(Byte3.self) var dataOffset: Int
+        var handle: Padding<Byte4>
+    }
+}
+
+/// A classic fork's key: the last 16 of its packed bytes.
+@BinaryRecord(.bigEndian)
+struct ClassicEntryKey {
+    @Field(Byte.self, count: 16) var bytes: InlineArray<16, UInt8>
+}
+
+/// A StuffIt 5 fork's key: 5 bytes after its method.
+@BinaryRecord(.bigEndian)
+struct StuffIt5EntryKey {
+    @Field(Byte.self, count: 5) var bytes: InlineArray<5, UInt8>
 }

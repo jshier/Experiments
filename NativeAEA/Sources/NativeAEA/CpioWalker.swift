@@ -65,12 +65,10 @@ public enum Cpio {
     public static func parseHeader(_ bytes: RawSpan) throws(AEAError) -> Header {
         // Exactly the header (a constant count lets the reader's checks fold). The magic is one comparison of 6 bytes;
         // each field one or two 8-byte loads, checked and combined a word at a time (`OdcHeader`, `asciiOctalDigits`).
-        let record: OdcHeader
-        do throws(BytesError) {
+        let record = try rethrowing(as: { AEAError.invalidArchive($0 == .mismatch ? "no cpio (odc) magic" : "a cpio header field isn't octal") }) {
+            () throws(BytesError) in
             var reader = AlignedBytesReader(bytes.extracting(0..<headerSize))
-            record = try reader.read(OdcHeader.self)
-        } catch {
-            throw .invalidArchive(error == .mismatch ? "no cpio (odc) magic" : "a cpio header field isn't octal")
+            return try reader.read(OdcHeader.self)
         }
         var header = Header()
         header.dev = record.dev

@@ -196,13 +196,11 @@ struct RarExtractor: ~Copyable {
                     table.fail(from: 0, .cancelled)
                 }
             } _: { () async throws(RarError) in
-                do throws(DiskError) {
+                try await rethrowingAsync(as: RarError.init) { () async throws(DiskError) in
                     try await planner.requeueDeferred { (tag: Int) throws(EntryError<RarError>) -> RarContentSource.Contents in
                         guard let (table, file) = retries.removeValue(forKey: tag) else { throw .source(.cancelled) }
                         return .init(kind: .streamed, entry: Int32(tag), table: table, file: file)
                     }
-                } catch {
-                    throw RarError(error)
                 }
             }
         } catch {
@@ -238,13 +236,10 @@ struct RarExtractor: ~Copyable {
     private static func sanitize(_ bytes: RawSpan, into buffer: inout [UInt8]) throws(RarError) -> EntryPath.Sanitized {
         if buffer.count < bytes.byteCount { buffer = [UInt8](repeating: 0, count: bytes.byteCount * 2) }
         let start = RarPaths.convertedStart(bytes)
-        var sanitized: EntryPath.Sanitized
-        do throws(DiskError) {
-            sanitized = try buffer.withOutputRawSpan(overwritingFrom: 0) { output throws(DiskError) in
+        var sanitized = try rethrowing(as: RarError.init) { () throws(DiskError) in
+            try buffer.withOutputRawSpan(overwritingFrom: 0) { output throws(DiskError) in
                 try EntryPath.sanitize(bytes.extracting(start..<bytes.byteCount), into: &output)
             }
-        } catch {
-            throw RarError(error)
         }
         if start > 0, !RarPaths.removedOnlyCurrentDirectories(bytes, upTo: start) { sanitized.adjusted = true }
         return sanitized
@@ -281,6 +276,8 @@ struct RarExtractor: ~Copyable {
         }
         if sanitized.adjusted { event(index) { .pathAdjusted($0, path: relativePath(path, count)) } }
         let entryPath: EntryPath
+        // Not `rethrowing`, here and below: `EntryPath` isn't escapable, so it can neither be returned from the closure
+        // nor captured by one.
         do throws(DiskError) {
             entryPath = try EntryPath(validating: path.span.bytes.extracting(0..<count))
         } catch {

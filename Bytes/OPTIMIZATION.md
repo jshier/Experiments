@@ -418,7 +418,8 @@ flags[bit: 0] = true                 // 0b1010_0001
 flags.toggleBit(at: 7)               // 0b0010_0001
 let type = flags.highHalf            // a Nibble: 0b0010
 flags.lowHalf = 0b1111               // 0b0010_1111
-let version: Nibble = "0100"         // a binary string literal
+let version: Nibble = 0b0100         // a binary integer literal
+let separator: Byte = "/"            // a Byte as its ASCII character
 ```
 
 <!-- src: Bytes/Sources/Bytes/Bits.swift doc comment example -->

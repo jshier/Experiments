@@ -202,16 +202,16 @@ public struct HTTPContentRange: Sendable, Hashable {
     @inlinable
     public func write(to writer: inout AlignedBytesWriter) throws(BytesError) {
         precondition((range?.lowerBound ?? 0) >= 0 && (completeLength ?? 0) >= 0, "a content range with negative numbers")
-        try writer.write(0x2073_6574_7962 as UInt64, byteCount: 6, allowingOverrun: false)
+        try writer.write("bytes ")
         if let range {
             try Self.writeNumber(range.lowerBound, to: &writer)
-            try writer.write(0x2D as UInt8)
+            try writer.write("-")
             try Self.writeNumber(range.upperBound, to: &writer)
         } else {
-            try writer.write(0x2A as UInt8)
+            try writer.write("*")
         }
-        try writer.write(0x2F as UInt8)
-        if let completeLength { try Self.writeNumber(completeLength, to: &writer) } else { try writer.write(0x2A as UInt8) }
+        try writer.write("/")
+        if let completeLength { try Self.writeNumber(completeLength, to: &writer) } else { try writer.write("*") }
     }
 
     @inlinable

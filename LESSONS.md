@@ -25,7 +25,9 @@ Where to look:
   testing each pass, redundant overlap only for cheap tests, a branch around an inlined long-input loop: "ASCII
   validation: one accumulator is a latency chain"; the standard library's byte-at-a-time UTF-8 path, gating SIMD
   lookups on `isLookupVectorized`, previous bytes as unaligned loads: "UTF-8 validation: the standard library's slow
-  path…"; what `@once`/`@callable(once)` closures cost or save, and what still specializes: "Called-once closures…".
+  path…"; what `@once`/`@callable(once)` closures cost or save, and what still specializes: "Called-once closures…";
+  `rethrowing` limits (inference, `~Escapable` results, `@inlinable` with internal imports), byte groups in output
+  spans: "Moving clients onto Bytes' own API".
 - Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization"; a borrow
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
@@ -3492,3 +3494,44 @@ Unwrap's `Archiver`, TCA26 `b22e6c3` → `1131b24` (#360 removes autocancellatio
 - **The tests that catch a missing cancel are exhaustive `TestStoreActor`s that advance the clock past the old
   task's next step**: an expansion ending before the window delay, then a second of clock time; and a second archive's
   progress set while the old timer would tick, before its own window delay. Removing the cancels failed both.
+
+## Moving clients onto Bytes' own API (2026-12-15)
+
+`Writeups/Bytes-API-Review-2026-12-15.md`: five reviewers' list, then group A done (about 180 error mappings on
+`rethrowing`, NativeStuffIt on `@BinaryRecord`, NativeRar's flags on `BitFlag`, hex constants as `ByteN(ascii:)`).
+
+- **`rethrowing(as:)` can't infer its error type from the enclosing `throws(E)`**: `{ _ in .malformed("x") }` fails
+  ("type 'Error' has no member"). Name the type in the transform (`{ _ in MQTTError.malformed("x") }`, `{ XError($0) }`).
+- **It can't return a `~Escapable` value** (a `RawSpan`, a reader section, Disk's `EntryPath`, `X509Certificate`): those
+  blocks stay `do throws(E) { } catch { }`. Capturing one in the closure compiled in NativeZip and NativeAEA but failed
+  in NativeRar's planner ("lifetime-dependent variable escapes its scope"); returning one never compiles.
+- **`@inlinable` code under `internal import Bytes` can't call it**: leave those blocks (NativeZip's `readContents`)
+  rather than widen the import.
+- **A block whose `let`s are assigned inside `do` becomes a tuple returned from the closure**; stored properties set
+  in an `init` the same way (`let (flags, keepAlive) = try rethrowing(…)`, then `self.keepAlive = keepAlive`).
+- **`OutputRawSpan.append(_:as:)` is unsafe for a byte group** under strict memory safety: `ByteGroup` isn't
+  `ConvertibleToBytes`, and `Byte3`, `Byte5`–`Byte7`, `Byte9`–`Byte15` are stored wider than their bytes (appending
+  `MemoryLayout` bytes would write past the group). Bytes' `append(_: some ByteGroup)` stores exactly `byteCount`.
+- **A read's result type follows how the value is used after parsing** (the user's rule): used as a number (a
+  count, a length, a version) it's an integer, read directly (`read(UInt8.self)`) or widened (`read(Int.self, as:
+  Byte.self)`; bit readers `as: Crumb.self`, `Bits<N>`); bytes underlying a higher-order representation (an IPv4
+  address, a packet's fields, a type letter, flags) stay Byte types (`read(Byte.self)`, `Byte(ascii:)`). Bytes keeps
+  API for both, so neither needs `read(Byte.self).rawValue`, `UInt32(UInt8(read(Byte.self)))`, or the redundant
+  `read(UInt8.self, as: Byte.self)`.
+- **`@BinaryRecord` gaps are `Padding<ByteN>` fields**: a 240-byte gap is 15 of them, which made Disk's Decmpfs header
+  no clearer as a record; a byte-count `Padding` would.
+- **ASCII literals as bytes** (`writer.write("\r\n")`, `reader.expect("qoif")`, `case "5":` over a `Byte`): `Bits<8>`
+  conforms to `ExpressibleByUnicodeScalarLiteral` (a conditional conformance `where width == 8` works on a value
+  generic, and `let n: Bits<4> = "a"` is a compile error), `ByteGroup` to `ExpressibleByStringLiteral`, and the
+  writer and reader take a `StaticString` in a `@_disfavoredOverload`: without it, `write("/")` is ambiguous between
+  `Byte` and `StaticString`; with it, one character is a `Byte` and longer text the `StaticString` form, which
+  switches on the literal's length into groups. Release code is identical to `ByteN(ascii:)`: LLVM merged each pair
+  of probe functions into one (`…Tm`), and a 28-byte write is the same two constant stores. Dropping `Bits`'
+  binary-digit string literal made `Nibble("1010")` optional (an `==` against it still compiles) and `Byte("1")`
+  ASCII `0x31`; `0b` integer literals replace it.
+- **`#expect(throws:) { try reader.expect(…) }` mutates a copy of a copyable reader**: a position checked after it
+  is the untouched original, so "consumes nothing" passes even with the restore removed. Write `do throws(E) { … }
+  catch { #expect(error == …) }` and check the position after. About 20 checks in Bytes' tests have the vacuous form.
+- **A stale inlined body again**: after editing an `@export(implementation)` function, a debug `swift test` ran the
+  test file's old inlined copy until the test file was recompiled (the portable builds, fresh, passed). Touch the
+  test file, or check with a fresh scratch path, before believing a debug result.

@@ -56,12 +56,7 @@ public struct StuffItArchive: Sendable {
     ///   ``StuffItError/unsupportedFormat(_:)`` for StuffIt X; ``StuffItError/truncated(_:)`` and
     ///   ``StuffItError/invalidHeader(_:)`` for damaged headers.
     public init(path: FilePath) throws(StuffItError) {
-        let file: MappedFile
-        do throws(DiskError) {
-            file = try MappedFile(path: path)
-        } catch {
-            throw .disk(error)
-        }
+        let file = try rethrowing(as: StuffItError.disk) { () throws(DiskError) in try MappedFile(path: path) }
         // A Windows self-extractor: the archive after the program.
         let range = Self.isStuffIt(file.bytes) ? nil : SelfExtractor.archiveRange(file.bytes)
         try self.init(file: file, range: range ?? 0..<file.count, path: path)

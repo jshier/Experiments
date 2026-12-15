@@ -98,12 +98,9 @@ public final class XIPArchive: Sendable {
             }
             let compressed = try AEAArchive.read(file, at: header.headerSize, count: header.tocCompressedSize)
             tocCompressed = compressed
-            let xml: [UInt8]
-            do throws(BytesError) {
-                // XAR's TOC: zlib, exactly its recorded size (checked above to be at most 64 MiB).
-                xml = try XAR.tableOfContents(compressed.span.bytes, size: header.tocSize)
-            } catch {
-                throw AEAError.invalidArchive("the XAR TOC doesn't decompress (\(error))")
+            // XAR's TOC: zlib, exactly its recorded size (checked above to be at most 64 MiB).
+            let xml = try rethrowing(as: { AEAError.invalidArchive("the XAR TOC doesn't decompress (\($0))") }) { () throws(BytesError) in
+                try XAR.tableOfContents(compressed.span.bytes, size: header.tocSize)
             }
             let toc = try XAR.parseTableOfContents(xml.span.bytes)
             self.toc = toc
@@ -139,12 +136,7 @@ public final class XIPArchive: Sendable {
             }
             contentChecksum = content.archivedChecksum.flatMap { $0.style == "sha1" ? (try? [UInt8](hexadecimal: $0.hex)) : nil }
             let pbz = try AEAArchive.read(file, at: contentStart, count: PBZ.headerSize)
-            let contentHeader: (compression: AppleArchiveCompression, blockSize: Int)?
-            do throws(PBZError) {
-                contentHeader = try PBZ.header(pbz.span.bytes)
-            } catch {
-                throw AEAError(.framing(error))
-            }
+            let contentHeader = try rethrowing(as: { AEAError(.framing($0)) }) { () throws(PBZError) in try PBZ.header(pbz.span.bytes) }
             guard let contentHeader, contentHeader.compression == .lzma else { // "pbzx"
                 throw AEAError.invalidArchive("the xip's Content isn't a pbzx stream")
             }
@@ -196,11 +188,8 @@ public final class XIPArchive: Sendable {
         default: throw .untrustedSigningKey("a \(checksumStyle) checksum")
         }
         let leaf = try CertificateChain.parse(leafDER.span.bytes, "the leaf certificate")
-        let key: RSA.PublicKey
-        do throws(BytesError) {
-            key = try RSA.PublicKey(certificate: leaf)
-        } catch {
-            throw .untrustedSigningKey("the leaf certificate's key (\(error))")
+        let key = try rethrowing(as: { AEAError.untrustedSigningKey("the leaf certificate's key (\($0))") }) { () throws(BytesError) in
+            try RSA.PublicKey(certificate: leaf)
         }
         guard key.isValidSignature(bytes.span.bytes, digest: checksum.span.bytes, digestAlgorithm: algorithm) else {
             throw .invalidSignature
@@ -227,12 +216,10 @@ public final class XIPArchive: Sendable {
         let decoded: [UInt8]
         switch member.encoding {
         case "application/x-bzip2":
-            do throws(BytesError) {
+            decoded = try rethrowing(as: { AEAError.invalidArchive("the xip's Metadata doesn't decompress (\($0))") }) { () throws(BytesError) in
                 // At most 1 MiB (checked above), exactly its recorded size.
                 var decoder = try Decompressor(for: .bzip2)
-                decoded = try decoder.decompressAll(stored.span.bytes, maximumSize: 1 << 20, decodedSize: member.size)
-            } catch {
-                throw .invalidArchive("the xip's Metadata doesn't decompress (\(error))")
+                return try decoder.decompressAll(stored.span.bytes, maximumSize: 1 << 20, decodedSize: member.size)
             }
         case "application/octet-stream":
             guard member.length == member.size else { throw .invalidArchive("the xip's Metadata sizes") }

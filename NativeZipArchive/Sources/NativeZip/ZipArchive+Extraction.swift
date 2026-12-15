@@ -312,11 +312,8 @@ public struct ZipExtractor: ~Copyable {
     ) async throws(ZipError) -> ZipExtractionSummary {
         let root = (destination.isAbsolute ? destination : FilePath(FileManager.default.currentDirectoryPath).pushing(destination))
             .lexicallyNormalized()
-        let target: Destination
-        do throws(DiskError) {
-            target = try Destination(root, options: destinationOptions(quarantine: nil))
-        } catch {
-            throw ZipError(error)
+        let target = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in
+            try Destination(root, options: destinationOptions(quarantine: nil))
         }
         return try await extract(target, disk: disk, plan)
     }
@@ -337,11 +334,8 @@ public struct ZipExtractor: ~Copyable {
         disk: ExtractionSettings = defaultSettings,
         _ plan: (inout ZipExtractor) async throws(ZipError) -> Void
     ) async throws(ZipError) -> ZipExtractionSummary {
-        let target: Destination
-        do throws(DiskError) {
-            target = try destination.reopened(with: destinationOptions(quarantine: destination.options.quarantine))
-        } catch {
-            throw ZipError(error)
+        let target = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in
+            try destination.reopened(with: destinationOptions(quarantine: destination.options.quarantine))
         }
         return try await extract(target, disk: disk, plan)
     }
@@ -439,12 +433,7 @@ public struct ZipExtractor: ~Copyable {
         self.observer = observer
         let selected = entries ?? archive.entries
         let prefix = subdirectory.lexicallyNormalized().string
-        let prefixCount: Int
-        do throws(DiskError) {
-            prefixCount = try setPrefix(prefix)
-        } catch {
-            throw ZipError(error)
-        }
+        let prefixCount = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in try setPrefix(prefix) }
         let job = ArchiveJob(
             archive: archive, entries: selected, password: options.password,
             prefix: prefixCount > 0 ? prefix + "/" : "", beforeWrite: options.beforeWrite
@@ -601,16 +590,13 @@ public struct ZipExtractor: ~Copyable {
             changed = unsafe String(cString: ((changed ?? entry.path) as NSString).fileSystemRepresentation)
         }
         let name = changed.map { ZipEntry.Name($0) } ?? entry.name
-        let sanitized: EntryPath.Sanitized
-        do throws(DiskError) {
-            sanitized = try name.withBytes { nameBytes throws(DiskError) in
+        let sanitized = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in
+            try name.withBytes { nameBytes throws(DiskError) in
                 if path.count < prefixCount + nameBytes.byteCount { path += [UInt8](repeating: 0, count: prefixCount + nameBytes.byteCount - path.count) }
                 return try path.withOutputRawSpan(overwritingFrom: prefixCount) { output throws(DiskError) in
                     try EntryPath.sanitize(nameBytes, into: &output)
                 }
             }
-        } catch {
-            throw ZipError(error)
         }
         var nameCount = sanitized.count
         if options.junkPaths { nameCount = junkPath(at: prefixCount, count: nameCount) }
@@ -637,11 +623,9 @@ public struct ZipExtractor: ~Copyable {
             observer.onEvent?(.creatingDirectory(entry, path: relativePath(prefixCount..<count)))
             // Applied last, so read-only directories and mtimes aren't disturbed by their contents.
             if !options.restoresDirectoryTimestamps { metadata.times = EntryTimes() }
-            do throws(DiskError) {
+            try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in
                 let token = try planner.directory(entryPath, metadata: metadata, attachments: appleDouble != nil, tag: tag)
                 if let appleDouble { try Self.attach(appleDouble, to: token, in: &planner) }
-            } catch {
-                throw ZipError(error)
             }
             return true
         }
@@ -657,12 +641,7 @@ public struct ZipExtractor: ~Copyable {
         let range = prefixCount..<count
         policies: do {
             guard options.update != .all || options.overwrite != .always else { break policies }
-            let earlier: PlannedItem?
-            do throws(DiskError) {
-                earlier = try planner.claim(at: entryPath)
-            } catch {
-                throw ZipError(error)
-            }
+            let earlier = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in try planner.claim(at: entryPath) }
             var exists = false
             var modification: Timestamp?
             if let earlier {
@@ -708,7 +687,7 @@ public struct ZipExtractor: ~Copyable {
             target.removeAll(keepingCapacity: true)
             try job.archive.contents(of: entry, using: &linkDecoder!, password: options.password) { target.append(copying: $0) }
             observer.onEvent?(.linking(entry, path: relativePath(range), destination: String(decoding: target, as: UTF8.self)))
-            do throws(DiskError) {
+            try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in
                 // As Info-ZIP does, only the owner (no mode) on the link; its time when asked (Archive Utility's).
                 let token = try planner.symbolicLink(
                     entryPath, target: target.span.bytes,
@@ -716,20 +695,16 @@ public struct ZipExtractor: ~Copyable {
                     attachments: appleDouble != nil, tag: tag
                 )
                 if let appleDouble { try Self.attach(appleDouble, to: token, in: &planner) }
-            } catch {
-                throw ZipError(error)
             }
             return true
         }
         observer.onEvent?(.extracting(entry, path: relativePath(range)))
         let contents = ZipContentSource.Contents(job: job, entry: Int32(index))
-        do throws(DiskError) {
+        try await rethrowingAsync(as: { ZipError($0) }) { () async throws(DiskError) in
             let token = try await planner.file(
                 entryPath, size: Int(clamping: entry.uncompressedSize), contents: contents, metadata: metadata, attachments: appleDouble != nil, tag: tag
             )
             if let appleDouble { try Self.attach(appleDouble, to: token, in: &planner) }
-        } catch {
-            throw ZipError(error)
         }
         return true
     }

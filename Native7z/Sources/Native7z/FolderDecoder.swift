@@ -226,12 +226,9 @@ final class FolderDecoder {
             switch method {
             case Coder.Method.lzma:
                 // The properties byte (lc, lp, pb), then the dictionary's size (32 bits, little-endian).
-                let lzma: LZMAProperties
-                do throws(BytesError) {
+                let lzma = try rethrowing(as: { _ in SevenZipError.unsupportedFeature("LZMA properties") }) { () throws(BytesError) in
                     var reader = AlignedBytesReader(properties.span.bytes)
-                    lzma = try LZMAProperties(byte: reader.read(Byte.self).rawValue, dictionarySize: Int(reader.read(Byte4.self, .littleEndian)))
-                } catch {
-                    throw .unsupportedFeature("LZMA properties")
+                    return try LZMAProperties(byte: reader.read(UInt8.self), dictionarySize: Int(reader.read(Byte4.self, .littleEndian)))
                 }
                 try stream.reset(format: .lzma(lzma, uncompressedSize: size), size: size)
             case Coder.Method.lzma2:
@@ -243,11 +240,8 @@ final class FolderDecoder {
                 try stream.reset(format: .deflate64, size: size)
             case Coder.Method.ppmd:
                 // The order (1 byte), then the model's memory (32 bits, little-endian).
-                let parameters: PPMd7zParameters
-                do throws(BytesError) {
-                    parameters = try PPMd7zParameters(properties: properties.span.bytes)
-                } catch {
-                    throw .unsupportedFeature("PPMd properties")
+                let parameters = try rethrowing(as: { _ in SevenZipError.unsupportedFeature("PPMd properties") }) { () throws(BytesError) in
+                    try PPMd7zParameters(properties: properties.span.bytes)
                 }
                 try stream.reset(format: .ppmd7z(parameters, decodedSize: size), size: size)
             default:

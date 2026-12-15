@@ -1,3 +1,4 @@
+import Bytes
 import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
@@ -124,12 +125,7 @@ public final class AEAPayload: OrderedBlockSource {
         let pool = segments.pool
         // The first chunk's first bytes, published and held until the consumer takes it.
         let head = pool.bytes(first.buffer.index, at: 0, count: min(first.rawSize, PBZ.headerSize))
-        let header: (compression: AppleArchiveCompression, blockSize: Int)?
-        do throws(PBZError) {
-            header = try PBZ.header(head)
-        } catch {
-            throw AEAError(.framing(error))
-        }
+        let header = try rethrowing(as: { AEAError(.framing($0)) }) { () throws(PBZError) in try PBZ.header(head) }
         guard let (compression, blockSize) = header else { return nil }
         // The segments' pool stays as it started: writers hold the block stream's buffers (its pool is sized for them,
         // within what the segments' buffers leave of the budget). The walker reads the blocks: they carry its headers.
@@ -179,12 +175,7 @@ public final class AppleArchiveFile: Sendable {
         do throws(AEAError) {
             size = file.count
             let head = try AEAArchive.read(file, at: 0, count: min(size, PBZ.headerSize))
-            let header: (compression: AppleArchiveCompression, blockSize: Int)?
-            do throws(PBZError) {
-                header = try PBZ.header(head.span.bytes)
-            } catch {
-                throw AEAError(.framing(error))
-            }
+            let header = try rethrowing(as: { AEAError(.framing($0)) }) { () throws(PBZError) in try PBZ.header(head.span.bytes) }
             if let header {
                 compression = header.compression
                 blockSize = header.blockSize

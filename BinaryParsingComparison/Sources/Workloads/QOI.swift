@@ -97,10 +97,10 @@ public enum QOI {
         _ reader: consuming GenericBytesReader<Mode>, fillingRuns: Bool
     ) throws -> DecodedImage {
         var reader = reader
-        try reader.expect(Byte4(ascii: "qoif"))
+        try reader.expect("qoif")
         let width = try reader.read(Int.self, as: Byte4.self, .bigEndian)
         let height = try reader.read(Int.self, as: Byte4.self, .bigEndian)
-        let channels = try Int(reader.read(Byte.self))
+        let channels = try reader.read(Int.self, as: Byte.self)
         let colorSpace = try reader.read(Byte.self)
         guard channels == 3 || channels == 4, colorSpace <= 1, width > 0, height > 0 else { throw QOIError() }
         let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)

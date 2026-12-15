@@ -25,11 +25,7 @@ public import Dispatch
 /// `body`'s failure as a cancellable call's: ``CancellableError/failed(_:)``.
 @inline(__always)
 func failing<R>(_ body: () throws(BytesError) -> R) throws(CancellableError<BytesError>) -> R {
-    do throws(BytesError) {
-        return try body()
-    } catch {
-        throw .failed(error)
-    }
+    try rethrowing(as: { CancellableError<BytesError>.failed($0) }, body)
 }
 
 extension ChunkBatch {

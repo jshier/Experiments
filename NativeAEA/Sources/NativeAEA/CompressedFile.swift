@@ -61,18 +61,12 @@ public final class CompressedFile: Sendable {
         if ext == "br" { return (.brotli, 0) }
         // `.tlz` is lzip's tar (its magic, above) or lzma-utils' (LZMA_Alone, which has none).
         guard ext == "lzma" || ext == "tlz" else { throw .invalidHeader("not a compressed file") }
-        let header: LZMAAloneHeader
-        do throws(BytesError) {
+        let header = try rethrowing(as: { _ in AEAError.truncated }) { () throws(BytesError) in
             var reader = AlignedBytesReader(head.span.bytes)
-            header = try reader.read(LZMAAloneHeader.self)
-        } catch {
-            throw .truncated
+            return try reader.read(LZMAAloneHeader.self)
         }
-        let properties: LZMAProperties
-        do throws(BytesError) {
-            properties = try LZMAProperties(byte: header.properties, dictionarySize: Int(header.dictionarySize))
-        } catch {
-            throw .invalidHeader("an .lzma file's properties")
+        let properties = try rethrowing(as: { _ in AEAError.invalidHeader("an .lzma file's properties") }) { () throws(BytesError) in
+            try LZMAProperties(byte: header.properties, dictionarySize: Int(header.dictionarySize))
         }
         // A size past `Int`'s range is no real file's: unknown, as the stream's own end marker then says.
         let size = header.decodedSize == .max ? nil : Int(exactly: header.decodedSize)
@@ -110,11 +104,8 @@ public final class CompressedFile: Sendable {
     private func streamedPrefix(_ count: Int) throws(AEAError) -> [UInt8] {
         var prefix = [UInt8](repeating: 0, count: count)
         guard count > 0 else { return [] }
-        var decoder: Decompressor
-        do throws(BytesError) {
-            decoder = try Decompressor(for: format)
-        } catch {
-            throw .streamDecompressionFailed(block: 0, error)
+        var decoder = try rethrowing(as: { AEAError.streamDecompressionFailed(block: 0, $0) }) { () throws(BytesError) in
+            try Decompressor(for: format)
         }
         defer { decoder.releaseMemory() }
         var input = [UInt8](repeating: 0, count: max(format.maximumUnitByteCount ?? 0, 64 << 10))
@@ -127,27 +118,22 @@ public final class CompressedFile: Sendable {
                     var room = input.mutableSpan
                     var bytes = MutableRawSpan(mutating: &room)
                     var target = bytes._mutatingExtracting(held..<(held + take))
-                    do throws(DiskError) {
+                    try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
                         try target.withUnsafeMutableBytes { buffer throws(DiskError) in
                             // Unsafe: the read buffer's free part, valid inside the closure.
                             try unsafe file.read(at: offset, into: buffer)
                         }
-                    } catch {
-                        throw AEAError(error)
                     }
                     held += take
                     offset += take
                 }
                 atEnd = offset >= size
             }
-            let progress: TransformProgress
-            do throws(BytesError) {
+            let progress = try rethrowing(as: { AEAError.streamDecompressionFailed(block: 0, $0) }) { () throws(BytesError) in
                 var room = prefix.mutableSpan
-                progress = try room.withOutputRawSpan(overwritingFrom: produced) { out throws(BytesError) -> TransformProgress in
+                return try room.withOutputRawSpan(overwritingFrom: produced) { out throws(BytesError) -> TransformProgress in
                     try decoder.decompress(input.span.bytes.extracting(0..<held), into: &out)
                 }
-            } catch {
-                throw .streamDecompressionFailed(block: 0, error)
             }
             produced += progress.produced
             // The unconsumed input to the front.
@@ -347,11 +333,7 @@ public final class CompressedFile: Sendable {
 
     /// `body`'s Disk error as NativeAEA's.
     private nonisolated(nonsending) static func onDisk<R>(_ body: () async throws(DiskError) -> R) async throws(AEAError) -> R {
-        do throws(DiskError) {
-            return try await body()
-        } catch {
-            throw AEAError(error)
-        }
+        try await rethrowingAsync(as: { AEAError($0) }, body)
     }
 
     /// Decodes the whole stream, writing nothing: whether it's intact (each format's own checks: gzip's CRC-32 and

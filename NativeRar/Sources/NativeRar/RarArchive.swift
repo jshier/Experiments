@@ -170,7 +170,7 @@ public struct RarArchive: Sendable {
         let bytes = try Array(single.readEntry(0, limit: 0x40000 + Overrun.maximumKept).prefix(Int(size)))
         // unrar shows it up to a Ctrl-Z, and as UTF-8.
         let end = bytes.firstIndex(of: 0x1A) ?? bytes.count
-        return String(decoding: bytes[..<bytes.span.bytes.extracting(0..<end).utf8ValidPrefixByteCount], as: UTF8.self)
+        return String(validUTF8PrefixOf: bytes.span.bytes.extracting(0..<end))
     }
 
     /// The data of `entry` (a file's contents, or a file copy's: its source's), checked against its checksum.

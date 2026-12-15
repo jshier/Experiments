@@ -154,11 +154,8 @@ extension MacEncodedFile {
         var destinationOptions = DestinationOptions()
         destinationOptions.existingItems = options.existingItems
         destinationOptions.quarantine = destination.options.quarantine
-        let target: Destination
-        do throws(DiskError) {
-            target = try destination.reopened(with: destinationOptions)
-        } catch {
-            throw MacEncodingError(error)
+        let target = try rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in
+            try destination.reopened(with: destinationOptions)
         }
         let names = names(options)
         // Decoding is one task ahead of the writers: a few buffers keep both busy. MacBinary and AppleSingle are written
@@ -486,11 +483,7 @@ extension MacEncodedFile {
 
     /// `body`'s Disk error as this module's.
     private nonisolated(nonsending) static func onDisk<R>(_ body: () async throws(DiskError) -> R) async throws(MacEncodingError) -> R {
-        do throws(DiskError) {
-            return try await body()
-        } catch {
-            throw MacEncodingError(error)
-        }
+        try await rethrowingAsync(as: { MacEncodingError($0) }, body)
     }
 
     // MARK: Verifying

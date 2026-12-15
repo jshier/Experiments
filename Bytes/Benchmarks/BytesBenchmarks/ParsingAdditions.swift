@@ -45,9 +45,9 @@ func sumQUICVarintsByHand(_ bytes: RawSpan) -> UInt64 {
     var reader = BytesReader(bytes)
     var sum: UInt64 = 0
     while !reader.isAtEnd {
-        let first = try! reader.peek(Byte.self).rawValue
+        let first = try! reader.peek(UInt8.self)
         switch first >> 6 {
-        case 0: sum &+= UInt64(try! reader.read(Byte.self).rawValue)
+        case 0: sum &+= try! reader.read(UInt64.self, as: Byte.self)
         case 1: sum &+= UInt64(try! reader.read(Byte2.self, .bigEndian) & 0x3FFF)
         case 2: sum &+= UInt64(try! reader.read(Byte4.self, .bigEndian) & 0x3FFF_FFFF)
         default: sum &+= try! reader.read(Byte8.self, .bigEndian) & 0x3FFF_FFFF_FFFF_FFFF

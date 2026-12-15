@@ -87,11 +87,7 @@ public struct AEASegmentStage: IndexedBlockStage, BlockReadingStage {
         self.verifyChecksums = verifyChecksums
         if input == .mapped {
             // The whole file: its size is the container's (checked when the archive opened).
-            do throws(DiskError) {
-                mapping = try archive.file.map(access: .sequential)
-            } catch {
-                throw AEAError(error)
-            }
+            mapping = try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try archive.file.map(access: .sequential) }
         } else {
             mapping = nil
         }

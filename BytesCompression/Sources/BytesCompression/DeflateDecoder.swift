@@ -806,7 +806,7 @@ struct InflateStream: ~Copyable {
         // The code-length code: 3 bits per length, in a fixed order.
         var codeLengthLengths = InlineArray<19, UInt8>(repeating: 0)
         for index in 0..<codeLengthCount {
-            codeLengthLengths[Int(Deflate.codeLengthOrder[index])] = bits.read(Bits<3>.self).rawValue
+            codeLengthLengths[Int(Deflate.codeLengthOrder[index])] = bits.read(UInt8.self, as: Bits<3>.self)
         }
         guard !bits.isOverrun else { return false }
         // zlib rejects incomplete code-length codes, unlike the others.
@@ -847,13 +847,13 @@ struct InflateStream: ~Copyable {
                 // into a header).
                 guard index > 0 else { throw bits.valueError }
                 repeated = lengths[index &- 1]
-                count = 3 &+ Int(bits.read(Crumb.self))
+                count = 3 &+ bits.read(Int.self, as: Crumb.self)
             case 17: // Zero, 3 to 10 times.
                 repeated = 0
-                count = 3 &+ Int(bits.read(Bits<3>.self))
+                count = 3 &+ bits.read(Int.self, as: Bits<3>.self)
             default: // 18: zero, 11 to 138 times.
                 repeated = 0
-                count = 11 &+ Int(bits.read(Bits<7>.self))
+                count = 11 &+ bits.read(Int.self, as: Bits<7>.self)
             }
             guard index &+ count <= total else { throw bits.valueError }
             for offset in index..<(index &+ count) {

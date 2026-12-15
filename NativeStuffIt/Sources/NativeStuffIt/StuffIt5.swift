@@ -1,4 +1,5 @@
 import Bytes
+import BytesMacros
 import Disk
 
 /// The StuffIt 5 container (StuffIt 5–8's `.sit`; XADMaster's `XADStuffIt5Parser`): an 80-byte text signature, an
@@ -17,10 +18,97 @@ import Disk
 ///     second block:    forkFlags(2) …(2) type(4) creator(4) finderFlags(2) …(18, or 22 for entry version 1)
 ///                      [resource fork: size(4) packed(4) crc(2) …(2) method(1) keyLength(1) key] (forkFlags bit 0)
 enum StuffIt5 {
-    static let entryMagic: UInt32 = 0xA5A5_A5A5
     /// Entry flags.
     static let directoryFlag: UInt8 = 0x40
     static let encryptedFlag: UInt8 = 0x20
+
+    /// The archive header, after the signature (``hasMagic(_:)`` checked it).
+    @BinaryRecord(.bigEndian)
+    struct ArchiveHeader {
+        var text: Padding<Byte16>
+        var text16: Padding<Byte16>
+        var text32: Padding<Byte16>
+        var text48: Padding<Byte16>
+        var text64: Padding<Byte16>
+        var unknown80: Padding<Byte2>
+        /// 5 (others are refused).
+        @Field(Byte.self) var version: UInt8
+        /// 0x80: encrypted (``passwordHash(_:base:)``); 0x10 and 0x20: optional parts after the header.
+        @Field(Byte.self) var flags: UInt8
+        var totalSize: Padding<Byte4>
+        var unknown88: Padding<Byte4>
+        @Field(Byte2.self) var rootCount: Int
+        /// From the archive's start.
+        @Field(Byte4.self) var firstEntry: Int
+        var crc: Padding<Byte2>
+    }
+
+    /// An entry header's fixed part, and the two bytes after it that differ between files and folders.
+    @BinaryRecord(.bigEndian)
+    struct EntryHeader {
+        @Magic(Byte4.self, 0xA5A5_A5A5) var magic: Magic
+        @Field(Byte.self) var version: UInt8
+        @Field(Byte.self) var unknown5: UInt8
+        /// From the entry's start.
+        @Field(Byte2.self) var headerSize: Int
+        @Field(Byte.self) var unknown8: UInt8
+        @Field(Byte.self) var flags: UInt8
+        @Field(Byte4.self) var created: UInt32
+        @Field(Byte4.self) var modified: UInt32
+        var previous: Padding<Byte4>
+        var next: Padding<Byte4>
+        /// The folder's header, from the archive's start.
+        @Field(Byte4.self) var folder: Int
+        @Field(Byte2.self) var nameLength: Int
+        var headerCRC: Padding<Byte2>
+        @Field(Byte4.self) var dataSize: UInt32
+        @Field(Byte4.self) var dataPacked: UInt32
+        @Field(Byte2.self) var dataCRC: UInt16
+        var unknown44: Padding<Byte2>
+        /// A file's; a folder's two bytes here are its count of entries (``folderCount``).
+        @Field(Byte.self) var dataMethod: UInt8
+        @Field(Byte.self) var keyCount: Int
+
+        var folderCount: Int { Int(dataMethod) << 8 | keyCount }
+    }
+
+    /// A comment's size, before the comment.
+    @BinaryRecord(.bigEndian)
+    struct CommentHeader {
+        @Field(Byte2.self) var size: Int
+        var unknown: Padding<Byte2>
+    }
+
+    /// The second block's fixed part (entry version 1 has 4 bytes more).
+    @BinaryRecord(.bigEndian)
+    struct SecondBlock {
+        /// Bit 0: a resource fork's description follows.
+        @Field(Byte2.self) var forkFlags: UInt16
+        var unknown2: Padding<Byte2>
+        @Field(Byte4.self) var type: UInt32
+        @Field(Byte4.self) var creator: UInt32
+        @Field(Byte2.self) var finderFlags: UInt16
+        var unknown14: Padding<Byte16>
+        var unknown30: Padding<Byte2>
+    }
+
+    /// The resource fork's description, before its key.
+    @BinaryRecord(.bigEndian)
+    struct ResourceForkHeader {
+        @Field(Byte4.self) var size: UInt32
+        @Field(Byte4.self) var packed: UInt32
+        @Field(Byte2.self) var crc: UInt16
+        var unknown10: Padding<Byte2>
+        @Field(Byte.self) var method: UInt8
+        @Field(Byte.self) var keyCount: Int
+    }
+
+    /// An encrypted archive's password check: its length (5), then the bytes.
+    @BinaryRecord(.bigEndian)
+    struct PasswordCheck {
+        @Field(Byte.self, expecting: 5) var length: UInt8
+        @Field(Byte.self, count: 5) var hash: InlineArray<5, UInt8>
+    }
 
     /// Whether `bytes` start with StuffIt 5's signature: `StuffIt (c)1997-????` then the rest of Aladdin's line (the
     /// year's four bytes vary), as XADMaster tests it; as far as `bytes` go, from the first 16 (a file cut inside its
@@ -29,9 +117,12 @@ enum StuffIt5 {
         let signature: StaticString = "StuffIt (c)1997-YYYY Aladdin Systems, Inc., http://www.aladdinsys.com/StuffIt/\r\n"
         let count = min(bytes.byteCount, signature.utf8CodeUnitCount)
         guard count >= 16 else { return false }
-        for index in 0..<count where !(16..<20).contains(index) {
+        var reader = AlignedBytesReader(bytes.extracting(first: count))
+        for index in 0..<count {
+            guard let byte = try? reader.read(Byte.self) else { return false }
+            guard !(16..<20).contains(index) else { continue }
             // Unsafe: a byte of the literal. Safe: `index` is below its length.
-            guard unsafe signature.utf8Start[index] == BigEndian.byte(bytes, index) else { return false }
+            guard unsafe signature.utf8Start[index] == byte.rawValue else { return false }
         }
         return true
     }
@@ -44,10 +135,12 @@ enum StuffIt5 {
     /// - Throws: ``StuffItError/truncated(_:)`` for a header past the file's end; ``StuffItError/invalidHeader(_:)`` for
     ///   an entry without its magic or an archive version other than 5.
     static func catalog(_ bytes: RawSpan, base: Int = 0) throws(StuffItError) -> [Record] {
-        guard base + 100 <= bytes.byteCount else { throw .truncated("the archive header") }
-        guard BigEndian.byte(bytes, base + 82) == 5 else { throw .invalidHeader("archive version \(BigEndian.byte(bytes, base + 82))") }
-        var remaining = Int(BigEndian.u16(bytes, base + 92))
-        var offset = base + Int(BigEndian.u32(bytes, base + 94))
+        let archive = try rethrowing(as: { _ in StuffItError.truncated("the archive header") }) { () throws(BytesError) in
+            try bytes.read(ArchiveHeader.self, at: base)
+        }
+        guard archive.version == 5 else { throw .invalidHeader("archive version \(archive.version)") }
+        var remaining = archive.rootCount
+        var offset = base + archive.firstEntry
         var records: [Record] = []
         // An entry takes at least 48 bytes: no more records than that many fit.
         records.reserveCapacity(min(remaining, bytes.byteCount / 48))
@@ -56,25 +149,24 @@ enum StuffIt5 {
         while remaining > 0 {
             remaining -= 1
             let entry = offset
-            guard entry >= base, entry + 48 <= bytes.byteCount else { throw .truncated("the entry header at \(entry - base)") }
-            guard BigEndian.u32(bytes, entry) == entryMagic else { throw .invalidHeader("entry header at \(entry - base)") }
-            let version = BigEndian.byte(bytes, entry + 4)
-            let headerEnd = entry + Int(BigEndian.u16(bytes, entry + 6))
-            let flags = BigEndian.byte(bytes, entry + 9)
-            let folderOffset = Int(BigEndian.u32(bytes, entry + 26))
-            let nameCount = Int(BigEndian.u16(bytes, entry + 30))
-            let dataSize = BigEndian.u32(bytes, entry + 34)
-            let dataPacked = BigEndian.u32(bytes, entry + 38)
-            let isDirectory = flags & directoryFlag != 0
-            let isEncrypted = flags & encryptedFlag != 0
-            var position = entry + 46
+            guard entry >= base else { throw .truncated("the entry header at \(entry - base)") }
+            let header = try rethrowing(as: { error in
+                error == .mismatch ? StuffItError.invalidHeader("entry header at \(entry - base)") : .truncated("the entry header at \(entry - base)")
+            }) { () throws(BytesError) in
+                try bytes.read(EntryHeader.self, at: entry)
+            }
+            let headerEnd = entry + header.headerSize
+            let nameCount = header.nameLength
+            let dataSize = header.dataSize
+            let isDirectory = header.flags & directoryFlag != 0
+            let isEncrypted = header.flags & encryptedFlag != 0
+            var position = entry + EntryHeader.byteCount
             var dataMethod: UInt8 = 0
             var dataKeyed = false
             var dataKey = (offset: -1, count: 0)
             var count = 0
             if isDirectory {
-                count = Int(BigEndian.u16(bytes, position))
-                position += 2
+                count = header.folderCount
                 // A folder header of no use (XADMaster skips it, not counting it, and reads on right after its count).
                 if dataSize == 0xFFFF_FFFF {
                     remaining += 1
@@ -82,53 +174,45 @@ enum StuffIt5 {
                     continue
                 }
             } else {
-                dataMethod = BigEndian.byte(bytes, position)
-                let keyCount = Int(BigEndian.byte(bytes, position + 1))
-                position += 2
-                dataKeyed = keyCount > 0 || isEncrypted && dataSize > 0
-                dataKey = (position, keyCount)
-                position += keyCount
+                dataMethod = header.dataMethod
+                dataKeyed = header.keyCount > 0 || isEncrypted && dataSize > 0
+                dataKey = (position, header.keyCount)
+                position += header.keyCount
             }
             let nameStart = position
             position += nameCount
-            // A comment, when the header goes on past the name.
-            if position < headerEnd {
-                guard position + 4 <= bytes.byteCount else { throw .truncated("the entry header at \(entry - base)") }
-                position += 4 + Int(BigEndian.u16(bytes, position))
+            // The rest of the header: a comment (when the header goes on past the name), the second block, and a resource
+            // fork's description. Its key isn't bounded here: the fork's reading refuses one past the end.
+            let (block, resource, keyStart) = try rethrowing(as: { _ in StuffItError.truncated("the entry header at \(entry - base)") }) {
+                () throws(BytesError) in
+                var reader = try BigEndianBytesReader(bytes, atByteOffset: position)
+                if position < headerEnd {
+                    try reader.skip(byteCount: reader.read(CommentHeader.self).size)
+                }
+                let block = try reader.read(SecondBlock.self)
+                if header.version == 1 { try reader.skip(byteCount: 4) }
+                let resource = block.forkFlags & 1 != 0 ? try reader.read(ResourceForkHeader.self) : nil
+                return (block, resource, reader.byteOffset)
             }
-            // The second block.
-            let secondBlock = 2 + 2 + 4 + 4 + 2 + (version == 1 ? 22 : 18)
-            guard position + secondBlock <= bytes.byteCount else { throw .truncated("the entry header at \(entry - base)") }
-            let forkFlags = BigEndian.u16(bytes, position)
-            let type = BigEndian.u32(bytes, position + 4)
-            let creator = BigEndian.u32(bytes, position + 8)
-            let finderFlags = BigEndian.u16(bytes, position + 12)
-            position += secondBlock
+            position = keyStart
             var resourceFork: StuffItFork?
             var resourcePacked = 0
-            if forkFlags & 1 != 0 {
-                guard position + 14 <= bytes.byteCount else { throw .truncated("the entry header at \(entry - base)") }
-                let size = BigEndian.u32(bytes, position)
-                resourcePacked = Int(BigEndian.u32(bytes, position + 4))
-                let crc = BigEndian.u16(bytes, position + 8)
-                let method = BigEndian.byte(bytes, position + 12)
-                let keyCount = Int(BigEndian.byte(bytes, position + 13))
-                position += 14
-                let keyed = keyCount > 0 || isEncrypted && size > 0
+            if let resource {
+                resourcePacked = Int(resource.packed)
+                let keyed = resource.keyCount > 0 || isEncrypted && resource.size > 0
                 // As XADMaster reads it: a resource fork whenever the flag says so (a folder's is skipped below).
                 resourceFork = StuffItFork(
-                    size: Int(size), packedSize: resourcePacked, method: StuffItMethod(classic: method), crc: crc, isEncrypted: keyed,
-                    offset: 0, keyOffset: position, keyCount: keyCount
+                    size: Int(resource.size), packedSize: resourcePacked, method: StuffItMethod(classic: resource.method), crc: resource.crc,
+                    isEncrypted: keyed, offset: 0, keyOffset: position, keyCount: resource.keyCount
                 )
-                position += keyCount
+                position += resource.keyCount
             }
-            guard nameStart + nameCount <= bytes.byteCount else { throw .truncated("the entry header at \(entry - base)") }
             let dataStart = position
-            let parent = Self.folder(at: folderOffset, in: folders)
+            let parent = Self.folder(at: header.folder, in: folders)
             var record = Record(
                 parent: parent, isDirectory: isDirectory, isEncrypted: false, nameStart: nameStart, nameCount: nameCount,
-                type: isDirectory ? 0 : type, creator: isDirectory ? 0 : creator, finderFlags: finderFlags,
-                created: UInt64(BigEndian.u32(bytes, entry + 10)), modified: UInt64(BigEndian.u32(bytes, entry + 14))
+                type: isDirectory ? 0 : block.type, creator: isDirectory ? 0 : block.creator, finderFlags: block.finderFlags,
+                created: UInt64(header.created), modified: UInt64(header.modified)
             )
             if isDirectory {
                 record.isEncrypted = isEncrypted
@@ -142,13 +226,13 @@ enum StuffIt5 {
                     record.resourceFork = fork.size > 0 ? fork : nil
                 }
                 record.dataFork = StuffItFork(
-                    size: Int(dataSize), packedSize: Int(dataPacked), method: StuffItMethod(classic: dataMethod),
-                    crc: BigEndian.u16(bytes, entry + 42), isEncrypted: dataKeyed, offset: dataStart + resourcePacked, keyOffset: dataKey.offset,
+                    size: Int(dataSize), packedSize: Int(header.dataPacked), method: StuffItMethod(classic: dataMethod),
+                    crc: header.dataCRC, isEncrypted: dataKeyed, offset: dataStart + resourcePacked, keyOffset: dataKey.offset,
                     keyCount: dataKey.count
                 )
                 record.isEncrypted = (record.resourceFork?.isEncrypted ?? false) || dataKeyed
                 // 32-bit lengths: no overflow in an `Int`.
-                offset = dataStart + resourcePacked + Int(dataPacked)
+                offset = dataStart + resourcePacked + Int(header.dataPacked)
             }
             records.append(record)
         }
@@ -159,18 +243,11 @@ enum StuffIt5 {
     /// parts, flags 0x10 and 0x20), the first 5 of the MD5 of the key, itself the first 5 of the password's MD5.
     /// `nil` for an archive without one, or one of another length (XADMaster refuses those).
     static func passwordHash(_ bytes: RawSpan, base: Int = 0) -> InlineArray<5, UInt8>? {
-        guard base + 100 <= bytes.byteCount else { return nil }
-        let flags = BigEndian.byte(bytes, base + 83)
-        guard flags & 0x80 != 0 else { return nil }
-        var position = base + 100
-        if flags & 0x10 != 0 { position += 14 }
-        if flags & 0x20 != 0 { position += 4 }
-        guard position + 6 <= bytes.byteCount, BigEndian.byte(bytes, position) == 5 else { return nil }
-        var hash = InlineArray<5, UInt8>(repeating: 0)
-        for index in 0..<5 {
-            hash[index] = BigEndian.byte(bytes, position + 1 + index)
-        }
-        return hash
+        guard let archive = try? bytes.read(ArchiveHeader.self, at: base), archive.flags & 0x80 != 0 else { return nil }
+        var position = base + ArchiveHeader.byteCount
+        if archive.flags & 0x10 != 0 { position += 14 }
+        if archive.flags & 0x20 != 0 { position += 4 }
+        return (try? bytes.read(PasswordCheck.self, at: position))?.hash
     }
 
     /// The record of the folder whose header is at `offset` (from the archive's start), or -1 (the top: XADMaster puts

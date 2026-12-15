@@ -238,7 +238,7 @@ extension Base64 {
             guard count & 3 == 0 else { throw LocatedBytesError(.insufficientData, byteOffset: offset &+ count) }
             // Checked loads: the guard above leaves at least 4 characters, so the checks fold.
             let last = text.load(fromByteOffset: count &- 1, as: UInt8.self)
-            dataCount = count &- (text.hasSuffix(0x3D_3D as Byte2) ? 2 : last == 0x3D ? 1 : 0) // "==", "?="
+            dataCount = count &- (text.hasSuffix(Byte2(ascii: "==")) ? 2 : last == 0x3D ? 1 : 0) // "==", "?="
         } else {
             guard count & 3 != 1 else { throw LocatedBytesError(.insufficientData, byteOffset: offset &+ count) }
             dataCount = count

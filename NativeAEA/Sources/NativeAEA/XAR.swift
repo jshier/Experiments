@@ -73,12 +73,7 @@ public enum XAR {
     static func header(_ head: RawSpan, fileSize: Int, maximumTOCSize: Int) throws(HeaderProblem) -> XARHeaderRecord {
         guard fileSize >= fixedHeaderSize, head.byteCount >= fixedHeaderSize else { throw .tooShort }
         var reader = AlignedBytesReader(head)
-        let header: XARHeaderRecord
-        do throws(BytesError) {
-            header = try reader.read(XARHeaderRecord.self)
-        } catch {
-            throw .magic(error)
-        }
+        let header = try rethrowing(as: { HeaderProblem.magic($0) }) { () throws(BytesError) in try reader.read(XARHeaderRecord.self) }
         guard header.version == 1, header.headerSize >= fixedHeaderSize else { throw .version(header.version, headerSize: header.headerSize) }
         // The TOC's sizes are u64s from the file: nothing allocated past what the file holds, or the limit inflated.
         guard header.tocCompressedSize > 0, header.tocCompressedSize <= fileSize - header.headerSize,
@@ -193,18 +188,18 @@ public enum XAR {
         var reader = AlignedBytesReader(bytes)
         do throws(BytesError) {
             let year = try reader.read(Int.self, asciiDigits: 4)
-            try reader.expect(Byte(ascii: "-"))
+            try reader.expect("-")
             let month = try reader.read(Int.self, asciiDigits: 2)
-            try reader.expect(Byte(ascii: "-"))
+            try reader.expect("-")
             let day = try reader.read(Int.self, asciiDigits: 2)
-            try reader.expect(Byte(ascii: "T"))
+            try reader.expect("T")
             let hour = try reader.read(Int.self, asciiDigits: 2)
-            try reader.expect(Byte(ascii: ":"))
+            try reader.expect(":")
             let minute = try reader.read(Int.self, asciiDigits: 2)
-            try reader.expect(Byte(ascii: ":"))
+            try reader.expect(":")
             let second = try reader.read(Int.self, asciiDigits: 2)
             // Members' times end with `Z` (UTC, as `creation-time` is without one).
-            if reader.remainingByteCount == 1 { try reader.expect(Byte(ascii: "Z")) }
+            if reader.remainingByteCount == 1 { try reader.expect("Z") }
             try reader.expectEnd()
             return try UTCDateTime(
                 year: year, month: month, day: day, hour: hour, minute: minute, second: second, allowingLeapSecond: true

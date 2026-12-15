@@ -21,8 +21,9 @@
 /// `init(littleEndian:)` keep only the low `byteCount` bytes. For fixed-size values that aren't integers,
 /// conform to ``ByteRepresentable`` instead.
 public protocol ByteGroup: BitwiseCopyable, Hashable, Sendable, ExpressibleByArrayLiteral, ExpressibleByIntegerLiteral,
-    CustomStringConvertible
-    where ArrayLiteralElement == UInt8, IntegerLiteralType == Integer {
+    ExpressibleByStringLiteral, CustomStringConvertible
+    where ArrayLiteralElement == UInt8, IntegerLiteralType == Integer, StringLiteralType == StaticString,
+    ExtendedGraphemeClusterLiteralType == StaticString, UnicodeScalarLiteralType == StaticString {
     /// The narrowest standard unsigned integer that holds `byteCount` bytes.
     associatedtype Integer: FixedWidthInteger & UnsignedInteger & ConvertibleFromBytes
 

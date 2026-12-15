@@ -275,8 +275,9 @@ public struct MQTTSubscriptionOptions: Hashable, Sendable {
     @inlinable
     @_lifetime(reader: copy reader)
     init(reading reader: inout BigEndianBytesReader) throws(MQTTError) {
-        let options: Byte
-        do throws(BytesError) { options = try reader.read(Byte.self) } catch { throw .malformed("subscription options") }
+        let options = try rethrowing(as: { _ in MQTTError.malformed("subscription options") }) { () throws(BytesError) in
+            try reader.read(Byte.self)
+        }
         guard options.isZero(SubscriptionOptionFlags.reserved) else { throw .malformed("reserved subscription option bits") }
         guard let handling = options[SubscriptionOptionFlags.retainHandling] else { throw .protocolError("retain handling 3") }
         guard let qos = options[SubscriptionOptionFlags.maximumQoS] else { throw .protocolError("maximum QoS 3") }
@@ -505,6 +506,6 @@ enum Text {
     /// - Returns: `true` if it starts with `$share/`.
     @inlinable
     static func isShared(_ filter: UTF8Span) -> Bool {
-        filter.span.bytes.hasPrefix(0x24_73_68_61_72_65_2F as Byte7) // "$share/"
+        filter.span.bytes.hasPrefix(Byte7(ascii: "$share/"))
     }
 }

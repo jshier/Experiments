@@ -106,6 +106,77 @@ public extension BytesWriter {
         assert(Bits<width>(exactly: value) != nil, "\(value) doesn't fit in \(width) bits")
         try write(Bits<width>(truncatingIfNeeded: value))
     }
+
+    /// Writes `value` as a byte: the bit-addressable form of the one width both kinds of writer write (without
+    /// it, `write(_:as: Byte.self)` would match both general forms).
+    ///
+    /// - Parameters:
+    ///   - value: The value, 0 through 255.
+    ///   - fieldType: `Byte.self`.
+    /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
+    @export(implementation) @inline(__always)
+    mutating func write<I: FixedWidthInteger>(_ value: I, as fieldType: Byte.Type) throws(BytesError) {
+        assert(Byte(exactly: value) != nil, "\(value) doesn't fit in 8 bits")
+        try write(Byte(truncatingIfNeeded: value))
+    }
+}
+
+// MARK: - Bytes as integers
+
+public extension BytesReader {
+    /// Reads a byte as an `I`: the bit-addressable form of the one width both kinds of cursor read (without it,
+    /// `read(_:as: Byte.self)` would match both general forms).
+    ///
+    /// - Parameters:
+    ///   - type: The integer type to read, such as `Int.self` or `UInt32.self`.
+    ///   - fieldType: `Byte.self`.
+    /// - Returns: The value, 0 through 255.
+    /// - Throws: ``BytesError/insufficientData`` if fewer than 8 bits remain, consuming nothing.
+    /// - Precondition: `I` holds every byte value (checked when the types are known, at no cost).
+    @export(implementation) @inline(__always)
+    mutating func read<I: FixedWidthInteger>(_ type: I.Type, as fieldType: Byte.Type) throws(BytesError) -> I {
+        precondition(I.bitWidth - (I.isSigned ? 1 : 0) >= 8, "\(I.self) can't hold every byte value")
+        return try I(truncatingIfNeeded: read(Byte.self).rawValue)
+    }
+}
+
+public extension GenericBytesReader {
+    /// Reads a byte as a wider `I`: the field spelled by its type, the value by the type it's used as.
+    ///
+    /// ```swift
+    /// let nameSize = try header.read(Int.self, as: Byte.self)
+    /// ```
+    ///
+    /// For a `UInt8`, read it directly: `read(UInt8.self)`; for a byte that isn't a number (a type letter, flags),
+    /// keep the ``Byte``: `read(Byte.self)`. For a two's complement byte, use ``Bits/signedValue`` or
+    /// ``read(_:asField:)-(I.Type,Byte.Type)``.
+    ///
+    /// - Parameters:
+    ///   - type: The integer type to read, such as `Int.self` or `UInt32.self`.
+    ///   - fieldType: `Byte.self`.
+    /// - Returns: The value, 0 through 255.
+    /// - Throws: ``BytesError/insufficientData`` if no whole byte remains, consuming nothing.
+    /// - Precondition: `I` holds every byte value (checked when the types are known, at no cost).
+    @export(implementation) @inline(__always)
+    mutating func read<I: FixedWidthInteger>(_ type: I.Type, as fieldType: Byte.Type) throws(BytesError) -> I {
+        precondition(I.bitWidth - (I.isSigned ? 1 : 0) >= 8, "\(I.self) can't hold every byte value")
+        return try I(truncatingIfNeeded: read(Byte.self).rawValue)
+    }
+}
+
+public extension GenericBytesWriter {
+    /// Writes `value` as a byte: the field spelled by its type. A value that doesn't fit is a programming
+    /// error: debug builds trap, release builds write its low 8 bits.
+    ///
+    /// - Parameters:
+    ///   - value: The value, 0 through 255.
+    ///   - fieldType: `Byte.self`.
+    /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
+    @export(implementation) @inline(__always)
+    mutating func write<I: FixedWidthInteger>(_ value: I, as fieldType: Byte.Type) throws(BytesError) {
+        assert(Byte(exactly: value) != nil, "\(value) doesn't fit in 8 bits")
+        try write(Byte(truncatingIfNeeded: value))
+    }
 }
 
 public extension BitBuffer {

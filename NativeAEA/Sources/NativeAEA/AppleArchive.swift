@@ -121,12 +121,9 @@ public enum AppleArchive {
     @inline(__always)
     public static func headerByteCount(_ bytes: RawSpan) throws(AEAError) -> Int {
         var reader = AlignedBytesReader(bytes)
-        // A typed `do`, the checks outside it: an untyped `do` boxes every error it rethrows.
-        let prefix: EntryPrefix
-        do throws(BytesError) {
-            prefix = try reader.read(EntryPrefix.self)
-        } catch {
-            throw .invalidArchive(error == .mismatch ? "no entry magic" : "truncated header")
+        // A typed region, the checks outside it: an untyped `do` boxes every error it rethrows.
+        let prefix = try rethrowing(as: { AEAError.invalidArchive($0 == .mismatch ? "no entry magic" : "truncated header") }) {
+            () throws(BytesError) in try reader.read(EntryPrefix.self)
         }
         guard prefix.size >= minimumHeaderByteCount else { throw .invalidArchive("header size \(prefix.size)") }
         return prefix.size
@@ -145,11 +142,8 @@ public enum AppleArchive {
         var reader = AlignedBytesReader(header)
         // The fields' reads throw `BytesError` (a field running past the header); what they hold that's wrong comes back
         // as a value. Both typed: an untyped `do` boxes every error it rethrows.
-        let problem: AEAError?
-        do throws(BytesError) {
-            problem = try parseFields(&reader, &entry, maximumMetadataByteCount)
-        } catch {
-            throw fieldPastEnd(reader.located(error).byteOffset)
+        let problem = try rethrowing(as: { fieldPastEnd(reader.located($0).byteOffset) }) { () throws(BytesError) in
+            try parseFields(&reader, &entry, maximumMetadataByteCount)
         }
         if let problem { throw problem }
         return entry
@@ -176,21 +170,21 @@ public enum AppleArchive {
             // The common fields by their whole 4 bytes, key and subtype.
             switch field {
             case Byte4(ascii: "TYP1").bigEndian:
-                let raw = try UInt8(reader.read(Byte.self))
+                let raw = try reader.read(UInt8.self)
                 guard let type = AAEntryType(rawValue: raw) else { return .invalidArchive("entry type \(raw)") }
                 entry.type = type
             case Byte4(ascii: "PATP").bigEndian:
                 entry.path = try string(&reader)
             case Byte4(ascii: "UID1").bigEndian:
-                entry.uid = try UInt32(UInt8(reader.read(Byte.self)))
+                entry.uid = try reader.read(UInt32.self, as: Byte.self)
             case Byte4(ascii: "GID1").bigEndian:
-                entry.gid = try UInt32(UInt8(reader.read(Byte.self)))
+                entry.gid = try reader.read(UInt32.self, as: Byte.self)
             case Byte4(ascii: "MOD2").bigEndian:
                 entry.mode = try reader.read(Byte2.self, .littleEndian)
             case Byte4(ascii: "FLG1").bigEndian:
-                entry.flags = try UInt32(UInt8(reader.read(Byte.self)))
+                entry.flags = try reader.read(UInt32.self, as: Byte.self)
             case Byte4(ascii: "AFT1").bigEndian:
-                entry.diskCompression = try UInt32(UInt8(reader.read(Byte.self)))
+                entry.diskCompression = try reader.read(UInt32.self, as: Byte.self)
             case Byte4(ascii: "LNKP").bigEndian:
                 entry.linkTarget = try string(&reader)
             case Byte4(ascii: "DATA").bigEndian:
@@ -251,40 +245,40 @@ public enum AppleArchive {
             break
         case 0x31, 0x32, 0x34, 0x38: // "1" "2" "4" "8"
             let value = try reader.read(UInt64.self, byteCount: Int(subtype &- 0x30), .littleEndian)
-            if keyIs(Byte4(ascii: "TYP*")) {
+            if keyIs("TYP*") {
                 guard let type = AAEntryType(rawValue: UInt8(truncatingIfNeeded: value)) else {
                     return .invalidArchive("entry type \(value)")
                 }
                 entry.type = type
-            } else if keyIs(Byte4(ascii: "UID*")) {
+            } else if keyIs("UID*") {
                 entry.uid = UInt32(truncatingIfNeeded: value)
-            } else if keyIs(Byte4(ascii: "GID*")) {
+            } else if keyIs("GID*") {
                 entry.gid = UInt32(truncatingIfNeeded: value)
-            } else if keyIs(Byte4(ascii: "MOD*")) {
+            } else if keyIs("MOD*") {
                 entry.mode = UInt16(truncatingIfNeeded: value)
-            } else if keyIs(Byte4(ascii: "FLG*")) {
+            } else if keyIs("FLG*") {
                 entry.flags = UInt32(truncatingIfNeeded: value)
-            } else if keyIs(Byte4(ascii: "AFT*")) {
+            } else if keyIs("AFT*") {
                 entry.diskCompression = UInt32(truncatingIfNeeded: value)
-            } else if keyIs(Byte4(ascii: "HLC*")) {
+            } else if keyIs("HLC*") {
                 entry.hardLinkCluster = value
-            } else if keyIs(Byte4(ascii: "CLC*")) {
+            } else if keyIs("CLC*") {
                 entry.cloneCluster = value
-            } else if keyIs(Byte4(ascii: "DEV*")) {
+            } else if keyIs("DEV*") {
                 entry.device = value
             }
         case 0x50: // "P": a string
             let range = try string(&reader)
-            if keyIs(Byte4(ascii: "PAT*")) { entry.path = range } else if keyIs(Byte4(ascii: "LNK*")) { entry.linkTarget = range }
+            if keyIs("PAT*") { entry.path = range } else if keyIs("LNK*") { entry.linkTarget = range }
         case 0x54, 0x53: // "T": seconds and nanoseconds; "S": seconds
             let seconds = try Int64(bitPattern: reader.read(Byte8.self, .littleEndian))
             let nanoseconds = subtype == 0x54 ? try reader.read(Byte4.self, .littleEndian) : 0
             // A `timespec`'s nanoseconds are below a second (`setattrlist` refuses the rest with `EINVAL`, after the
             // entry is made: review 2026-11-23, minor).
             guard nanoseconds < 1_000_000_000 else { return .invalidArchive("\(keyName(key)) nanoseconds \(nanoseconds)") }
-            if keyIs(Byte4(ascii: "MTM*")) {
+            if keyIs("MTM*") {
                 entry.modificationTime = (seconds, nanoseconds)
-            } else if keyIs(Byte4(ascii: "CTM*")) {
+            } else if keyIs("CTM*") {
                 entry.creationTime = (seconds, nanoseconds)
             }
         case 0x46: try reader.skip(byteCount: 4) // "F": CRC-32
@@ -302,7 +296,7 @@ public enum AppleArchive {
                 guard wide < 1 << 62 else { return .invalidArchive("blob size") }
                 count = Int(wide)
             }
-            if keyIs(Byte4(ascii: "DAT*")) {
+            if keyIs("DAT*") {
                 return addData(&entry, count: count)
             }
             let isAttributes = keyIs(Byte4(ascii: "XAT*"))

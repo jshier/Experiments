@@ -254,6 +254,7 @@ it. The rest: odd-width generating writes (1.25–2x slower), CRC-32 against `pm
 - Write byte-group constants as literals (`static let magic: Byte4 = 0x50_4B_03_04`), not with a byte
   order (`Byte4(0x504B_0304, .bigEndian)`): the compiler folds a literal into the code, but a `static let`
   built by byte-swapping stays a lazily initialized global, checked on every use.
-- `Nibble("1010")` with a *literal* argument is literal coercion: non-optional, and it traps if invalid.
-  Parse runtime strings with `Nibble(someString)`, which is failable.
+- Bits parse binary digits from strings (`Nibble(someString)`, failable); a string literal is ASCII, and only
+  for a `Byte` (`"/"`): `Byte("1")` with a literal is `0x31`, by literal coercion. Write binary values as
+  `0b1010`.
 - Requires the 2027 OS releases and the experimental `Lifetimes` and `BuiltinModule` features.

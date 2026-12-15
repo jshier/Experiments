@@ -52,7 +52,7 @@ import Testing
         #expect(Byte4(ascii: "\u{7F}ELF") == 0x7F_45_4C_46)
         let bytes: [UInt8] = Array("qoifIHDR".utf8)
         var reader = AlignedBytesReader(bytes.span.bytes)
-        try reader.expect(Byte4(ascii: "qoif"))
+        try reader.expect("qoif")
         #expect(try reader.read(Byte4.self) == Byte4(ascii: "IHDR"))
     }
 
@@ -117,14 +117,14 @@ import Testing
     @Test func digitsRoundTrip() throws {
         let bytes = try [UInt8](alignedByteCapacity: 64) { (writer) throws(BytesError) in
             try writer.write(2026, asciiDigits: 4)
-            try writer.write(Byte(ascii: "-"))
+            try writer.write("-")
             try writer.write(11, asciiDigits: 2)
             try writer.write(7, asciiDigits: 19)
         }
         #expect(String(decoding: bytes, as: UTF8.self) == "2026-11" + String(repeating: "0", count: 18) + "7")
         var reader = AlignedBytesReader(bytes.span.bytes)
         #expect(try reader.read(Int.self, asciiDigits: 4) == 2026)
-        try reader.expect(Byte(ascii: "-"))
+        try reader.expect("-")
         #expect(try reader.read(Int.self, asciiDigits: 2) == 11)
         #expect(try reader.read(Int.self, asciiDigits: 19) == 7)
         _ = try [UInt8](alignedByteCapacity: 8) { (writer) throws(BytesError) in

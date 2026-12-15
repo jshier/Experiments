@@ -97,7 +97,7 @@ func sumSections(_ bytes: RawSpan) -> Int {
     var sum = 0
     while !reader.isAtEnd {
         var section = try! reader.read(sectionPrefixedBy: Byte2.self, .littleEndian)
-        if !section.isAtEnd { sum &+= Int(try! section.read(Byte.self).rawValue) }
+        if !section.isAtEnd { sum &+= try! section.read(Int.self, as: Byte.self) }
     }
     return sum
 }
@@ -108,7 +108,7 @@ func sumSectionsIfComplete(_ bytes: RawSpan) -> Int {
     var reader = BytesReader(bytes)
     var sum = 0
     while var section = reader.readSectionIfComplete(prefixedBy: Byte2.self, .littleEndian) {
-        if !section.isAtEnd { sum &+= Int(try! section.read(Byte.self).rawValue) }
+        if !section.isAtEnd { sum &+= try! section.read(Int.self, as: Byte.self) }
     }
     return sum
 }
@@ -122,7 +122,7 @@ func sumSectionsByHand(_ bytes: RawSpan) -> Int {
         let length = try! Int(reader.read(Byte2.self, .littleEndian))
         guard length <= reader.remainingByteCount else { break }
         var section = try! reader.readSection(byteCount: length)
-        if !section.isAtEnd { sum &+= Int(try! section.read(Byte.self).rawValue) }
+        if !section.isAtEnd { sum &+= try! section.read(Int.self, as: Byte.self) }
     }
     return sum
 }

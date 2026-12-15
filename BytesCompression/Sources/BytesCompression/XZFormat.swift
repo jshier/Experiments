@@ -85,11 +85,7 @@ enum XZ {
     /// Consumes `magic` from `reader`, throwing ``BytesError/invalidValue`` (not reading as the format) for other bytes.
     @_lifetime(reader: copy reader)
     static func expect<T: ByteGroup>(_ magic: T, _ reader: inout LittleEndianBytesReader) throws(BytesError) {
-        do throws(BytesError) {
-            try reader.expect(magic)
-        } catch {
-            throw error == .mismatch ? .invalidValue : error
-        }
+        try rethrowing(as: { $0 == .mismatch ? BytesError.invalidValue : $0 }) { () throws(BytesError) in try reader.expect(magic) }
     }
 
     /// The dictionary size an LZMA2 filter's properties byte gives.
@@ -130,11 +126,7 @@ enum XZ {
     /// one.
     static func checkHeaderPrefix(_ bytes: RawSpan) throws(BytesError) {
         var reader = LittleEndianBytesReader(bytes)
-        do throws(BytesError) {
-            _ = try reader.expectIfComplete(headerMagic)
-        } catch {
-            throw .invalidValue
-        }
+        _ = try rethrowing(as: { _ in BytesError.invalidValue }) { () throws(BytesError) in try reader.expectIfComplete(headerMagic) }
     }
 
     /// Checks the stream footer at the start of `footer` (`headerSize` bytes or more): its CRC-32, the backward size

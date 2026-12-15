@@ -26,25 +26,25 @@ public enum HTTPStructuredFieldEncoder {
     /// Writes `, `, between List or Dictionary members.
     @inlinable
     public static func writeMemberSeparator(to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
-        try capacity { () throws(BytesError) in try writer.write(0x202C as UInt16, as: Byte2.self, .littleEndian) }
+        try capacity { () throws(BytesError) in try writer.write(", ") }
     }
 
     /// Writes `(`, which starts an inner list.
     @inlinable
     public static func writeInnerListStart(to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
-        try capacity { () throws(BytesError) in try writer.write(0x28 as UInt8) }
+        try capacity { () throws(BytesError) in try writer.write("(") }
     }
 
     /// Writes ` `, between an inner list's items.
     @inlinable
     public static func writeInnerListSeparator(to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
-        try capacity { () throws(BytesError) in try writer.write(0x20 as UInt8) }
+        try capacity { () throws(BytesError) in try writer.write(" ") }
     }
 
     /// Writes `)`, which ends an inner list (its parameters follow).
     @inlinable
     public static func writeInnerListEnd(to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
-        try capacity { () throws(BytesError) in try writer.write(0x29 as UInt8) }
+        try capacity { () throws(BytesError) in try writer.write(")") }
     }
 
     // MARK: Values
@@ -72,7 +72,7 @@ public enum HTTPStructuredFieldEncoder {
         try checkKey(key)
         let start = writer.position
         do throws(HTTPStructuredFieldError) {
-            try capacity { () throws(BytesError) in try writer.write(0x3B as UInt8) }
+            try capacity { () throws(BytesError) in try writer.write(";") }
             try keyAndValue(key, value, to: &writer)
         } catch {
             writer.rewind(to: start)
@@ -104,7 +104,7 @@ public enum HTTPStructuredFieldEncoder {
         let start = writer.position
         do throws(BytesError) {
             try writer.write(key)
-            try writer.write(0x3D as UInt8)
+            try writer.write("=")
         } catch {
             writer.rewind(to: start)
             throw .insufficientCapacity
@@ -219,7 +219,7 @@ public enum HTTPStructuredFieldEncoder {
                     try valueAfterKey(item.bareItem, to: &writer)
                     try parameters(item.parameters, to: &writer)
                 case let .innerList(innerList):
-                    try capacity { () throws(BytesError) in try writer.write(0x3D as UInt8) }
+                    try capacity { () throws(BytesError) in try writer.write("=") }
                     try Self.innerList(innerList, to: &writer)
                 }
             }
@@ -258,7 +258,7 @@ public enum HTTPStructuredFieldEncoder {
     @inlinable
     static func valueAfterKey(_ value: HTTPStructuredBareItem, to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
         if case .boolean(true) = value { return }
-        try capacity { () throws(BytesError) in try writer.write(0x3D as UInt8) }
+        try capacity { () throws(BytesError) in try writer.write("=") }
         try bareItem(value, to: &writer)
     }
 
@@ -282,24 +282,24 @@ public enum HTTPStructuredFieldEncoder {
             while let other = later.next() {
                 if other.key.bytesEqual(parameter.key) { last = other }
             }
-            try capacity { () throws(BytesError) in try writer.write(0x3B as UInt8) }
+            try capacity { () throws(BytesError) in try writer.write(";") }
             try keyAndValue(parameter.key, last.value, to: &writer)
         }
     }
 
     @inlinable
     static func innerList(_ innerList: HTTPStructuredInnerList, to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
-        try capacity { () throws(BytesError) in try writer.write(0x28 as UInt8) }
+        try capacity { () throws(BytesError) in try writer.write("(") }
         var items = innerList
         items.position = 0
         var first = true
         while let item = items.next() {
-            if !first { try capacity { () throws(BytesError) in try writer.write(0x20 as UInt8) } }
+            if !first { try capacity { () throws(BytesError) in try writer.write(" ") } }
             first = false
             try bareItem(item.bareItem, to: &writer)
             try parameters(item.parameters, to: &writer)
         }
-        try capacity { () throws(BytesError) in try writer.write(0x29 as UInt8) }
+        try capacity { () throws(BytesError) in try writer.write(")") }
         try parameters(innerList.parameters, to: &writer)
     }
 
@@ -321,11 +321,11 @@ public enum HTTPStructuredFieldEncoder {
         case let .byteSequence(value):
             try capacity { () throws(BytesError) in try byteSequence(value, to: &writer) }
         case let .boolean(value):
-            try capacity { () throws(BytesError) in try writer.write(value ? 0x313F as UInt16 : 0x303F, as: Byte2.self, .littleEndian) }
+            try capacity { () throws(BytesError) in try writer.write(value ? Byte2(ascii: "?1") : Byte2(ascii: "?0")) }
         case let .date(value):
             guard value >= -HTTPStructuredDecimal.limit, value <= HTTPStructuredDecimal.limit else { throw .valueOutOfRange }
             try capacity { () throws(BytesError) in
-                try writer.write(0x40 as UInt8)
+                try writer.write("@")
                 try integer(value, to: &writer)
             }
         case let .displayString(value):
@@ -336,7 +336,7 @@ public enum HTTPStructuredFieldEncoder {
     /// An integer's digits, with `-` if it's negative.
     @inlinable
     static func integer(_ value: Int64, to writer: inout AlignedBytesWriter) throws(BytesError) {
-        if value < 0 { try writer.write(0x2D as UInt8) }
+        if value < 0 { try writer.write("-") }
         var digits = InlineArray<20, UInt8>(repeating: 0)
         var index = 20
         var rest = value.magnitude
@@ -352,9 +352,9 @@ public enum HTTPStructuredFieldEncoder {
     @inlinable
     static func decimal(_ value: HTTPStructuredDecimal, to writer: inout AlignedBytesWriter) throws(BytesError) {
         let magnitude = value.thousandths.magnitude
-        if value.thousandths < 0 { try writer.write(0x2D as UInt8) }
+        if value.thousandths < 0 { try writer.write("-") }
         try integer(Int64(magnitude / 1000), to: &writer)
-        try writer.write(0x2E as UInt8)
+        try writer.write(".")
         let fraction = magnitude % 1000
         if fraction % 100 == 0 {
             try writer.write(fraction / 100, asciiDigits: 1)
@@ -368,7 +368,7 @@ public enum HTTPStructuredFieldEncoder {
     /// A String: quoted, with `"` and `\` escaped. (A parsed string's escapes are already the canonical ones.)
     @inlinable
     static func string(_ value: HTTPStructuredString, to writer: inout AlignedBytesWriter) throws(BytesError) {
-        try writer.write(0x22 as UInt8)
+        try writer.write("\"")
         let bytes = value.bytes
         if value.isEscaped {
             try writer.write(bytes)
@@ -381,19 +381,19 @@ public enum HTTPStructuredFieldEncoder {
                     break
                 }
                 try writer.write(rest.extracting(0..<found))
-                try writer.write(0x5C as UInt8)
+                try writer.write("\\")
                 try writer.write(rest.load(fromByteOffset: found, as: UInt8.self))
                 position &+= found &+ 1
             }
         }
-        try writer.write(0x22 as UInt8)
+        try writer.write("\"")
     }
 
     /// A Byte Sequence: padded Base64 between colons. Parsed Base64 is copied in whole groups, and its last group made
     /// canonical (padded, unused bits zero).
     @inlinable
     static func byteSequence(_ value: HTTPStructuredByteSequence, to writer: inout AlignedBytesWriter) throws(BytesError) {
-        try writer.write(0x3A as UInt8)
+        try writer.write(":")
         let bytes = value.bytes
         if !value.isBase64 {
             try StructuredFieldScan.encodeBase64(bytes, into: &writer)
@@ -405,23 +405,23 @@ public enum HTTPStructuredFieldEncoder {
                 let second = StructuredFieldScan.base64Value(bytes.load(fromByteOffset: whole &+ 1, as: UInt8.self))
                 if count &- whole == 2 {
                     try writer.write(StructuredFieldScan.base64Character(second & 0x30))
-                    try writer.write(0x3D3D as UInt16, as: Byte2.self, .littleEndian)
+                    try writer.write("==")
                 } else {
                     try writer.write(bytes.load(fromByteOffset: whole &+ 1, as: UInt8.self))
                     let third = StructuredFieldScan.base64Value(bytes.load(fromByteOffset: whole &+ 2, as: UInt8.self))
                     try writer.write(StructuredFieldScan.base64Character(third & 0x3C))
-                    try writer.write(0x3D as UInt8)
+                    try writer.write("=")
                 }
             }
         }
-        try writer.write(0x3A as UInt8)
+        try writer.write(":")
     }
 
     /// A Display String: `%"`, printable ASCII other than `%` and `"` as it is, every other byte of UTF-8 as `%` and
     /// two lowercase hexadecimal digits, `"`. A parsed one's escapes of bytes that needn't be escaped are undone.
     @inlinable
     static func displayString(_ value: HTTPStructuredDisplayString, to writer: inout AlignedBytesWriter) throws(BytesError) {
-        try writer.write(0x2225 as UInt16, as: Byte2.self, .littleEndian)
+        try writer.write("%\"")
         let bytes = value.bytes
         let isPercentEncoded = value.isPercentEncoded
         var position = 0
@@ -445,10 +445,10 @@ public enum HTTPStructuredFieldEncoder {
                 }
             }
             let digits = (byte &>> 4, byte & 0xF)
-            try writer.write(0x25 as UInt8)
+            try writer.write("%")
             try writer.write(digits.0 < 10 ? 0x30 &+ digits.0 : 0x57 &+ digits.0)
             try writer.write(digits.1 < 10 ? 0x30 &+ digits.1 : 0x57 &+ digits.1)
         }
-        try writer.write(0x22 as UInt8)
+        try writer.write("\"")
     }
 }

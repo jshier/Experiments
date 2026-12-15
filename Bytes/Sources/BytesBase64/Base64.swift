@@ -138,8 +138,8 @@ public enum Base64 {
             let characters = encodeBlock(block, table: table)
             try writer.write(characters.span.bytes.extracting(first: encodedByteCount(of: rest, padding: false)))
             switch padding ? rest % 3 : 0 {
-            case 1: try writer.write(0x3D_3D as Byte2) // "=="
-            case 2: try writer.write(0x3D as Byte) // "="
+            case 1: try writer.write("==")
+            case 2: try writer.write("=")
             default: break
             }
             return
@@ -152,16 +152,16 @@ public enum Base64 {
         // The last 1 or 2 bytes: 2 or 3 characters, then padding.
         switch byteCount % 3 {
         case 1:
-            let byte = try reader.read(Byte.self).rawValue
+            let byte = try reader.read(UInt8.self)
             try writer.write(Byte(character(byte &>> 2, alphabet.deltas)))
             try writer.write(Byte(character((byte & 0b11) &<< 4, alphabet.deltas)))
-            if padding { try writer.write(0x3D_3D as Byte2) } // "=="
+            if padding { try writer.write("==") }
         case 2:
             let bytes = try reader.read(Byte2.self, .bigEndian)
             try writer.write(Byte(character(UInt8(truncatingIfNeeded: bytes &>> 10), alphabet.deltas)))
             try writer.write(Byte(character(UInt8(truncatingIfNeeded: bytes &>> 4) & 0b11_1111, alphabet.deltas)))
             try writer.write(Byte(character(UInt8(truncatingIfNeeded: bytes &<< 2) & 0b11_1100, alphabet.deltas)))
-            if padding { try writer.write(0x3D as Byte) } // "="
+            if padding { try writer.write("=") }
         default:
             break
         }

@@ -84,11 +84,11 @@ public struct HTTPPriority: Sendable, Hashable, CustomStringConvertible {
         let start = writer.position
         do throws(BytesError) {
             if urgency != Self.defaultUrgency {
-                try writer.write(0x3D75 as UInt16, as: Byte2.self, .littleEndian) // "u="
+                try writer.write("u=")
                 try writer.write(0x30 &+ UInt8(truncatingIfNeeded: urgency))
-                if isIncremental { try writer.write(0x69_202C as UInt32, as: Byte3.self, .littleEndian) } // ", i"
+                if isIncremental { try writer.write(", i") }
             } else if isIncremental {
-                try writer.write(0x69 as UInt8)
+                try writer.write("i")
             }
         } catch {
             writer.rewind(to: start)

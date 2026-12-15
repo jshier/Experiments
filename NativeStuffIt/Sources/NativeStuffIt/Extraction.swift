@@ -89,11 +89,8 @@ public extension StuffItArchive {
     ///   ``StuffItError/disk(_:)`` if the destination can't be used.
     @concurrent @discardableResult
     func extract(into destination: Destination, options: StuffItExtractionOptions = .init()) async throws(StuffItError) -> StuffItSummary {
-        let target: Destination
-        do throws(DiskError) {
-            target = try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
-        } catch {
-            throw StuffItError(error)
+        let target = try rethrowing(as: { StuffItError($0) }) { () throws(DiskError) in
+            try destination.reopened(with: Self.destinationOptions(options, quarantine: destination.options.quarantine))
         }
         return try await StuffItExtractor.extract(self, into: target, options: options)
     }
@@ -103,11 +100,8 @@ public extension StuffItArchive {
     @concurrent @discardableResult
     func extract(to path: FilePath, options: StuffItExtractionOptions = .init()) async throws(StuffItError) -> StuffItSummary {
         let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
-        let target: Destination
-        do throws(DiskError) {
-            target = try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
-        } catch {
-            throw StuffItError(error)
+        let target = try rethrowing(as: { StuffItError($0) }) { () throws(DiskError) in
+            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await StuffItExtractor.extract(self, into: target, options: options)
     }
@@ -203,14 +197,12 @@ enum StuffItExtractor {
                 // Unsafe: the piece's bytes, copied. Safe: read during the call.
                 piece.withUnsafeBytes { unsafe target.append(contentsOf: $0) }
             }
-            do throws(DiskError) {
+            _ = try rethrowing(as: { StuffItError($0) }) { () throws(DiskError) in
                 try planner.symbolicLink(EntryPath(validating: bytes.span.bytes), target: target.span.bytes, metadata: metadata, tag: position)
-            } catch {
-                throw StuffItError(error)
             }
             return
         }
-        do throws(DiskError) {
+        try await rethrowingAsync(as: { StuffItError($0) }) { () throws(DiskError) in
             let path = try EntryPath(validating: bytes.span.bytes)
             let token = if isDirectory {
                 try planner.directory(path, metadata: metadata, attachments: hasFinderInfo, tag: position)
@@ -227,8 +219,6 @@ enum StuffItExtractor {
                 blob.append(name: "com.apple.FinderInfo", value: info.span.bytes)
                 try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
             }
-        } catch {
-            throw StuffItError(error)
         }
     }
 

@@ -101,12 +101,9 @@ public struct AEARootHeader: Sendable, Equatable {
     static var maximumSegmentSize: Int { 256 << 20 }
 
     public init(parsing bytes: RawSpan) throws(AEAError) {
-        let record: RootHeaderRecord
-        do throws(BytesError) {
+        let record = try rethrowing(as: { _ in AEAError.invalidHeader("root header") }) { () throws(BytesError) in
             var reader = AlignedBytesReader(bytes)
-            record = try reader.read(RootHeaderRecord.self)
-        } catch {
-            throw .invalidHeader("root header")
+            return try reader.read(RootHeaderRecord.self)
         }
         guard let compression = AppleArchiveCompression(rawValue: record.compression) else {
             throw .unsupportedCompression(record.compression)
@@ -228,12 +225,9 @@ public struct AEAPrologue: Sendable {
         /// - Parameter bytes: At least the file's first ``AEAPrologue/fixedByteCount`` bytes.
         /// - Throws: ``AEAError/notAnAEAFile`` for another magic or fewer bytes; ``AEAError/unsupportedProfile(_:)``.
         init(parsing bytes: RawSpan) throws(AEAError) {
-            let head: PrologueHead
-            do throws(BytesError) {
+            let head = try rethrowing(as: { _ in AEAError.notAnAEAFile }) { () throws(BytesError) in
                 var reader = AlignedBytesReader(bytes)
-                head = try reader.read(PrologueHead.self)
-            } catch {
-                throw .notAnAEAFile
+                return try reader.read(PrologueHead.self)
             }
             let profileValue = Int(head.profileWord & 0xFF_FFFF)
             guard let profile = AEAProfile(rawValue: profileValue) else { throw .unsupportedProfile(profileValue) }

@@ -501,10 +501,8 @@ extension XARCatalog {
                 case .name:
                     // Escaped, or base64 (older `xar`'s names that aren't valid XML text): decoded into the arena.
                     let start = catalog.arena.count
-                    do throws(XMLScanner.Failure) {
+                    try rethrowing(as: { XARError.invalidArchive("XAR TOC: \($0.message)") }) { () throws(XMLScanner.Failure) in
                         try XMLScanner.unescape(raw, into: &catalog.arena)
-                    } catch {
-                        throw .invalidArchive("XAR TOC: \(error.message)")
                     }
                     if nameIsBase64 {
                         let encoded = String(decoding: catalog.arena[start...], as: UTF8.self)
@@ -524,10 +522,8 @@ extension XARCatalog {
                     }
                 case .link:
                     let start = catalog.arena.count
-                    do throws(XMLScanner.Failure) {
+                    try rethrowing(as: { XARError.invalidArchive("XAR TOC: \($0.message)") }) { () throws(XMLScanner.Failure) in
                         try XMLScanner.unescape(raw, into: &catalog.arena)
-                    } catch {
-                        throw .invalidArchive("XAR TOC: \(error.message)")
                     }
                     try checkBudget(catalog)
                     catalog.records[Int(members[members.count - 1])].target.count += Int32(catalog.arena.count - start)

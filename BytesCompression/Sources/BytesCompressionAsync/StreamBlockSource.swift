@@ -95,10 +95,8 @@ public final class StreamBlockSource<Stage: BlockReadingStage>: OrderedBlockSour
     nonisolated(nonsending) func produce() async throws(Failure) {
         var chunks = ChunkedDecompressor()
         chunks.stageInput()
-        do throws(BytesError) {
+        try rethrowing(as: { Failure(.decoding($0, block: 0, kind: .stream)) }) { () throws(BytesError) in
             try chunks.start(format, decodedSize: nil)
-        } catch {
-            throw Failure(.decoding(error, block: 0, kind: .stream))
         }
         let capacity = pool.blockCapacity
         var offset = file.lowerBound

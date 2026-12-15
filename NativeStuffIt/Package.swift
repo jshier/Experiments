@@ -42,6 +42,8 @@ let package = Package(
             dependencies: [
                 // Byte cursors, CRC-16/ARC.
                 .product(name: "Bytes", package: "Bytes"),
+                // The containers' fixed headers as `@BinaryRecord`s.
+                .product(name: "BytesMacros", package: "Bytes"),
                 // Waiting for a solid stream another writer decodes.
                 .product(name: "BytesAsync", package: "Bytes"),
                 // MD5, for StuffIt 5's password key.

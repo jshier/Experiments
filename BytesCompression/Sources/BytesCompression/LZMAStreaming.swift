@@ -559,10 +559,9 @@ package struct LZMADecoder: ~Copyable {
                     range: range, code: code, input: input + consumed, end: input + count, probabilities: workspace.base,
                     careful: true
                 )
-                do throws(BytesError) {
+                // Any failure: more than the container states.
+                try rethrowing(as: { _ in BytesError.mismatch }) { () throws(BytesError) in
                     try LZMALoop.decodeEndMarker(&registers, &decoder, model: model)
-                } catch {
-                    throw .mismatch // More than the container states.
                 }
                 guard decoder.code == 0 else { throw .invalidValue }
                 consumed = unsafe decoder.input - input

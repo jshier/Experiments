@@ -1,3 +1,4 @@
+internal import Bytes
 internal import BytesAsync
 import Disk
 
@@ -73,11 +74,8 @@ struct ZipContentSource: ContentSource {
         _ entry: ZipEntry, of job: ArchiveJob, to output: inout FileOutput, decoders: WriterLocal<ZipDecoder>
     ) async throws(EntryError<ZipError>) {
         let archive = job.archive
-        let range: Range<Int>
-        do throws(ZipError) {
-            range = try archive.payloadRange(of: entry)
-        } catch {
-            throw .source(error)
+        let range = try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
+            try archive.payloadRange(of: entry)
         }
         // Unsafe: a pointer into the mapping, which `job.archive` keeps alive for the extraction (the job outlives the
         // write: the queue holds it until `release`).
@@ -91,11 +89,9 @@ struct ZipContentSource: ContentSource {
         }
         // The writer's own decoder (`WriterLocal`: no other writer touches its slot).
         let decoder = decoders.slot(for: output)
-        do throws(ZipError) {
+        try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
             // Unsafe: the payload, a pointer into the mapping (above), valid until `endEntry`.
             try unsafe decoder.value.beginEntry(payload, entry: entry, password: job.password)
-        } catch {
-            throw .source(error)
         }
         defer { decoder.value.endEntry() }
         if entry.method != ZipArchive.Method.stored, entry.uncompressedSize >= overlapThreshold {
@@ -130,20 +126,16 @@ struct ZipContentSource: ContentSource {
     /// Writes `bytes` to the file: Disk's errors as `EntryError.disk`.
     @inline(__always)
     private nonisolated(nonsending) static func writeBytes(_ bytes: RawSpan, to output: inout FileOutput) async throws(EntryError<ZipError>) {
-        do throws(DiskError) {
+        try await rethrowingAsync(as: { EntryError<ZipError>.disk($0) }) { () async throws(DiskError) in
             try await output.write(bytes)
-        } catch {
-            throw .disk(error)
         }
     }
 
     /// ``ZipArchive/check(_:written:crc:)``: its errors as the source's.
     @inline(__always)
     private static func check(_ entry: ZipEntry, written: Int, crc: UInt) throws(EntryError<ZipError>) {
-        do throws(ZipError) {
+        try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
             try ZipArchive.check(entry, written: UInt64(written), crc: crc)
-        } catch {
-            throw .source(error)
         }
     }
 
@@ -156,11 +148,8 @@ struct ZipContentSource: ContentSource {
         var crc: UInt = 0
         var written = 0
         while true {
-            let next: (chunk: ZipDecoder.Chunk, finished: Bool)
-            do throws(ZipError) {
-                try unsafe next = decoder.value.nextChunk(into: 0)
-            } catch {
-                throw .source(error)
+            let next = try unsafe rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
+                try unsafe decoder.value.nextChunk(into: 0)
             }
             let count = unsafe next.chunk.bytes.count
             if count > 0 {

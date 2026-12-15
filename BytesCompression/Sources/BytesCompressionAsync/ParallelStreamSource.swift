@@ -1455,10 +1455,8 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     ) async throws(Failure) {
         let capacity = pool.blockCapacity
         chunks.stageInput()
-        do throws(BytesError) {
+        try rethrowing(as: { Failure(.decoding($0, block: position / capacity, kind: .stream)) }) { () throws(BytesError) in
             try chunks.start(format, decodedSize: nil)
-        } catch {
-            throw Failure(.decoding(error, block: position / capacity, kind: .stream))
         }
         var offset = start
         var target = 0

@@ -36,11 +36,8 @@ public extension AEAArchive {
 
         // Disk's plain output file: created (or, with `overwrite`, truncated), closed after the last write (checked:
         // a failed close can be the only sign the data didn't reach the disk), or by the `defer` on a failure.
-        let output: OutputFile
-        do throws(DiskError) {
-            output = try OutputFile(destination, replacing: overwrite)
-        } catch {
-            throw AEAError(error)
+        let output = try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
+            try OutputFile(destination, replacing: overwrite)
         }
         defer { try? output.close() }
 
@@ -72,11 +69,7 @@ public extension AEAArchive {
             try? output.truncate(to: contiguous)
             throw failure
         }
-        do throws(DiskError) {
-            try output.close()
-        } catch {
-            throw AEAError(error)
-        }
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try output.close() }
         var statistics = AEAStatistics()
         statistics.fileBytes = writes.bytes.load(ordering: .relaxed)
         statistics.seconds = MonotonicClock.seconds(since: started)
@@ -131,10 +124,8 @@ struct DecryptStage: IndexedBlockStage, BlockReadingStage {
         let low = max(wanted.lowerBound, job.rawOffset), high = min(wanted.upperBound, job.rawOffset + job.rawSize)
         guard low < high else { return }
         let start = MonotonicClock.now
-        do throws(DiskError) {
+        try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
             try output.write(raw.extracting((low - job.rawOffset)..<(high - job.rawOffset)), at: low - wanted.lowerBound)
-        } catch {
-            throw AEAError(error)
         }
         writes.bytes.add(high - low, ordering: .relaxed)
         writes.nanoseconds.add(MonotonicClock.nanoseconds(since: start), ordering: .relaxed)

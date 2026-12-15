@@ -41,22 +41,34 @@ struct ReferenceStream {
     @Test func literals() {
         let bit: Bit = 1
         let crumb: Crumb = 0b10
-        let nibble: Nibble = "0b1010"
+        let nibble: Nibble = 0b1010
         let byte: Byte = 0b1111_0000
-        let three: Bits<3> = "101"
+        let three: Bits<3> = 0b101
+        let slash: Byte = "/"
         #expect(bit.rawValue == 1)
         #expect(crumb.rawValue == 2)
         #expect(nibble.rawValue == 10)
         #expect(byte.rawValue == 0xF0)
         #expect(three.rawValue == 5)
+        #expect(slash == Byte(ascii: "/"))
+        #expect(slash.rawValue == 0x2F)
+        // A one-character literal is ASCII for a `Byte` (literal coercion), even a digit.
+        #expect(Byte("1").rawValue == 0x31)
+        let crlf: Byte2 = "\r\n"
+        #expect(crlf == Byte2(ascii: "\r\n"))
+        switch Byte4(ascii: "IEND") {
+        case "IHDR": Issue.record("matched the wrong tag")
+        case "IEND": break
+        default: Issue.record("matched no tag")
+        }
         #expect(Int(byte) == 240)
         #expect(Bool(bit))
         #expect(Bit(false) == 0)
     }
 
     @Test func strings() {
-        // `Nibble("1010")` with a literal is literal coercion (non-optional, traps if invalid), so parse
-        // runtime strings, as `LosslessStringConvertible` intends.
+        // Parse runtime strings, as `LosslessStringConvertible` intends (`Byte("1")` with a literal is the
+        // ASCII literal).
         func parse<T: LosslessStringConvertible>(_ string: String, as _: T.Type) -> T? { T(string) }
         #expect(parse("1010", as: Nibble.self)?.rawValue == 10)
         #expect(parse("0000_1010", as: Nibble.self)?.rawValue == 10) // Leading zeros are fine.
@@ -796,7 +808,7 @@ func serialize(_ reading: Reading) throws(BytesError) -> [UInt8] {
         let alignedAtEnd = reader.isAtEnd
         #expect(alignedAtEnd)
         try reader.seek(toByteOffset: 4)
-        #expect(try reader.read(Byte.self).rawValue == data[4])
+        #expect(try reader.read(UInt8.self) == data[4])
         #expect(throws: BytesError.insufficientData) { try reader.seek(toByteOffset: 11) }
     }
 }

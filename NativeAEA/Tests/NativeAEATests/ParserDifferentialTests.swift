@@ -167,7 +167,7 @@ import Testing
         }
         return [
             "\(bytes(header.name))", number(header.mode), number(header.uid), number(header.gid), number(header.size),
-            number(header.modificationTime, signed: true), "\(header.type)", "\(bytes(header.linkName))", "\(header.isPOSIX)",
+            number(header.modificationTime, signed: true), "\(header.type.rawValue)", "\(bytes(header.linkName))", "\(header.isPOSIX)",
             number(header.deviceMajor), number(header.deviceMinor), "\(bytes(header.prefix))",
         ]
     }

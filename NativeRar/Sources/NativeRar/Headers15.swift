@@ -44,6 +44,84 @@ struct RAR4Fields: Sendable {
     var serviceData: Range<Int>?
 }
 
+/// A RAR 1.5–4.x block's flags common to every block type (`headers.hpp`).
+enum RAR4BlockFlags {
+    /// `LONG_BLOCK`: a 32-bit data size follows the 7 common bytes, and that much data follows the block.
+    static var longBlock: BitFlag { BitFlag(bit: 15) }
+}
+
+/// The main header's flags (`MHD_…`). RAR 1.4's main header has the low five (`MHD_PACK_COMMENT` its own).
+enum RAR4MainFlags {
+    /// `MHD_VOLUME`: the archive is a volume of a set.
+    static var volume: BitFlag { BitFlag(bit: 0) }
+    /// `MHD_COMMENT`: an old-style comment is inside the main header (RAR 1.4: after it).
+    static var comment: BitFlag { BitFlag(bit: 1) }
+    /// `MHD_LOCK`: the archive is locked.
+    static var lock: BitFlag { BitFlag(bit: 2) }
+    /// `MHD_SOLID`: the archive is solid.
+    static var solid: BitFlag { BitFlag(bit: 3) }
+    /// RAR 1.4's `MHD_PACK_COMMENT`: the comment is packed (and enciphered).
+    static var packedComment14: BitFlag { BitFlag(bit: 4) }
+    /// `MHD_PROTECT`: the archive has a recovery record.
+    static var protect: BitFlag { BitFlag(bit: 6) }
+    /// `MHD_PASSWORD`: every block after the main header is encrypted.
+    static var password: BitFlag { BitFlag(bit: 7) }
+    /// `MHD_FIRSTVOLUME`: the set's first volume (RAR 3.0 and later).
+    static var firstVolume: BitFlag { BitFlag(bit: 8) }
+}
+
+/// A file or `NEWSUB` service header's flags (`LHD_…`). RAR 1.4's file header has the low three.
+enum RAR4FileFlags {
+    /// `LHD_SPLIT_BEFORE`: the data continues from the previous volume.
+    static var splitBefore: BitFlag { BitFlag(bit: 0) }
+    /// `LHD_SPLIT_AFTER`: the data continues in the next volume.
+    static var splitAfter: BitFlag { BitFlag(bit: 1) }
+    /// `LHD_PASSWORD`: the data is encrypted.
+    static var password: BitFlag { BitFlag(bit: 2) }
+    /// `LHD_COMMENT`: an old file comment is inside the header.
+    static var comment: BitFlag { BitFlag(bit: 3) }
+    /// `LHD_SOLID`: the file continues the solid stream.
+    static var solid: BitFlag { BitFlag(bit: 4) }
+    /// `LHD_WINDOWMASK`: the dictionary bits (64 KiB << bits), or ``directoryWindow``.
+    static var window: BitField<Int> { BitField(bits: 5...7) }
+    /// `LHD_DIRECTORY`: every window bit set.
+    static let directoryWindow = 7
+    /// `LHD_LARGE`: high 32 bits of the sizes follow the attributes.
+    static var large: BitFlag { BitFlag(bit: 8) }
+    /// `LHD_UNICODE`: the name has an encoded Unicode part after a NUL.
+    static var unicode: BitFlag { BitFlag(bit: 9) }
+    /// `LHD_SALT`: an 8-byte salt follows the name.
+    static var salt: BitFlag { BitFlag(bit: 10) }
+    /// `LHD_EXTTIME`: extended times follow.
+    static var extendedTime: BitFlag { BitFlag(bit: 12) }
+}
+
+/// The end-of-archive block's flags (`EARC_…`).
+enum RAR4EndFlags {
+    /// `EARC_NEXT_VOLUME`: another volume follows.
+    static var nextVolume: BitFlag { BitFlag(bit: 0) }
+    /// `EARC_DATACRC`: the archive's data CRC follows.
+    static var dataCRC: BitFlag { BitFlag(bit: 1) }
+    /// `EARC_VOLNUMBER`: the volume's number follows.
+    static var volumeNumber: BitFlag { BitFlag(bit: 3) }
+}
+
+/// One time's 4 bits of `LHD_EXTTIME`'s flags, shifted down.
+enum RAR4ExtendedTime {
+    /// The time is present.
+    static var present: BitFlag { BitFlag(bit: 3) }
+    /// One second more than the DOS time says.
+    static var oneSecondMore: BitFlag { BitFlag(bit: 2) }
+    /// How many bytes of a 100 ns remainder follow (0–3).
+    static var remainderByteCount: BitField<Int> { BitField(bits: 0...1) }
+}
+
+/// MS-DOS file attributes (`FILE_ATTRIBUTE_…`).
+enum DOSAttributes {
+    /// `FILE_ATTRIBUTE_DIRECTORY`.
+    static var directory: BitFlag { BitFlag(bit: 4) }
+}
+
 extension FileHeader {
     /// The compression field the catalog keeps for a RAR 1.5–4.x entry (``Catalog/rar4Compression(method:windowBits:version:solid:)``).
     var isRAR4: Bool { rar4 != nil }
@@ -85,11 +163,7 @@ enum HeaderParser15 {
         headers.start = start
         headers.format = .rar15
         var reader = LittleEndianBytesReader(bytes)
-        do throws(BytesError) {
-            try reader.skip(byteCount: start + 7)
-        } catch {
-            throw .truncated("the signature")
-        }
+        try rethrowing(as: { _ in RarError.truncated("the signature") }) { () throws(BytesError) in try reader.skip(byteCount: start + 7) }
         var times = DOSTimeConverter()
         // Finding volumes reads headers for their summary only: no times converted.
         let convertsTimes = Visitor.self != SummaryOnly.self
@@ -117,38 +191,30 @@ enum HeaderParser15 {
             var padded = 0
             if crypt != nil, position >= crypt!.from {
                 padded = try crypt!.decryptRAR3(raw, at: position)
-                do throws(BytesError) {
+                try rethrowing(as: { _ in RarError.truncated("the header at offset \(position)") }) { () throws(BytesError) in
                     try reader.skip(byteCount: 8)
-                } catch {
-                    throw .truncated("the header at offset \(position)")
                 }
                 position += 8
             }
-            let headCRC: UInt16, type: UInt8, flags: UInt16, headSize: Int
-            do throws(BytesError) {
-                headCRC = try reader.read(UInt16.self)
-                type = try reader.read(UInt8.self)
-                flags = try reader.read(UInt16.self)
-                headSize = try Int(reader.read(UInt16.self))
-            } catch {
-                throw .truncated("the header at offset \(position)")
+            let (headCRC, type, flags, headSize) = try rethrowing(as: { _ in RarError.truncated("the header at offset \(position)") }) {
+                () throws(BytesError) in
+                let headCRC = try reader.read(UInt16.self, as: Byte2.self)
+                let type = try reader.read(UInt8.self)
+                let flags = try reader.read(UInt16.self, as: Byte2.self)
+                return try (headCRC, type, flags, reader.read(Int.self, as: Byte2.self))
             }
             guard headSize >= 7 else { throw .invalidHeader("header at offset \(position) (its size)") }
             let base = position + 7
             let headerEnd = position + headSize
             guard headerEnd <= bytes.byteCount else { throw .truncated("the header at offset \(position)") }
             var header = LittleEndianBytesReader(bytes.extracting(base..<headerEnd))
-            do throws(BytesError) {
+            try rethrowing(as: { _ in RarError.truncated("the header at offset \(position)") }) { () throws(BytesError) in
                 try reader.skip(byteCount: headSize - 7)
-            } catch {
-                throw .truncated("the header at offset \(position)")
             }
             // Past an encrypted header's padding: its data follows.
             if padded > headSize {
-                do throws(BytesError) {
+                try rethrowing(as: { _ in RarError.truncated("the header at offset \(position)") }) { () throws(BytesError) in
                     try reader.skip(byteCount: padded - headSize)
-                } catch {
-                    throw .truncated("the header at offset \(position)")
                 }
             }
             let blockEnd = max(headerEnd, position + padded)
@@ -161,20 +227,20 @@ enum HeaderParser15 {
                 // A second main header is read over the first, as unrar reads it.
                 sawMain = true
                 // An old-style comment inside the main header isn't covered by its CRC (unrar reads 13 bytes then).
-                let hasComment = flags & 0x02 != 0
+                let hasComment = flags[RAR4MainFlags.comment]
                 let crcEnd = hasComment ? min(position + 13, headerEnd) : headerEnd
                 // unrar reports a damaged main header and reads on.
                 if crc16(bytes.extracting((position + 2)..<crcEnd)) != headCRC { headers.damagedBlocks += 1 }
-                headers.main.isVolume = flags & 0x01 != 0
-                headers.main.isLocked = flags & 0x04 != 0
-                archiveSolid = flags & 0x08 != 0
+                headers.main.isVolume = flags[RAR4MainFlags.volume]
+                headers.main.isLocked = flags[RAR4MainFlags.lock]
+                archiveSolid = flags[RAR4MainFlags.solid]
                 headers.main.isSolid = archiveSolid
-                headers.main.hasRecoveryRecord = flags & 0x40 != 0
-                firstVolumeFlag = flags & 0x100 != 0
+                headers.main.hasRecoveryRecord = flags[RAR4MainFlags.protect]
+                firstVolumeFlag = flags[RAR4MainFlags.firstVolume]
                 if hasComment, headSize >= 13 + 13 {
                     headers.oldComment = try embeddedComment(bytes, at: position + 13, end: headerEnd)
                 }
-                if flags & 0x80 != 0 {
+                if flags[RAR4MainFlags.password] {
                     // Every block after this one is encrypted (AES-128, a salt before each): nothing more can be read
                     // without the key.
                     var parameters = EncryptionParameters(version: 0, roundsLog2: 0, isHeader: true)
@@ -193,10 +259,8 @@ enum HeaderParser15 {
                 let packed = file.data.count
                 let dataStart = blockEnd
                 guard packed <= reader.remainingByteCount else { throw .truncated("the data at offset \(dataStart)") }
-                do throws(BytesError) {
+                try rethrowing(as: { _ in RarError.truncated("the data at offset \(dataStart)") }) { () throws(BytesError) in
                     try reader.skip(byteCount: packed)
-                } catch {
-                    throw .truncated("the data at offset \(dataStart)")
                 }
                 file.data = dataStart..<(dataStart + packed)
                 file.volume = index
@@ -222,14 +286,12 @@ enum HeaderParser15 {
             case oldServiceType:
                 // An old-style subblock: its data follows (`LONG_BLOCK` size). A Unix owner (`UO`) belongs to the file
                 // header before it; the rest (Mac info, BeOS and OS/2 attributes, NTFS ACLs and streams) are skipped.
-                let dataSize: Int
-                let subType: UInt16
-                do throws(BytesError) {
-                    dataSize = try Int(header.read(UInt32.self))
-                    subType = try header.read(UInt16.self)
-                    _ = try header.read(UInt8.self)
-                } catch {
-                    throw .invalidHeader("subblock at offset \(position) (a field runs past its end)")
+                let (dataSize, subType) = try rethrowing(as: { _ in RarError.invalidHeader("subblock at offset \(position) (a field runs past its end)") }) {
+                    () throws(BytesError) in
+                    let dataSize = try header.read(Int.self, as: Byte4.self)
+                    let subType = try header.read(UInt16.self, as: Byte2.self)
+                    _ = try header.read(Byte.self)
+                    return (dataSize, subType)
                 }
                 if subType == 0x101 {
                     // `UO_HEAD`: name sizes, then the names (its CRC isn't checked: old writers didn't count the names
@@ -240,18 +302,16 @@ enum HeaderParser15 {
                     headers.damagedBlocks += 1
                 }
                 guard dataSize <= reader.remainingByteCount else { throw .truncated("the data at offset \(headerEnd)") }
-                do throws(BytesError) {
+                try rethrowing(as: { _ in RarError.truncated("the data at offset \(headerEnd)") }) { () throws(BytesError) in
                     try reader.skip(byteCount: dataSize)
-                } catch {
-                    throw .truncated("the data at offset \(headerEnd)")
                 }
             case endType:
                 if crc16(bytes.extracting((position + 2)..<headerEnd)) != headCRC { headers.damagedBlocks += 1 }
                 headers.hasEnd = true
-                headers.nextVolume = flags & 0x01 != 0
+                headers.nextVolume = flags[RAR4EndFlags.nextVolume]
                 // The archive's data CRC (`EARC_DATACRC`), then the volume's number (`EARC_VOLNUMBER`).
-                if flags & 0x02 != 0 { _ = try? header.read(UInt32.self) }
-                if flags & 0x08 != 0, let number = try? header.read(UInt16.self) { statedNumber = Int(number) }
+                if flags[RAR4EndFlags.dataCRC] { _ = try? header.read(Byte4.self) }
+                if flags[RAR4EndFlags.volumeNumber], let number = try? header.read(Int.self, as: Byte2.self) { statedNumber = number }
                 break loop
             default:
                 // Comment, authenticity, protect (recovery), sign, and unknown blocks: skipped, with their data when
@@ -259,18 +319,13 @@ enum HeaderParser15 {
                 if crc16(bytes.extracting((position + 2)..<headerEnd)) != headCRC, type != 0x76, type != 0x79 {
                     headers.damagedBlocks += 1
                 }
-                if flags & 0x8000 != 0 {
-                    let dataSize: Int
-                    do throws(BytesError) {
-                        dataSize = try Int(header.read(UInt32.self))
-                    } catch {
-                        throw .invalidHeader("block at offset \(position) (a field runs past its end)")
+                if flags[RAR4BlockFlags.longBlock] {
+                    let dataSize = try rethrowing(as: { _ in RarError.invalidHeader("block at offset \(position) (a field runs past its end)") }) {
+                        () throws(BytesError) in try header.read(Int.self, as: Byte4.self)
                     }
                     guard dataSize <= reader.remainingByteCount else { throw .truncated("the data at offset \(headerEnd)") }
-                    do throws(BytesError) {
+                    try rethrowing(as: { _ in RarError.truncated("the data at offset \(headerEnd)") }) { () throws(BytesError) in
                         try reader.skip(byteCount: dataSize)
-                    } catch {
-                        throw .truncated("the data at offset \(headerEnd)")
                     }
                 }
             }
@@ -326,7 +381,7 @@ enum HeaderParser15 {
         let nameSize = try Int(header.field(UInt16.self))
         let attributes = try header.field(UInt32.self)
         var packHigh: UInt32 = 0, unpackHigh: UInt32 = 0
-        let large = flags & 0x100 != 0
+        let large = flags[RAR4FileFlags.large]
         if large {
             packHigh = try header.field(UInt32.self)
             unpackHigh = try header.field(UInt32.self)
@@ -340,31 +395,31 @@ enum HeaderParser15 {
         var serviceData: Range<Int>?
         if isService {
             // Optional fields between the name and the salt (unrar's `SubData`: its size ignores `LHD_LARGE`'s 8 bytes).
-            let subData = headSize - nameSize - 32 - (flags & 0x400 != 0 ? 8 : 0)
+            let subData = headSize - nameSize - 32 - (flags[RAR4FileFlags.salt] ? 8 : 0)
             if subData > 0 { serviceData = try header.range(min(subData, header.remainingByteCount), base: base) }
         }
-        var fields = RAR4Fields(version: version, method: methodByte &- 0x30, windowBits: UInt8((flags >> 5) & 7))
-        fields.unicodeName = flags & 0x200 != 0
+        var fields = RAR4Fields(version: version, method: methodByte &- 0x30, windowBits: UInt8(flags[RAR4FileFlags.window]))
+        fields.unicodeName = flags[RAR4FileFlags.unicode]
         fields.serviceData = serviceData
         let nameBytes = bytes.extracting(name)
         fields.nameEstimate = fields.unicodeName ? nameBytes.firstByteOffset { $0.matching(0) } ?? name.count : name.count
-        if flags & 0x400 != 0 { fields.salt = try header.inlineBytes() }
+        if flags[RAR4FileFlags.salt] { fields.salt = try header.inlineBytes() }
         var entryTimes = EntryTimes()
         let modification = convertsTimes ? dosTime(fileTime, &converter) : nil
         entryTimes.modification = modification.map { Timestamp(seconds: $0) }
-        if flags & 0x1000 != 0 {
+        if flags[RAR4FileFlags.extendedTime] {
             // A damaged extended-time field leaves the DOS time (unrar reads missing bytes as 0).
             try? extendedTimes(&header, base: modification, into: &entryTimes, converter: &converter, convertsTimes: convertsTimes)
         }
         // The CRC covers the whole header, or with an old file comment inside it (`LHD_COMMENT`) only the fields read.
-        let crcEnd = flags & 0x08 != 0 ? base + header.byteOffset : base + header.byteOffset + header.remainingByteCount
+        let crcEnd = flags[RAR4FileFlags.comment] ? base + header.byteOffset : base + header.byteOffset + header.remainingByteCount
         fields.headerDamaged = crc16(bytes.extracting((position + 2)..<crcEnd)) != headCRC
 
-        let isDirectory = !isService && ((flags & 0xE0) == 0xE0 || version < 20 && attributes & 0x10 != 0)
+        let isDirectory = !isService && (flags[RAR4FileFlags.window] == RAR4FileFlags.directoryWindow || version < 20 && attributes[DOSAttributes.directory])
         let host = host(hostOS)
-        let solid = !isService && flags & 0x10 != 0
+        let solid = !isService && flags[RAR4FileFlags.solid]
         var file = FileHeader(
-            isService: isService, blockFlags: (flags & 0x01 != 0 ? 0x08 : 0) | (flags & 0x02 != 0 ? 0x10 : 0),
+            isService: isService, blockFlags: BlockFlags.split(before: flags[RAR4FileFlags.splitBefore], after: flags[RAR4FileFlags.splitAfter]),
             fileFlags: isDirectory ? 0x01 : 0, unpackedSize: unknownSize ? nil : UInt64(unpackHigh) << 32 | UInt64(unpackLow),
             attributes: UInt64(attributes), crc: crc,
             compression: Catalog.rar4Compression(method: fields.method, windowBits: fields.windowBits, version: version, solid: solid),
@@ -372,7 +427,7 @@ enum HeaderParser15 {
         )
         file.times = entryTimes
         file.rar4 = fields
-        if flags & 0x04 != 0 {
+        if flags[RAR4FileFlags.password] {
             var parameters = EncryptionParameters(version: 0, roundsLog2: 0, isHeader: false)
             if let salt = fields.salt {
                 parameters.hasSalt = true
@@ -403,14 +458,14 @@ enum HeaderParser15 {
         let flags = try header.field(UInt16.self)
         for time in 0..<3 {
             let mode = UInt32(flags) >> UInt32((3 - time) * 4)
-            guard mode & 8 != 0 else { continue }
+            guard mode[RAR4ExtendedTime.present] else { continue }
             var seconds = base
             if time != 0 {
                 let stored = try header.field(UInt32.self)
                 seconds = convertsTimes ? dosTime(stored, &converter) : nil
             }
-            if mode & 4 != 0 { seconds = seconds.map { $0 + 1 } }
-            let count = Int(mode & 3)
+            if mode[RAR4ExtendedTime.oneSecondMore] { seconds = seconds.map { $0 + 1 } }
+            let count = mode[RAR4ExtendedTime.remainderByteCount]
             var remainder: UInt32 = 0
             for byte in 0..<count {
                 remainder |= try UInt32(header.field(UInt8.self)) << UInt32((byte + 3 - count) * 8)
@@ -467,23 +522,20 @@ enum HeaderParser15 {
         headers.format = .rar14
         guard start + 7 <= bytes.byteCount else { throw .truncated("the main header") }
         var main = LittleEndianBytesReader(bytes.extracting((start + 4)..<(start + 7)))
-        let headSize: Int, flags: UInt8
-        do throws(BytesError) {
-            headSize = try Int(main.read(UInt16.self))
-            flags = try main.read(UInt8.self)
-        } catch {
-            throw .truncated("the main header")
+        let (headSize, flags) = try rethrowing(as: { _ in RarError.truncated("the main header") }) { () throws(BytesError) in
+            let headSize = try main.read(Int.self, as: Byte2.self)
+            return try (headSize, main.read(Byte.self))
         }
         guard headSize >= 7, start + headSize <= bytes.byteCount else { throw .invalidHeader("main header (its size)") }
-        headers.main.isVolume = flags & 0x01 != 0
-        headers.main.isLocked = flags & 0x04 != 0
-        headers.main.isSolid = flags & 0x08 != 0
-        if flags & 0x02 != 0, start + 9 <= bytes.byteCount {
+        headers.main.isVolume = flags[RAR4MainFlags.volume]
+        headers.main.isLocked = flags[RAR4MainFlags.lock]
+        headers.main.isSolid = flags[RAR4MainFlags.solid]
+        if flags[RAR4MainFlags.comment], start + 9 <= bytes.byteCount {
             // The comment: a 16-bit length, then its bytes (packed, and under the fixed-key Cmt13 cipher, with
             // `MHD_PACK_COMMENT`).
             let length = Int(bytes.load(fromByteOffset: start + 7, as: UInt8.self)) | Int(bytes.load(fromByteOffset: start + 8, as: UInt8.self)) << 8
             let end = min(start + 9 + length, bytes.byteCount)
-            headers.oldComment = OldComment(data: (start + 9)..<end, isStored: flags & 0x10 == 0, unpackedSize: length, version: 15, crc: nil)
+            headers.oldComment = OldComment(data: (start + 9)..<end, isStored: !flags[RAR4MainFlags.packedComment14], unpackedSize: length, version: 15, crc: nil)
         }
         var converter = DOSTimeConverter()
         var position = start + headSize
@@ -491,21 +543,19 @@ enum HeaderParser15 {
         while position < bytes.byteCount {
             guard bytes.byteCount - position >= 21 else { break }
             var header = LittleEndianBytesReader(bytes.extracting(position..<(position + 21)))
-            let packSize: UInt32, unpackSize: UInt32, checksum: UInt16, size: Int, fileTime: UInt32
-            let attributes: UInt8, fileFlags: UInt8, versionByte: UInt8, nameSize: Int, method: UInt8
-            do throws(BytesError) {
-                packSize = try header.read(UInt32.self)
-                unpackSize = try header.read(UInt32.self)
-                checksum = try header.read(UInt16.self)
-                size = try Int(header.read(UInt16.self))
-                fileTime = try header.read(UInt32.self)
-                attributes = try header.read(UInt8.self)
-                fileFlags = try header.read(UInt8.self)
-                versionByte = try header.read(UInt8.self)
-                nameSize = try Int(header.read(UInt8.self))
-                method = try header.read(UInt8.self)
-            } catch {
-                throw .truncated("the header at offset \(position)")
+            let (packSize, unpackSize, checksum, size, fileTime, attributes, fileFlags, versionByte, nameSize, method) = try rethrowing(
+                as: { _ in RarError.truncated("the header at offset \(position)") }
+            ) { () throws(BytesError) in
+                let packSize = try header.read(UInt32.self, as: Byte4.self)
+                let unpackSize = try header.read(UInt32.self, as: Byte4.self)
+                let checksum = try header.read(UInt16.self, as: Byte2.self)
+                let size = try header.read(Int.self, as: Byte2.self)
+                let fileTime = try header.read(UInt32.self, as: Byte4.self)
+                let attributes = try header.read(Byte.self)
+                let fileFlags = try header.read(Byte.self)
+                let versionByte = try header.read(UInt8.self)
+                let nameSize = try header.read(Int.self, as: Byte.self)
+                return try (packSize, unpackSize, checksum, size, fileTime, attributes, fileFlags, versionByte, nameSize, header.read(UInt8.self))
             }
             guard size >= 21 else { throw .invalidHeader("file header at offset \(position) (its size)") }
             guard position + 21 + nameSize <= bytes.byteCount else { throw .truncated("the header at offset \(position)") }
@@ -515,21 +565,21 @@ enum HeaderParser15 {
                 throw .truncated("the data at offset \(dataStart)")
             }
             let version: UInt8 = versionByte == 2 ? 13 : 10
-            let isDirectory = attributes & 0x10 != 0
+            let isDirectory = attributes[DOSAttributes.directory]
             var fields = RAR4Fields(version: version, method: method, windowBits: 0)
             fields.rar14Checksum = true
             fields.nameEstimate = nameSize
             // unrar's `FileCount > 1 && Arc.Solid`: files before it, directories not counted.
             let solid = headers.main.isSolid && !isDirectory && (files > 0 || index > 0)
             var file = FileHeader(
-                isService: false, blockFlags: (fileFlags & 0x01 != 0 ? 0x08 : 0) | (fileFlags & 0x02 != 0 ? 0x10 : 0),
-                fileFlags: isDirectory ? 0x01 : 0, unpackedSize: UInt64(unpackSize), attributes: UInt64(attributes),
+                isService: false, blockFlags: BlockFlags.split(before: fileFlags[RAR4FileFlags.splitBefore], after: fileFlags[RAR4FileFlags.splitAfter]),
+                fileFlags: isDirectory ? 0x01 : 0, unpackedSize: UInt64(unpackSize), attributes: UInt64(attributes.rawValue),
                 crc: UInt32(checksum), compression: Catalog.rar4Compression(method: method, windowBits: 0, version: version, solid: solid),
                 hostOS: 0, name: name, data: dataStart..<(dataStart + Int(packSize)), volume: index
             )
             file.rar4 = fields
             if let seconds = dosTime(fileTime, &converter) { file.times.modification = Timestamp(seconds: seconds) }
-            if fileFlags & 0x04 != 0 {
+            if fileFlags[RAR4FileFlags.password] {
                 file.encryption = EncryptionParameters(version: 0, roundsLog2: 0, isHeader: false)
             }
             if !isDirectory { files += 1 }
@@ -570,9 +620,7 @@ extension Catalog {
             if narrow.utf8ValidPrefixByteCount == narrow.byteCount {
                 names.append(copying: narrow)
             } else {
-                for index in 0..<narrow.byteCount {
-                    UTF8.encode(CodePage437.scalar(narrow.load(fromByteOffset: index, as: UInt8.self))) { names.append($0) }
-                }
+                CodePage437.appendUTF8(of: Span(viewing: narrow), to: &names)
             }
         }
         for index in start..<names.count where names[index] == UInt8(ascii: "\\") {
@@ -672,8 +720,6 @@ extension Catalog {
             text.append(copying: comment)
             return
         }
-        for index in 0..<comment.byteCount {
-            UTF8.encode(CodePage437.scalar(comment.load(fromByteOffset: index, as: UInt8.self))) { text.append($0) }
-        }
+        CodePage437.appendUTF8(of: Span(viewing: comment), to: &text)
     }
 }
