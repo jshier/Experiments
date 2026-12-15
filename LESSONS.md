@@ -3529,9 +3529,9 @@ Unwrap's `Archiver`, TCA26 `b22e6c3` → `1131b24` (#360 removes autocancellatio
   of probe functions into one (`…Tm`), and a 28-byte write is the same two constant stores. Dropping `Bits`'
   binary-digit string literal made `Nibble("1010")` optional (an `==` against it still compiles) and `Byte("1")`
   ASCII `0x31`; `0b` integer literals replace it.
-- **`#expect(throws:) { try reader.expect(…) }` mutates a copy of a copyable reader**: a position checked after it
-  is the untouched original, so "consumes nothing" passes even with the restore removed. Write `do throws(E) { … }
-  catch { #expect(error == …) }` and check the position after. About 20 checks in Bytes' tests have the vacuous form.
-- **A stale inlined body again**: after editing an `@export(implementation)` function, a debug `swift test` ran the
-  test file's old inlined copy until the test file was recompiled (the portable builds, fresh, passed). Touch the
-  test file, or check with a fresh scratch path, before believing a debug result.
+- **A stale inlined body misleads a "break the fix" check both ways**: after editing an `@export(implementation)`
+  function, a debug `swift test` ran the test file's old inlined copy until the test file itself was recompiled.
+  Removing a restore left its test passing (the old, correct body), which looked like a vacuous test and was blamed
+  on `#expect(throws:)` copying the reader; a probe showed it doesn't (a struct, an `Int`, and a reader all keep the
+  closure's mutations), and after the restore came back a full run still failed on the broken body. Touch the test
+  file (or use a fresh scratch path) after every library edit before believing a debug result, broken or fixed.

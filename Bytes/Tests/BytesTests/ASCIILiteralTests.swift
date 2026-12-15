@@ -89,14 +89,7 @@ import Testing
                 var changed = expected
                 changed[index] = UInt8(ascii: "?")
                 var mismatched = AlignedBytesReader(changed.span)
-                // Not `#expect(throws:)`: its closure mutates a copy of the reader, so the position below
-                // wouldn't show what `expect` consumed.
-                do throws(BytesError) {
-                    try mismatched.expect(text)
-                    Issue.record("\(text) matched changed bytes")
-                } catch {
-                    #expect(error == .mismatch)
-                }
+                #expect(throws: BytesError.mismatch) { try mismatched.expect(text) }
                 let consumed = mismatched.byteOffset
                 #expect(consumed == 0, "\(text) at \(index)")
             }
@@ -118,12 +111,7 @@ import Testing
             wrong[wrong.count &- 1] ^= 0b1000_0000 // A bit of the text's last byte (its first 3 bits are there).
             var mismatchedBits = BytesReader(wrong.span)
             _ = try mismatchedBits.read(Bits<3>.self)
-            do throws(BytesError) {
-                try mismatchedBits.expect(text)
-                Issue.record("\(text) matched changed bits")
-            } catch {
-                #expect(error == .mismatch)
-            }
+            #expect(throws: BytesError.mismatch) { try mismatchedBits.expect(text) }
             let position = (mismatchedBits.byteOffset, mismatchedBits.bitOffset)
             #expect(position == (0, 3), "\(text)")
         }
