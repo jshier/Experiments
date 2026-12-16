@@ -268,10 +268,7 @@ public struct DERLength: IntegerEncoding, Hashable {
         let count = Int(first & 0x7F)
         guard count >= 1, count <= 4 else { return (0, -1) }
         guard bytes.byteCount &- offset &- 1 >= count else { return (0, 0) }
-        var value: UInt64 = 0
-        for index in 1...count {
-            value = value &<< 8 | UInt64(bytes.byte(at: offset &+ index))
-        }
+        let value = bytes.integer(at: offset &+ 1, byteCount: count, .bigEndian)
         // Shortest form: no leading zero byte, and the long form only from 128.
         guard value >= 0x80, value &>> UInt64(8 &* (count &- 1)) != 0 else { return (0, -1) }
         return (value, 1 &+ count)

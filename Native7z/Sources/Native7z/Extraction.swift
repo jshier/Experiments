@@ -667,13 +667,9 @@ struct SevenZipExtractor: ~Copyable {
             return
         }
         if sanitized.adjusted || isUnnamed { observer.onEvent?(.pathAdjusted(entry, path: relativePath(count))) }
-        // Not `rethrowing`, here and below: an `EntryPath` borrows `path` (it's non-escapable), so `rethrowing` can't
-        // return one, and its closures can't capture one.
-        let entryPath: EntryPath
-        do throws(DiskError) {
-            entryPath = try EntryPath(validating: path.span.bytes.extracting(0..<count))
-        } catch {
-            throw SevenZipError(error)
+        // `from:`: the path borrows the name's bytes, so the closure is given them.
+        let entryPath = try rethrowing(as: SevenZipError.init, from: path.span.bytes.extracting(0..<count)) {
+            bytes throws(DiskError) in try EntryPath(validating: bytes)
         }
         // Every named entry's, as Archive Utility counts them (dropped duplicates and failures included).
         record.topLevel.add(path.span.bytes.extracting(0..<count))
@@ -685,10 +681,8 @@ struct SevenZipExtractor: ~Copyable {
 
         if entry.kind == .directory {
             observer.onEvent?(.creatingDirectory(entry, path: relativePath(count)))
-            do throws(DiskError) {
+            _ = try rethrowing(as: SevenZipError.init) { () throws(DiskError) in
                 try planner.directory(entryPath, metadata: metadata, tag: tag)
-            } catch {
-                throw SevenZipError(error)
             }
             return
         }
@@ -704,20 +698,16 @@ struct SevenZipExtractor: ~Copyable {
             // (`fillLinks`).
             let linkMetadata = EntryMetadata(times: metadata.times)
             if case .segmented = folderPlan(entry) {
-                do throws(DiskError) {
-                    let reservation = try planner.reserveSymbolicLink(entryPath, metadata: linkMetadata, tag: tag)
-                    record.links.append(PlanRecord.Link(entry: entry.index, reservation: reservation))
-                } catch {
-                    throw SevenZipError(error)
+                let reservation = try rethrowing(as: SevenZipError.init) { () throws(DiskError) in
+                    try planner.reserveSymbolicLink(entryPath, metadata: linkMetadata, tag: tag)
                 }
+                record.links.append(PlanRecord.Link(entry: entry.index, reservation: reservation))
                 return
             }
             let target = try Self.linkTarget(entry, plan: folderPlan(entry), archive: archive, decoder: &linkDecoder)
             observer.onEvent?(.linking(entry, path: relativePath(count), destination: String(decoding: target, as: UTF8.self)))
-            do throws(DiskError) {
+            _ = try rethrowing(as: SevenZipError.init) { () throws(DiskError) in
                 try planner.symbolicLink(entryPath, target: target.span.bytes, metadata: linkMetadata, tag: tag)
-            } catch {
-                throw SevenZipError(error)
             }
             return
         }
@@ -735,10 +725,8 @@ struct SevenZipExtractor: ~Copyable {
         case .decoded, .failed:
             .init(kind: .decoded, entry: Int32(entry.index), table: nil, substream: -1, offset: 0)
         }
-        do throws(DiskError) {
+        _ = try await rethrowingAsync(as: SevenZipError.init) { () throws(DiskError) in
             try await planner.file(entryPath, size: Int(entry.size), contents: contents, metadata: metadata, tag: tag)
-        } catch {
-            throw SevenZipError(error)
         }
     }
 

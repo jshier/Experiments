@@ -37,6 +37,72 @@ public func rethrowing<R: ~Copyable, Failure: Error, Mapped: Error>(
     }
 }
 
+/// Runs `body` on `source` and throws what it throws mapped through `transform`: ``rethrowing(as:_:)`` for a result
+/// that borrows from a cursor, such as a span read from it.
+///
+/// ```swift
+/// @_lifetime(copy self)
+/// mutating func fieldBytes(_ count: Int) throws(RarError) -> RawSpan {
+///     try rethrowing(as: HeaderParser.fieldError, on: &reader) { (reader) throws(BytesError) in
+///         try reader.read(byteCount: count)
+///     }
+/// }
+/// ```
+///
+/// A closure can't return a non-escapable value on its own (nothing says what it borrows from): `body` gets `source`
+/// and its result depends on it, so the result lives as long as `source` does. Escapable results work too. A
+/// non-escapable value the closure only uses (an `EntryPath` passed to a call) can simply be captured, with
+/// ``rethrowing(as:_:)``.
+///
+/// - Parameters:
+///   - transform: Maps `body`'s error to the one thrown.
+///   - source: What the result borrows from, such as a reader, passed to `body`.
+///   - body: The region whose errors are mapped.
+/// - Returns: What `body` returns, depending on `source`.
+/// - Throws: `transform` of what `body` throws.
+@export(implementation) @inline(__always)
+@_lifetime(copy source)
+public func rethrowing<Source: ~Copyable & ~Escapable, R: ~Copyable & ~Escapable, Failure: Error, Mapped: Error>(
+    as transform: (Failure) -> Mapped, on source: inout Source,
+    _ body: @_lifetime(copy value) (_ value: inout Source) throws(Failure) -> R
+) throws(Mapped) -> R {
+    do throws(Failure) {
+        return try body(&source)
+    } catch {
+        throw transform(error)
+    }
+}
+
+/// Runs `body` on `source` and throws what it throws mapped through `transform`: ``rethrowing(as:_:)`` for a result
+/// made from a span (or another non-escapable value) that it borrows from.
+///
+/// ```swift
+/// let entryPath = try rethrowing(as: RarError.init, from: path.span.bytes.extracting(0..<count)) {
+///     (bytes) throws(DiskError) in try EntryPath(validating: bytes)
+/// }
+/// ```
+///
+/// The same as ``rethrowing(as:on:_:)``, for a source passed by value.
+///
+/// - Parameters:
+///   - transform: Maps `body`'s error to the one thrown.
+///   - source: What the result borrows from, such as a span, passed to `body`.
+///   - body: The region whose errors are mapped.
+/// - Returns: What `body` returns, depending on `source`.
+/// - Throws: `transform` of what `body` throws.
+@export(implementation) @inline(__always)
+@_lifetime(copy source)
+public func rethrowing<Source: ~Escapable, R: ~Copyable & ~Escapable, Failure: Error, Mapped: Error>(
+    as transform: (Failure) -> Mapped, from source: Source,
+    _ body: @_lifetime(copy value) (_ value: Source) throws(Failure) -> R
+) throws(Mapped) -> R {
+    do throws(Failure) {
+        return try body(source)
+    } catch {
+        throw transform(error)
+    }
+}
+
 /// Runs the asynchronous `body` and throws what it throws mapped through `transform`: ``rethrowing(as:_:)`` for a
 /// region that suspends.
 ///

@@ -334,7 +334,7 @@ value and end at its largest, with every bin keeping its bounds. Run it after ev
 
 **`Tools/debuggable PROGRAM`** — prints `PROGRAM-debuggable`, signed with `get-task-allow`.
 
-**`Tools/job start NAME -- COMMAND…` / `run NAME -- COMMAND…` / `wait NAME [--timeout S]` / `status NAME` / `log NAME`** —
+**`Tools/job start NAME -- COMMAND…` / `run NAME -- COMMAND…` / `wait NAME [--timeout S]` / `stop NAME [--timeout S]` / `status NAME` / `log NAME`** —
 a long command that can be waited for reliably. `start` launches the runner detached and returns as soon as COMMAND
 runs (it fails if the runner ends first), with the old status cleared and NAME.pid written, so a `wait` (or a signal)
 right after it never meets the previous run's result; `run` runs it in the foreground (or with the Bash tool's
@@ -361,7 +361,12 @@ the same line and exits with COMMAND's status, 124 when still running at the tim
 tool's limit; the job keeps running), 125 when died or orphaned (the printed line tells a COMMAND's own 124 or 125
 apart), 2 for no such job. Files in `~/Scratch/jobs.noindex` (`EXPERIMENTS_JOBS_DIR`): NAME.pid, .log, .status, .lock,
 .run. A closed stdin, stdout, or stderr, or a reader that has gone (`| head -1`: SIGPIPE), changes no exit status and
-adds nothing to stderr. See "Parallel agents" for when to wait.
+adds nothing to stderr. `stop` ends a running or orphaned job: TERM to COMMAND, its group, and every process it
+started in any group (`stop_tree`, by PID and start time: SwiftPM's compilers and benchmark plugins run in groups of
+their own and survive a signal to COMMAND's group), KILL to what's left after 2 s, then up to `--timeout` (default
+10 s) for the runner to record the status (143, or 137), after which the runner is stopped too. It prints the state and
+exits 0 once the job has ended (or had already), 1 if something still runs, 2 for no such job. See "Parallel agents"
+for when to wait.
 
 **`Tools/disk-space [--check GB] [PATH]`** — a volume's space three ways: free now (`statfs`, what `df` shows),
 available (free plus purgeable space the system frees on demand: Finder's figure), and opportunistic (what background

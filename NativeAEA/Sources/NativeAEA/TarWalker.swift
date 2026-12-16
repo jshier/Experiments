@@ -634,8 +634,9 @@ struct TarWalker: ~Copyable {
                     index += 1
                 }
             }
+            // A negative time's fraction counts back from its seconds too.
             return negative
-                ? Timestamp(seconds: -seconds - (nanoseconds > 0 ? 1 : 0), nanoseconds: nanoseconds > 0 ? 1_000_000_000 - nanoseconds : 0)
+                ? Timestamp(seconds: -seconds, plusNanoseconds: -Int64(nanoseconds))
                 : Timestamp(seconds: seconds, nanoseconds: nanoseconds)
         }
         if isKey("path") {

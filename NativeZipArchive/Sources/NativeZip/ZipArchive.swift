@@ -297,12 +297,9 @@ extension ZipArchive {
         var entries: [ZipEntry] = []
         entries.reserveCapacity(Int(min(location.entryCount, 1 << 20)))
         var times = DOSTimeConverter()
-        var directory: LittleEndianBytesReader
-        do throws(BytesError) {
+        var directory = try rethrowing(as: { $0.zipError("central directory") }, from: archive) { archive throws(BytesError) in
             var reader = try LittleEndianBytesReader(archive, atByteOffset: location.offset + leading)
-            directory = try reader.readSection(byteCount: location.size)
-        } catch {
-            throw error.zipError("central directory")
+            return try reader.readSection(byteCount: location.size)
         }
         // Where the directory starts in the file: names are kept as offsets into it.
         let base = Int(truncatingIfNeeded: location.offset + leading)

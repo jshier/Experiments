@@ -190,7 +190,7 @@ One line each; the reference is `Tools/README.md`.
 | `bench-table PKG BASELINE…` | Baselines side by side, units normalized, 3–4 significant digits |
 | `slim-baselines` | Shrinks saved baselines ~9x without changing what they report; run after every `baseline update` |
 | `debuggable PROGRAM` | Prints a `get-task-allow`-signed copy |
-| `job start\|run\|wait\|status\|log NAME` | A long command that can be waited for reliably (`~/Scratch/jobs.noindex`) |
+| `job start\|run\|wait\|stop\|status\|log NAME` | A long command that can be waited for reliably (`~/Scratch/jobs.noindex`); `stop` ends it and everything it started (benchmark runs when the user needs the machine) |
 | `disk-space [--check GB]` | Free, available (with purgeable), and opportunistic space: use instead of `df` before large writes |
 | `untracked -- CMD` | Runs CMD as a launchd job, outside provenance tracking |
 | `socket-ceiling` | The kernel's local-socket throughput: the ceiling for networking benchmarks |

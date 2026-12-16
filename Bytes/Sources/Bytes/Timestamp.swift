@@ -28,6 +28,30 @@ public struct Timestamp: Sendable, Hashable, Comparable {
         self.nanoseconds = nanoseconds
     }
 
+    /// The time `seconds` plus `nanoseconds` after 1970-01-01 00:00:00 UTC, with any nanoseconds (negative, or a second
+    /// or more) carried into the seconds: for formats whose fraction isn't already below a second (RAR 4's extended
+    /// times reach 1.68 s; a negative pax time's fraction counts back from its seconds). Never traps: the seconds
+    /// saturate at `Int64`'s ends.
+    ///
+    /// ```swift
+    /// Timestamp(seconds: 10, plusNanoseconds: 1_500_000_000)    // 11 s and 500,000,000 ns
+    /// Timestamp(seconds: -10, plusNanoseconds: -250_000_000)    // -11 s and 750,000,000 ns: 10.25 s before 1970
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - seconds: Whole seconds since 1970, negative before.
+    ///   - nanoseconds: Nanoseconds to add, any count.
+    @inlinable
+    public init(seconds: Int64, plusNanoseconds nanoseconds: Int64) {
+        var carry = nanoseconds / 1_000_000_000
+        var rest = nanoseconds % 1_000_000_000
+        if rest < 0 {
+            rest &+= 1_000_000_000
+            carry &-= 1
+        }
+        self.init(seconds: seconds.addingSaturating(carry), nanoseconds: UInt32(truncatingIfNeeded: rest))
+    }
+
     @inlinable
     public static func <(a: Self, b: Self) -> Bool {
         (a.seconds, a.nanoseconds) < (b.seconds, b.nanoseconds)

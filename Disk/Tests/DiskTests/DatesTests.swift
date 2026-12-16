@@ -227,6 +227,10 @@ import Glibc
             unsetenv("TZFILE")
             unsetenv("TZ")
             compare("unset again")
+            // Forgotten and read again: the same zone. (The system's change notification isn't posted here: posting
+            // it resets every process's zone on the machine.)
+            TimeZoneRules.resetCurrent()
+            compare("after a reset")
             precondition(mismatches.isEmpty, mismatches.joined(separator: "\n"))
         }
     }
@@ -269,6 +273,13 @@ import Glibc
         let saturated = settings.scheduled(for: large)
         #expect(saturated.writers == 8 && saturated.fileSystemWidth == 6)
         #expect(settings.scheduled(for: nil).writers == 8)
+        // A format's cap comes before Disk's rule, and the width follows it; a cap below one counts as one.
+        let capped = settings.scheduled(for: large, maximumWriters: 3)
+        #expect(capped.writers == 3 && capped.fileSystemWidth == 3)
+        let cappedSmall = settings.scheduled(for: small, maximumWriters: 4)
+        #expect(cappedSmall.writers == 2 && cappedSmall.fileSystemWidth == 2)
+        let none = settings.scheduled(for: nil, maximumWriters: 0)
+        #expect(none.writers == 1 && none.fileSystemWidth == 1)
         settings.writers = 0
         settings.fileSystemWidth = 0
         let one = settings.scheduled(for: ExpectedWork())

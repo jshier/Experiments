@@ -241,7 +241,8 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     /// The next `count` bytes, borrowed from the header.
     @_lifetime(copy self)
     mutating func bytes(_ count: Int) throws(SevenZipError) -> RawSpan {
-        // Not `rethrowing`: it returns only escapable values.
+        // Not `rethrowing(as:on:_:)`: ``malformed`` reads the cursor where the read stopped, and `on: &reader` holds the
+        // cursor for the whole call.
         do throws(BytesError) {
             return try reader.read(byteCount: count)
         } catch {

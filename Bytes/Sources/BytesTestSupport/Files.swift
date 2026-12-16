@@ -192,8 +192,17 @@ public enum ExternalTool {
         try process.run()
         if let inputPipe, let input {
             let writer = inputPipe.fileHandleForWriting
+            // A tool may exit without reading all of its input (a decoder stopping at damage): writing on then is
+            // `EPIPE`, which by default raises `SIGPIPE` and ends the test process. Darwin turns that off for this
+            // descriptor alone; elsewhere the signal is ignored (the process-wide setting servers set too).
+            #if canImport(Darwin)
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            #else
+            signal(SIGPIPE, SIG_IGN)
+            #endif
             Thread.detachNewThread {
-                writer.write(Data(input))
+                // The throwing write: the closed pipe is an error to drop, not an exception.
+                try? writer.write(contentsOf: input)
                 try? writer.close()
             }
         }

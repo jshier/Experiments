@@ -58,13 +58,18 @@ public struct ExtractionSettings: Sendable {
 
     /// The settings as ``Extraction/run(into:source:settings:_:)`` will start them, for a format to size its source
     /// by before building it: `expected` (when given) as ``expectedWork``, ``writers`` at least one and at most one per
-    /// expected entry and per MiB of expected bytes, and ``fileSystemWidth`` at least one and at most the writers.
+    /// expected entry and per MiB of expected bytes (and at most `maximumWriters`), and ``fileSystemWidth`` at least one
+    /// and at most the writers.
     ///
-    /// - Parameter expected: The archive's totals, or `nil` to keep ``expectedWork``.
+    /// - Parameters:
+    ///   - expected: The archive's totals, or `nil` to keep ``expectedWork``.
+    ///   - maximumWriters: The format's own cap on writers (the buffers its pool holds for them, a file's forks), at
+    ///     least one counted.
     /// - Returns: The settings with ``writers`` and ``fileSystemWidth`` clamped.
-    public func scheduled(for expected: ExpectedWork?) -> ExtractionSettings {
+    public func scheduled(for expected: ExpectedWork?, maximumWriters: Int = .max) -> ExtractionSettings {
         var settings = self
         if let expected { settings.expectedWork = expected }
+        settings.writers = min(settings.writers, max(1, maximumWriters))
         settings.writers = Extraction.usefulWriters(settings)
         settings.fileSystemWidth = max(1, min(settings.fileSystemWidth, settings.writers))
         return settings

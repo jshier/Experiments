@@ -23,7 +23,7 @@ struct PNGImageHeader {
     @Field(Byte4.self) var height: Int
     @Field(Byte.self) var bitDepth: UInt8
     @Field(Byte.self) var colorType: ExampleChunk.Header.ColorType
-    var methods: Padding<Byte2> // The compression and filter methods, discarded as in the example.
+    var methods: Padding<2> // The compression and filter methods, discarded as in the example.
     @Field(Byte.self) var interlace: UInt8
 }
 

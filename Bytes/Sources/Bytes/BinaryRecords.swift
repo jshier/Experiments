@@ -119,7 +119,7 @@ public protocol ByteOrderedWritable {
 }
 
 /// Bytes a record skips: padding, or space a format leaves unused, read without looking at it and written as
-/// zeros. A `@BinaryRecord` field of this type takes `Group.byteCount` bytes and stores nothing.
+/// zeros. A `@BinaryRecord` field of this type takes `count` bytes and stores nothing.
 ///
 /// ```swift
 /// @BinaryRecord(.bigEndian)
@@ -127,20 +127,25 @@ public protocol ByteOrderedWritable {
 ///     @Field(Byte4.self, expecting: 0x7F45_4C46) var magic: UInt32
 ///     @Field(Byte.self) var fileClass: FileClass
 ///     …
-///     var padding: Padding<Byte7>           // ignored when read
+///     var padding: Padding<7>               // ignored when read
 /// }
 /// ```
 ///
-/// For bytes that must be zero, use ``Reserved``.
+/// Any size: a gap of 240 bytes is one `Padding<240>` field. For bytes that must be zero, use ``Reserved``.
 @frozen
-public struct Padding<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSizeBinary, Hashable, Sendable {
+public struct Padding<let count: Int>: BinaryParsable, BinaryWritable, FixedSizeBinary, Hashable, Sendable {
     /// Padding: there's nothing to say about it.
     @export(implementation) @inline(always)
     public init() {}
 
-    /// The padding's size: `Group.byteCount`.
+    /// The padding's size: `count`.
+    ///
+    /// - Precondition: `count` isn't negative.
     @export(implementation) @inline(always)
-    public static var byteCount: Int { Group.byteCount }
+    public static var byteCount: Int {
+        precondition(count >= 0, "a negative padding size")
+        return count
+    }
 
     /// Skips the padding.
     ///
@@ -148,7 +153,7 @@ public struct Padding<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSi
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain, consuming nothing.
     @export(implementation) @inline(always)
     public init<Mode: BytesCursorMode>(parsing reader: inout GenericBytesReader<Mode>) throws(BytesError) {
-        try reader.skip(byteCount: Group.byteCount)
+        try reader.skip(byteCount: count)
     }
 
     /// Writes the padding as zeros.
@@ -157,38 +162,44 @@ public struct Padding<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSi
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(always)
     public func write<Mode: BytesCursorMode>(to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
-        try writer.write(Group.Integer.zero, as: Group.self, .littleEndian)
+        try _writeZeros(count, to: &writer)
     }
 }
 
 /// Reserved bytes, which must be zero: checked when read and written as zeros. A `@BinaryRecord` field of this
-/// type takes `Group.byteCount` bytes and stores nothing.
+/// type takes `count` bytes and stores nothing.
 ///
 /// ```swift
-/// var reserved: Reserved<Byte2>            // throws if either byte isn't 0
+/// var reserved: Reserved<2>                // throws if either byte isn't 0
 /// ```
 ///
 /// For bytes whose value doesn't matter, use ``Padding``; for reserved bits within a field, `@BitFields`'
 /// `reserved:` ranges.
 @frozen
-public struct Reserved<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedSizeBinary, Hashable, Sendable {
+public struct Reserved<let count: Int>: BinaryParsable, BinaryWritable, FixedSizeBinary, Hashable, Sendable {
     /// Reserved bytes: there's nothing to say about them.
     @export(implementation) @inline(always)
     public init() {}
 
-    /// The reserved bytes' size: `Group.byteCount`.
+    /// The reserved bytes' size: `count`.
+    ///
+    /// - Precondition: `count` isn't negative.
     @export(implementation) @inline(always)
-    public static var byteCount: Int { Group.byteCount }
+    public static var byteCount: Int {
+        precondition(count >= 0, "a negative reserved size")
+        return count
+    }
 
     /// Reads the reserved bytes, checking that they're zero.
     ///
     /// - Parameter reader: The cursor, positioned at the bytes.
     /// - Throws: ``BytesError/insufficientData`` if fewer bytes remain; ``BytesError/invalidValue`` if any
     ///   isn't zero. Nothing is consumed either way.
+    /// - Precondition: More than 16 reserved bytes start on a byte boundary (up to 16 may start anywhere).
     @export(implementation) @inline(always)
     public init<Mode: BytesCursorMode>(parsing reader: inout GenericBytesReader<Mode>) throws(BytesError) {
-        guard try reader.peek(Group.self, .littleEndian) == .zero else { throw .invalidValue }
-        try reader.skip(byteCount: Group.byteCount) // Can't throw: the bytes were just read.
+        guard try _nextBytesAreZero(count, in: reader) else { throw .invalidValue }
+        try reader.skip(byteCount: count) // Can't throw: the bytes were just checked.
     }
 
     /// Writes the reserved bytes as zeros.
@@ -197,7 +208,77 @@ public struct Reserved<Group: ByteGroup>: BinaryParsable, BinaryWritable, FixedS
     /// - Throws: ``BytesError/insufficientCapacity`` if there isn't room.
     @export(implementation) @inline(always)
     public func write<Mode: BytesCursorMode>(to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
-        try writer.write(Group.Integer.zero, as: Group.self, .littleEndian)
+        try _writeZeros(count, to: &writer)
+    }
+}
+
+/// Whether the next `count` bytes are zero, consuming nothing, for ``Reserved``: one load up to 16 (from any bit
+/// position, as the byte groups read), a scan beyond. `count` is a constant once specialized: one case remains.
+///
+/// - Throws: ``BytesError/insufficientData`` if fewer bytes remain.
+/// - Precondition: More than 16 bytes start on a byte boundary (the reader can't be copied to read ahead).
+@export(implementation) @inline(always)
+func _nextBytesAreZero<Mode: BytesCursorMode>(
+    _ count: Int, in reader: borrowing GenericBytesReader<Mode>
+) throws(BytesError) -> Bool {
+    switch count {
+    case 0: return true
+    case 1: return try reader.peek(Byte.self).rawValue == 0
+    case 2: return try reader.peek(Byte2.self, .littleEndian) == 0
+    case 3: return try reader.peek(Byte3.self, .littleEndian) == 0
+    case 4: return try reader.peek(Byte4.self, .littleEndian) == 0
+    case 5: return try reader.peek(Byte5.self, .littleEndian) == 0
+    case 6: return try reader.peek(Byte6.self, .littleEndian) == 0
+    case 7: return try reader.peek(Byte7.self, .littleEndian) == 0
+    case 8: return try reader.peek(Byte8.self, .littleEndian) == 0
+    case 9: return try reader.peek(Byte9.self, .littleEndian) == 0
+    case 10: return try reader.peek(Byte10.self, .littleEndian) == 0
+    case 11: return try reader.peek(Byte11.self, .littleEndian) == 0
+    case 12: return try reader.peek(Byte12.self, .littleEndian) == 0
+    case 13: return try reader.peek(Byte13.self, .littleEndian) == 0
+    case 14: return try reader.peek(Byte14.self, .littleEndian) == 0
+    case 15: return try reader.peek(Byte15.self, .littleEndian) == 0
+    case 16: return try reader.peek(Byte16.self, .littleEndian) == 0
+    default:
+        precondition(reader.isByteAligned, "more than 16 reserved bytes off a byte boundary")
+        guard reader.remainingByteCount >= count else { throw .insufficientData }
+        return reader.remainingBytes.extracting(first: count).isAllZeros
+    }
+}
+
+/// Writes `count` zero bytes for ``Padding`` and ``Reserved``: one store up to 8 (from any bit position, as the byte
+/// groups write), a fill beyond (8 bytes at a time off a byte boundary).
+///
+/// - Throws: ``BytesError/insufficientCapacity`` if fewer bytes remain. Nothing is written.
+@export(implementation) @inline(always)
+func _writeZeros<Mode: BytesCursorMode>(_ count: Int, to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
+    guard count > 8 else { return try _writeFewZeros(count, to: &writer) }
+    guard writer.remainingByteCount >= count else { throw .insufficientCapacity }
+    if writer.isByteAligned { return try writer.write(repeating: 0, count: count) }
+    // Off a byte boundary (a bit cursor): 8 bytes at a time, then the rest; the room was checked, so nothing
+    // throws partway.
+    var left = count
+    while left >= 8 {
+        try writer.write(0, as: Byte8.self, .littleEndian)
+        left &-= 8
+    }
+    try _writeFewZeros(left, to: &writer)
+}
+
+/// Writes `count` zero bytes, 0 through 8, in one store: ``_writeZeros(_:to:)``'s short case.
+@export(implementation) @inline(always)
+func _writeFewZeros<Mode: BytesCursorMode>(_ count: Int, to writer: inout GenericBytesWriter<Mode>) throws(BytesError) {
+    switch count {
+    case 0: break
+    case 1: try writer.write(Byte(0))
+    case 2: try writer.write(0, as: Byte2.self, .littleEndian)
+    case 3: try writer.write(0, as: Byte3.self, .littleEndian)
+    case 4: try writer.write(0, as: Byte4.self, .littleEndian)
+    case 5: try writer.write(0, as: Byte5.self, .littleEndian)
+    case 6: try writer.write(0, as: Byte6.self, .littleEndian)
+    case 7: try writer.write(0, as: Byte7.self, .littleEndian)
+    case 8: try writer.write(0, as: Byte8.self, .littleEndian)
+    default: preconditionFailure("a negative size, or more than 8 bytes in one store")
     }
 }
 

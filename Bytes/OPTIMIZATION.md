@@ -1384,8 +1384,8 @@ one to write it, and nothing ties the two together: a field added to one and not
 see. Declaring both in the type makes `reader.read(Version.self)` and `writer.write(version)` generic over the record, and
 the macros of [section 14](#14-macros-bitfields-and-binaryrecord) generate the pair.
 
-`Padding<Byte4>` (skipped on read, zeros on write) and `Reserved<Byte2>` (must be zero or the read throws) are field types
-for records. `ByteOrderedParsable` and `ByteOrderedWritable` are the same protocols generic over a *byte-ordered* mode, for formats
+`Padding<4>` (skipped on read, zeros on write) and `Reserved<2>` (must be zero or the read throws) are field types
+for records (a byte count since 2026-12-16; byte groups before). `ByteOrderedParsable` and `ByteOrderedWritable` are the same protocols generic over a *byte-ordered* mode, for formats
 that name their byte order in their first bytes (ELF, PCAPNG): one declaration, compiled once per order, and a cursor with
 no declared order is a compile error rather than a guess. <!-- src: Bytes/Sources/Bytes/BinaryRecords.swift --> The macros of [section 14](#14-macros-bitfields-and-binaryrecord) generate all of this.
 

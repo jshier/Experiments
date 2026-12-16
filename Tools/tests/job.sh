@@ -3,7 +3,8 @@
 # orphaned 125) are printed apart from a command's 3, 4, 124; TERM and INT reach the command at once and its status is
 # recorded; a runner killed outright leaves an "orphaned" command that `status` reports; a restart while a reader looks
 # never reads as died or as a status with no number; refusing starts don't queue on the lock; closed or departed
-# standard descriptors change no status; bad options exit 2.
+# standard descriptors change no status; `stop` ends a command and a child in a group of its own, and an orphan; bad
+# options exit 2.
 source "$(dirname "$0")/../lib/common.sh" || exit 2
 set +e +o pipefail
 job="$(cd "$(dirname "$0")/.." && pwd)/job"
@@ -481,6 +482,31 @@ for n in 10 15; do
 done
 out="$( (ulimit -Sn 16; limited "$job" run sixteen -- /bin/sh -c 'echo ran; exit 3') 2>&1; echo "rc $?")"
 check "a soft limit of 16: the job runs" "$(echo "$out" | tail -1)/$(cat "$EXPERIMENTS_JOBS_DIR/sixteen.log")" "rc 3/ran"
+
+# stop: COMMAND, and a child in a process group of its own (as SwiftPM's compilers and plugins are), which a signal to
+# COMMAND's group misses; the runner records the TERM.
+"$job" start stopme -- perl -e 'my $c = fork; if ($c == 0) { setpgrp(0, 0); exec "sleep", "300" }
+    open(my $f, ">", "$ARGV[0].tmp"); print $f "$c\n"; close $f; rename("$ARGV[0].tmp", $ARGV[0]); sleep 300' \
+    "$work/stop-child" 2> /dev/null
+for ((tries = 0; tries < 50; tries++)); do [[ -s "$work/stop-child" ]] && break; sleep 0.1; done
+child="$(cat "$work/stop-child")"
+start=$SECONDS
+out="$(limited "$job" stop stopme 2> /dev/null)"
+check "stop: exit 0, the TERM recorded" "$?/$out" "0/exit 143"
+check "stop acted within seconds" "$((SECONDS - start < 5))" 1
+check "stop: a child in a group of its own is gone" "$(ps -o pid= -p "$child" > /dev/null && echo alive || echo gone)" gone
+out="$("$job" stop stopme 2> /dev/null)"
+check "stop on an ended job: exit 0, its status" "$?/$out" "0/exit 143"
+# An orphan (runner killed outright): its command is stopped, and the job reads as died.
+"$job" start stoporphan -- sleep 300 2> /dev/null
+kill -KILL "$(head -1 "$EXPERIMENTS_JOBS_DIR/stoporphan.pid")"
+sleep 0.2
+out="$(limited "$job" stop stoporphan 2> /dev/null)"
+check "stop on an orphan: exit 0, died" "$?/$out" "0/died"
+"$job" stop none-such 2> /dev/null
+check "stop on no job" "$?" 2
+"$job" stop stopme --timeout 2> /dev/null
+check "stop --timeout without a value" "$?" 2
 
 "$job" wait three --timeout 2> /dev/null
 check "--timeout without a value" "$?" 2

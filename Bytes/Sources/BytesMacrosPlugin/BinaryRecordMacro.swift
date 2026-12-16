@@ -13,7 +13,7 @@ public import SwiftSyntaxMacros
 ///     var flags: GeneralPurposeFlags          // a @BitFields type, or any FixedSizeBinary & BinaryParsable
 ///     @Field(Byte2.self) var method: CompressionMethod
 ///     @Field(Byte.self) var count: UInt8      // one byte
-///     var unused: Padding<Byte2>              // skipped; Reserved<Byte2> must be zero
+///     var unused: Padding<2>                  // skipped; Reserved<2> must be zero
 ///     …
 /// }
 /// ```

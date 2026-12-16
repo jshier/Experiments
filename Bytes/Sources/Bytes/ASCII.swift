@@ -128,10 +128,15 @@ extension Bits: ExpressibleByUnicodeScalarLiteral where width == 8 {
     /// A byte written as its ASCII character: `let separator: Byte = "/"`, `writer.write("/")`, `case "5":`.
     /// The same as ``init(ascii:)-(Unicode.Scalar)``, and as cheap: it folds to the constant.
     ///
+    /// A one-character literal passed where a `Byte` overload exists (`write`, `expect`, `hasPrefix`) is this
+    /// byte, so a non-ASCII one traps rather than becoming its UTF-8 bytes. `hasPrefix` compares UTF-8 text given
+    /// `as StaticString` (`hasPrefix("\u{FEFF}" as StaticString)`); `write` and `expect` take ASCII only.
+    ///
     /// - Parameter character: An ASCII character.
     /// - Precondition: `character` is ASCII.
     @export(implementation) @inline(__always)
     public init(unicodeScalarLiteral character: Unicode.Scalar) {
+        precondition(character.isASCII, "Not an ASCII character (a one-character literal here is a Byte)")
         self.init(ascii: character)
     }
 }
@@ -145,7 +150,8 @@ public extension GenericBytesWriter {
     /// - Throws: ``BytesError/insufficientCapacity`` if fewer whole bytes remain than `text` has. Nothing is
     ///   written.
     /// - Precondition: every byte of `text` is below 0x80.
-    @export(implementation) @inline(__always) @_disfavoredOverload
+    // `@inline(always)`: `__always` was declined in Base64's encoder, leaving a call there (and the literal unfolded).
+    @export(implementation) @inline(always) @_disfavoredOverload
     mutating func write(_ text: StaticString) throws(BytesError) {
         guard text.hasPointerRepresentation else { return try write(Byte(ascii: text.unicodeScalar)) }
         let count = text.utf8CodeUnitCount

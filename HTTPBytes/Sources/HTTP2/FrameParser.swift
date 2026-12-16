@@ -261,8 +261,9 @@ public struct HTTP2FrameParser: Sendable {
         let padding = try Int(field(&payload) as UInt8)
         // Padding that fills or passes the payload (the pad length byte included) is a connection error (§6.1, §6.2).
         guard padding <= payload.remainingByteCount else { throw .connection(.protocolError) }
-        do throws(BytesError) { return try payload.read(byteCount: payload.remainingByteCount &- padding) } catch {
-            throw .connection(.protocolError) // Not reached: `padding` bytes remain after it.
+        // The error isn't reached: `padding` bytes remain after the read.
+        return try rethrowing(as: { _ in HTTP2Error.connection(.protocolError) }, on: &payload) { payload throws(BytesError) in
+            try payload.read(byteCount: payload.remainingByteCount &- padding)
         }
     }
 

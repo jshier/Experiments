@@ -112,11 +112,8 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
     @inline(__always)
     @_lifetime(copy self)
     mutating func fieldBytes(_ count: Int) throws(RarError) -> RawSpan {
-        // Not `rethrowing`: it returns only escapable values.
-        do throws(BytesError) {
-            return try read(byteCount: count)
-        } catch {
-            throw HeaderParser.fieldError(error)
+        try rethrowing(as: HeaderParser.fieldError, on: &self) { reader throws(BytesError) in
+            try reader.read(byteCount: count)
         }
     }
 
@@ -512,12 +509,10 @@ enum HeaderParser {
             // The header's fields start here: positions in the volume are `base` plus the section's offset.
             let base = reader.byteOffset
             let headerSize = base - position + size
-            var header: LittleEndianBytesReader
-            // Not `rethrowing`: it returns only escapable values.
-            do throws(BytesError) {
-                header = try reader.readSection(byteCount: size)
-            } catch {
-                throw blamesPassword ? .passwordIncorrect("headers") : .truncated("the header at offset \(position)")
+            var header = try rethrowing(as: { _ in
+                blamesPassword ? RarError.passwordIncorrect("headers") : .truncated("the header at offset \(position)")
+            }, on: &reader) { reader throws(BytesError) in
+                try reader.readSection(byteCount: size)
             }
             let headerEnd = base + size
             // The CRC precedes what it covers (the size and the header), so it's checked here rather than read past.

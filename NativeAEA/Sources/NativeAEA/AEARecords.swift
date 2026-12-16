@@ -21,9 +21,7 @@ struct RootHeaderRecord {
     @Field(Byte4.self) var segmentsPerCluster: UInt32
     @Field(Byte.self) var compression: UInt8
     @Field(Byte.self) var checksum: UInt8
-    var reserved: Padding<Byte16>
-    var reserved2: Padding<Byte4>
-    var reserved3: Padding<Byte2>
+    var reserved: Padding<22>
 }
 
 /// A segment's sizes in its cluster header (its checksum follows, of the root header's checksum size).

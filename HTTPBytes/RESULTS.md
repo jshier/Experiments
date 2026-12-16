@@ -930,3 +930,25 @@ line: 85–201 → 117 instructions at 1–6 digits, 327 → 205 at 15, 197 → 
 - **Content-Length** (`HTTPToken.decimal`) gets `Int(asciiDigits:)`'s inline word path: Bytes' 1–5-digit row is two
   thirds of a loop's time. The head rows don't parse Content-Length; field-value rows unchanged.
 - Every other row within ±1.5% in instructions (183 compared).
+
+## 2026-12-16: Bytes API review parts A and B (baselines `partab-b-old` → `partab-new` → `byteat-unchecked`, M3 Ultra, Swift 6.4.4, machine in use)
+
+Instructions; the field-value rows (`Writeups/Bytes-API-Review-2026-12-15.md`, "Measurements"):
+
+| Row | after A | after B | `byte(at:)` unchecked | Change |
+|---|---|---|---|---|
+| Accept, weight of text/html | 5,394 K | 5,771 K | 4,755 K | −11.8% |
+| Accept-Language, weight of en-US | 302 K | 329 K | 269 K | −10.9% |
+| Host | 1,161 K | 1,023 K | 1,023 K | −11.9% |
+| Content-Type | 1,370 K | 1,260 K | 1,260 K | −8.0% |
+| ETag | 88 K | 83 K | 83 K | −5.7% |
+| Cookie, every cookie | 1,156 K | 1,117 K | 1,103 K | −4.6% |
+| Accept-Encoding, negotiated | 3,391 K | 3,299 K | 3,299 K | −2.7% |
+| Cache-Control | 2,045 K | 2,002 K | 2,002 K | −2.1% |
+| Date, Last-Modified | 781 K | 800 K | 800 K | +2.4% |
+
+- B moved `FieldGrammar.byte` (an unchecked load) to Bytes' `byte(at:)` (precondition, then a checked load), which
+  cost the weight parsers 7–9%: the checked load's own test didn't fold. `byte(at:)` now loads unchecked after its
+  precondition; `Tools/codegen-gates HTTPBytes` passes.
+- Date's +2.4% is B's native date code (Foundation-free `HTTPDate`); left.
+- HPACK, QPACK, HTTP/1 heads, structured fields: unchanged.

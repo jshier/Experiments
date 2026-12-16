@@ -25,22 +25,18 @@ enum StuffIt5 {
     /// The archive header, after the signature (``hasMagic(_:)`` checked it).
     @BinaryRecord(.bigEndian)
     struct ArchiveHeader {
-        var text: Padding<Byte16>
-        var text16: Padding<Byte16>
-        var text32: Padding<Byte16>
-        var text48: Padding<Byte16>
-        var text64: Padding<Byte16>
-        var unknown80: Padding<Byte2>
+        var text: Padding<80>
+        var unknown80: Padding<2>
         /// 5 (others are refused).
         @Field(Byte.self) var version: UInt8
         /// 0x80: encrypted (``passwordHash(_:base:)``); 0x10 and 0x20: optional parts after the header.
         @Field(Byte.self) var flags: UInt8
-        var totalSize: Padding<Byte4>
-        var unknown88: Padding<Byte4>
+        var totalSize: Padding<4>
+        var unknown88: Padding<4>
         @Field(Byte2.self) var rootCount: Int
         /// From the archive's start.
         @Field(Byte4.self) var firstEntry: Int
-        var crc: Padding<Byte2>
+        var crc: Padding<2>
     }
 
     /// An entry header's fixed part, and the two bytes after it that differ between files and folders.
@@ -55,16 +51,16 @@ enum StuffIt5 {
         @Field(Byte.self) var flags: UInt8
         @Field(Byte4.self) var created: UInt32
         @Field(Byte4.self) var modified: UInt32
-        var previous: Padding<Byte4>
-        var next: Padding<Byte4>
+        var previous: Padding<4>
+        var next: Padding<4>
         /// The folder's header, from the archive's start.
         @Field(Byte4.self) var folder: Int
         @Field(Byte2.self) var nameLength: Int
-        var headerCRC: Padding<Byte2>
+        var headerCRC: Padding<2>
         @Field(Byte4.self) var dataSize: UInt32
         @Field(Byte4.self) var dataPacked: UInt32
         @Field(Byte2.self) var dataCRC: UInt16
-        var unknown44: Padding<Byte2>
+        var unknown44: Padding<2>
         /// A file's; a folder's two bytes here are its count of entries (``folderCount``).
         @Field(Byte.self) var dataMethod: UInt8
         @Field(Byte.self) var keyCount: Int
@@ -76,7 +72,7 @@ enum StuffIt5 {
     @BinaryRecord(.bigEndian)
     struct CommentHeader {
         @Field(Byte2.self) var size: Int
-        var unknown: Padding<Byte2>
+        var unknown: Padding<2>
     }
 
     /// The second block's fixed part (entry version 1 has 4 bytes more).
@@ -84,12 +80,11 @@ enum StuffIt5 {
     struct SecondBlock {
         /// Bit 0: a resource fork's description follows.
         @Field(Byte2.self) var forkFlags: UInt16
-        var unknown2: Padding<Byte2>
+        var unknown2: Padding<2>
         @Field(Byte4.self) var type: UInt32
         @Field(Byte4.self) var creator: UInt32
         @Field(Byte2.self) var finderFlags: UInt16
-        var unknown14: Padding<Byte16>
-        var unknown30: Padding<Byte2>
+        var unknown14: Padding<18>
     }
 
     /// The resource fork's description, before its key.
@@ -98,7 +93,7 @@ enum StuffIt5 {
         @Field(Byte4.self) var size: UInt32
         @Field(Byte4.self) var packed: UInt32
         @Field(Byte2.self) var crc: UInt16
-        var unknown10: Padding<Byte2>
+        var unknown10: Padding<2>
         @Field(Byte.self) var method: UInt8
         @Field(Byte.self) var keyCount: Int
     }
@@ -114,17 +109,11 @@ enum StuffIt5 {
     /// year's four bytes vary), as XADMaster tests it; as far as `bytes` go, from the first 16 (a file cut inside its
     /// signature is a StuffIt 5 archive cut short, not something else).
     static func hasMagic(_ bytes: RawSpan) -> Bool {
-        let signature: StaticString = "StuffIt (c)1997-YYYY Aladdin Systems, Inc., http://www.aladdinsys.com/StuffIt/\r\n"
-        let count = min(bytes.byteCount, signature.utf8CodeUnitCount)
-        guard count >= 16 else { return false }
-        var reader = AlignedBytesReader(bytes.extracting(first: count))
-        for index in 0..<count {
-            guard let byte = try? reader.read(Byte.self) else { return false }
-            guard !(16..<20).contains(index) else { continue }
-            // Unsafe: a byte of the literal. Safe: `index` is below its length.
-            guard unsafe signature.utf8Start[index] == byte.rawValue else { return false }
-        }
-        return true
+        // The line's 80 bytes: the copyright, the year (any), then Aladdin's name and address, as far as `bytes` go.
+        let line = bytes.extracting(first: min(bytes.byteCount, 80))
+        return line.hasPrefix("StuffIt (c)1997-")
+            && line.extracting(droppingFirst: min(line.byteCount, 20))
+            .isPrefix(of: " Aladdin Systems, Inc., http://www.aladdinsys.com/StuffIt/\r\n")
     }
 
     /// Reads every entry, as XADMaster reads them: the archive header's count of top-level entries, each folder adding

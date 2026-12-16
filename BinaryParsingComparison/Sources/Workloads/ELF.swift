@@ -26,7 +26,7 @@ struct ELFIdentification {
     @Field(Byte.self) var version: UInt8
     @Field(Byte.self) var osABI: ExampleELF.Header.OSABI
     @Field(Byte.self) var abiVersion: UInt8
-    var padding: Padding<Byte7> // Not checked, as in the example.
+    var padding: Padding<7> // Not checked, as in the example.
 }
 
 /// The file header after the identification, up to the entry point: the same in both classes.

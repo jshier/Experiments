@@ -135,7 +135,7 @@ public macro Field(bitsFromMostSignificant: ClosedRange<Int>) =
 ///   `BytesError.invalidValue` if it doesn't fit); `Int8` through `Int64` read it as two's complement.
 /// - Enums with integer raw values, through their raw values.
 /// - Without `@Field`: a nested record, a `@BitFields` type, or anything `BinaryParsable`, `BinaryWritable`, and
-///   `FixedSizeBinary`. `Padding<Byte7>` skips bytes and `Reserved<Byte2>` requires them to be zero; both
+///   `FixedSizeBinary`. `Padding<7>` skips bytes and `Reserved<2>` requires them to be zero; both
 ///   store nothing, and default in the initializer.
 ///
 /// - `Float` and `Double`: `@Field(Byte4.self)` and `@Field(Byte8.self)`, by bit pattern.

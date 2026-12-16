@@ -808,11 +808,10 @@ struct X509Layout: ~Escapable {
     static func smallInteger(_ contents: RawSpan) throws(BytesError) -> Int {
         try checkInteger(contents)
         guard contents.byteCount <= 7 else { throw .invalidValue }
-        var value = Int(Int8(bitPattern: contents.byte(at: 0)))
-        for offset in 1..<contents.byteCount {
-            value = value &<< 8 | Int(contents.byte(at: offset))
-        }
-        return value
+        // Two's complement: the top byte's sign extended from bit `8 × count − 1`.
+        let shift = UInt64(64 &- 8 &* contents.byteCount)
+        let raw = contents.integer(at: 0, byteCount: contents.byteCount, .bigEndian)
+        return Int(Int64(bitPattern: raw &<< shift) &>> Int64(shift))
     }
 
     /// A `BOOLEAN`'s contents: one byte, `00` or `FF`.

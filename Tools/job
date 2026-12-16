@@ -5,6 +5,7 @@
 # usage: Tools/job start NAME -- COMMAND ARGS...   start COMMAND detached; returns once it runs (output to NAME.log)
 #        Tools/job run NAME -- COMMAND ARGS...     run COMMAND here and exit with its status (output to NAME.log)
 #        Tools/job wait NAME [--timeout SECONDS]   until NAME ends (default 540 s, under the Bash tool's 10 minutes)
+#        Tools/job stop NAME [--timeout SECONDS]   stop COMMAND and everything it started (default 10 s for the runner)
 #        Tools/job status NAME                     at once: running, exit N, orphaned PID, died, or none
 #        Tools/job log NAME                        prints the log's path
 #
@@ -56,6 +57,12 @@
 #   125   died, or orphaned: no status will come
 #   2     bad usage, or no job of that name
 # A COMMAND that exits 124 or 125 itself is told apart by the printed line.
+#
+# `stop` sends TERM to COMMAND, its process group, and every process it started, whatever their groups (common.sh's
+# stop_tree, by PID and start time, so reused PIDs are left alone), and KILL to what's left after 2 s; then it waits up
+# to --timeout for the runner to record the status (143, or 137), and stops the runner too if it doesn't. An orphaned
+# command is stopped the same way. It prints the job's state afterwards and exits 0 when the job has ended (or had
+# already), 1 when something still runs, 2 for bad usage or no such job.
 #
 # The preferred way to wait is no waiting: start `Tools/job run …` with the Bash tool's background mode, and the harness
 # notifies when it exits. Use `start` then `wait` when a step can't continue without the result (not `run … &` then
@@ -482,6 +489,55 @@ case "$action" in
                 5) exit 129 ;;
             esac
         done
+        ;;
+    stop)
+        timeout=10
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --timeout) need_value "$@"; need_number "$1" "$2"; timeout="$2"; shift ;;
+                *) die "unknown option $1" ;;
+            esac
+            shift
+        done
+        current="$(state)"
+        case "$current" in
+            none) die "no job named $name in $dir" ;;
+            "exit "* | died)
+                put "$current"
+                say "job $name: not running ($current)"
+                exit 0 ;;
+        esac
+        # Running or orphaned. A `start` still setting up names no COMMAND yet: it does within milliseconds.
+        runner_pid='' runner_start='' command_pid='' command_start=''
+        for ((tries = 0; tries < 50; tries++)); do
+            { read -r runner_pid; read -r runner_start; read -r command_pid; read -r command_start; } 2>/dev/null \
+                < "$pid_file" || true
+            [[ -z "$command_pid" && "$(state)" == running ]] || break
+            sleep 0.1
+        done
+        if [[ -n "$command_pid" ]] && alive "$command_pid" "$command_start"; then
+            # COMMAND, its group, and every process it started, in whatever group (SwiftPM's compilers and plugins
+            # have groups of their own): TERM, then KILL whatever is left after 2 s. The runner sees COMMAND end and
+            # records its status (143, or 137).
+            stop_tree "$command_pid" "$command_start"
+        elif alive "$runner_pid" "$runner_start"; then
+            kill -TERM "$runner_pid" 2>/dev/null || true # No COMMAND yet: the runner ends with 143.
+        fi
+        if alive "$runner_pid" "$runner_start"; then
+            "$TOOLS_DIR/job" wait "$name" --timeout "$timeout" > /dev/null 2>&1
+            if alive "$runner_pid" "$runner_start"; then
+                say "job $name: its runner (PID $runner_pid) didn't end within $timeout s of its command: stopping it"
+                stop_tree "$runner_pid" "$runner_start"
+            fi
+        fi
+        current="$(state)"
+        put "$current"
+        case "$current" in
+            running | orphaned*)
+                say "job $name: still $current after stop; log: $log_file"
+                exit 1 ;;
+        esac
+        say "job $name: stopped ($current); log: $log_file"
         ;;
     status) state ;;
     log) put "$log_file" ;;

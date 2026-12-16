@@ -18,3 +18,6 @@ BytesCrypto	SHA512Core\.compressWithInstructions\(	sha512h,sha512h2,sha512su0,sh
 BytesCrypto	BLAKE2sp\.compressStripes\(	vector128,add,eor,usra	bl	BLAKE2sp: eight stripes in vector lanes
 BytesCrypto	ChaCha20\.xor\(	vector128,add,eor,usra	bl	ChaCha20: blocks in vector lanes
 BytesCrypto	ChaCha20\.seal\(	vector128,add,eor,usra	bl	ChaCha20-Poly1305 sealing: ChaCha20 in vector lanes
+Bytes	RawSpan\.firstByteOffset\(of:from:\)	vector128	bl,blr	Substring search: first and last bytes filtered 16 at a time, candidates checked by byte(at:) inline
+Bytes	static _ASCIIDigits\.checkedValue\(of:\)	ldrb	bl,blr	Decimal fields: digits loaded by byte(at:) inline, no calls
+Bytes	static _ASCIIDigits\.octalField\(	ldrb	bl,blr	Octal fields (tar, ar): byte(at:) inline, no calls

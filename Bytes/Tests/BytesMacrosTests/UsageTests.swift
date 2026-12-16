@@ -50,8 +50,17 @@ struct ImageHeader: Equatable {
     @Field(Byte.self) var colorType: ColorType
     @Field(Byte.self, expecting: 1) var version: Int
     @Field(Byte.self) var offset: Int16
-    var unused: Padding<Byte2>
-    var reserved: Reserved<Byte3>
+    var unused: Padding<2>
+    var reserved: Reserved<3>
+}
+
+/// Gaps longer than any byte group: a resource-fork-like header.
+@BinaryRecord(.bigEndian)
+struct GappedHeader: Equatable {
+    @Field(Byte2.self) var first: Int
+    var unused: Padding<20>
+    var reserved: Reserved<12>
+    @Field(Byte.self) var last: Int
 }
 
 /// Flags in the cursor's byte order.
@@ -327,6 +336,32 @@ struct OrderedEverything: Equatable {
         let tooBig = ImageHeader(width: 1, height: 1, bitDepth: 8, colorType: .indexed, offset: 200)
         #expect(throws: BytesError.invalidValue) {
             _ = try [UInt8](byteCapacity: ImageHeader.byteCount) { (writer) throws(BytesError) in try writer.write(tooBig) }
+        }
+    }
+
+    @Test func gapsLongerThanAByteGroup() throws {
+        let header = GappedHeader(first: 0x1234, last: 0x56)
+        #expect(GappedHeader.byteCount == 35)
+        // Over nonzero bytes: the padding and reserved bytes are written, not skipped.
+        var bytes = [UInt8](repeating: 0xEE, count: GappedHeader.byteCount)
+        var output = bytes.mutableSpan
+        var writer = AlignedBytesWriter(&output)
+        try writer.write(header)
+        _ = consume writer
+        _ = consume output
+        #expect(bytes == [0x12, 0x34] + [UInt8](repeating: 0, count: 32) + [0x56])
+        var reader = AlignedBytesReader(bytes.span)
+        #expect(try reader.read(GappedHeader.self) == header)
+        for offset in 2..<34 {
+            var changed = bytes
+            changed[offset] = 0x80
+            var changedReader = AlignedBytesReader(changed.span)
+            if offset < 22 {
+                #expect(try changedReader.read(GappedHeader.self) == header, "padding byte \(offset)")
+            } else {
+                #expect(throws: BytesError.invalidValue, "reserved byte \(offset)") { _ = try changedReader.read(GappedHeader.self) }
+                #expect(changedReader.byteOffset == 0)
+            }
         }
     }
 

@@ -1,0 +1,8 @@
+# Machine-code gates for the field grammar's scanning loops (Tools/codegen-gates HTTPBytes): target, Tools/loops
+# pattern, required ops (mnemonics, or a verdict such as vector128), forbidden ops, reason. A row with only a forbid
+# checks every loop. These loops read a byte at a time through RawSpan.byte(at:): the gates fail if its check stops
+# inlining (a call per byte) before a benchmark shows it.
+HTTPBytes	static FieldGrammar\.trimmed\(	ldrb	bl,blr	Field values trimmed of spaces and tabs: byte(at:) inline
+HTTPBytes	HTTPParameters\.next\(	ldrb	bl,blr	Parameters (`;a=b`): whitespace and separators by byte(at:) inline
+HTTPBytes	specialized static HTTPQuotedString\.equal\(	ldrb	bl,blr	Quoted strings compared, escapes resolved: byte(at:) inline
+HTTPBytes	specialized static HTTPToken\.equalsIgnoringCase\(	ldrb	bl,blr	Tokens compared ignoring case: byte(at:) inline

@@ -396,21 +396,21 @@ enum ResourceFork {
     struct Header {
         @Field(Byte4.self) var dataStart: Int
         @Field(Byte4.self) var mapStart: Int
-        var dataLength: Padding<Byte4>
-        var mapLength: Padding<Byte4>
+        var dataLength: Padding<4>
+        var mapLength: Padding<4>
     }
 
     /// The map's header, through the type list's count.
     @BinaryRecord(.bigEndian)
     struct MapHeader {
-        var copy: Padding<Byte16>
-        var handle: Padding<Byte4>
-        var fileReference: Padding<Byte2>
-        var attributes: Padding<Byte2>
+        var copy: Padding<16>
+        var handle: Padding<4>
+        var fileReference: Padding<2>
+        var attributes: Padding<2>
         /// From the map's start.
         @Field(Byte2.self) var typeListOffset: Int
-        var nameListOffset: Padding<Byte2>
-        var typeCount: Padding<Byte2>
+        var nameListOffset: Padding<2>
+        var typeCount: Padding<2>
     }
 
     /// A type list entry.
@@ -426,11 +426,11 @@ enum ResourceFork {
     @BinaryRecord(.bigEndian)
     struct Reference {
         @Field(Byte2.self) var id: Int16
-        var nameOffset: Padding<Byte2>
+        var nameOffset: Padding<2>
         @Field(Byte.self) var attributes: UInt8
         /// From the resource data's start.
         @Field(Byte3.self) var dataOffset: Int
-        var handle: Padding<Byte4>
+        var handle: Padding<4>
     }
 }
 

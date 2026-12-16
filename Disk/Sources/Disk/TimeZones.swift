@@ -27,14 +27,16 @@ public extension TimeZoneRules {
     /// `/etc/localtime`, else UTC. A variable that names no zone (a POSIX rule, a path) is ignored, as Foundation
     /// ignores it.
     ///
-    /// Read once and kept for the process, as Foundation keeps its own (a change of the system's zone while running
-    /// isn't seen), and again only when `TZFILE` or `TZ` change: asking again costs two environment lookups, no
-    /// system calls or allocations.
+    /// Kept for the process and read again when `TZFILE` or `TZ` change, when the system's zone changes (on Darwin: the
+    /// notification Foundation's cache listens for, so a long-running app follows the user's setting as
+    /// `TimeZone.current` does), or after ``resetCurrent()``. Asking again costs two environment lookups and a
+    /// notification check (shared memory): no system calls or allocations.
     static var current: TimeZoneRules {
         // Unsafe (both): `getenv`'s strings. Safe: read only in this call, which assumes no thread changes the
         // environment meanwhile (`setenv` while another thread reads it is undefined for every C reader of it).
         let zoneFile = unsafe getenv("TZFILE")
         let zone = unsafe getenv("TZ")
+        if SystemZoneChanges.check() { resetCurrent() }
         if let cached = currentZone.withLock({ cache -> TimeZoneRules? in
             // Unsafe (both): the strings above, compared at once.
             guard let cache, unsafe TimeZoneNames.matches(cache.zoneFile, zoneFile), unsafe TimeZoneNames.matches(cache.zone, zone)
@@ -50,10 +52,52 @@ public extension TimeZoneRules {
         currentZone.withLock { $0 = (zoneFileBytes, zoneBytes, chosen) }
         return chosen
     }
+
+    /// Forgets the system's zone: the next ``current`` reads it again, as Foundation's
+    /// `NSTimeZone.resetSystemTimeZone()` makes `TimeZone.current` do. Darwin's changes are followed without it; on
+    /// other systems a long-running process calls it when it learns the zone changed.
+    static func resetCurrent() {
+        currentZone.withLock { $0 = nil }
+    }
 }
 
 /// `TimeZoneRules.current`'s answer, and the `TZFILE` and `TZ` it was made for.
 private let currentZone = Mutex<(zoneFile: [UInt8]?, zone: [UInt8]?, rules: TimeZoneRules)?>(nil)
+
+/// Whether the system's time zone changed since the last check: Darwin's `com.apple.system.timezone` notification
+/// (`notify_keys.h`'s `kNotifyTimeZoneChange`), which CoreFoundation's zone cache also follows. A registration made
+/// once, then checks that read shared memory (no system call: counted with `Tools/syscalls` over a million checks).
+private enum SystemZoneChanges {
+    #if canImport(Darwin)
+    /// The registration's token, or `nil` when registering failed (then nothing is ever reported).
+    static let token: Int32? = {
+        var token: Int32 = 0
+        // Unsafe: the name as a C string and a pointer to a local for the call. Safe: both live through it, and
+        // `notify_register_check` keeps neither.
+        return unsafe notifyRegisterCheck("com.apple.system.timezone", &token) == 0 ? token : nil
+    }()
+
+    /// `true` once after each change (and on the first check: the registration counts as one).
+    static func check() -> Bool {
+        guard let token else { return false }
+        var changed: Int32 = 0
+        // Unsafe: a pointer to a local for the call. Safe: `notify_check` writes one `Int32` there and keeps nothing.
+        return unsafe notifyCheck(token, &changed) == 0 && changed != 0
+    }
+    #else
+    static func check() -> Bool { false }
+    #endif
+}
+
+#if canImport(Darwin)
+/// `notify_register_check(3)`: a token whose checks report the named notification. Not in Swift's Darwin module.
+@_extern(c, "notify_register_check")
+private func notifyRegisterCheck(_ name: UnsafePointer<CChar>, _ token: UnsafeMutablePointer<Int32>) -> UInt32
+
+/// `notify_check(3)`: whether the token's notification was posted since its last check.
+@_extern(c, "notify_check")
+private func notifyCheck(_ token: Int32, _ check: UnsafeMutablePointer<Int32>) -> UInt32
+#endif
 
 /// Foundation's rules for naming a zone.
 package enum TimeZoneNames {

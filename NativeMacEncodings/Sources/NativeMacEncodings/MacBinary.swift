@@ -49,7 +49,7 @@ enum MacBinary {
         @Field(Byte.self) var script: UInt8
         @Field(Byte.self) var extendedFlags: UInt8
         /// Unused (zero in version I).
-        var unused: Padding<Byte8>
+        var unused: Padding<8>
         @Field(Byte4.self) var totalLength: UInt32
         @Field(Byte2.self) var secondaryHeaderLength: Int
         @Field(Byte.self) var version: UInt8

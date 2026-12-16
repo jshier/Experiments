@@ -26,12 +26,12 @@ enum Classic {
     /// The archive header. Its signature isn't checked here: ``hasMagic(_:)`` chose the format.
     @BinaryRecord(.bigEndian)
     struct ArchiveHeader {
-        var signature: Padding<Byte4>
-        var count: Padding<Byte2>
+        var signature: Padding<4>
+        var count: Padding<2>
         /// The archive's size, from its start.
         @Field(Byte4.self) var totalSize: UInt32
-        var rLau: Padding<Byte4>
-        var rest: Padding<Byte8>
+        var rLau: Padding<4>
+        var rest: Padding<8>
     }
 
     /// An entry header: a folder's start or end, or a file's, its forks after it.
@@ -41,10 +41,8 @@ enum Classic {
         @Field(Byte.self) var dataMethod: UInt8
         @Field(Byte.self) var nameLength: Int
         /// Read from the mapping where it's shown (``Record/nameStart``).
-        var name: Padding<Byte16>
-        var nameRest: Padding<Byte15>
-        var unused34: Padding<Byte16>
-        var unused50: Padding<Byte16>
+        var name: Padding<31>
+        var unused34: Padding<32>
         @Field(Byte4.self) var type: UInt32
         @Field(Byte4.self) var creator: UInt32
         @Field(Byte2.self) var finderFlags: UInt16
@@ -59,7 +57,7 @@ enum Classic {
         /// An encrypted fork's padding: how much of its last block isn't data.
         @Field(Byte.self) var resourcePadding: UInt8
         @Field(Byte.self) var dataPadding: UInt8
-        var unused106: Padding<Byte4>
+        var unused106: Padding<4>
         /// CRC-16/ARC of the bytes before it.
         @Field(Byte2.self) var headerCRC: UInt16
     }

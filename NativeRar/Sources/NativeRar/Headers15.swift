@@ -470,8 +470,7 @@ enum HeaderParser15 {
             }
             guard let seconds else { continue }
             // 100 ns units: up to 1.68 s.
-            let nanoseconds = Int64(remainder) * 100
-            let stamp = Timestamp(seconds: seconds + nanoseconds / 1_000_000_000, nanoseconds: UInt32(nanoseconds % 1_000_000_000))
+            let stamp = Timestamp(seconds: seconds, plusNanoseconds: Int64(remainder) * 100)
             switch time {
             case 0: times.modification = stamp
             case 1: times.creation = stamp

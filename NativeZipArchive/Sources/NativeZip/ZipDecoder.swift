@@ -405,9 +405,4 @@ extension ZipDecoder {
     static func crc32(_ crc: UInt, _ bytes: RawSpan) -> UInt {
         UInt(CRC32.checksum(bytes, continuing: UInt32(truncatingIfNeeded: crc)))
     }
-
-    /// The CRC-32 of two pieces joined, from each piece's CRC-32 and the second's length.
-    static func combineCRC32(_ first: UInt32, _ second: UInt32, secondLength: Int) -> UInt32 {
-        CRC32.combine(first, second, secondLength: secondLength)
-    }
 }

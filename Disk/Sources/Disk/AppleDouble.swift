@@ -37,7 +37,7 @@ public struct AppleSingleHeader: Sendable, Hashable {
     /// Its version: another throws `BytesError.invalidValue`.
     @Field(Byte4.self) public var version: Version
     /// Version 1's home file system's name; version 2's zeros. Ignored, as Apple's tools ignore it.
-    public var filler: Padding<Byte16>
+    public var filler: Padding<16>
     /// The entries in the table after the header.
     @Field(Byte2.self) public var entryCount: Int
 }
@@ -85,7 +85,7 @@ struct AppleDoubleAttributeHeader {
     @Field(Byte4.self) var totalSize: UInt32
     @Field(Byte4.self) var dataStart: UInt32
     @Field(Byte4.self) var dataLength: UInt32
-    var reserved: Padding<Byte12>
+    var reserved: Padding<12>
     @Field(Byte2.self) var flags: UInt16
     @Field(Byte2.self) var count: Int
 }

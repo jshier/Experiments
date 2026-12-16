@@ -135,8 +135,9 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     let slotCapacity: Int
     /// A decoder's read buffer's bytes.
     let readCapacity: Int
-    /// Every slot, `slotCapacity` bytes each, in one storage (one storage per slot was 2 mallocs each: 25 a stream).
-    let slotStorage: RawStorage
+    /// Every slot, `slotCapacity` bytes each, in one storage (one storage per slot was 2 mallocs each: 25 a stream),
+    /// handed to decoders as they take units.
+    let slots: AsyncBufferPool
     /// Every decoder's read buffer, `readCapacity` bytes each (decoder `d`'s from `d * readCapacity`), in one storage:
     /// one per decoder was 2 mallocs each. `nil` when the stage maps its input (nothing is read). Its pages are touched
     /// only by decoders that read.
@@ -146,7 +147,6 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     /// Advisory: incremented in ``advance(_:)``'s critical section, decremented after a pop, never below the units left
     /// (relaxed is enough: whoever assigns units copies until none is left, and sees its own increments).
     let assignedHint = Atomic<Int>(0)
-    let freeSlots: AsyncIndexPool
     let slotsHeld = Atomic<Int>(0)
     let jobs: AsyncQueue<UnitJob>
     let results: Mutex<Results>
@@ -414,10 +414,9 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         decoderCount = decoders
         self.slotCapacity = slotCapacity
         self.readCapacity = readCapacity
-        slotStorage = RawStorage(byteCount: slotCount * slotCapacity)
+        slots = AsyncBufferPool(count: slotCount, stride: slotCapacity, waiters: decoders)
         // Unsafe: only whether the stage maps its input is read.
         readStorage = unsafe Self.mappedInput(stage: stage, file: file) == nil ? RawStorage(byteCount: decoders * readCapacity) : nil
-        freeSlots = AsyncIndexPool(count: slotCount, waiters: decoders)
         jobs = AsyncQueue(capacity: decoders * 2 + 2, waiters: decoders)
         // bzip2's emitter copies its blocks itself: no offsets or block entries.
         let copies = if case .bzip2 = plan { false } else { true }
@@ -429,8 +428,8 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     /// Slot `slot`'s first byte (`slotCapacity` bytes from it are the slot's).
     @unsafe @inline(__always)
     func slotBase(_ slot: Int) -> UnsafeMutableRawPointer {
-        // Unsafe: an offset within the slots' storage, `slot` below the slot count.
-        unsafe slotStorage.base + slot * slotCapacity
+        // Unsafe: a pointer into the slots' storage. Safe: the pool checks `slot` is one of its buffers.
+        unsafe slots.pointer(slot)
     }
 
     // MARK: Running
@@ -498,7 +497,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         finished.store(true, ordering: .relaxed)
         closeResults()
         jobs.close()
-        freeSlots.close()
+        slots.close()
         queue.close()
     }
 
@@ -523,7 +522,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         pool.close()
         queue.close()
         jobs.close()
-        freeSlots.close()
+        slots.close()
         closeResults()
     }
 
@@ -568,7 +567,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
 
     func releaseSlot(_ slot: Int) {
         slotsHeld.subtract(1, ordering: .relaxed)
-        freeSlots.release(slot)
+        slots.release(slot)
     }
 
     // MARK: The ring
@@ -704,7 +703,9 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
             }
             guard let copy = next.take() else { return }
             // Unsafe: the unit's bytes in its slot, this task's (taken from `assigned`) until it releases it, below.
-            written = await unsafe copyIn(UnsafeRawPointer(slotBase(copy.unit.slot)), count: copy.unit.count, at: copy.unit.offset, firstLookup: copy.lookup)
+            // The pool checks the count is within the slot.
+            let unit = unsafe slots.buffer(copy.unit.slot, count: copy.unit.count)
+            written = await unsafe copyIn(UnsafeRawPointer(unit.baseAddress!), count: copy.unit.count, at: copy.unit.offset, firstLookup: copy.lookup)
             releaseSlot(copy.unit.slot)
         }
     }
@@ -1138,9 +1139,10 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 let started = MonotonicClock.now
                 do throws(Failure) {
                     let input = try unsafe read(job, mapped: mapped, decoder: index, buffer: &readBuffer)
-                    // Unsafe: the slot's first `rawSize` bytes (at most its capacity: the largest block), this task's own
-                    // until it's published; the input, valid for the call (read above, or mapped).
-                    let output = unsafe UnsafeMutableRawBufferPointer(start: slotBase(slot), count: job.rawSize)
+                    // Unsafe: the slot's first `rawSize` bytes (at most its capacity: the largest block, which the pool
+                    // checks), this task's own until it's published; the input, valid for the call (read above, or
+                    // mapped).
+                    let output = unsafe slots.buffer(slot, count: job.rawSize)
                     do throws(BytesError) {
                         try unsafe decoder.decodeXZBlock(RawSpan(_unsafeBytes: input), unpaddedSize: job.unpadded, check: job.check, into: output)
                         result.produced = job.rawSize
@@ -1164,9 +1166,10 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                 let started = MonotonicClock.now
                 do throws(Failure) {
                     let input = try unsafe read(job, mapped: mapped, decoder: index, buffer: &readBuffer)
-                    // Unsafe: the slot's first `rawSize` bytes (at most its capacity: the largest member), this task's own
-                    // until it's published; the input, valid for the call (read above, or mapped).
-                    let output = unsafe UnsafeMutableRawBufferPointer(start: slotBase(slot), count: job.rawSize)
+                    // Unsafe: the slot's first `rawSize` bytes (at most its capacity: the largest member, which the pool
+                    // checks), this task's own until it's published; the input, valid for the call (read above, or
+                    // mapped).
+                    let output = unsafe slots.buffer(slot, count: job.rawSize)
                     do throws(BytesError) {
                         try unsafe decoder.decodeLzipMember(RawSpan(_unsafeBytes: input), into: output)
                         result.produced = job.rawSize
@@ -1195,8 +1198,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                             // Unsafe: the slot (its capacity at least the frame's bound), this task's own until it's
                             // published; the input, valid for the call. Its window as decoding in order bounds it (the
                             // frame's, and the hint's): the same frames fail.
-                            let start = slot * slotCapacity
-                            result.produced = try unsafe slotStorage.withOutputRawSpan(overwriting: start..<(start + slotCapacity)) { output throws(BytesError) -> Int in
+                            result.produced = try unsafe slots.withOutputRawSpan(slot) { output throws(BytesError) -> Int in
                                 _ = try unsafe decoder.decompressAll(RawSpan(_unsafeBytes: input), into: &output, sizeHint: sizeHint)
                                 return output.byteCount
                             }
@@ -1230,7 +1232,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                             // Unsafe: the input, valid for the call (read above, or mapped).
                             let block = try unsafe decoder.decodeBlock(RawSpan(_unsafeBytes: input), atBit: job.bit)
                             // Unsafe: the slot (this task's own until it's published), its capacity.
-                            let room = unsafe UnsafeMutableRawBufferPointer(start: slotBase(slot), count: slotCapacity)
+                            let room = unsafe slots.buffer(slot, count: slotCapacity)
                             do throws(BytesError) {
                                 // Its bytes as they are handed out, CRC checked (most blocks: a few MiB at most).
                                 result.produced = try unsafe decoder.expand(block, into: room)
@@ -1278,7 +1280,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     ///   waiting for a slot they may hold.
     nonisolated(nonsending) func nextJob(copying first: Copy?) async -> (slot: Int, job: UnitJob)? {
         if copiesInDecoders { await copyAssigned(first: first) }
-        guard !Task.isCancelled, !finished.load(ordering: .relaxed), let slot = await freeSlots.acquire() else { return nil }
+        guard !Task.isCancelled, !finished.load(ordering: .relaxed), let slot = await slots.acquire() else { return nil }
         slotsHeld.add(1, ordering: .relaxed)
         // A closed queue still hands out what it holds: checked after.
         guard let job = await jobs.pop(), !finished.load(ordering: .relaxed) else {
@@ -1590,7 +1592,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                             jobs.close()
                             // Decoders waiting for a slot (all of them held by matches in the ring) end now, not when
                             // the emitter finishes.
-                            freeSlots.close()
+                            slots.close()
                         }
                     }
                 }

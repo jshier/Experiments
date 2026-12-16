@@ -252,8 +252,7 @@ public final class CompressedFile: Sendable {
         let pool = source.pool
         let progress = options.disk.progress
         progress?.setExpected(entries: 1, bytes: inputSize)
-        var settings = options.scheduling
-        settings.writers = min(settings.writers, max(1, pool.heldBuffers))
+        let settings = options.scheduling(for: pool)
         let nameBytes = Array(name.utf8)
         var decoded = 0
         let report: ExtractionReport<Never>

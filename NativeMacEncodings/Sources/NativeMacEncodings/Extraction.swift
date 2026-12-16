@@ -36,46 +36,40 @@ public struct MacEncodingSummary: Sendable {
 
 // MARK: - Decoded pieces
 
-/// The decoded text formats' pieces: buffers of ``pieceSize`` in one allocation, each handed to a writer as a piece and
-/// given back when it's written. The planner waits for one when all are out, which bounds the memory a decode uses
-/// (8 MiB) whatever the input's size.
-final class PiecePool: Sendable {
+/// The decoded text formats' pieces: BytesAsync's buffer pool of ``pieceSize`` buffers, each handed to a writer as a
+/// piece and given back when it's written, with the decoders' staging after them (one allocation). The planner waits
+/// for a buffer when all are out, which bounds the memory a decode uses (8 MiB) whatever the input's size.
+struct PiecePool: Sendable {
     static let pieceSize = 1 << 20
-    let storage: RawStorage
-    let indexes: AsyncIndexPool
-    let count: Int
-    let stagingByteCount: Int
+    let buffers: AsyncBufferPool
 
-    /// `count` buffers, and `stagingByteCount` bytes after them for the decoders' staging (one allocation).
+    /// `count` buffers, and `stagingByteCount` bytes after them for the decoders' staging.
     init(count: Int, stagingByteCount: Int) {
-        self.count = count
-        self.stagingByteCount = stagingByteCount
-        storage = RawStorage(byteCount: count * Self.pieceSize + stagingByteCount)
-        indexes = AsyncIndexPool(count: count)
+        buffers = AsyncBufferPool(count: count, stride: Self.pieceSize, extraByteCount: stagingByteCount)
     }
 
     /// The staging memory after the buffers: one decoder's at a time.
     var staging: UnsafeMutableRawBufferPointer {
-        // Unsafe: a buffer over the storage's tail. Safe: within the storage, which lives as long as the pool; no
-        // buffer index reaches it.
-        unsafe UnsafeMutableRawBufferPointer(start: storage.base + count * Self.pieceSize, count: stagingByteCount)
+        // Unsafe: the pool's extra bytes. Safe: no buffer index reaches them, and the pool's storage lives as long as
+        // the pool, which the decoders' extraction outlives.
+        unsafe buffers.extraBytes
     }
 
     /// A free buffer's index, waiting for one if all are being written.
     func acquire() async throws(MacEncodingError) -> Int {
-        guard let index = await indexes.acquire() else { throw .cancelled }
+        guard let index = await buffers.acquire() else { throw .cancelled }
         return index
     }
 
     func release(_ index: Int) {
-        indexes.release(index)
+        buffers.release(index)
     }
 
     /// Runs `body` with an empty output span over buffer `index`.
     func fill<R>(_ index: Int, _ body: (inout OutputRawSpan) throws(MacEncodingError) -> R) throws(MacEncodingError) -> R {
-        // Unsafe: the storage's bytes for this buffer, to write. Safe: buffer `index` is the caller's alone (acquired,
-        // not yet handed to a writer), within the storage.
-        try unsafe storage.withOutputRawSpan(overwriting: (index * Self.pieceSize)..<((index + 1) * Self.pieceSize), body)
+        // Unsafe: the buffer's bytes, to write. Safe: buffer `index` is the caller's alone (acquired, not yet handed to
+        // a writer).
+        try unsafe buffers.withOutputRawSpan(index, body)
     }
 }
 
@@ -101,9 +95,8 @@ struct MacContents: PieceSource {
             let mapping = mapping
             try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(mapping.bytes.extracting(range)) }
         case let .piece(index, count):
-            let storage = pool!.storage
-            let start = index * PiecePool.pieceSize
-            try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(storage.bytes(start..<(start + count))) }
+            let buffers = pool!.buffers
+            try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(buffers.bytes(index, count: count)) }
         case .empty:
             return
         }
@@ -120,10 +113,9 @@ struct MacContents: PieceSource {
 
     func withPiece<R>(_ contents: Contents, _ body: (inout MutableRawSpan) throws(DiskError) -> R) throws(DiskError) -> R {
         guard case let .piece(index, count) = contents, let pool else { throw .invalidMetadata("a Mac-encoded file's contents that aren't a piece") }
-        let start = index * PiecePool.pieceSize
         // Unsafe: the piece's bytes, to the writer. Safe: buffer `index` belongs to this job until its release, and
         // stays at this address (the pool's storage lives as long as the source).
-        return try unsafe pool.storage.withMutableBytes(start..<(start + count), body)
+        return try unsafe pool.buffers.withMutableBytes(index, count: count, body)
     }
 }
 
@@ -179,9 +171,7 @@ extension MacEncodedFile {
         if case .uuencode = layout { expected.addEntry(fileBytes: UInt64(max(0, estimate))) }
         // At most 4 writers (a file's forks and pieces), then Disk's scheduling: no more than the work fills, and no
         // more file system lanes than writers.
-        var capped = options.disk
-        capped.writers = min(capped.writers, 4)
-        let settings = capped.scheduled(for: expected)
+        let settings = options.disk.scheduled(for: expected, maximumWriters: 4)
         progress?.setExpected(entries: known.entries, bytes: estimate)
         var summary = MacEncodingSummary()
         summary.names = names

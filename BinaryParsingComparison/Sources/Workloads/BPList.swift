@@ -27,7 +27,7 @@ import Foundation // `PropertyListSerialization`, for synthetic property lists.
 /// The trailer: the last 32 bytes.
 @BinaryRecord(.bigEndian)
 struct BPListTrailer {
-    var unused: Padding<Byte6> // Unused, and the sort version.
+    var unused: Padding<6> // Unused, and the sort version.
     @Field(Byte.self) var offsetSize: Int
     @Field(Byte.self) var objectReferenceSize: Int
     @Field(Byte8.self) var objectCount: Int

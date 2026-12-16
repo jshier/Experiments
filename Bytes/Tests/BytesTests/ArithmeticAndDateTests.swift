@@ -116,4 +116,23 @@ import Testing
         #expect(abs(Double(now.seconds) - Date().timeIntervalSince1970) < 60)
         #expect(now.nanoseconds < 1_000_000_000)
     }
+
+    /// Any nanoseconds carry into the seconds, the same instant as exact arithmetic in nanoseconds; the ends saturate.
+    @Test func normalizedTimestamps() {
+        #expect(Timestamp(seconds: 10, plusNanoseconds: 1_500_000_000) == Timestamp(seconds: 11, nanoseconds: 500_000_000))
+        #expect(Timestamp(seconds: -10, plusNanoseconds: -250_000_000) == Timestamp(seconds: -11, nanoseconds: 750_000_000))
+        #expect(Timestamp(seconds: 0, plusNanoseconds: -1_000_000_000) == Timestamp(seconds: -1))
+        #expect(Timestamp(seconds: 3, plusNanoseconds: 999_999_999) == Timestamp(seconds: 3, nanoseconds: 999_999_999))
+        var random = SplitMix64(seed: 0x7157)
+        for _ in 0..<10_000 {
+            let seconds = Int64(truncatingIfNeeded: random.next()) >> 20
+            let nanoseconds = Int64(truncatingIfNeeded: random.next()) >> 20
+            let stamp = Timestamp(seconds: seconds, plusNanoseconds: nanoseconds)
+            #expect(stamp.nanoseconds < 1_000_000_000)
+            // Both sides in nanoseconds: within Int128 for any of these.
+            #expect(Int128(stamp.seconds) * 1_000_000_000 + Int128(stamp.nanoseconds) == Int128(seconds) * 1_000_000_000 + Int128(nanoseconds))
+        }
+        #expect(Timestamp(seconds: .max, plusNanoseconds: .max).seconds == .max)
+        #expect(Timestamp(seconds: .min, plusNanoseconds: .min).seconds == .min)
+    }
 }

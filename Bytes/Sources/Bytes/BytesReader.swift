@@ -1862,10 +1862,67 @@ public extension RawSpan {
     /// - Precondition: `offset` is within the span.
     @inlinable @inline(__always)
     func byte(at offset: Int) -> UInt8 {
-        // One unsigned compare; the load's own check folds into it (the same machine code as an unchecked load after
-        // it, where `Span<UInt8>(viewing:)[offset]` cost X.509 parsing 0.4% more instructions).
+        // One unsigned compare, then an unchecked load: the checked load's own test didn't always fold into it
+        // (HTTPBytes' Accept weights took 7–9% more instructions than with the load alone).
         precondition(UInt(bitPattern: offset) < UInt(bitPattern: byteCount), "byte offset out of range")
-        return load(fromByteOffset: offset, as: UInt8.self)
+        // Unsafe: an unchecked load. Safe: `offset` is within the span (just checked).
+        return unsafe unsafeLoad(fromUncheckedByteOffset: offset, as: UInt8.self)
+    }
+
+    /// The `count` bytes at `offset` (0 through 8) as an unsigned integer in `byteOrder`: a field whose width the
+    /// data gives (a DER length, a small `INTEGER`, an RSA exponent), with one load rather than a loop.
+    ///
+    /// ```swift
+    /// let length = der.integer(at: 2, byteCount: Int(first & 0x7F), .bigEndian) // DER's long-form length
+    /// ```
+    ///
+    /// Where 8 bytes fit from `offset`, or end at `offset + count`, one 8-byte load and a shift; only a span shorter
+    /// than 8 bytes is read a byte at a time.
+    ///
+    /// - Parameters:
+    ///   - offset: The first byte's offset.
+    ///   - count: How many bytes: 0 (the value is 0) through 8.
+    ///   - byteOrder: The field's byte order.
+    /// - Returns: The integer, unsigned.
+    /// - Precondition: `count` is 0 through 8, and the bytes are within the span.
+    @inlinable @inline(__always)
+    func integer(at offset: Int, byteCount count: Int, _ byteOrder: ByteOrder) -> UInt64 {
+        // Three unsigned compares: `count` 0...8 and `offset` within the span first, so the subtraction can't wrap.
+        precondition(
+            UInt(bitPattern: count) <= 8 && UInt(bitPattern: offset) <= UInt(bitPattern: byteCount)
+                && UInt(bitPattern: count) <= UInt(bitPattern: byteCount &- offset),
+            "bytes outside the span, or more than 8"
+        )
+        guard count > 0 else { return 0 }
+        let shift = UInt64(64 &- 8 &* count)
+        if byteCount &- offset >= 8 {
+            // Unsafe: an unchecked load. Safe: 8 bytes fit from `offset` (just checked). The field is its first
+            // `count` bytes.
+            let raw = unsafe UInt64(littleEndian: unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self))
+            return switch byteOrder { // A `switch`: the standard library's `ByteOrder.==` is a call.
+            case .bigEndian: raw.byteSwapped &>> shift
+            case .littleEndian: (raw &<< shift) &>> shift
+            }
+        }
+        if offset &+ count >= 8 {
+            // Unsafe: an unchecked load. Safe: the 8 bytes end at `offset + count`, within the span, and start at or
+            // after 0 (just checked). The field is their last `count` bytes.
+            let raw = unsafe UInt64(littleEndian: unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ count &- 8, as: UInt64.self))
+            return switch byteOrder {
+            case .bigEndian: (raw.byteSwapped &<< shift) &>> shift
+            case .littleEndian: raw &>> shift
+            }
+        }
+        // A span shorter than 8 bytes.
+        var value: UInt64 = 0
+        for index in 0..<count {
+            let byte = UInt64(byte(at: offset &+ index))
+            switch byteOrder {
+            case .bigEndian: value = value &<< 8 | byte
+            case .littleEndian: value |= byte &<< UInt64(8 &* index)
+            }
+        }
+        return value
     }
 
     /// The `T.byteCount` bytes at `offset` as an integer in `byteOrder`: one value where the data says it is,
@@ -1980,6 +2037,82 @@ public extension RawSpan {
         // Unsafe: an unchecked load. Safe: the span has a byte (checked first).
         guard byteCount >= 1 else { return false }
         return unsafe Load.native(UInt8.self, from: self, at: 0) == prefix.rawValue
+    }
+
+    /// Whether the span starts with `text`'s UTF-8 bytes, of any length: `false` if the span is shorter.
+    ///
+    /// ```swift
+    /// guard file.hasPrefix("%PDF-") else { … }
+    /// ```
+    ///
+    /// For up to 16 bytes, a ``ByteGroup`` literal (`hasPrefix(Byte5(ascii: "%PDF-"))`) is one load; this compares
+    /// 16 bytes at a time, as ``bytesEqual(_:)`` does. A one-character literal is a `Byte` (``hasPrefix(_:)-(Byte)``),
+    /// so a non-ASCII one needs `as StaticString`: `hasPrefix("\u{FEFF}" as StaticString)` for a UTF-8 byte order mark.
+    ///
+    /// - Parameter text: The text, usually a literal.
+    /// - Returns: `true` if the span starts with `text`.
+    @inlinable @inline(__always) @_disfavoredOverload
+    func hasPrefix(_ text: StaticString) -> Bool {
+        text.withUTF8Buffer { utf8 in
+            // Unsafe: views the literal's bytes. Safe: only within this closure, where they're valid.
+            let other = unsafe RawSpan(_unsafeElements: utf8)
+            return byteCount >= other.byteCount && extracting(first: other.byteCount).bytesEqual(other)
+        }
+    }
+
+    /// Whether the span's bytes are the start of `text`'s UTF-8 bytes: the span is `text` cut short, or all of it.
+    /// `false` if the span is longer than `text`; `true` if it's empty.
+    ///
+    /// ```swift
+    /// // A file cut inside its 80-byte signature still reads as that format.
+    /// let looksLikeStuffIt = head.byteCount >= 16 && head.isPrefix(of: "StuffIt (c)1997-")
+    /// ```
+    ///
+    /// - Parameter text: The text, usually a literal.
+    /// - Returns: `true` if `text` starts with the span's bytes.
+    @inlinable @inline(__always)
+    func isPrefix(of text: StaticString) -> Bool {
+        text.withUTF8Buffer { utf8 in
+            // Unsafe: views the literal's bytes. Safe: only within this closure, where they're valid.
+            let other = unsafe RawSpan(_unsafeElements: utf8)
+            return byteCount <= other.byteCount && bytesEqual(other.extracting(first: byteCount))
+        }
+    }
+
+    /// Whether every byte of the span is zero (`true` if it's empty): reserved fields, padding, a format's zero
+    /// blocks. 16 bytes at a time, as ``bytesEqual(_:)`` compares.
+    ///
+    /// ```swift
+    /// guard header.extracting(12..<16).isAllZeros else { throw .invalidValue }
+    /// ```
+    @inlinable
+    var isAllZeros: Bool {
+        let count = byteCount
+        guard count >= 16 else {
+            switch count {
+            case 8...:
+                return load(fromByteOffset: 0, as: UInt64.self) | load(fromByteOffset: count &- 8, as: UInt64.self) == 0
+            case 4...:
+                return load(fromByteOffset: 0, as: UInt32.self) | load(fromByteOffset: count &- 4, as: UInt32.self) == 0
+            default:
+                var bits: UInt8 = 0
+                for offset in 0..<count {
+                    bits |= load(fromByteOffset: offset, as: UInt8.self)
+                }
+                return bits == 0
+            }
+        }
+        var bits = SIMD16<UInt8>.zero
+        var offset = 0
+        let last = count &- 16
+        while offset < last {
+            // Unsafe: an unchecked load. Safe: `0 <= offset < count - 16`.
+            bits |= unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self)
+            offset &+= 16
+        }
+        bits |= load(fromByteOffset: last, as: SIMD16<UInt8>.self)
+        let words = bitCast(bits, to: SIMD2<UInt64>.self)
+        return words[0] | words[1] == 0
     }
 
     /// Whether the span ends with `suffix`'s bytes: one load and a compare, and `false` if the span is

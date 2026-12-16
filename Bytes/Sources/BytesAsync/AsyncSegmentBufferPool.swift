@@ -44,12 +44,9 @@ public final class AsyncSegmentBufferPool: Sendable {
     public let segments: Int
     private let state: Mutex<State>
 
-    private struct Waiter: ~Copyable {
-        /// The segment waiting: to reserve (its turn), or for one of its own buffers.
-        let segment: Int
-        /// Resumed with `retry` (look again) or `closed`.
-        let continuation: Continuation<Int, Never>
-    }
+    /// A task waiting, keyed by its segment (to reserve: its turn; or for one of its own buffers), resumed with `retry`
+    /// (look again) or `closed`.
+    private typealias Waiter = KeyedWaiter<Int>
 
     // What a wait ends with: a buffer's index (≥ 0), or one of these.
     /// Make a buffer (one is reserved, none is free).
@@ -132,7 +129,7 @@ public final class AsyncSegmentBufferPool: Sendable {
                     state.nextTicket = segment + 1
                     return Self.granted
                 }
-                state.reservationWaiters.append(Waiter(segment: segment, continuation: continuation.take()!))
+                state.reservationWaiters.append(Waiter(key: segment, continuation: continuation.take()!))
                 return nil
             }
             if outcome == Self.closed { return false }
@@ -153,7 +150,7 @@ public final class AsyncSegmentBufferPool: Sendable {
     /// The reservation waiter whose turn it is, taken out of the queue.
     private static func turn(_ state: inout State) -> Continuation<Int, Never>? {
         let ticket = state.nextTicket
-        if let waiter = state.reservationWaiters.removeFirst(where: { $0.segment == ticket }) { return waiter.continuation }
+        if let waiter = state.reservationWaiters.removeFirst(where: { $0.key == ticket }) { return waiter.continuation }
         return nil
     }
 
@@ -172,7 +169,7 @@ public final class AsyncSegmentBufferPool: Sendable {
                     if let index = state.free.popLast() { return Int(index) }
                     return Self.make
                 }
-                state.bufferWaiters.append(Waiter(segment: segment, continuation: continuation.take()!))
+                state.bufferWaiters.append(Waiter(key: segment, continuation: continuation.take()!))
                 return nil
             }
             switch step {
@@ -201,7 +198,7 @@ public final class AsyncSegmentBufferPool: Sendable {
             state.free.append(index)
             state.inUse[segment] -= 1
             if state.decoding[segment] {
-                if let waiter = state.bufferWaiters.removeFirst(where: { $0.segment == segment }) { return waiter.continuation }
+                if let waiter = state.bufferWaiters.removeFirst(where: { $0.key == segment }) { return waiter.continuation }
                 return nil
             }
             state.reserved[segment] -= 1
@@ -226,17 +223,13 @@ public final class AsyncSegmentBufferPool: Sendable {
     /// Stops everything: every waiter wakes, and every later ``reserve(_:count:)`` and ``acquire(_:)`` fails at once.
     /// Releases and finishes still count.
     public func close() {
-        var reservations = state.withLock { state in
+        let reservations = state.withLock { state in
             state.closed = true
             return state.reservationWaiters.removeAll()
         }
-        var buffers = state.withLock { $0.bufferWaiters.removeAll() }
-        while let waiter = reservations.popFirst() {
-            waiter.continuation.resume(returning: Self.closed)
-        }
-        while let waiter = buffers.popFirst() {
-            waiter.continuation.resume(returning: Self.closed)
-        }
+        let buffers = state.withLock { $0.bufferWaiters.removeAll() }
+        reservations.resumeAll(returning: Self.closed)
+        buffers.resumeAll(returning: Self.closed)
     }
 
     /// Tasks waiting in ``reserve(_:count:)`` and in ``acquire(_:)``: for tests that order calls.

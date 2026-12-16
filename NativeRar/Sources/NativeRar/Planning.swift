@@ -272,13 +272,9 @@ struct RarExtractor: ~Copyable {
             return
         }
         if sanitized.adjusted { event(index) { .pathAdjusted($0, path: relativePath(path, count)) } }
-        let entryPath: EntryPath
-        // Not `rethrowing`, here and below: `EntryPath` isn't escapable, so it can neither be returned from the closure
-        // nor captured by one.
-        do throws(DiskError) {
-            entryPath = try EntryPath(validating: path.span.bytes.extracting(0..<count))
-        } catch {
-            throw RarError(error)
+        // `from:`: the path borrows the name's bytes, so the closure is given them.
+        let entryPath = try rethrowing(as: RarError.init, from: path.span.bytes.extracting(0..<count)) {
+            bytes throws(DiskError) in try EntryPath(validating: bytes)
         }
         let tag = index
         var metadata = EntryMetadata(mode: mode(of: index))
@@ -290,10 +286,8 @@ struct RarExtractor: ~Copyable {
         switch kind {
         case .directory:
             event(index) { .creatingDirectory($0, path: relativePath(path, count)) }
-            do throws(DiskError) {
+            _ = try rethrowing(as: RarError.init) { () throws(DiskError) in
                 try planner.directory(entryPath, metadata: metadata, tag: tag)
-            } catch {
-                throw RarError(error)
             }
 
         case .symbolicLink:
@@ -303,10 +297,8 @@ struct RarExtractor: ~Copyable {
                 return
             }
             event(index) { .linking($0, path: relativePath(path, count), destination: target) }
-            do throws(DiskError) {
+            _ = try rethrowing(as: RarError.init) { () throws(DiskError) in
                 try planner.symbolicLink(entryPath, target: target.utf8.span.bytes, metadata: EntryMetadata(times: metadata.times), tag: tag)
-            } catch {
-                throw RarError(error)
             }
 
         case .hardLink:
@@ -314,10 +306,8 @@ struct RarExtractor: ~Copyable {
             // a file copy links the copy).
             let target = try target(of: index)
             event(index) { .hardLinking($0, path: relativePath(path, count), destination: relativePath(target, target.count)) }
-            do throws(DiskError) {
+            try rethrowing(as: RarError.init) { () throws(DiskError) in
                 try planner.hardLink(entryPath, toPath: EntryPath(validating: target.span.bytes), tag: tag)
-            } catch {
-                throw RarError(error)
             }
 
         case .fileCopy:
@@ -327,10 +317,8 @@ struct RarExtractor: ~Copyable {
             let target = try target(of: index)
             if archive.copiesLaterEntry(index) { throw .missingLinkSource(catalog.path(index), catalog.linkTarget(index) ?? "") }
             event(index) { .extracting($0, path: relativePath(path, count)) }
-            do throws(DiskError) {
+            try rethrowing(as: RarError.init) { () throws(DiskError) in
                 try planner.fileCopy(entryPath, ofPath: EntryPath(validating: target.span.bytes), metadata: metadata, tag: tag)
-            } catch {
-                throw RarError(error)
             }
 
         case .file:
@@ -346,10 +334,8 @@ struct RarExtractor: ~Copyable {
             // Disk holds a file to its size. Without a checksum, unrar writes what the data gives and calls it right: so
             // does this (no size given).
             let size: Int? = if case .none = layout.plans[index] { 0 } else { plannedSize(index) }
-            do throws(DiskError) {
+            _ = try await rethrowingAsync(as: RarError.init) { () throws(DiskError) in
                 try await planner.file(entryPath, size: size, contents: contents, metadata: metadata, tag: tag)
-            } catch {
-                throw RarError(error)
             }
         }
     }

@@ -123,13 +123,16 @@ public final class BlockBufferPool: Sendable {
     public let heldBuffers: Int
     /// Bytes from one buffer's start to the next's.
     @usableFromInline let stride: Int
+    /// ``buffers``' storage, held here too: a block's bytes without loading the pool's reference first.
     @usableFromInline let storage: RawStorage
     /// References per buffer: the consumer's while it reads the block, plus one per job using its bytes. One
     /// allocation for all of them.
     @usableFromInline let references: RelaxedCounters
-    /// Which buffers are free: handed out last released first, to the longest waiting task when none is, closable, and
-    /// with buffers `active..<count` held back until ``activateAll()`` (BytesAsync's index pool).
-    @usableFromInline let handout: AsyncIndexPool
+    /// The memory and which buffers are free (BytesAsync's buffer pool): handed out last released first, to the
+    /// longest waiting task when none is, closable, and with buffers `active..<count` held back until
+    /// ``activateAll()``. Its buffers are handed out by count, not by reference: the references above decide when one
+    /// goes back.
+    @export(implementation) let buffers: AsyncBufferPool
     /// Buffers in use at once, at most.
     public let peakInUse = Atomic<Int>(0)
     @usableFromInline let inUse = Atomic<Int>(0)
@@ -151,10 +154,11 @@ public final class BlockBufferPool: Sendable {
         self.heldBuffers = heldBuffers
         self.carryCapacity = carryCapacity
         stride = Self.stride(blockCapacity: blockCapacity, carryCapacity: carryCapacity)
-        storage = RawStorage(byteCount: stride * count)
-        references = RelaxedCounters(count: count)
         // Everyone who can wait for a buffer holds none of the others: at most `count` waiters.
-        handout = AsyncIndexPool(count: count, active: max(1, min(count, active ?? count)), waiters: count)
+        let buffers = AsyncBufferPool(count: count, stride: stride, active: max(1, min(count, active ?? count)), waiters: count)
+        self.buffers = buffers
+        storage = buffers.storage
+        references = RelaxedCounters(count: count)
     }
 
     /// Bytes from one buffer's start to the next's, for blocks of up to `blockCapacity` bytes: the carry region, the
@@ -166,7 +170,7 @@ public final class BlockBufferPool: Sendable {
 
     /// The bytes of the buffers handed out now (all of them once ``activateAll()`` has run).
     @inlinable
-    public var activeByteCount: Int { handout.activeCount * stride }
+    public var activeByteCount: Int { buffers.activeCount * stride }
 
     /// How an engine's decoders and its consumer divide a pool, within `budget` bytes: the one place a pool's size is
     /// decided (``sized(blockCapacity:carryCapacity:decoders:extraBuffers:heldBuffers:consumerBuffers:heldUntilActivated:scratchCapacity:staged:budget:)``
@@ -268,7 +272,7 @@ public final class BlockBufferPool: Sendable {
     /// free list (recently freed buffers, whose pages are resident, stay first).
     @inlinable
     public func activateAll() {
-        handout.activateAll()
+        buffers.activateAll()
     }
 
     /// Buffers acquired and not yet released.
@@ -277,12 +281,12 @@ public final class BlockBufferPool: Sendable {
 
     /// Tasks waiting in ``acquire()`` (for tests).
     @inlinable
-    package var waiting: Int { handout.waiting }
+    package var waiting: Int { buffers.waiting }
 
     /// A free buffer now, with one reference: `nil` if there's none, or the pool is closed.
     @inlinable
     package func tryAcquire() -> Buffer? {
-        guard let index = handout.tryAcquire() else { return nil }
+        guard let index = buffers.tryAcquire() else { return nil }
         return taken(index)
     }
 
@@ -291,7 +295,7 @@ public final class BlockBufferPool: Sendable {
     /// - Returns: `nil` once the pool is closed.
     @inlinable
     package nonisolated(nonsending) func acquire() async -> Buffer? {
-        guard let index = await handout.acquire() else { return nil }
+        guard let index = await buffers.acquire() else { return nil }
         return taken(index)
     }
 
@@ -315,7 +319,7 @@ public final class BlockBufferPool: Sendable {
         // The last release publishes every holder's reads of the buffer to its next user: not relaxed.
         if references.withAtomic(at: index, { $0.subtract(1, ordering: .acquiringAndReleasing).newValue }) == 0 {
             inUse.subtract(1, ordering: .relaxed)
-            handout.release(index)
+            buffers.release(index)
         }
     }
 
@@ -323,7 +327,7 @@ public final class BlockBufferPool: Sendable {
     /// to the pool when released.
     @inlinable
     func close() {
-        handout.close()
+        buffers.close()
     }
 
     /// Where `index`'s block bytes start (after the carry region): for decoders, which write disjoint regions of the

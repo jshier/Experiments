@@ -724,11 +724,7 @@ public struct ZipExtractor: ~Copyable {
     /// `bytes` as an entry's path: Disk's validation, its error as ``ZipError/disk(_:)``.
     @_lifetime(copy bytes)
     private static func entryPath(_ bytes: RawSpan) throws(ZipError) -> EntryPath {
-        do throws(DiskError) {
-            return try EntryPath(validating: bytes)
-        } catch {
-            throw ZipError(error)
-        }
+        try rethrowing(as: ZipError.init, from: bytes) { bytes throws(DiskError) in try EntryPath(validating: bytes) }
     }
 
     /// Gives a planned entry its AppleDouble file's attributes and ACL (Disk sets them after the writers).

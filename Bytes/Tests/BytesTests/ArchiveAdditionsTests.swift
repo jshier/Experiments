@@ -190,6 +190,44 @@ import Glibc
         #expect(token.value == 7)
     }
 
+    /// `on:` and `from:`: results that borrow from the source (spans, sections), errors mapped, escapable results too.
+    @Test func rethrowingWithASource() throws {
+        let bytes: [UInt8] = Array(0..<10)
+        var reader = AlignedBytesReader(bytes.span.bytes)
+        let first = try rethrowing(as: { Outer.wrapped(.bad($0 == .insufficientData ? 1 : 0), at: 0) }, on: &reader) {
+            reader throws(BytesError) in try reader.read(byteCount: 4)
+        }
+        // The span outlives the call, borrowing the reader's bytes; the reader moved past them.
+        #expect(first.byteCount == 4 && first.byte(at: 3) == 3 && reader.byteOffset == 4)
+        var section = try rethrowing(as: { (_: BytesError) in Outer.other }, on: &reader) { reader throws(BytesError) in
+            try reader.readSection(byteCount: 3)
+        }
+        #expect(try section.read(UInt8.self) == 4 && reader.byteOffset == 7)
+        // An escapable result, and the error mapped (nothing consumed by the failed read).
+        #expect(try rethrowing(as: { (_: BytesError) in Outer.other }, on: &reader) { reader throws(BytesError) in
+            try reader.read(UInt8.self)
+        } == 7)
+        #expect(throws: Outer.wrapped(.bad(1), at: 0)) {
+            _ = try rethrowing(as: { Outer.wrapped(.bad($0 == .insufficientData ? 1 : 0), at: 0) }, on: &reader) {
+                reader throws(BytesError) in try reader.read(byteCount: 3)
+            }.byteCount
+        }
+        #expect(reader.byteOffset == 8)
+
+        // `from:`: a value made from a span, borrowing it.
+        let tail = try rethrowing(as: { (_: BytesError) in Outer.other }, from: bytes.span.bytes) { span throws(BytesError) in
+            var reader = AlignedBytesReader(span)
+            try reader.skip(byteCount: 6)
+            return reader.remainingBytes
+        }
+        #expect(tail.byteCount == 4 && tail.byte(at: 0) == 6)
+        #expect(throws: Outer.other) {
+            _ = try rethrowing(as: { (_: BytesError) in Outer.other }, from: bytes.span.bytes) { span throws(BytesError) in
+                try AlignedBytesReader(span, atByteOffset: 11).remainingBytes
+            }.byteCount
+        }
+    }
+
     @Test func rethrowingAsyncMapsErrors() async throws {
         func work(_ value: Int) async throws(Inner) -> Int {
             await Task.yield()

@@ -4424,3 +4424,17 @@ byte). The strict reads, p50 instructions, same machine, one run each (times dri
 | LEB128: 1-4 B, read(requiringMinimal: true) | 1,181 K | 1,170 K | −0.9% |
 | LEB128: 2 B, read | 722 K | 720 K | −0.3% |
 | LEB128: 2 B, read(requiringMinimal: true) | 820 K | 819 K | −0.1% |
+
+## Bytes API review parts A and B (2026-12-16, M3 Ultra, Swift 6.4.4; baselines `partab-a-old` → `partab-b-old` → `partab-new` → `rec6-fixes`)
+
+Instructions (`Writeups/Bytes-API-Review-2026-12-15.md`, "Measurements"):
+
+| Row | before A | after A | after B | after fixes | Change |
+|---|---|---|---|---|---|
+| Base64: Encode 64 B (BytesReader → BytesWriter) | 20 M | 23 M | 23 M | 20 M | 0 |
+| Base64: Encode 1 KB (BytesReader → BytesWriter) | 3,889 K | 4,069 K | 4,069 K | 3,877 K | −0.3% |
+
+- A wrote Base64's padding as `write("==")`; `write(_: StaticString)`'s `@inline(__always)` was declined in the
+  encoder (a call, the literal unfolded): +15% at 64 bytes. It's `@inline(always)` now.
+- BytesCrypto's rows (AEADs, hashes, KDFs, P-256/P-384, RSA, X.509, TLS) are within 0.3% across A and B, including
+  `integer(at:byteCount:_:)` in the DER, X.509, and RSA readers.

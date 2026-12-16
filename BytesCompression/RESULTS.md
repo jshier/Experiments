@@ -8,6 +8,22 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-16 Bytes API review parts A and B (baselines `partab-b-old` → `partab-new` → `rec6-fixes`; M3 Ultra, Swift 6.4.4, machine in use)
+
+Every decoder row within 0.3% in instructions (`Writeups/Bytes-API-Review-2026-12-15.md`, "Measurements"). The
+parallel stream sources (`ParallelStreamSource` on BytesAsync's `AsyncBufferPool` since B), 8 MiB:
+
+| Row | after A | after B | `AsyncBufferPool` a struct | Change |
+|---|---|---|---|---|
+| bzip2, mallocs | 105 | 108 | 106 | +1 |
+| xz, mallocs | 115 | 118 | 116 | +1 |
+| zstd, mallocs | 117 | 119 | 117 | 0 |
+| zstd, instructions | 36 M | 37 M | 36 M | 0 |
+
+The pool was a class over its storage and index pool (one more object each); as a struct it costs none of its own.
+The one malloc left for bzip2 and xz is unexplained (probably `AsyncSegmentBufferPool`'s keyed waiters; not checked
+with `Tools/allocations`).
+
 ## 2026-12-12 RAR 1.5–4.x: `RAR4Decoder` on one thread against 7-Zip and unrar (M3 Ultra 24P+8E, macOS 27.2.1, Xcode 27.3, under load 8–22)
 
 Whole processes, `Tools/compare-runs --rounds 2` (code4bench one round): a release driver

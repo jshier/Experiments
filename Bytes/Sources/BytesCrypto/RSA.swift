@@ -195,10 +195,7 @@ public enum RSA {
             let e = publicExponent.extracting(droppingFirst: start)
 
             guard e.byteCount >= 1, e.byteCount <= 8 else { throw .invalidValue }
-            var exponent: UInt64 = 0
-            for index in 0..<e.byteCount {
-                exponent = exponent &<< 8 | UInt64(e.byte(at: index))
-            }
+            let exponent = e.integer(at: 0, byteCount: e.byteCount, .bigEndian)
             guard exponent >= 3, exponent & 1 == 1, n.byteCount >= 1 else { throw .invalidValue }
             let bits = n.byteCount &* 8 &- n.byte(at: 0).leadingZeroBitCount
             guard bits >= Self.minimumModulusBitCount, bits <= Self.maximumModulusBitCount,
@@ -415,11 +412,7 @@ package enum RSALimbs {
             index &+= 1
         }
         if end > 0 {
-            var word: UInt64 = 0
-            for offset in 0..<end {
-                word = word &<< 8 | UInt64(bytes.byte(at: offset))
-            }
-            words[index] = word
+            words[index] = bytes.integer(at: 0, byteCount: end, .bigEndian)
         }
         return words
     }

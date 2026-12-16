@@ -145,10 +145,13 @@ public struct AEAExtractionOptions: Sendable {
     /// 80,000,000-byte attribute). Listing and verifying hold none: they take any size.
     public var maximumMetadataByteCount = 256 << 20
 
-    /// ``disk`` scheduled as Disk schedules it (`ExtractionSettings.scheduled(for:)`: at least one writer, no more than
-    /// its expected work fills, and no more file system lanes than writers); the extraction then caps the writers at
-    /// its buffer pool's room.
-    var scheduling: ExtractionSettings { disk.scheduled(for: nil) }
+    /// ``disk`` scheduled as Disk schedules it (`ExtractionSettings.scheduled(for:maximumWriters:)`: at least one writer,
+    /// no more than `pool` has room for (one buffer each, held through a job: with large blocks the buffer budget cuts
+    /// them, `AEAReadOptions.bufferBudget`, BytesCompressionAsync's `BlockBufferPool.sizing`) or its expected work
+    /// fills, and no more file system lanes than writers).
+    func scheduling(for pool: BlockBufferPool) -> ExtractionSettings {
+        disk.scheduled(for: nil, maximumWriters: pool.heldBuffers)
+    }
 
     /// Writers that may hold a decoded buffer through a job: what the buffer pool adds for them.
     public var heldBuffers: Int { max(1, disk.writers) }
@@ -291,10 +294,7 @@ public enum Extractor {
     ) async throws(AEAError) -> AEAStatistics {
         try await source.prepare()
         let pool = source.pool
-        // No more writers than the pool has room for (one buffer each, held through a job): with large blocks the buffer
-        // budget cuts them (`AEAReadOptions.bufferBudget`, BytesCompressionAsync's `BlockBufferPool.sizing`).
-        var settings = options.scheduling
-        settings.writers = min(settings.writers, max(1, pool.heldBuffers))
+        let settings = options.scheduling(for: pool)
         var walked = AEAStatistics()
         var compression = DiskCompressionCounts()
         let report: ExtractionReport<Never>

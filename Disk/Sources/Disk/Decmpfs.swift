@@ -370,33 +370,70 @@ package enum ForkLayout: Sendable, Hashable {
     /// Stores the Resource Manager's header, resource length, and chunk count (`blockTable + 4` bytes) at `table`, for
     /// `chunks` chunks ending at `end`.
     func storeHeader(_ table: UnsafeMutableRawPointer, chunks: Int, end: Int) {
-        // The caller's contract: `blockTable + 4` (264) writable bytes at `table`.
-        // Unsafe (every store below): bytes of the 264 at `table`. Safe: each offset and size within them (above):
-        // the header's 256 bytes zeroed, its first four words, then the words at 0x100 and 0x104.
-        unsafe table.initializeMemory(as: UInt8.self, repeating: 0, count: Self.resourceStart)
-        unsafe table.storeBytes(of: UInt32(Self.resourceStart).bigEndian, toByteOffset: 0, as: UInt32.self)
-        unsafe table.storeBytes(of: UInt32(end).bigEndian, toByteOffset: 4, as: UInt32.self)
-        unsafe table.storeBytes(of: UInt32(end - Self.resourceStart).bigEndian, toByteOffset: 8, as: UInt32.self)
-        unsafe table.storeBytes(of: UInt32(Self.mapCount).bigEndian, toByteOffset: 12, as: UInt32.self)
-        unsafe table.storeBytes(of: UInt32(end - Self.blockTable).bigEndian, toByteOffset: Self.resourceStart, as: UInt32.self)
-        unsafe table.storeBytes(of: UInt32(chunks).littleEndian, toByteOffset: Self.blockTable, as: UInt32.self)
+        let header = ResourceForkHeader(
+            dataOffset: Self.resourceStart, mapOffset: end, dataLength: end - Self.resourceStart, mapLength: Self.mapCount,
+            resourceLength: end - Self.blockTable, chunkCount: chunks
+        )
+        // Unsafe: views the bytes at `table`. Safe: the caller's contract, `blockTable + 4` (264) writable bytes there.
+        var writer = AlignedBytesWriter(unsafe MutableRawSpan(_unsafeStart: table, byteCount: ResourceForkHeader.byteCount))
+        try? writer.write(header) // Can't throw: the record's 264 bytes, into 264.
     }
 
     /// Stores the bytes after the chunks (``trailerCount``: the Resource Manager's map) at `destination`.
     func storeTrailer(_ destination: UnsafeMutableRawPointer) {
-        // The caller's contract: `trailerCount` writable bytes at `destination`.
         guard self == .resourceManager else { return }
-        // The map: a header (16 bytes, zeros here), a handle, a file reference, attributes (8 bytes of zeros), the type
-        // list's offset (0x1C) and the name list's (0x32: the end, no names); the type list: one type (count − 1 = 0),
-        // 'cmpf', one resource (0), its reference list at 0x0A; the reference: ID 1, no name (0xFFFF), its data at 0.
-        // Unsafe (every store): bytes of the map. Safe: offsets and sizes within its 50 bytes, which the caller has.
-        unsafe destination.initializeMemory(as: UInt8.self, repeating: 0, count: Self.mapCount)
-        unsafe destination.storeBytes(of: UInt16(0x1C).bigEndian, toByteOffset: 24, as: UInt16.self)
-        unsafe destination.storeBytes(of: UInt16(0x32).bigEndian, toByteOffset: 26, as: UInt16.self)
-        unsafe destination.storeBytes(of: UInt32(0x636D_7066).bigEndian, toByteOffset: 30, as: UInt32.self) // "cmpf"
-        unsafe destination.storeBytes(of: UInt16(0x0A).bigEndian, toByteOffset: 36, as: UInt16.self)
-        unsafe destination.storeBytes(of: UInt16(1).bigEndian, toByteOffset: 38, as: UInt16.self)
-        unsafe destination.storeBytes(of: UInt16(0xFFFF).bigEndian, toByteOffset: 40, as: UInt16.self)
+        // Unsafe: views the bytes at `destination`. Safe: the caller's contract, `trailerCount` (50) writable bytes
+        // there.
+        var writer = AlignedBytesWriter(unsafe MutableRawSpan(_unsafeStart: destination, byteCount: ResourceMap.byteCount))
+        try? writer.write(ResourceMap.compressedData) // Can't throw: the record's 50 bytes, into 50.
+    }
+}
+
+/// The Resource Manager fork's header (``ForkLayout/resourceManager``): where its data and map are, then the one
+/// resource's length and the chunk table's count; `blockTable + 4` bytes.
+@BinaryRecord(.bigEndian)
+struct ResourceForkHeader {
+    /// Where the resource data starts: `resourceStart`.
+    @Field(Byte4.self) var dataOffset: Int
+    /// Where the map starts: the chunks' end.
+    @Field(Byte4.self) var mapOffset: Int
+    @Field(Byte4.self) var dataLength: Int
+    @Field(Byte4.self) var mapLength: Int
+    /// Zeros to `resourceStart`.
+    var unused: Padding<240>
+    /// The resource's length: the chunk table and the chunks.
+    @Field(Byte4.self) var resourceLength: Int
+    /// The chunk table's count, little-endian as decmpfs reads the table.
+    @Field(Byte4.self, .littleEndian) var chunkCount: Int
+}
+
+/// The Resource Manager's map after the chunks: one type, `cmpf`, with one resource, ID 1, unnamed, its data at 0;
+/// `mapCount` bytes.
+@BinaryRecord(.bigEndian)
+struct ResourceMap {
+    /// A copy of the header, a handle, a file reference, and attributes: zeros.
+    var unused: Padding<24>
+    /// From the map's start.
+    @Field(Byte2.self) var typeListOffset: Int
+    /// From the map's start: its end (there are no names).
+    @Field(Byte2.self) var nameListOffset: Int
+    @Field(Byte2.self) var typeCountLess1: Int
+    @Magic(ascii: "cmpf") var type: Magic
+    @Field(Byte2.self) var resourceCountLess1: Int
+    /// From the type list's start.
+    @Field(Byte2.self) var referenceListOffset: Int
+    @Field(Byte2.self) var id: Int
+    /// 0xFFFF: no name.
+    @Field(Byte2.self) var nameOffset: UInt16
+    /// The resource's attributes, its data's offset (0), and a handle: zeros.
+    var reference: Padding<8>
+
+    /// The map every compressed fork carries: computed, so it folds to constants (a `static let` checks `swift_once`).
+    static var compressedData: ResourceMap {
+        ResourceMap(
+            typeListOffset: 0x1C, nameListOffset: 0x32, typeCountLess1: 0, resourceCountLess1: 0, referenceListOffset: 0x0A,
+            id: 1, nameOffset: 0xFFFF
+        )
     }
 }
 

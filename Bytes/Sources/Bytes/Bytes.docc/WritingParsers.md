@@ -104,8 +104,8 @@ already be past the header, and a streaming parser retrying from where it stoppe
 (`@Field(bits: 4...7, expecting: 1)` says the same for one field, throwing ``BytesError/mismatch``.)
 
 A record's fields can be single bytes (`@Field(Byte.self) var bitDepth: UInt8`), bytes it skips
-(`var unused: Padding<Byte2>`), or bytes that must be zero (`var reserved: Reserved<Byte3>`); the last two
-store nothing. A format that names its byte order in its first bytes, as ELF and PCAPNG do, declares its
+(`var unused: Padding<2>`, any number of bytes), or bytes that must be zero (`var reserved: Reserved<3>`); the
+last two store nothing. A format that names its byte order in its first bytes, as ELF and PCAPNG do, declares its
 records without one, `@BinaryRecord`, and reads them from a generic parser specialized for each order:
 
 ```swift

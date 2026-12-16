@@ -41,23 +41,23 @@ enum SelfExtractor {
     @BinaryRecord(.littleEndian)
     struct FileHeader {
         @Magic(ascii: "PE\0\0") var signature: Magic
-        var machine: Padding<Byte2>
+        var machine: Padding<2>
         @Field(Byte2.self) var sectionCount: Int
-        var timeDateStamp: Padding<Byte4>
-        var symbolTable: Padding<Byte4>
-        var symbolCount: Padding<Byte4>
+        var timeDateStamp: Padding<4>
+        var symbolTable: Padding<4>
+        var symbolCount: Padding<4>
         @Field(Byte2.self) var optionalHeaderSize: Int
-        var characteristics: Padding<Byte2>
+        var characteristics: Padding<2>
     }
 
     /// A section table entry.
     @BinaryRecord(.littleEndian)
     struct SectionHeader {
-        var name: Padding<Byte8>
-        var virtualSize: Padding<Byte4>
-        var virtualAddress: Padding<Byte4>
+        var name: Padding<8>
+        var virtualSize: Padding<4>
+        var virtualAddress: Padding<4>
         @Field(Byte4.self) var rawDataSize: Int
         @Field(Byte4.self) var rawDataOffset: Int
-        var rest: Padding<Byte16>
+        var rest: Padding<16>
     }
 }

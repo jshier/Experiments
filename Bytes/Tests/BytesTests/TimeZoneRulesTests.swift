@@ -239,6 +239,64 @@ import Testing
         #expect(throws: BytesError.self) { _ = try TimeZoneRules(tzif: huge.span.bytes) }
     }
 
+    /// Mutated zone files and rules: none traps, and what parses answers (`fuzz`).
+    @Test func mutatedInputs() throws {
+        let result = try Self.fuzz(rounds: 20_000, seed: 0x7A1F)
+        #expect(result.failures == [])
+        // About 9% parse: enough for the answers to be exercised, and the rest exercise the checks.
+        #expect(result.parsed > 1_000 && result.parsed < 18_000, "\(result.parsed) parsed")
+    }
+
+    /// Zone files and POSIX rules with one to four random mutations each (a bit flipped, a byte replaced by one that
+    /// matters to the grammar, inserted, deleted, or the input cut), parsed; whatever parses is asked offsets and
+    /// periods at the ends of `Int64`, around 1970, and at random times. A trap fails the run (the test process
+    /// stops); a period that doesn't hold the time it was asked about is a failure listed.
+    static func fuzz(rounds: Int, seed: UInt64) throws -> (parsed: Int, failures: [String]) {
+        let files = try ["America/New_York", "Australia/Lord_Howe", "Africa/Casablanca", "Europe/Dublin", "America/Nuuk", "Asia/Tokyo"].map {
+            try [UInt8](Data(contentsOf: URL(fileURLWithPath: "\(zoneDirectory)/\($0)")))
+        }
+        let rules = [
+            "EST5EDT,M3.2.0,M11.1.0", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", "IST-1GMT0,M10.5.0,M3.5.0/1",
+            "<-02>2<-01>,M3.5.0/-1,M10.5.0/0", "<A>6<B>5,J60/100,J59", "EST5EDT,0/0,J365/25", "<X>3<Y>,M2.5.0/-167,M2.5.6/167",
+        ].map { Array($0.utf8) }
+        let grammar = Array("0123456789+-:,./<>MJEST".utf8) + [0, 0x7F, 0x80, 0xFF]
+        var random = SplitMix64(seed: seed)
+        func below(_ bound: Int) -> Int { Int(random.next() % UInt64(bound)) }
+        var parsed = 0
+        var failures: [String] = []
+        for round in 0..<rounds {
+            let isFile = round.isMultiple(of: 2)
+            var bytes = isFile ? files[below(files.count)] : rules[below(rules.count)]
+            for _ in 0...below(4) where !bytes.isEmpty {
+                let at = below(bytes.count)
+                switch below(5) {
+                case 0: bytes[at] ^= UInt8(1) << UInt8(below(8))
+                case 1: bytes[at] = isFile && below(2) == 0 ? [0, 0xFF, 0x7F, 0x80][below(4)] : grammar[below(grammar.count)]
+                case 2: bytes.insert(grammar[below(grammar.count)], at: at)
+                case 3: bytes.remove(at: at)
+                default: bytes.removeLast(below(bytes.count) / 4 + 1)
+                }
+            }
+            let result = isFile ? try? TimeZoneRules(tzif: bytes.span.bytes) : try? TimeZoneRules(posixRule: bytes.span.bytes)
+            guard let zone = result else { continue }
+            parsed += 1
+            var times: [Int64] = [.min, .max, .min + 1, .max - 1, 0, -1, 1 << 40, -(1 << 40)]
+            for _ in 0..<8 {
+                times.append(Int64(truncatingIfNeeded: random.next()) >> Int64(below(40)))
+            }
+            for time in times {
+                _ = zone.offset(atSecondsSince1970: time)
+                _ = zone.secondsSince1970(local: time)
+                let period = zone.period(containingLocal: time)
+                // Periods hold every time but `Int64.max` (a range's end is excluded).
+                if time != .max, !period.local.contains(time) {
+                    failures.append("round \(round): \(time) outside its period \(period.local)")
+                }
+            }
+        }
+        return (parsed, failures)
+    }
+
     static func count(_ bytes: [UInt8], at offset: Int) -> UInt32 {
         bytes[offset..<offset + 4].reduce(0) { $0 << 8 | UInt32($1) }
     }
@@ -263,5 +321,12 @@ import Testing
             failures += try TimeZoneRulesTests.mismatches(name, instants: instants, transitions: transitions, step: 1800)
         }
         #expect(failures.prefix(50) == [], "\(failures.count) mismatches")
+    }
+
+    /// The fast test's fuzz, 50 times longer, with another seed.
+    @Test func mutatedInputs() throws {
+        let result = try TimeZoneRulesTests.fuzz(rounds: 1_000_000, seed: 0x5EED)
+        #expect(result.failures.prefix(20) == [], "\(result.failures.count) failures")
+        #expect(result.parsed > 50_000)
     }
 }

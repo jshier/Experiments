@@ -57,7 +57,11 @@ Where to look:
   and making coders", "Matching libzstd 1.6.0's encoder cycle for cycle", "Errors that say what failed…".
 - Errors (which `BytesError` case, unsupported versus corrupt): "Errors that say what failed, `Compressor`'s gaps…".
 - Dates and time zones without Foundation (TZif and POSIX rules, wall time to UTC as `Calendar` resolves it, how
-  `TimeZone.current` reads `TZ`, comparing with Foundation in child processes): "Dates without Foundation".
+  `TimeZone.current` reads `TZ`, comparing with Foundation in child processes): "Dates without Foundation"; the
+  system zone's change notification without a system call, bounds tests that mutants can't pass, a test run killed by
+  `SIGPIPE` from a reference tool's input: "A buffer pool, the system zone's changes…".
+- Lifetimes through closures (`@_lifetime(copy value)` on a closure parameter), one-character literals and their
+  overloads, value generics' negative arguments, stopping a job's process tree: "Lifetimes through closures…".
 - Measuring: branch predictors memorizing repeated inputs, profilers naming inlined code: "Matching libzstd 1.6.0's
   encoder…".
 - Concurrency and parallel work: "Allocations, concurrency, and codegen", "Threads to structured concurrency", "Bytes
@@ -3575,3 +3579,65 @@ Unwrap's `Archiver`, TCA26 `b22e6c3` → `1131b24` (#360 removes autocancellatio
   so `TabSeparated` drops a header only on request.
 - **A test that compares nothing passes**: the all-zones DOS sweep finished in 0.9 s, so it now asserts it compared
   over a million times (it does).
+
+## A buffer pool, the system zone's changes, and a test runner killed by `SIGPIPE` (2026-12-15)
+
+`Writeups/Bytes-API-Review-2026-12-15.md` ("Progress", the follow-ups). BytesAsync's `AsyncBufferPool` (under
+`BlockBufferPool`, `ParallelStreamSource`'s slots, NativeMacEncodings' pieces), `TimeZoneRules.current` following the
+system's zone, `Timestamp(seconds:plusNanoseconds:)`, a fuzz of the zone parsers, `byte(at:)` codegen gates.
+
+- **Bounds tests need patterns that depend on position, and out-of-range cases on index 0.** The pool's first tests
+  filled each buffer with one byte and tried ranges past buffer 1: a pool that ignored the offset passed (every offset
+  read the same byte), and so did one without its `offset <= stride` check (past the last buffer the storage's own
+  check traps first). The review's mutants found both; a byte that encodes its buffer and offset, and ranges past
+  buffer 0 (which run into buffer 1 rather than off the storage), catch them.
+- **A read accessor over shared storage is "safe" by convention only**: nothing ties a `RawSpan` from
+  `bytes(_:at:count:)` to holding the index, so safe code can read a buffer another holder writes. `RawStorage.bytes`
+  and `BlockBufferPool.bytes` already work this way; the pool keeps the convention and its writes are `@unsafe`.
+  Changing the convention is one decision for all three.
+- **Darwin's zone-change notification costs no system call to check**: `notify_register_check` once (one Mach
+  message), then `notify_check` reads shared memory: 29 ns a check, and `Tools/syscalls` counted none in a million.
+  `notify.h` isn't in Swift's Darwin module: declare the two functions with `@_extern(c)`. CoreFoundation's zone
+  cache follows the same key (`com.apple.system.timezone`). Don't post it from a test: every process's zone resets.
+- **`ExternalTool`'s input writer killed whole test runs**: a reference tool that exits before reading all of its
+  standard input (a decoder stopping at damage) makes the next `write` raise `SIGPIPE`, and the test process dies
+  with signal 13 in the middle of an unrelated test (it showed in `damagedStreams(fixture: bzip2)`, which passes
+  alone). `F_SETNOSIGPIPE` on the pipe's write end (Darwin; `SIG_IGN` elsewhere) and `write(contentsOf:)`, which
+  throws, fix it; `/usr/bin/true` with 8 MiB of input reproduces it every time.
+- **Gate inlining with `--forbid bl`**: a `Tools/loops` row requiring the loop's load and forbidding calls fails as
+  soon as a helper like `byte(at:)` stops inlining (six of seven gates failed with it `@inline(never)`); a loop that
+  never calls it (the substring search's vector loop) can't detect that, so gate the loops that do.
+
+## Lifetimes through closures, literal overloads, and stopping a job's whole tree (2026-12-16)
+
+`Writeups/Bytes-API-Review-2026-12-15.md` ("Recommendation 6 done", "Measurements"). `rethrowing` for `~Escapable`
+results, `RawSpan.integer(at:byteCount:_:)`, value-generic `Padding<N>`/`Reserved<N>`, the part A and B regressions.
+
+- **A closure's result can depend on its parameter in 6.4**: `_ body: @_lifetime(copy value) (_ value: inout Source)
+  throws(F) -> R`, with the function `@_lifetime(copy source)`, compiles and is checked (returning a span of anything
+  else is "escapes its scope"). What doesn't work: `@_lifetime(copy 0)` (doesn't parse), `@_lifetime(copy body)` on an
+  escapable closure (an error), `@_lifetime(borrow body)` (the result escapes). A non-escaping closure can already
+  capture `~Escapable` values, so plain `rethrowing` covers bodies that only use one. `on: &reader` holds the access
+  for the whole call: a transform that reads `self` while `self.reader` is passed is an overlapping access.
+- **One-character literals pick the `Byte` overload**: with `write(_: Byte)` beside a `@_disfavoredOverload
+  write(_: StaticString)`, `write("é")` is `Byte("é")` and traps on its ASCII check (so do `expect` and `hasPrefix`).
+  Un-disfavoring the `StaticString` form would route every ASCII literal through the slower path; name the type
+  instead (`"\u{FEFF}" as StaticString`).
+- **`@inline(__always)` was declined on `write(_: StaticString)`** inside Base64's encoder, leaving a call and an
+  unfolded literal: +15% instructions at 64 bytes, from changing `write(0x3D_3D as Byte2)` to `write("==")`.
+  `@inline(always)` fixed it. A literal convenience needs a `Tools/calls` check at its hot users.
+- **A checked span load after a precondition doesn't always fold**: `byte(at:)`'s precondition plus
+  `load(fromByteOffset:)` measured the same as an unchecked load in X.509, but cost HTTPBytes' weight parsers 7–9%.
+  Precondition, then `unsafeLoad(fromUncheckedByteOffset:)`.
+- **Value generics need a space before a negative argument**: `Padding<-1>` lexes `<-` as one operator. SwiftFormat
+  0.64.8's `spaceAroundOperators` and `spaceInsideGenerics` remove the space (report in
+  `~/Scratch/swiftformat-bugs.noindex/negative-value-generic-argument`).
+- **Readers are `~Copyable`**: a helper can't read ahead from a copy, so a long check off a byte boundary needs one
+  load per group (`peek(Byte16.self, …)`), or a precondition. Writers are `inout` and can loop.
+- **`#expect` can't take a `RawSpan` receiver apart** (`__checkFunctionCall requires RawSpan conform to Escapable`):
+  call through a static helper returning `Bool`.
+- **Grep builds for `error: ` anywhere**: macro-expansion errors print after `|` and `` `- `` prefixes, not at a
+  line's start, so `'^/.*error:'` misses them. Check the build's exit status too.
+- **Stop a job by its process tree, not its group**: SwiftPM's compiler and test children start their own process
+  groups, so killing the job's group left `swift-frontend`s running. `Tools/job stop` walks descendants by parent
+  PID and start time (`stop_tree`), TERM then KILL.
