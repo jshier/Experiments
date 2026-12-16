@@ -26,7 +26,7 @@ public enum MacNames {
     public static func appendMacRoman(_ stored: RawSpan, to utf8: inout [UInt8]) -> Bool {
         let start = utf8.count
         for index in 0..<stored.byteCount {
-            let byte = stored.load(fromByteOffset: index, as: UInt8.self)
+            let byte = stored.byte(at: index)
             if byte == 0 { break }
             if byte < 0x80 {
                 utf8.append(byte == 0x2F ? 0x3A : byte)
@@ -51,7 +51,7 @@ public enum MacNames {
     public static func appendUTF8(_ stored: RawSpan, to utf8: inout [UInt8]) -> Bool {
         let start = utf8.count
         for index in 0..<stored.byteCount {
-            let byte = stored.load(fromByteOffset: index, as: UInt8.self)
+            let byte = stored.byte(at: index)
             if byte == 0 { break }
             utf8.append(byte == 0x2F ? 0x3A : byte)
         }
@@ -84,11 +84,11 @@ public enum MacNames {
         var end = stored.byteCount
         if let nul = stored.firstByteOffset(where: { $0.matching(0) }) { end = nul }
         // Trailing slashes don't make a component.
-        while end > 0, stored.load(fromByteOffset: end &- 1, as: UInt8.self) == 0x2F {
+        while end > 0, stored.byte(at: end &- 1) == 0x2F {
             end &-= 1
         }
         var start = end
-        while start > 0, stored.load(fromByteOffset: start &- 1, as: UInt8.self) != 0x2F {
+        while start > 0, stored.byte(at: start &- 1) != 0x2F {
             start &-= 1
         }
         // Repaired: APFS refuses names that aren't UTF-8.

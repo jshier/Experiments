@@ -152,7 +152,7 @@ public extension RSA.PublicKey {
         // H′ = Hash(0x00 × 8 ‖ mHash ‖ salt) must be H.
         var message = InlineArray<584, UInt8>(repeating: 0)
         for index in 0..<hashCount {
-            message[8 &+ index] = digest.byteOffsetLoad(index)
+            message[8 &+ index] = digest.byte(at: index)
         }
         for index in 0..<saltCount {
             message[8 &+ hashCount &+ index] = em[start &+ zeros &+ 1 &+ index]

@@ -70,10 +70,8 @@ package final class JobStates: @unchecked Sendable {
         case taken
     }
 
-    private struct Waiter: ~Copyable {
-        var sequence: Int
-        var continuation: Continuation<End, Never>
-    }
+    /// A wait for the job whose sequence number is the key.
+    private typealias Waiter = KeyedWaiter<End>
 
     private struct Waiters: ~Copyable {
         var queue: WaiterQueue<Waiter>
@@ -198,10 +196,8 @@ package final class JobStates: @unchecked Sendable {
     /// Resumes job `sequence`'s waiters (out of line: only a replacement waits).
     @inline(never)
     private func wake(_ sequence: Int, _ outcome: Outcome) {
-        var woken = waiters.withLock { $0.queue.removeAll { $0.sequence == sequence } }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume(returning: .outcome(outcome))
-        }
+        let woken = waiters.withLock { $0.queue.removeAll { $0.key == sequence } }
+        woken.resumeAll(returning: .outcome(outcome))
     }
 
     /// Suspends until job `sequence` is done (or the extraction stops).
@@ -230,7 +226,7 @@ package final class JobStates: @unchecked Sendable {
                 old = now
             }
             if old & ~Self.waited == State.started.rawValue, take(sequence) { return .taken }
-            waiters.queue.append(Waiter(sequence: sequence, continuation: continuation.take()!))
+            waiters.queue.append(Waiter(key: sequence, continuation: continuation.take()!))
             onWait?(sequence)
             return nil
         }
@@ -258,13 +254,11 @@ package final class JobStates: @unchecked Sendable {
 
     /// The extraction stopped: every waiter resumes, and later waits return at once.
     package func stop() {
-        var woken = waiters.withLock { waiters -> WaiterQueue<Waiter> in
+        let woken = waiters.withLock { waiters -> WaiterQueue<Waiter> in
             waiters.stopped = true
             return waiters.queue.removeAll()
         }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume(returning: .outcome(.stopped))
-        }
+        woken.resumeAll(returning: .outcome(.stopped))
     }
 }
 

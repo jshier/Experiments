@@ -2,6 +2,8 @@
 // (`WriterLocal`), the totals given to the progress before anything is written (`ExpectedWork`), and the run's tail:
 // the target closed on every path, Disk's errors and the format's composed into the format's own.
 
+import Bytes
+
 // MARK: - Per-writer values
 
 /// One value per extraction writer, made on its first use and touched only by that writer: a decoder and its buffer,
@@ -116,8 +118,7 @@ public struct ExpectedWork: Sendable, Hashable {
     public mutating func addEntry(fileBytes: UInt64?) {
         entries &+= 1
         guard let fileBytes else { return }
-        let (sum, overflow) = bytes.addingReportingOverflow(Int(clamping: fileBytes))
-        bytes = overflow ? .max : sum
+        bytes = bytes.addingSaturating(Int(clamping: fileBytes))
     }
 }
 
@@ -139,6 +140,29 @@ public extension EntryError {
         case let .disk(error): disk(error)
         case let .source(error): error
         }
+    }
+}
+
+public extension ExtractionReport where SourceFailure: DiskFailing {
+    /// The format's failures from ``failures``: each one tagged with an index in `0..<count` (others are skipped),
+    /// flattened to the format's error, made by `body`, which may skip one by returning `nil`.
+    ///
+    /// - Parameters:
+    ///   - count: The archive's entry count: tags outside `0..<count` aren't entries.
+    ///   - body: The format's failure for an entry's index, its path in the destination, and the error.
+    /// - Returns: The failures in the order they failed.
+    @export(implementation)
+    func entryFailures<Failure>(
+        count: Int, _ body: (_ index: Int, _ path: FilePath, _ error: SourceFailure) -> Failure?
+    ) -> [Failure] {
+        var mapped: [Failure] = []
+        mapped.reserveCapacity(failures.count)
+        for failure in failures where failure.tag >= 0 && failure.tag < count {
+            if let made = body(failure.tag, FilePath(failure.path), failure.error.flattened(SourceFailure.init)) {
+                mapped.append(made)
+            }
+        }
+        return mapped
     }
 }
 

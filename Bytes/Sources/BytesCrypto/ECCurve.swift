@@ -263,7 +263,7 @@ struct AffinePoint<C: PrimeCurve>: Sendable {
     init(x963 bytes: RawSpan) throws(BytesError) {
         let count = C.byteCount
         guard bytes.byteCount > 0 else { throw .insufficientData }
-        let prefix = bytes.load(fromByteOffset: 0, as: UInt8.self)
+        let prefix = bytes.byte(at: 0)
         switch prefix {
         case 0x04:
             guard bytes.byteCount == 1 &+ 2 &* count,

@@ -46,10 +46,8 @@ enum Fixtures {
 
     /// Every line of the manifest.
     static func references() throws -> [Reference] {
-        let text = try String(contentsOf: TestData.directory(set: set).appending(path: "reference/manifest.tsv"), encoding: .utf8)
-        return text.split(separator: "\n").map { line in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            return Reference(
+        try TabSeparated.rows(contentsOf: TestData.directory(set: set).appending(path: "reference/manifest.tsv")).map { fields in
+            Reference(
                 fixture: fields[0], tool: fields[1], succeeded: fields[2] == "ok", name: fields[3],
                 finderInfo: fields[5] == "-" ? nil : hex(fields[5]), birth: Int(fields[6]) ?? 0, modification: Int(fields[7]) ?? 0,
                 mode: UInt16(fields[8], radix: 8) ?? 0

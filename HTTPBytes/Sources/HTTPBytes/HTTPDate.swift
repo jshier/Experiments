@@ -1,9 +1,4 @@
 public import Bytes
-#if canImport(Darwin)
-internal import Darwin
-#elseif canImport(Glibc)
-internal import Glibc
-#endif
 
 /// A point in time as HTTP fields carry it (`Date`, `Last-Modified`, `Expires`, `If-Modified-Since`, `Retry-After`):
 /// whole seconds since 1970-01-01 00:00:00 UTC (RFC 9110 §5.6.7).
@@ -30,12 +25,7 @@ public struct HTTPDate: Sendable, Hashable, Comparable {
     public static func <(lhs: Self, rhs: Self) -> Bool { lhs.secondsSince1970 < rhs.secondsSince1970 }
 
     /// The current time, to the second (the system's real-time clock).
-    public static var now: HTTPDate {
-        var time = timespec()
-        // Unsafe: a pointer to a local for the call. Safe: `clock_gettime` writes one `timespec` there and keeps nothing.
-        _ = unsafe clock_gettime(CLOCK_REALTIME, &time)
-        return HTTPDate(secondsSince1970: Int64(time.tv_sec))
-    }
+    public static var now: HTTPDate { HTTPDate(secondsSince1970: Timestamp.now.seconds) }
 
     /// The date of a calendar date and time (UTC; years 0–9999), or `nil` if there's no such date and time.
     public init?(year: Int, month: Int, day: Int, hour: Int = 0, minute: Int = 0, second: Int = 0) {
@@ -99,10 +89,12 @@ public struct HTTPDate: Sendable, Hashable, Comparable {
     /// The date's calendar fields (UTC), for dates from year 0 to 9999 (others are given as the first or last second those
     /// years allow, as when written).
     public var components: Components {
-        let (days, time) = Self.daysAndTime(Swift.min(Swift.max(secondsSince1970, -62_167_219_200), 253_402_300_799))
-        let (year, month, day) = Self.civil(days: days)
-        return Components(year: year, month: month, day: day, hour: time / 3600, minute: time / 60 % 60, second: time % 60,
-                          weekday: Self.weekday(days: days))
+        let (days, time) = UTCDateTime.daysAndSecond(
+            secondsSince1970: Swift.min(Swift.max(secondsSince1970, -62_167_219_200), 253_402_300_799)
+        )
+        let (year, month, day) = UTCDateTime.civilDate(daysSince1970: days)
+        return Components(year: Int(year), month: month, day: day, hour: time / 3600, minute: time / 60 % 60,
+                          second: time % 60, weekday: UTCDateTime.weekday(daysSince1970: days))
     }
 
     /// The length of an IMF-fixdate: 29 bytes.
@@ -178,49 +170,19 @@ public struct HTTPDateCache: Sendable {
 // MARK: - Calendar arithmetic
 
 extension HTTPDate {
-    /// Days since 1970-01-01 of a proleptic Gregorian date (`month` 1–12): Hinnant's `days_from_civil`, no branches.
-    @inlinable
-    static func days(year: Int, month: Int, day: Int) -> Int {
-        let y = year &- (month <= 2 ? 1 : 0)
-        let era = (y >= 0 ? y : y &- 399) / 400
-        let yearOfEra = y &- era &* 400
-        let dayOfYear = (153 &* (month > 2 ? month &- 3 : month &+ 9) &+ 2) / 5 &+ day &- 1
-        let dayOfEra = yearOfEra &* 365 &+ yearOfEra / 4 &- yearOfEra / 100 &+ dayOfYear
-        return era &* 146_097 &+ dayOfEra &- 719_468
+    /// The weekday (0 is Sunday) of the day `seconds` since 1970 falls in.
+    @inlinable @inline(__always)
+    static func weekday(seconds: Int64) -> Int {
+        UTCDateTime.weekday(daysSince1970: UTCDateTime.daysAndSecond(secondsSince1970: seconds).days)
     }
 
-    /// The date `days` after 1970-01-01: Hinnant's `civil_from_days`.
-    @inlinable
-    static func civil(days: Int) -> (year: Int, month: Int, day: Int) {
-        let z = days &+ 719_468
-        let era = (z >= 0 ? z : z &- 146_096) / 146_097
-        let dayOfEra = z &- era &* 146_097
-        let yearOfEra = (dayOfEra &- dayOfEra / 1460 &+ dayOfEra / 36_524 &- dayOfEra / 146_096) / 365
-        let dayOfYear = dayOfEra &- (365 &* yearOfEra &+ yearOfEra / 4 &- yearOfEra / 100)
-        let shiftedMonth = (5 &* dayOfYear &+ 2) / 153
-        let day = dayOfYear &- (153 &* shiftedMonth &+ 2) / 5 &+ 1
-        let month = shiftedMonth < 10 ? shiftedMonth &+ 3 : shiftedMonth &- 9
-        return (yearOfEra &+ era &* 400 &+ (month <= 2 ? 1 : 0), month, day)
-    }
-
-    /// The weekday of the day `days` after 1970-01-01 (a Thursday): 0 is Sunday.
-    @inlinable
-    static func weekday(days: Int) -> Int { (days % 7 &+ 11) % 7 }
-
-    /// Whole days since 1970 and the seconds into the last one.
-    @inlinable
-    static func daysAndTime(_ seconds: Int64) -> (days: Int, time: Int) {
-        let value = Int(seconds)
-        let days = value >= 0 ? value / 86_400 : (value &- 86_399) / 86_400
-        return (days, value &- days &* 86_400)
-    }
-
-    /// The days in `month` of `year`: 30 or 31 by the month's parity, which flips after July; February 28 or 29.
+    /// The days in `month` (1–12) of `year`: 30 or 31 by the month's parity, which flips after July; February 28 or 29.
+    /// Kept rather than `UTCDateTime.dayCount(inMonth:year:)`, which also answers months outside 1–12: its switch compiles
+    /// to two bit tests and a second copy of the checks after it (10 instructions more in `seconds(year:…)`).
     @inlinable
     static func daysInMonth(_ month: Int, _ year: Int) -> Int {
         guard month == 2 else { return 30 &+ ((month ^ (month &>> 3)) & 1) }
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-        return leap ? 29 : 28
+        return UTCDateTime.isLeapYear(year) ? 29 : 28
     }
 
     /// Seconds since 1970 of a date and time, checked: `nil` unless it exists. A second of 60 is a leap second, so only at
@@ -232,8 +194,8 @@ extension HTTPDate {
         if second == 60 {
             guard hour == 23, minute == 59, year != 9999 || month != 12 || day != 31 else { return nil }
         }
-        let days = Self.days(year: year, month: month, day: day)
-        return Int64(days &* 86_400 &+ hour &* 3600 &+ minute &* 60 &+ second)
+        let days = UTCDateTime.daysSince1970(year: Int64(year), month: month, day: day)
+        return days &* 86_400 &+ Int64(hour &* 3600 &+ minute &* 60 &+ second)
     }
 }
 
@@ -318,7 +280,7 @@ extension HTTPDate {
             second: digit(third, 7) &* 10 &+ digit(fourth, 3)
         ) else { return nil }
         // The day name must be the date's.
-        let weekday = Self.weekday(days: daysAndTime(seconds &- (digit(third, 7) &* 10 &+ digit(fourth, 3) == 60 ? 1 : 0)).days)
+        let weekday = Self.weekday(seconds: seconds &- (digit(third, 7) &* 10 &+ digit(fourth, 3) == 60 ? 1 : 0))
         guard UInt32(truncatingIfNeeded: first) & 0xFF_FFFF == dayNames[weekday] else { return nil }
         return seconds
     }
@@ -329,37 +291,36 @@ extension HTTPDate {
     static func obsoleteDate(_ value: RawSpan, reference: HTTPDate?) -> Int64? {
         let count = value.byteCount
         var bad = false
-        func byte(_ offset: Int) -> UInt8 { value.load(fromByteOffset: offset, as: UInt8.self) }
         func number(_ offset: Int, _ length: Int) -> Int {
             var result = 0
             for index in offset..<offset &+ length {
-                let digit = byte(index) &- 0x30
+                let digit = value.byte(at: index) &- 0x30
                 bad = bad || digit > 9
                 result = result &* 10 &+ Int(digit)
             }
             return result
         }
         func letters(_ offset: Int) -> UInt32 {
-            UInt32(byte(offset)) | UInt32(byte(offset &+ 1)) &<< 8 | UInt32(byte(offset &+ 2)) &<< 16
+            UInt32(value.byte(at: offset)) | UInt32(value.byte(at: offset &+ 1)) &<< 8 | UInt32(value.byte(at: offset &+ 2)) &<< 16
         }
-        func expect(_ offset: Int, _ expected: UInt8) { bad = bad || byte(offset) != expected }
+        func expect(_ offset: Int, _ expected: UInt8) { bad = bad || value.byte(at: offset) != expected }
         func time(_ offset: Int) -> (Int, Int, Int) {
             expect(offset &+ 2, 0x3A)
             expect(offset &+ 5, 0x3A)
             return (number(offset, 2), number(offset &+ 3, 2), number(offset &+ 6, 2))
         }
 
-        if count == 24, byte(3) == 0x20 {
+        if count == 24, value.byte(at: 3) == 0x20 {
             // asctime: "Sun Nov  6 08:49:37 1994" (the day space-padded or two digits).
             expect(7, 0x20)
             expect(10, 0x20)
             expect(19, 0x20)
             let month = Self.month(letters(4))
-            let day = byte(8) == 0x20 ? number(9, 1) : number(8, 2)
+            let day = value.byte(at: 8) == 0x20 ? number(9, 1) : number(8, 2)
             let (hour, minute, second) = time(11)
             let year = number(20, 4)
             guard !bad, let seconds = Self.seconds(year: year, month: month, day: day, hour: hour, minute: minute, second: second),
-                  letters(0) == dayNames[weekday(days: daysAndTime(seconds &- (second == 60 ? 1 : 0)).days)] else { return nil }
+                  letters(0) == dayNames[weekday(seconds: seconds &- (second == 60 ? 1 : 0))] else { return nil }
             return seconds
         }
         // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT": a full day name of 6–9 letters, then 24 bytes.
@@ -380,16 +341,17 @@ extension HTTPDate {
         guard !bad else { return nil }
         // The year with those last two digits at most 50 years after the reference date (RFC 9110 §5.6.7).
         let referenceDate = reference ?? .now
-        let referenceYear = civil(days: daysAndTime(referenceDate.secondsSince1970).days).year
+        let (referenceDays, referenceTime) = UTCDateTime.daysAndSecond(secondsSince1970: referenceDate.secondsSince1970)
+        let referenceCivil = UTCDateTime.civilDate(daysSince1970: referenceDays)
+        let referenceYear = Int(referenceCivil.year)
         // Years from 49 before the reference's to 50 after it; in the 50th, the date and time decide.
         var year = referenceYear &- referenceYear % 100 &+ twoDigitYear
         if year > referenceYear &+ 50 { year &-= 100 } else if year <= referenceYear &- 50 { year &+= 100 }
         guard var seconds = Self.seconds(year: year, month: month, day: day, hour: hour, minute: minute, second: second) else { return nil }
         if year == referenceYear &+ 50 {
             // The reference moved 50 years on (its month, day, and time of day kept).
-            let (referenceDays, referenceTime) = daysAndTime(referenceDate.secondsSince1970)
-            let (_, referenceMonth, referenceDay) = civil(days: referenceDays)
-            let fiftyYearsOn = Int64(Self.days(year: year, month: referenceMonth, day: referenceDay) &* 86_400 &+ referenceTime)
+            let fiftyYearsOn = UTCDateTime.daysSince1970(year: Int64(year), month: referenceCivil.month, day: referenceCivil.day) &* 86_400
+                &+ Int64(referenceTime)
             if seconds > fiftyYearsOn {
                 year &-= 100
                 guard let earlier = Self.seconds(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
@@ -398,9 +360,9 @@ extension HTTPDate {
             }
         }
         // The full day name must be the date's.
-        let name = longDayName(weekday(days: daysAndTime(seconds &- (second == 60 ? 1 : 0)).days)).bytes
+        let name = longDayName(weekday(seconds: seconds &- (second == 60 ? 1 : 0))).bytes
         guard name.byteCount == nameLength else { return nil }
-        for index in 0..<nameLength where name.load(fromByteOffset: index, as: UInt8.self) != byte(index) {
+        for index in 0..<nameLength where name.byte(at: index) != value.byte(at: index) {
             return nil
         }
         return seconds
@@ -422,10 +384,11 @@ extension HTTPDate {
     static func imfFixdateWords(_ seconds: Int64) -> (UInt64, UInt64, UInt64, UInt64) {
         // Years 0 to 9999: 0000-01-01T00:00:00 is -62,167,219,200; 9999-12-31T23:59:59 is 253,402,300,799.
         let clamped = Swift.min(Swift.max(seconds, -62_167_219_200), 253_402_300_799)
-        let (days, time) = daysAndTime(clamped)
-        let (year, month, day) = civil(days: days)
+        let (days, time) = UTCDateTime.daysAndSecond(secondsSince1970: clamped)
+        let (longYear, month, day) = UTCDateTime.civilDate(daysSince1970: days)
+        let year = Int(longYear)
         let hour = time / 3600, minute = time / 60 % 60, second = time % 60
-        let first = UInt64(dayNames[weekday(days: days)]) | 0x2C_0000_00 | 0x20_0000_0000
+        let first = UInt64(dayNames[UTCDateTime.weekday(daysSince1970: days)]) | 0x2C_0000_00 | 0x20_0000_0000
             | twoDigits(day) &<< 40 | 0x2000_0000_0000_0000
         let century = (year &* 5243) &>> 19
         let second8 = UInt64(monthNames[month &- 1]) | 0x2000_0000 | twoDigits(century) &<< 32

@@ -161,10 +161,10 @@ public struct TLSRecordProtection: Sendable {
         sequence &+= 1
         // The inner plaintext: content, then the type, then zero padding.
         var end = encryptedLength
-        while end > 0 && plaintext.bytes.load(fromByteOffset: end &- 1, as: UInt8.self) == 0 {
+        while end > 0 && plaintext.bytes.byte(at: end &- 1) == 0 {
             end &-= 1
         }
-        guard end > 0, let type = TLSContentType(rawValue: plaintext.bytes.load(fromByteOffset: end &- 1, as: UInt8.self)),
+        guard end > 0, let type = TLSContentType(rawValue: plaintext.bytes.byte(at: end &- 1)),
               type != .changeCipherSpec else {
             throw .unexpectedMessage
         }
@@ -572,7 +572,7 @@ extension TLSRecordOpener: ResettableByteTransform {
                 switch TLSContentType(rawValue: type) {
                 case .applicationData:
                     break
-                case .changeCipherSpec where allowsChangeCipherSpec && length == 1 && body.load(fromByteOffset: 0, as: UInt8.self) == 1:
+                case .changeCipherSpec where allowsChangeCipherSpec && length == 1 && body.byte(at: 0) == 1:
                     // Not inside a handshake message split across records.
                     guard handshakeCarry.isEmpty else { throw TLSAlert.decodeError }
                     consumed = reader.byteOffset
@@ -594,7 +594,7 @@ extension TLSRecordOpener: ResettableByteTransform {
                     if opened.type == .alert {
                         // An alert: exactly a level and a description.
                         guard opened.count == 2 else { throw TLSAlert.decodeError }
-                        guard let received = TLSAlert(rawValue: span.bytes.load(fromByteOffset: 1, as: UInt8.self)) else { throw TLSAlert.illegalParameter }
+                        guard let received = TLSAlert(rawValue: span.bytes.byte(at: 1)) else { throw TLSAlert.illegalParameter }
                         receivedAlert = true
                         alert = received
                     } else if opened.type == .handshake {

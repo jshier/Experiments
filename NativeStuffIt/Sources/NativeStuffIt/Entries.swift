@@ -1,4 +1,4 @@
-import Bytes
+public import Bytes
 public import Disk
 
 /// One entry of a StuffIt archive: a file (with a data fork, and a resource fork if it has one) or a folder.

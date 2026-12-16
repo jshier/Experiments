@@ -247,6 +247,30 @@ struct BZip2DecoderTests {
         #expect(BZip2CRC.tables == expected)
     }
 
+    /// The CRC as a `RunningChecksum` over spans: CRC-32/BZIP2's check value, a bit-by-bit CRC at every length to 300
+    /// (the tables' tails and the folding's 64-byte start) and a long input, whole and in pieces.
+    @Test func crcAsRunningChecksum() {
+        #expect(BZip2CRC.checksum(Array("123456789".utf8).span.bytes) == 0xFC89_1918)
+        #expect(BZip2CRC.initialValue == 0)
+        var rng = SplitMix64(seed: 2)
+        let bytes = (0..<5000).map { _ in UInt8(truncatingIfNeeded: rng.next()) }
+        func bitwise(_ data: ArraySlice<UInt8>) -> UInt32 {
+            var crc: UInt32 = 0xFFFF_FFFF
+            for byte in data {
+                crc ^= UInt32(byte) << 24
+                for _ in 0..<8 {
+                    crc = crc & 0x8000_0000 != 0 ? crc << 1 ^ 0x04C1_1DB7 : crc << 1
+                }
+            }
+            return ~crc
+        }
+        for length in Array(0...300) + [5000] {
+            let data = Array(bytes.prefix(length))
+            #expect(BZip2CRC.checksum(data.span.bytes) == bitwise(bytes.prefix(length)), "length \(length)")
+        }
+        #expect(checksumInPieces(BZip2CRC.self, bytes) == bitwise(bytes[...]))
+    }
+
     @Test func decodesConcatenatedStreams() {
         let text = samples().first { $0.name == "text" }!.bytes
         let first = Array(text.prefix(150_000))

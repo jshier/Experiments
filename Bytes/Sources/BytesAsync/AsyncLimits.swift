@@ -175,7 +175,7 @@ public final class AsyncIndexPool: Sendable {
     /// (indexes released recently, whose memory is warm, stay first).
     @inlinable
     public func activateAll() {
-        var handed = state.withLock { state -> WaiterQueue<Handed> in
+        let handed = state.withLock { state -> WaiterQueue<Handed> in
             guard state.active < count else { return WaiterQueue() }
             // Storage only when two or more wait (it's usually nobody): the first handed takes the queue's own slot.
             var handed = WaiterQueue<Handed>(capacity: min(state.waiters.count, count &- state.active) &- 1)
@@ -192,8 +192,9 @@ public final class AsyncIndexPool: Sendable {
             state.active = count
             return handed
         }
-        while let next = handed.popFirst() {
-            next.waiter.resume(returning: next.index)
+        handed.drain { next in
+            let index = next.index
+            next.waiter.resume(returning: index)
         }
     }
 
@@ -214,14 +215,12 @@ public final class AsyncIndexPool: Sendable {
     /// still come back.
     @inlinable
     public func close() {
-        var waiters = state.withLock { state -> WaiterQueue<Continuation<Int?, Never>> in
+        let waiters = state.withLock { state -> WaiterQueue<Continuation<Int?, Never>> in
             guard !state.closed else { return WaiterQueue() }
             state.closed = true
             return state.waiters.removeAll()
         }
-        while let waiter = waiters.popFirst() {
-            waiter.resume(returning: nil)
-        }
+        waiters.resumeAll(returning: nil)
     }
 }
 

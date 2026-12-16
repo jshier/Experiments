@@ -232,7 +232,7 @@ package struct XZDecoder: ~Copyable {
                 stage = .blockStart
 
             case .blockStart:
-                let sizeByte = Int(bytes.load(fromByteOffset: 0, as: UInt8.self))
+                let sizeByte = Int(bytes.byte(at: 0))
                 if sizeByte == 0 {
                     // The index's indicator.
                     indexCRC = CRC32()
@@ -252,7 +252,7 @@ package struct XZDecoder: ~Copyable {
                 )
 
             case .chunk:
-                let control = Byte(bytes.load(fromByteOffset: 0, as: UInt8.self))
+                let control = Byte(bytes.byte(at: 0))
                 if control == 0 {
                     position &+= 1
                     if rawDictionarySize != nil {
@@ -400,7 +400,7 @@ package struct XZDecoder: ~Copyable {
                     }
                     continue
                 }
-                for index in 0..<available where bytes.load(fromByteOffset: index, as: UInt8.self) != 0 {
+                for index in 0..<available where bytes.byte(at: index) != 0 {
                     stage = .streamHeader
                     break
                 }

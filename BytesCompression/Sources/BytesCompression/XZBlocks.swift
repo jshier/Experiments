@@ -158,7 +158,7 @@ package extension LZMA2Decoder {
         _ block: RawSpan, unpaddedSize: Int, check: XZCheck, into output: UnsafeMutableRawBufferPointer
     ) throws(BytesError) {
         guard block.byteCount > 0 else { throw .insufficientData }
-        let sizeByte = Int(block.load(fromByteOffset: 0, as: UInt8.self))
+        let sizeByte = Int(block.byte(at: 0))
         // The index's indicator where its record says a block is.
         guard sizeByte != 0 else { throw .mismatch }
         let result: (consumed: Int, unpadded: Int, end: Int)

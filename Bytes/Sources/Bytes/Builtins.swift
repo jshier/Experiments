@@ -85,3 +85,42 @@ public extension Bits {
     @export(implementation)
     var bitReversed: Self { Self(_unchecked: rawValue.bitReversed &>> UInt8(8 &- width)) }
 }
+
+// MARK: - Rotation
+
+// Hashes and ciphers rotate words (SHA, BLAKE2, XXH, ChaCha20, the legacy archive ciphers); the standard library has
+// no rotate. Masking shifts make any count work (taken modulo the width) and compile to one `ror` on ARM (a rotate left
+// is a rotate right by the width minus the count). Unsigned only: a signed `&>>` copies the sign bit in.
+
+public extension FixedWidthInteger where Self: UnsignedInteger {
+    /// The value rotated left by `count` bits: bits shifted out at the top come back in at the bottom.
+    ///
+    /// ```swift
+    /// let mixed = (state &+ input &* prime2).rotatedLeft(by: 13) &* prime1
+    /// ```
+    ///
+    /// - Parameter count: The bits to rotate by, taken modulo `bitWidth`.
+    /// - Returns: The rotated value.
+    @export(implementation) @inline(__always)
+    func rotatedLeft(by count: Int) -> Self { self &<< count | self &>> (Self.bitWidth &- count) }
+
+    /// The value rotated right by `count` bits: bits shifted out at the bottom come back in at the top.
+    ///
+    /// - Parameter count: The bits to rotate by, taken modulo `bitWidth`.
+    /// - Returns: The rotated value.
+    @export(implementation) @inline(__always)
+    func rotatedRight(by count: Int) -> Self { self &>> count | self &<< (Self.bitWidth &- count) }
+}
+
+public extension FixedWidthInteger {
+    /// The sum, or the nearest representable value when it overflows: `.max` past the top, `.min` past the bottom (for
+    /// sizes and totals from hostile input that mustn't wrap or trap).
+    ///
+    /// - Parameter other: The value to add.
+    /// - Returns: `self + other`, clamped to the type's range.
+    @export(implementation) @inline(__always)
+    func addingSaturating(_ other: Self) -> Self {
+        let (sum, overflow) = addingReportingOverflow(other)
+        return overflow ? (other > 0 ? .max : .min) : sum
+    }
+}

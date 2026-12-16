@@ -121,7 +121,7 @@ public final class AEAArchive: Sendable {
             secrets.reserveCapacity(segmentCount)
             var expectedMAC = Key32(repeating: 0)
             for index in 0..<32 {
-                expectedMAC[index] = prologue.firstClusterMAC.load(fromByteOffset: index, as: UInt8.self)
+                expectedMAC[index] = prologue.firstClusterMAC.byte(at: index)
             }
             var offset = prologue.byteCount
             var rawOffset = 0
@@ -304,10 +304,10 @@ struct SegmentSecrets: Sendable {
         self.mac = Key32(repeating: 0)
         self.checksum = InlineArray(repeating: 0)
         for index in 0..<32 {
-            self.mac[index] = mac.load(fromByteOffset: index, as: UInt8.self)
+            self.mac[index] = mac.byte(at: index)
         }
         for index in 0..<checksum.byteCount {
-            self.checksum[index] = checksum.load(fromByteOffset: index, as: UInt8.self)
+            self.checksum[index] = checksum.byte(at: index)
         }
     }
 }

@@ -10,23 +10,37 @@ import Testing
 extension LZMA2Decoder {
     /// Decodes a `.lzma` file (LZMA-Alone, what `xz --format=lzma` and the LZMA SDK's `lzma` write): a 13-byte header
     /// (the properties byte, the dictionary size, and the decompressed size or all ones for none), then a raw LZMA
-    /// stream. The tests' own: no client reads these files, so the package decodes only the raw stream.
+    /// stream. The header is read by `LZMAProperties.alone(_:)`; the package decodes only the raw stream.
     ///
     /// - Returns: The number of input bytes decoded.
     mutating func decompressLZMAFile(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
-        guard input.byteCount >= 13 else { throw .insufficientData }
-        let dictionarySize = Int(UInt32(littleEndian: input.load(fromByteOffset: 1, as: UInt32.self)))
-        let properties = try LZMAProperties(byte: input.load(fromByteOffset: 0, as: UInt8.self), dictionarySize: dictionarySize)
-        let size = UInt64(littleEndian: input.load(fromByteOffset: 5, as: UInt64.self))
+        let (properties, size) = try LZMAProperties.alone(input)
         let decodedSize: Int?
-        if size == .max {
-            decodedSize = nil
+        if let size {
+            guard let exact = Int(exactly: size) else { throw .insufficientCapacity }
+            decodedSize = exact
         } else {
-            guard size <= UInt64(Int.max) else { throw .insufficientCapacity }
-            decodedSize = Int(size)
+            decodedSize = nil
         }
-        return try 13 + decompressAll(input.extracting(13...), properties: properties, into: &output, decodedSize: decodedSize)
+        let headerSize = LZMAProperties.aloneHeaderSize
+        return try headerSize + decompressAll(input.extracting(headerSize...), properties: properties, into: &output, decodedSize: decodedSize)
     }
+}
+
+/// The checksum of `bytes` through `RunningChecksum`'s generic surface: updated in pieces of 1 to 200 bytes (some
+/// long enough to fold), continued from `init(continuing:)` halfway.
+func checksumInPieces<C: RunningChecksum>(_: C.Type, _ bytes: [UInt8]) -> C.Value {
+    var checksum = C()
+    var offset = 0
+    var step = 1
+    while offset < bytes.count {
+        let end = min(offset + step, bytes.count)
+        checksum.update(bytes.span.bytes.extracting(offset..<end))
+        if offset < bytes.count / 2, end >= bytes.count / 2 { checksum = C(continuing: checksum.value) }
+        offset = end
+        step = step * 7 % 200 + 1
+    }
+    return checksum.value
 }
 
 // MARK: - The reference library
@@ -473,6 +487,30 @@ struct LZMADecoderTests {
         #expect(throws: BytesError.invalidValue) { _ = try LZMAProperties(byte: 225, dictionarySize: 0) }
     }
 
+    /// `.lzma` headers (liblzma's and crafted) and 7z's 5 property bytes: the fields in place, an unknown size as nil,
+    /// short input as `.insufficientData` before an invalid properties byte's `.invalidValue`.
+    @Test func readsLZMAHeaders() throws {
+        let data = Array(lzmaSamples().first { $0.name == "records" }!.bytes.prefix(10_000))
+        let file = lzmaAloneCompress(data, options: lzmaOptions(preset: 1, dictionary: 1 << 16, lc: 1, lp: 2, pb: 3))
+        let (properties, size) = try LZMAProperties.alone(file.span.bytes)
+        #expect(try properties == LZMAProperties(literalContextBits: 1, literalPositionBits: 2, positionBits: 3, dictionarySize: 1 << 16))
+        #expect(size == nil) // liblzma's encoder writes all ones and an end marker.
+
+        let header: [UInt8] = [0x5D, 0x00, 0x00, 0x80, 0x00, 0x39, 0x30, 0, 0, 0, 0, 0, 0x01]
+        let known = try LZMAProperties.alone(header.span.bytes)
+        #expect(try known.properties == LZMAProperties(byte: 0x5D, dictionarySize: 8 << 20))
+        #expect(known.decodedSize == 0x0100_0000_0000_3039)
+        #expect(try LZMAProperties(sevenZipProperties: header.span.bytes.extracting(..<5)) == known.properties)
+        #expect(LZMAProperties.aloneHeaderSize == 13)
+
+        #expect(throws: BytesError.insufficientData) { _ = try LZMAProperties.alone(header.span.bytes.extracting(..<12)) }
+        #expect(throws: BytesError.insufficientData) { _ = try LZMAProperties(sevenZipProperties: header.span.bytes.extracting(..<4)) }
+        let invalid = [225] + header.dropFirst()
+        #expect(throws: BytesError.invalidValue) { _ = try LZMAProperties.alone(invalid.span.bytes) }
+        #expect(throws: BytesError.insufficientData) { _ = try LZMAProperties.alone(invalid.span.bytes.extracting(..<12)) }
+        #expect(throws: BytesError.invalidValue) { _ = try LZMAProperties(sevenZipProperties: invalid.span.bytes) }
+    }
+
     // MARK: Malformed input
 
     /// Bytes of small files changed, and truncations: decoding throws or succeeds, never traps or reads outside the
@@ -573,6 +611,8 @@ struct LZMADecoderTests {
             #expect(CRC64.checksum(data.span.bytes) == expected, "length \(length)")
             #expect(CRC64.checksum(data.span.bytes.extracting(1000...), continuing: CRC64.checksum(data.span.bytes.extracting(..<1000))) == expected)
         }
+        #expect(CRC64.initialValue == 0)
+        #expect(checksumInPieces(CRC64.self, long) == CRC64.checksum(long.span.bytes))
     }
 }
 

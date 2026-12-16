@@ -28,7 +28,7 @@ public enum HTTPPercentEncoding {
             if found > 0 { try FieldGrammar.write(rest.extracting(0..<found), to: &writer) }
             position &+= found
             guard position &+ 2 < count else { throw .invalidPercentEncoding }
-            let high = hexValue(FieldGrammar.byte(bytes, position &+ 1)), low = hexValue(FieldGrammar.byte(bytes, position &+ 2))
+            let high = hexValue(bytes.byte(at: position &+ 1)), low = hexValue(bytes.byte(at: position &+ 2))
             guard high < 16, low < 16 else { throw .invalidPercentEncoding }
             try FieldGrammar.write(high &<< 4 | low, to: &writer)
             position &+= 3
@@ -44,8 +44,8 @@ public enum HTTPPercentEncoding {
         while position < bytes.byteCount {
             guard let found = bytes.firstByteOffset(where: { $0.matching(0x25) }, from: position) else { break }
             position = found
-            guard position &+ 2 < bytes.byteCount, hexValue(FieldGrammar.byte(bytes, position &+ 1)) < 16,
-                  hexValue(FieldGrammar.byte(bytes, position &+ 2)) < 16 else { throw .invalidPercentEncoding }
+            guard position &+ 2 < bytes.byteCount, hexValue(bytes.byte(at: position &+ 1)) < 16,
+                  hexValue(bytes.byte(at: position &+ 2)) < 16 else { throw .invalidPercentEncoding }
             escapes &+= 1
             position &+= 3
         }
@@ -86,14 +86,14 @@ public struct HTTPTargetComponents: ~Escapable {
             query = nil
             return
         }
-        if end > 0, FieldGrammar.byte(target, 0) == 0x2F {
+        if end > 0, target.byte(at: 0) == 0x2F {
             form = .origin
             scheme = nil
             authority = nil
             (path, query) = Self.pathAndQuery(target)
             return
         }
-        if end == 1, FieldGrammar.byte(target, 0) == 0x2A {
+        if end == 1, target.byte(at: 0) == 0x2A {
             form = .asterisk
             scheme = nil
             authority = nil
@@ -104,15 +104,15 @@ public struct HTTPTargetComponents: ~Escapable {
         // absolute-form: `scheme ":"`, then `//authority` if it's there, then the path and query.
         form = .absolute
         var colon = 0
-        while colon < end, FieldGrammar.byte(target, colon) != 0x3A {
+        while colon < end, target.byte(at: colon) != 0x3A {
             colon &+= 1
         }
         scheme = target.extracting(0..<colon)
         let rest = colon < end ? colon &+ 1 : end
-        if rest &+ 1 < end, FieldGrammar.byte(target, rest) == 0x2F, FieldGrammar.byte(target, rest &+ 1) == 0x2F {
+        if rest &+ 1 < end, target.byte(at: rest) == 0x2F, target.byte(at: rest &+ 1) == 0x2F {
             let authorityStart = rest &+ 2
             var authorityEnd = authorityStart
-            while authorityEnd < end, case let byte = FieldGrammar.byte(target, authorityEnd), byte != 0x2F, byte != 0x3F {
+            while authorityEnd < end, case let byte = target.byte(at: authorityEnd), byte != 0x2F, byte != 0x3F {
                 authorityEnd &+= 1
             }
             authority = target.extracting(authorityStart..<authorityEnd)
@@ -160,7 +160,7 @@ public struct HTTPPathSegments: ~Escapable {
     init(_ path: RawSpan) {
         bytes = path
         // The first `/` opens the first segment; an empty path has none.
-        position = path.byteCount > 0 && FieldGrammar.byte(path, 0) == 0x2F ? 1 : (path.byteCount == 0 ? 1 : 0)
+        position = path.byteCount > 0 && path.byte(at: 0) == 0x2F ? 1 : (path.byteCount == 0 ? 1 : 0)
     }
 
     /// The next segment, or `nil` at the end.
@@ -206,7 +206,7 @@ public struct HTTPQueryItems: ~Escapable {
     @inlinable
     @_lifetime(copy self)
     public mutating func next() -> HTTPQueryItem? {
-        while position < bytes.byteCount, FieldGrammar.byte(bytes, position) == 0x26 {
+        while position < bytes.byteCount, bytes.byte(at: position) == 0x26 {
             position &+= 1
         }
         guard position < bytes.byteCount else { return nil }
@@ -301,8 +301,8 @@ public struct HTTPContentDisposition: ~Escapable {
         }
         var position = 0
         while position < text.byteCount {
-            if escaped, FieldGrammar.byte(text, position) == 0x5C { position &+= 1 }
-            guard check.accept(FieldGrammar.byte(text, position)) else { throw .invalidParameter }
+            if escaped, text.byte(at: position) == 0x5C { position &+= 1 }
+            guard check.accept(text.byte(at: position)) else { throw .invalidParameter }
             position &+= 1
         }
         guard check.isComplete else { throw .invalidParameter }
@@ -376,10 +376,10 @@ public enum HTTPExtendedValue {
         var check = FileNameTextCheck()
         var position = 0
         while position < text.byteCount {
-            var byte = FieldGrammar.byte(text, position)
+            var byte = text.byte(at: position)
             if byte == 0x25 {
-                guard position &+ 2 < text.byteCount, case let high = HTTPPercentEncoding.hexValue(FieldGrammar.byte(text, position &+ 1)),
-                      case let low = HTTPPercentEncoding.hexValue(FieldGrammar.byte(text, position &+ 2)), high < 16, low < 16
+                guard position &+ 2 < text.byteCount, case let high = HTTPPercentEncoding.hexValue(text.byte(at: position &+ 1)),
+                      case let low = HTTPPercentEncoding.hexValue(text.byte(at: position &+ 2)), high < 16, low < 16
                 else { throw .invalidPercentEncoding }
                 byte = high &<< 4 | low
                 position &+= 2

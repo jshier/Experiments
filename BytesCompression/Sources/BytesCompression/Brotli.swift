@@ -92,7 +92,7 @@ enum Brotli {
         let wordStart = count
         var index = 0
         while index < wordLength {
-            output[count] = dictionary.load(fromByteOffset: start &+ index, as: UInt8.self)
+            output[count] = dictionary.byte(at: start &+ index)
             count &+= 1
             index &+= 1
         }

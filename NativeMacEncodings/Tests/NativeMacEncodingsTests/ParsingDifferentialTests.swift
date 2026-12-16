@@ -77,7 +77,7 @@ import Testing
         ]
     }
 
-    /// The CRC as a `RunningChecksum`: the tables against the bitwise reference, in pieces, and combined.
+    /// The CRC as a `RunningChecksum`: the tables against the bitwise reference, whole and in pieces.
     @Test func crc16() {
         var generator = SplitMix64(seed: 16)
         for length in 0..<300 {
@@ -89,14 +89,6 @@ import Testing
             running.update(bytes.span.bytes.extracting(0..<split))
             running.update(bytes.span.bytes.extracting(split..<length))
             #expect(running.value == expected, "\(length) split at \(split)")
-            let first = CRC16.checksum(bytes.span.bytes.extracting(0..<split)), second = CRC16.checksum(bytes.span.bytes.extracting(split..<length))
-            #expect(CRC16.combine(first, second, secondLength: length - split) == expected, "\(length) combined at \(split)")
-        }
-        // Second lengths that use the exponent's high bits.
-        for length in [65535, 65536, 65537, (1 << 20) + 7] {
-            let bytes = generator.bytes(length + 3)
-            let first = CRC16.checksum(bytes.span.bytes.extracting(0..<3)), second = CRC16.checksum(bytes.span.bytes.extracting(3...))
-            #expect(CRC16.combine(first, second, secondLength: length) == MacFile.crc16(bytes), "\(length) combined")
         }
         // The check value of the catalog's CRC-16/XMODEM.
         #expect(CRC16.checksum(Array("123456789".utf8).span.bytes) == 0x31C3)

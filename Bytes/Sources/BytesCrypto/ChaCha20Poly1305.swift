@@ -176,10 +176,10 @@ enum ChaCha20 {
         var x = state
         @inline(__always)
         func quarter(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
-            x[a] &+= x[b]; x[d] ^= x[a]; x[d] = x[d] &<< 16 | x[d] &>> 16
-            x[c] &+= x[d]; x[b] ^= x[c]; x[b] = x[b] &<< 12 | x[b] &>> 20
-            x[a] &+= x[b]; x[d] ^= x[a]; x[d] = x[d] &<< 8 | x[d] &>> 24
-            x[c] &+= x[d]; x[b] ^= x[c]; x[b] = x[b] &<< 7 | x[b] &>> 25
+            x[a] &+= x[b]; x[d] ^= x[a]; x[d] = x[d].rotatedLeft(by: 16)
+            x[c] &+= x[d]; x[b] ^= x[c]; x[b] = x[b].rotatedLeft(by: 12)
+            x[a] &+= x[b]; x[d] ^= x[a]; x[d] = x[d].rotatedLeft(by: 8)
+            x[c] &+= x[d]; x[b] ^= x[c]; x[b] = x[b].rotatedLeft(by: 7)
         }
         for _ in 0..<10 {
             quarter(0, 4, 8, 12); quarter(1, 5, 9, 13); quarter(2, 6, 10, 14); quarter(3, 7, 11, 15)

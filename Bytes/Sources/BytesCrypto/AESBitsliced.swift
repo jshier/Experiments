@@ -10,6 +10,8 @@
 // a struct's eight fields, so they stay in registers: as an `InlineArray` they were copied with `memcpy` every round
 // (33 calls a batch), and the round keys are read through a pointer for the same reason.
 
+internal import Bytes
+
 package extension AES {
     /// Four blocks through the bitsliced cipher, its round keys made for the call: for tests (the portable builds keep
     /// the bitsliced keys in the cipher).
@@ -156,8 +158,8 @@ package enum AESBitsliced {
 
     @inline(__always)
     static func mixColumns(_ q: inout BitPlanes) {
-        @inline(__always) func rotate16(_ x: UInt64) -> UInt64 { x &>> 16 | x &<< 48 }
-        @inline(__always) func rotate32(_ x: UInt64) -> UInt64 { x &<< 32 | x &>> 32 }
+        @inline(__always) func rotate16(_ x: UInt64) -> UInt64 { x.rotatedRight(by: 16) }
+        @inline(__always) func rotate32(_ x: UInt64) -> UInt64 { x.rotatedRight(by: 32) }
         let q0 = q.q0, q1 = q.q1, q2 = q.q2, q3 = q.q3, q4 = q.q4, q5 = q.q5, q6 = q.q6, q7 = q.q7
         let r0 = rotate16(q0), r1 = rotate16(q1), r2 = rotate16(q2), r3 = rotate16(q3)
         let r4 = rotate16(q4), r5 = rotate16(q5), r6 = rotate16(q6), r7 = rotate16(q7)
@@ -287,8 +289,8 @@ package enum AESBitsliced {
     /// InvMixColumns: each column times the {0e, 0b, 0d, 09} circulant, on the planes.
     @inline(__always)
     static func inverseMixColumns(_ q: inout BitPlanes) {
-        @inline(__always) func rotate16(_ x: UInt64) -> UInt64 { x &>> 16 | x &<< 48 }
-        @inline(__always) func rotate32(_ x: UInt64) -> UInt64 { x &<< 32 | x &>> 32 }
+        @inline(__always) func rotate16(_ x: UInt64) -> UInt64 { x.rotatedRight(by: 16) }
+        @inline(__always) func rotate32(_ x: UInt64) -> UInt64 { x.rotatedRight(by: 32) }
         let q0 = q.q0, q1 = q.q1, q2 = q.q2, q3 = q.q3, q4 = q.q4, q5 = q.q5, q6 = q.q6, q7 = q.q7
         let r0 = rotate16(q0), r1 = rotate16(q1), r2 = rotate16(q2), r3 = rotate16(q3)
         let r4 = rotate16(q4), r5 = rotate16(q5), r6 = rotate16(q6), r7 = rotate16(q7)

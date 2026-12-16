@@ -38,8 +38,10 @@ struct AppleReading<Format: AppleArchiveFormat>: ArchiveReading {
                 case .symbolicLink?: .symbolicLink
                 default: .other
                 }
-                let time = entry.header.modificationTime.map { ArchiveEntry.date(seconds: $0.seconds, nanoseconds: $0.nanoseconds) }
-                body(ArchiveEntry(path: entry.path, kind: kind, size: entry.size, linkTarget: entry.linkTarget, modificationTime: time))
+                body(ArchiveEntry(
+                    path: entry.path, kind: kind, size: entry.size, linkTarget: entry.linkTarget,
+                    modificationTime: entry.header.modificationTime
+                ))
             }
         } catch {
             throw .appleArchive(error)

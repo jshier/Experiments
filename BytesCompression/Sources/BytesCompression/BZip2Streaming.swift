@@ -177,7 +177,7 @@ extension BZip2Stream {
                 }
                 let crc = ~state.crc
                 guard crc == state.storedCRC else { throw .checksumMismatch }
-                state.combinedCRC = (state.combinedCRC &<< 1 | state.combinedCRC &>> 31) ^ crc
+                state.combinedCRC = state.combinedCRC.rotatedLeft(by: 1) ^ crc
                 state.stage = .blockHeader
 
             case .streamHeader:

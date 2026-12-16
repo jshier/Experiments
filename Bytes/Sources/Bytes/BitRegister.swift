@@ -228,7 +228,7 @@ public struct BitRegister<Order: StaticBitOrder>: BitwiseCopyable, Sendable {
         var next = next
         while count < 56 {
             let byte = UInt(bitPattern: next) < UInt(bitPattern: span.byteCount)
-                ? UInt64(span.load(fromByteOffset: next, as: UInt8.self)) : 0
+                ? UInt64(span.byte(at: next)) : 0
             bits = Order._appendByte(byte, to: bits, after: count)
             next &+= 1
             count &+= 8

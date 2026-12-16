@@ -137,7 +137,7 @@ enum SixBit {
             let available = min(4, count &- offset)
             var bits: UInt32 = 0
             for index in 0..<available {
-                guard let value = value(of: text.load(fromByteOffset: offset &+ index, as: UInt8.self), alphabet) else { return false }
+                guard let value = value(of: text.byte(at: offset &+ index), alphabet) else { return false }
                 bits |= UInt32(value) &<< (18 &- 6 &* index)
             }
             let bytes = available == 4 ? 3 : available &- 1

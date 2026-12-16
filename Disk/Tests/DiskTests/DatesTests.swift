@@ -1,0 +1,301 @@
+import Bytes
+import BytesTesting
+import BytesTestSupport
+import Disk
+import DiskTesting
+import Foundation
+import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+/// Time zones read from the system's files, and MS-DOS times read in them (`DOSTimeConverter`), against Foundation's
+/// `TimeZone` and `Calendar`, the reference they replaced.
+@Suite(.diskLifetimes) struct DatesTests {
+    static let zones = [
+        "America/New_York", "Europe/London", "Europe/Dublin", "Australia/Lord_Howe", "Pacific/Apia", "Asia/Tokyo",
+        "America/Sao_Paulo", "Europe/Moscow", "Asia/Kolkata", "America/St_Johns", "Africa/Casablanca",
+        "America/Santiago", "America/Nuuk", "Asia/Gaza", "UTC",
+    ]
+
+    static func dosDate(_ year: Int, _ month: Int, _ day: Int) -> UInt16 { UInt16(truncatingIfNeeded: (year - 1980) << 9 | month << 5 | day) }
+    static func dosTime(_ hour: Int, _ minute: Int, _ second: Int) -> UInt16 { UInt16(truncatingIfNeeded: hour << 11 | minute << 5 | second / 2) }
+
+    static func calendar(_ zone: TimeZone) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        return calendar
+    }
+
+    /// The fields as a Gregorian `Calendar` in the zone reads them (normalizing those out of range).
+    static func reference(_ date: UInt16, _ time: UInt16, _ calendar: Calendar) -> Int64? {
+        var components = DateComponents()
+        components.year = 1980 + Int(date >> 9)
+        components.month = Int(date >> 5 & 0xF)
+        components.day = Int(date & 0x1F)
+        components.hour = Int(time >> 11)
+        components.minute = Int(time >> 5 & 0x3F)
+        components.second = Int(time & 0x1F) * 2
+        return calendar.date(from: components).map { Int64($0.timeIntervalSince1970) }
+    }
+
+    /// Fields out of range, leap days, the format's first and last days.
+    static let edgeDates: [UInt16] = [
+        0x0000, dosDate(1980, 1, 1), dosDate(2107, 12, 31), dosDate(2000, 0, 1), dosDate(2000, 13, 1), dosDate(2000, 15, 1),
+        dosDate(2000, 15, 31), dosDate(2001, 5, 0), dosDate(2024, 2, 29), dosDate(2023, 2, 29), dosDate(2100, 2, 29),
+        dosDate(2000, 2, 29), dosDate(2023, 2, 31), dosDate(2023, 4, 31), dosDate(2023, 12, 31), dosDate(2107, 15, 31),
+    ]
+    static let edgeTimes: [UInt16] = [
+        0, dosTime(23, 59, 58), dosTime(24, 0, 0), dosTime(31, 0, 0), dosTime(12, 60, 0), dosTime(12, 63, 0),
+        dosTime(12, 0, 58), dosTime(12, 0, 60), dosTime(12, 0, 62), dosTime(2, 30, 0), dosTime(1, 30, 0), 0xFFFF,
+    ]
+
+    /// Wall times every `step` minutes over the local days before, of, and after each change of the zone's offset in
+    /// `years` (found day by day, so changes of standard time count as well as daylight saving's).
+    static func transitionTimes(_ zone: TimeZone, years: ClosedRange<Int>, step: Int) -> [(UInt16, UInt16)] {
+        let utc = calendar(TimeZone(identifier: "UTC")!)
+        let first = utc.date(from: DateComponents(year: years.lowerBound, month: 1, day: 1))!.timeIntervalSince1970
+        let days = Int(utc.date(from: DateComponents(year: years.upperBound + 1, month: 1, day: 1))!.timeIntervalSince1970 - first) / 86_400
+        var times: [(UInt16, UInt16)] = []
+        var offset = zone.secondsFromGMT(for: Date(timeIntervalSince1970: first))
+        for day in 1...days {
+            let instant = first + Double(day) * 86_400
+            let next = zone.secondsFromGMT(for: Date(timeIntervalSince1970: instant))
+            guard next != offset else { continue }
+            offset = next
+            for local in (day - 2)...day {
+                let civil = UTCDateTime.civilDate(daysSince1970: Int64(first / 86_400) + Int64(local))
+                guard (1980...2107).contains(civil.year) else { continue }
+                for minute in stride(from: 0, to: 1440, by: step) {
+                    times.append((dosDate(Int(civil.year), civil.month, civil.day), dosTime(minute / 60, minute % 60, 0)))
+                }
+            }
+        }
+        return times
+    }
+
+    /// The converter's results for `times` in order (one converter: what it learns carries over) against `Calendar`.
+    static func mismatches(_ times: [(UInt16, UInt16)], in zoneName: String) -> [String] {
+        let calendar = calendar(TimeZone(identifier: zoneName)!)
+        guard var converter = DOSTimeConverter(timeZoneIdentifier: zoneName) else { return ["\(zoneName): no converter"] }
+        var failures: [String] = []
+        for (date, time) in times {
+            let expected = reference(date, time, calendar)
+            let actual = converter.time(dosDate: date, dosTime: time)
+            if expected != actual, failures.count < 20 {
+                failures.append("\(zoneName) date \(String(date, radix: 16)) time \(String(time, radix: 16)): \(actual), expected \(String(describing: expected))")
+            }
+        }
+        return failures
+    }
+
+    /// Edge fields, every 30 minutes around each offset change 2008–2025, 2030–2045, and 2100–2107 (after 2037: the
+    /// zone's rule, not its table), the same times shuffled (a converter jumping around), and random fields.
+    @Test(arguments: zones)
+    func dosTimesMatchCalendar(zoneName: String) throws {
+        let zone = try #require(TimeZone(identifier: zoneName))
+        var times = Self.edgeDates.flatMap { date in Self.edgeTimes.map { (date, $0) } }
+        let transitions = [2008...2025, 2030...2045, 2100...2107].flatMap { Self.transitionTimes(zone, years: $0, step: 30) }
+        times += transitions
+        var random = SplitMix64(seed: 0x1980)
+        times += (0..<2000).map { _ in (UInt16(truncatingIfNeeded: random.next()), UInt16(truncatingIfNeeded: random.next())) }
+        var shuffled = transitions
+        for index in shuffled.indices.reversed() {
+            shuffled.swapAt(index, Int(random.next() % UInt64(index + 1)))
+        }
+        times += shuffled
+        #expect(Self.mismatches(times, in: zoneName) == [])
+    }
+
+    /// Every zone the system knows, every hour around each offset change 1980–2107.
+    @Test(.bulk) func everyZoneDOSTimesMatchCalendar() {
+        var compared = 0
+        for name in TimeZone.knownTimeZoneIdentifiers {
+            guard let zone = TimeZone(identifier: name) else { continue }
+            let times = Self.transitionTimes(zone, years: 1980...2107, step: 60)
+            compared += times.count
+            #expect(Self.mismatches(times, in: name) == [])
+        }
+        // Hundreds of zones, most with two changes a year for decades: a sweep that found none compared nothing.
+        #expect(compared > 1_000_000, "\(compared) times compared")
+    }
+
+    /// Instants every ~4 months, 1970–2096: where two zones' offsets are compared.
+    static let instants = stride(from: Int64(0), to: 4_000_000_000, by: 10_000_000).map(\.self)
+
+    /// The mismatches between ours and Foundation's for a name: one knows it and the other doesn't, or their offsets
+    /// differ.
+    static func identifierMismatch(_ name: String) -> String? {
+        let ours = TimeZoneRules(identifier: name)
+        let theirs = TimeZone(identifier: name)
+        guard let ours, let theirs else { return (ours == nil) == (theirs == nil) ? nil : "\(name): ours \(ours != nil), Foundation's \(theirs != nil)" }
+        for instant in instants where ours.offset(atSecondsSince1970: instant) != theirs.secondsFromGMT(for: Date(timeIntervalSince1970: Double(instant))) {
+            return "\(name): offsets differ at \(instant)"
+        }
+        return nil
+    }
+
+    /// Names that `GMT`/`UTC` offsets are made of, generated: every body up to five characters of digits and
+    /// punctuation. Leaves out the ones Foundation's parser traps on (a minute's first character below "0" after
+    /// punctuation: its `UInt8` arithmetic).
+    static var offsetNames: [String] {
+        let alphabet = Array("0159:.")
+        var bodies = [""]
+        var level = [""]
+        for _ in 0..<5 {
+            level = level.flatMap { prefix in alphabet.map { prefix + String($0) } }
+            bodies += level
+        }
+        var names = ["GMT", "UTC", "GMT+", "UTC-", "GMTX", "gmt+5", "GMT+5a", "UTC−5"]
+        for prefix in ["GMT", "UTC"] {
+            for sign in ["+", "-"] {
+                for body in bodies {
+                    let name = prefix + sign + body
+                    let bytes = Array(name.utf8)
+                    // Foundation traps on a minute's first character below "0" after punctuation.
+                    if bytes.count == 9, bytes[6] == UInt8(ascii: ":") || bytes[6] == UInt8(ascii: "."), bytes[7] < 0x30 { continue }
+                    names.append(name)
+                }
+            }
+        }
+        return names
+    }
+
+    /// Every zone file Foundation knows by name, the same names in other cases, offsets, and names that aren't zones
+    /// (or reach outside the zone directory): known to us exactly when Foundation knows them, with its offsets.
+    @Test func zonesByIdentifierMatchFoundation() {
+        var names = TimeZone.knownTimeZoneIdentifiers + ["posixrules", "+VERSION", "zone.tab", "localtime"]
+        names += ["america/new_york", "AMERICA/New_York", "America/new_york", "us/Eastern", "utc", "Gmt", "est"]
+        names += ["", "Nowhere/Invalid", "../zoneinfo/UTC", "America/../UTC", "./UTC", "America//New_York", "/etc/localtime", "America/", "/usr/share/zoneinfo/Asia/Tokyo"]
+        names += Self.offsetNames
+        let mismatches = names.compactMap(Self.identifierMismatch)
+        #expect(mismatches == [])
+        #expect(names.count > 10_000)
+        #expect(DOSTimeConverter(timeZoneIdentifier: "Nowhere/Invalid") == nil)
+    }
+
+    @Test func abbreviationsMatchFoundation() {
+        #expect(TimeZoneNames.abbreviations == TimeZone.abbreviationDictionary)
+    }
+
+    /// The process's zone as Foundation chooses it (`TZ` unset in tests: `/etc/localtime`).
+    @Test func currentMatchesFoundation() throws {
+        let rules = TimeZoneRules.current
+        let zone = TimeZone.current
+        for year in stride(from: 1980, through: 2100, by: 3) {
+            for month in [1, 4, 7, 10] {
+                let seconds = try UTCDateTime(year: year, month: month, day: 1, hour: 0, minute: 0, second: 0).secondsSince1970
+                #expect(rules.offset(atSecondsSince1970: seconds) == zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(seconds))))
+            }
+        }
+    }
+
+    /// `TZFILE` and `TZ` set (in a process of their own: the environment is the process's), against Foundation's
+    /// `TimeZone.current` under the same values: zones, abbreviations (`EST` is New York), offsets, case, values
+    /// Foundation ignores (an unknown name, a POSIX rule, a path), `TZFILE` before `TZ`, and the cache replaced as they
+    /// change.
+    @Test func currentFollowsTZLikeFoundation() async {
+        await #expect(processExitsWith: .success) {
+            var mismatches: [String] = []
+            func compare(_ label: String) {
+                NSTimeZone.resetSystemTimeZone()
+                let ours = TimeZoneRules.current
+                let theirs = TimeZone.current
+                if let instant = DatesTests.instants.first(where: {
+                    ours.offset(atSecondsSince1970: $0) != theirs.secondsFromGMT(for: Date(timeIntervalSince1970: Double($0)))
+                }) {
+                    mismatches.append("\(label): Foundation's \(theirs.identifier) differs at \(instant)")
+                }
+            }
+            compare("unset")
+            let values = [
+                "Australia/Lord_Howe", "Asia/Kolkata", "EST", "CET", "WET", "HST", "MST", "PST", "CST", "JST", "IST", "BST",
+                "GMT+5", "UTC+3", "GMT-3", "GMT+0530", "GMT", "UTC", "Etc/GMT+5", "US/Eastern", "america/new_york",
+                "posixrules", "Nowhere/Invalid", "EST5EDT4,M3.2.0,M11.1.0", "/usr/share/zoneinfo/Asia/Tokyo", "../UTC", "",
+            ]
+            for value in values {
+                setenv("TZ", value, 1)
+                compare("TZ=\(value)")
+            }
+            setenv("TZ", "Asia/Tokyo", 1)
+            for value in ["America/St_Johns", "EST", "GMT+2", "Nowhere/Invalid"] {
+                setenv("TZFILE", value, 1)
+                compare("TZFILE=\(value) TZ=Asia/Tokyo")
+            }
+            unsetenv("TZFILE")
+            unsetenv("TZ")
+            compare("unset again")
+            precondition(mismatches.isEmpty, mismatches.joined(separator: "\n"))
+        }
+    }
+}
+
+/// Disk's helpers for formats' errors and scheduling.
+@Suite struct FormatHelpersTests {
+    enum Failure: DiskFailing {
+        case cancelled
+        case disk(DiskError)
+        case damaged(Int)
+    }
+
+    @Test func diskFailing() {
+        #expect(Failure(DiskError.cancelled) == .cancelled)
+        #expect(Failure(DiskError.stopped) == .disk(.stopped))
+        #expect(Failure.cancelled.isCancellation)
+        #expect(Failure.disk(.cancelled).isCancellation)
+        #expect(!Failure.disk(.stopped).isCancellation)
+        #expect(!Failure.damaged(1).isCancellation)
+    }
+
+    @Test func sentences() {
+        #expect(DiskError.exists("a/b").sentence == "Already exists: a/b.")
+        #expect(DiskError.unsafePath("").sentence == "Unsafe path: .")
+    }
+
+    @Test func scheduling() {
+        var settings = ExtractionSettings()
+        settings.writers = 8
+        settings.fileSystemWidth = 6
+        var small = ExpectedWork()
+        small.addEntry(fileBytes: 10)
+        small.addEntry(fileBytes: 10)
+        let two = settings.scheduled(for: small)
+        #expect(two.writers == 2 && two.fileSystemWidth == 2 && two.expectedWork?.entries == 2)
+        var large = ExpectedWork()
+        large.addEntry(fileBytes: .max)
+        large.addEntry(fileBytes: .max)
+        let saturated = settings.scheduled(for: large)
+        #expect(saturated.writers == 8 && saturated.fileSystemWidth == 6)
+        #expect(settings.scheduled(for: nil).writers == 8)
+        settings.writers = 0
+        settings.fileSystemWidth = 0
+        let one = settings.scheduled(for: ExpectedWork())
+        #expect(one.writers == 1 && one.fileSystemWidth == 1)
+    }
+
+    @Test func entryFailures() {
+        var report = ExtractionReport<Failure>()
+        report.failures = [
+            EntryFailure(path: "a", tag: 0, error: .disk(.cancelled)),
+            EntryFailure(path: "b", tag: -1, error: .disk(.stopped)),
+            EntryFailure(path: "c", tag: 2, error: .source(.damaged(2))),
+            EntryFailure(path: "d", tag: 3, error: .source(.damaged(3))),
+            EntryFailure(path: "e", tag: 1, error: .disk(.exists("e"))),
+        ]
+        let mapped = report.entryFailures(count: 3) { index, path, error in
+            index == 1 ? nil : "\(index) \(path.string) \(error)"
+        }
+        #expect(mapped == ["0 a cancelled", "2 c damaged(2)"])
+    }
+
+    @Test func unixModes() {
+        let link: UInt32 = 0o120755
+        #expect(UnixMode.type(link) == UnixMode.symbolicLink)
+        #expect(UnixMode.type(0o040700) == UnixMode.directory)
+        #expect(UnixMode.type(0o104755) == UnixMode.regular)
+        #expect(UnixMode.permissionBits(0o104755) == 0o4755)
+        #expect(UnixMode.permissionBits(0o104755) & UnixMode.permissions == 0o755)
+    }
+}

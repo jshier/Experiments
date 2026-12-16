@@ -64,8 +64,8 @@ public struct AAEntryHeader: Sendable, Equatable {
     public var flags: UInt32?
     /// The on-disk compression to use: a `decmpfs` type (13, 14).
     public var diskCompression: UInt32?
-    public var modificationTime: (seconds: Int64, nanoseconds: UInt32)?
-    public var creationTime: (seconds: Int64, nanoseconds: UInt32)?
+    public var modificationTime: Timestamp?
+    public var creationTime: Timestamp?
     /// Hard link, clone, and identical-data cluster ids.
     public var hardLinkCluster: UInt64?
     public var cloneCluster: UInt64?
@@ -88,8 +88,7 @@ public struct AAEntryHeader: Sendable, Equatable {
     public static func ==(a: Self, b: Self) -> Bool {
         a.byteCount == b.byteCount && a.type == b.type && a.path == b.path && a.linkTarget == b.linkTarget
             && a.uid == b.uid && a.gid == b.gid && a.mode == b.mode && a.flags == b.flags
-            && a.diskCompression == b.diskCompression && a.modificationTime?.seconds == b.modificationTime?.seconds
-            && a.modificationTime?.nanoseconds == b.modificationTime?.nanoseconds
+            && a.diskCompression == b.diskCompression && a.modificationTime == b.modificationTime
             && a.hardLinkCluster == b.hardLinkCluster && a.cloneCluster == b.cloneCluster
             && a.data?.offset == b.data?.offset && a.data?.count == b.data?.count
             && a.extendedAttributes?.offset == b.extendedAttributes?.offset
@@ -277,9 +276,9 @@ public enum AppleArchive {
             // entry is made: review 2026-11-23, minor).
             guard nanoseconds < 1_000_000_000 else { return .invalidArchive("\(keyName(key)) nanoseconds \(nanoseconds)") }
             if keyIs("MTM*") {
-                entry.modificationTime = (seconds, nanoseconds)
+                entry.modificationTime = Timestamp(seconds: seconds, nanoseconds: nanoseconds)
             } else if keyIs("CTM*") {
-                entry.creationTime = (seconds, nanoseconds)
+                entry.creationTime = Timestamp(seconds: seconds, nanoseconds: nanoseconds)
             }
         case 0x46: try reader.skip(byteCount: 4) // "F": CRC-32
         case 0x47: try reader.skip(byteCount: 20) // "G": SHA-1

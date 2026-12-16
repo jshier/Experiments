@@ -146,7 +146,7 @@ struct BinHexStream: ~Copyable {
             let pending = unsafe RawSpan(_unsafeStart: decoded + decodedStart, byteCount: decodedEnd &- decodedStart)
             if markerPending {
                 markerPending = false
-                try marker(count: pending.load(fromByteOffset: 0, as: UInt8.self), output: &output, produced: &produced)
+                try marker(count: pending.byte(at: 0), output: &output, produced: &produced)
                 decodedStart &+= 1
                 continue
             }
@@ -155,7 +155,7 @@ struct BinHexStream: ~Copyable {
             let literal = window.firstByteOffset(where: { $0.matching(0x90) }) ?? window.byteCount
             if literal > 0 {
                 output.append(copying: window.extracting(first: literal))
-                previous = Int(window.load(fromByteOffset: literal &- 1, as: UInt8.self))
+                previous = Int(window.byte(at: literal &- 1))
                 produced &+= literal
                 decodedStart &+= literal
                 continue
@@ -166,7 +166,7 @@ struct BinHexStream: ~Copyable {
                 decodedStart &+= 1
                 continue
             }
-            try marker(count: pending.load(fromByteOffset: 1, as: UInt8.self), output: &output, produced: &produced)
+            try marker(count: pending.byte(at: 1), output: &output, produced: &produced)
             decodedStart &+= 2
         }
         return produced
@@ -238,7 +238,7 @@ struct BinHexStream: ~Copyable {
                 offset &+= run
                 continue
             }
-            let byte = input.load(fromByteOffset: offset, as: UInt8.self)
+            let byte = input.byte(at: offset)
             offset &+= 1
             if byte == 0x3A {
                 sawClosingColon = true
@@ -282,7 +282,7 @@ struct BinHexDecoder: ~Copyable {
         var output = bytes.mutableSpan
         let nameLength = try output.withOutputRawSpan { output throws(MacEncodingError) -> Int in
             guard try stream.read(into: &output, count: 1) == 1 else { throw .truncated("BinHex header") }
-            return Int(output.bytes.load(fromByteOffset: 0, as: UInt8.self))
+            return Int(output.bytes.byte(at: 0))
         }
         guard nameLength >= 1, nameLength <= 63 else { throw .invalid("BinHex header (a name of \(nameLength) bytes)") }
         let rest = nameLength + 19 + 2

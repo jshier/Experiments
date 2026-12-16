@@ -90,8 +90,8 @@ enum DataChecksum {
     static func checksum14(_ sum: UInt16, _ bytes: RawSpan) -> UInt16 {
         var sum = sum
         for index in 0..<bytes.byteCount {
-            sum = sum &+ UInt16(bytes.load(fromByteOffset: index, as: UInt8.self))
-            sum = sum << 1 | sum >> 15
+            sum = sum &+ UInt16(bytes.byte(at: index))
+            sum = sum.rotatedLeft(by: 1)
         }
         return sum
     }
@@ -664,7 +664,7 @@ struct DataReader: ~Copyable {
         if rest > 0 {
             let from = kept + whole
             for index in 0..<rest {
-                carry[index] = room.bytes(from..<filled).load(fromByteOffset: index, as: UInt8.self)
+                carry[index] = room.bytes(from..<filled).byte(at: index)
             }
             carryCount = rest
         }
@@ -706,7 +706,7 @@ extension ArchiveStorage {
         var block = InlineArray<16, UInt8>(repeating: 0)
         withBytes(volume: volume, piece.range.lowerBound..<(piece.range.lowerBound + 16)) { bytes in
             for offset in 0..<16 {
-                block[offset] = bytes.load(fromByteOffset: offset, as: UInt8.self)
+                block[offset] = bytes.byte(at: offset)
             }
         }
         do {

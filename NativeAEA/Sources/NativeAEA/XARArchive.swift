@@ -337,15 +337,11 @@ struct XARPathWalker {
         case .xz: return (.xz(sizeHint: data.size), 0)
         case .lzma:
             if starts(with: [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) { return (.xz(sizeHint: data.size), 0) }
-            let header = try rethrowing(as: { _ in XARError.decoding(.insufficientData, "") }) { () throws(BytesError) in
-                var reader = AlignedBytesReader(input)
-                return try reader.read(LZMAAloneHeader.self)
+            // A short header is `insufficientData`, an invalid properties byte `invalidValue`.
+            let (properties, decodedSize) = try rethrowing(as: { XARError.decoding($0, "") }) { () throws(BytesError) in
+                try LZMAProperties.alone(input)
             }
-            let properties = try rethrowing(as: { XARError.decoding($0, "") }) { () throws(BytesError) in
-                try LZMAProperties(byte: header.properties, dictionarySize: Int(header.dictionarySize))
-            }
-            let size = header.decodedSize == .max ? nil : Int(exactly: header.decodedSize)
-            return (.lzma(properties, uncompressedSize: size), LZMAAloneHeader.byteCount)
+            return (.lzma(properties, uncompressedSize: decodedSize.flatMap { Int(exactly: $0) }), LZMAProperties.aloneHeaderSize)
         case .unknown:
             throw .unsupportedEncoding(String(decoding: catalog.text(data.encodingName), as: UTF8.self), "")
         }

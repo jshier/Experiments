@@ -32,7 +32,7 @@ func readECAlgorithm<C: PrimeCurve>(_ reader: inout AlignedBytesReader, curve: C
 /// - Throws: ``BytesError/invalidValue`` if the value doesn't fit.
 func leftPad(_ magnitude: RawSpan, to count: Int, into output: inout MutableRawSpan) throws(BytesError) {
     var start = 0
-    while start < magnitude.byteCount, magnitude.byteOffsetLoad(start) == 0 {
+    while start < magnitude.byteCount, magnitude.byte(at: start) == 0 {
         start &+= 1
     }
     let significant = magnitude.byteCount &- start
@@ -199,7 +199,7 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
         }
         if allowingZeroPadding {
             let rest = outer.remainingBytes
-            for index in 0..<rest.byteCount where rest.byteOffsetLoad(index) != 0 {
+            for index in 0..<rest.byteCount where rest.byte(at: index) != 0 {
                 throw .trailingData
             }
         } else {

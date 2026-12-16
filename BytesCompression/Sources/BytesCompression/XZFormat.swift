@@ -159,7 +159,7 @@ enum XZ {
         var total: UInt64 = 0
         for _ in 0..<records {
             guard let record = try? index.readXZIndexRecord() else { return nil }
-            total = total &+ record.uncompressed < total ? .max : total &+ record.uncompressed
+            total = total.addingSaturating(record.uncompressed)
         }
         return total > UInt64(Int.max) ? Int.max : Int(total)
     }
@@ -255,7 +255,7 @@ extension LittleEndianBytesReader {
     ///   ``BytesError/insufficientData`` if the data ends first.
     mutating func readXZPadding(byteCount: Int) throws(BytesError) {
         let padding = remainingBytes.extracting(first: min(byteCount, remainingByteCount))
-        for index in 0..<padding.byteCount where padding.load(fromByteOffset: index, as: UInt8.self) != 0 {
+        for index in 0..<padding.byteCount where padding.byte(at: index) != 0 {
             throw .invalidValue
         }
         try skip(byteCount: byteCount)
@@ -340,7 +340,7 @@ extension LZMA2Decoder {
             var blocks = XZIndexSummary()
             while true {
                 guard position < count else { throw .insufficientData }
-                let sizeByte = Int(input.load(fromByteOffset: position, as: UInt8.self))
+                let sizeByte = Int(input.byte(at: position))
                 if sizeByte == 0 { break }
                 // Unsafe: the output's pointer, passed on to the block's decoder.
                 let block = try unsafe decodeBlock(

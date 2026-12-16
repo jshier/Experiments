@@ -37,16 +37,16 @@ enum Signature {
 
     /// The format of the signature at `offset` (`count` bytes available from it), or `nil`.
     static func format(at offset: Int, in bytes: RawSpan, count: Int) -> Format? {
-        guard count >= 4, bytes.load(fromByteOffset: offset, as: UInt8.self) == 0x52 else { return nil }
-        let second = bytes.load(fromByteOffset: offset + 1, as: UInt8.self)
+        guard count >= 4, bytes.byte(at: offset) == 0x52 else { return nil }
+        let second = bytes.byte(at: offset + 1)
         if second == 0x45 {
-            let rest = (bytes.load(fromByteOffset: offset + 2, as: UInt8.self), bytes.load(fromByteOffset: offset + 3, as: UInt8.self))
+            let rest = (bytes.byte(at: offset + 2), bytes.byte(at: offset + 3))
             return rest == (0x7E, 0x5E) ? .rar14 : nil
         }
-        guard count >= 7, second == 0x61, bytes.load(fromByteOffset: offset + 2, as: UInt8.self) == 0x72,
-              bytes.load(fromByteOffset: offset + 3, as: UInt8.self) == 0x21, bytes.load(fromByteOffset: offset + 4, as: UInt8.self) == 0x1A,
-              bytes.load(fromByteOffset: offset + 5, as: UInt8.self) == 0x07 else { return nil }
-        switch bytes.load(fromByteOffset: offset + 6, as: UInt8.self) {
+        guard count >= 7, second == 0x61, bytes.byte(at: offset + 2) == 0x72,
+              bytes.byte(at: offset + 3) == 0x21, bytes.byte(at: offset + 4) == 0x1A,
+              bytes.byte(at: offset + 5) == 0x07 else { return nil }
+        switch bytes.byte(at: offset + 6) {
         case 0: return .rar15
         case 1: return .rar50
         case let version where version < 5: return .future(version)
@@ -62,7 +62,7 @@ enum Signature {
         let limit = min(count, maximumSFXSize)
         var offset = 1
         while offset < limit {
-            if bytes.load(fromByteOffset: offset, as: UInt8.self) == 0x52, let format = format(at: offset, in: bytes, count: limit - offset) {
+            if bytes.byte(at: offset) == 0x52, let format = format(at: offset, in: bytes, count: limit - offset) {
                 if format == .rar14, offset + 4 <= 0x40000, min(count, 0x40000) > 31, !hasRSFX(bytes) {
                     offset += 1
                     continue
@@ -75,8 +75,7 @@ enum Signature {
     }
 
     private static func hasRSFX(_ bytes: RawSpan) -> Bool {
-        bytes.load(fromByteOffset: 28, as: UInt8.self) == 0x52 && bytes.load(fromByteOffset: 29, as: UInt8.self) == 0x53
-            && bytes.load(fromByteOffset: 30, as: UInt8.self) == 0x46 && bytes.load(fromByteOffset: 31, as: UInt8.self) == 0x58
+        bytes.byte(at: 28) == 0x52 && bytes.byte(at: 29) == 0x53 && bytes.byte(at: 30) == 0x46 && bytes.byte(at: 31) == 0x58
     }
 }
 
@@ -134,7 +133,7 @@ extension GenericBytesReader where Mode == LittleEndianBytes {
         let bytes = try fieldBytes(count)
         var result = InlineArray<count, UInt8>(repeating: 0)
         for index in 0..<count {
-            result[index] = bytes.load(fromByteOffset: index, as: UInt8.self)
+            result[index] = bytes.byte(at: index)
         }
         return result
     }
@@ -420,7 +419,7 @@ enum HeaderParser {
         guard format == .rar50 else { return (format, offset) }
         // The eighth byte must be 0: unrar refuses the file otherwise.
         guard offset + Signature.rar5Size <= bytes.byteCount else { throw .truncated("the signature") }
-        guard bytes.load(fromByteOffset: offset + 7, as: UInt8.self) == 0 else { throw .notARarArchive }
+        guard bytes.byte(at: offset + 7) == 0 else { throw .notARarArchive }
         return (format, offset)
     }
 

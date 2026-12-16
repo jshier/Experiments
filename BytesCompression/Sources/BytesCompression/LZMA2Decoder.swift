@@ -239,7 +239,7 @@ package struct LZMA2Decoder: ~Copyable {
         // it, and its output that it fits.
         while true {
             guard position < count else { throw .insufficientData }
-            let control = Byte(input.load(fromByteOffset: position, as: UInt8.self))
+            let control = Byte(input.byte(at: position))
             if control == 0 {
                 return (position &+ 1, end)
             }

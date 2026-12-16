@@ -1,4 +1,4 @@
-internal import Bytes
+public import Bytes
 internal import BytesCompression
 internal import BytesFoundation
 import Disk
@@ -54,24 +54,20 @@ public struct ZipEntry: Sendable {
     let dosTime: UInt16
     /// The Unix permission bits; 0 for none.
     let permissionBits: UInt16
-    /// The modification time in seconds since 1970; NaN for none.
+    /// The modification time: the extended timestamp field's UTC time if present, then the NTFS or old Info-ZIP Unix
+    /// field's, otherwise the MS-DOS date and time read as local time (every entry has one: out-of-range DOS fields
+    /// carry into the next unit, as `Calendar` carries them).
     ///
-    /// Stored as a `Double`, not a `Date?`: `Date` is a resilient Foundation type, so a struct holding one is
-    /// copied, moved, and destroyed through value witnesses, and every entry is copied into the array as it's
-    /// parsed (2,000 entries: 6.0 → … M instructions; see `Benchmarks/RESULTS.md`, 2026-11-18).
-    let modificationTime: Double
+    /// A frozen value, not Foundation's resilient `Date`: a struct holding a `Date` is copied, moved, and destroyed
+    /// through value witnesses, and every entry is copied into the array as it's parsed (2,000 entries: 6.0 → … M
+    /// instructions; see `Benchmarks/RESULTS.md`, 2026-11-18).
+    public let modificationTime: Timestamp
 
     /// The Unix permission bits (including setuid, setgid, and sticky) when the archive was made on Unix and
     /// they're nonzero; `nil` otherwise.
     public var posixPermissions: Int? { permissionBits == 0 ? nil : Int(permissionBits) }
 
-    /// The modification time: the extended timestamp field's UTC time if present, then the NTFS or old
-    /// Info-ZIP Unix field's, otherwise the MS-DOS date and time read as local time. `nil` if no date can be
-    /// built from the DOS fields.
-    public var modificationDate: Date? { modificationTime.isNaN ? nil : Date(timeIntervalSince1970: modificationTime) }
-
-    // Bit 0. (A mask, not `Bytes`' `flags[bit: 0]`: `Bytes` is imported `internal`, so inlinable public code
-    // can't use it.)
+    // Bit 0.
     /// Whether the entry is encrypted (flag bit 0). See ``encryption`` for how.
     @inlinable public var isEncrypted: Bool { flags & 0x1 != 0 }
 }
@@ -410,9 +406,8 @@ extension ZipArchive {
         var extra = try directory.readSection(byteCount: header.extraLength)
         try directory.skip(byteCount: header.commentLength)
 
-        // Seconds since 1970, NaN for none (not `Date?`: see `ZipEntry.modificationTime`).
-        var modificationTime = Double.nan
-        var fallbackTime = Double.nan // From fields that the extended timestamp overrides.
+        var modificationTime: Timestamp? // The extended timestamp's.
+        var fallbackTime: Timestamp? // From fields that the extended timestamp overrides.
         var method = header.method
         var encryption: ZipEncryption? = !header.flags[ZipFlags.encrypted] ? nil
             : header.flags[ZipFlags.strongEncryption] ? .unsupported : .traditional
@@ -428,22 +423,21 @@ extension ZipArchive {
                 if localHeaderOffset == UInt32.max { localHeaderOffset = try field.read(UInt64.self) }
             case .extendedTimestamp:
                 if field.remainingByteCount >= 5, try field.read(ExtendedTimestampFlags.self).modification {
-                    modificationTime = try Double(field.read(Int32.self, asSigned: Byte4.self))
+                    modificationTime = try Timestamp(seconds: Int64(field.read(Int32.self, asSigned: Byte4.self)))
                 }
             case .ntfs:
                 try field.skip(byteCount: 4)
                 try field.forEachRecord(tag: Byte2.self, length: Byte2.self, stoppingAtIncompleteRecord: true) {
                     tag, attribute throws(BytesError) in
                     if tag == 1, attribute.remainingByteCount >= 8 {
-                        // A FILETIME: 100-nanosecond intervals since 1601, converted exactly, then to seconds.
-                        let time = try Timestamp(windowsFileTime: attribute.read(UInt64.self))
-                        fallbackTime = Double(time.seconds) + Double(time.nanoseconds) / 1e9
+                        // A FILETIME: 100-nanosecond intervals since 1601, converted exactly.
+                        fallbackTime = try Timestamp(windowsFileTime: attribute.read(UInt64.self))
                     }
                 }
             case .infoZipUnixOld:
                 if field.remainingByteCount >= 8 {
                     try field.skip(byteCount: 4)
-                    fallbackTime = try Double(field.read(UInt32.self))
+                    fallbackTime = try Timestamp(seconds: Int64(field.read(UInt32.self)))
                     if field.remainingByteCount >= 4 {
                         ownerID = try UInt32(field.read(UInt16.self))
                         groupID = try UInt32(field.read(UInt16.self))
@@ -492,8 +486,8 @@ extension ZipArchive {
             uncompressedSize: uncompressedSize,
             externalAttributes: header.externalAttributes,
             localHeaderOffset: localHeaderOffset + leading,
-            modificationTime: !modificationTime.isNaN ? modificationTime
-                : !fallbackTime.isNaN ? fallbackTime : times.time(dosDate: header.date.rawValue, dosTime: header.time.rawValue),
+            modificationTime: modificationTime ?? fallbackTime
+                ?? Timestamp(seconds: times.time(dosDate: header.date.rawValue, dosTime: header.time.rawValue)),
             encryption: encryption,
             ownerID: ownerID,
             groupID: groupID,
@@ -531,7 +525,7 @@ extension ZipArchive {
     ///   - uncompressedSize: The uncompressed size, after ZIP64 resolution.
     ///   - externalAttributes: The external file attributes.
     ///   - localHeaderOffset: The local header's offset in the file, after ZIP64 resolution.
-    ///   - modificationTime: The entry's modification time in seconds since 1970, or NaN if unknown.
+    ///   - modificationTime: The entry's modification time.
     ///   - encryption: How the entry is encrypted, if it is.
     ///   - ownerID: The Unix UID, if recorded.
     ///   - groupID: The Unix GID, if recorded.
@@ -551,17 +545,17 @@ extension ZipArchive {
         uncompressedSize: UInt64,
         externalAttributes: UInt32,
         localHeaderOffset: UInt64,
-        modificationTime: Double,
+        modificationTime: Timestamp,
         encryption: ZipEncryption?,
         ownerID: UInt32?,
         groupID: UInt32?,
         dosTime: UInt16
     ) -> ZipEntry {
-        // The high byte of "version made by" is the host OS; Unix's st_mode is the high 16 bits. The `S_IF…`
-        // constants are written out: Darwin's are imported as getters, each an out-of-line call.
+        // The high byte of "version made by" is the host OS; Unix's st_mode is the high 16 bits. (Disk's `UnixMode`,
+        // not Darwin's `S_IF…`: those are imported as getters, each an out-of-line call.)
         let host = versionMadeBy[ZipAttributes.host]
-        let mode = host == 3 || host == 19 ? externalAttributes[ZipAttributes.unixMode] : 0
-        let fileType = mode & 0o170000 // S_IFMT
+        let mode = host == 3 || host == 19 ? UInt32(truncatingIfNeeded: externalAttributes[ZipAttributes.unixMode]) : 0
+        let fileType = UnixMode.type(mode)
         let fromDOS = switch host {
         case 0, 11, 14: true // MS-DOS (FAT), NTFS, VFAT
         default: false
@@ -575,11 +569,11 @@ extension ZipArchive {
         } else {
             ZipEntry.Name(converted(decodeName(Span(viewing: nameBytes)), fromDOS: fromDOS))
         }
-        let isDirectory = name.lastByte == UInt8(ascii: "/") || fileType == 0o040000 /* S_IFDIR */
+        let isDirectory = name.lastByte == UInt8(ascii: "/") || fileType == UnixMode.directory
             || externalAttributes[ZipAttributes.dosDirectory]
         let kind: ZipEntry.Kind = if isDirectory {
             .directory
-        } else if fileType == 0o120000 /* S_IFLNK */ {
+        } else if fileType == UnixMode.symbolicLink {
             .symlink
         } else {
             .file
@@ -598,7 +592,7 @@ extension ZipArchive {
             groupID: groupID,
             hostSystem: UInt8(host),
             dosTime: dosTime,
-            permissionBits: UInt16(mode & 0o7777),
+            permissionBits: UnixMode.permissionBits(mode),
             modificationTime: modificationTime
         )
     }

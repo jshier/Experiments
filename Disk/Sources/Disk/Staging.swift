@@ -3,8 +3,8 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+import BytesAsync
 import Dispatch
-import Synchronization
 
 /// Staging directories' names, their removal in the background, and the sweep of ones a process left behind.
 ///
@@ -170,12 +170,8 @@ package enum StagingName {
 /// been renamed since, and removes the name only if it's still that directory (another directory renamed there is left
 /// alone).
 public final class Removal: Sendable {
-    private struct State {
-        var finished = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
-    }
-
-    private let state = Mutex(State())
+    /// Set when the tree is gone.
+    private let finished = AsyncEvent<Void>()
 
     /// The queue removals run on, one at a time, at utility priority: blocking file system calls, kept off Swift
     /// concurrency's threads.
@@ -194,14 +190,7 @@ public final class Removal: Sendable {
             #else
             Self.remove(directory, name, parent)
             #endif
-            let waiters = state.withLock { state in
-                state.finished = true
-                defer { state.waiters = [] }
-                return state.waiters
-            }
-            for waiter in waiters {
-                waiter.resume()
-            }
+            finished.set()
         }
     }
 
@@ -212,7 +201,7 @@ public final class Removal: Sendable {
     }
 
     /// Whether the tree is gone.
-    public var isFinished: Bool { state.withLock { $0.finished } }
+    public var isFinished: Bool { finished.isSet }
 
     /// Waits until the tree is gone, raising the removal queue to the waiting task's priority meanwhile.
     public func wait() async {
@@ -230,14 +219,7 @@ public final class Removal: Sendable {
         if aboveUtility {
             Self.queue.async(qos: qos, flags: .enforceQoS) {}
         }
-        await withCheckedContinuation { continuation in
-            let resumeNow = state.withLock { state in
-                if state.finished { return true }
-                state.waiters.append(continuation)
-                return false
-            }
-            if resumeNow { continuation.resume() }
-        }
+        await finished.value
     }
 }
 

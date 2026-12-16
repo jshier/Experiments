@@ -253,10 +253,7 @@ enum XARExtractor {
             default: expected.addEntry(fileBytes: nil)
             }
         }
-        var settings = options.disk
-        settings.writers = max(1, settings.writers)
-        settings.fileSystemWidth = min(settings.fileSystemWidth, settings.writers)
-        settings.expectedWork = expected
+        let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
         let source = XARContentSource(archive: archive, writers: settings.writers)
         var failures = XARFailureList(budget: archive.maximumByteCount)
@@ -273,7 +270,7 @@ enum XARExtractor {
             var originals = [EntryToken?](repeating: nil, count: catalog.referencedOriginals)
             var links: [Int32] = []
             func fail(_ index: Int, _ error: XARError) throws(XARError) {
-                if error == .cancelled || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
+                if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
                 failed[index] = true
                 try failures.append(index: index, path: walker.path, error)
             }

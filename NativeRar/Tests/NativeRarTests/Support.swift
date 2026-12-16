@@ -36,11 +36,10 @@ enum Samples {
 
     /// Every sample's name relative to the root, sorted.
     static let names: [String] = {
-        guard let text = try? String(contentsOf: root.appending(path: "MANIFEST.tsv"), encoding: .utf8) else { return [] }
-        return text.split(separator: "\n").dropFirst().compactMap { line in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+        guard let rows = try? TabSeparated.rows(contentsOf: root.appending(path: "MANIFEST.tsv"), droppingHeader: true) else { return [] }
+        return rows.compactMap { fields in
             guard fields.count >= 2 else { return nil }
-            let set = String(fields[0]), file = String(fields[1])
+            let set = fields[0], file = fields[1]
             // Sources other samples are derived from, and dumps.
             if ["libarchive-test-uu", "clamav-xor", "junrar-corpus"].contains(set) || file.hasSuffix(".exp") { return nil }
             return "\(set)/\(file)"
@@ -96,9 +95,8 @@ enum Samples {
 
     static let verdicts: [String: Verdict] = {
         var result: [String: Verdict] = [:]
-        guard let text = try? String(contentsOf: referenceDirectory.appending(path: "unrar-t.tsv"), encoding: .utf8) else { return [:] }
-        for line in text.split(separator: "\n").dropFirst() {
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        guard let rows = try? TabSeparated.rows(contentsOf: referenceDirectory.appending(path: "unrar-t.tsv"), droppingHeader: true) else { return [:] }
+        for fields in rows {
             guard fields.count >= 6, fields[1] == "-" else { continue }
             result[fields[0]] = Verdict(exit: fields[3], messages: fields[5])
         }
@@ -115,9 +113,8 @@ enum Samples {
 
     static let referenceEntries: [String: [ReferenceEntry]] = {
         var result: [String: [ReferenceEntry]] = [:]
-        guard let text = try? String(contentsOf: referenceDirectory.appending(path: "unrar-files.tsv"), encoding: .utf8) else { return [:] }
-        for line in text.split(separator: "\n").dropFirst() {
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        guard let rows = try? TabSeparated.rows(contentsOf: referenceDirectory.appending(path: "unrar-files.tsv"), droppingHeader: true) else { return [:] }
+        for fields in rows {
             guard fields.count >= 14, fields[1] == "-" else { continue }
             result[fields[0], default: []].append(ReferenceEntry(name: unescape(fields[2]), type: fields[3], size: fields[4], test: fields[13]))
         }
@@ -212,9 +209,7 @@ struct TreeItem: Equatable, CustomStringConvertible {
 
     /// A manifest the generator wrote (manifest.pl's lines).
     static func items(manifest url: URL) throws -> [TreeItem] {
-        let text = try String(contentsOf: url, encoding: .utf8)
-        return text.split(separator: "\n").map { line in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        try TabSeparated.rows(contentsOf: url).map { fields in
             let parts = fields[4].split(separator: ".")
             let seconds = Int64(parts[0])!
             let micros = Int64(parts[1])!
@@ -261,9 +256,8 @@ enum Extractions {
     /// Each sample's exit status per tool (`unar`, `unrar`).
     static let exits: [String: [String: String]] = {
         var result: [String: [String: String]] = [:]
-        guard let text = try? String(contentsOf: root.appending(path: "extractions.tsv"), encoding: .utf8) else { return [:] }
-        for line in text.split(separator: "\n").dropFirst() {
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        guard let rows = try? TabSeparated.rows(contentsOf: root.appending(path: "extractions.tsv"), droppingHeader: true) else { return [:] }
+        for fields in rows {
             guard fields.count == 3 else { continue }
             result[fields[0], default: [:]][fields[1]] = fields[2]
         }

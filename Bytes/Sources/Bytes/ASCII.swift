@@ -903,7 +903,7 @@ enum _ASCIIDigits {
     static func value(of digits: RawSpan) -> UInt64? {
         var value: UInt64 = 0
         for index in 0..<digits.byteCount {
-            let digit = digits.load(fromByteOffset: index, as: UInt8.self) &- 0x30
+            let digit = digits.byte(at: index) &- 0x30
             guard digit < 10 else { return nil }
             value = value &* 10 &+ UInt64(digit)
         }
@@ -916,7 +916,7 @@ enum _ASCIIDigits {
     static func checkedValue(of digits: RawSpan) -> UInt64? {
         var value: UInt64 = 0
         for index in 0..<digits.byteCount {
-            let digit = digits.load(fromByteOffset: index, as: UInt8.self) &- 0x30
+            let digit = digits.byte(at: index) &- 0x30
             guard digit < 10 else { return nil }
             let (times10, overflow) = value.multipliedReportingOverflow(by: 10)
             let (sum, carry) = times10.addingReportingOverflow(UInt64(digit))
@@ -932,13 +932,13 @@ enum _ASCIIDigits {
     static func octalField(_ field: RawSpan) -> UInt64? {
         let width = field.byteCount
         var index = 0
-        while index < width, field.load(fromByteOffset: index, as: UInt8.self) == 0x20 {
+        while index < width, field.byte(at: index) == 0x20 {
             index &+= 1
         }
         var value: UInt64 = 0
         var digits = 0
         while index < width {
-            let byte = field.load(fromByteOffset: index, as: UInt8.self)
+            let byte = field.byte(at: index)
             if byte == 0 || byte == 0x20 { break }
             let digit = byte &- 0x30
             guard digit < 8 else { return nil }

@@ -395,12 +395,12 @@ public extension RawSpan {
         precondition(UInt(bitPattern: start) <= UInt(bitPattern: byteCount), "A search starting outside the span")
         let length = needle.byteCount
         guard length > 0 else { return start }
-        let first = needle.load(fromByteOffset: 0, as: UInt8.self)
+        let first = needle.byte(at: 0)
         guard length > 1 else { return firstByteOffset(where: { $0.matching(first) }, from: start) }
         let last = byteCount &- length // The last offset the needle fits at.
         var offset = start
         let head = SIMD16<UInt8>(repeating: first)
-        let tail = SIMD16<UInt8>(repeating: needle.load(fromByteOffset: length &- 1, as: UInt8.self))
+        let tail = SIMD16<UInt8>(repeating: needle.byte(at: length &- 1))
         // Each block tests 16 starting offsets, reading through `offset + 15 + length - 1 <= byteCount - 1`.
         while offset &+ 15 <= last {
             // Unsafe: unchecked loads. Safe: the block reads `offset ..< offset + 15 + length`, within the span
@@ -418,7 +418,7 @@ public extension RawSpan {
         }
         while offset <= last {
             // Unsafe: an unchecked sub-span. Safe: `start <= offset <= last`, so `length` bytes follow it.
-            if load(fromByteOffset: offset, as: UInt8.self) == first,
+            if byte(at: offset) == first,
                unsafe extracting(unchecked: offset..<(offset &+ length)).bytesEqual(needle) {
                 return offset
             }

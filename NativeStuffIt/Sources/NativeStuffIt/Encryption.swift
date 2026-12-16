@@ -96,7 +96,7 @@ struct ClassicCipher {
             unsafe bytes.storeBytes(of: (left ^ a ^ c).bigEndian, toByteOffset: offset, as: UInt32.self)
             unsafe bytes.storeBytes(of: (right ^ b ^ d).bigEndian, toByteOffset: offset + 4, as: UInt32.self)
             c = d
-            d = (left ^ right ^ a ^ b ^ d).rotatedRight(1)
+            d = (left ^ right ^ a ^ b ^ d).rotatedRight(by: 1)
             offset += 8
         }
     }
@@ -185,7 +185,7 @@ package enum StuffItDES {
 
     static func round(_ left: inout UInt32, _ right: UInt32, _ schedule: Schedule, _ index: Int) {
         let u = right ^ schedule[2 * index]
-        let t = right.rotatedRight(4) ^ schedule[2 * index + 1]
+        let t = right.rotatedRight(by: 4) ^ schedule[2 * index + 1]
         let table = spTable
         left ^= table[Int((u >> 2) & 0x3F)] ^ table[128 + Int((u >> 10) & 0x3F)] ^ table[256 + Int((u >> 18) & 0x3F)]
             ^ table[384 + Int((u >> 26) & 0x3F)] ^ table[64 + Int((t >> 2) & 0x3F)] ^ table[192 + Int((t >> 10) & 0x3F)]
@@ -196,8 +196,8 @@ package enum StuffItDES {
         func word(_ at: Int) -> UInt32 {
             UInt32(block[at]) << 24 | UInt32(block[at + 1]) << 16 | UInt32(block[at + 2]) << 8 | UInt32(block[at + 3])
         }
-        var left = word(0).bitReversed.rotatedRight(29)
-        var right = word(4).bitReversed.rotatedRight(29)
+        var left = word(0).bitReversed.rotatedRight(by: 29)
+        var right = word(4).bitReversed.rotatedRight(by: 29)
         if encrypting {
             for i in stride(from: 0, to: 16, by: 2) {
                 round(&left, right, schedule, i)
@@ -209,7 +209,7 @@ package enum StuffItDES {
                 round(&right, left, schedule, i - 1)
             }
         }
-        let first = right.rotatedRight(3).bitReversed, second = left.rotatedRight(3).bitReversed
+        let first = right.rotatedRight(by: 3).bitReversed, second = left.rotatedRight(by: 3).bitReversed
         for index in 0..<4 {
             block[index] = UInt8(truncatingIfNeeded: first >> (24 - 8 * index))
             block[4 + index] = UInt8(truncatingIfNeeded: second >> (24 - 8 * index))
@@ -283,10 +283,6 @@ package enum StuffItDES {
         0x2082_0080, 0x0080_0000, 0x2080_0000, 0x2000_0080, 0x0082_0000, 0x0002_0080, 0x2002_0080, 0x2080_0000,
         0x0000_0080, 0x2082_0000, 0x0082_0080, 0x0000_0000, 0x2000_0000, 0x2080_0080, 0x0002_0000, 0x0082_0080,
     ]
-}
-
-extension UInt32 {
-    @inline(__always) func rotatedRight(_ count: Int) -> UInt32 { self >> UInt32(count) | self << UInt32(32 - count) }
 }
 
 extension StuffItArchive {

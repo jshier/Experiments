@@ -1,3 +1,5 @@
+public import Bytes
+
 /// `Cache-Control`'s directives (RFC 9111 §5.2), request and response ones together: what a cache or server acts on.
 ///
 /// Parsing is lenient where RFC 9111 asks recipients to be: directive names ignore case; arguments may be tokens or
@@ -65,9 +67,9 @@ public struct HTTPCacheControl: Sendable, Hashable {
             var argument: RawSpan? = nil
             var quotedEscapes = false
             if nameEnd < element.byteCount {
-                guard FieldGrammar.byte(element, nameEnd) == 0x3D, nameEnd &+ 1 < element.byteCount else { continue }
+                guard element.byte(at: nameEnd) == 0x3D, nameEnd &+ 1 < element.byteCount else { continue }
                 let start = nameEnd &+ 1
-                if FieldGrammar.byte(element, start) == 0x22 {
+                if element.byte(at: start) == 0x22 {
                     guard let (end, escapes) = try? FieldGrammar.quotedStringEnd(element, from: start), end == element.byteCount else { continue }
                     argument = element.extracting(start &+ 1..<end &- 1)
                     quotedEscapes = escapes
@@ -166,10 +168,9 @@ public enum HTTPRetryAfter: Sendable, Hashable {
     public func date(after now: HTTPDate) -> HTTPDate {
         switch self {
         case let .date(date):
-            return date
+            date
         case let .seconds(seconds):
-            let (sum, overflow) = now.secondsSince1970.addingReportingOverflow(Int64(seconds))
-            return HTTPDate(secondsSince1970: overflow ? .max : sum)
+            HTTPDate(secondsSince1970: now.secondsSince1970.addingSaturating(Int64(seconds)))
         }
     }
 }

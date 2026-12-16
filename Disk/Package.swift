@@ -108,6 +108,7 @@ let package = Package(
             name: "DiskBenchmarks",
             dependencies: [
                 "Disk",
+                .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],

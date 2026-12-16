@@ -122,12 +122,7 @@ package struct ArchiveEntry: Sendable {
     /// A file's size (0 otherwise).
     package var size: Int
     package var linkTarget: String?
-    package var modificationTime: Date?
-
-    /// A time stored as seconds and nanoseconds since 1970, as a `Date` (every format's, for listing).
-    static func date(seconds: Int64, nanoseconds: UInt32) -> Date {
-        Date(timeIntervalSince1970: Double(seconds) + Double(nanoseconds) / 1e9)
-    }
+    package var modificationTime: Timestamp?
 }
 
 /// An archive opened and ready to extract, list, or verify, whatever its format: its directory or prologue read, its

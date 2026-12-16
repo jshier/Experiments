@@ -41,7 +41,7 @@ public struct HTTPCookies: ~Escapable {
             guard let equals = pair.firstByteOffset(where: { $0.matching(0x3D) }), equals > 0 else { continue }
             let name = FieldGrammar.trimmed(pair.extracting(0..<equals))
             var value = FieldGrammar.trimmed(pair.extracting(droppingFirst: equals &+ 1))
-            if value.byteCount >= 2, FieldGrammar.byte(value, 0) == 0x22, FieldGrammar.byte(value, value.byteCount &- 1) == 0x22 {
+            if value.byteCount >= 2, value.byte(at: 0) == 0x22, value.byte(at: value.byteCount &- 1) == 0x22 {
                 value = value.extracting(1..<value.byteCount &- 1)
             }
             return HTTPCookie(name: name, value: value)
@@ -128,10 +128,10 @@ public struct HTTPSetCookie: ~Escapable {
     public func write(to writer: inout AlignedBytesWriter) throws(HTTPFieldValueError) {
         guard FieldGrammar.isToken(name) else { throw .invalidCookie }
         var octets = value
-        if value.byteCount >= 2, FieldGrammar.byte(value, 0) == 0x22, FieldGrammar.byte(value, value.byteCount &- 1) == 0x22 {
+        if value.byteCount >= 2, value.byte(at: 0) == 0x22, value.byte(at: value.byteCount &- 1) == 0x22 {
             octets = value.extracting(1..<value.byteCount &- 1)
         }
-        for offset in 0..<octets.byteCount where !Self.isCookieOctet(FieldGrammar.byte(octets, offset)) {
+        for offset in 0..<octets.byteCount where !Self.isCookieOctet(octets.byte(at: offset)) {
             throw .invalidCookie
         }
         if sameSite == SameSite.none, !isSecure { throw .invalidCookie }
@@ -172,7 +172,7 @@ public struct HTTPSetCookie: ~Escapable {
     @inlinable
     static func checkAttributeValue(_ value: RawSpan) throws(HTTPFieldValueError) {
         for offset in 0..<value.byteCount {
-            let byte = FieldGrammar.byte(value, offset)
+            let byte = value.byte(at: offset)
             // RFC 6265's path-value: any CHAR (ASCII) but controls and `;`.
             guard byte >= 0x20, byte < 0x7F, byte != 0x3B else { throw .invalidCookie }
         }

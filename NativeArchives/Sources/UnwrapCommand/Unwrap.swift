@@ -184,27 +184,24 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
     }
 
     public func run() async throws {
-        // The main task runs at the default priority; the work runs in a task of its own at `.userInitiated` (the user
-        // waits for it), which its child tasks (decoders, writers) inherit: at the default priority, Xcode's `.aea`
-        // expanded 0.3 s slower (Unwrap/RESULTS.md, 2026-12-11, "priority"). Ctrl-C cancels it; a second exits at once.
+        // The work runs in a task of its own at `.userInitiated` (`Interrupts.run`: its child tasks, decoders and
+        // writers, inherit it). Ctrl-C cancels it; a second exits at once.
         let command = self
-        let work = Task(priority: .userInitiated) { () async -> Int32 in
+        let status = await Interrupts.run { @concurrent () async -> Int32 in
             var status: Int32 = 0
             for path in command.archives {
                 if Task.isCancelled { break }
                 if await !command.process(FilePath(path)) { status = 1 }
             }
             return status
+        } then: {
+            // A failed or stopped expansion's tree is removed in the background: waited for, or it's left hidden beside
+            // the archive (gigabytes, for a `.xip`) until the next expansion there sweeps it.
+            if ArchiveExpansion.hasPendingRemovals {
+                if Interrupts.wasInterrupted { Console.error("unwrap: removing what was extracted (Ctrl-C again to leave it)") }
+                await ArchiveExpansion.waitForRemovals()
+            }
         }
-        Interrupts.onInterrupt { work.cancel() }
-        let status = await work.value
-        // A failed or stopped expansion's tree is removed in the background: waited for, or it's left hidden beside
-        // the archive (gigabytes, for a `.xip`) until the next expansion there sweeps it.
-        if ArchiveExpansion.hasPendingRemovals {
-            if Interrupts.wasInterrupted { Console.error("unwrap: removing what was extracted (Ctrl-C again to leave it)") }
-            await ArchiveExpansion.waitForRemovals()
-        }
-        if Interrupts.wasInterrupted { throw ExitCode(130) }
         if status != 0 { throw ExitCode(status) }
     }
 

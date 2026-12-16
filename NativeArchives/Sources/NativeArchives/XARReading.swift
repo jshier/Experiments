@@ -1,3 +1,4 @@
+import Bytes
 import Disk
 import NativeAEA
 
@@ -55,7 +56,7 @@ struct XARReading: ArchiveReading {
             }
             body(ArchiveEntry(
                 path: entry.path, kind: kind, size: entry.size, linkTarget: entry.linkTarget,
-                modificationTime: entry.modificationTime.map { ArchiveEntry.date(seconds: $0, nanoseconds: 0) }
+                modificationTime: entry.modificationTime.map { Timestamp(seconds: $0) }
             ))
         }
     }

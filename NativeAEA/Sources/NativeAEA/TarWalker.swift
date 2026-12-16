@@ -52,7 +52,7 @@ public enum Tar {
         var sum = Int((lanes & 0xFFFF_FFFF) &+ (lanes &>> 32))
         // The field itself counts as eight spaces.
         for offset in 148..<156 {
-            let byte = Int(header.load(fromByteOffset: offset, as: UInt8.self))
+            let byte = Int(header.byte(at: offset))
             sum -= byte
             if byte >= 0x80 { signedAdjustment -= 1 }
         }
@@ -78,7 +78,7 @@ public enum Tar {
     ///   - signed: Whether the field may be negative (a time).
     /// - Throws: ``AEAError/invalidArchive(_:)`` for a field that isn't either, or a value past 63 bits.
     package static func number(_ field: RawSpan, signed: Bool = false) throws(AEAError) -> Int {
-        if field.load(fromByteOffset: 0, as: UInt8.self) & 0x80 != 0 { return try base256(field, signed: signed) }
+        if field.byte(at: 0) & 0x80 != 0 { return try base256(field, signed: signed) }
         var reader = AlignedBytesReader(field)
         return try rethrowing(as: { _ in AEAError.invalidArchive("a tar field that isn't an octal number (or one past 63 bits)") }) {
             () throws(BytesError) in try reader.read(Int.self, asciiOctalField: field.byteCount)
@@ -93,13 +93,13 @@ public enum Tar {
     /// A base-256 field's value (``number(_:signed:)``): rare, out of line.
     @inline(never)
     static func base256(_ field: RawSpan, signed: Bool) throws(AEAError) -> Int {
-        let first = field.load(fromByteOffset: 0, as: UInt8.self)
+        let first = field.byte(at: 0)
         // Values past 63 bits are refused, and negative ones (0xFF first) but for times.
         guard first == 0x80 || (signed && first == 0xFF) else { throw .invalidArchive("a tar number in base 256 that's negative") }
         var value = first == 0xFF ? -1 : 0
         for index in 1..<field.byteCount {
             guard value < 1 << 55, value >= -(1 << 55) else { throw .invalidArchive("a tar number past 63 bits") }
-            value = value &<< 8 | Int(field.load(fromByteOffset: index, as: UInt8.self))
+            value = value &<< 8 | Int(field.byte(at: index))
         }
         return value
     }
@@ -188,8 +188,8 @@ struct TarWalker: ~Copyable {
         var path: [UInt8]?
         var linkPath: [UInt8]?
         var size: Int?
-        var modificationTime: (seconds: Int64, nanoseconds: UInt32)?
-        var creationTime: (seconds: Int64, nanoseconds: UInt32)?
+        var modificationTime: Timestamp?
+        var creationTime: Timestamp?
         var uid: Int?
         var gid: Int?
         // (Its extended attributes are the walker's `pendingAttributes`: a buffer kept from entry to entry.)
@@ -477,7 +477,7 @@ struct TarWalker: ~Copyable {
         if let time = pending.modificationTime {
             entry.modificationTime = time
         } else {
-            entry.modificationTime = try (Int64(Tar.number(header.modificationTime, signed: true)), 0)
+            entry.modificationTime = try Timestamp(seconds: Int64(Tar.number(header.modificationTime, signed: true)))
         }
         entry.creationTime = pending.creationTime
         switch entryType {
@@ -552,15 +552,14 @@ struct TarWalker: ~Copyable {
     static func appleDoubleTarget(_ path: RawSpan, into target: inout [UInt8]) -> Bool {
         let count = path.byteCount
         var componentStart = 0
-        for index in stride(from: count - 1, through: 0, by: -1) where path.load(fromByteOffset: index, as: UInt8.self) == 0x2F {
+        for index in stride(from: count - 1, through: 0, by: -1) where path.byte(at: index) == 0x2F {
             componentStart = index + 1
             break
         }
-        guard count - componentStart > 2, path.load(fromByteOffset: componentStart, as: UInt8.self) == 0x2E,
-              path.load(fromByteOffset: componentStart + 1, as: UInt8.self) == 0x5F
+        guard count - componentStart > 2, path.byte(at: componentStart) == 0x2E, path.byte(at: componentStart + 1) == 0x5F
         else { return false }
         target.removeAll(keepingCapacity: true)
-        if count - componentStart == 3, path.load(fromByteOffset: componentStart + 2, as: UInt8.self) == 0x2E {
+        if count - componentStart == 3, path.byte(at: componentStart + 2) == 0x2E {
             // `._.`, the directory it's in (macOS `tar -C dir .` writes `._.` for the root, whose path is empty).
             target.append(copying: path.extracting(0..<max(0, componentStart - 1)))
             return true
@@ -609,7 +608,7 @@ struct TarWalker: ~Copyable {
             }
             return value.reduce(0) { $0 * 10 + Int($1 - 0x30) }
         }
-        func time() throws(AEAError) -> (seconds: Int64, nanoseconds: UInt32) {
+        func time() throws(AEAError) -> Timestamp {
             // Seconds, maybe negative, then up to nine digits of fraction.
             var seconds: Int64 = 0, nanoseconds: UInt32 = 0, negative = false, index = value.startIndex
             if index < value.endIndex, value[index] == 0x2D {
@@ -635,7 +634,9 @@ struct TarWalker: ~Copyable {
                     index += 1
                 }
             }
-            return negative ? (-seconds - (nanoseconds > 0 ? 1 : 0), nanoseconds > 0 ? 1_000_000_000 - nanoseconds : 0) : (seconds, nanoseconds)
+            return negative
+                ? Timestamp(seconds: -seconds - (nanoseconds > 0 ? 1 : 0), nanoseconds: nanoseconds > 0 ? 1_000_000_000 - nanoseconds : 0)
+                : Timestamp(seconds: seconds, nanoseconds: nanoseconds)
         }
         if isKey("path") {
             pending.path = Array(value)

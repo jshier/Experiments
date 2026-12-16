@@ -438,17 +438,15 @@ enum HeaderParser15 {
             file.encryption = parameters
         }
         // A RAR 4.x Unix symbolic link: its target is its data.
-        if !isService, hostOS == hostUnix, attributes & 0xF000 == 0xA000 {
+        if !isService, hostOS == hostUnix, UnixMode.type(attributes) == UnixMode.symbolicLink {
             file.redirection = Redirection(type: Redirection.Kind.unixSymbolicLink.rawValue, target: 0..<0, isDirectory: false)
         }
         return file
     }
 
-    /// A DOS date and time (date in the high half) as seconds in local time, or `nil`.
-    static func dosTime(_ value: UInt32, _ converter: inout DOSTimeConverter) -> Int64? {
-        let seconds = converter.time(dosDate: UInt16(truncatingIfNeeded: value >> 16), dosTime: UInt16(truncatingIfNeeded: value))
-        guard seconds.isFinite, abs(seconds) < 1e15 else { return nil }
-        return Int64(seconds)
+    /// A DOS date and time (date in the high half) as seconds in local time.
+    static func dosTime(_ value: UInt32, _ converter: inout DOSTimeConverter) -> Int64 {
+        converter.time(dosDate: UInt16(truncatingIfNeeded: value >> 16), dosTime: UInt16(truncatingIfNeeded: value))
     }
 
     /// `LHD_EXTTIME` (unrar's): 16 flag bits, 4 per time (modification, creation, access, archive): present (8), one
@@ -533,7 +531,7 @@ enum HeaderParser15 {
         if flags[RAR4MainFlags.comment], start + 9 <= bytes.byteCount {
             // The comment: a 16-bit length, then its bytes (packed, and under the fixed-key Cmt13 cipher, with
             // `MHD_PACK_COMMENT`).
-            let length = Int(bytes.load(fromByteOffset: start + 7, as: UInt8.self)) | Int(bytes.load(fromByteOffset: start + 8, as: UInt8.self)) << 8
+            let length = Int(bytes.byte(at: start + 7)) | Int(bytes.byte(at: start + 8)) << 8
             let end = min(start + 9 + length, bytes.byteCount)
             headers.oldComment = OldComment(data: (start + 9)..<end, isStored: !flags[RAR4MainFlags.packedComment14], unpackedSize: length, version: 15, crc: nil)
         }
@@ -578,7 +576,7 @@ enum HeaderParser15 {
                 hostOS: 0, name: name, data: dataStart..<(dataStart + Int(packSize)), volume: index
             )
             file.rar4 = fields
-            if let seconds = dosTime(fileTime, &converter) { file.times.modification = Timestamp(seconds: seconds) }
+            file.times.modification = Timestamp(seconds: dosTime(fileTime, &converter))
             if fileFlags[RAR4FileFlags.password] {
                 file.encryption = EncryptionParameters(version: 0, roundsLog2: 0, isHeader: false)
             }
@@ -633,7 +631,7 @@ extension Catalog {
     /// bounded by the field: a name whose encoding runs past it ends there.
     static func decodeUnicodeName(_ name: RawSpan, encoded: Int, into names: inout [UInt8]) {
         let size = name.byteCount
-        func byte(_ index: Int) -> UInt32 { UInt32(name.load(fromByteOffset: index, as: UInt8.self)) }
+        func byte(_ index: Int) -> UInt32 { UInt32(name.byte(at: index)) }
         var position = encoded
         var output = 0
         var ended = false

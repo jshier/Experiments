@@ -160,7 +160,7 @@ package struct XXHash32: Sendable {
             var stash = buffer.mutableSpan
             var raw = MutableRawSpan(mutating: &stash)
             while bufferedCount < 16, index < count {
-                raw.storeBytes(of: bytes.load(fromByteOffset: index, as: UInt8.self), toByteOffset: bufferedCount, as: UInt8.self)
+                raw.storeBytes(of: bytes.byte(at: index), toByteOffset: bufferedCount, as: UInt8.self)
                 bufferedCount &+= 1
                 index &+= 1
             }
@@ -213,12 +213,5 @@ package struct XXHash32: Sendable {
     package var digest: UInt32 {
         let hash = reachedStripe ? Self.converge(lanes) : seed &+ Self.prime5
         return Self.finish(hash &+ length, buffer.span.bytes.extracting(0..<bufferedCount))
-    }
-}
-
-private extension UInt32 {
-    @inline(__always)
-    func rotatedLeft(by count: UInt32) -> UInt32 {
-        (self &<< count) | (self &>> (32 &- count))
     }
 }

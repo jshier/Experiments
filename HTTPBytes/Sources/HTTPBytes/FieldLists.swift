@@ -18,7 +18,7 @@ public struct HTTPTokenList: ~Escapable {
     @_lifetime(copy value)
     public init(_ value: RawSpan) {
         let trimmed = FieldGrammar.trimmed(value)
-        isAny = trimmed.byteCount == 1 && FieldGrammar.byte(trimmed, 0) == 0x2A
+        isAny = trimmed.byteCount == 1 && trimmed.byte(at: 0) == 0x2A
         elements = HTTPListElements(value)
     }
 
@@ -85,7 +85,7 @@ public struct HTTPUpgradeList: ~Escapable {
         let nameEnd = FieldGrammar.tokenEnd(element, from: 0)
         guard nameEnd > 0 else { throw .invalidToken }
         if nameEnd == element.byteCount { return HTTPUpgradeProtocol(name: element, version: nil) }
-        guard FieldGrammar.byte(element, nameEnd) == 0x2F, FieldGrammar.tokenEnd(element, from: nameEnd &+ 1) == element.byteCount,
+        guard element.byte(at: nameEnd) == 0x2F, FieldGrammar.tokenEnd(element, from: nameEnd &+ 1) == element.byteCount,
               nameEnd &+ 1 < element.byteCount else { throw .invalidToken }
         return HTTPUpgradeProtocol(name: element.extracting(0..<nameEnd), version: element.extracting(droppingFirst: nameEnd &+ 1))
     }
@@ -130,15 +130,15 @@ public struct HTTPHost: ~Escapable {
         let value = FieldGrammar.trimmed(value)
         let count = value.byteCount
         var hostEnd: Int
-        if count > 0, FieldGrammar.byte(value, 0) == 0x5B {
+        if count > 0, value.byte(at: 0) == 0x5B {
             // An IP literal: up to `]`.
             var close = 1
-            while close < count, FieldGrammar.byte(value, close) != 0x5D {
+            while close < count, value.byte(at: close) != 0x5D {
                 close &+= 1
             }
             guard close < count else { throw .invalidHost }
             let literal = value.extracting(1..<close)
-            if literal.byteCount > 0, FieldGrammar.byte(literal, 0) | 0x20 == 0x76 {
+            if literal.byteCount > 0, literal.byte(at: 0) | 0x20 == 0x76 {
                 guard Self.isIPFuture(literal) else { throw .invalidHost }
                 kind = .ipFuture
             } else {
@@ -149,18 +149,18 @@ public struct HTTPHost: ~Escapable {
             hostEnd = close &+ 1
         } else {
             hostEnd = 0
-            while hostEnd < count, FieldGrammar.byte(value, hostEnd) != 0x3A {
+            while hostEnd < count, value.byte(at: hostEnd) != 0x3A {
                 hostEnd &+= 1
             }
             let name = value.extracting(0..<hostEnd)
             guard Self.isRegisteredName(name) else { throw .invalidHost }
             // An IPv4 address starts with a digit; most names don't, and skip the test.
-            let digitFirst = hostEnd > 0 && FieldGrammar.byte(name, 0) &- 0x30 < 10
+            let digitFirst = hostEnd > 0 && name.byte(at: 0) &- 0x30 < 10
             kind = digitFirst && Self.isIPv4(name) ? .ipv4 : .registeredName
             host = name
         }
         guard hostEnd < count else { port = nil; return }
-        guard FieldGrammar.byte(value, hostEnd) == 0x3A else { throw .invalidHost }
+        guard value.byte(at: hostEnd) == 0x3A else { throw .invalidHost }
         if hostEnd &+ 1 == count { port = nil; return }
         guard let (number, end) = FieldGrammar.saturatingNumber(value, from: hostEnd &+ 1), end == count, number <= 65_535 else {
             throw .invalidHost
@@ -184,10 +184,10 @@ public struct HTTPHost: ~Escapable {
         guard name.containsByte(where: { $0.matching(0x25) }) else { return true }
         var position = 0
         while position < name.byteCount {
-            let byte = FieldGrammar.byte(name, position)
+            let byte = name.byte(at: position)
             if byte == 0x25 {
-                guard position &+ 2 < name.byteCount, isHexDigit(FieldGrammar.byte(name, position &+ 1)),
-                      isHexDigit(FieldGrammar.byte(name, position &+ 2)) else { return false }
+                guard position &+ 2 < name.byteCount, isHexDigit(name.byte(at: position &+ 1)),
+                      isHexDigit(name.byte(at: position &+ 2)) else { return false }
                 position &+= 3
                 continue
             }
@@ -213,17 +213,17 @@ public struct HTTPHost: ~Escapable {
         var position = 0
         for octet in 0..<4 {
             if octet > 0 {
-                guard position < text.byteCount, FieldGrammar.byte(text, position) == 0x2E else { return false }
+                guard position < text.byteCount, text.byte(at: position) == 0x2E else { return false }
                 position &+= 1
             }
             let start = position
             var value = 0
-            while position < text.byteCount, position &- start < 3, case let digit = FieldGrammar.byte(text, position) &- 0x30, digit < 10 {
+            while position < text.byteCount, position &- start < 3, case let digit = text.byte(at: position) &- 0x30, digit < 10 {
                 value = value &* 10 &+ Int(digit)
                 position &+= 1
             }
             let length = position &- start
-            guard length > 0, value <= 255, length == 1 || FieldGrammar.byte(text, start) != 0x30 else { return false }
+            guard length > 0, value <= 255, length == 1 || text.byte(at: start) != 0x30 else { return false }
         }
         return position == text.byteCount
     }
@@ -236,8 +236,8 @@ public struct HTTPHost: ~Escapable {
         guard count >= 2 else { return false }
         var groups = 0, position = 0
         var compressed = false
-        if FieldGrammar.byte(text, 0) == 0x3A {
-            guard FieldGrammar.byte(text, 1) == 0x3A else { return false }
+        if text.byte(at: 0) == 0x3A {
+            guard text.byte(at: 1) == 0x3A else { return false }
             compressed = true
             position = 2
             if position == count { return true }
@@ -245,10 +245,10 @@ public struct HTTPHost: ~Escapable {
         while position < count {
             // A group, or the trailing IPv4 address.
             let start = position
-            while position < count, position &- start < 5, isHexDigit(FieldGrammar.byte(text, position)) {
+            while position < count, position &- start < 5, isHexDigit(text.byte(at: position)) {
                 position &+= 1
             }
-            if position < count, FieldGrammar.byte(text, position) == 0x2E {
+            if position < count, text.byte(at: position) == 0x2E {
                 guard groups <= (compressed ? 5 : 6), isIPv4(text.extracting(droppingFirst: start)) else { return false }
                 return compressed || groups == 6
             }
@@ -257,9 +257,9 @@ public struct HTTPHost: ~Escapable {
             groups &+= 1
             guard groups <= 8 else { return false }
             if position == count { break }
-            guard FieldGrammar.byte(text, position) == 0x3A, position &+ 1 < count else { return false }
+            guard text.byte(at: position) == 0x3A, position &+ 1 < count else { return false }
             position &+= 1
-            if FieldGrammar.byte(text, position) == 0x3A {
+            if text.byte(at: position) == 0x3A {
                 guard !compressed else { return false }
                 compressed = true
                 position &+= 1
@@ -273,14 +273,14 @@ public struct HTTPHost: ~Escapable {
     @inlinable
     static func isIPFuture(_ text: RawSpan) -> Bool {
         var position = 1
-        while position < text.byteCount, isHexDigit(FieldGrammar.byte(text, position)) {
+        while position < text.byteCount, isHexDigit(text.byte(at: position)) {
             position &+= 1
         }
-        guard position > 1, position < text.byteCount, FieldGrammar.byte(text, position) == 0x2E else { return false }
+        guard position > 1, position < text.byteCount, text.byte(at: position) == 0x2E else { return false }
         position &+= 1
         guard position < text.byteCount else { return false }
         while position < text.byteCount {
-            let byte = FieldGrammar.byte(text, position)
+            let byte = text.byte(at: position)
             guard byte == 0x3A || isUnreservedOrSubDelimiter(byte) else { return false }
             position &+= 1
         }

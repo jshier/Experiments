@@ -184,12 +184,12 @@ public enum RSA {
         /// - Throws: ``BytesError/invalidValue`` for a modulus or exponent outside those ranges.
         public init(modulus: RawSpan, publicExponent: RawSpan) throws(BytesError) {
             var start = 0
-            while start < modulus.byteCount, modulus.byteOffsetLoad(start) == 0 {
+            while start < modulus.byteCount, modulus.byte(at: start) == 0 {
                 start &+= 1
             }
             let n = modulus.extracting(droppingFirst: start)
             start = 0
-            while start < publicExponent.byteCount, publicExponent.byteOffsetLoad(start) == 0 {
+            while start < publicExponent.byteCount, publicExponent.byte(at: start) == 0 {
                 start &+= 1
             }
             let e = publicExponent.extracting(droppingFirst: start)
@@ -197,12 +197,12 @@ public enum RSA {
             guard e.byteCount >= 1, e.byteCount <= 8 else { throw .invalidValue }
             var exponent: UInt64 = 0
             for index in 0..<e.byteCount {
-                exponent = exponent &<< 8 | UInt64(e.byteOffsetLoad(index))
+                exponent = exponent &<< 8 | UInt64(e.byte(at: index))
             }
             guard exponent >= 3, exponent & 1 == 1, n.byteCount >= 1 else { throw .invalidValue }
-            let bits = n.byteCount &* 8 &- n.byteOffsetLoad(0).leadingZeroBitCount
+            let bits = n.byteCount &* 8 &- n.byte(at: 0).leadingZeroBitCount
             guard bits >= Self.minimumModulusBitCount, bits <= Self.maximumModulusBitCount,
-                  n.byteOffsetLoad(n.byteCount &- 1) & 1 == 1 else { throw .invalidValue }
+                  n.byte(at: n.byteCount &- 1) & 1 == 1 else { throw .invalidValue }
 
             let words: InlineArray<64, UInt64> = RSALimbs.read(bigEndian: n)
             let limbs = RSALimbs.arithmeticLimbCount(forBits: bits)
@@ -369,7 +369,7 @@ public enum RSA {
             }
             let digestStart = prefixStart &+ prefixCount
             for index in 0..<digestCount {
-                expected[digestStart &+ index] = digest.byteOffsetLoad(index)
+                expected[digestStart &+ index] = digest.byte(at: index)
             }
             let encoded = expected.span.bytes.extracting(first: k)
             switch limbCount {
@@ -417,7 +417,7 @@ package enum RSALimbs {
         if end > 0 {
             var word: UInt64 = 0
             for offset in 0..<end {
-                word = word &<< 8 | UInt64(bytes.byteOffsetLoad(offset))
+                word = word &<< 8 | UInt64(bytes.byte(at: offset))
             }
             words[index] = word
         }

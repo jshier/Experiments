@@ -37,7 +37,9 @@ struct MacEncodedReading: ArchiveReading {
 
     @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
         for item in file.files {
-            body(ArchiveEntry(path: item.name, kind: .file, size: item.dataForkSize ?? 0, linkTarget: nil, modificationTime: nil))
+            body(ArchiveEntry(
+                path: item.name, kind: .file, size: item.dataForkSize ?? 0, linkTarget: nil, modificationTime: item.modificationDate
+            ))
         }
     }
 

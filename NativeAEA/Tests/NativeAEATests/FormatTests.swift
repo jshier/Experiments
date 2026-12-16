@@ -146,29 +146,29 @@ import Security
                                            extensions: "basicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign")
         let intermediateFile = (directory.path("intermediate.pem").path, intermediateKey)
         let leaf = try certificate("leaf", key: leafKey, issuer: intermediateFile, extensions: "keyUsage = critical, digitalSignature")
-        try CertificateChain.verify([leaf, intermediate, root], anchors: [root], at: Date())
+        try CertificateChain.verify([leaf, intermediate, root], anchors: [root], at: .now)
         // A root that isn't given, or another root.
-        #expect(throws: AEAError.self) { try CertificateChain.verify([leaf, intermediate, root], anchors: [leaf], at: Date()) }
+        #expect(throws: AEAError.self) { try CertificateChain.verify([leaf, intermediate, root], anchors: [leaf], at: .now) }
 
         // A leaf that may not sign.
         let noSigning = try certificate("nosign", key: leafKey, issuer: intermediateFile, extensions: "keyUsage = critical, keyEncipherment")
-        #expect(throws: AEAError.self) { try CertificateChain.verify([noSigning, intermediate, root], anchors: [root], at: Date()) }
+        #expect(throws: AEAError.self) { try CertificateChain.verify([noSigning, intermediate, root], anchors: [root], at: .now) }
         // An unknown critical extension.
         let unknown = try certificate("unknown", key: leafKey, issuer: intermediateFile,
                                       extensions: "keyUsage = critical, digitalSignature\n1.2.3.4 = critical, ASN1:NULL")
-        #expect(throws: AEAError.self) { try CertificateChain.verify([unknown, intermediate, root], anchors: [root], at: Date()) }
+        #expect(throws: AEAError.self) { try CertificateChain.verify([unknown, intermediate, root], anchors: [root], at: .now) }
         // A CA below one whose path length is 0.
         let subKey = try key("sub")
         let sub = try certificate("sub", key: subKey, issuer: intermediateFile, extensions: caExtensions)
         let subLeaf = try certificate("subleaf", key: leafKey, issuer: (directory.path("sub.pem").path, subKey),
                                       extensions: "keyUsage = critical, digitalSignature")
-        #expect(throws: AEAError.self) { try CertificateChain.verify([subLeaf, sub, intermediate, root], anchors: [root], at: Date()) }
+        #expect(throws: AEAError.self) { try CertificateChain.verify([subLeaf, sub, intermediate, root], anchors: [root], at: .now) }
         // An issuer whose key usage doesn't allow signing certificates.
         let notCA = try certificate("notca", key: intermediateKey, issuer: rootFile,
                                     extensions: "basicConstraints = critical, CA:TRUE\nkeyUsage = critical, digitalSignature")
         let underNotCA = try certificate("undernotca", key: leafKey, issuer: (directory.path("notca.pem").path, intermediateKey),
                                          extensions: "keyUsage = critical, digitalSignature")
-        #expect(throws: AEAError.self) { try CertificateChain.verify([underNotCA, notCA, root], anchors: [root], at: Date()) }
+        #expect(throws: AEAError.self) { try CertificateChain.verify([underNotCA, notCA, root], anchors: [root], at: .now) }
     }
 
     /// Xcode's archive in ~/Scratch (the user's download, read only, for its prologue): not in the repository, so the
@@ -183,7 +183,7 @@ import Security
         let entry = try #require(prologue.authDataEntries?.first { $0.key == AEASignature.certificateChainKey })
         let chain = try X509Certificate.decodePEM(entry.value.span.bytes)
         #expect(chain.count == 3)
-        try CertificateChain.verify(chain, anchors: nil, at: Date())
+        try CertificateChain.verify(chain, anchors: nil, at: .now)
 
         // Security's evaluation of the same chain agrees, where there's Security.
         #if canImport(Security)
@@ -197,11 +197,11 @@ import Security
         for (index, offset) in [(1, chain[1].count - 5), (0, 60), (2, chain[2].count - 120)] {
             var damaged = chain
             damaged[index][offset] ^= 0x01
-            #expect(throws: AEAError.self, "certificate \(index), byte \(offset)") { try CertificateChain.verify(damaged, anchors: nil, at: Date()) }
+            #expect(throws: AEAError.self, "certificate \(index), byte \(offset)") { try CertificateChain.verify(damaged, anchors: nil, at: .now) }
         }
         // Without its root, or at a date outside the validity.
-        #expect(throws: AEAError.self) { try CertificateChain.verify(Array(chain.prefix(2)), anchors: nil, at: Date()) }
-        #expect(throws: AEAError.self) { try CertificateChain.verify(chain, anchors: nil, at: Date(timeIntervalSince1970: 0)) }
+        #expect(throws: AEAError.self) { try CertificateChain.verify(Array(chain.prefix(2)), anchors: nil, at: .now) }
+        #expect(throws: AEAError.self) { try CertificateChain.verify(chain, anchors: nil, at: Timestamp(seconds: 0)) }
     }
 
     @Test func rejectsAnotherKey() throws {

@@ -237,7 +237,7 @@ extension Base64 {
         if padding {
             guard count & 3 == 0 else { throw LocatedBytesError(.insufficientData, byteOffset: offset &+ count) }
             // Checked loads: the guard above leaves at least 4 characters, so the checks fold.
-            let last = text.load(fromByteOffset: count &- 1, as: UInt8.self)
+            let last = text.byte(at: count &- 1)
             dataCount = count &- (text.hasSuffix(Byte2(ascii: "==")) ? 2 : last == 0x3D ? 1 : 0) // "==", "?="
         } else {
             guard count & 3 != 1 else { throw LocatedBytesError(.insufficientData, byteOffset: offset &+ count) }
@@ -321,7 +321,7 @@ extension Base64 {
                 }
                 // The whitespace: usually a line break, one or two bytes. (Checked loads: `offset < count`.)
                 offset = runEnd
-                while offset < count, _isWhitespace(text.load(fromByteOffset: offset, as: UInt8.self)) {
+                while offset < count, _isWhitespace(text.byte(at: offset)) {
                     offset &+= 1
                 }
             }
@@ -368,7 +368,7 @@ extension Base64 {
     static func _locate(_ error: LocatedBytesError, from start: Int, in text: RawSpan) -> LocatedBytesError {
         guard error.error != .insufficientCapacity else { return LocatedBytesError(.insufficientCapacity, byteOffset: 0) }
         var remaining = error.byteOffset
-        for offset in start..<text.byteCount where !_isWhitespace(text.load(fromByteOffset: offset, as: UInt8.self)) {
+        for offset in start..<text.byteCount where !_isWhitespace(text.byte(at: offset)) {
             if remaining == 0 { return LocatedBytesError(error.error, byteOffset: offset) }
             remaining &-= 1
         }
@@ -530,7 +530,7 @@ extension Base64 {
         // Four characters, with zeros (never valid) past the end of an unpadded group.
         var characters: UInt32 = 0
         for index in 0..<group.byteCount {
-            characters |= UInt32(group.load(fromByteOffset: index, as: UInt8.self)) &<< (8 &* index)
+            characters |= UInt32(group.byte(at: index)) &<< (8 &* index)
         }
         // With padding, the characters before the trailing "=" or "==" (at most two); without, all of them.
         var dataCount = group.byteCount
@@ -712,7 +712,7 @@ extension Base64 {
     /// - Returns: The offset in `text`.
     @usableFromInline @inline(never)
     static func firstInvalidCharacter(in text: RawSpan, alphabet: Alphabet) -> Int {
-        for index in 0..<text.byteCount where value(of: text.load(fromByteOffset: index, as: UInt8.self), alphabet).valid == 0 {
+        for index in 0..<text.byteCount where value(of: text.byte(at: index), alphabet).valid == 0 {
             return index
         }
         return text.byteCount

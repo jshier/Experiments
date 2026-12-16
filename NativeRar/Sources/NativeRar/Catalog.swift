@@ -1,7 +1,7 @@
-internal import Bytes
+public import Bytes
 internal import BytesCompression
 internal import BytesCrypto
-public import Disk
+internal import Disk
 
 /// A file, directory, or link in a RAR archive.
 public struct RarEntry: Sendable, Hashable {
@@ -81,7 +81,7 @@ public struct RarEntry: Sendable, Hashable {
     /// The Unix permissions (`st_mode`'s low 12 bits) of an entry archived on Unix.
     public var mode: UInt16? {
         guard host == .unix else { return nil }
-        return UInt16(truncatingIfNeeded: attributes) & 0o7777
+        return UnixMode.permissionBits(UInt32(truncatingIfNeeded: attributes))
     }
 }
 
@@ -100,7 +100,7 @@ struct Digest32: Sendable, Hashable {
     init(copying span: RawSpan) {
         var bytes = InlineArray<32, UInt8>(repeating: 0)
         for index in 0..<32 {
-            bytes[index] = span.load(fromByteOffset: index, as: UInt8.self)
+            bytes[index] = span.byte(at: index)
         }
         self.bytes = bytes
     }
@@ -623,7 +623,7 @@ struct Catalog: Sendable {
             version: Int(fields.version), rar14: fields.rar14Checksum, parameters: parameters, password: password, cache: keys.cache
         )
         let whole = data.byteCount / decryption.cipher.blockSize * decryption.cipher.blockSize
-        var bytes = (0..<whole).map { data.load(fromByteOffset: $0, as: UInt8.self) }
+        var bytes = (0..<whole).map { data.byte(at: $0) }
         do {
             var span = bytes.mutableSpan
             var raw = MutableRawSpan(mutating: &span)
@@ -719,7 +719,7 @@ enum RarPaths {
     /// What's left is what unrar extracts to (`d/../a` is `a`, not `d/a`).
     static func convertedStart(_ bytes: RawSpan) -> Int {
         let count = bytes.byteCount
-        func at(_ index: Int) -> UInt8 { index < count ? bytes.load(fromByteOffset: index, as: UInt8.self) : 0 }
+        func at(_ index: Int) -> UInt8 { index < count ? bytes.byte(at: index) : 0 }
         let slash = UInt8(ascii: "/"), dot = UInt8(ascii: ".")
         var start = 0
         var index = 0
@@ -764,8 +764,7 @@ enum RarPaths {
     static func removedOnlyCurrentDirectories(_ bytes: RawSpan, upTo start: Int) -> Bool {
         var index = 0
         while index < start {
-            guard index + 1 < start, bytes.load(fromByteOffset: index, as: UInt8.self) == UInt8(ascii: "."),
-                  bytes.load(fromByteOffset: index + 1, as: UInt8.self) == UInt8(ascii: "/")
+            guard index + 1 < start, bytes.byte(at: index) == UInt8(ascii: "."), bytes.byte(at: index + 1) == UInt8(ascii: "/")
             else { return false }
             index += 2
         }

@@ -80,7 +80,7 @@ public final class StreamArchive: Sendable {
             let header = size == Cpio.headerSize ? try? Cpio.parseHeader(bytes) : try? Cpio.parseNewcHeader(bytes)
             if let header, header.nameSize >= 1, header.nameSize <= CpioWalker.maximumHeaderAndName {
                 let nameEnd = size + header.nameSize
-                if nameEnd > bytes.byteCount || bytes.load(fromByteOffset: nameEnd - 1, as: UInt8.self) == 0 { return .cpio }
+                if nameEnd > bytes.byteCount || bytes.byte(at: nameEnd - 1) == 0 { return .cpio }
             }
         }
         if Tar.startsAnArchive(bytes) { return .tar }

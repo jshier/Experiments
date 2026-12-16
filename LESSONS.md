@@ -56,6 +56,8 @@ Where to look:
   "Every zip method in Swift", "Zstandard encoding", "One-shot reuse and gzip members", "The fix plan", "Small inputs
   and making coders", "Matching libzstd 1.6.0's encoder cycle for cycle", "Errors that say what failed…".
 - Errors (which `BytesError` case, unsupported versus corrupt): "Errors that say what failed, `Compressor`'s gaps…".
+- Dates and time zones without Foundation (TZif and POSIX rules, wall time to UTC as `Calendar` resolves it, how
+  `TimeZone.current` reads `TZ`, comparing with Foundation in child processes): "Dates without Foundation".
 - Measuring: branch predictors memorizing repeated inputs, profilers naming inlined code: "Matching libzstd 1.6.0's
   encoder…".
 - Concurrency and parallel work: "Allocations, concurrency, and codegen", "Threads to structured concurrency", "Bytes
@@ -3535,3 +3537,41 @@ Unwrap's `Archiver`, TCA26 `b22e6c3` → `1131b24` (#360 removes autocancellatio
   on `#expect(throws:)` copying the reader; a probe showed it doesn't (a struct, an `Int`, and a reader all keep the
   closure's mutations), and after the restore came back a full run still failed on the broken body. Touch the test
   file (or use a fresh scratch path) after every library edit before believing a debug result, broken or fixed.
+
+## Dates without Foundation (2026-12-15)
+
+`Writeups/Bytes-API-Review-2026-12-15.md` ("B in detail"). Bytes' `TimeZoneRules` (TZif and POSIX rules),
+`Timestamp` and `UTCDateTime`'s civil helpers, Disk's `TimeZoneRules.current`/`init?(identifier:)` and the native
+`DOSTimeConverter`; the libraries' only `Date` left is where a caller passes one in.
+
+- **Wall time to UTC as `Calendar.date(from:)` resolves it**: at a transition at UTC `T` from offset `a` to `b`, a wall
+  time `w` reads with `a` when `w < T + max(a, b)`, else `b` (a gap's times take the offset before; an overlap's its
+  first occurrence). As thresholds with a running maximum and a binary search, every zone matches Foundation
+  1900–2107. Tested by brute force over `offset(at:)`: of the offsets in effect within ±26 h, the largest that reads
+  the time back, else (a gap) the smallest.
+- **A POSIX rule's changes in order need the running offset, not each change's `before`**: a rule whose start and end
+  swap order between years (`<A>6<B>5,M12.5.3,353/137`) has two changes in a row to one offset, and a period computed
+  from `before` was an hour off for a year (the review's probe; no real zone does it).
+- **Rules need a domain**: `period(containingLocal: .max)` trapped on `+ 1`, and years past ±2.9e11 wrapped `days *
+  86_400`. Rules are computed within ±2⁶⁰ s (the TZif parser's own bound), farther times read as that end, over the
+  rest of `Int64`.
+- **Hinnant's `days_from_civil` already reads month 0 as the previous December and 13–14 as next year's January and
+  February**: only month 15 needs DOS's explicit carry (a break of the 0 carry passed; of the 13–15 carry, failed).
+- **Foundation's Gregorian `Calendar` is Julian before October 1582**: compare proleptic arithmetic from 1583.
+- **How `TimeZone.current` reads the environment** (swift-foundation's `findCurrentTimeZone` and `fixed(_:)`):
+  `TZFILE` as an identifier; `TZ` through the abbreviation table first (`EST` is New York, not zoneinfo's fixed `EST`),
+  then as an identifier; else `/etc/localtime`; else GMT. An identifier is `GMT`, `GMT`/`UTC` plus an offset (east,
+  ≤ 18 h, one or two hour digits, minutes after `:`/`.`; after punctuation the minutes' first character isn't checked:
+  `GMT+05:99` is 6:39, and a byte below `0` traps Foundation), or any TZif file under zoneinfo but `posixrules`, named
+  with its exact case: APFS opens `america/new_york`, which Foundation rejects. Exact case is checked with `readdir`
+  per component (`F_GETPATH` gives the case but resolves links, which Linux zoneinfo uses). A POSIX rule or a path in
+  `TZ` is ignored (the file is used).
+- **Tests that set the environment run in an exit test** (`#expect(processExitsWith:)`): the child is its own process,
+  so `setenv` there breaks no rule. `NSTimeZone.resetSystemTimeZone()` makes Foundation re-read `TZ`, so one child
+  compares ours with `TimeZone.current` under 30 values; disabling the abbreviation step failed it.
+- **A rotate on a signed integer is wrong with `&>>`** (it copies the sign bit in): Bytes' rotates are for unsigned
+  integers only.
+- **`#` lines aren't comments in manifests**: a manifest's first field is often a file name, which may start with `#`,
+  so `TabSeparated` drops a header only on request.
+- **A test that compares nothing passes**: the all-zones DOS sweep finished in 0.9 s, so it now asserts it compared
+  over a million times (it does).

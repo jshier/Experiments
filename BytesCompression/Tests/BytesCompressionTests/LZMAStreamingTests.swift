@@ -450,17 +450,17 @@ struct LZMAStreamingTests {
     /// NativeZip's zip method-14 vectors (`Tools/test-data fetch nativezip-lzma`): the 4-byte zip header, the 5
     /// property bytes, and the stream; each against the whole-buffer decoder.
     @Test func zipPayloads() throws {
-        let table = try String(contentsOf: TestData.file(set: "nativezip-lzma", name: "vectors.tsv"), encoding: .utf8)
+        // The first line names the columns.
+        let rows = try TabSeparated.rows(contentsOf: TestData.file(set: "nativezip-lzma", name: "vectors.tsv"), droppingHeader: true)
         var decoder = LZMADecoder()
         var whole = LZMA2Decoder()
         var count = 0
-        for line in table.split(separator: "\n") where !line.hasPrefix("#") {
-            let fields = line.split(separator: "\t").map(String.init)
+        for fields in rows {
             let name = fields[0]
             let size = Int(fields[2])!
             let payload = try [UInt8](Data(contentsOf: TestData.file(set: "nativezip-lzma", name: "\(name).lzma")))
-            let dictionary = Int(UInt32(payload[5]) | UInt32(payload[6]) << 8 | UInt32(payload[7]) << 16 | UInt32(payload[8]) << 24)
-            let properties = try LZMAProperties(byte: payload[4], dictionarySize: dictionary)
+            let properties = try LZMAProperties(zipHeader: payload.span.bytes)
+            #expect(try LZMAProperties(sevenZipProperties: payload.span.bytes.extracting(4...)) == properties, "\(name)")
             let stream = Array(payload.dropFirst(9))
             let expected = lzmaDecode(stream, properties: properties, size: size, capacity: size, decoder: &whole).output
             #expect(expected?.count == size, "\(name)")

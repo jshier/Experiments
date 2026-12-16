@@ -1,4 +1,4 @@
-import Bytes
+public import Bytes
 import BytesAsync
 import Synchronization
 #if canImport(Darwin)
@@ -334,7 +334,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         guard count > 0, !topLevel.hasOthers else { return }
         let bytes = Self.prefix(path, count)
         var end = 0
-        while end < count, bytes.load(fromByteOffset: end, as: UInt8.self) != 0x2F {
+        while end < count, bytes.byte(at: end) != 0x2F {
             end += 1
         }
         topLevel.add(bytes.extracting(0..<end))
@@ -364,7 +364,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         // The path buffer holds the current path's `count` bytes (the caller's contract), `count` under `PATH_MAX`.
         let bytes = Self.prefix(path, count)
         var slash = count - 1
-        while slash >= 0, bytes.load(fromByteOffset: slash, as: UInt8.self) != 0x2F {
+        while slash >= 0, bytes.byte(at: slash) != 0x2F {
             slash -= 1
         }
         guard slash > 0 else { return (slash, false, nil) }
@@ -527,7 +527,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     private func depth(_ count: Int) -> Int {
         let bytes = Self.prefix(path, count)
         var slashes = 0
-        for index in 0..<count where bytes.load(fromByteOffset: index, as: UInt8.self) == 0x2F {
+        for index in 0..<count where bytes.byte(at: index) == 0x2F {
             slashes += 1
         }
         return slashes + (count > 0 ? 1 : 0)
@@ -897,8 +897,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var count = setPath(entry)
         noteTopLevel(count)
         // The fork counts with the data, for the progress of a file dropped, refused, or failed here.
-        let (sum, overflow) = max(0, size ?? 0).addingReportingOverflow(max(0, resourceForkSize))
-        let bytes = overflow ? Int.max : sum
+        let bytes = max(0, size ?? 0).addingSaturating(max(0, resourceForkSize))
         guard resourceForkSize >= 0, resourceForkSize <= Int(UInt32.max) else {
             context.source.release(contents)
             return try entryFailed(
@@ -1375,7 +1374,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     mutating func setPath(stored offset: Int) -> Int {
         let bytes = arena.span.bytes
         var end = offset
-        while bytes.load(fromByteOffset: end, as: UInt8.self) != 0 {
+        while bytes.byte(at: end) != 0 {
             end += 1
         }
         let count = end - offset
@@ -1734,8 +1733,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             if job.sequence >= 0, let hide = displaced[job.sequence], hide < 0 {
                 // Replaced, its item removed: dropped, done as far as progress goes (the data and the fork, saturating
                 // as the planner's sum does).
-                let (bytes, overflow) = max(0, job.size).addingReportingOverflow(job.resourceForkSize)
-                progress?.add(entries: 1, bytes: overflow ? .max : bytes)
+                progress?.add(entries: 1, bytes: max(0, job.size).addingSaturating(max(0, job.resourceForkSize)))
                 context.jobStates?.finish(job.sequence, made: false)
                 continue
             }
@@ -1978,7 +1976,7 @@ struct DirectoryTable: ~Copyable {
         // FNV-1a.
         var hash: UInt64 = 0xCBF2_9CE4_8422_2325
         for index in 0..<bytes.byteCount {
-            hash = (hash ^ UInt64(bytes.load(fromByteOffset: index, as: UInt8.self))) &* 0x100_0000_01B3
+            hash = (hash ^ UInt64(bytes.byte(at: index))) &* 0x100_0000_01B3
         }
         return hash
     }

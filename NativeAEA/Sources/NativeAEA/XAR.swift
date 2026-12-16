@@ -167,7 +167,7 @@ public enum XAR {
         let bytes = string.utf8Span.span.bytes
         // Leading whitespace only, then at most 18 digits (the catalog's reader, `XARCatalog.decimal`).
         var start = 0
-        while start < bytes.byteCount, XMLScanner.whitespace.contains(bytes.load(fromByteOffset: start, as: UInt8.self)) {
+        while start < bytes.byteCount, XMLScanner.whitespace.contains(bytes.byte(at: start)) {
             start += 1
         }
         let digits = bytes.extracting(start...)
@@ -290,9 +290,6 @@ package struct XMLScanner: ~Escapable {
         pathBytes.count <= Self.maximumPathByteCount ? String(decoding: pathBytes, as: UTF8.self) : ""
     }
 
-    /// The byte at `index` in `bytes`.
-    private static func byte(_ bytes: RawSpan, _ index: Int) -> UInt8 { bytes.load(fromByteOffset: index, as: UInt8.self) }
-
     /// The offset of the first whitespace byte in `bytes`.
     private static func firstSpace(in bytes: RawSpan) -> Int? {
         bytes.firstByteOffset(where: { $0.matching(whitespace) })
@@ -300,7 +297,7 @@ package struct XMLScanner: ~Escapable {
 
     /// Whether `bytes` are all whitespace (or empty).
     private static func isAllSpace(_ bytes: RawSpan) -> Bool {
-        for index in 0..<bytes.byteCount where !whitespace.contains(byte(bytes, index)) {
+        for index in 0..<bytes.byteCount where !whitespace.contains(bytes.byte(at: index)) {
             return false
         }
         return true
@@ -350,7 +347,7 @@ package struct XMLScanner: ~Escapable {
         let bytes = bytes
         let count = bytes.byteCount
         while offset < count {
-            if Self.byte(bytes, offset) != 0x3C { // Text up to the next tag.
+            if bytes.byte(at: offset) != 0x3C { // Text up to the next tag.
                 let start = offset
                 offset = bytes.firstByteOffset(where: { $0.matching(0x3C) }, from: start) ?? count
                 let raw = bytes.extracting(start..<offset)
@@ -364,15 +361,15 @@ package struct XMLScanner: ~Escapable {
             }
             // A tag.
             guard offset + 1 < count else { throw Failure(message: "XML ends inside a tag") }
-            let kind = Self.byte(bytes, offset + 1)
+            let kind = bytes.byte(at: offset + 1)
             if kind == 0x3F { // <?…?>
                 try skip(past: "?>")
                 continue
             }
             if kind == 0x21 { // <!-- … -->, <!DOCTYPE …>, <![CDATA[ (rejected)
-                if offset + 3 < count, Self.byte(bytes, offset + 2) == 0x2D, Self.byte(bytes, offset + 3) == 0x2D {
+                if offset + 3 < count, bytes.byte(at: offset + 2) == 0x2D, bytes.byte(at: offset + 3) == 0x2D {
                     try skip(past: "-->")
-                } else if offset + 2 < count, Self.byte(bytes, offset + 2) == 0x5B {
+                } else if offset + 2 < count, bytes.byte(at: offset + 2) == 0x5B {
                     throw Failure(message: "XML CDATA")
                 } else {
                     try skip(past: ">")
@@ -401,7 +398,7 @@ package struct XMLScanner: ~Escapable {
     private mutating func element(_ range: Range<Int>, _ token: inout XMLToken) throws(Failure) {
         let bytes = bytes
         var tag = bytes.extracting(range)
-        if tag.byteCount > 0, Self.byte(tag, 0) == 0x2F { // </name>
+        if tag.byteCount > 0, tag.byte(at: 0) == 0x2F { // </name>
             let rest = tag.extracting(droppingFirst: 1)
             let name = rest.extracting(first: Self.firstSpace(in: rest) ?? rest.byteCount)
             guard let top = stack.last, pathBytes.span.bytes.extracting(droppingFirst: top.nameStart).bytesEqual(name) else {
@@ -412,7 +409,7 @@ package struct XMLScanner: ~Escapable {
             _ = end(&token)
             return
         }
-        let selfClosing = tag.byteCount > 0 && Self.byte(tag, tag.byteCount - 1) == 0x2F
+        let selfClosing = tag.byteCount > 0 && tag.byte(at: tag.byteCount - 1) == 0x2F
         if selfClosing { tag = tag.extracting(droppingLast: 1) }
         let nameEnd = Self.firstSpace(in: tag) ?? tag.byteCount
         guard nameEnd > 0 else { throw Failure(message: "an XML element without a name") }
@@ -436,19 +433,19 @@ package struct XMLScanner: ~Escapable {
         let count = range.upperBound
         var index = range.lowerBound
         while index < count {
-            while index < count, whitespace.contains(byte(bytes, index)) {
+            while index < count, whitespace.contains(bytes.byte(at: index)) {
                 index += 1
             }
             let nameStart = index
-            while index < count, byte(bytes, index) != 0x3D, !whitespace.contains(byte(bytes, index)) {
+            while index < count, bytes.byte(at: index) != 0x3D, !whitespace.contains(bytes.byte(at: index)) {
                 index += 1
             }
             let attributeName = bytes.extracting(nameStart..<index)
-            while index < count, whitespace.contains(byte(bytes, index)) || byte(bytes, index) == 0x3D {
+            while index < count, whitespace.contains(bytes.byte(at: index)) || bytes.byte(at: index) == 0x3D {
                 index += 1
             }
             guard index < count else { break }
-            let quote = byte(bytes, index)
+            let quote = bytes.byte(at: index)
             guard quote == 0x22 || quote == 0x27 else { throw Failure(message: "an XML attribute without quotes") }
             index += 1
             guard let valueEnd = bytes.firstByteOffset(where: { $0.matching(quote) }, from: index), valueEnd < count else {
@@ -518,24 +515,24 @@ package struct XMLScanner: ~Escapable {
 
     /// The scalar a character reference (`#123`, `#x1F`) names, or `nil`.
     private static func characterReference(_ entity: RawSpan) -> Unicode.Scalar? {
-        guard entity.byteCount >= 2, byte(entity, 0) == 0x23 else { return nil }
-        let hexadecimal = byte(entity, 1) == 0x78
+        guard entity.byteCount >= 2, entity.byte(at: 0) == 0x23 else { return nil }
+        let hexadecimal = entity.byte(at: 1) == 0x78
         // As `UInt32(_:radix:)` read them before (2026-12-12 review): a sign, any number of leading zeros, and a
         // negative only when it's zero. Past 8 significant digits the value is past any scalar (or `UInt32`).
         var digits = entity.extracting(droppingFirst: hexadecimal ? 2 : 1)
         guard digits.byteCount > 0 else { return nil }
-        let sign = byte(digits, 0)
+        let sign = digits.byte(at: 0)
         let negative = sign == 0x2D
         if negative || sign == 0x2B { digits = digits.extracting(droppingFirst: 1) }
         guard digits.byteCount > 0 else { return nil }
         var significant = 0
-        while significant < digits.byteCount - 1, byte(digits, significant) == 0x30 {
+        while significant < digits.byteCount - 1, digits.byte(at: significant) == 0x30 {
             significant += 1
         }
         guard digits.byteCount - significant <= 8 else { return nil }
         var value: UInt32 = 0
         for index in 0..<digits.byteCount {
-            let byte = byte(digits, index)
+            let byte = digits.byte(at: index)
             let digit: UInt32
             switch byte {
             case 0x30...0x39: digit = UInt32(byte - 0x30)

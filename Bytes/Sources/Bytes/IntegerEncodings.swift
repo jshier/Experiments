@@ -225,7 +225,7 @@ public struct LEB128: IntegerEncoding, Hashable {
             // Too long first: more data can't fix it, so a streaming caller mustn't wait for any.
             guard index < maxByteCount else { return invalid }
             guard offset &+ index < bytes.byteCount else { return incomplete }
-            var byte = bytes.load(fromByteOffset: offset &+ index, as: UInt8.self) // Rare: checked.
+            var byte = bytes.byte(at: offset &+ index) // Rare: checked.
             if index == 9 {
                 // The tenth byte holds only the 64th bit: the others are invalid, or dropped (unrar's `GetV`). One that
                 // continues is invalid either way.

@@ -197,7 +197,7 @@ public final class XIPArchive: Sendable {
         var trusted = false
         if case .untrustedCertificateChain = check {} else {
             // At the archive's making: Xcode's leaf certificate outlives few of the archives it signs by much.
-            let made = toc.creationTime.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
+            let made = toc.creationTime.map { Timestamp(seconds: $0) } ?? .now
             try CertificateChain.verify(signature.certificates, anchors: anchors, at: made, policy: .softwareUpdate)
             trusted = true
         }

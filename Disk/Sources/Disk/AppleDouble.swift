@@ -167,7 +167,7 @@ public struct AppleDouble: Sendable {
 
     /// Whether every byte of `bytes` is 0.
     private static func isZero(_ bytes: RawSpan) -> Bool {
-        for index in 0..<bytes.byteCount where bytes.load(fromByteOffset: index, as: UInt8.self) != 0 {
+        for index in 0..<bytes.byteCount where bytes.byte(at: index) != 0 {
             return false
         }
         return true
@@ -188,7 +188,7 @@ public struct AppleDouble: Sendable {
                   let stored = try? reader.read(byteCount: entry.nameLength), let range = entry.range(within: bytes.byteCount)
             else { return false }
             // The name's length counts its NUL.
-            let name = stored.load(fromByteOffset: stored.byteCount - 1, as: UInt8.self) == 0 ? stored.extracting(droppingLast: 1) : stored
+            let name = stored.byte(at: stored.byteCount - 1) == 0 ? stored.extracting(droppingLast: 1) : stored
             // Provenance is the system's (it names the app that made the file here), never restored; the quarantine
             // is the extraction's when it sets one. Compared as bytes: no string for what's left out (macOS `tar` writes
             // provenance for every item).
@@ -198,7 +198,7 @@ public struct AppleDouble: Sendable {
             let nameString = String(decoding: name, as: UTF8.self)
             if nameString == "com.apple.acl.text" {
                 // Without its trailing NUL.
-                let text = !value.isEmpty && value.load(fromByteOffset: value.byteCount - 1, as: UInt8.self) == 0 ? value.extracting(droppingLast: 1) : value
+                let text = !value.isEmpty && value.byte(at: value.byteCount - 1) == 0 ? value.extracting(droppingLast: 1) : value
                 if let blob = AccessControlListBlob(text: text) { accessControlList = blob.bytes }
             } else {
                 attributes.append(name: nameString, value: value)

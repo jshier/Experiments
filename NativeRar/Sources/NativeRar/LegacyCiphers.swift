@@ -67,7 +67,7 @@ struct RAR13Cipher {
             key0 &+= byte
             key1 ^= byte
             key2 &+= byte
-            key2 = key2 << 1 | key2 >> 7
+            key2 = key2.rotatedLeft(by: 1)
         }
     }
 
@@ -75,7 +75,7 @@ struct RAR13Cipher {
         for index in 0..<bytes.byteCount {
             key1 &+= key2
             key0 &+= key1
-            let value = bytes.bytes.load(fromByteOffset: index, as: UInt8.self)
+            let value = bytes.bytes.byte(at: index)
             bytes.storeBytes(of: value &- key0, toByteOffset: index, as: UInt8.self)
         }
     }
@@ -105,10 +105,10 @@ struct RAR15Cipher {
             k1 ^= UInt16(truncatingIfNeeded: entry)
             k2 &-= UInt16(truncatingIfNeeded: entry >> 16)
             k0 ^= k2
-            k3 = (k3 >> 1 | k3 << 15) ^ k1
-            k3 = k3 >> 1 | k3 << 15
+            k3 = k3.rotatedRight(by: 1) ^ k1
+            k3 = k3.rotatedRight(by: 1)
             k0 ^= k3
-            let value = bytes.bytes.load(fromByteOffset: index, as: UInt8.self)
+            let value = bytes.bytes.byte(at: index)
             bytes.storeBytes(of: value ^ UInt8(truncatingIfNeeded: k0 >> 8), toByteOffset: index, as: UInt8.self)
         }
         key = [k0, k1, k2, k3]
@@ -176,8 +176,8 @@ struct RAR20Cipher {
         var c = block[2] ^ key[2], d = block[3] ^ key[3]
         for round in 0..<32 {
             let k = key[round & 3]
-            let ta = a ^ substituted((c &+ (d << 11 | d >> 21)) ^ k)
-            let tb = b ^ substituted((d ^ (c << 17 | c >> 15)) &+ k)
+            let ta = a ^ substituted((c &+ d.rotatedLeft(by: 11)) ^ k)
+            let tb = b ^ substituted((d ^ c.rotatedLeft(by: 17)) &+ k)
             (a, b, c, d) = (c, d, ta, tb)
         }
         updateKeys([c ^ key[0], d ^ key[1], a ^ key[2], b ^ key[3]])
@@ -202,15 +202,15 @@ struct RAR20Cipher {
             var input = InlineArray<4, UInt32>(repeating: 0)
             for word in 0..<4 {
                 for byte in 0..<4 {
-                    input[word] |= UInt32(bytes.bytes.load(fromByteOffset: start + 4 * word + byte, as: UInt8.self)) << (8 * UInt32(byte))
+                    input[word] |= UInt32(bytes.bytes.byte(at: start + 4 * word + byte)) << (8 * UInt32(byte))
                 }
             }
             var a = input[0] ^ key[0], b = input[1] ^ key[1]
             var c = input[2] ^ key[2], d = input[3] ^ key[3]
             for round in stride(from: 31, through: 0, by: -1) {
                 let k = key[round & 3]
-                let ta = a ^ substituted((c &+ (d << 11 | d >> 21)) ^ k)
-                let tb = b ^ substituted((d ^ (c << 17 | c >> 15)) &+ k)
+                let ta = a ^ substituted((c &+ d.rotatedLeft(by: 11)) ^ k)
+                let tb = b ^ substituted((d ^ c.rotatedLeft(by: 17)) &+ k)
                 (a, b, c, d) = (c, d, ta, tb)
             }
             let words: InlineArray<4, UInt32> = [c ^ key[0], d ^ key[1], a ^ key[2], b ^ key[3]]

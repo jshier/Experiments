@@ -29,37 +29,6 @@ package struct CRC16: RunningChecksum {
         tables.update(value, bytes)
     }
 
-    /// The CRC of `first`'s bytes followed by `second`'s: `first` carried through `length` zero bytes (multiplied by
-    /// x^(8·length) modulo the polynomial: no reflection or final XOR, so the zero bytes are all there is to add),
-    /// plus `second`.
-    package static func combine(_ first: UInt16, _ second: UInt16, secondLength length: Int) -> UInt16 {
-        precondition(length >= 0, "A negative length")
-        // x^(8·length) by squaring: `power` runs through x^8, x^16, x^32, …
-        var result: UInt16 = 1
-        var power: UInt16 = 0x0100 // x^8
-        var remaining = UInt(length)
-        while remaining != 0 {
-            if remaining & 1 != 0 { result = multiply(result, power) }
-            power = multiply(power, power)
-            remaining >>= 1
-        }
-        return multiply(first, result) ^ second
-    }
-
-    /// `a·b` modulo x^16 + x^12 + x^5 + 1, bit by bit (only ``combine(_:_:secondLength:)``'s, a few per call).
-    private static func multiply(_ a: UInt16, _ b: UInt16) -> UInt16 {
-        var product: UInt16 = 0
-        var multiplicand = a
-        var bits = b
-        while bits != 0 {
-            if bits & 1 != 0 { product ^= multiplicand }
-            // `multiplicand · x`, reduced.
-            multiplicand = multiplicand & 0x8000 != 0 ? (multiplicand << 1) ^ 0x1021 : multiplicand << 1
-            bits >>= 1
-        }
-        return product
-    }
-
     /// The slicing tables: made once, at the first CRC (a lazily initialized global, read once a call: a header or a
     /// fork's piece, never a byte).
     private static let tables = Tables()

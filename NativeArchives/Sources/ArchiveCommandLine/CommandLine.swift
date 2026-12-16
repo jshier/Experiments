@@ -3,6 +3,7 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+package import Bytes
 package import Disk
 import Dispatch
 import Foundation
@@ -176,6 +177,23 @@ package enum Interrupts {
     /// Whether an interrupt cancelled the work.
     package static var wasInterrupted: Bool { interrupted.load(ordering: .relaxed) }
 
+    /// A tool's work: `work` in a task of its own at `.userInitiated` (the user waits for it, and its child tasks, the
+    /// decoders and writers, inherit it: at the default priority, Xcode's `.aea` expanded 0.3 s slower, Unwrap's
+    /// RESULTS.md, 2026-12-11), interrupts cancelling it (``onInterrupt(_:)``), then `cleanup` (which may ask
+    /// ``wasInterrupted``).
+    ///
+    /// - Parameters:
+    ///   - work: The work; returns the exit status.
+    ///   - cleanup: What runs after the work, interrupted or not.
+    /// - Returns: The exit status: 130 after an interrupt, `work`'s otherwise.
+    package static func run(_ work: sending @escaping @concurrent () async -> Int32, then cleanup: () async -> Void = {}) async -> Int32 {
+        let task = Task(priority: .userInitiated, operation: work)
+        onInterrupt { task.cancel() }
+        let status = await task.value
+        await cleanup()
+        return wasInterrupted ? 130 : status
+    }
+
     /// Runs `body` with the default handling of `SIGINT` and `SIGTERM` (a prompt reading the terminal: the signal ends
     /// the process after the reading function restores the terminal), then routes them back to cancelling.
     static func withDefaultHandling<R>(_ body: () -> R) -> R {
@@ -291,5 +309,28 @@ package enum ShortfallNotes {
         for note in shortfalls.notes {
             Console.error("\(tool): \(note)")
         }
+    }
+}
+
+/// Times as Info-ZIP's listings show them, `MM-dd-yyyy HH:mm` in local time: the zone's offset (Disk's
+/// `TimeZoneRules.current`, read once a listing) and Bytes' civil dates, without Foundation. The text
+/// `Date.VerbatimFormatStyle` gave in a Gregorian calendar.
+package enum ListingTime {
+    /// `time` in `zone`, as `MM-dd-yyyy HH:mm` (the proleptic Gregorian calendar; a year past 9999 in full).
+    ///
+    /// - Parameters:
+    ///   - time: The instant.
+    ///   - zone: The time zone to show it in.
+    /// - Returns: The text, 16 characters for years 0 through 9999.
+    package static func text(_ time: Timestamp, in zone: TimeZoneRules) -> String {
+        let local = time.seconds.addingSaturating(Int64(zone.offset(atSecondsSince1970: time.seconds)))
+        let (days, second) = UTCDateTime.daysAndSecond(secondsSince1970: local)
+        let (year, month, day) = UTCDateTime.civilDate(daysSince1970: days)
+        func padded(_ value: some BinaryInteger, to width: Int) -> String {
+            let digits = String(value.magnitude)
+            let text = String(repeating: "0", count: max(0, width - digits.count)) + digits
+            return value < 0 ? "-" + text : text
+        }
+        return "\(padded(month, to: 2))-\(padded(day, to: 2))-\(padded(year, to: 4)) \(padded(second / 3_600, to: 2)):\(padded(second / 60 % 60, to: 2))"
     }
 }

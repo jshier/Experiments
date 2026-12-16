@@ -501,7 +501,7 @@ struct DeflateCompressor: ~Copyable {
         guard end &- start >= 512 else { return 3 } // The fixed code is likely best: allow short matches.
         var used = InlineArray<256, Bool>(repeating: false)
         for offset in start..<min(end, start &+ 4096) {
-            used[Int(buffer.load(fromByteOffset: offset, as: UInt8.self))] = true
+            used[Int(buffer.byte(at: offset))] = true
         }
         var count = 0
         for byte in 0..<256 where used[byte] {

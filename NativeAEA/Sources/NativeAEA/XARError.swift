@@ -19,8 +19,9 @@ public enum XARChecksum: Sendable, Hashable, CustomStringConvertible {
     }
 }
 
-/// What reading a XAR archive can throw.
-public enum XARError: Error, Sendable, Equatable, CustomStringConvertible {
+/// What reading a XAR archive can throw (Disk's `DiskFailing` gives `init(_:)` from a `DiskError` and
+/// `isCancellation`).
+public enum XARError: DiskFailing, Sendable, CustomStringConvertible {
     /// The file doesn't start with `xar!`.
     case notAXARArchive
     /// A header version other than 1.
@@ -46,14 +47,6 @@ public enum XARError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The work was cancelled.
     case cancelled
 
-    /// Disk's failure as the archive's: ``disk(_:)``, except cancellation (``cancelled``).
-    public init(_ error: DiskError) {
-        switch error {
-        case .cancelled: self = .cancelled
-        default: self = .disk(error)
-        }
-    }
-
     public var description: String {
         switch self {
         case .notAXARArchive: "Not a XAR archive (no xar! signature)."
@@ -68,7 +61,7 @@ public enum XARError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .decoding(error, path):
             error == .limitExceeded ? "'\(path)' needs more memory to decompress than allowed." : "Corrupt data in '\(path)': \(error)."
         case let .limitExceeded(what): "The archive's \(what) needs more memory to read than allowed."
-        case let .disk(error): "\(error)"
+        case let .disk(error): error.sentence
         case .cancelled: "Cancelled."
         }
     }

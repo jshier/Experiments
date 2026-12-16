@@ -35,7 +35,7 @@ struct TraditionalCipher {
 
     init(password: RawSpan) {
         for offset in 0..<password.byteCount {
-            update(password.load(fromByteOffset: offset, as: UInt8.self))
+            update(password.byte(at: offset))
         }
     }
 
@@ -63,7 +63,7 @@ struct TraditionalCipher {
     mutating func checkByte(_ header: RawSpan) -> UInt8 {
         var last: UInt8 = 0
         for offset in 0..<header.byteCount {
-            last = decrypt(header.load(fromByteOffset: offset, as: UInt8.self))
+            last = decrypt(header.byte(at: offset))
         }
         return last
     }
@@ -73,7 +73,7 @@ struct TraditionalCipher {
     mutating func decrypt(_ input: RawSpan, into output: inout MutableRawSpan) {
         precondition(output.byteCount >= input.byteCount)
         for offset in 0..<input.byteCount {
-            output.storeBytes(of: decrypt(input.load(fromByteOffset: offset, as: UInt8.self)), toByteOffset: offset, as: UInt8.self)
+            output.storeBytes(of: decrypt(input.byte(at: offset)), toByteOffset: offset, as: UInt8.self)
         }
     }
 }

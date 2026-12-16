@@ -77,8 +77,8 @@ public struct EntryPath: ~Escapable {
     /// The vector screen: `true` means valid; `false` means "check exactly". `bytes` isn't empty.
     public static func screen(_ bytes: RawSpan) -> Bool {
         let count = bytes.byteCount
-        let first = bytes.load(fromByteOffset: 0, as: UInt8.self)
-        let last = bytes.load(fromByteOffset: count - 1, as: UInt8.self)
+        let first = bytes.byte(at: 0)
+        let last = bytes.byte(at: count - 1)
         if first == 0x2F || first == 0x2E || last == 0x2F || last == 0 { return false }
         guard count >= 17 else {
             // Short paths: one pass over the pairs.

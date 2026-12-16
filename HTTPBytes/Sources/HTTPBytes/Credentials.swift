@@ -82,30 +82,30 @@ public struct HTTPCredentials: ~Escapable {
         guard schemeEnd > schemeStart else { throw .invalidCredentials }
         let scheme = bytes.extracting(schemeStart..<schemeEnd)
         position = schemeEnd
-        guard position < count, FieldGrammar.byte(bytes, position) == 0x20 else {
+        guard position < count, bytes.byte(at: position) == 0x20 else {
             // The scheme alone.
             return HTTPCredentials(scheme: scheme, token68: nil, parameterBytes: bytes.extracting(schemeEnd..<schemeEnd))
         }
-        while position < count, FieldGrammar.byte(bytes, position) == 0x20 {
+        while position < count, bytes.byte(at: position) == 0x20 {
             position &+= 1
         }
-        if position == count || FieldGrammar.byte(bytes, position) == 0x2C {
+        if position == count || bytes.byte(at: position) == 0x2C {
             // The scheme, then spaces and no parameters (`Negotiate , Basic realm="x"`).
             return HTTPCredentials(scheme: scheme, token68: nil, parameterBytes: bytes.extracting(schemeEnd..<schemeEnd))
         }
         let restStart = position
         // A token68: its characters, then any `=` padding, then the end or a comma.
         var end = position
-        while end < count, isToken68(FieldGrammar.byte(bytes, end)) {
+        while end < count, isToken68(bytes.byte(at: end)) {
             end &+= 1
         }
         if end > position {
             var padded = end
-            while padded < count, FieldGrammar.byte(bytes, padded) == 0x3D {
+            while padded < count, bytes.byte(at: padded) == 0x3D {
                 padded &+= 1
             }
             let after = FieldGrammar.whitespaceEnd(bytes, from: padded)
-            if after == count || FieldGrammar.byte(bytes, after) == 0x2C {
+            if after == count || bytes.byte(at: after) == 0x2C {
                 position = after
                 return HTTPCredentials(scheme: scheme, token68: bytes.extracting(restStart..<padded),
                                        parameterBytes: bytes.extracting(padded..<padded))
@@ -117,10 +117,10 @@ public struct HTTPCredentials: ~Escapable {
             let nameEnd = FieldGrammar.tokenEnd(bytes, from: position)
             guard nameEnd > position else { throw .invalidCredentials }
             var cursor = FieldGrammar.whitespaceEnd(bytes, from: nameEnd)
-            guard cursor < count, FieldGrammar.byte(bytes, cursor) == 0x3D else { throw .invalidCredentials }
+            guard cursor < count, bytes.byte(at: cursor) == 0x3D else { throw .invalidCredentials }
             cursor = FieldGrammar.whitespaceEnd(bytes, from: cursor &+ 1)
             guard cursor < count else { throw .invalidCredentials }
-            if FieldGrammar.byte(bytes, cursor) == 0x22 {
+            if bytes.byte(at: cursor) == 0x22 {
                 cursor = try FieldGrammar.quotedStringEnd(bytes, from: cursor).end
             } else {
                 let valueEnd = FieldGrammar.tokenEnd(bytes, from: cursor)
@@ -130,16 +130,16 @@ public struct HTTPCredentials: ~Escapable {
             paramsEnd = cursor
             cursor = FieldGrammar.whitespaceEnd(bytes, from: cursor)
             guard cursor < count else { position = cursor; break }
-            guard FieldGrammar.byte(bytes, cursor) == 0x2C else { throw .invalidCredentials }
+            guard bytes.byte(at: cursor) == 0x2C else { throw .invalidCredentials }
             // Past commas and whitespace: another parameter (a token, then `=`), or, in a challenge list, a new challenge.
             var next = cursor
-            while next < count, case let byte = FieldGrammar.byte(bytes, next), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+            while next < count, case let byte = bytes.byte(at: next), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
                 next &+= 1
             }
             guard next < count else { position = next; break }
             let tokenEnd = FieldGrammar.tokenEnd(bytes, from: next)
             let afterToken = FieldGrammar.whitespaceEnd(bytes, from: tokenEnd)
-            if tokenEnd > next, afterToken < count, FieldGrammar.byte(bytes, afterToken) == 0x3D,
+            if tokenEnd > next, afterToken < count, bytes.byte(at: afterToken) == 0x3D,
                // `token68=` before a comma or the end is a new challenge's token68, not a parameter.
                !(challenges && tokenEnd == afterToken && Self.endsToken68(bytes, from: afterToken)) {
                 position = next
@@ -156,11 +156,11 @@ public struct HTTPCredentials: ~Escapable {
     @inlinable
     static func endsToken68(_ bytes: RawSpan, from start: Int) -> Bool {
         var position = start
-        while position < bytes.byteCount, FieldGrammar.byte(bytes, position) == 0x3D {
+        while position < bytes.byteCount, bytes.byte(at: position) == 0x3D {
             position &+= 1
         }
         position = FieldGrammar.whitespaceEnd(bytes, from: position)
-        return position == bytes.byteCount || FieldGrammar.byte(bytes, position) == 0x2C
+        return position == bytes.byteCount || bytes.byte(at: position) == 0x2C
     }
 }
 
@@ -179,14 +179,14 @@ public struct HTTPAuthParameters: ~Escapable {
     @_lifetime(copy self)
     public mutating func next() -> HTTPParameter? {
         let count = bytes.byteCount
-        while position < count, case let byte = FieldGrammar.byte(bytes, position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
             position &+= 1
         }
         guard position < count else { return nil }
         let nameEnd = FieldGrammar.tokenEnd(bytes, from: position)
         let name = bytes.extracting(position..<nameEnd)
         var cursor = FieldGrammar.whitespaceEnd(bytes, from: FieldGrammar.whitespaceEnd(bytes, from: nameEnd) &+ 1)
-        if FieldGrammar.byte(bytes, cursor) == 0x22 {
+        if bytes.byte(at: cursor) == 0x22 {
             // Checked by the parser: closed, valid.
             let (end, escapes) = (try? FieldGrammar.quotedStringEnd(bytes, from: cursor)) ?? (count, false)
             let text = bytes.extracting(cursor &+ 1..<Swift.max(cursor &+ 1, end &- 1))
@@ -229,7 +229,7 @@ public struct HTTPChallenges: ~Escapable {
     @inlinable
     @_lifetime(copy self)
     public mutating func next() throws(HTTPFieldValueError) -> HTTPCredentials? {
-        while position < bytes.byteCount, case let byte = FieldGrammar.byte(bytes, position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < bytes.byteCount, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
             position &+= 1
         }
         guard position < bytes.byteCount else { return nil }

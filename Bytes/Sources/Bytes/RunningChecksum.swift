@@ -1,5 +1,5 @@
-/// A checksum computed incrementally over bytes, whose pieces can be checksummed separately and combined:
-/// ``CRC32`` and ``Adler32``.
+/// A checksum computed incrementally over bytes: ``CRC32``, ``Adler32``, ``CRC16ARC``. Those whose pieces' checksums
+/// also combine are ``CombinableChecksum``s.
 ///
 /// ```swift
 /// func verify<C: RunningChecksum>(_ chunks: [[UInt8]], as _: C.Type, expecting expected: C.Value) -> Bool {
@@ -38,13 +38,16 @@ public protocol RunningChecksum: Hashable, Sendable {
     ///   - value: The checksum of the earlier bytes.
     /// - Returns: The checksum of both.
     static func checksum(_ bytes: RawSpan, continuing value: Value) -> Value
+}
 
-    /// The checksum of two pieces end to end, from each piece's checksum and the second's length: for pieces
-    /// checksummed in parallel.
+/// A ``RunningChecksum`` whose pieces' checksums combine without the bytes: ``CRC32`` and ``Adler32``, for pieces
+/// checksummed in parallel.
+public protocol CombinableChecksum: RunningChecksum {
+    /// The checksum of two pieces end to end, from each piece's checksum and the second's length.
     ///
     /// - Parameters:
     ///   - first: The first piece's checksum.
-    ///   - second: The second piece's checksum, started from ``initialValue``.
+    ///   - second: The second piece's checksum, started from ``RunningChecksum/initialValue``.
     ///   - length: The second piece's length in bytes.
     /// - Returns: The checksum of the first piece followed by the second.
     static func combine(_ first: Value, _ second: Value, secondLength length: Int) -> Value
@@ -67,14 +70,20 @@ public extension RunningChecksum {
     }
 }
 
-extension CRC32: RunningChecksum {
+extension CRC32: CombinableChecksum {
     /// The CRC-32 of no bytes: 0.
     @inlinable
     public static var initialValue: UInt32 { 0 }
 }
 
-extension Adler32: RunningChecksum {
+extension Adler32: CombinableChecksum {
     /// The Adler-32 of no bytes: 1.
     @inlinable
     public static var initialValue: UInt32 { 1 }
+}
+
+extension CRC16ARC: RunningChecksum {
+    /// The CRC-16/ARC of no bytes: 0.
+    @inlinable
+    public static var initialValue: UInt16 { 0 }
 }

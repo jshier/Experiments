@@ -45,11 +45,6 @@ final class FolderTable: Sendable {
     private let captureBase: [Int]
     private let state: Mutex<State>
 
-    struct Waiter: ~Copyable {
-        let chunk: Int
-        let continuation: Continuation<Void, Never>
-    }
-
     struct State: ~Copyable {
         /// Per chunk: its buffer once published (-1 before, -2 after it's given back).
         var buffers: [Int32]
@@ -59,7 +54,7 @@ final class FolderTable: Sendable {
         var nextRelease: [Int32]
         /// The first chunk that failed, and why (every chunk from it in its segment fails).
         var failures: [(range: Range<Int>, error: SevenZipError)] = []
-        var waiters = WaiterQueue<Waiter>(capacity: 8)
+        var waiters = WaiterQueue<KeyedWaiter<Void>>(capacity: 8)
     }
 
     /// A chunk as a writer gets it.
@@ -166,7 +161,7 @@ final class FolderTable: Sendable {
         }
         // Whether no file needs the chunk (every one of them was given back already): its buffer goes back at once.
         var unused = false
-        var woken: WaiterQueue<Waiter> = state.withLock { state in
+        let woken: WaiterQueue<KeyedWaiter<Void>> = state.withLock { state in
             if state.users[index] <= 0 {
                 state.buffers[index] = -2
                 unused = true
@@ -174,23 +169,19 @@ final class FolderTable: Sendable {
                 state.buffers[index] = buffer
             }
             // Removing none allocates nothing.
-            return state.waiters.removeAll { $0.chunk == index }
+            return state.waiters.removeAll { $0.key == index }
         }
         if unused { pool.release(buffer, segment: Int(chunkSegments[index])) }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume()
-        }
+        woken.resumeAll()
     }
 
     /// Chunks `range` won't come: `error` for the writers that need them.
     func fail(_ range: Range<Int>, _ error: SevenZipError) {
-        var woken: WaiterQueue<Waiter> = state.withLock { state in
+        let woken: WaiterQueue<KeyedWaiter<Void>> = state.withLock { state in
             state.failures.append((range, error))
-            return state.waiters.removeAll { range.contains($0.chunk) }
+            return state.waiters.removeAll { range.contains($0.key) }
         }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume()
-        }
+        woken.resumeAll()
     }
 
     /// The first link whose target ends after folder offset `offset` (`linkSubstreams.count` if none).
@@ -238,14 +229,10 @@ final class FolderTable: Sendable {
 
     /// Waits for chunk `index`.
     func wait(for index: Int) async -> Chunk {
-        while true {
-            let ready: Chunk? = state.withLock { state in Self.ready(&state, index) }
-            if let ready { return ready }
-            await BytesAsync.wait(in: state) { state, continuation -> Void? in
-                if Self.ready(&state, index) != nil { return () }
-                state.waiters.append(Waiter(chunk: index, continuation: continuation.take()!))
-                return nil
-            }
+        await BytesAsync.wait(in: state) { state, _ in
+            Self.ready(&state, index)
+        } park: { state, continuation in
+            state.waiters.append(KeyedWaiter(key: index, continuation: continuation))
         }
     }
 

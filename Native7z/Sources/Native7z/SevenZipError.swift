@@ -6,7 +6,7 @@ public import Disk
 /// The `String` payloads name the entry, or the structure being read (`"header"`, `"the encoded header"`). Other
 /// modules' errors are composed as they were thrown: a decoder's `BytesError` (``decoding(_:_:)``) and Disk's
 /// `DiskError` (``disk(_:)``). Cancellation, from any of them, is ``cancelled``.
-public enum SevenZipError: Error, Sendable, Equatable, CustomStringConvertible {
+public enum SevenZipError: DiskFailing, Sendable, CustomStringConvertible {
     /// The file doesn't start with 7z's signature.
     case notA7zArchive
     /// The archive's format version is one this reader doesn't know (its major version isn't 0).
@@ -65,16 +65,8 @@ public enum SevenZipError: Error, Sendable, Equatable, CustomStringConvertible {
         case let .sizeMismatch(name, expected, actual): "Size mismatch for '\(name)': expected \(expected) bytes, got \(actual)."
         case let .decoding(.limitExceeded, name): "'\(name)' needs more memory to decompress than allowed."
         case let .decoding(error, name): "Compressed data for '\(name)' is corrupt (\(error))."
-        case let .disk(error): "\(error.description.prefix(1).uppercased())\(error.description.dropFirst())."
+        case let .disk(error): error.sentence
         case .cancelled: "Cancelled."
-        }
-    }
-
-    /// Whether this is ``cancelled`` (or a cancellation another module reported).
-    public var isCancellation: Bool {
-        switch self {
-        case .cancelled, .disk(.cancelled): true
-        default: false
         }
     }
 
@@ -83,14 +75,6 @@ public enum SevenZipError: Error, Sendable, Equatable, CustomStringConvertible {
         switch self {
         case .passwordRequired, .incorrectPassword: true
         default: false
-        }
-    }
-
-    /// Disk's failure as the archive's: ``disk(_:)``, except cancellation (``cancelled``).
-    public init(_ error: DiskError) {
-        switch error {
-        case .cancelled: self = .cancelled
-        default: self = .disk(error)
         }
     }
 

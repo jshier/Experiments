@@ -599,7 +599,7 @@ public extension GenericBytesWriter {
         let storage: InlineArray<1, T> = [value]
         let valueBytes = storage.span.bytes
         for index in 0..<size {
-            _writeBits(UInt64(valueBytes.load(fromByteOffset: index, as: UInt8.self)), count: 8)
+            _writeBits(UInt64(valueBytes.byte(at: index)), count: 8)
         }
     }
 

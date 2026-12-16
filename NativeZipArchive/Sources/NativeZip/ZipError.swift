@@ -6,8 +6,8 @@ public import Disk
 /// The `String` payloads name the entry or the structure being read. Other modules' errors are composed, as they were
 /// thrown: a decoder's `BytesError` (``decoding(_:_:)``), the directory parser's (``invalidRecord(_:_:)``), and Disk's
 /// `DiskError` (``disk(_:)``) for opening the archive and writing what's in it. Cancellation, from any of them, is
-/// ``cancelled``.
-public enum ZipError: Error, Sendable, Equatable, CustomStringConvertible {
+/// ``cancelled`` (Disk's `DiskFailing` gives `init(_:)` from a `DiskError` and `isCancellation`).
+public enum ZipError: DiskFailing, Sendable, CustomStringConvertible {
     /// No end of central directory record was found: the file isn't a zip archive, or is truncated.
     case notAZipArchive
     /// The archive ended while reading the named structure.
@@ -70,24 +70,8 @@ public enum ZipError: Error, Sendable, Equatable, CustomStringConvertible {
         // A decoder's limit (a dictionary or window larger than allowed): the data may be valid.
         case let .decoding(.limitExceeded, name): "'\(name)' needs more memory to decompress than allowed."
         case let .decoding(error, name): "Compressed data for '\(name)' is corrupt (\(error))."
-        case let .disk(error): "\(error.description.prefix(1).uppercased())\(error.description.dropFirst())."
+        case let .disk(error): error.sentence
         case .cancelled: "Cancelled."
-        }
-    }
-
-    /// Whether this is ``cancelled`` (or a cancellation another module reported).
-    public var isCancellation: Bool {
-        switch self {
-        case .cancelled, .disk(.cancelled): true
-        default: false
-        }
-    }
-
-    /// Disk's failure as the archive's: ``disk(_:)``, except cancellation (``cancelled``).
-    public init(_ error: DiskError) {
-        switch error {
-        case .cancelled: self = .cancelled
-        default: self = .disk(error)
         }
     }
 

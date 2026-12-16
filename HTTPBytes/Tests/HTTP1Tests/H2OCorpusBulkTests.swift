@@ -20,10 +20,9 @@ import Testing
 
     static let inputs: [Input] = {
         guard let verdicts = try? TestData.file(set: "h2o-http1-corpus", name: "llhttp-verdicts.tsv"),
-              let text = try? String(contentsOf: verdicts, encoding: .utf8) else { return [] }
+              let rows = try? TabSeparated.rows(contentsOf: verdicts) else { return [] }
         let corpus = verdicts.deletingLastPathComponent().appending(path: "corpus")
-        return text.split(separator: "\n").compactMap { line in
-            let columns = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        return rows.compactMap { columns in
             guard let data = try? Data(contentsOf: corpus.appending(path: columns[0])) else { return nil }
             return Input(name: columns[0], bytes: Array(data),
                          llhttp: (columns[1], Int(columns[2]) ?? -1, columns.count > 3 ? columns[3] : ""))

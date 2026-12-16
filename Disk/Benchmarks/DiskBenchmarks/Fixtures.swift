@@ -1,3 +1,4 @@
+import Bytes
 import BytesTestSupport
 import Disk
 import Foundation

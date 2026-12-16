@@ -289,7 +289,7 @@ func crossCheck(_ der: [UInt8], label: String, openssl: String, scratch: URL) th
         let curve = certificate.namedCurve
         #expect(curve.flatMap { opensslNames[$0] }?.contains(fields.curve ?? "") == true,
                 "\(label): curve \(curve?.description ?? "none") vs \(fields.curve ?? "none")")
-        #expect(certificate.publicKey.byteCount > 0 && certificate.publicKey.byteOffsetLoad(0) == 0x04, "\(label): uncompressed point")
+        #expect(certificate.publicKey.byteCount > 0 && certificate.publicKey.byte(at: 0) == 0x04, "\(label): uncompressed point")
     } else {
         #expect(certificate.namedCurve == nil)
     }

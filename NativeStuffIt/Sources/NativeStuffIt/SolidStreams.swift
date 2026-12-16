@@ -160,13 +160,11 @@ import Synchronization
                 }
             case .decode:
                 let decoded = await decode(index, in: archive, reader: &reader, password: password)
-                var waiters = state.withLock { state in
+                let waiters = state.withLock { state in
                     state.statuses[index] = .ready(decoded)
                     return state.waiters.removeAll()
                 }
-                while let waiter = waiters.popFirst() {
-                    waiter.resume()
-                }
+                waiters.resumeAll()
                 return decoded
             }
         }

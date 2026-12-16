@@ -147,7 +147,7 @@ public enum StuffItMethod: Sendable, Hashable, CustomStringConvertible {
 }
 
 /// What reading a StuffIt archive can throw.
-public enum StuffItError: Error, Sendable, Equatable, CustomStringConvertible {
+public enum StuffItError: DiskFailing, Sendable, CustomStringConvertible {
     /// The file doesn't start with a StuffIt signature.
     case notAStuffItArchive
     /// A StuffIt format this version doesn't read yet (StuffIt 5, StuffIt X), or one nothing reads (`StuffIt?`).
@@ -189,7 +189,7 @@ public enum StuffItError: Error, Sendable, Equatable, CustomStringConvertible {
             "CRC mismatch for '\(path)': expected \(String(expected, radix: 16)), got \(String(actual, radix: 16))."
         case let .decoding(error, path):
             error == .limitExceeded ? "'\(path)' needs more memory to decompress than allowed." : "Corrupt data in '\(path)': \(error)."
-        case let .disk(error): "\(error)"
+        case let .disk(error): error.sentence
         case .cancelled: "Cancelled."
         }
     }

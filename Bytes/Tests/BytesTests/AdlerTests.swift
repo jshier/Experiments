@@ -106,8 +106,8 @@ import zlib
         #expect(adler.value == Self.zlibAdler(data))
     }
 
-    /// Both checksums through `RunningChecksum`: incremental updates and combining match one pass.
-    func runningChecksumAgrees<C: RunningChecksum>(_: C.Type) {
+    /// Both checksums through `CombinableChecksum`: incremental updates and combining match one pass.
+    func runningChecksumAgrees<C: CombinableChecksum>(_: C.Type) {
         let data = Self.bytes(10_000)
         let whole = C.checksum(data.span.bytes)
         var incremental = C()

@@ -45,7 +45,7 @@ extension HTTPFieldName {
         let (first, last) = exactWords(name)
         let fold: UInt64 = count >= 8 ? 0x2020_2020_2020_2020 : count >= 4 ? 0x2020_2020 : 0x20_2020
         let foldedLast = count >= 4 ? last | fold : 0
-        let key = (first | fold) ^ (foldedLast &<< 29 | foldedLast &>> 35) ^ UInt64(truncatingIfNeeded: count)
+        let key = (first | fold) ^ foldedLast.rotatedLeft(by: 29) ^ UInt64(truncatingIfNeeded: count)
         let index = FieldNameTable.slots[Int(truncatingIfNeeded: (key &* hashMultiplier) &>> UInt64(64 &- slotBits))]
         guard index != 0xFF else { return nil }
         let entry = Int(index)

@@ -57,7 +57,7 @@ public enum HTTPRequestTarget {
         guard count > 0 else { throw .invalidForm }
         guard !target.containsByte(where: nonURIByte) else { throw .invalidCharacter }
         try checkPercentEncoding(target)
-        let first = target.load(fromByteOffset: 0, as: UInt8.self)
+        let first = target.byte(at: 0)
         if method == .connect { return try authorityForm(target) }
         if first == 0x2F {
             // origin-form: an absolute path and query; brackets only belong in an authority.
@@ -77,8 +77,8 @@ public enum HTTPRequestTarget {
         var position = 0
         let count = target.byteCount
         while position < count, let percent = target.firstByteOffset(where: { $0.matching(0x25) }, from: position) {
-            guard percent &+ 2 < count, target.load(fromByteOffset: percent &+ 1, as: UInt8.self).isASCIIHexDigit,
-                  target.load(fromByteOffset: percent &+ 2, as: UInt8.self).isASCIIHexDigit else { throw .invalidPercentEncoding }
+            guard percent &+ 2 < count, target.byte(at: percent &+ 1).isASCIIHexDigit,
+                  target.byte(at: percent &+ 2).isASCIIHexDigit else { throw .invalidPercentEncoding }
             position = percent &+ 3
         }
     }
@@ -90,16 +90,16 @@ public enum HTTPRequestTarget {
         let count = target.byteCount
         // The port: digits after the last colon.
         var colon = count &- 1
-        while colon >= 0, target.load(fromByteOffset: colon, as: UInt8.self) != 0x3A {
+        while colon >= 0, target.byte(at: colon) != 0x3A {
             colon &-= 1
         }
         guard colon > 0, colon < count &- 1 else { throw .invalidForm }
-        for offset in (colon &+ 1)..<count where !target.load(fromByteOffset: offset, as: UInt8.self).isASCIIDigit {
+        for offset in (colon &+ 1)..<count where !target.byte(at: offset).isASCIIDigit {
             throw .invalidForm
         }
         let host = target.extracting(0..<colon)
-        if host.load(fromByteOffset: 0, as: UInt8.self) == 0x5B {
-            guard host.load(fromByteOffset: colon &- 1, as: UInt8.self) == 0x5D, colon > 2 else { throw .invalidForm }
+        if host.byte(at: 0) == 0x5B {
+            guard host.byte(at: colon &- 1) == 0x5D, colon > 2 else { throw .invalidForm }
             // Inside the brackets: hexadecimal digits, colons, and dots (IPv6), or IPvFuture's `v` and unreserved.
             let inside = host.extracting(1..<colon &- 1)
             guard !inside.containsByte(where: { $0.matching(ipLiteralStop) }) else {
@@ -119,10 +119,10 @@ public enum HTTPRequestTarget {
     @usableFromInline
     static func absoluteForm(_ target: RawSpan) throws(HTTPRequestTargetError) -> HTTPRequestTargetForm {
         let count = target.byteCount
-        guard target.load(fromByteOffset: 0, as: UInt8.self).isASCIILetter else { throw .invalidForm }
+        guard target.byte(at: 0).isASCIILetter else { throw .invalidForm }
         var position = 1
         while position < count {
-            let byte = target.load(fromByteOffset: position, as: UInt8.self)
+            let byte = target.byte(at: position)
             if byte == 0x3A { break }
             guard byte.isASCIILetter || byte.isASCIIDigit || byte == 0x2B || byte == 0x2D || byte == 0x2E else { throw .invalidForm }
             position &+= 1
@@ -130,10 +130,10 @@ public enum HTTPRequestTarget {
         guard position < count else { throw .invalidForm }
         // Brackets after the authority (from the first `/`, `?` past `scheme://host`) aren't allowed.
         var start = position &+ 1
-        if start &+ 1 < count, target.load(fromByteOffset: start, as: UInt8.self) == 0x2F,
-           target.load(fromByteOffset: start &+ 1, as: UInt8.self) == 0x2F {
+        if start &+ 1 < count, target.byte(at: start) == 0x2F,
+           target.byte(at: start &+ 1) == 0x2F {
             start &+= 2
-            while start < count, case let byte = target.load(fromByteOffset: start, as: UInt8.self), byte != 0x2F && byte != 0x3F {
+            while start < count, case let byte = target.byte(at: start), byte != 0x2F && byte != 0x3F {
                 start &+= 1
             }
         }

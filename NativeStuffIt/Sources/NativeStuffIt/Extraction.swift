@@ -46,16 +46,6 @@ public struct StuffItSummary: Sendable {
     }
 }
 
-public extension StuffItError {
-    /// Disk's failure as the archive's: ``disk(_:)``, except cancellation (``cancelled``).
-    init(_ error: DiskError) {
-        switch error {
-        case .cancelled: self = .cancelled
-        default: self = .disk(error)
-        }
-    }
-}
-
 extension StuffItError {
     /// The same failure, now known to concern the entry at `path`: every error ``ForkReader`` throws, given an empty path
     /// (the walks name an entry only when it fails).
@@ -130,10 +120,8 @@ enum StuffItExtractor {
                 expected.addEntry(fileBytes: UInt64((forks.data?.size ?? 0) + (forks.resource?.size ?? 0)))
             }
         }
-        var settings = options.disk
-        settings.writers = max(1, settings.writers)
-        settings.fileSystemWidth = min(settings.fileSystemWidth, settings.writers)
-        settings.expectedWork = expected
+        // Clamped as Disk starts them, so the source's per-writer slots match.
+        let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
         let password = options.password.map(StuffItArchive.passwordBytes)
         let source = StuffItContentSource(archive: archive, writers: settings.writers, password: password)
@@ -151,7 +139,7 @@ enum StuffItExtractor {
                 do throws(StuffItError) {
                     try await plan(position, of: entries, path: walker.path, options: options, blob: &blob, links: &links, password: password, &planner)
                 } catch {
-                    if error == .cancelled || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
+                    if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
                     let entry = entries[position]
                     planFailures.append(StuffItExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)))
                 }
@@ -159,9 +147,8 @@ enum StuffItExtractor {
         }
         // Disk's failures (writing, making folders), with the source's own errors for what it failed.
         var failures = planFailures
-        for failure in report.failures {
-            guard failure.tag >= 0, failure.tag < entries.count else { continue }
-            failures.append(StuffItExtractionFailure(entry: entries[failure.tag], path: FilePath(failure.path), error: failure.error.flattened(StuffItError.init)))
+        failures += report.entryFailures(count: entries.count) { index, path, error in
+            StuffItExtractionFailure(entry: entries[index], path: path, error: error)
         }
         failures.sort { $0.entry.index < $1.entry.index }
         return StuffItSummary(failures: failures, report: report)

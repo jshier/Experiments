@@ -185,18 +185,7 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// The next element's tag, or nil at the end.
     @inlinable
     var nextASN1Tag: ASN1Tag? {
-        isAtEnd ? nil : ASN1Tag(rawValue: span.byteOffsetLoad(byteOffset))
-    }
-}
-
-package extension RawSpan {
-    /// The byte at `offset`, bounds-checked.
-    @inlinable @inline(__always)
-    func byteOffsetLoad(_ offset: Int) -> UInt8 {
-        // One unsigned compare; the load's own check folds into it (the same machine code as an unchecked load after
-        // it, where `Span<UInt8>(viewing:)[offset]` cost X.509 parsing 0.4% more instructions).
-        precondition(UInt(bitPattern: offset) < UInt(bitPattern: byteCount), "Offset out of range")
-        return load(fromByteOffset: offset, as: UInt8.self)
+        isAtEnd ? nil : ASN1Tag(rawValue: span.byte(at: byteOffset))
     }
 }
 
@@ -206,7 +195,7 @@ extension ASN1Element {
     static func parseHeader(_ bytes: RawSpan, at start: Int) throws(BytesError) -> ASN1Element {
         let count = bytes.byteCount
         guard start >= 0, count &- start >= 2 else { throw .insufficientData }
-        let identifier = bytes.byteOffsetLoad(start)
+        let identifier = bytes.byte(at: start)
         // The high-tag-number form (tag numbers above 30) isn't used by X.509.
         guard identifier & 0x1F != 0x1F else { throw .invalidValue }
         let (length, lengthByteCount) = DERLength().decode(bytes, at: start &+ 1)
@@ -267,7 +256,7 @@ public struct DERLength: IntegerEncoding, Hashable {
             precondition(offset >= 0, "A negative offset")
             return (0, 0)
         }
-        let first = bytes.byteOffsetLoad(offset)
+        let first = bytes.byte(at: offset)
         if likely(first < 0x80) { return (UInt64(first), 1) }
         return Self.decodeLongForm(bytes, at: offset, first: first)
     }
@@ -281,7 +270,7 @@ public struct DERLength: IntegerEncoding, Hashable {
         guard bytes.byteCount &- offset &- 1 >= count else { return (0, 0) }
         var value: UInt64 = 0
         for index in 1...count {
-            value = value &<< 8 | UInt64(bytes.byteOffsetLoad(offset &+ index))
+            value = value &<< 8 | UInt64(bytes.byte(at: offset &+ index))
         }
         // Shortest form: no leading zero byte, and the long form only from 128.
         guard value >= 0x80, value &>> UInt64(8 &* (count &- 1)) != 0 else { return (0, -1) }
@@ -343,7 +332,7 @@ public struct ASN1ObjectIdentifier: Hashable, Sendable, CustomStringConvertible 
         storage = InlineArray(repeating: 0)
         count = UInt8(contents.byteCount)
         for index in 0..<contents.byteCount {
-            storage[index] = contents.byteOffsetLoad(index)
+            storage[index] = contents.byte(at: index)
         }
     }
 
@@ -363,7 +352,7 @@ public struct ASN1ObjectIdentifier: Hashable, Sendable, CustomStringConvertible 
         guard count >= 1, count <= maximumByteCount else { throw .invalidValue }
         var arcStart = true
         for index in 0..<count {
-            let byte = contents.byteOffsetLoad(index)
+            let byte = contents.byte(at: index)
             if arcStart && byte == 0x80 { throw .invalidValue }
             arcStart = byte & 0x80 == 0
         }
@@ -423,7 +412,7 @@ public struct ASN1ObjectIdentifier: Hashable, Sendable, CustomStringConvertible 
     @inlinable
     public func matches(_ contents: RawSpan) -> Bool {
         guard contents.byteCount == Int(count) else { return false }
-        for index in 0..<Int(count) where storage[index] != contents.byteOffsetLoad(index) {
+        for index in 0..<Int(count) where storage[index] != contents.byte(at: index) {
             return false
         }
         return true
@@ -614,12 +603,12 @@ public struct X509Time: Hashable, Comparable, Sendable, CustomStringConvertible 
     public init(contents: RawSpan, tag: ASN1Tag) throws(BytesError) {
         let yearDigits: Int
         if tag == .utcTime { yearDigits = 2 } else if tag == .generalizedTime { yearDigits = 4 } else { throw .invalidValue }
-        guard contents.byteCount == yearDigits &+ 11, contents.byteOffsetLoad(yearDigits &+ 10) == 0x5A else { throw .invalidValue }
+        guard contents.byteCount == yearDigits &+ 11, contents.byte(at: yearDigits &+ 10) == 0x5A else { throw .invalidValue }
         var offset = 0
         func digits(_ count: Int) throws(BytesError) -> Int {
             var value = 0
             for _ in 0..<count {
-                let digit = contents.byteOffsetLoad(offset) &- 0x30
+                let digit = contents.byte(at: offset) &- 0x30
                 guard digit <= 9 else { throw .invalidValue }
                 value = value &* 10 &+ Int(digit)
                 offset &+= 1

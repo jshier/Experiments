@@ -34,7 +34,7 @@ public struct RarArchive: Sendable {
     /// one finds the signature past it.
     public static func hasMagic(_ bytes: RawSpan) -> Bool {
         switch Signature.format(at: 0, in: bytes, count: bytes.byteCount) {
-        case .rar50?: bytes.byteCount >= Signature.rar5Size && bytes.load(fromByteOffset: 7, as: UInt8.self) == 0
+        case .rar50?: bytes.byteCount >= Signature.rar5Size && bytes.byte(at: 7) == 0
         case .rar15?, .rar14?: true
         default: false
         }

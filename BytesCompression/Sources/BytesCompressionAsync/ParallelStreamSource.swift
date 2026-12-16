@@ -154,7 +154,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     let copiesInDecoders: Bool
     /// Full blocks for the consumer, in order.
     let queue: AsyncQueue<Published>
-    let failure = Mutex<Failure?>(nil)
+    let failure = FirstFailure<Failure>()
     let stopped = Atomic<Bool>(false)
     /// No more units are needed (the emitter is done, decodes the rest itself, or the source is stopped): the producer
     /// and the decoders stop.
@@ -511,13 +511,13 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         if let block {
             return DecodedBlock(index: block.index, buffer: BlockBufferPool.Buffer(adopting: block.buffer, in: pool), rawOffset: block.rawOffset, rawSize: block.rawSize)
         }
-        if let failure = failure.withLock({ $0 }) { throw failure }
+        if let failure = failure.failure { throw failure }
         if stopped.load(ordering: .relaxed) { throw Failure(.cancelled) }
         return nil
     }
 
     public func stop(_ failure: Failure?) {
-        self.failure.withLock { if $0 == nil { $0 = failure ?? Failure(.cancelled) } }
+        self.failure.record(failure ?? Failure(.cancelled))
         stopped.store(true, ordering: .relaxed)
         finished.store(true, ordering: .relaxed)
         pool.close()
@@ -993,8 +993,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                         // Unsafe: the block header's 3 bytes, valid until the next read (a span used only here).
                         let at = try unsafe read(position + offset, 3, &place)
                         let bytes = unsafe RawSpan(_unsafeStart: at, byteCount: 3)
-                        let blockHeader = Int(bytes.load(fromByteOffset: 0, as: UInt8.self)) | Int(bytes.load(fromByteOffset: 1, as: UInt8.self)) << 8
-                            | Int(bytes.load(fromByteOffset: 2, as: UInt8.self)) << 16
+                        let blockHeader = Int(bytes.byte(at: 0)) | Int(bytes.byte(at: 1)) << 8 | Int(bytes.byte(at: 2)) << 16
                         offset += 3
                         let size = blockHeader >> 3
                         switch (blockHeader >> 1) & 3 {
@@ -1643,7 +1642,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                     throw error
                 }
                 if let block { releaseSlot(block.slot) }
-                combined = (combined << 1 | combined >> 31) ^ storedCRC
+                combined = combined.rotatedLeft(by: 1) ^ storedCRC
                 bit = endBit
                 consumedInput.store((bit >> 3) - file.lowerBound, ordering: .relaxed)
             }

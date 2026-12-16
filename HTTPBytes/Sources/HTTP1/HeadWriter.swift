@@ -69,7 +69,7 @@ public enum HTTP1HeadWriter {
     public static func writeFields(_ fields: borrowing HTTPFieldStore, to writer: inout AlignedBytesWriter) throws(HTTP1HeadWriterError) {
         for index in 0..<fields.count {
             let field = fields.field(at: index)
-            if field.name.byteCount > 0, field.name.load(fromByteOffset: 0, as: UInt8.self) == 0x3A { continue }
+            if field.name.byteCount > 0, field.name.byte(at: 0) == 0x3A { continue }
             if let known = field.knownName {
                 try writeField(name: known.canonicalBytes, value: field.value, to: &writer)
             } else {

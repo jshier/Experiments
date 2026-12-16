@@ -314,7 +314,7 @@ public enum HTTPStructuredFieldEncoder {
         case let .string(value):
             try capacity { () throws(BytesError) in try string(value, to: &writer) }
         case let .token(value):
-            guard value.byteCount > 0, case let first = value.load(fromByteOffset: 0, as: UInt8.self),
+            guard value.byteCount > 0, case let first = value.byte(at: 0),
                   (first | 0x20) &- 0x61 < 26 || first == 0x2A,
                   !value.extracting(droppingFirst: 1).containsByte(where: StructuredFieldScan.tokenStop) else { throw .invalidToken }
             try capacity { () throws(BytesError) in try writer.write(value) }
@@ -382,7 +382,7 @@ public enum HTTPStructuredFieldEncoder {
                 }
                 try writer.write(rest.extracting(0..<found))
                 try writer.write("\\")
-                try writer.write(rest.load(fromByteOffset: found, as: UInt8.self))
+                try writer.write(rest.byte(at: found))
                 position &+= found &+ 1
             }
         }
@@ -401,14 +401,14 @@ public enum HTTPStructuredFieldEncoder {
             let count = bytes.byteCount, whole = count & ~3
             try writer.write(bytes.extracting(0..<whole))
             if count &- whole >= 2 {
-                try writer.write(bytes.load(fromByteOffset: whole, as: UInt8.self))
-                let second = StructuredFieldScan.base64Value(bytes.load(fromByteOffset: whole &+ 1, as: UInt8.self))
+                try writer.write(bytes.byte(at: whole))
+                let second = StructuredFieldScan.base64Value(bytes.byte(at: whole &+ 1))
                 if count &- whole == 2 {
                     try writer.write(StructuredFieldScan.base64Character(second & 0x30))
                     try writer.write("==")
                 } else {
-                    try writer.write(bytes.load(fromByteOffset: whole &+ 1, as: UInt8.self))
-                    let third = StructuredFieldScan.base64Value(bytes.load(fromByteOffset: whole &+ 2, as: UInt8.self))
+                    try writer.write(bytes.byte(at: whole &+ 1))
+                    let third = StructuredFieldScan.base64Value(bytes.byte(at: whole &+ 2))
                     try writer.write(StructuredFieldScan.base64Character(third & 0x3C))
                     try writer.write("=")
                 }
@@ -432,12 +432,12 @@ public enum HTTPStructuredFieldEncoder {
                 break
             }
             try writer.write(rest.extracting(0..<found))
-            var byte = rest.load(fromByteOffset: found, as: UInt8.self)
+            var byte = rest.byte(at: found)
             position &+= found &+ 1
             if isPercentEncoded {
                 // Parsed: every stop is a `%` and two lowercase digits (checked when parsed).
-                byte = StructuredFieldScan.hexValue(rest.load(fromByteOffset: found &+ 1, as: UInt8.self)) &<< 4
-                    | StructuredFieldScan.hexValue(rest.load(fromByteOffset: found &+ 2, as: UInt8.self))
+                byte = StructuredFieldScan.hexValue(rest.byte(at: found &+ 1)) &<< 4
+                    | StructuredFieldScan.hexValue(rest.byte(at: found &+ 2))
                 position &+= 2
                 if byte &- 0x20 < 0x5F, byte != 0x25, byte != 0x22 {
                     try writer.write(byte)

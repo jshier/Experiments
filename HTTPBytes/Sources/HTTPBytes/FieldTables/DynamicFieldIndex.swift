@@ -1,6 +1,8 @@
 // How HPACK's and QPACK's encoders find dynamic table entries: two hash chains per entry, and the output cursor they
 // write through.
 
+public import Bytes
+
 /// An encoder's index of its dynamic table: two small hash tables of chains (name and value; name only) linked by
 /// insertion number, so evicting an entry costs nothing: a chain ends at the first entry older than the table's oldest.
 @safe @usableFromInline
@@ -91,7 +93,7 @@ package struct DynamicFieldIndex: ~Copyable {
         }
         let a = (first ^ UInt64(truncatingIfNeeded: count)) &* 0xFF51_AFD7_ED55_8CCD
         let b = (last &+ 0x2545_F491_4F6C_DD1D) &* 0xC4CE_B9FE_1A85_EC53
-        return a ^ (b &>> 31 | b &<< 33)
+        return a ^ b.rotatedRight(by: 31)
     }
 
     // MARK: Matching

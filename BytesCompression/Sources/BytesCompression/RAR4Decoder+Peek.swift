@@ -1,3 +1,5 @@
+public import Bytes
+
 public extension RAR4Decoder {
     /// The PPMd model a RAR 2.9 file's packed data starts by asking for, read without decoding: what a caller budgets
     /// before it decodes (a model takes up to 256 MiB beside the window).
@@ -14,10 +16,10 @@ public extension RAR4Decoder {
     @inlinable
     static func ppmdMemory(firstPackedBytes bytes: RawSpan) -> Int? {
         guard bytes.byteCount >= 2 else { return nil }
-        let flags = bytes.load(fromByteOffset: 0, as: UInt8.self)
+        let flags = bytes.byte(at: 0)
         guard flags & 0x80 != 0, flags & 0x20 != 0 else { return nil }
         // unrar's `DecodeInit`: order 1 stops the model instead.
         guard flags & 0x1F != 0 else { return nil }
-        return (Int(bytes.load(fromByteOffset: 1, as: UInt8.self)) + 1) << 20
+        return (Int(bytes.byte(at: 1)) + 1) << 20
     }
 }

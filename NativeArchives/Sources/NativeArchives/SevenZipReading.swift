@@ -64,8 +64,9 @@ struct SevenZipReading: ArchiveReading {
             case .directory: .directory
             case .symbolicLink: .symbolicLink
             }
-            let time = entry.modificationTime.map { ArchiveEntry.date(seconds: $0.seconds, nanoseconds: $0.nanoseconds) }
-            body(ArchiveEntry(path: entry.path, kind: kind, size: Int(clamping: entry.size), linkTarget: nil, modificationTime: time))
+            body(ArchiveEntry(
+                path: entry.path, kind: kind, size: Int(clamping: entry.size), linkTarget: nil, modificationTime: entry.modificationTime
+            ))
         }
     }
 

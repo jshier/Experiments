@@ -137,7 +137,7 @@ public struct HTTPFieldSectionValidator: Sendable {
         }
         // An unknown name: a pseudo-header field this module doesn't define, or a regular name to check.
         guard name.byteCount > 0 else { throw .invalidName }
-        if name.load(fromByteOffset: 0, as: UInt8.self) == 0x3A { throw .invalidPseudoHeader }
+        if name.byte(at: 0) == 0x3A { throw .invalidPseudoHeader }
         if !charactersChecked { try Self.checkName(name) }
         sawRegularField = true
     }
@@ -181,9 +181,9 @@ public struct HTTPFieldSectionValidator: Sendable {
         case .response:
             guard name == .pseudoStatus else { throw .invalidPseudoHeader }
             guard value.byteCount == 3 else { throw .invalidPseudoHeaderValue }
-            let d0 = Int(value.load(fromByteOffset: 0, as: UInt8.self)) &- 0x30
-            let d1 = Int(value.load(fromByteOffset: 1, as: UInt8.self)) &- 0x30
-            let d2 = Int(value.load(fromByteOffset: 2, as: UInt8.self)) &- 0x30
+            let d0 = Int(value.byte(at: 0)) &- 0x30
+            let d1 = Int(value.byte(at: 1)) &- 0x30
+            let d2 = Int(value.byte(at: 2)) &- 0x30
             // A status code is 100–999 (RFC 9110 §15, as `HTTPStatus(code:)` reads one): `000`–`099` could pass for an
             // interim response, or be forwarded as an HTTP/1.1 status line no client expects.
             guard UInt(bitPattern: d0 &- 1) < 9, UInt(bitPattern: d1) < 10, UInt(bitPattern: d2) < 10 else { throw .invalidPseudoHeaderValue }
@@ -219,7 +219,7 @@ public struct HTTPFieldSectionValidator: Sendable {
     public static func isValidValue(_ value: RawSpan) -> Bool {
         let count = value.byteCount
         guard count > 0 else { return true }
-        let first = value.load(fromByteOffset: 0, as: UInt8.self), last = value.load(fromByteOffset: count &- 1, as: UInt8.self)
+        let first = value.byte(at: 0), last = value.byte(at: count &- 1)
         return first != 0x20 && first != 0x09 && last != 0x20 && last != 0x09 && !value.containsByte(where: invalidValueByte)
     }
 

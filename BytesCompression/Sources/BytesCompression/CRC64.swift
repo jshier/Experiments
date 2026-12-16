@@ -1,4 +1,4 @@
-internal import Bytes
+package import Bytes
 
 /// The CRC-64 that `.xz` files use (CRC-64/XZ: ECMA-182's polynomial 0x42F0E1EBA9EA3693, reflected, initial and
 /// final value all ones), computed incrementally.
@@ -14,25 +14,23 @@ internal import Bytes
 /// On Apple silicon, inputs of 128 bytes or more are folded 64 bytes per step with carry-less multiplies
 /// (`pmull`), as Bytes' ``Bytes/CRC32`` is; elsewhere, and for the rest, eight bytes per step with eight
 /// 256-entry tables ("slicing by 8"), as liblzma does.
-package struct CRC64: Hashable, Sendable {
+package struct CRC64: RunningChecksum {
+    /// The CRC-64 of no bytes: 0.
+    package static var initialValue: UInt64 { 0 }
+
     /// The checksum of everything added so far.
     package private(set) var value: UInt64
 
-    /// Creates a CRC of no bytes yet, or continuing from the checksum of earlier bytes.
+    /// Creates a CRC continuing from the checksum of earlier bytes (`CRC64()` for none).
     ///
     /// - Parameter value: The checksum of the earlier bytes; 0 for none.
-    package init(continuing value: UInt64 = 0) {
+    package init(continuing value: UInt64) {
         self.value = value
     }
 
     /// Adds `bytes` to the checksum.
     package mutating func update(_ bytes: RawSpan) {
         value = Self.checksum(bytes, continuing: value)
-    }
-
-    /// Computes the checksum of `bytes`.
-    package static func checksum(_ bytes: RawSpan) -> UInt64 {
-        checksum(bytes, continuing: 0)
     }
 
     /// Continues the checksum of earlier bytes with `bytes`.

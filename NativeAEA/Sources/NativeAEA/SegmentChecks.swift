@@ -55,7 +55,7 @@ enum Murmur64 {
         if tail > 0 {
             var value: UInt64 = 0
             for index in 0..<tail {
-                value |= UInt64(bytes.load(fromByteOffset: words &* 8 &+ index, as: UInt8.self)) << (8 &* index)
+                value |= UInt64(bytes.byte(at: words &* 8 &+ index)) << (8 &* index)
             }
             h ^= value
             h &*= m

@@ -263,8 +263,8 @@ bit first, the order of the codecs that use it.
   captured by a task, so parallel work over a caller's input, memory it reads and rewrites in place (scrypt's
   scratch), and output is lent it as a `Sendable` pointer, valid until the lending call returns (which the work must
   finish before).
-- ``RunningChecksum`` is what ``CRC32`` and ``Adler32`` share: update over pieces, and combine checksums of
-  pieces computed separately.
+- ``RunningChecksum`` is what ``CRC32``, ``Adler32``, and ``CRC16ARC`` share: update over pieces.
+  ``CombinableChecksum`` adds combining checksums of pieces computed separately (CRC-32 and Adler-32).
 
 ## Checked and unchecked forms
 

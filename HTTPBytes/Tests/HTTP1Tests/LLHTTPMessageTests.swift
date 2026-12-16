@@ -14,12 +14,11 @@ import Testing
 
     /// llhttp-cases' last column: whether llhttp reached "message complete" before an error.
     static let completes: [String: Bool] = {
-        guard let url = try? TestData.file(set: "llhttp-cases", name: "cases.tsv"), let text = try? String(contentsOf: url, encoding: .utf8) else {
+        guard let url = try? TestData.file(set: "llhttp-cases", name: "cases.tsv"), let rows = try? TabSeparated.rows(contentsOf: url) else {
             return [:]
         }
         var completes: [String: Bool] = [:]
-        for line in text.split(separator: "\n") {
-            let columns = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        for columns in rows {
             completes["\(columns[0]): \(columns[1]): \(columns[3])"] = columns[7] == "1"
         }
         return completes

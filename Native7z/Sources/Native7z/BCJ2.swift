@@ -66,7 +66,7 @@ final class BCJ2Stream: ByteStream {
             guard rangeCoder.availableCount > 0 else { throw .decoding(.insufficientData, "") }
         }
         return try rangeCoder.consume { span throws(SevenZipError) -> (consumed: Int, result: UInt8) in
-            (1, span.load(fromByteOffset: 0, as: UInt8.self))
+            (1, span.byte(at: 0))
         }
     }
 
@@ -147,7 +147,7 @@ final class BCJ2Stream: ByteStream {
                 var index = 0
                 var marker: UInt8?
                 while index < count {
-                    let byte = span.load(fromByteOffset: index, as: UInt8.self)
+                    let byte = span.byte(at: index)
                     index += 1
                     if byte & 0xFE == 0xE8 || (last == 0x0F && byte & 0xF0 == 0x80) {
                         marker = byte

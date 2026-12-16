@@ -396,7 +396,7 @@ struct ExtractionLayout {
         var unpacked = 0
         let count = packed.byteCount
         while position < count {
-            let control = Int(packed.load(fromByteOffset: position, as: UInt8.self))
+            let control = Int(packed.byte(at: position))
             if control == 0 { break }
             let header: Int, unpackedSize: Int, packedSize: Int, resets: Bool
             if control >= 0x80 {
@@ -560,7 +560,6 @@ struct SevenZipExtractor: ~Copyable {
         observer: SevenZipExtractionObserver
     ) async throws(SevenZipError) -> SevenZipSummary {
         let layout = ExtractionLayout(archive, options: options)
-        var settings = options.disk
         let record = PlanRecord()
         // The totals, from the header, before anything is written.
         var expected = ExpectedWork()
@@ -569,15 +568,10 @@ struct SevenZipExtractor: ~Copyable {
             expected.addEntry(fileBytes: entry.kind == .file ? entry.size : nil)
             if entry.kind == .symbolicLink, entry.folder >= 0, case .segmented = layout.folders[entry.folder] { segmentedLinks += 1 }
         }
-        settings.progress?.addExpected(expected)
+        options.disk.progress?.addExpected(expected)
         record.links.reserveCapacity(segmentedLinks)
-        // Disk sizes its writers and tables by it: at most one writer per entry and per MiB (as Disk clamps them), so
-        // the source's per-writer slots match.
-        settings.expectedWork = expected
-        let (units, overflow) = expected.entries.addingReportingOverflow(expected.bytes >> 20)
-        settings.writers = max(1, overflow ? settings.writers : min(settings.writers, units))
-        // The writers' file system lanes: no more than the writers.
-        settings.fileSystemWidth = min(settings.fileSystemWidth, settings.writers)
+        // Disk sizes its writers and tables by it, clamped as it starts them, so the source's per-writer slots match.
+        let settings = options.disk.scheduled(for: expected)
         let source = SevenZipContentSource(archive: archive, writers: settings.writers, options: options)
 
         let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: { SevenZipError($0) }) {
@@ -615,12 +609,9 @@ struct SevenZipExtractor: ~Copyable {
 
         // Disk's failures (writing, making directories and links), with the source's own errors for what it failed.
         var failures = record.failures
-        for failure in report.failures {
-            guard failure.tag >= 0, failure.tag < archive.entries.count else { continue }
+        failures += report.entryFailures(count: archive.entries.count) { index, path, error in
             // A reserved link whose target failed: its own failure is recorded, not Disk's (no target).
-            if record.failedLinks.contains(failure.tag) { continue }
-            let entry = archive.entries[failure.tag]
-            failures.append(SevenZipExtractionFailure(entry: entry, path: FilePath(failure.path), error: failure.error.flattened { SevenZipError($0) }))
+            record.failedLinks.contains(index) ? nil : SevenZipExtractionFailure(entry: archive.entries[index], path: path, error: error)
         }
         failures.sort { $0.entry.index < $1.entry.index }
         var summary = SevenZipSummary(failures: failures, report: report)
@@ -775,7 +766,7 @@ struct SevenZipExtractor: ~Copyable {
     /// umask, directories always writable by their owner; without one, 0644 or 0755 less the umask, a file marked
     /// read-only (Windows' attribute) without its write bits.
     private func mode(of entry: SevenZipEntry) -> UInt16 {
-        let mask: UInt16 = options.keepsSpecialBits ? 0o7777 : 0o777
+        let mask = options.keepsSpecialBits ? UnixMode.permissionsAndSpecial : UnixMode.permissions
         let umask = UInt16(truncatingIfNeeded: umask)
         var mode: UInt16
         if let archived = entry.mode {
@@ -876,7 +867,7 @@ struct DecomposedTopLevelNames {
         var end = 0
         var ascii = true
         while end < path.byteCount {
-            let byte = path.load(fromByteOffset: end, as: UInt8.self)
+            let byte = path.byte(at: end)
             if byte == UInt8(ascii: "/") { break }
             if byte >= 0x80 { ascii = false }
             end += 1

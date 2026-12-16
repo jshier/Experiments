@@ -96,7 +96,7 @@ package enum NameFold {
             var tail: UInt64 = 0
             var shift: UInt64 = 0
             while offset < count {
-                tail |= UInt64(bytes.load(fromByteOffset: offset, as: UInt8.self)) << shift
+                tail |= UInt64(bytes.byte(at: offset)) << shift
                 shift &+= 8
                 offset &+= 1
             }

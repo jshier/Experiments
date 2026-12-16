@@ -364,11 +364,10 @@ public struct ZipExtractor: ~Copyable {
         _ target: Destination, disk: ExtractionSettings, _ plan: (inout ZipExtractor) async throws(ZipError) -> Void
     ) async throws(ZipError) -> ZipExtractionSummary {
         // Disk's defaults otherwise: writers make their scratch on their first job, and large-file slots on first use
-        // (none here: files are written whole or streamed), so a small archive costs no more than it uses.
-        var settings = disk
-        settings.writers = max(1, disk.writers)
-        // No more file system lanes than writers to fill them (the passes after the writers use them too).
-        settings.fileSystemWidth = max(1, min(disk.fileSystemWidth, settings.writers))
+        // (none here: files are written whole or streamed), so a small archive costs no more than it uses. No more
+        // writers than the expected work fills (one archive's callers have already capped them at its files: a file
+        // isn't split between writers), and no more file system lanes than writers.
+        let settings = disk.scheduled(for: nil)
         let stopsOnFirstFailure = settings.stopsOnFirstFailure
         let progress = settings.progress
         let duplicates = settings.duplicates
@@ -608,16 +607,12 @@ public struct ZipExtractor: ~Copyable {
         if sanitized.adjusted { observer.onEvent?(.pathAdjusted(entry, path: relativePath(prefixCount..<count))) }
         let entryPath = try Self.entryPath(path.span.bytes.extracting(0..<count))
 
-        let mask: UInt16 = options.keepsSpecialBits ? 0o7777 : 0o777
+        let mask = options.keepsSpecialBits ? UnixMode.permissionsAndSpecial : UnixMode.permissions
         let defaultMode = mode_t(entry.kind == .directory ? 0o755 : 0o644) & ~umask
         var metadata = EntryMetadata(mode: entry.posixPermissions.map { UInt16(truncatingIfNeeded: $0) & mask } ?? UInt16(defaultMode))
         if options.restoresOwnership, let user = entry.ownerID, let group = entry.groupID { metadata.owner = Owner(user: user, group: group) }
         let time = entry.modificationTime
-        if !time.isNaN {
-            let seconds = time.rounded(.down)
-            let stamp = Timestamp(seconds: Int64(seconds), nanoseconds: UInt32((time - seconds) * 1e9))
-            metadata.times = EntryTimes(modification: stamp, access: stamp)
-        }
+        metadata.times = EntryTimes(modification: time, access: time)
 
         if entry.kind == .directory {
             observer.onEvent?(.creatingDirectory(entry, path: relativePath(prefixCount..<count)))
@@ -657,8 +652,9 @@ public struct ZipExtractor: ~Copyable {
                     // DOS times have 2-second resolution: an entry within a second of the item isn't newer. An earlier
                     // entry planned without a time is one made now: newer.
                     guard let modification else { return skip(entry, range) }
-                    let itemTime = Double(modification.seconds) + Double(modification.nanoseconds) / 1e9
-                    if !time.isNaN, time <= itemTime + 1 { return skip(entry, range) }
+                    if time <= Timestamp(seconds: modification.seconds.addingSaturating(1), nanoseconds: modification.nanoseconds) {
+                        return skip(entry, range)
+                    }
                 } else if options.update == .freshen {
                     return false
                 }

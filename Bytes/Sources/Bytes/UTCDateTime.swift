@@ -74,28 +74,13 @@ public struct UTCDateTime: Hashable, Comparable, Sendable, CustomStringConvertib
     /// - Throws: ``BytesError/invalidValue`` if the year would be outside −9999 through 9999.
     @inlinable
     public init(secondsSince1970 seconds: Int64) throws(BytesError) {
-        // Floor division: a negative time of day belongs to the day before.
-        var days = seconds / 86_400
-        var secondOfDay = seconds % 86_400
-        if secondOfDay < 0 {
-            secondOfDay += 86_400
-            days -= 1
-        }
-        // Days since 1970 to a civil date, in 400-year eras from 0000-03-01.
-        let z = days + 719_468
-        let era = (z >= 0 ? z : z - 146_096) / 146_097
-        let dayOfEra = z - era * 146_097
-        let yearOfEra = (dayOfEra - dayOfEra / 1_460 + dayOfEra / 36_524 - dayOfEra / 146_096) / 365
-        let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
-        let shiftedMonth = (5 * dayOfYear + 2) / 153 // 0 is March.
-        let day = dayOfYear - (153 * shiftedMonth + 2) / 5 + 1
-        let month = shiftedMonth < 10 ? shiftedMonth + 3 : shiftedMonth - 9
-        let year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0)
+        let (days, secondOfDay) = Self.daysAndSecond(secondsSince1970: seconds)
+        let (year, month, day) = Self.civilDate(daysSince1970: days)
         // Checked before converting: `Int` may be 32 bits.
         guard year >= Int64(Self.minimumYear), year <= Int64(Self.maximumYear) else { throw .invalidValue }
         try self.init(
-            year: Int(year), month: Int(month), day: Int(day), hour: Int(secondOfDay / 3_600),
-            minute: Int(secondOfDay / 60 % 60), second: Int(secondOfDay % 60)
+            year: Int(year), month: month, day: day, hour: secondOfDay / 3_600, minute: secondOfDay / 60 % 60,
+            second: secondOfDay % 60
         )
     }
 
@@ -107,7 +92,8 @@ public struct UTCDateTime: Hashable, Comparable, Sendable, CustomStringConvertib
 
     /// Seconds since 1970-01-01 00:00:00 UTC of a date and time given by fields that aren't checked: for types
     /// that keep their own (X.509's times). Fields out of range carry into the next (day 32 of January is
-    /// February 1st, as long as the month is 1 through 12).
+    /// February 1st, as long as the month is 1 through 12). Exact for years and days within ±2³¹ and times of day
+    /// within ±2³¹ seconds; beyond, the sums wrap, as ``daysSince1970(year:month:day:)``'s do, and never trap.
     ///
     /// - Parameters:
     ///   - year: The year (0 is 1 BC).
@@ -119,16 +105,69 @@ public struct UTCDateTime: Hashable, Comparable, Sendable, CustomStringConvertib
     /// - Returns: The seconds, negative before 1970.
     @inlinable
     public static func secondsSince1970(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> Int64 {
-        // Days from the civil date (Howard Hinnant's `days_from_civil`), counting years from March, so that a
-        // leap day is the last of its year.
-        let y = Int64(month <= 2 ? year &- 1 : year)
-        let era = (y >= 0 ? y : y - 399) / 400
-        let yearOfEra = y - era * 400
+        daysSince1970(year: Int64(year), month: month, day: day) &* 86_400 &+ Int64(hour) &* 3_600
+            &+ Int64(minute) &* 60 &+ Int64(second)
+    }
+
+    /// Days since 1970-01-01 of a date in the proleptic Gregorian calendar (Howard Hinnant's `days_from_civil`), its
+    /// fields not checked: a day past the month's last carries into the next month (January 32 is February 1), and day
+    /// 0 is the previous month's last. Exact for years and days within ±2³¹; beyond, the arithmetic wraps (it never
+    /// traps).
+    ///
+    /// - Parameters:
+    ///   - year: The year (0 is 1 BC).
+    ///   - month: The month, 1 through 12.
+    ///   - day: The day of the month.
+    /// - Returns: The days, negative before 1970.
+    @inlinable
+    public static func daysSince1970(year: Int64, month: Int, day: Int) -> Int64 {
+        // Years counted from March, so that a leap day is the last of its year.
+        let y = month <= 2 ? year &- 1 : year
+        let era = (y >= 0 ? y : y &- 399) / 400
+        let yearOfEra = y &- era &* 400
         let m = Int64(month)
-        let dayOfYear = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + Int64(day) - 1
-        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
-        let days = era * 146_097 + dayOfEra - 719_468
-        return days * 86_400 + Int64(hour) * 3_600 + Int64(minute) * 60 + Int64(second)
+        let dayOfYear = (153 &* (m > 2 ? m &- 3 : m &+ 9) &+ 2) / 5 &+ Int64(day) &- 1
+        let dayOfEra = yearOfEra &* 365 &+ yearOfEra / 4 &- yearOfEra / 100 &+ dayOfYear
+        return era &* 146_097 &+ dayOfEra &- 719_468
+    }
+
+    /// The proleptic Gregorian date `days` days after 1970-01-01 (Howard Hinnant's `civil_from_days`).
+    ///
+    /// - Parameter days: Days since 1970-01-01, negative before.
+    /// - Returns: The year (0 is 1 BC), the month (1 through 12), and the day of the month.
+    @inlinable
+    public static func civilDate(daysSince1970 days: Int64) -> (year: Int64, month: Int, day: Int) {
+        // In 400-year eras from 0000-03-01.
+        let z = days &+ 719_468
+        let era = (z >= 0 ? z : z &- 146_096) / 146_097
+        let dayOfEra = z &- era &* 146_097
+        let yearOfEra = (dayOfEra &- dayOfEra / 1_460 &+ dayOfEra / 36_524 &- dayOfEra / 146_096) / 365
+        let dayOfYear = dayOfEra &- (365 &* yearOfEra &+ yearOfEra / 4 &- yearOfEra / 100)
+        let shiftedMonth = (5 &* dayOfYear &+ 2) / 153 // 0 is March.
+        let day = dayOfYear &- (153 &* shiftedMonth &+ 2) / 5 &+ 1
+        let month = shiftedMonth < 10 ? shiftedMonth &+ 3 : shiftedMonth &- 9
+        return (yearOfEra &+ era &* 400 &+ (month <= 2 ? 1 : 0), Int(month), Int(day))
+    }
+
+    /// The day of the week `days` days after 1970-01-01 (a Thursday).
+    ///
+    /// - Parameter days: Days since 1970-01-01, negative before.
+    /// - Returns: 0 for Sunday through 6 for Saturday.
+    @inlinable
+    public static func weekday(daysSince1970 days: Int64) -> Int {
+        Int((days % 7 &+ 11) % 7)
+    }
+
+    /// Whole days since 1970-01-01 and the seconds into the last, for `seconds` since 1970 (floor division: a time
+    /// before 1970 belongs to the day it falls in).
+    ///
+    /// - Parameter seconds: Seconds since 1970-01-01 00:00:00, negative before.
+    /// - Returns: The days and the second of the day, 0 through 86,399.
+    @inlinable
+    public static func daysAndSecond(secondsSince1970 seconds: Int64) -> (days: Int64, secondOfDay: Int) {
+        // Quotient and remainder, then the remainder made positive: no overflow at either end of `Int64`.
+        let remainder = seconds % 86_400
+        return remainder < 0 ? (seconds / 86_400 &- 1, Int(remainder &+ 86_400)) : (seconds / 86_400, Int(remainder))
     }
 
     /// Whether `year` is a leap year in the proleptic Gregorian calendar: divisible by 4, and not by 100 unless

@@ -85,11 +85,11 @@ struct RAR4Survey {
 
     /// The archives unrar's `t` finds whole without a password (`reference/unrar-t.tsv`).
     static let whole: [String] = {
-        guard let samples, let table = try? String(contentsOf: samples.appending(path: "reference/unrar-t.tsv"), encoding: .utf8)
+        guard let samples,
+              let rows = try? TabSeparated.rows(contentsOf: samples.appending(path: "reference/unrar-t.tsv"), droppingHeader: true)
         else { return [] }
-        return table.split(separator: "\n").dropFirst().compactMap { line in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-            return fields.count > 3 && fields[1] == "-" && fields[3] == "ok" ? String(fields[0]) : nil
+        return rows.compactMap { fields in
+            fields.count > 3 && fields[1] == "-" && fields[3] == "ok" ? fields[0] : nil
         }
     }()
 

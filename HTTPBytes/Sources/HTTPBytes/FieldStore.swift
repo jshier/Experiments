@@ -112,7 +112,7 @@ public struct HTTPFieldStore: Sendable {
     static func validate(value: RawSpan) throws(HTTPFieldError) {
         let count = value.byteCount
         guard count > 0 else { return }
-        let first = value.load(fromByteOffset: 0, as: UInt8.self), last = value.load(fromByteOffset: count &- 1, as: UInt8.self)
+        let first = value.byte(at: 0), last = value.byte(at: count &- 1)
         guard first != 0x20, first != 0x09, last != 0x20, last != 0x09,
               !value.containsByte(where: HTTPCharacters.fieldValueStop) else { throw .invalidValue }
     }

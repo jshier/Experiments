@@ -209,7 +209,7 @@ public extension GenericBytesReader {
         _ expected: T, mask: T?, in span: RawSpan, at offset: Int, count: Int
     ) throws(BytesError) {
         for index in 0..<count {
-            let difference = span.load(fromByteOffset: offset &+ index, as: UInt8.self) ^ expected[index]
+            let difference = span.byte(at: offset &+ index) ^ expected[index]
             if difference & (mask?[index] ?? 0xFF) != 0 { throw .mismatch }
         }
     }

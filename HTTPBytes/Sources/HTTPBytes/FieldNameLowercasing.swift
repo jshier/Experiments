@@ -52,7 +52,7 @@ package struct FieldNameLowercasing: ~Copyable, Sendable {
         }
         var output = scratch.mutableSpan
         for offset in 0..<count {
-            let byte = name.load(fromByteOffset: offset, as: UInt8.self)
+            let byte = name.byte(at: offset)
             output[offset] = byte &- 0x41 < 26 ? byte | 0x20 : byte
         }
         return scratch.span.withUnsafeBytes {

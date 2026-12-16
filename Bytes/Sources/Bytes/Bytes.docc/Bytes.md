@@ -220,7 +220,9 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 
 ### Dates and times
 
+- ``Timestamp``
 - ``UTCDateTime``
+- ``TimeZoneRules``
 
 ### Scanning and shuffling 16 bytes at once
 
@@ -255,6 +257,7 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``CRC16ARC``
 - ``Adler32``
 - ``RunningChecksum``
+- ``CombinableChecksum``
 
 ### Pipelines
 

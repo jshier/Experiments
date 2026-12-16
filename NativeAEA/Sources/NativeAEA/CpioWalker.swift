@@ -52,7 +52,7 @@ public enum Cpio {
         guard bytes.byteCount >= 6 else { return nil }
         // "07070" then 7, 1, or 2.
         guard bytes.extracting(0..<5).hasPrefix(Byte5(ascii: "07070")) else { return nil }
-        switch bytes.load(fromByteOffset: 5, as: UInt8.self) {
+        switch bytes.byte(at: 5) {
         case 0x37: return headerSize
         case 0x31, 0x32: return newcHeaderSize
         default: return nil
@@ -95,7 +95,7 @@ public enum Cpio {
     public static func parseNewcHeader(_ bytes: RawSpan) throws(AEAError) -> Header {
         let header = bytes.extracting(0..<newcHeaderSize)
         guard header.extracting(0..<5).hasPrefix(Byte5(ascii: "07070")) else { throw .invalidArchive("no cpio (newc) magic") }
-        let kind = header.load(fromByteOffset: 5, as: UInt8.self)
+        let kind = header.byte(at: 5)
         guard kind == 0x31 || kind == 0x32 else { throw .invalidArchive("no cpio (newc) magic") }
         // The 13 fields after the magic, 8 hex digits each: one 8-byte load per field (`asciiHexDigits`). The reader's
         // initializer and a few span getters stay calls (once a header: this function outgrows the inliner's limit with
@@ -268,7 +268,7 @@ enum CpioWalker {
                     }
                     let headerBytes = pool.bytes(buffer, at: headerStart - start, count: count)
                     // The name ends with its NUL, which must be its last byte.
-                    guard headerBytes.load(fromByteOffset: nameEnd - 1, as: UInt8.self) == 0 else {
+                    guard headerBytes.byte(at: nameEnd - 1) == 0 else {
                         throw .invalidArchive("a cpio name without its NUL")
                     }
                     let nameCount = header.nameSize - 1
@@ -392,14 +392,13 @@ enum CpioWalker {
         // Names are relative, `./a/b` or `.` for the root (`cpio -o` keeps them as given: `a/b` too): the path without
         // `./`, empty for the root.
         var nameOffset = headerSize, nameCount = cpio.nameSize - 1
-        while nameCount >= 2, header.load(fromByteOffset: nameOffset, as: UInt8.self) == 0x2E,
-              header.load(fromByteOffset: nameOffset + 1, as: UInt8.self) == 0x2F {
+        while nameCount >= 2, header.byte(at: nameOffset) == 0x2E, header.byte(at: nameOffset + 1) == 0x2F {
             nameOffset += 2
             nameCount -= 2
         }
-        if nameCount == 1, header.load(fromByteOffset: nameOffset, as: UInt8.self) == 0x2E { nameCount = 0 }
+        if nameCount == 1, header.byte(at: nameOffset) == 0x2E { nameCount = 0 }
         // A directory's name may end with `/`.
-        if nameCount > 1, header.load(fromByteOffset: nameOffset + nameCount - 1, as: UInt8.self) == 0x2F { nameCount -= 1 }
+        if nameCount > 1, header.byte(at: nameOffset + nameCount - 1) == 0x2F { nameCount -= 1 }
         entry.path = AAHeaderRange(offset: nameOffset, count: nameCount)
         entry.mode = UInt16(truncatingIfNeeded: cpio.mode & 0o7777)
         entry.uid = UInt32(truncatingIfNeeded: cpio.uid)
@@ -409,9 +408,9 @@ enum CpioWalker {
             // Files keep their time; links get the extraction's, as `xip --expand` leaves them, and so do directories
             // unless the extraction asks for theirs (``AEAExtractionOptions/restoresXIPDirectoryTimes``; the sink drops
             // them).
-            if type == .regularFile || type == .directory { entry.modificationTime = (Int64(cpio.mtime), 0) }
+            if type == .regularFile || type == .directory { entry.modificationTime = Timestamp(seconds: Int64(cpio.mtime)) }
         case .archive:
-            entry.modificationTime = (Int64(cpio.mtime), 0)
+            entry.modificationTime = Timestamp(seconds: Int64(cpio.mtime))
         }
         switch type {
         case .symbolicLink:

@@ -22,11 +22,10 @@ struct ConformanceCase: CustomStringConvertible {
 
     /// Every case in a generated set's TSV file, or none if the set hasn't been fetched.
     static func load(set: String, name: String = "cases.tsv") -> [ConformanceCase] {
-        guard let url = try? TestData.file(set: set, name: name), let text = try? String(contentsOf: url, encoding: .utf8) else {
+        guard let url = try? TestData.file(set: set, name: name), let rows = try? TabSeparated.rows(contentsOf: url) else {
             return []
         }
-        return text.split(separator: "\n").map { line in
-            let columns = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        return rows.map { columns in
             var extras: [String: String] = [:]
             for column in columns.dropFirst(5) {
                 guard let equals = column.firstIndex(of: "=") else { continue }

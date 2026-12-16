@@ -61,16 +61,14 @@ public final class CompressedFile: Sendable {
         if ext == "br" { return (.brotli, 0) }
         // `.tlz` is lzip's tar (its magic, above) or lzma-utils' (LZMA_Alone, which has none).
         guard ext == "lzma" || ext == "tlz" else { throw .invalidHeader("not a compressed file") }
-        let header = try rethrowing(as: { _ in AEAError.truncated }) { () throws(BytesError) in
-            var reader = AlignedBytesReader(head.span.bytes)
-            return try reader.read(LZMAAloneHeader.self)
-        }
-        let properties = try rethrowing(as: { _ in AEAError.invalidHeader("an .lzma file's properties") }) { () throws(BytesError) in
-            try LZMAProperties(byte: header.properties, dictionarySize: Int(header.dictionarySize))
+        let (properties, decodedSize) = try rethrowing(as: {
+            $0 == .insufficientData ? AEAError.truncated : AEAError.invalidHeader("an .lzma file's properties")
+        }) { () throws(BytesError) in
+            try LZMAProperties.alone(head.span.bytes)
         }
         // A size past `Int`'s range is no real file's: unknown, as the stream's own end marker then says.
-        let size = header.decodedSize == .max ? nil : Int(exactly: header.decodedSize)
-        return (.lzma(properties, uncompressedSize: size), LZMAAloneHeader.byteCount)
+        let size = decodedSize.flatMap { Int(exactly: $0) }
+        return (.lzma(properties, uncompressedSize: size), LZMAProperties.aloneHeaderSize)
     }
 
     /// Closes the file: the end of reading it. Safe to call more than once.

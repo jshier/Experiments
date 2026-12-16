@@ -23,7 +23,7 @@ public struct HTTPMediaType: ~Escapable {
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
         let value = FieldGrammar.trimmed(value)
         let typeEnd = FieldGrammar.tokenEnd(value, from: 0)
-        guard typeEnd > 0, typeEnd < value.byteCount, FieldGrammar.byte(value, typeEnd) == 0x2F else { throw .invalidMediaType }
+        guard typeEnd > 0, typeEnd < value.byteCount, value.byte(at: typeEnd) == 0x2F else { throw .invalidMediaType }
         let subtypeEnd = FieldGrammar.tokenEnd(value, from: typeEnd &+ 1)
         guard subtypeEnd > typeEnd &+ 1 else { throw .invalidMediaType }
         type = value.extracting(0..<typeEnd)
@@ -104,7 +104,7 @@ public struct HTTPAcceptList: ~Escapable {
         guard let element = try elements.next() else { return nil }
         // The value: a token, or two joined by `/` (a media range).
         var end = FieldGrammar.tokenEnd(element, from: 0)
-        if end < element.byteCount, FieldGrammar.byte(element, end) == 0x2F {
+        if end < element.byteCount, element.byte(at: end) == 0x2F {
             let subtypeEnd = FieldGrammar.tokenEnd(element, from: end &+ 1)
             guard subtypeEnd > end &+ 1 else { throw .invalidToken }
             end = subtypeEnd
@@ -142,7 +142,7 @@ public struct HTTPAcceptList: ~Escapable {
         while let element = try list.next() {
             if HTTPToken.equalsIgnoringCase(element.value, token) {
                 exact = Swift.max(exact, element.weight)
-            } else if element.value.byteCount == 1, FieldGrammar.byte(element.value, 0) == 0x2A {
+            } else if element.value.byteCount == 1, element.value.byte(at: 0) == 0x2A {
                 any = Swift.max(any, element.weight)
             }
         }
@@ -169,8 +169,8 @@ public struct HTTPAcceptList: ~Escapable {
             let slash = FieldGrammar.tokenEnd(range, from: 0)
             guard slash < range.byteCount else { continue }
             let rangeType = range.extracting(0..<slash), rangeSubtype = range.extracting(droppingFirst: slash &+ 1)
-            let anyType = rangeType.byteCount == 1 && FieldGrammar.byte(rangeType, 0) == 0x2A
-            let anySubtype = rangeSubtype.byteCount == 1 && FieldGrammar.byte(rangeSubtype, 0) == 0x2A
+            let anyType = rangeType.byteCount == 1 && rangeType.byte(at: 0) == 0x2A
+            let anySubtype = rangeSubtype.byteCount == 1 && rangeSubtype.byte(at: 0) == 0x2A
             var specificity: Int
             if anyType {
                 guard anySubtype else { continue }
@@ -228,11 +228,11 @@ public struct HTTPAcceptList: ~Escapable {
         while let element = try list.next() {
             let range = element.value
             let length: Int
-            if range.byteCount == 1, FieldGrammar.byte(range, 0) == 0x2A {
+            if range.byteCount == 1, range.byte(at: 0) == 0x2A {
                 length = 0
             } else if range.byteCount <= tag.byteCount,
                       HTTPToken.equalsIgnoringCase(range, tag.extracting(0..<range.byteCount)),
-                      range.byteCount == tag.byteCount || FieldGrammar.byte(tag, range.byteCount) == 0x2D {
+                      range.byteCount == tag.byteCount || tag.byte(at: range.byteCount) == 0x2D {
                 length = range.byteCount
             } else {
                 continue

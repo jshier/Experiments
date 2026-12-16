@@ -61,6 +61,8 @@ let package = Package(
             name: "ArchiveCommandLine",
             dependencies: [
                 "NativeArchives",
+                // Listings' times: `Timestamp`, `UTCDateTime`, `TimeZoneRules`.
+                .product(name: "Bytes", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
             ],
             swiftSettings: strictSettings
@@ -88,6 +90,7 @@ let package = Package(
                 "NativeArchives", "ArchiveCommandLine",
                 .product(name: "NativeZip", package: "NativeZipArchive"),
                 .product(name: "Disk", package: "Disk"),
+                .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],

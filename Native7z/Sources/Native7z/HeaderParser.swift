@@ -95,7 +95,7 @@ package struct SevenZipNumber: IntegerEncoding {
     package func decode(_ bytes: RawSpan, at offset: Int) -> (value: UInt64, byteCount: Int) {
         let available = bytes.byteCount &- offset
         guard available > 0 else { return (0, 0) }
-        let first = bytes.load(fromByteOffset: offset, as: UInt8.self)
+        let first = bytes.byte(at: offset)
         if first & 0x80 == 0 { return (UInt64(first), 1) }
         // 1 through 8 bytes follow; the first byte keeps `7 - count` bits of the value's top (none for 7 or 8).
         let count = (~first).leadingZeroBitCount
@@ -108,7 +108,7 @@ package struct SevenZipNumber: IntegerEncoding {
         } else {
             low = 0
             for index in 0..<count {
-                low |= UInt64(bytes.load(fromByteOffset: offset &+ 1 &+ index, as: UInt8.self)) &<< UInt64(8 &* index)
+                low |= UInt64(bytes.byte(at: offset &+ 1 &+ index)) &<< UInt64(8 &* index)
             }
         }
         guard count < 8 else { return (low, 9) }
@@ -744,7 +744,7 @@ extension HeaderParser {
                 folderOffset = substreamOffset[stream]
                 size = database.substreamSizes[stream]
                 crc = database.substreamCRCs[stream]
-                if let attribute, attribute & 0x8000 != 0, (attribute >> 16) & 0o170000 == 0o120000 {
+                if let attribute, attribute & 0x8000 != 0, UnixMode.type(attribute >> 16) == UnixMode.symbolicLink {
                     kind = .symbolicLink
                 } else {
                     kind = .file

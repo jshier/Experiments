@@ -145,13 +145,10 @@ public struct AEAExtractionOptions: Sendable {
     /// 80,000,000-byte attribute). Listing and verifying hold none: they take any size.
     public var maximumMetadataByteCount = 256 << 20
 
-    /// ``disk``, with at least one writer and one in file system calls.
-    var scheduling: ExtractionSettings {
-        var settings = disk
-        settings.writers = max(1, settings.writers)
-        settings.fileSystemWidth = max(1, settings.fileSystemWidth)
-        return settings
-    }
+    /// ``disk`` scheduled as Disk schedules it (`ExtractionSettings.scheduled(for:)`: at least one writer, no more than
+    /// its expected work fills, and no more file system lanes than writers); the extraction then caps the writers at
+    /// its buffer pool's room.
+    var scheduling: ExtractionSettings { disk.scheduled(for: nil) }
 
     /// Writers that may hold a decoded buffer through a job: what the buffer pool adds for them.
     public var heldBuffers: Int { max(1, disk.writers) }
@@ -502,10 +499,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         EntryMetadata(
             mode: entry.mode.map { $0 & 0o7777 },
             owner: owner ? Owner(user: entry.uid ?? 0, group: entry.gid ?? 0) : nil,
-            times: EntryTimes(
-                modification: entry.modificationTime.map { Timestamp(seconds: $0.seconds, nanoseconds: $0.nanoseconds) },
-                creation: entry.creationTime.map { Timestamp(seconds: $0.seconds, nanoseconds: $0.nanoseconds) }
-            ),
+            times: EntryTimes(modification: entry.modificationTime, creation: entry.creationTime),
             flags: entry.flags ?? 0
         )
     }

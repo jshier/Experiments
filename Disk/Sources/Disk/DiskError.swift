@@ -49,6 +49,13 @@ public enum DiskError: Error, Sendable, Equatable, CustomStringConvertible {
         return false
     }
 
+    /// ``description`` as a sentence: its first letter capitalized and a period at the end, for formats whose errors'
+    /// descriptions are sentences.
+    public var sentence: String {
+        let text = description
+        return "\(text.prefix(1).uppercased())\(text.dropFirst())."
+    }
+
     public var description: String {
         switch self {
         case let .unsafePath(path): "unsafe path: \(path)"

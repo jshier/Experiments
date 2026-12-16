@@ -1,3 +1,4 @@
+public import Bytes
 public import HTTPBytes
 
 extension HTTPContentCoding {
@@ -25,7 +26,7 @@ extension HTTPContentCoding {
             while let element = try list.next() {
                 if let coding = HTTPContentCoding(token: element.value) {
                     weights[coding.slot] = Swift.max(weights[coding.slot], element.weight)
-                } else if element.value.byteCount == 1, element.value.load(fromByteOffset: 0, as: UInt8.self) == 0x2A {
+                } else if element.value.byteCount == 1, element.value.byte(at: 0) == 0x2A {
                     any = Swift.max(any, element.weight)
                 }
             }

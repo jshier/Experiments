@@ -33,7 +33,7 @@ public final class StreamBlockSource<Stage: BlockReadingStage>: OrderedBlockSour
     /// Decoded blocks waiting for the consumer, in order.
     @usableFromInline let queue: AsyncQueue<Slot>
     /// The failure (or stop) that ended the stream early: what the consumer's next ``nextBlock()`` throws.
-    @usableFromInline let failure = Mutex<Failure?>(nil)
+    @usableFromInline let failure = FirstFailure<Failure>()
     @usableFromInline let stopped = Atomic<Bool>(false)
 
     /// A published block.
@@ -205,14 +205,14 @@ public final class StreamBlockSource<Stage: BlockReadingStage>: OrderedBlockSour
         if let slot {
             return DecodedBlock(index: slot.index, buffer: BlockBufferPool.Buffer(adopting: slot.buffer, in: pool), rawOffset: slot.rawOffset, rawSize: slot.rawSize)
         }
-        if let failure = failure.withLock({ $0 }) { throw failure }
+        if let failure = failure.failure { throw failure }
         if stopped.load(ordering: .relaxed) { throw Failure(.cancelled) }
         return nil
     }
 
     @inlinable
     public func stop(_ failure: Failure?) {
-        self.failure.withLock { if $0 == nil { $0 = failure ?? Failure(.cancelled) } }
+        self.failure.record(failure ?? Failure(.cancelled))
         stopped.store(true, ordering: .relaxed)
         pool.close()
         queue.close()

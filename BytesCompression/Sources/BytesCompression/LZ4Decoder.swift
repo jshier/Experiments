@@ -80,7 +80,7 @@ package struct LZ4Decoder: Sendable {
             if header.kind == .end { return total }
             guard header.size <= count &- position else { return nil }
             position &+= header.size
-            total = total > Int.max &- header.decodedSize ? Int.max : total &+ header.decodedSize
+            total = total.addingSaturating(header.decodedSize)
         }
     }
 

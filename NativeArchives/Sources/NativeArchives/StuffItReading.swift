@@ -91,7 +91,6 @@ struct StuffItReading: ArchiveReading {
     /// Files' sizes are their data forks'.
     @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
         for entry in archive.entries {
-            let time = entry.modificationTime.map { ArchiveEntry.date(seconds: $0.seconds, nanoseconds: $0.nanoseconds) }
             let kind: ArchiveEntry.Kind = switch entry.kind {
             case .file: .file
             case .directory: .directory
@@ -99,7 +98,7 @@ struct StuffItReading: ArchiveReading {
             }
             body(ArchiveEntry(
                 path: entry.path, kind: kind, size: entry.kind == .file ? entry.dataFork?.size ?? 0 : 0, linkTarget: nil,
-                modificationTime: time
+                modificationTime: entry.modificationTime
             ))
         }
     }

@@ -62,7 +62,7 @@ public struct RarCompression: Sendable, Hashable, CustomStringConvertible {
 /// The `String` payloads name the entry, the volume (its path), or the structure being read (`"main header"`). Other
 /// modules' errors are composed as they were thrown: the decoder's `BytesError` (``decoding(_:_:)``) and Disk's
 /// `DiskError` (``disk(_:)``). Cancellation, from any of them, is ``cancelled``.
-public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
+public enum RarError: DiskFailing, Sendable, CustomStringConvertible {
     /// No RAR signature at the file's start or, for a self-extracting archive, within its first 4 MiB (unrar's
     /// `MAXSFXSIZE`).
     case notARarArchive
@@ -140,16 +140,8 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
                 : "Compressed data for '\(name)' is corrupt (\(error))."
         case let .missingLinkSource(name, source): "'\(name)' refers to '\(source)', which isn't an earlier file of the archive."
         case let .precedingFailure(name, cause): "'\(name)' can't be decoded: '\(cause)' before it in the solid stream failed."
-        case let .disk(error): "\(error.description.prefix(1).uppercased())\(error.description.dropFirst())."
+        case let .disk(error): error.sentence
         case .cancelled: "Cancelled."
-        }
-    }
-
-    /// Whether this is ``cancelled`` (or a cancellation another module reported).
-    public var isCancellation: Bool {
-        switch self {
-        case .cancelled, .disk(.cancelled): true
-        default: false
         }
     }
 
@@ -158,14 +150,6 @@ public enum RarError: Error, Sendable, Equatable, CustomStringConvertible {
         if case .passwordRequired = self { return true }
         if case .passwordIncorrect = self { return true }
         return false
-    }
-
-    /// Disk's failure as the archive's: ``disk(_:)``, except cancellation (``cancelled``).
-    public init(_ error: DiskError) {
-        switch error {
-        case .cancelled: self = .cancelled
-        default: self = .disk(error)
-        }
     }
 
     /// The same failure, now known to concern the named entry (errors raised while decoding get the entry's name).

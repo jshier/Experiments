@@ -1850,6 +1850,24 @@ enum Load {
 // MARK: - Positioned reads
 
 public extension RawSpan {
+    /// The byte at `offset`, as a number: `load(fromByteOffset: offset, as: UInt8.self)` with its bounds check as one
+    /// unsigned compare.
+    ///
+    /// ```swift
+    /// let tag = der.byte(at: 0)
+    /// ```
+    ///
+    /// - Parameter offset: The byte's offset, 0 through `byteCount - 1`.
+    /// - Returns: The byte.
+    /// - Precondition: `offset` is within the span.
+    @inlinable @inline(__always)
+    func byte(at offset: Int) -> UInt8 {
+        // One unsigned compare; the load's own check folds into it (the same machine code as an unchecked load after
+        // it, where `Span<UInt8>(viewing:)[offset]` cost X.509 parsing 0.4% more instructions).
+        precondition(UInt(bitPattern: offset) < UInt(bitPattern: byteCount), "byte offset out of range")
+        return load(fromByteOffset: offset, as: UInt8.self)
+    }
+
     /// The `T.byteCount` bytes at `offset` as an integer in `byteOrder`: one value where the data says it is,
     /// without a cursor.
     ///

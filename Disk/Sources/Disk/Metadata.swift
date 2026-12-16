@@ -12,36 +12,7 @@ import Glibc
 import Darwin.membership
 #endif
 
-/// A point in time as the file system stores it: seconds since 1970 and nanoseconds.
-public struct Timestamp: Sendable, Hashable {
-    public var seconds: Int64
-    public var nanoseconds: UInt32
-
-    public init(seconds: Int64, nanoseconds: UInt32 = 0) {
-        self.seconds = seconds
-        self.nanoseconds = nanoseconds
-    }
-}
-
-public extension Timestamp {
-    /// A Windows FILETIME (100-nanosecond ticks since 1601, unsigned: RAR's and 7z's times) as seconds and nanoseconds
-    /// since 1970. Exact for every value: the arithmetic is unsigned on either side of the Unix epoch, a time before it
-    /// is its seconds rounded down with the nanoseconds above them, and the seconds (at most 2^64 / 10^7) fit an
-    /// `Int64`.
-    @inlinable
-    init(windowsFileTime value: UInt64) {
-        let epoch: UInt64 = 116_444_736_000_000_000
-        if value >= epoch {
-            let ticks = value &- epoch
-            self.init(seconds: Int64(ticks / 10_000_000), nanoseconds: UInt32(ticks % 10_000_000) &* 100)
-        } else {
-            let ticks = epoch &- value
-            let seconds = (ticks &+ 9_999_999) / 10_000_000
-            self.init(seconds: -Int64(seconds), nanoseconds: UInt32(seconds &* 10_000_000 &- ticks) &* 100)
-        }
-    }
-}
-
+// `Timestamp` is Bytes': the instant every format converts to.
 extension Timestamp {
     /// A `stat` time.
     init(_ time: timespec) {

@@ -814,8 +814,7 @@ struct Writer<Source: ContentSource>: ~Copyable {
                         // Superseded by a later entry at the same item (`.keepLast`): skipped, done as far as progress
                         // goes.
                         // The data and the fork, saturating as the planner's sum does (both are an archive's claims).
-                        let (bytes, overflow) = max(0, job.size).addingReportingOverflow(max(0, job.count))
-                        slot?.add(entries: 1, bytes: overflow ? .max : bytes)
+                        slot?.add(entries: 1, bytes: max(0, job.size).addingSaturating(max(0, job.count)))
                     } else {
                         let prepares = preparesFile(job)
                         // Made first: the arena hasn't room for this one, or this one isn't prepared (it may wait).

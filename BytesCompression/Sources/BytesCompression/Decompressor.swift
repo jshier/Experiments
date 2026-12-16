@@ -802,7 +802,7 @@ public struct Decompressor: ~Copyable {
     /// × 100,000), since a block that doesn't fit is found only after it's decoded. 0 for the others.
     static func blockFloor(_ format: DecompressionFormat, _ input: RawSpan) -> Int {
         guard case .bzip2 = format, input.byteCount >= 4 else { return 0 }
-        let level = Int(input.load(fromByteOffset: 3, as: UInt8.self)) &- 0x30
+        let level = Int(input.byte(at: 3)) &- 0x30
         return (1...9).contains(level) ? level &* 100_000 : 0
     }
 

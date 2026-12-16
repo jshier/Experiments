@@ -93,9 +93,7 @@ enum Fixtures {
 
     /// 7-Zip's extraction of `name`, from its manifest.
     static func manifest(_ name: String) throws -> [Item] {
-        let text = try String(contentsOf: url("\(name).manifest"), encoding: .utf8)
-        return text.split(separator: "\n").map { line in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        try TabSeparated.rows(contentsOf: url("\(name).manifest")).map { fields in
             let parts = fields[4].split(separator: ".")
             let seconds = Int64(parts[0])!
             let micros = Int64(parts[1])!

@@ -157,7 +157,7 @@ package struct XXHash64: Sendable {
             var stash = buffer.mutableSpan
             var raw = MutableRawSpan(mutating: &stash)
             while bufferedCount < 32, index < count {
-                raw.storeBytes(of: bytes.load(fromByteOffset: index, as: UInt8.self), toByteOffset: bufferedCount, as: UInt8.self)
+                raw.storeBytes(of: bytes.byte(at: index), toByteOffset: bufferedCount, as: UInt8.self)
                 bufferedCount &+= 1
                 index &+= 1
             }
@@ -235,12 +235,5 @@ package struct XXHash64: Sendable {
     package var digest: UInt64 {
         let hash = length >= 32 ? Self.converge(lane1, lane2, lane3, lane4) : seed &+ Self.prime5
         return Self.finish(hash &+ length, buffer.span.bytes.extracting(0..<bufferedCount))
-    }
-}
-
-private extension UInt64 {
-    @inline(__always)
-    func rotatedLeft(by count: UInt64) -> UInt64 {
-        (self &<< count) | (self &>> (64 &- count))
     }
 }

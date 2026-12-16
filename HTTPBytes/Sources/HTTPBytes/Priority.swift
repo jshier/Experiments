@@ -56,7 +56,7 @@ public struct HTTPPriority: Sendable, Hashable, CustomStringConvertible {
         var urgency = urgency, isIncremental = isIncremental
         while let member = try dictionary.next() {
             guard member.key.byteCount == 1 else { continue }
-            switch member.key.load(fromByteOffset: 0, as: UInt8.self) {
+            switch member.key.byte(at: 0) {
             case 0x75: // u
                 urgency = Self.defaultUrgency
                 if case let .item(item) = member.value, case let .integer(value) = item.bareItem, value >= 0, value <= 7 {

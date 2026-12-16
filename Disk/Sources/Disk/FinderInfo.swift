@@ -1,4 +1,4 @@
-import Bytes
+public import Bytes
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -48,7 +48,7 @@ public struct FinderInfo: Sendable, Hashable {
     public init(_ stored: RawSpan) {
         var bytes = InlineArray<32, UInt8>(repeating: 0)
         for index in 0..<min(32, stored.byteCount) {
-            bytes[index] = stored.load(fromByteOffset: index, as: UInt8.self)
+            bytes[index] = stored.byte(at: index)
         }
         var extended = InlineArray<16, UInt8>(repeating: 0)
         for index in 0..<16 {

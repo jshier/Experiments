@@ -65,7 +65,7 @@ public struct KeyInfo {
         precondition(label.utf8CodeUnitCount <= 12, "Key schedule labels are short")
         let bytes = label.bytes
         for index in 0..<bytes.byteCount {
-            storage[count] = bytes.load(fromByteOffset: index, as: UInt8.self)
+            storage[count] = bytes.byte(at: index)
             count += 1
         }
         if let index {

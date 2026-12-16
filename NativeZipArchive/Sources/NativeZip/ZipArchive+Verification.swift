@@ -1,3 +1,4 @@
+internal import Bytes
 internal import BytesAsync
 import Disk
 import Foundation
@@ -36,8 +37,7 @@ public extension ZipArchive {
             order.append(index)
             if entry.uncompressedSize > 0 { withData += 1 }
             // Saturated: a damaged or hostile directory claims sizes as large as it likes.
-            let (sum, overflow) = bytes.addingReportingOverflow(entry.uncompressedSize)
-            bytes = overflow ? .max : sum
+            bytes = bytes.addingSaturating(entry.uncompressedSize)
         }
         // Workers by the work, as Disk sizes writers (`ExpectedWork`): no more than entries with data, and one more
         // per MiB decoded; a worker costs its task and decoder (`forEachClaimed` starts none past the items).

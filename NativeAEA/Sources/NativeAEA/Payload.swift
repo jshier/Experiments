@@ -4,7 +4,6 @@ import BytesCompression
 import BytesCompressionAsync
 import Disk
 import Foundation
-import Synchronization
 
 /// A `pbz` stream inside an AEA archive's segments, decoded from them (BytesCompressionAsync's engine, its blocks
 /// copied out of the segments into staging).
@@ -49,15 +48,9 @@ public final class AEAPayload: OrderedBlockSource {
     private let options: AEAReadOptions
     private let held: Int
 
-    private struct State: ~Copyable {
-        var decided = false
-        /// The block stream, if the segments hold a `pbz` stream.
-        var blocks: PBZInSegments?
-        /// ``run()`` waiting for the decision.
-        var runner: Continuation<PBZInSegments?, Never>?
-    }
-
-    private let state = Mutex(State())
+    /// The decision, once made: the block stream if the segments hold a `pbz` stream, `nil` if they don't (or the
+    /// source was stopped first). ``run()`` awaits it.
+    private let decision = AsyncEvent<PBZInSegments?>()
 
     init(_ segments: SegmentStream, options: AEAReadOptions, held: Int) {
         self.segments = segments
@@ -66,10 +59,10 @@ public final class AEAPayload: OrderedBlockSource {
     }
 
     /// The source the consumer reads: the block stream once decided, the segments otherwise.
-    private var current: any ChunkSource { state.withLock { $0.blocks } ?? segments }
+    private var current: any ChunkSource { blocks ?? segments }
 
     /// The block stream, if ``prepare()`` found a `pbz` stream.
-    public var blocks: PBZInSegments? { state.withLock { $0.blocks } }
+    public var blocks: PBZInSegments? { decision.currentValue ?? nil }
 
     public var pool: BlockBufferPool { current.pool }
     public var pools: [BlockBufferPool] { current.pools }
@@ -78,33 +71,18 @@ public final class AEAPayload: OrderedBlockSource {
     public nonisolated(nonsending) func run() async {
         await withDiscardingTaskGroup { group in
             group.addTask { await self.segments.run() }
-            if let blocks = await decision() { await blocks.run() }
-        }
-    }
-
-    /// Suspends until ``prepare()`` decides (or the source is stopped first: `nil`).
-    private nonisolated(nonsending) func decision() async -> PBZInSegments? {
-        await wait(in: state) { state, continuation in
-            if state.decided { return .some(state.blocks) }
-            precondition(state.runner == nil, "AEAPayload: one task runs it")
-            state.runner = continuation.take()
-            return nil
+            // Suspends until ``prepare()`` decides (or the source is stopped first: `nil`).
+            if let blocks = await decision.value { await blocks.run() }
         }
     }
 
     /// Records the decision, unless the source was stopped first, and lets ``run()`` go on.
     private func decide(_ blocks: PBZInSegments?) {
-        let runner = state.withLock { state -> Continuation<PBZInSegments?, Never>? in
-            guard !state.decided else { return nil }
-            state.decided = true
-            state.blocks = blocks
-            return state.runner.take()
-        }
-        if let runner { runner.resume(returning: blocks) }
+        decision.set(blocks)
     }
 
     public nonisolated(nonsending) func prepare() async throws(AEAError) {
-        if state.withLock({ $0.decided }) { return }
+        if decision.currentValue != nil { return }
         let blocks: PBZInSegments?
         do throws(AEAError) {
             blocks = try await pbzStream()

@@ -7,17 +7,6 @@ import Darwin
 import Glibc
 #endif
 
-/// The first failure of a pass spread over lanes.
-final class FirstFailure: Sendable {
-    private let stored = Mutex<DiskError?>(nil)
-
-    func record(_ error: DiskError) {
-        stored.withLock { if $0 == nil { $0 = error } }
-    }
-
-    var error: DiskError? { stored.withLock { $0 } }
-}
-
 /// An arena shared read-only by a pass's lanes: the planner's, complete when the passes run.
 @safe
 struct SharedArena: @unchecked Sendable {
@@ -104,7 +93,8 @@ extension Planner {
     /// `width` is the file system width. Claimed, not strided: the calls' costs vary widely (a hard link, a copy).
     private func inLanes(_ count: Int, width: Int, _ body: @escaping @Sendable (Int) throws(DiskError) -> Void) async throws(DiskError) {
         guard count > 0 else { return }
-        let failure = FirstFailure()
+        // The first failure of the pass, over its lanes.
+        let failure = FirstFailure<DiskError>()
         let context = context
         // Every item is claimed after cancellation too (`forEachClaimed`): each returns at once.
         await forEachClaimed(count, workers: width, state: {}) { index, _ in
@@ -119,7 +109,7 @@ extension Planner {
                 if context.options.stopsOnFirstFailure { failure.record(error) }
             }
         }
-        if let error = failure.error {
+        if let error = failure.failure {
             context.fail(.disk(error), path: "", tag: -1, stopping: true)
             throw error
         }

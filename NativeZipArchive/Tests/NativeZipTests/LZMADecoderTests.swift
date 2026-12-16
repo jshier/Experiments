@@ -28,11 +28,9 @@ struct LZMAVector: CustomTestStringConvertible, Sendable {
     static let directory = TestData.directory(set: "nativezip-lzma")
 
     static let all: [LZMAVector] = {
-        let manifest = (try? String(contentsOf: directory.appending(path: "vectors.tsv"), encoding: .utf8)) ?? ""
-        return manifest.split(separator: "\n").compactMap { line in
-            guard !line.hasPrefix("#") else { return nil }
-            let fields = line.split(separator: "\t").map(String.init)
-            return LZMAVector(
+        let rows = (try? TabSeparated.rows(contentsOf: directory.appending(path: "vectors.tsv"), droppingHeader: true)) ?? []
+        return rows.map { fields in
+            LZMAVector(
                 name: fields[0], generator: fields[1], size: Int(fields[2])!, seed: UInt64(fields[3])!,
                 hasEndMarker: fields[8] == "1"
             )

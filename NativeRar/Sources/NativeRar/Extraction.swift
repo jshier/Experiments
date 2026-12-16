@@ -459,9 +459,7 @@ struct ExtractionLayout {
         for index in files {
             dictionary = max(dictionary, max(archive.catalog.data(index).dictionarySize, 1 << 18))
             if let size = archive.catalog.size(index) {
-                let (sum, overflow) = reach.addingReportingOverflow(Int(clamping: size))
-                let (next, overflowAgain) = sum.addingReportingOverflow(overrunPerFile)
-                reach = overflow || overflowAgain ? .max : next
+                reach = reach.addingSaturating(Int(clamping: size)).addingSaturating(overrunPerFile)
             } else {
                 unknown = true
             }

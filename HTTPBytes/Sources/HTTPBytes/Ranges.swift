@@ -6,7 +6,7 @@ extension FieldGrammar {
     @inlinable
     static func saturatingNumber(_ bytes: RawSpan, from start: Int) -> (value: Int, end: Int)? {
         var position = start, value = 0
-        while position < bytes.byteCount, case let digit = byte(bytes, position) &- 0x30, digit < 10 {
+        while position < bytes.byteCount, case let digit = bytes.byte(at: position) &- 0x30, digit < 10 {
             let (times, overflow1) = value.multipliedReportingOverflow(by: 10)
             let (sum, overflow2) = times.addingReportingOverflow(Int(digit))
             value = overflow1 || overflow2 ? .max : sum
@@ -70,7 +70,7 @@ public struct HTTPRangeSet: ~Escapable {
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
         let value = FieldGrammar.trimmed(value)
         guard value.byteCount > 6, HTTPToken.equalsIgnoringCase(value.extracting(0..<6), "bytes="), case let rest = value.extracting(droppingFirst: 6),
-              rest.byteCount > 0, !FieldGrammar.isWhitespace(FieldGrammar.byte(rest, 0)) else { throw .invalidRange }
+              rest.byteCount > 0, !FieldGrammar.isWhitespace(rest.byte(at: 0)) else { throw .invalidRange }
         elements = HTTPListElements(rest)
     }
 
@@ -82,12 +82,12 @@ public struct HTTPRangeSet: ~Escapable {
     public mutating func next() throws(HTTPFieldValueError) -> HTTPByteRange? {
         guard let element = try elements.next() else { return nil }
         let count = element.byteCount
-        if FieldGrammar.byte(element, 0) == 0x2D {
+        if element.byte(at: 0) == 0x2D {
             guard let (length, end) = FieldGrammar.saturatingNumber(element, from: 1), end == count else { throw .invalidRange }
             return .suffix(length)
         }
         guard let (first, dash) = FieldGrammar.saturatingNumber(element, from: 0), dash < count,
-              FieldGrammar.byte(element, dash) == 0x2D else { throw .invalidRange }
+              element.byte(at: dash) == 0x2D else { throw .invalidRange }
         if dash &+ 1 == count { return .from(first) }
         guard let (last, end) = FieldGrammar.saturatingNumber(element, from: dash &+ 1), end == count, first <= last else { throw .invalidRange }
         return .closed(first: first, last: last)
@@ -175,18 +175,18 @@ public struct HTTPContentRange: Sendable, Hashable {
         let count = value.byteCount
         guard count > 6, HTTPToken.equalsIgnoringCase(value.extracting(0..<6), "bytes ") else { throw .invalidRange }
         var position = 6
-        if FieldGrammar.byte(value, position) == 0x2A {
+        if value.byte(at: position) == 0x2A {
             range = nil
             position &+= 1
         } else {
-            guard let (first, dash) = FieldGrammar.saturatingNumber(value, from: position), dash < count, FieldGrammar.byte(value, dash) == 0x2D,
+            guard let (first, dash) = FieldGrammar.saturatingNumber(value, from: position), dash < count, value.byte(at: dash) == 0x2D,
                   let (last, end) = FieldGrammar.saturatingNumber(value, from: dash &+ 1), first <= last else { throw .invalidRange }
             range = first...last
             position = end
         }
-        guard position < count, FieldGrammar.byte(value, position) == 0x2F, position &+ 1 < count else { throw .invalidRange }
+        guard position < count, value.byte(at: position) == 0x2F, position &+ 1 < count else { throw .invalidRange }
         position &+= 1
-        if FieldGrammar.byte(value, position) == 0x2A {
+        if value.byte(at: position) == 0x2A {
             guard range != nil, position &+ 1 == count else { throw .invalidRange }
             completeLength = nil
         } else {

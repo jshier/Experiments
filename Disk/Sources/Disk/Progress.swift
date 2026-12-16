@@ -1,10 +1,11 @@
+import Bytes
+import Synchronization
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
 import CDiskLinux
 import Glibc
 #endif
-import Synchronization
 
 /// How far an extraction has got: entries and bytes written so far, against the totals the caller expects (an
 /// archive's entry and byte counts, when it has them). A client (an app's progress bar) reads it whenever it likes, a
@@ -165,13 +166,7 @@ public final class ExtractionProgress: @unchecked Sendable {
     /// The totals saturate at `Int.max` (and `Int.min`) rather than overflow: they're the archives' claims, which a
     /// damaged or hostile archive makes as large as it likes.
     public func addExpected(entries: Int, bytes: Int) {
-        expected.withLock { $0 = (Self.saturating($0.entries, entries), Self.saturating($0.bytes, bytes)) }
-    }
-
-    /// `a + b`, saturating.
-    private static func saturating(_ a: Int, _ b: Int) -> Int {
-        let (sum, overflow) = a.addingReportingOverflow(b)
-        return overflow ? (b > 0 ? .max : .min) : sum
+        expected.withLock { $0 = ($0.entries.addingSaturating(entries), $0.bytes.addingSaturating(bytes)) }
     }
 
     /// Entries made so far: directories, files, links, and special files.

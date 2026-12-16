@@ -54,7 +54,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .sevenZip(error): error.isCancellation
         case let .rar(error): error.isCancellation
         case let .stuffIt(error): error.isCancellation
-        case let .xar(error): error == .cancelled || error == .disk(.cancelled)
+        case let .xar(error): error.isCancellation
         case .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable: false
         }
     }

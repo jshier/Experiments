@@ -45,7 +45,7 @@ package struct AESProperties: Hashable, Sendable {
                 salt = try [UInt8](copying: reader.read(byteCount: saltSize))
                 let ivBytes = try reader.read(byteCount: ivSize)
                 for index in 0..<ivSize {
-                    iv[index] = ivBytes.load(fromByteOffset: index, as: UInt8.self)
+                    iv[index] = ivBytes.byte(at: index)
                 }
             }
             try reader.expectEnd()
@@ -183,7 +183,7 @@ final class AESStream: ByteStream {
         if output.freeCapacity < 16 || remaining < 16 {
             // One block into `pending`, handed on in parts.
             var block = try input.consume { span throws(SevenZipError) -> (consumed: Int, result: InlineArray<16, UInt8>) in
-                (16, InlineArray { span.load(fromByteOffset: $0, as: UInt8.self) })
+                (16, InlineArray { span.byte(at: $0) })
             }
             do {
                 var span = block.mutableSpan

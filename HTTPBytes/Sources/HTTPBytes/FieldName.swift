@@ -144,7 +144,7 @@ extension HTTPFieldName {
         guard count > 0, count <= 64 else { return nil }
         let (first, last) = words(name)
         // Rotated so the two words can't cancel when they're the same (names of exactly 8 bytes).
-        let key = first ^ (last &<< 29 | last &>> 35) ^ UInt64(truncatingIfNeeded: count)
+        let key = first ^ last.rotatedLeft(by: 29) ^ UInt64(truncatingIfNeeded: count)
         let index = FieldNameTable.slots[Int(truncatingIfNeeded: (key &* hashMultiplier) &>> UInt64(64 &- slotBits))]
         guard Int(index) < knownCount else { return nil }
         let entry = Int(index)

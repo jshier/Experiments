@@ -196,7 +196,7 @@ struct LZ4FrameDecoder: ~Copyable {
     /// reserving, not a check.
     static func statedSize(_ input: RawSpan) -> Int? {
         guard input.byteCount >= 14, UInt32(littleEndian: input.load(fromByteOffset: 0, as: UInt32.self)) == magic else { return nil }
-        let flags = input.load(fromByteOffset: 4, as: UInt8.self)
+        let flags = input.byte(at: 4)
         guard flags & 0x08 != 0 else { return nil }
         let size = UInt64(littleEndian: input.load(fromByteOffset: 6, as: UInt64.self))
         return size > UInt64(Int.max) ? Int.max : Int(size)

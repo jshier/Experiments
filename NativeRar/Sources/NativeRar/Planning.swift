@@ -53,10 +53,8 @@ struct RarExtractor: ~Copyable {
         for index in 0..<catalog.count where catalog.version(index) == nil {
             expected.addEntry(fileBytes: catalog.kind(index) == .file ? catalog.size(index) ?? 0 : nil)
         }
-        var settings = options.disk
-        settings.writers = max(1, settings.writers)
-        settings.fileSystemWidth = min(settings.fileSystemWidth, settings.writers)
-        settings.expectedWork = expected
+        // Clamped as Disk starts them, so the source's per-writer slots match.
+        let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
         let source = RarContentSource(archive: archive, writers: settings.writers, options: options)
         let record = PlanRecord()
@@ -104,9 +102,8 @@ struct RarExtractor: ~Copyable {
 
         // Disk's failures (writing, making directories and links), with the source's own errors for what it failed.
         var failures = record.failures
-        for failure in report.failures {
-            guard failure.tag >= 0, failure.tag < catalog.count else { continue }
-            failures.append(RarExtractionFailure(entry: catalog.entry(failure.tag), path: FilePath(failure.path), error: failure.error.flattened(RarError.init)))
+        failures += report.entryFailures(count: catalog.count) { index, path, error in
+            RarExtractionFailure(entry: catalog.entry(index), path: path, error: error)
         }
         failures.sort { $0.entry.index < $1.entry.index }
         return RarSummary(failures: failures, skipped: record.skipped, warnings: source.state.packedChecks.warnings(archive), report: report)
@@ -390,7 +387,7 @@ struct RarExtractor: ~Copyable {
     /// are ignored by unrar on Unix too); with `appliesUnixModes`, a Unix archive's mode, as unrar applies it.
     private func mode(of index: Int) -> UInt16 {
         let record = catalog.records[index]
-        if options.appliesUnixModes, record.hostOS == 1 { return UInt16(truncatingIfNeeded: record.attributes) & 0o7777 }
+        if options.appliesUnixModes, record.hostOS == 1 { return UnixMode.permissionBits(UInt32(truncatingIfNeeded: record.attributes)) }
         return record.kind == .directory ? 0o777 : 0o666
     }
 

@@ -1,5 +1,6 @@
 import ArchiveCommandLine
 import ArgumentParser
+import Bytes
 import Disk
 import Foundation
 import NativeZip
@@ -160,11 +161,11 @@ struct NUnzip: AsyncParsableCommand {
     // MARK: Run
 
     func run() async throws {
-        // The main task runs at the default priority; the work runs in a task of its own at `.userInitiated` (the user
-        // waits for it), which the extraction's and verification's worker tasks inherit. Ctrl-C cancels it (the file
-        // being written is removed, as a failed one is; what's done stays, as Info-ZIP leaves it); a second exits at once.
+        // The work runs in a task of its own at `.userInitiated`, which the extraction's and verification's worker tasks
+        // inherit. Ctrl-C cancels it (the file being written is removed, as a failed one is; what's done stays, as
+        // Info-ZIP leaves it); a second exits at once.
         let command = self
-        let work = Task(priority: .userInitiated) { () async -> Int32 in
+        let code = await Interrupts.run { @concurrent () async -> Int32 in
             do throws(ExitCode) {
                 try await command.work()
                 return 0
@@ -172,9 +173,6 @@ struct NUnzip: AsyncParsableCommand {
                 return error.rawValue
             }
         }
-        Interrupts.onInterrupt { work.cancel() }
-        let code = await work.value
-        if Interrupts.wasInterrupted { throw ExitCode(130) }
         if code != 0 { throw ExitCode(code) }
     }
 
@@ -494,14 +492,9 @@ struct NUnzip: AsyncParsableCommand {
 
     // MARK: List
 
-    private static let dateStyle = Date.VerbatimFormatStyle(
-        format: "\(month: .twoDigits)-\(day: .twoDigits)-\(year: .padded(4)) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
-        timeZone: .current,
-        calendar: .current
-    )
-
-    private static func date(_ entry: ZipEntry) -> String {
-        entry.modificationDate?.formatted(dateStyle) ?? "                "
+    /// The entry's time as Info-ZIP lists it, in `zone` (the system's, read once a listing).
+    private static func date(_ entry: ZipEntry, in zone: TimeZoneRules) -> String {
+        ListingTime.text(entry.modificationTime, in: zone)
     }
 
     private func header(_ zip: ZipArchive, at path: String) {
@@ -516,8 +509,9 @@ struct NUnzip: AsyncParsableCommand {
             Console.out("  Length      Date    Time    Name")
             Console.out("---------  ---------- -----   ----")
         }
+        let zone = TimeZoneRules.current
         for entry in entries {
-            Console.out("\(String(entry.uncompressedSize).leftPadded(to: 9))  \(Self.date(entry))   \(entry.path)")
+            Console.out("\(String(entry.uncompressedSize).leftPadded(to: 9))  \(Self.date(entry, in: zone))   \(entry.path)")
         }
         if quiet < 2 {
             let total = entries.reduce(0) { $0 + $1.uncompressedSize }
@@ -549,13 +543,14 @@ struct NUnzip: AsyncParsableCommand {
             Console.out(" Length   Method    Size  Cmpr    Date    Time   CRC-32   Name")
             Console.out("--------  ------  ------- ---- ---------- ----- --------  ----")
         }
+        let zone = TimeZoneRules.current
         for entry in entries {
             let length = String(entry.uncompressedSize).leftPadded(to: 8)
             let size = String(entry.compressedSize).leftPadded(to: 7)
             let cmpr = ratio(entry.compressedSize, entry.uncompressedSize).leftPadded(to: 4)
             let crc = String(entry.crc32, radix: 16).leftPadded(to: 8, with: "0")
             let encrypted = entry.isEncrypted ? "*" : " "
-            Console.out("\(length)  \(method(entry).rightPadded(to: 6))  \(size) \(cmpr) \(Self.date(entry)) \(crc) \(encrypted)\(entry.path)")
+            Console.out("\(length)  \(method(entry).rightPadded(to: 6))  \(size) \(cmpr) \(Self.date(entry, in: zone)) \(crc) \(encrypted)\(entry.path)")
         }
         if quiet < 2 {
             let uncompressed = entries.reduce(0) { $0 + $1.uncompressedSize }
@@ -651,12 +646,16 @@ struct NUnzip: AsyncParsableCommand {
 
     /// `-T`: sets the archive's modification time to its newest entry's.
     private func timestamp(_ zip: ZipArchive, at path: String) throws(ExitCode) {
-        guard let newest = zip.entries.compactMap(\.modificationDate).max() else { return }
-        do {
-            try FileManager.default.setAttributes([.modificationDate: newest], ofItemAtPath: path)
-        } catch {
-            // Foundation's error (untyped): reported here, as an archive's failure.
-            Console.error("nunzip: \(error)")
+        guard let newest = zip.entries.map(\.modificationTime).max() else { return }
+        // The access time left as it is (`UTIME_OMIT`), as setting only the modification date did.
+        let times = [
+            timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)),
+            timespec(tv_sec: Int(newest.seconds), tv_nsec: Int(newest.nanoseconds)),
+        ]
+        // Unsafe: the two `timespec`s' storage and the path's C string to `utimensat`. Safe: both live for the call, which
+        // reads them and keeps neither.
+        guard times.withUnsafeBufferPointer({ unsafe utimensat(AT_FDCWD, path, $0.baseAddress, 0) }) == 0 else {
+            Console.error("nunzip: can't set the time of \(path): \(Errno(rawValue: errno))")
             throw ExitCode(2)
         }
         if quiet == 0 { Console.out("Updated time stamp for \(path).") }

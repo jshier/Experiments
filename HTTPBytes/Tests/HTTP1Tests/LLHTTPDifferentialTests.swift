@@ -17,11 +17,10 @@ import Testing
     }
 
     static let cases: [Case] = {
-        guard let url = try? TestData.file(set: "llhttp-cases", name: "cases.tsv"), let text = try? String(contentsOf: url, encoding: .utf8) else {
+        guard let url = try? TestData.file(set: "llhttp-cases", name: "cases.tsv"), let rows = try? TabSeparated.rows(contentsOf: url) else {
             return []
         }
-        return text.split(separator: "\n").map { line in
-            let columns = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        return rows.map { columns in
             var input: [UInt8] = []
             var hex = columns[3][...]
             while hex.count >= 2 {

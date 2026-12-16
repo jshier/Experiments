@@ -137,7 +137,7 @@ public struct Adler32: Hashable, Sendable {
         }
         // Fewer than 32 bytes: the definition, one at a time.
         while offset < count {
-            a &+= UInt32(bytes.load(fromByteOffset: offset, as: UInt8.self))
+            a &+= UInt32(bytes.byte(at: offset))
             b &+= a
             offset &+= 1
         }

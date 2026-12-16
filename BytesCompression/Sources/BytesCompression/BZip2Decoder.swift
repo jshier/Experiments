@@ -201,7 +201,7 @@ enum BZip2Stream {
             produced = try unsafe expandRuns(UnsafePointer(block), count: length, output: output, at: produced, capacity: capacity, overrun: overrun)
             let crc = unsafe BZip2CRC.checksum(output + blockStart, count: produced &- blockStart)
             guard crc == storedCRC else { throw .checksumMismatch }
-            combinedCRC = (combinedCRC &<< 1 | combinedCRC &>> 31) ^ crc
+            combinedCRC = combinedCRC.rotatedLeft(by: 1) ^ crc
         }
     }
 
@@ -1199,9 +1199,41 @@ enum BZip2Tables {
 
 /// bzip2's CRC: CRC-32's polynomial (0x04C11DB7) most significant bit first, initial and final value all ones
 /// (CRC-32/BZIP2). Apple silicon folds 64 bytes per step with `pmull`; the rest takes eight 256-entry tables
-/// ("slicing by 8"), 8 bytes per step.
-package enum BZip2CRC {
+/// ("slicing by 8"), 8 bytes per step. A ``RunningChecksum`` over spans; the decoders call the pointer functions.
+package struct BZip2CRC: RunningChecksum {
     // `tables`: BZip2CRCTables.swift (`package` for the tests that check it).
+
+    /// The CRC of no bytes: 0.
+    package static var initialValue: UInt32 { 0 }
+
+    /// The checksum of everything added so far.
+    package private(set) var value: UInt32
+
+    /// Creates a CRC continuing from the checksum of earlier bytes (`BZip2CRC()` for none).
+    ///
+    /// - Parameter value: The checksum of the earlier bytes.
+    package init(continuing value: UInt32) {
+        self.value = value
+    }
+
+    /// Adds `bytes` to the checksum.
+    package mutating func update(_ bytes: RawSpan) {
+        value = Self.checksum(bytes, continuing: value)
+    }
+
+    /// Continues the checksum of earlier bytes with `bytes`.
+    ///
+    /// - Parameters:
+    ///   - bytes: The bytes that follow the earlier ones.
+    ///   - value: The checksum of the earlier bytes.
+    /// - Returns: The CRC of the earlier bytes followed by `bytes`.
+    package static func checksum(_ bytes: RawSpan, continuing value: UInt32) -> UInt32 {
+        guard bytes.byteCount > 0 else { return value }
+        return bytes.withUnsafeBytes { buffer in
+            // Unsafe: the span's bytes (nonempty, so a base address), read only during the call.
+            unsafe ~extend(~value, buffer.baseAddress!.assumingMemoryBound(to: UInt8.self), count: buffer.count)
+        }
+    }
 
     /// The CRC of `count` bytes at `data`.
     static func checksum(_ data: UnsafePointer<UInt8>, count: Int) -> UInt32 {

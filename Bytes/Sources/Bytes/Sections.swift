@@ -443,7 +443,7 @@ public extension GenericBytesReader {
         let rest = unsafe _bytes(from: start, byteCount: window)
         let ending = window < remaining ? BytesError.invalidValue : .insufficientData
         guard let first = rest.firstByteOffset(where: { $0.matching(terminator) | $0.nonASCII }) else { throw ending }
-        if likely(rest.load(fromByteOffset: first, as: UInt8.self) == terminator) {
+        if likely(rest.byte(at: first) == terminator) {
             // The offset from `first`, not the result's count: the standard library's initializer is a call, and
             // the next read waited on it (22.8 µs against 18.4 for 64 KB of names, 2026-12-06).
             _byteOffset = start &+ first &+ 1

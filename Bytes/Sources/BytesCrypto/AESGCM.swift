@@ -558,7 +558,7 @@ public struct AESGCM: Sendable {
         precondition(nonce.byteCount == 12, "AES-GCM nonces are 12 bytes here")
         var block = InlineArray<16, UInt8>(repeating: 0)
         for index in 0..<12 {
-            block[index] = nonce.load(fromByteOffset: index, as: UInt8.self)
+            block[index] = nonce.byte(at: index)
         }
         block[15] = 1
         var counter = AES.Counter(bigEndian32BitCounterIn: block.span.bytes)
@@ -607,7 +607,7 @@ public struct AESGCM: Sendable {
         if offset < bytes.byteCount {
             var padded = InlineArray<16, UInt8>(repeating: 0)
             for index in 0..<(bytes.byteCount &- offset) {
-                padded[index] = bytes.load(fromByteOffset: offset &+ index, as: UInt8.self)
+                padded[index] = bytes.byte(at: offset &+ index)
             }
             let block = FieldElement(padded.span.bytes, at: 0)
             hash = multiply(FieldElement(low: hash.low ^ block.low, high: hash.high ^ block.high), hashKey)

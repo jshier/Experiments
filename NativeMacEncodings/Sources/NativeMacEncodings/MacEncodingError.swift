@@ -3,8 +3,9 @@ public import Disk
 /// What failed reading, verifying, or extracting a Mac-encoded file.
 ///
 /// The `String` payloads name the part being read ("BinHex header", "data fork", "uuencoded line 12", …). Disk's errors
-/// are composed as it threw them (``disk(_:)``); cancellation, from either, is ``cancelled``.
-public enum MacEncodingError: Error, Sendable, Equatable, CustomStringConvertible {
+/// are composed as it threw them (``disk(_:)``); cancellation, from either, is ``cancelled`` (Disk's `DiskFailing`
+/// gives `init(_:)` from a `DiskError` and `isCancellation`).
+public enum MacEncodingError: DiskFailing, Sendable, CustomStringConvertible {
     /// The file is none of the formats: no MacBinary header, BinHex banner, `begin` line, or AppleSingle or AppleDouble
     /// magic where its format puts one.
     case notRecognized
@@ -38,24 +39,8 @@ public enum MacEncodingError: Error, Sendable, Equatable, CustomStringConvertibl
         case let .unsupported(what): "Unsupported: \(what)."
         case let .tooLarge(what, limit): "The \(what) is larger than \(limit) bytes."
         case .closed: "The file was closed."
-        case let .disk(error): "\(error.description.prefix(1).uppercased())\(error.description.dropFirst())."
+        case let .disk(error): error.sentence
         case .cancelled: "Cancelled."
-        }
-    }
-
-    /// Whether this is ``cancelled`` (or Disk's cancellation).
-    public var isCancellation: Bool {
-        switch self {
-        case .cancelled, .disk(.cancelled): true
-        default: false
-        }
-    }
-
-    /// Disk's failure as this module's: ``disk(_:)``, except cancellation (``cancelled``).
-    public init(_ error: DiskError) {
-        switch error {
-        case .cancelled: self = .cancelled
-        default: self = .disk(error)
         }
     }
 }

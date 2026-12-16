@@ -206,9 +206,7 @@ extension RawSpan {
         // Unsafe: unchecked loads. Safe: `count >= 32`, so `count - 19 >= 0`.
         errors2 |= unsafe _utf8Errors(unsafeLoadUnaligned(fromUncheckedByteOffset: count &- 16, as: SIMD16<UInt8>.self), at: count &- 16)
         // A lead in the last three bytes whose sequence would end past them.
-        let unfinished = load(fromByteOffset: count &- 1, as: UInt8.self) >= 0xC0
-            || load(fromByteOffset: count &- 2, as: UInt8.self) >= 0xE0
-            || load(fromByteOffset: count &- 3, as: UInt8.self) >= 0xF0
+        let unfinished = byte(at: count &- 1) >= 0xC0 || byte(at: count &- 2) >= 0xE0 || byte(at: count &- 3) >= 0xF0
         let words = bitCast((errors0 | errors1) | (errors2 | errors3), to: SIMD2<UInt64>.self)
         return words[0] | words[1] == 0 && !unfinished
     }

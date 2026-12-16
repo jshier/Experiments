@@ -1,3 +1,4 @@
+public import Bytes
 public import HTTPBytes
 
 /// A field decoded from a QPACK field section: views of the section (literal strings sent as they are), of the decoder's
@@ -356,7 +357,7 @@ public struct QPACKDecoder: ~Copyable {
     static func hasValidCharacters(_ name: RawSpan, _ value: RawSpan, isKnown: Bool) -> Bool {
         guard HTTPFieldSectionValidator.isValidValue(value) else { return false }
         if isKnown { return true }
-        if name.byteCount > 1, name.load(fromByteOffset: 0, as: UInt8.self) == 0x3A {
+        if name.byteCount > 1, name.byte(at: 0) == 0x3A {
             return HTTPFieldSectionValidator.isValidRegularName(name.extracting(droppingFirst: 1))
         }
         return HTTPFieldSectionValidator.isValidRegularName(name)

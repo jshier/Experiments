@@ -1,4 +1,5 @@
-public import Disk
+public import Bytes
+internal import Disk
 
 /// One coder of a folder: its method, properties, and packed-side inputs (7-Zip calls them the coder's streams; every
 /// coder 7-Zip reads has one output).
@@ -162,7 +163,7 @@ public struct SevenZipEntry: Sendable, Hashable {
     /// The Unix permissions (`st_mode`'s low 12 bits) when the attributes carry 7-Zip's Unix extension.
     public var mode: UInt16? {
         guard let attributes, attributes & 0x8000 != 0 else { return nil }
-        return UInt16(truncatingIfNeeded: attributes >> 16) & 0o7777
+        return UnixMode.permissionBits(attributes >> 16)
     }
 
     /// The file type and permissions (`st_mode`) when the attributes carry 7-Zip's Unix extension.

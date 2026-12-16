@@ -368,7 +368,7 @@ public struct X509NameAttribute: ~Escapable {
         case .printableString, .ia5String:
             var scalars = String.UnicodeScalarView()
             for index in 0..<value.byteCount {
-                let byte = value.byteOffsetLoad(index)
+                let byte = value.byte(at: index)
                 guard byte < 0x80 else { return nil }
                 scalars.append(Unicode.Scalar(byte))
             }
@@ -376,7 +376,7 @@ public struct X509NameAttribute: ~Escapable {
         case .teletexString:
             var scalars = String.UnicodeScalarView()
             for index in 0..<value.byteCount {
-                scalars.append(Unicode.Scalar(value.byteOffsetLoad(index)))
+                scalars.append(Unicode.Scalar(value.byte(at: index)))
             }
             return String(scalars)
         case .bmpString:
@@ -583,7 +583,7 @@ struct X509Layout: ~Escapable {
             try keyFields.expectEnd()
             subjectPublicKeyInfo = tbs.bytes(since: fieldStart)
             namedCurve = nil
-            if let parameters = publicKeyAlgorithm.parameters, parameters.byteOffsetLoad(0) == ASN1Tag.objectIdentifier.rawValue {
+            if let parameters = publicKeyAlgorithm.parameters, parameters.byte(at: 0) == ASN1Tag.objectIdentifier.rawValue {
                 // The whole element was read as the parameters: its contents are the identifier.
                 var element = AlignedBytesReader(parameters)
                 let curve = try element.readASN1Contents(.objectIdentifier)
@@ -709,7 +709,7 @@ struct X509Layout: ~Escapable {
         guard bits.byteCount <= 2 else { throw .invalidValue }
         var usage: UInt16 = 0
         for index in 0..<bits.byteCount {
-            let byte = bits.byteOffsetLoad(index)
+            let byte = bits.byte(at: index)
             // Bit string bit 8 × index + k is the byte's bit 7 − k.
             for k in 0..<8 where byte & (0x80 >> k) != 0 {
                 let bit = 8 &* index &+ k
@@ -785,11 +785,11 @@ struct X509Layout: ~Escapable {
     static func bitString(_ tag: ASN1Tag, _ contents: RawSpan, allowingUnusedBits: Bool) throws(BytesError) -> RawSpan {
         guard tag == .bitString || tag.isContextSpecificPrimitive else { throw .mismatch }
         guard contents.byteCount > 0 else { throw .invalidValue }
-        let unused = contents.byteOffsetLoad(0)
+        let unused = contents.byte(at: 0)
         guard unused <= 7 else { throw .invalidValue }
         if unused != 0 {
             guard allowingUnusedBits, contents.byteCount >= 2 else { throw .invalidValue }
-            let last = contents.byteOffsetLoad(contents.byteCount &- 1)
+            let last = contents.byte(at: contents.byteCount &- 1)
             guard last & (UInt8(1) << unused &- 1) == 0 else { throw .invalidValue }
         }
         return contents.extracting(droppingFirst: 1)
@@ -799,7 +799,7 @@ struct X509Layout: ~Escapable {
     static func checkInteger(_ contents: RawSpan) throws(BytesError) {
         guard contents.byteCount > 0 else { throw .invalidValue }
         if contents.byteCount >= 2 {
-            let first = contents.byteOffsetLoad(0), second = contents.byteOffsetLoad(1)
+            let first = contents.byte(at: 0), second = contents.byte(at: 1)
             guard !(first == 0x00 && second < 0x80), !(first == 0xFF && second >= 0x80) else { throw .invalidValue }
         }
     }
@@ -808,9 +808,9 @@ struct X509Layout: ~Escapable {
     static func smallInteger(_ contents: RawSpan) throws(BytesError) -> Int {
         try checkInteger(contents)
         guard contents.byteCount <= 7 else { throw .invalidValue }
-        var value = Int(Int8(bitPattern: contents.byteOffsetLoad(0)))
+        var value = Int(Int8(bitPattern: contents.byte(at: 0)))
         for offset in 1..<contents.byteCount {
-            value = value &<< 8 | Int(contents.byteOffsetLoad(offset))
+            value = value &<< 8 | Int(contents.byte(at: offset))
         }
         return value
     }
@@ -818,7 +818,7 @@ struct X509Layout: ~Escapable {
     /// A `BOOLEAN`'s contents: one byte, `00` or `FF`.
     static func boolean(_ contents: RawSpan) throws(BytesError) -> Bool {
         guard contents.byteCount == 1 else { throw .invalidValue }
-        switch contents.byteOffsetLoad(0) {
+        switch contents.byte(at: 0) {
         case 0x00: return false
         case 0xFF: return true
         default: throw .invalidValue
@@ -909,8 +909,8 @@ public extension X509Certificate {
         if let digestAlgorithm = RSA.DigestAlgorithm(signatureAlgorithm: algorithm) {
             // RFC 4055, 5: the parameters are NULL, and verifiers accept them absent too.
             if let parameters = signatureAlgorithmParameters {
-                guard parameters.byteCount == 2, parameters.byteOffsetLoad(0) == ASN1Tag.null.rawValue,
-                      parameters.byteOffsetLoad(1) == 0 else { return false }
+                guard parameters.byteCount == 2, parameters.byte(at: 0) == ASN1Tag.null.rawValue,
+                      parameters.byte(at: 1) == 0 else { return false }
             }
             guard let key = try? RSA.PublicKey(certificate: issuer) else { return false }
             return key.isValidSignature(signature, for: tbsCertificate, digestAlgorithm: digestAlgorithm)

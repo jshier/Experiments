@@ -36,10 +36,10 @@ public struct PPMd7zParameters: Hashable, Sendable {
     ///   memory size outside ``orders`` and ``memorySizes`` (7-Zip's `E_NOTIMPL`).
     public init(properties: RawSpan) throws(BytesError) {
         guard properties.byteCount >= 5 else { throw .invalidValue }
-        order = Int(properties.load(fromByteOffset: 0, as: UInt8.self))
+        order = Int(properties.byte(at: 0))
         var size = 0
         for index in 0..<4 {
-            size |= Int(properties.load(fromByteOffset: 1 &+ index, as: UInt8.self)) << (8 &* index)
+            size |= Int(properties.byte(at: 1 &+ index)) << (8 &* index)
         }
         memorySize = size
         guard isSupported else { throw .unsupported }

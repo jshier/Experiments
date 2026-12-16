@@ -30,7 +30,7 @@ public struct HTTPMethod: Sendable, Hashable, CustomStringConvertible {
         guard count > 0, count <= 16, !token.containsByte(where: HTTPCharacters.nonToken) else { return nil }
         var words: (UInt64, UInt64) = (0, 0)
         for offset in 0..<count {
-            let byte = UInt64(token.load(fromByteOffset: offset, as: UInt8.self))
+            let byte = UInt64(token.byte(at: offset))
             if offset < 8 {
                 words.0 |= byte &<< UInt64(offset &* 8)
             } else {

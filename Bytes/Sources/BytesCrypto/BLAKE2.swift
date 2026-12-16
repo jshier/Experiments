@@ -536,7 +536,7 @@ extension UInt32: BLAKE2Word {
     @inline(__always) func plus(_ other: UInt32) -> UInt32 { self &+ other }
     @inline(__always) func xor(_ other: UInt32) -> UInt32 { self ^ other }
     @inline(__always)
-    func rotatedRight(_ count: UInt32) -> UInt32 { (self &>> count) | (self &<< (32 &- count)) }
+    func rotatedRight(_ count: UInt32) -> UInt32 { rotatedRight(by: Int(count)) }
 }
 
 extension SIMD4<UInt32>: BLAKE2Word {

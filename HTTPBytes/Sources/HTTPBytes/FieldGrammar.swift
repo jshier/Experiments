@@ -28,14 +28,11 @@ enum FieldGrammar {
     @inlinable @inline(__always)
     static func isWhitespace(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 }
 
-    @inlinable @inline(__always)
-    static func byte(_ bytes: RawSpan, _ offset: Int) -> UInt8 { bytes.load(fromByteOffset: offset, as: UInt8.self) }
-
     /// The offset after spaces and tabs from `start`.
     @inlinable
     static func whitespaceEnd(_ bytes: RawSpan, from start: Int) -> Int {
         var position = start
-        while position < bytes.byteCount, isWhitespace(byte(bytes, position)) {
+        while position < bytes.byteCount, isWhitespace(bytes.byte(at: position)) {
             position &+= 1
         }
         return position
@@ -68,9 +65,9 @@ enum FieldGrammar {
         while position < bytes.byteCount {
             guard let found = bytes.firstByteOffset(where: quotedTextStop, from: position) else { break }
             position = found
-            let character = byte(bytes, position)
+            let character = bytes.byte(at: position)
             if character == 0x22 { return (position &+ 1, escapes) }
-            guard character == 0x5C, position &+ 1 < bytes.byteCount, isEscapable(byte(bytes, position &+ 1)) else { throw .invalidQuotedString }
+            guard character == 0x5C, position &+ 1 < bytes.byteCount, isEscapable(bytes.byte(at: position &+ 1)) else { throw .invalidQuotedString }
             escapes = true
             position &+= 2
         }
@@ -82,10 +79,10 @@ enum FieldGrammar {
     @_lifetime(copy bytes)
     static func trimmed(_ bytes: RawSpan) -> RawSpan {
         var start = 0, end = bytes.byteCount
-        while start < end, isWhitespace(byte(bytes, start)) {
+        while start < end, isWhitespace(bytes.byte(at: start)) {
             start &+= 1
         }
-        while end > start, isWhitespace(byte(bytes, end &- 1)) {
+        while end > start, isWhitespace(bytes.byte(at: end &- 1)) {
             end &-= 1
         }
         return bytes.extracting(start..<end)
@@ -122,7 +119,7 @@ public struct HTTPQuotedString: ~Escapable {
         guard hasEscapes else { return escaped.byteCount }
         var count = 0, position = 0
         while position < escaped.byteCount {
-            position &+= FieldGrammar.byte(escaped, position) == 0x5C ? 2 : 1
+            position &+= escaped.byte(at: position) == 0x5C ? 2 : 1
             count &+= 1
         }
         return count
@@ -134,8 +131,8 @@ public struct HTTPQuotedString: ~Escapable {
         guard hasEscapes else { return try writer.write(escaped) }
         var position = 0
         while position < escaped.byteCount {
-            if FieldGrammar.byte(escaped, position) == 0x5C { position &+= 1 }
-            try writer.write(FieldGrammar.byte(escaped, position))
+            if escaped.byte(at: position) == 0x5C { position &+= 1 }
+            try writer.write(escaped.byte(at: position))
             position &+= 1
         }
     }
@@ -158,9 +155,9 @@ public struct HTTPQuotedString: ~Escapable {
         if !aEscapes, !bEscapes, !ignoringCase { return a.bytesEqual(b) }
         var i = 0, j = 0
         while i < a.byteCount, j < b.byteCount {
-            if aEscapes, FieldGrammar.byte(a, i) == 0x5C { i &+= 1 }
-            if bEscapes, FieldGrammar.byte(b, j) == 0x5C { j &+= 1 }
-            var x = FieldGrammar.byte(a, i), y = FieldGrammar.byte(b, j)
+            if aEscapes, a.byte(at: i) == 0x5C { i &+= 1 }
+            if bEscapes, b.byte(at: j) == 0x5C { j &+= 1 }
+            var x = a.byte(at: i), y = b.byte(at: j)
             if ignoringCase {
                 if x &- 0x41 < 26 { x |= 0x20 }
                 if y &- 0x41 < 26 { y |= 0x20 }
@@ -274,21 +271,21 @@ public struct HTTPParameters: ~Escapable {
         while true {
             position = FieldGrammar.whitespaceEnd(bytes, from: position)
             guard position < count else { return nil }
-            if firstNeedsNoSeparator, FieldGrammar.byte(bytes, position) != 0x3B {
+            if firstNeedsNoSeparator, bytes.byte(at: position) != 0x3B {
                 firstNeedsNoSeparator = false
             } else {
                 firstNeedsNoSeparator = false
-                guard FieldGrammar.byte(bytes, position) == 0x3B else { throw .invalidParameter }
+                guard bytes.byte(at: position) == 0x3B else { throw .invalidParameter }
                 position = FieldGrammar.whitespaceEnd(bytes, from: position &+ 1)
-                if position == count || FieldGrammar.byte(bytes, position) == 0x3B { continue }
+                if position == count || bytes.byte(at: position) == 0x3B { continue }
             }
             let nameStart = position
             position = FieldGrammar.tokenEnd(bytes, from: position)
-            guard position > nameStart, position < count, FieldGrammar.byte(bytes, position) == 0x3D else { throw .invalidParameter }
+            guard position > nameStart, position < count, bytes.byte(at: position) == 0x3D else { throw .invalidParameter }
             let name = bytes.extracting(nameStart..<position)
             position &+= 1
             guard position < count else { throw .invalidParameter }
-            if FieldGrammar.byte(bytes, position) == 0x22 {
+            if bytes.byte(at: position) == 0x22 {
                 let (end, escapes) = try FieldGrammar.quotedStringEnd(bytes, from: position)
                 let text = bytes.extracting(position &+ 1..<end &- 1)
                 position = end
@@ -348,7 +345,7 @@ public struct HTTPListElements: ~Escapable {
     public mutating func next() throws(HTTPFieldValueError) -> RawSpan? {
         let count = bytes.byteCount
         // Empty elements and the whitespace before an element.
-        while position < count, case let byte = FieldGrammar.byte(bytes, position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
             position &+= 1
         }
         guard position < count else { return nil }
@@ -360,11 +357,11 @@ public struct HTTPListElements: ~Escapable {
                 break
             }
             position = found
-            if FieldGrammar.byte(bytes, position) == 0x2C { break }
+            if bytes.byte(at: position) == 0x2C { break }
             position = try FieldGrammar.quotedStringEnd(bytes, from: position).end
         }
         var end = position
-        while end > start, FieldGrammar.isWhitespace(FieldGrammar.byte(bytes, end &- 1)) {
+        while end > start, FieldGrammar.isWhitespace(bytes.byte(at: end &- 1)) {
             end &-= 1
         }
         if position < count { position &+= 1 }
@@ -381,13 +378,13 @@ public enum HTTPWeight {
     public static func thousandths(_ bytes: RawSpan) -> Int? {
         let count = bytes.byteCount
         guard count >= 1, count <= 5 else { return nil }
-        let first = FieldGrammar.byte(bytes, 0)
+        let first = bytes.byte(at: 0)
         guard first == 0x30 || first == 0x31 else { return nil }
         guard count > 1 else { return first == 0x31 ? 1000 : 0 }
-        guard FieldGrammar.byte(bytes, 1) == 0x2E else { return nil }
+        guard bytes.byte(at: 1) == 0x2E else { return nil }
         var value = 0, scale = 100
         for offset in 2..<count {
-            let digit = FieldGrammar.byte(bytes, offset) &- 0x30
+            let digit = bytes.byte(at: offset) &- 0x30
             guard digit < 10 else { return nil }
             value &+= Int(digit) &* scale
             scale /= 10
@@ -403,7 +400,7 @@ public extension HTTPToken {
     static func equalsIgnoringCase(_ bytes: RawSpan, _ other: RawSpan) -> Bool {
         guard bytes.byteCount == other.byteCount else { return false }
         for offset in 0..<bytes.byteCount {
-            var a = FieldGrammar.byte(bytes, offset), b = FieldGrammar.byte(other, offset)
+            var a = bytes.byte(at: offset), b = other.byte(at: offset)
             if a &- 0x41 < 26 { a |= 0x20 }
             if b &- 0x41 < 26 { b |= 0x20 }
             guard a == b else { return false }

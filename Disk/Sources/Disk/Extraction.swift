@@ -55,6 +55,20 @@ public struct ExtractionSettings: Sendable {
     /// suspends, so a test can release the earlier job then. It runs under the job states' lock: it may resume tasks
     /// but must not call back into the extraction. `nil` (the default) costs one check on the waiting path only.
     package var onJobWait: (@Sendable (Int) -> Void)?
+
+    /// The settings as ``Extraction/run(into:source:settings:_:)`` will start them, for a format to size its source
+    /// by before building it: `expected` (when given) as ``expectedWork``, ``writers`` at least one and at most one per
+    /// expected entry and per MiB of expected bytes, and ``fileSystemWidth`` at least one and at most the writers.
+    ///
+    /// - Parameter expected: The archive's totals, or `nil` to keep ``expectedWork``.
+    /// - Returns: The settings with ``writers`` and ``fileSystemWidth`` clamped.
+    public func scheduled(for expected: ExpectedWork?) -> ExtractionSettings {
+        var settings = self
+        if let expected { settings.expectedWork = expected }
+        settings.writers = Extraction.usefulWriters(settings)
+        settings.fileSystemWidth = max(1, min(settings.fileSystemWidth, settings.writers))
+        return settings
+    }
 }
 
 /// What an extraction does with entries that are one item on the destination's volume: one path named twice, or two
@@ -319,8 +333,8 @@ public enum Extraction {
         let started = MonotonicClock.now
         let shortfallsBefore = destination.shortfalls
         if settings.writers > 0, destination.options.directoryResolution == .descriptors { DiskDefaults.raiseDescriptorLimit() }
-        var settings = settings
-        settings.writers = usefulWriters(settings)
+        // The writers and file-system lanes worth starting (a format sized its source by the same rule).
+        let settings = settings.scheduled(for: nil)
         let context = ExtractionContext(destination: destination, source: source, options: settings)
         settings.progress?.setStage(.extracting)
         var planner = Planner(context)
@@ -398,8 +412,7 @@ public enum Extraction {
     package static func usefulWriters(_ settings: ExtractionSettings) -> Int {
         let writers = max(1, settings.writers)
         guard let work = settings.expectedWork else { return writers }
-        let (units, overflow) = work.entries.addingReportingOverflow(work.bytes >> 20)
-        return overflow ? writers : min(writers, max(1, units))
+        return min(writers, max(1, work.entries.addingSaturating(work.bytes >> 20)))
     }
 }
 
@@ -762,11 +775,8 @@ final class LargeFile: @unchecked Sendable {
         var waiters: WaiterQueue<Waiter>
     }
 
-    /// A piece waiting for its turn.
-    private struct Waiter: ~Copyable {
-        var piece: Int
-        var continuation: Continuation<Bool, Never>
-    }
+    /// A piece (the key) waiting for its turn.
+    private typealias Waiter = KeyedWaiter<Bool>
 
     private let turn: Mutex<Turn>
 
@@ -804,7 +814,7 @@ final class LargeFile: @unchecked Sendable {
         let proceed = await wait(in: turn) { turn, continuation in
             if turn.failed { return false }
             if turn.next == piece { return true }
-            turn.waiters.append(Waiter(piece: piece, continuation: continuation.take()!))
+            turn.waiters.append(Waiter(key: piece, continuation: continuation.take()!))
             return nil
         }
         return proceed ? turn.withLock { $0.forkOffset } : nil
@@ -816,7 +826,7 @@ final class LargeFile: @unchecked Sendable {
             if let forkOffset { turn.forkOffset = forkOffset }
             turn.next += 1
             let piece = turn.next
-            return turn.waiters.removeFirst { $0.piece == piece }
+            return turn.waiters.removeFirst { $0.key == piece }
         }
         if let next { next.continuation.resume(returning: true) }
     }
@@ -835,12 +845,10 @@ final class LargeFile: @unchecked Sendable {
 
     /// Marks the file failed: pieces waiting for their turn, and later ones, don't write.
     func failTurns() {
-        var waiting = turn.withLock { turn in
+        let waiting = turn.withLock { turn in
             turn.failed = true
             return turn.waiters.removeAll()
         }
-        while let waiter = waiting.popFirst() {
-            waiter.continuation.resume(returning: false)
-        }
+        waiting.resumeAll(returning: false)
     }
 }

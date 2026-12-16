@@ -968,8 +968,8 @@ package struct BrotliStream: ~Copyable {
         var p1: UInt8 = 0
         var p2: UInt8 = 0
         let written = writer.byteCount
-        if written >= 1 { p1 = writer.writtenBytes.load(fromByteOffset: written &- 1, as: UInt8.self) }
-        if written >= 2 { p2 = writer.writtenBytes.load(fromByteOffset: written &- 2, as: UInt8.self) }
+        if written >= 1 { p1 = writer.writtenBytes.byte(at: written &- 1) }
+        if written >= 2 { p2 = writer.writtenBytes.byte(at: written &- 2) }
 
         units: while true {
             let unitStart = bits.bitPosition
@@ -1149,8 +1149,8 @@ package struct BrotliStream: ~Copyable {
                 copyRemaining &-= count
                 metablockRemaining &-= count
                 let output = writer.writtenBytes
-                p1 = output.load(fromByteOffset: output.byteCount &- 1, as: UInt8.self)
-                p2 = output.load(fromByteOffset: output.byteCount &- 2, as: UInt8.self)
+                p1 = output.byte(at: output.byteCount &- 1)
+                p2 = output.byte(at: output.byteCount &- 2)
                 if copyRemaining == 0 { phase = .start }
             }
         }
@@ -1277,8 +1277,8 @@ package struct BrotliStream: ~Copyable {
                     var p2: UInt8 = 0
                     do {
                         let history = output.bytes
-                        if end >= 1 { p1 = history.load(fromByteOffset: end &- 1, as: UInt8.self) }
-                        if end >= 2 { p2 = history.load(fromByteOffset: end &- 2, as: UInt8.self) }
+                        if end >= 1 { p1 = history.byte(at: end &- 1) }
+                        if end >= 2 { p2 = history.byte(at: end &- 2) }
                     }
                     // Up to three literals per refill: 15 bits each of the 56 or more buffered.
                     while index < count {

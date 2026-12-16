@@ -194,7 +194,7 @@ public struct ZstdDecoder: ~Copyable {
             var history = ZstdHistory(prefixStart: frameStart)
             while true {
                 guard count &- position >= 3 else { throw .insufficientData }
-                let blockHeader = ZstdBlockHeader(rawValue: Int(input.load(fromByteOffset: position, as: UInt8.self))
+                let blockHeader = ZstdBlockHeader(rawValue: Int(input.byte(at: position))
                     | Int(UInt16(littleEndian: input.load(fromByteOffset: position &+ 1, as: UInt16.self))) &<< 8)
                 position &+= 3
                 let size = blockHeader.size
@@ -223,7 +223,7 @@ public struct ZstdDecoder: ~Copyable {
                     guard size <= blockSizeMaximum else { throw .invalidValue }
                     guard count &- position >= 1 else { throw .insufficientData }
                     guard size <= capacity &- end else { throw .insufficientCapacity }
-                    let byte = input.load(fromByteOffset: position, as: UInt8.self)
+                    let byte = input.byte(at: position)
                     // Unsafe: a fill of the output, which has room for it (checked above).
                     unsafe (output + end).initializeMemory(as: UInt8.self, repeating: byte, count: size)
                     position &+= 1

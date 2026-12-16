@@ -61,7 +61,7 @@ enum UUEncode {
     /// Whether `offset` starts a line: the input's start, or just after a line feed or carriage return.
     static func isLineStart(_ input: RawSpan, _ offset: Int) -> Bool {
         guard offset > 0 else { return true }
-        let before = input.load(fromByteOffset: offset &- 1, as: UInt8.self)
+        let before = input.byte(at: offset &- 1)
         return before == 0x0A || before == 0x0D
     }
 
@@ -82,20 +82,20 @@ enum UUEncode {
         var mode: UInt16 = 0
         var digits = 0
         while position < line.byteCount {
-            let byte = line.load(fromByteOffset: position, as: UInt8.self)
+            let byte = line.byte(at: position)
             guard byte >= 0x30, byte <= 0x37 else { break }
             mode = mode << 3 | UInt16(byte &- 0x30)
             digits &+= 1
             position &+= 1
         }
         // At least one digit, at most four (setuid, setgid, sticky, then the permissions), then one space and a name.
-        guard digits >= 1, digits <= 4, position < line.byteCount, line.load(fromByteOffset: position, as: UInt8.self) == 0x20,
+        guard digits >= 1, digits <= 4, position < line.byteCount, line.byte(at: position) == 0x20,
               position &+ 1 < line.byteCount else { return nil }
         let name = [UInt8](copying: line.extracting((position &+ 1)...))
         // The body starts after the line break (CRLF as one).
         var bodyStart = lineEnd
-        if bodyStart < input.byteCount, input.load(fromByteOffset: bodyStart, as: UInt8.self) == 0x0D { bodyStart &+= 1 }
-        if bodyStart < input.byteCount, input.load(fromByteOffset: bodyStart, as: UInt8.self) == 0x0A { bodyStart &+= 1 }
+        if bodyStart < input.byteCount, input.byte(at: bodyStart) == 0x0D { bodyStart &+= 1 }
+        if bodyStart < input.byteCount, input.byte(at: bodyStart) == 0x0A { bodyStart &+= 1 }
         return (isBase64, mode, name, bodyStart)
     }
 
@@ -186,7 +186,7 @@ struct UUDecoder: ~Copyable {
             position = lineEnd &+ 1
             line &+= 1
             guard lineEnd > lineStart else { continue } // an empty line (CRLF's second half, or a blank line)
-            let length = Int((text.load(fromByteOffset: lineStart, as: UInt8.self) &- 0x20) & 0x3F)
+            let length = Int((text.byte(at: lineStart) &- 0x20) & 0x3F)
             if length == 0 {
                 finished = true
                 break
@@ -249,7 +249,7 @@ struct UUDecoder: ~Copyable {
         var usable = last ? characters : characters & ~3
         if last {
             // Padding: the decoder takes the characters without it.
-            while usable > 0, staged.bytes.load(fromByteOffset: usable &- 1, as: UInt8.self) == 0x3D {
+            while usable > 0, staged.bytes.byte(at: usable &- 1) == 0x3D {
                 usable &-= 1
             }
         }

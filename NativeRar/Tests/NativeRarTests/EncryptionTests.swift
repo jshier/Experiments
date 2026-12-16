@@ -21,10 +21,9 @@ struct EncryptionTests {
     }
 
     static let cases: [Case] = {
-        guard let text = try? String(contentsOf: Samples.referenceDirectory.appending(path: "unrar-t.tsv"), encoding: .utf8) else { return [] }
+        guard let rows = try? TabSeparated.rows(contentsOf: Samples.referenceDirectory.appending(path: "unrar-t.tsv"), droppingHeader: true) else { return [] }
         var seen = Set<String>()
-        return text.split(separator: "\n").dropFirst().compactMap { line in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        return rows.compactMap { fields in
             guard fields.count >= 5, fields[1] != "-" else { return nil }
             let key = fields[0] + "\t" + fields[1]
             guard seen.insert(key).inserted else { return nil }
@@ -34,10 +33,11 @@ struct EncryptionTests {
 
     /// unrar's per-file test verdicts (`unrar-files.tsv`'s last column), by sample and password.
     static let fileTests: [String: [String]] = {
-        guard let text = try? String(contentsOf: Samples.referenceDirectory.appending(path: "unrar-files.tsv"), encoding: .utf8) else { return [:] }
+        guard let rows = try? TabSeparated.rows(contentsOf: Samples.referenceDirectory.appending(path: "unrar-files.tsv"), droppingHeader: true) else {
+            return [:]
+        }
         var result: [String: [String]] = [:]
-        for line in text.split(separator: "\n").dropFirst() {
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        for fields in rows {
             guard fields.count >= 14, fields[1] != "-", fields[3] == "File" else { continue }
             result[fields[0] + "\t" + Samples.unescape(fields[1]), default: []].append(fields[13])
         }

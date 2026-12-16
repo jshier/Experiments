@@ -21,8 +21,8 @@ import Testing
     static func dosTime(_ hour: Int, _ minute: Int, _ second: Int) -> UInt16 { UInt16(truncatingIfNeeded: hour << 11 | minute << 5 | second / 2) }
 
     /// The conversion before 2026-12-06 (`ZipArchive.date(_:_:)`), its `Calendar.current` a Gregorian calendar in a given
-    /// time zone.
-    static func reference(_ date: UInt16, _ time: UInt16, _ calendar: Calendar) -> Double {
+    /// time zone; `nil` where it gave no date (none expected: `Calendar` normalizes fields out of range).
+    static func reference(_ date: UInt16, _ time: UInt16, _ calendar: Calendar) -> Int64? {
         var components = DateComponents()
         components.year = 1980 + Int(date >> 9)
         components.month = Int(date >> 5 & 0xF)
@@ -30,7 +30,8 @@ import Testing
         components.hour = Int(time >> 11)
         components.minute = Int(time >> 5 & 0x3F)
         components.second = Int(time & 0x1F) * 2
-        return calendar.date(from: components)?.timeIntervalSince1970 ?? .nan
+        // Whole seconds: exact in a `Double`.
+        return calendar.date(from: components).map { Int64($0.timeIntervalSince1970) }
     }
 
     static func calendar(_ zone: TimeZone) -> Calendar {
@@ -81,8 +82,10 @@ import Testing
         for (date, time) in times {
             let expected = reference(date, time, calendar)
             let actual = converter.time(dosDate: date, dosTime: time)
-            if !(expected == actual || expected.isNaN && actual.isNaN) {
-                failures.append("\(zone.identifier) date \(String(date, radix: 16)) time \(String(time, radix: 16)): \(actual), expected \(expected)")
+            if expected != actual {
+                failures.append(
+                    "\(zone.identifier) date \(String(date, radix: 16)) time \(String(time, radix: 16)): \(actual), expected \(String(describing: expected))"
+                )
             }
         }
         return failures
@@ -118,8 +121,9 @@ import Testing
         let archive = try ZipArchive(url: HostileSizeTests.archive(entries, in: temporary.url))
         let calendar = Self.calendar(.current)
         let expected = fields.map { Self.reference($0.0, $0.1, calendar) }
-        let actual = archive.entries.map { $0.modificationDate?.timeIntervalSince1970 ?? .nan }
-        #expect(zip(expected, actual).allSatisfy { $0 == $1 || $0.isNaN && $1.isNaN })
+        let actual = archive.entries.map { Optional($0.modificationTime.seconds) }
+        #expect(expected == actual)
+        #expect(archive.entries.allSatisfy { $0.modificationTime.nanoseconds == 0 })
     }
 
     /// Names are kept as their bytes in the mapping: each entry's is its own, after extra fields of other lengths, with
@@ -216,7 +220,7 @@ import Testing
             // The timestamp field's 4-byte header and 5-byte payload are there; the Unix field's whole 15.
             let hasTime = cut >= 9
             let hasIDs = cut == list.count
-            #expect((read.modificationDate?.timeIntervalSince1970 == 1_700_000_000) == hasTime, "cut \(cut)")
+            #expect((read.modificationTime == Timestamp(seconds: 1_700_000_000)) == hasTime, "cut \(cut)")
             #expect(read.ownerID == (hasIDs ? 1000 : nil) && read.groupID == (hasIDs ? 20 : nil), "cut \(cut)")
         }
     }
@@ -243,11 +247,11 @@ import Testing
                 try #expect(throws: ZipError.truncated(HostileSizeTests.entryName(0, in: url)), "cut \(cut)") { _ = try ZipArchive(url: url) }
                 continue
             }
-            let seconds = try #require(try ZipArchive(url: url).entries.first?.modificationDate?.timeIntervalSince1970)
+            let time = try #require(try ZipArchive(url: url).entries.first?.modificationTime)
             if cut == payload.count {
-                #expect(abs(seconds - 1_700_000_000.123_456_8) < 3e-7, "\(seconds)")
+                #expect(time == Timestamp(seconds: 1_700_000_000, nanoseconds: 123_456_800), "\(time)")
             } else {
-                #expect(seconds < 1_000_000_000, "cut \(cut): \(seconds)") // The DOS time: 1980.
+                #expect(time.seconds < 1_000_000_000, "cut \(cut): \(time)") // The DOS time: 1980.
             }
         }
     }

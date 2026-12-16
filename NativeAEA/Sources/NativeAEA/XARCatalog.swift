@@ -26,9 +26,9 @@ struct XARDigest {
                 guard style.byteCount == name.utf8CodeUnitCount else { return false }
                 let bytes = name.bytes
                 for index in 0..<style.byteCount {
-                    let byte = style.load(fromByteOffset: index, as: UInt8.self)
+                    let byte = style.byte(at: index)
                     // ASCII letters to lowercase.
-                    guard (byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte) == bytes.load(fromByteOffset: index, as: UInt8.self) else { return false }
+                    guard (byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte) == bytes.byte(at: index) else { return false }
                 }
                 return true
             }
@@ -648,8 +648,8 @@ extension XARCatalog {
     private static func isValidName(_ name: RawSpan) -> Bool {
         let count = name.byteCount
         guard count > 0 else { return false }
-        let first = name.load(fromByteOffset: 0, as: UInt8.self)
-        if first == 0x2E, count == 1 || count == 2 && name.load(fromByteOffset: 1, as: UInt8.self) == 0x2E { return false }
+        let first = name.byte(at: 0)
+        if first == 0x2E, count == 1 || count == 2 && name.byte(at: 1) == 0x2E { return false }
         return name.firstByteOffset(where: { $0.matching(0x2F) | $0.matching(0) }) == nil
     }
 
@@ -741,10 +741,10 @@ extension XARCatalog {
     static func trimmed(_ bytes: RawSpan) -> RawSpan {
         var start = 0, end = bytes.byteCount
         func isSpace(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09 }
-        while start < end, isSpace(bytes.load(fromByteOffset: start, as: UInt8.self)) {
+        while start < end, isSpace(bytes.byte(at: start)) {
             start += 1
         }
-        while end > start, isSpace(bytes.load(fromByteOffset: end - 1, as: UInt8.self)) {
+        while end > start, isSpace(bytes.byte(at: end - 1)) {
             end -= 1
         }
         return bytes.extracting(start..<end)

@@ -69,9 +69,9 @@ struct RarReading: ArchiveReading {
             case .symbolicLink: .symbolicLink
             case .hardLink: .hardLink
             }
-            let time = entry.modificationTime.map { ArchiveEntry.date(seconds: $0.seconds, nanoseconds: $0.nanoseconds) }
             body(ArchiveEntry(
-                path: entry.path, kind: kind, size: Int(clamping: entry.size ?? 0), linkTarget: entry.linkTarget, modificationTime: time
+                path: entry.path, kind: kind, size: Int(clamping: entry.size ?? 0), linkTarget: entry.linkTarget,
+                modificationTime: entry.modificationTime
             ))
         }
     }

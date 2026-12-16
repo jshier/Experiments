@@ -225,10 +225,8 @@ final class FolderDecoder {
         case let .decoder(stream):
             switch method {
             case Coder.Method.lzma:
-                // The properties byte (lc, lp, pb), then the dictionary's size (32 bits, little-endian).
                 let lzma = try rethrowing(as: { _ in SevenZipError.unsupportedFeature("LZMA properties") }) { () throws(BytesError) in
-                    var reader = AlignedBytesReader(properties.span.bytes)
-                    return try LZMAProperties(byte: reader.read(UInt8.self), dictionarySize: Int(reader.read(Byte4.self, .littleEndian)))
+                    try LZMAProperties(sevenZipProperties: properties.span.bytes)
                 }
                 try stream.reset(format: .lzma(lzma, uncompressedSize: size), size: size)
             case Coder.Method.lzma2:

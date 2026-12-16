@@ -36,11 +36,11 @@ public struct HTTPEntityTag: ~Escapable {
         let count = bytes.byteCount
         var position = start
         var isWeak = false
-        if position &+ 1 < count, FieldGrammar.byte(bytes, position) == 0x57, FieldGrammar.byte(bytes, position &+ 1) == 0x2F {
+        if position &+ 1 < count, bytes.byte(at: position) == 0x57, bytes.byte(at: position &+ 1) == 0x2F {
             isWeak = true
             position &+= 2
         }
-        guard position < count, FieldGrammar.byte(bytes, position) == 0x22 else { return nil }
+        guard position < count, bytes.byte(at: position) == 0x22 else { return nil }
         position &+= 1
         let opaqueStart = position
         // etagc is 0x21, 0x23–0x7E, and obs-text: the first byte that isn't, found 16 at a time, must be the closing quote.
@@ -50,7 +50,7 @@ public struct HTTPEntityTag: ~Escapable {
                 .| (vector .== SIMD16(repeating: 0x22)))
         }, from: position) else { return nil }
         position = found
-        guard FieldGrammar.byte(bytes, position) == 0x22 else { return nil }
+        guard bytes.byte(at: position) == 0x22 else { return nil }
         return (isWeak, opaqueStart, position &+ 1)
     }
 
@@ -101,7 +101,7 @@ public struct HTTPEntityTagList: ~Escapable {
     public init(_ value: RawSpan) {
         let value = FieldGrammar.trimmed(value)
         bytes = value
-        isAny = value.byteCount == 1 && FieldGrammar.byte(value, 0) == 0x2A
+        isAny = value.byteCount == 1 && value.byte(at: 0) == 0x2A
     }
 
     /// The next entity tag, or `nil` at the end (or for `*`).
@@ -112,14 +112,14 @@ public struct HTTPEntityTagList: ~Escapable {
     public mutating func next() throws(HTTPFieldValueError) -> HTTPEntityTag? {
         guard !isAny else { return nil }
         let count = bytes.byteCount
-        while position < count, case let byte = FieldGrammar.byte(bytes, position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
             position &+= 1
         }
         guard position < count else { return nil }
         guard let (isWeak, start, end) = HTTPEntityTag.scan(bytes, from: position) else { throw .invalidEntityTag }
         // Then whitespace, and a comma or the end.
         var after = FieldGrammar.whitespaceEnd(bytes, from: end)
-        guard after == count || FieldGrammar.byte(bytes, after) == 0x2C else { throw .invalidEntityTag }
+        guard after == count || bytes.byte(at: after) == 0x2C else { throw .invalidEntityTag }
         if after < count { after &+= 1 }
         position = after
         return HTTPEntityTag(opaque: bytes.extracting(start..<end &- 1), isWeak: isWeak)
@@ -160,7 +160,7 @@ public enum HTTPIfRange: ~Escapable {
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
         let value = FieldGrammar.trimmed(value)
-        if value.byteCount > 0, FieldGrammar.byte(value, 0) == 0x22 || FieldGrammar.byte(value, 0) == 0x57 && value.byteCount > 1 && FieldGrammar.byte(value, 1) == 0x2F {
+        if value.byteCount > 0, value.byte(at: 0) == 0x22 || value.byte(at: 0) == 0x57 && value.byteCount > 1 && value.byte(at: 1) == 0x2F {
             self = try .entityTag(HTTPEntityTag(parsing: value))
         } else {
             self = try .date(HTTPDate(parsing: value))

@@ -79,7 +79,7 @@ struct ZipReading: ArchiveReading {
             case .symlink: .symbolicLink
             }
             body(ArchiveEntry(
-                path: entry.path, kind: kind, size: Int(clamping: entry.uncompressedSize), linkTarget: nil, modificationTime: entry.modificationDate
+                path: entry.path, kind: kind, size: Int(clamping: entry.uncompressedSize), linkTarget: nil, modificationTime: entry.modificationTime
             ))
         }
     }

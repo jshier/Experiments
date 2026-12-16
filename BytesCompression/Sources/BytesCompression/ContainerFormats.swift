@@ -128,13 +128,13 @@ public extension DecompressionFormat {
     init?(detecting bytes: RawSpan) {
         let count = bytes.byteCount
         guard count >= 2 else { return nil }
-        let first = bytes.load(fromByteOffset: 0, as: UInt8.self)
-        let second = bytes.load(fromByteOffset: 1, as: UInt8.self)
+        let first = bytes.byte(at: 0)
+        let second = bytes.byte(at: 1)
         if Self.starts(bytes, with: GzipFixedHeader.magic) {
             self = .deflate(.gzip)
             return
         }
-        if count >= 3, first == 0x1F, second == 0x9D, (9...16).contains(bytes.load(fromByteOffset: 2, as: UInt8.self) & 0x1F) {
+        if count >= 3, first == 0x1F, second == 0x9D, (9...16).contains(bytes.byte(at: 2) & 0x1F) {
             self = .lzw
             return
         }
@@ -232,7 +232,7 @@ public extension DeflateFormat {
     /// - Returns: `nil` for fewer than two bytes: decide when more arrive.
     init?(zlibOrRaw firstBytes: RawSpan) {
         guard firstBytes.byteCount >= 2 else { return nil }
-        let cmf = UInt16(firstBytes.load(fromByteOffset: 0, as: UInt8.self)), flg = UInt16(firstBytes.load(fromByteOffset: 1, as: UInt8.self))
+        let cmf = UInt16(firstBytes.byte(at: 0)), flg = UInt16(firstBytes.byte(at: 1))
         self = ZlibHeader.isDeflate(cmf &<< 8 | flg) ? .zlib : .raw
     }
 }
@@ -252,7 +252,46 @@ public extension LZMAProperties {
         let propertiesSize = UInt16(littleEndian: header.load(fromByteOffset: 2, as: UInt16.self))
         let dictionarySize = UInt32(littleEndian: header.load(fromByteOffset: 5, as: UInt32.self))
         guard propertiesSize == 5 else { throw .invalidValue }
-        try self.init(byte: header.load(fromByteOffset: 4, as: UInt8.self), dictionarySize: Int(dictionarySize))
+        try self.init(byte: header.byte(at: 4), dictionarySize: Int(dictionarySize))
+    }
+
+    /// The size of an `.lzma` file's header (LZMA_Alone, lzma-utils' and the LZMA SDK's format), before the raw LZMA
+    /// stream: 13 bytes.
+    static var aloneHeaderSize: Int { 13 }
+
+    /// Reads an `.lzma` file's header (LZMA_Alone): the lc/lp/pb byte, the dictionary size (4 bytes, little-endian),
+    /// and the decoded size (8 bytes, little-endian; all ones when unknown, the stream then ending with its marker).
+    ///
+    /// ```swift
+    /// let (properties, size) = try LZMAProperties.alone(file)
+    /// try decompressor.reset(for: .lzma(properties, uncompressedSize: size.flatMap { Int(exactly: $0) }))
+    /// ```
+    ///
+    /// - Parameter header: At least ``aloneHeaderSize`` bytes: the file's first.
+    /// - Returns: The properties, and the decoded size (`nil` when unknown).
+    /// - Throws: ``BytesError/insufficientData`` for fewer bytes; ``BytesError/invalidValue`` for an invalid
+    ///   properties byte.
+    static func alone(_ header: RawSpan) throws(BytesError) -> (properties: LZMAProperties, decodedSize: UInt64?) {
+        guard header.byteCount >= aloneHeaderSize else { throw .insufficientData }
+        let properties = try LZMAProperties(sevenZipProperties: header)
+        let decodedSize = try header.read(Byte8.self, .littleEndian, at: 5)
+        return (properties, decodedSize == .max ? nil : decodedSize)
+    }
+
+    /// Reads LZMA's 5 property bytes as 7z's LZMA coder and `.lzma` files store them: the lc/lp/pb byte, then the
+    /// dictionary size (4 bytes, little-endian).
+    ///
+    /// ```swift
+    /// let properties = try LZMAProperties(sevenZipProperties: coder.properties)
+    /// ```
+    ///
+    /// - Parameter properties: At least 5 bytes: the properties' first (any after them are ignored).
+    /// - Throws: ``BytesError/insufficientData`` for fewer bytes; ``BytesError/invalidValue`` for an invalid
+    ///   properties byte.
+    init(sevenZipProperties properties: RawSpan) throws(BytesError) {
+        guard properties.byteCount >= 5 else { throw .insufficientData }
+        let dictionarySize = try properties.read(Byte4.self, .littleEndian, at: 1)
+        try self.init(byte: properties.byte(at: 0), dictionarySize: Int(dictionarySize))
     }
 }
 

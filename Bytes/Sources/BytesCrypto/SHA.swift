@@ -53,7 +53,7 @@ public func constantTimeEquals(_ a: RawSpan, _ b: RawSpan) -> Bool {
     guard a.byteCount == b.byteCount else { return false }
     var difference: UInt8 = 0
     for offset in 0..<a.byteCount {
-        difference |= a.load(fromByteOffset: offset, as: UInt8.self) ^ b.load(fromByteOffset: offset, as: UInt8.self)
+        difference |= a.byte(at: offset) ^ b.byte(at: offset)
     }
     return difference == 0
 }
@@ -1125,14 +1125,4 @@ public struct SHA384: HashFunction {
         hash.update(bytes)
         return hash.finalize()
     }
-}
-
-extension FixedWidthInteger {
-    /// The value rotated left by `count` bits.
-    @export(implementation) @inline(__always)
-    func rotatedLeft(by count: Int) -> Self { self &<< count | self &>> (Self.bitWidth &- count) }
-
-    /// The value rotated right by `count` bits.
-    @export(implementation) @inline(__always)
-    func rotatedRight(by count: Int) -> Self { self &>> count | self &<< (Self.bitWidth &- count) }
 }

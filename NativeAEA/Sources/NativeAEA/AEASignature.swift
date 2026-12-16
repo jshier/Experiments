@@ -142,7 +142,7 @@ public enum AEASignature {
         }
         var trusted = false
         if case .untrustedCertificateChain = source {} else {
-            try CertificateChain.verify(chain, anchors: anchors, at: Date())
+            try CertificateChain.verify(chain, anchors: anchors, at: .now)
             trusted = true
         }
         let certificate = try CertificateChain.parse(leafDER.span.bytes, "the leaf certificate")
@@ -210,12 +210,13 @@ public enum CertificateChain {
         }
     }
 
-    public static func verify(_ chain: [[UInt8]], anchors: [[UInt8]]?, at date: Date, policy: Policy = .archive) throws(AEAError) {
-        let now = Int64(date.timeIntervalSince1970)
+    public static func verify(_ chain: [[UInt8]], anchors: [[UInt8]]?, at time: Timestamp, policy: Policy = .archive) throws(AEAError) {
+        let now = time.seconds
         for (index, der) in chain.enumerated() {
             let certificate = try parse(der.span.bytes, "certificate \(index)")
             guard certificate.notBefore.secondsSince1970 <= now, now <= certificate.notAfter.secondsSince1970 else {
-                throw .untrustedSigningKey("certificate \(index) (\(certificate.subject.commonName ?? "?")) isn't valid at \(date)")
+                let when = (try? UTCDateTime(time)).map { "\($0)" } ?? "\(now) seconds since 1970"
+                throw .untrustedSigningKey("certificate \(index) (\(certificate.subject.commonName ?? "?")) isn't valid at \(when)")
             }
             guard certificate.publicKeyAlgorithm == policy.keyAlgorithm else {
                 throw .untrustedSigningKey("certificate \(index)'s key isn't \(policy.keyAlgorithm == .ecPublicKey ? "an EC" : "an RSA") key")

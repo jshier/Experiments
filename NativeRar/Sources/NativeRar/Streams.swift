@@ -49,11 +49,6 @@ final class StreamTable: Sendable {
     private let probe: ExtractionProbe?
     private let state: Mutex<State>
 
-    struct Waiter: ~Copyable {
-        let chunk: Int
-        let continuation: Continuation<Void, Never>
-    }
-
     struct Live {
         var chunk: Int
         var buffer: Int32
@@ -83,7 +78,7 @@ final class StreamTable: Sendable {
         var produced: [Int: Int] = [:]
         /// Files the decoder took past their size: what it produced past it, for their checksums.
         var overruns: [Int: Overrun] = [:]
-        var waiters = WaiterQueue<Waiter>(capacity: 8)
+        var waiters = WaiterQueue<KeyedWaiter<Void>>(capacity: 8)
     }
 
     enum Chunk {
@@ -144,7 +139,7 @@ final class StreamTable: Sendable {
         let fixed = files.capacity * words + fileStarts.capacity * words
         return fixed + state.withLock { state in
             state.nextRelease.capacity * words + state.live.capacity * MemoryLayout<Live>.stride
-                + state.produced.capacity * 2 * words + 8 * MemoryLayout<Waiter?>.stride
+                + state.produced.capacity * 2 * words + 8 * MemoryLayout<KeyedWaiter<Void>?>.stride
         }
     }
 
@@ -160,7 +155,7 @@ final class StreamTable: Sendable {
     func publish(_ index: Int, buffer: Int32) {
         let start = chunkStart(index), end = chunkStart(index + 1)
         var unused = false
-        var woken: WaiterQueue<Waiter> = state.withLock { state in
+        let woken: WaiterQueue<KeyedWaiter<Void>> = state.withLock { state in
             // The files that overlap the chunk and still need it.
             var users = 0
             var file = Self.file(containing: start, in: fileStarts)
@@ -176,38 +171,32 @@ final class StreamTable: Sendable {
             } else {
                 state.live.append(Live(chunk: index, buffer: buffer, users: users))
             }
-            return state.waiters.removeAll { $0.chunk <= index }
+            return state.waiters.removeAll { $0.key <= index }
         }
         if unused { pool.release(buffer, segment: segment) }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume()
-        }
+        woken.resumeAll()
     }
 
     /// Chunks before `index` that weren't published won't be: no file reads them (they're wholly in a short file's
     /// missing part).
     func skip(to index: Int) {
-        var woken: WaiterQueue<Waiter> = state.withLock { state in
+        let woken: WaiterQueue<KeyedWaiter<Void>> = state.withLock { state in
             state.frontier = max(state.frontier, index)
-            return state.waiters.removeAll { $0.chunk < index }
+            return state.waiters.removeAll { $0.key < index }
         }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume()
-        }
+        woken.resumeAll()
     }
 
     /// Chunks from `index` on won't come: `error` for the writers that need them.
     func fail(from index: Int, _ error: RarError) {
-        var woken: WaiterQueue<Waiter> = state.withLock { state in
+        let woken: WaiterQueue<KeyedWaiter<Void>> = state.withLock { state in
             if index < state.failedFrom {
                 state.failedFrom = index
                 state.failure = error
             }
-            return state.waiters.removeAll { $0.chunk >= index }
+            return state.waiters.removeAll { $0.key >= index }
         }
-        while let waiter = woken.popFirst() {
-            waiter.continuation.resume()
-        }
+        woken.resumeAll()
     }
 
     /// The stream broke at file `file`: it and every later file fail with `error`.
@@ -269,17 +258,15 @@ final class StreamTable: Sendable {
 
     /// Waits for chunk `index`.
     func wait(for index: Int) async -> Chunk {
-        while true {
+        await BytesAsync.wait(in: state) { state, isRecheck in
             var steps = 0
-            let ready: Chunk? = state.withLock { state in Self.ready(&state, index, steps: &steps) }
-            probe?.looked(steps)
-            if let ready { return ready }
-            await BytesAsync.wait(in: state) { state, continuation -> Void? in
-                var steps = 0
-                if Self.ready(&state, index, steps: &steps) != nil { return () }
-                state.waiters.append(Waiter(chunk: index, continuation: continuation.take()!))
-                return nil
-            }
+            let ready = Self.ready(&state, index, steps: &steps)
+            // The probe counts each attempt's first lookup, not the recheck before parking (its own lock, taken inside
+            // the table's: it never takes a table's).
+            if !isRecheck { probe?.looked(steps) }
+            return ready
+        } park: { state, continuation in
+            state.waiters.append(KeyedWaiter(key: index, continuation: continuation))
         }
     }
 

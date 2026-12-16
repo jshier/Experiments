@@ -17,7 +17,7 @@ public enum HTTPList {
             var end = start
             var quoted = false
             while end < count {
-                let byte = value.load(fromByteOffset: end, as: UInt8.self)
+                let byte = value.byte(at: end)
                 if quoted {
                     if byte == 0x5C { end &+= 1 } else if byte == 0x22 { quoted = false }
                 } else if byte == 0x22 {
@@ -29,10 +29,10 @@ public enum HTTPList {
             }
             end = Swift.min(end, count)
             var first = start, last = end
-            while first < last, case let byte = value.load(fromByteOffset: first, as: UInt8.self), byte == 0x20 || byte == 0x09 {
+            while first < last, case let byte = value.byte(at: first), byte == 0x20 || byte == 0x09 {
                 first &+= 1
             }
-            while last > first, case let byte = value.load(fromByteOffset: last &- 1, as: UInt8.self), byte == 0x20 || byte == 0x09 {
+            while last > first, case let byte = value.byte(at: last &- 1), byte == 0x20 || byte == 0x09 {
                 last &-= 1
             }
             if last > first { body(value.extracting(first..<last)) }
@@ -48,13 +48,13 @@ public enum HTTPToken {
     @inlinable
     public static func equalsIgnoringCase(_ bytes: RawSpan, _ token: StaticString) -> Bool {
         let expected = token.bytes
-        assert((0..<expected.byteCount).allSatisfy { expected.load(fromByteOffset: $0, as: UInt8.self) &- 0x41 >= 26 },
+        assert((0..<expected.byteCount).allSatisfy { expected.byte(at: $0) &- 0x41 >= 26 },
                "a lowercase literal")
         guard bytes.byteCount == expected.byteCount else { return false }
         for offset in 0..<bytes.byteCount {
-            let byte = bytes.load(fromByteOffset: offset, as: UInt8.self)
+            let byte = bytes.byte(at: offset)
             let folded = byte &- 0x41 < 26 ? byte | 0x20 : byte
-            guard folded == expected.load(fromByteOffset: offset, as: UInt8.self) else { return false }
+            guard folded == expected.byte(at: offset) else { return false }
         }
         return true
     }
@@ -64,10 +64,10 @@ public enum HTTPToken {
     @_lifetime(copy bytes)
     public static func prefix(_ bytes: RawSpan, upTo delimiter: UInt8) -> RawSpan {
         var end = 0
-        while end < bytes.byteCount, bytes.load(fromByteOffset: end, as: UInt8.self) != delimiter {
+        while end < bytes.byteCount, bytes.byte(at: end) != delimiter {
             end &+= 1
         }
-        while end > 0, case let byte = bytes.load(fromByteOffset: end &- 1, as: UInt8.self), byte == 0x20 || byte == 0x09 {
+        while end > 0, case let byte = bytes.byte(at: end &- 1), byte == 0x20 || byte == 0x09 {
             end &-= 1
         }
         return bytes.extracting(0..<end)

@@ -254,13 +254,11 @@ struct _ByteBudgetState: ~Copyable {
     }
 
     static func close(_ state: borrowing Mutex<Self>) {
-        var waiters = state.withLock { state in
+        let waiters = state.withLock { state in
             state.closed = true
             state.queued.removeAll()
             return state.waiters.removeAll()
         }
-        while let waiter = waiters.popFirst() {
-            waiter.continuation.resume(returning: false)
-        }
+        waiters.drain { $0.continuation.resume(returning: false) }
     }
 }

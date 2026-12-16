@@ -1,3 +1,4 @@
+import Bytes
 import BytesAsync
 import BytesTesting
 import BytesTestSupport

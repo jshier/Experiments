@@ -1,3 +1,4 @@
+import BytesTestSupport
 import Disk
 import Foundation
 import NativeRar
@@ -39,9 +40,10 @@ struct RAR4SampleTests {
 
     static let rows: [String: [Row]] = {
         var result: [String: [Row]] = [:]
-        guard let text = try? String(contentsOf: Samples.referenceDirectory.appending(path: "unrar-files.tsv"), encoding: .utf8) else { return [:] }
-        for line in text.split(separator: "\n").dropFirst() {
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        guard let lines = try? TabSeparated.rows(contentsOf: Samples.referenceDirectory.appending(path: "unrar-files.tsv"), droppingHeader: true) else {
+            return [:]
+        }
+        for fields in lines {
             guard fields.count >= 14, fields[1] == "-", fields[3] != "Service" else { continue }
             result[fields[0], default: []].append(Row(
                 name: Samples.unescape(fields[2]), type: fields[3], size: fields[4], attributes: fields[7], mtime: fields[6],

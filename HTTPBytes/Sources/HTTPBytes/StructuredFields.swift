@@ -237,12 +237,12 @@ public struct HTTPStructuredString: ~Escapable {
         var position = 0, otherPosition = 0
         let count = bytes.byteCount, otherCount = other.byteCount
         while position < count {
-            var byte = bytes.load(fromByteOffset: position, as: UInt8.self)
+            var byte = bytes.byte(at: position)
             if byte == 0x5C {
                 position &+= 1
-                byte = bytes.load(fromByteOffset: position, as: UInt8.self)
+                byte = bytes.byte(at: position)
             }
-            guard otherPosition < otherCount, other.load(fromByteOffset: otherPosition, as: UInt8.self) == byte else { return false }
+            guard otherPosition < otherCount, other.byte(at: otherPosition) == byte else { return false }
             position &+= 1
             otherPosition &+= 1
         }
@@ -301,11 +301,11 @@ public struct HTTPStructuredByteSequence: ~Escapable {
         // The last 2 or 3 characters: 1 or 2 bytes, whatever their unused bits.
         let rest = count &- whole
         guard rest >= 2 else { return }
-        let value0 = StructuredFieldScan.base64Value(bytes.load(fromByteOffset: whole, as: UInt8.self))
-        let value1 = StructuredFieldScan.base64Value(bytes.load(fromByteOffset: whole &+ 1, as: UInt8.self))
+        let value0 = StructuredFieldScan.base64Value(bytes.byte(at: whole))
+        let value1 = StructuredFieldScan.base64Value(bytes.byte(at: whole &+ 1))
         try writer.write(value0 &<< 2 | value1 &>> 4)
         if rest == 3 {
-            let value2 = StructuredFieldScan.base64Value(bytes.load(fromByteOffset: whole &+ 2, as: UInt8.self))
+            let value2 = StructuredFieldScan.base64Value(bytes.byte(at: whole &+ 2))
             try writer.write(value1 &<< 4 | value2 &>> 2)
         }
     }
@@ -381,8 +381,8 @@ public struct HTTPStructuredDisplayString: ~Escapable {
             }
             try writer.write(rest.extracting(0..<found))
             // Two lowercase hexadecimal digits follow every `%` (checked when parsed).
-            let high = StructuredFieldScan.hexValue(rest.load(fromByteOffset: found &+ 1, as: UInt8.self))
-            let low = StructuredFieldScan.hexValue(rest.load(fromByteOffset: found &+ 2, as: UInt8.self))
+            let high = StructuredFieldScan.hexValue(rest.byte(at: found &+ 1))
+            let low = StructuredFieldScan.hexValue(rest.byte(at: found &+ 2))
             try writer.write(high &<< 4 | low)
             position &+= found &+ 3
         }

@@ -82,7 +82,7 @@ enum MacBinary {
             guard fields.minimumVersion <= 130 else { return nil }
             return fields.signature == 0x6D42_494E ? 3 : 2 // "mBIN"
         }
-        for offset in 99...125 where head.load(fromByteOffset: offset, as: UInt8.self) != 0 {
+        for offset in 99...125 where head.byte(at: offset) != 0 {
             return nil
         }
         guard fields.dataLength > 0 || fields.resourceLength > 0 else { return nil }

@@ -166,9 +166,7 @@ extension MacEncodedFile {
         case .uuencode: PiecePool(count: 8, stagingByteCount: UUDecoder.stagingByteCount)
         }
         let source = MacContents(mapping: mapped, pool: pool)
-        var settings = options.disk
-        settings.writers = max(1, min(settings.writers, 4))
-        let progress = settings.progress
+        let progress = options.disk.progress
         // The headers' data fork sizes (saturating: they're the file's claims), a size not yet known counted as none.
         var known = ExpectedWork()
         for file in files {
@@ -179,7 +177,11 @@ extension MacEncodedFile {
         // Disk starts no more writers than the entries and the megabytes use (uuencode's estimated, its sizes unknown).
         var expected = known
         if case .uuencode = layout { expected.addEntry(fileBytes: UInt64(max(0, estimate))) }
-        settings.expectedWork = expected
+        // At most 4 writers (a file's forks and pieces), then Disk's scheduling: no more than the work fills, and no
+        // more file system lanes than writers.
+        var capped = options.disk
+        capped.writers = min(capped.writers, 4)
+        let settings = capped.scheduled(for: expected)
         progress?.setExpected(entries: known.entries, bytes: estimate)
         var summary = MacEncodingSummary()
         summary.names = names

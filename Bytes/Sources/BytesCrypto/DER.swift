@@ -35,7 +35,7 @@ extension GenericBytesReader where Mode == ByteAligned {
     mutating func readASN1UnsignedInteger() throws(BytesError) -> RawSpan {
         let contents = try readASN1Contents(.integer)
         try X509Layout.checkInteger(contents)
-        let first = contents.byteOffsetLoad(0) // `checkInteger` requires a byte.
+        let first = contents.byte(at: 0) // `checkInteger` requires a byte.
         guard first & 0x80 == 0 else { throw .invalidValue }
         return first == 0 ? contents.extracting(droppingFirst: 1) : contents
     }
@@ -135,7 +135,7 @@ extension GenericBytesWriter where Mode == ByteAligned {
     /// bit, as DER's shortest form requires).
     mutating func writeASN1UnsignedInteger(_ magnitude: RawSpan) throws(BytesError) {
         let significant = DERWriter.significantBytes(magnitude)
-        let pad = significant.byteCount == 0 || significant.byteOffsetLoad(0) & 0x80 != 0
+        let pad = significant.byteCount == 0 || significant.byte(at: 0) & 0x80 != 0
         try writeASN1Header(.integer, length: significant.byteCount &+ (pad ? 1 : 0))
         if pad { try write(0 as UInt8) }
         try write(significant)
@@ -154,7 +154,7 @@ extension DERWriter {
     @_lifetime(copy magnitude)
     static func significantBytes(_ magnitude: RawSpan) -> RawSpan {
         var start = 0
-        while start < magnitude.byteCount, magnitude.byteOffsetLoad(start) == 0 {
+        while start < magnitude.byteCount, magnitude.byte(at: start) == 0 {
             start &+= 1
         }
         return magnitude.extracting(droppingFirst: start)
@@ -163,7 +163,7 @@ extension DERWriter {
     /// The size of the `INTEGER` ``Bytes/GenericBytesWriter/writeASN1UnsignedInteger(_:)`` writes for `magnitude`.
     static func unsignedIntegerByteCount(_ magnitude: RawSpan) -> Int {
         let significant = significantBytes(magnitude)
-        let pad = significant.byteCount == 0 || significant.byteOffsetLoad(0) & 0x80 != 0
+        let pad = significant.byteCount == 0 || significant.byte(at: 0) & 0x80 != 0
         return elementByteCount(contents: significant.byteCount &+ (pad ? 1 : 0))
     }
 }

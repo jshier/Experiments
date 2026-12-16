@@ -302,13 +302,6 @@ public extension StuffItArchive {
     }
 }
 
-public extension StuffItError {
-    /// Whether this is a cancellation, whoever noticed it.
-    var isCancellation: Bool {
-        self == .cancelled || self == .disk(.cancelled)
-    }
-}
-
 /// A StuffIt archive's container.
 public enum StuffItFormat: Sendable, Hashable, CustomStringConvertible {
     /// StuffIt 1.5–4.5 (`SIT!`, the Installer's `ST??`).

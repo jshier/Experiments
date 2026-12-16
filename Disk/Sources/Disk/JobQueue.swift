@@ -290,7 +290,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     /// No more jobs: waiting consumers finish once the queue is empty, and waiting producers give up.
     func close() {
         // Consumers and producers alike are resumed with nothing: one queue of both, out of the lock.
-        var waiting = state.withLock { state -> WaiterQueue<Continuation<Void, Never>> in
+        let waiting = state.withLock { state -> WaiterQueue<Continuation<Void, Never>> in
             guard !state.closed else { return state.consumers.removeAll() } // Empty: closing resumed them.
             state.closed = true
             var all = state.consumers.removeAll()
@@ -300,8 +300,6 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
             }
             return all
         }
-        while let waiter = waiting.popFirst() {
-            waiter.resume()
-        }
+        waiting.resumeAll()
     }
 }

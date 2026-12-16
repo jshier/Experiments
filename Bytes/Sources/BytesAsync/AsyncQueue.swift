@@ -197,17 +197,13 @@ public final class AsyncQueue<Element: Sendable>: Sendable {
     /// producers waiting for room get `false` (as do later pushes).
     @inlinable
     public func close() {
-        var waiting = state.withLock { state -> Waiting in
+        let waiting = state.withLock { state -> Waiting in
             guard !state.closed else { return Waiting(consumers: WaiterQueue(), producers: WaiterQueue()) }
             state.closed = true
             return Waiting(consumers: state.consumers.removeAll(), producers: state.producers.removeAll())
         }
-        while let consumer = waiting.consumers.popFirst() {
-            consumer.resume(returning: nil)
-        }
-        while let producer = waiting.producers.popFirst() {
-            producer.continuation.resume(returning: false)
-        }
+        waiting.consumers.resumeAll(returning: nil)
+        waiting.producers.drain { $0.continuation.resume(returning: false) }
     }
 
     /// The waiters ``close()`` takes out of the lock.

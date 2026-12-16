@@ -486,7 +486,7 @@ struct HeaderCrypt {
         var size = 0
         var sizeBytes = 0
         for index in 0..<3 {
-            let byte = Int(shadow.bytes(start..<(start + 16)).load(fromByteOffset: 4 + index, as: UInt8.self))
+            let byte = Int(shadow.bytes(start..<(start + 16)).byte(at: 4 + index))
             size |= (byte & 0x7F) << (7 * index)
             sizeBytes += 1
             if byte & 0x80 == 0 { break }
@@ -513,7 +513,7 @@ struct HeaderCrypt {
         var parameters = EncryptionParameters(version: 0, roundsLog2: 0, isHeader: true)
         parameters.hasSalt = true
         for index in 0..<8 {
-            parameters.salt[index] = raw.load(fromByteOffset: position + index, as: UInt8.self)
+            parameters.salt[index] = raw.byte(at: position + index)
         }
         let keys = cache.rar3(password: password, parameters)
         var decryptor = keys.decryptor
@@ -521,7 +521,7 @@ struct HeaderCrypt {
         var first = decryptor
         decrypt(raw, start, count: 16, with: &first)
         let storage = shadow
-        func byte(_ offset: Int) -> Int { Int(storage.bytes(start..<(start + 16)).load(fromByteOffset: offset, as: UInt8.self)) }
+        func byte(_ offset: Int) -> Int { Int(storage.bytes(start..<(start + 16)).byte(at: offset)) }
         let headSize = byte(5) | byte(6) << 8
         let crc = byte(0) | byte(1) << 8
         let padded = (max(headSize, 7) + 15) & ~15
