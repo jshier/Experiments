@@ -218,6 +218,64 @@ struct CraftedTests {
         }
     }
 
+    /// Verification splits a folder of LZMA2 blocks into runs, as extraction does, and combines each entry's CRC from
+    /// its pieces: entries crossing runs (one across three), a wrong CRC on one of them, and a block that fails to
+    /// decode. Split, an undecodable block fails only the entries with bytes in it; whole (`minimumSegment` past the
+    /// folder), every entry from the first in it on, as before.
+    @Test
+    func verificationCombinesRuns() async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        var generator = SplitMix64(seed: 7)
+        let blocks = [300, 200, 250, 150].map { count in (0..<count).map { _ in UInt8(truncatingIfNeeded: generator.next()) } }
+        let data = blocks.flatMap(\.self)
+        func crc(_ range: Range<Int>) -> UInt32 {
+            CRC32.checksum(Array(data[range]).span.bytes)
+        }
+        let entries: [Crafted.Entry] = [.file("a"), .file("b"), .file("c")]
+        // a: blocks 0–1; b: 1, 2, and 3; c: 3.
+        let sizes: [UInt64] = [350, 450, 100]
+        let ranges = [0..<350, 350..<800, 800..<900]
+        // An LZMA chunk resetting everything, whose range coder doesn't start with 0: undecodable, its sizes intact.
+        let undecodable: [UInt8] = [0xE0, 0x00, 0xC7, 0x00, 0x09, 0x5D, 0xFF] + [UInt8](repeating: 0, count: 9)
+        let cases: [(name: String, packed: [UInt8], crcs: [UInt32], split: [String], whole: [String])] = [
+            ("intact", Crafted.lzma2(blocks), ranges.map(crc), [], []),
+            ("wrong-crc", Crafted.lzma2(blocks), [crc(ranges[0]), crc(ranges[1]) ^ 1, crc(ranges[2])], ["b"], ["b"]),
+            (
+                "undecodable", Array(Crafted.lzma2([blocks[0]]).dropLast()) + undecodable + Crafted.lzma2([blocks[2], blocks[3]]),
+                ranges.map(crc), ["a", "b"], ["a", "b", "c"]
+            ),
+        ]
+        for testCase in cases {
+            let folder = Crafted.Folder(method: [0x21], properties: [16], packed: testCase.packed, size: 900, substreams: sizes, crcs: testCase.crcs)
+            let archive = try Crafted.open(Crafted.archive([folder], entries), named: "\(testCase.name).7z", in: directory)
+            for (minimumSegment, expected) in [(0, testCase.split), (1 << 20, testCase.whole)] {
+                for decoders in [1, 3] {
+                    var options = SevenZipExtractionOptions()
+                    options.minimumSegment = minimumSegment
+                    options.maxDecoders = decoders
+                    let failures = try await archive.verify(options: options)
+                    #expect(failures.map(\.entry.path) == expected, "\(testCase.name), \(minimumSegment), \(decoders): \(failures)")
+                    if testCase.name == "undecodable" {
+                        #expect(!failures.contains { if case .crcMismatch = $0.error { true } else { false } }, "\(failures)")
+                    }
+                }
+            }
+        }
+        // An empty entry first, in no run, whose CRC isn't that of no bytes: it fails split, merged two blocks a run
+        // (400), and whole (until review, split folders never checked it).
+        let empty = Crafted.Folder(
+            method: [0x21], properties: [16], packed: Crafted.lzma2(blocks), size: 900, substreams: [0] + sizes, crcs: [1] + ranges.map(crc)
+        )
+        let archive = try Crafted.open(Crafted.archive([empty], [.file("e")] + entries), named: "empty-first.7z", in: directory)
+        for minimumSegment in [0, 400, 1 << 20] {
+            var options = SevenZipExtractionOptions()
+            options.minimumSegment = minimumSegment
+            let failures = try await archive.verify(options: options)
+            #expect(failures.map(\.entry.path) == ["e"], "\(minimumSegment): \(failures)")
+        }
+    }
+
     /// A link's claimed size made its capture buffer before anything was decoded (a 176-byte archive took 2 GB): a
     /// link too long to be a target is refused before anything is read or allocated for it, in every layout.
     @Test

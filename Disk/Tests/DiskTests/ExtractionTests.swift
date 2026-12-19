@@ -73,6 +73,39 @@ import Testing
         #expect(decmpfsType(out.appending(path: "top/random")) == nil)
     }
 
+    /// The passes after the writers reach every item whatever their width: 13 hard links and 7 folders with times, so
+    /// most widths leave the last of the passes' spread strides short.
+    @Test(arguments: 1...7)
+    func passesReachEveryItem(_ width: Int) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let files = (0..<13).map { testBytes(10 + $0, seed: UInt64($0), compressible: true) }
+        var options = ExtractionSettings()
+        options.passWidth = width
+        let time = EntryTimes(modification: Timestamp(seconds: 1_500_000_000))
+        let report = try await Extraction.run(into: destination, source: ArraySource(files), settings: options) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            for folder in 0..<7 {
+                try withPath("d\(folder)") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o755, times: time)) }
+            }
+            for index in 0..<13 {
+                let file = try await planFile(&planner, "d\(index % 7)/f\(index)", index: index, size: files[index].count, hardLinked: true)
+                try withPath("d\((index + 3) % 7)/l\(index)") { path throws(DiskError) in try planner.hardLink(path, to: file) }
+            }
+        }
+        #expect(report.hardLinks == 13 && report.directories == 7)
+        let out = directory.path("out")
+        let tree = try readTree(out, including: [.modification])
+        for index in 0..<13 {
+            let file = stat(out.appending(path: "d\(index % 7)/f\(index)"))
+            #expect(file != nil && stat(out.appending(path: "d\((index + 3) % 7)/l\(index)"))?.st_ino == file?.st_ino, "link \(index)")
+        }
+        for folder in 0..<7 {
+            #expect(tree["d\(folder)"]?.modification == TreeItem.Time(seconds: 1_500_000_000), "folder \(folder)")
+        }
+    }
+
     /// Several writes per file, gathered (small) or streamed (large), give the same tree as one write.
     @Test(arguments: [1, 3])
     func gathersAndStreams(_ writes: Int) async throws {

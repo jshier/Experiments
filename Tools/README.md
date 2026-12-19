@@ -415,13 +415,16 @@ buffer) at most half of `hw.memsize` (`CPU_PROBE_MEMORY_BYTES` stands in for it,
 "a 4-register `tbl` is 3 vector slots" or "two cores saturate memory"; run it on a new machine before reasoning about
 its micro-op costs. The M1 Max's numbers: `Bytes/Benchmarks/RESULTS.md`, "What the cores can do".
 
-**`Tools/probe machine|insn|mem|bytes|all|compare|steps`** — what a Mac's cores and memory can do, measured the same
+**`Tools/probe machine|insn|core|mem|bytes|all|summary|compare|steps`** — what a Mac's cores and memory can do, measured the same
 way on any Apple silicon Mac (M1–M5) so machines compare row by row: `insn` (latency from one dependent chain,
 throughput from 8/16/24 chains, cycles from a dependent-`add` calibration next to each instruction, medians of 3 runs;
-instructions the chip lacks skipped by `FEAT_*` sysctl), `mem` (pointer-chase latency per 128-byte line, one-thread
+instructions the chip lacks skipped by `FEAT_*` sysctl), `core` (instructions started per cycle by kind and in mixes,
+the mispredict penalty, and how many instructions, rename registers, loads, and stores stay in flight while two DRAM
+misses overlap, with pointers scrambled so the data prefetcher can't chase them), `mem` (pointer-chase latency per 128-byte line, one-thread
 bandwidth, read bandwidth by thread count), `bytes` (BytesProbe: CRC-32/Adler-32 by size, parallel DEFLATE by lane
 count, decoder segments at every lane count; needs `Tools/corpus fetch`). `Tools/probe all` writes one TSV per table to
-`~/Scratch/probes/CHIP-DATE/` (about 1.5 minutes); `Tools/probe compare A B` puts directories side by side with ratios.
+`~/Scratch/probes/CHIP-DATE/` (about 1.5 minutes), with `summary.tsv`, the headline figures; `Tools/probe summary A B`
+prints those figures for several sets side by side, `Tools/probe compare A B` every row with ratios.
 Reference sets in `Tools/probes/results/` (`M3-Ultra-2026-11-20`; `M3-Ultra-2026-11-29` is the newer one, with `extra/`'s
 `tbl`/`tbx` reruns and `cpu-probe` tables); method and pitfalls in `Tools/probes/README.md`. Run on an idle Mac on AC
 power (`machine.tsv` records load and power).

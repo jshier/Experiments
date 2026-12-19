@@ -1,0 +1,18 @@
+row	per_cycle	per_cycle_with_loop	spread_pct
+add x	7.64	7.69	0.0
+add x (no chain)	7.96	8.00	0.5
+eor x (no chain)	7.96	8.00	0.0
+mov x (register)	8.95	9.00	0.6
+add.16b	4.00	4.02	1.7
+ldr x (L1)	2.92	2.94	4.6
+ldr q (L1)	2.86	2.88	3.3
+str x (L1)	1.98	1.99	6.9
+ldr x + str x	3.60	3.62	2.9
+nop	9.01	9.06	10.1
+mix add x, add.16b 1:1	8.00	8.04	4.8
+mix add x, add.16b 2:1	9.04	9.09	2.6
+mix add x, add.16b, ldr x 1:1:1	8.64	8.69	6.6
+mix add x, add.16b, ldr x 2:2:1	8.99	9.04	2.8
+mix add x, add.16b, ldr x 4:3:2	8.77	8.82	3.3
+mix add x, add.16b, ldr x 4:4:2	8.97	9.02	0.2
+mix add x, add.16b, ldr x, str x 3:3:2:1	8.97	9.02	2.7

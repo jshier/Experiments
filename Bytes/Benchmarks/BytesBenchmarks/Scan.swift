@@ -256,6 +256,37 @@ func isUTF8(_ bytes: RawSpan) -> Bool {
     UTF8Span(validating: bytes) != nil
 }
 
+/// Newlines and commas, counted together: `countBytes(_:_:)`.
+@inline(never)
+func countDelimitersByLanes(_ bytes: RawSpan) -> Pair {
+    let (newlines, commas) = bytes.countBytes({ $0.matching(0x0A) }, { $0.matching(0x2C) })
+    return Pair(newlines, commas)
+}
+
+/// Newlines alone: `countBytes(where:)`.
+@inline(never)
+func countNewlinesByLanes(_ bytes: RawSpan) -> Pair {
+    Pair(bytes.countBytes { $0.matching(0x0A) }, 0)
+}
+
+/// Newlines and commas a byte at a time, with wrapping adds (which LLVM vectorizes, one counter each).
+@inline(never)
+func countDelimitersByByte(_ bytes: RawSpan) -> Pair {
+    var (newlines, commas) = (0, 0)
+    for offset in 0..<bytes.byteCount {
+        let byte = bytes.load(fromByteOffset: offset, as: UInt8.self)
+        if byte == 0x0A { newlines &+= 1 }
+        if byte == 0x2C { commas &+= 1 }
+    }
+    return Pair(newlines, commas)
+}
+
+/// Two counts as one comparable value for `check:`.
+struct Pair: Equatable {
+    var first: Int, second: Int
+    init(_ first: Int, _ second: Int) { (self.first, self.second) = (first, second) }
+}
+
 /// `body` 16 times, keeping each result.
 @inline(__always)
 func repeated<R>(_ body: () -> R) -> R {
@@ -292,7 +323,19 @@ func registerScanBenchmarks() {
             repeated { isUTF8ByStandardLibrary(bytes.span.bytes) }
         }
     }
-    let allStrings = { (strings: (bytes: [UInt8], ends: [Int]), accepted: Int) in accepted == strings.ends.count }
+    let delimiters = { (bytes: [UInt8], counts: Pair) in counts == countDelimitersByByte(bytes.span.bytes) }
+    register("Scan: newlines and commas in 1 MB (x16), countBytes(_:_:)", ascii1M, check: delimiters) { bytes in
+        repeated { countDelimitersByLanes(bytes.span.bytes) }
+    }
+    register("Scan: newlines in 1 MB (x16), countBytes(where:)", ascii1M,
+             check: { bytes, counts in counts.first == countDelimitersByByte(bytes.span.bytes).first }) { bytes in
+        repeated { countNewlinesByLanes(bytes.span.bytes) }
+    }
+    register("Scan: newlines and commas in 1 MB (x16), byte loop", ascii1M, check: delimiters) { bytes in
+        repeated { countDelimitersByByte(bytes.span.bytes) }
+    }
+    let allStrings =
+        { (strings: (bytes: [UInt8], ends: [Int]), accepted: Int) in accepted == strings.ends.count }
     register("Scan: ASCII validation, 4,096 strings of 16-256 B (x16), isASCII", asciiStrings, check: allStrings) { strings in
         repeated { countAccepted(strings) { isASCII($0) } }
     }

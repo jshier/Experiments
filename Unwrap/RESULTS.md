@@ -19,6 +19,60 @@ SDK tree of 6,649 items, 91 MB, in six formats), `sdk-compressed` (the same tree
 codec; new set), `archive-coverage`, `nativezip-formats`, `native7z-formats`, `mac-encodings`, and with `--xcode` the
 Xcode archives in `~/Scratch`.
 
+**The CLI against the last release and the other tools** (`mise run compare`, `Scripts/compare-cli`): its runs, and
+how they're made, are in `COMPARISONS.md` from 2026-12-17 on; the README's tables come from there.
+
+## 2026-12-18: the `.xip` fixed, howfar cleared, and what the margins are made of
+
+M3 Ultra (24P+8E), macOS 27.3. New: `mise run build --release` with Disk's passes spread and given their own width
+(Disk/RESULTS.md, 2026-12-18). Full `Scripts/compare-cli` runs: `COMPARISONS.md`.
+
+**The `.xip`: from 22% slower than 1.2.1 to 2% faster.** 10.96 ± 0.40 s for 1.2.1, 10.72 ± 0.50 s new, 3 runs, same
+instructions; 4.5× `xip --expand` (48.79 s), up from 3.5× yesterday. `-v`, alternating with 1.2.1, three rounds: hard
+links 3,164–3,180 → 2,826–3,066 ms, totals 10.68–11.36 → 10.42–10.58 s. The `.aea` 8.75 → 8.61 s. Every other row
+is within ±3% of 1.2.1 in time, or within its σ, except howfar.
+
+**howfar: no regression.** Flagged a third time (1.47 → 1.69 s, +15%), so it was bisected with SwiftPM release
+builds of 580cadf (the release commit), f8f8e01, 3169fe2 and today's tree, interleaved with the 1.2.1 helper
+(`compare-runs`, 6 rounds): fastest 1.24, 1.24, 1.38, 1.36, 1.18 s; instructions 49.8, 48.5, 49.1, 48.5, 47.6 G. No
+step. Then the Xcode-built helper against the SwiftPM build of the same tree and 1.2.1 (8 rounds): 1.11, 1.13, 1.21 s
+and 46.4, 47.1, 48.0 G, the new build fastest. An earlier 10 rounds had it 4.7% behind on CPU time. Over 31
+interleaved rounds the sign changes from batch to batch: howfar's 29,092 files make it sensitive to the kernel's
+other work (`fseventsd` here). The trees match item for item (mode, times, flags, size, owner; neither has extended
+attributes).
+
+**Against the other tools**: `COMPARISONS.md`, 2026-12-18.
+
+**What the narrow margins are made of** (`Tools/profile`, the SwiftPM build):
+- **VTK (RAR5, one 1.78 GB file, solid)**: one thread decoding, 853 ms busy, with `pwrite` overlapped on the file
+  system lanes. `RAR5Decoder.decodeFast` 59% of it, the bit refill 9%, unaligned loads and stores 13%; the only calls
+  out of the loop are filters, far copies, and errors. A single solid stream can't be split: a faster RAR5 decoder is
+  the only lever (BytesCompression/RESULTS.md has its history).
+- **big.7z (LZMA2, one 4.8 GB file)**: 95% of samples in the LZMA range decoder on 25 threads, `pwrite` 5%. The
+  wall time is flat from 12 to 32 decoders (`--decode-threads`: 700–740 ms, 8.3–8.5 s user), so decoding stops being
+  the limit at about 12; `7zz t` decodes it in 0.56 s, so writing costs about 0.15 s.
+- **`unwrap -t big.7z` took 7.48 s on one thread, against 0.56 s for `7zz t` (13×); fixed, now 0.36–0.62 s.**
+  Verification decoded folders in parallel but each folder on one worker, and big.7z is one folder of many LZMA2
+  blocks, which extraction splits into segments. Verification now splits it the same way and combines each entry's
+  CRC from the pieces (Native7z/RESULTS.md, 2026-12-18). No other verify row was far off: `sdk.7z` (one block) 0.22 s,
+  as `7zz t`.
+- **The small rows' floor**: `unwrap --help` 5.2 ms, a one-file zip 5.6 ms (`unar` 5.6 ms, `unzip` 1.6 ms), against
+  1.9 ms for a Swift "hello" and 2.4 ms with Foundation: 40% of the 12–16 ms StuffIt rows. By stage (a scratch
+  executable linking the same modules, returning at chosen points; medians of `time -l`'s instructions):
+
+  | Up to | Instructions | Of which |
+  |---|---:|---|
+  | A Swift "hello" with Foundation (async) | 24.9 M | the process, dyld, the runtime, Foundation |
+  | The top of `unwrap`'s `main` | 45.9 M | +21 M: dyld binding 1,365 imports (927 libswiftCore's, 137 libSystem's) |
+  | Arguments parsed | 55.1 M | +9.1 M: swift-argument-parser (conformance lookups, Unicode properties, allocations) |
+  | A one-file zip listed | 56.9 M | +1.8 M: the work |
+
+  Page faults differ by 17, so it's CPU work. Imports cost 39 K instructions each from libSystem (dyld searches its
+  re-exported sub-libraries in turn) and about 10 K from libswiftCore, measured with C programs importing the same
+  symbols. Lazy binding is worse (+3 M: most imports are data). Binding libSystem's sub-libraries directly saves 3.8 M
+  a launch (−7%), at the risk of a launch failure on a macOS that moves a symbol between them: declined, the
+  compatible binding stays (LESSONS.md, 2026-12-18). The rest is the size of the binary and the argument parser.
+
 ## 2026-12-13: 1.2.0 against 1.1.2
 
 M3 Ultra (24P+8E), macOS 27.2.1 (26B131), load average 3–12 throughout (`mediaanalysisd`, `fseventsd`, Spotlight's

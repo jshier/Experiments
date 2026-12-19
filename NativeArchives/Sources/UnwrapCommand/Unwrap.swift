@@ -108,6 +108,9 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
     @Option(name: .long, help: "Writers in file system calls at once: a quarter of the performance cores, 2 to 5.")
     var fileSystemWidth = DiskDefaults.fileSystemWidth
 
+    @Option(name: .long, help: "Threads in the passes after the writers (hard links, copies, metadata, directories): the performance cores of one cluster.")
+    var passWidth = DiskDefaults.passWidth
+
     @Option(name: .long, help: "Writers (tasks) compressing and writing files: one per performance core.")
     var writerThreads = DiskDefaults.writers
 
@@ -154,11 +157,11 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
 
     public func validate() throws {
         guard !archives.isEmpty else { throw ValidationError("No archive given.") }
-        guard (decodeThreads ?? 1) >= 1, writerThreads >= 1, fileSystemWidth >= 1 else {
-            throw ValidationError("--decode-threads, --writer-threads, and --file-system-width must be at least 1.")
+        guard (decodeThreads ?? 1) >= 1, writerThreads >= 1, fileSystemWidth >= 1, passWidth >= 1 else {
+            throw ValidationError("--decode-threads, --writer-threads, --file-system-width, and --pass-width must be at least 1.")
         }
-        guard (decodeThreads ?? 1) <= Self.maximumThreads, writerThreads <= Self.maximumThreads else {
-            throw ValidationError("--decode-threads and --writer-threads can be at most \(Self.maximumThreads).")
+        guard (decodeThreads ?? 1) <= Self.maximumThreads, writerThreads <= Self.maximumThreads, passWidth <= Self.maximumThreads else {
+            throw ValidationError("--decode-threads, --writer-threads, and --pass-width can be at most \(Self.maximumThreads).")
         }
         guard (extraBuffers ?? 0) >= 0 else { throw ValidationError("--extra-buffers can't be negative.") }
         if rangeOffset.map({ $0 < 0 }) == true || rangeSize.map({ $0 < 0 }) == true {
@@ -351,6 +354,7 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
         options.read.verifyChecksums = !noVerify
         options.disk.writers = writerThreads
         options.disk.fileSystemWidth = fileSystemWidth
+        options.disk.passWidth = passWidth
         options.disk.collectsTimings = verbose
         options.diskCompression = diskCompression
         options.existingItems = overwrite ? .replace : .fail

@@ -4438,3 +4438,27 @@ Instructions (`Writeups/Bytes-API-Review-2026-12-15.md`, "Measurements"):
   encoder (a call, the literal unfolded): +15% at 64 bytes. It's `@inline(always)` now.
 - BytesCrypto's rows (AEADs, hashes, KDFs, P-256/P-384, RSA, X.509, TLS) are within 0.3% across A and B, including
   `integer(at:byteCount:_:)` in the DER, X.509, and RSA readers.
+
+## `RawSpan.countBytes`: counting matches without leaving the vector registers (2026-12-17, M3 Ultra, Swift 6.4.4; no baseline saved, one run)
+
+Counts of `matching(_:)` tests in 1 MB of random 7-bit bytes (each delimiter about 1 in 128), sixteen times an
+iteration; per MB:
+
+| Row | Time per MB | GB/s | Instructions per MB |
+|---|---|---|---|
+| Newlines and commas, byte loop with wrapping adds (LLVM vectorizes it, one counter each) | 265 µs | 4.0 | 4,250 K |
+| Newlines and commas, `countBytes(_:_:)` | 17.1 µs | 61 | 335 K |
+| Newlines alone, `countBytes(where:)` | 9.8 µs | 107 | 201 K |
+
+- Each 16-byte block's comparison (all ones where a lane matched) is subtracted from a counter of byte lanes, so a
+  match adds 1 without leaving the vector unit; the counters are summed (widened to 16 bits) every 255 passes of 64
+  bytes, before a lane could wrap. The inner loop is 8 `cmeq` and 8 `sub` per 64 bytes for two tests, 4 and 4 for one
+  (the second test's counters, which a constant `.none` never changes, are removed); gated in `codegen-gates.tsv`.
+- Four counters per test are the point. With one (FastSwiftExamples' step 3, a hand-written `SIMD16` loop: 30 µs per
+  MB, 33 GB/s), each `sub` waits 2 cycles for the last: a 16-byte block every 2 cycles, 32 GB/s at 4.05 GHz. With four,
+  the four vector pipes bound it: 4 operations per block for two tests is 16 bytes a cycle, 65 GB/s, measured 61; one
+  test is 2 operations a block, 130 GB/s on paper, held to 107 by the L2's 114 GB/s (Tools/probe mem bandwidth, 1 MB).
+- The last 1 to 15 bytes are tested in the block ending at the span's end, its lanes already counted cleared; spans
+  under 16 bytes are gathered a byte at a time, their unused lanes cleared (a test for zero would count them).
+  `ByteCountTests` checks every length through 300 at four alignments and the flushes; breaking the clear or the
+  255-pass limit fails them.

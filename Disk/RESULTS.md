@@ -13,6 +13,72 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-18: the passes' claims spread, and a width of their own (M3 Ultra 24P+8E, macOS 27.3, load 2–7)
+
+**The regression.** Unwrap's `.xip` row went 11.49 → 13.98 s between 1.2.1 and today's tree (Unwrap/RESULTS.md,
+2026-12-17), all of it in the hard-link pass (`unwrap -v`: 3,261 → 6,165 ms) with CPU time and instructions
+unchanged. 3169fe2 had moved `inLanes` from strided lanes to `forEachClaimed` claiming items in order. An experiment
+build switched the loop and the width by environment (now removed; drivers and probes in
+`~/Scratch/unwrap-compare.noindex/xexp/`). The Xcode 27.3 RC `.xip`'s hard-link pass at width 5, two rounds each:
+
+| Loop | Hard links |
+|---|---:|
+| claimed in order (3169fe2) | 6,153 / 5,875 ms |
+| strided lanes (1.2.1) | 3,368 / 3,113 ms |
+| spread claims | 3,177 / 3,263 ms |
+| runs of links to one target, claimed in order | 3,351 / 3,378 ms |
+| runs of links to one target, spread | 3,040 / 3,076 ms |
+
+The width (5) was the same in both builds. **Why order matters:** the pass's 26,164 links are in archive order, not path
+order. 65.7% name the same file as the link before (6,007 files, up to 116 links each), from sibling SDKs, and the
+next file's links go into the same folders (only 14% share the previous link's folder; one folder, `man3`, takes
+3,620). Workers claiming neighbouring items all work on the same few files and folders at once. Strided lanes
+separate as their calls' costs differ; spread claims start `stride` items apart.
+
+**`linkat` is slow on APFS, whatever the arguments** (`probe/link.c`, 2,000 links each, one thread): 267–301 µs a
+link with or without `AT_RESOLVE_BENEATH | AT_SYMLINK_NOFOLLOW_ANY`, deep or shallow paths, empty or 64 KB targets,
+all links to one file, or directory descriptors. System Trace of a one-worker `.xip` expansion: 26,163 `linkat`, 412 µs
+average, 315 µs minimum, against 35 µs a `mkdirat` and 44 µs a `symlinkat`. One worker took 10.7 s for the pass.
+
+**The width.** Threads of their own (`probe/plink.c`, `probe/pcreate.c`), items per second:
+
+| Threads | `linkat`, one thread per file | file creation | `mkdirat` |
+|---:|---:|---:|---:|
+| 4 | 9.5–9.9 K | 85–86 K | 91–93 K |
+| 5 | 11.0–11.2 K | 93–102 K | 106–113 K |
+| 6 | **12.7–13.0 K** | **111–114 K** | **109–122 K** |
+| 7 | 8.6–8.8 K | 97–101 K | 108–109 K |
+| 8 | 8.4–8.6 K | 97–99 K | 100 K |
+| 16 | 2.9 K | (12: 72–84 K) | (12: 79–81 K) |
+
+All three peak at 6, this machine's performance cores to an L2 cluster (`hw.perflevel0.cpusperl2`). A shared link
+folder costs 30% (8.0 K/s at 5 threads); threads linking the same files in lockstep cost nothing in the probe. The
+`.xip`'s pass, spread: width 3 4.5–4.8 s, 4 3.6 s, 5 3.0–3.1 s, **6 2.8 s**, 7 3.3–3.7 s, 8 3.5–3.6 s. With spread
+claims at width 6, runs grouped by file gain nothing (2.79–3.21 s for all three spread forms), so the pass claims
+items, not runs: no scan, no array. The writers' lanes are a different matter (`--file-system-width`, whole
+expansions): SDK tar.gz 163–181 ms at 5, 179–206 at 6, 180–202 at 7; howfar median 1.26 s at 5, 1.31 at 6; the
+`.aea` even. The 2026-12-05 finding stands for the lanes (decoders compete for the cores).
+
+**Change.** `inLanes` claims `workers × stride` slots and maps slot `k` to item `(k % workers) * stride + k / workers`
+(the slots past the last item, fewer than `workers`, do nothing; every slot is still claimed after cancellation). The
+passes run at the new `ExtractionSettings.passWidth`, default `DiskDefaults.passWidth`: the performance cores of one
+cluster, at least 2, `fileSystemWidth` where the system doesn't say. `unwrap --pass-width` sets it. A new test,
+`passesReachEveryItem`, runs widths 1–7 over 13 links and 7 timed folders. With the slots miscounted (`count` instead
+of `workers × stride`), it failed at widths 3–6; the 244 tests before it all passed.
+
+**Benchmarks** (new rows: `Tree.siblingLinks`, a file's links in 4 sibling SDKs one after another, as the `.xip` has
+them; baseline `hardlinks-spread`; the claimed and width-5 columns were printed runs of the experiment build):
+
+| Row (p50 wall) | claimed, 5 | spread, 5 | spread, 6 (new) |
+|---|---:|---:|---:|
+| Hard links: 1,000 files, 4 sibling links each | 763 ms | 542 ms | 436 ms |
+| … LZBITMAP | 834 ms | 506 ms | 481 ms |
+| Hard links: 2,000 files + 2,000 links | 306 ms | 300 ms | 248 ms |
+
+**The `.xip`**, alternating with 1.2.1, three rounds (`-v`): hard links 1.2.1 3,164–3,180 ms, new 2,826–3,066 ms;
+totals 10.68–11.36 s against 10.42–10.58 s. The probe's best rate (12.8 K/s) would make the pass 2.0 s: the rest is
+the real tree's long paths and shared folders.
+
 ## 2026-12-11 malloc round (baselines `a2-before` → `a2-step2` → `a2-after` under load; round total `sweep-after` → `round-after` on a quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
 Plan: `Writeups/Malloc-Syscall-Plan-2026-12-11.md`; lessons: `LESSONS.md`, "Mallocs and system calls toward zero".

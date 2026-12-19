@@ -11,10 +11,11 @@ use Getopt::Long qw(GetOptions);
 
 my %KEYS = (
     'machine' => 1, 'insn' => 1, 'insn-clock' => 1,
+    'core-units' => 1, 'core-mispredict' => 1, 'core-window' => 1,
     'mem-latency' => 1, 'mem-bandwidth' => 1, 'mem-threads' => 1,
     'checksums' => 1, 'lanes' => 4, 'segments' => 3,
 );
-my @ORDER = qw(machine insn insn-clock mem-latency mem-bandwidth mem-threads checksums lanes segments);
+my @ORDER = qw(machine insn insn-clock core-units core-mispredict core-window mem-latency mem-bandwidth mem-threads checksums lanes segments);
 
 my ($probe_re, $metric_re, $spread, $min_change) = ('.', '.', 0, undef);
 GetOptions('probe=s' => \$probe_re, 'metric=s' => \$metric_re, 'spread' => \$spread, 'min-change=f' => \$min_change)

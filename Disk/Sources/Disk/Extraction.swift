@@ -21,8 +21,11 @@ public struct ExtractionSettings: Sendable {
     /// File system calls at once: the extraction's file system lanes, which the writers hand their calls to (each
     /// blocks a dispatch thread in the call). APFS contends beyond a few, so CPU work stays on the writers and the calls
     /// go to the lanes.
-    /// Also the width of the passes after the writers.
     public var fileSystemWidth = DiskDefaults.fileSystemWidth
+    /// Workers in the passes after the writers (file copies, hard links, deferred metadata, refused links' copies,
+    /// directories): file system calls with nothing else running, so wider than ``fileSystemWidth``. Independent of
+    /// ``fileSystemWidth`` and ``writers``: set it to 1 too for passes that run one item at a time, in order.
+    public var passWidth = DiskDefaults.passWidth
     /// Jobs queued ahead of the writers (back-pressure on the planner): with the source's buffers, it bounds memory.
     package var queueCapacity = 16_384
     /// Bytes of queued jobs' paths.

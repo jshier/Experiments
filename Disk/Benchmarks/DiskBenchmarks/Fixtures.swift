@@ -181,6 +181,31 @@ final class Tree: @unchecked Sendable {
         }
     }
 
+    /// Hard links laid out as Xcode's `.xip` has them: `files` files in one SDK (folders of 100), each linked from the
+    /// same relative path in `siblings` sibling SDKs, a file's links one after another (in the `.xip`, 66% of hard
+    /// links name the same file as the one before, and the next file's links go into the same folders).
+    static func siblingLinks(files: Int, siblings: Int) -> Tree {
+        Tree { builder in
+            for sdk in 0...siblings {
+                builder.directory("SDK\(sdk)")
+                for folder in 0..<(files + 99) / 100 {
+                    builder.directory("SDK\(sdk)/Headers\(folder)")
+                }
+            }
+            var targets: [Int] = []
+            targets.reserveCapacity(files)
+            for index in 0..<files {
+                builder.file("SDK0/Headers\(index / 100)/h\(index).h", SampleBytes.text(1_000, seed: UInt64(index)))
+                targets.append(builder.entries.count - 1)
+            }
+            for index in 0..<files {
+                for sdk in 1...siblings {
+                    builder.hardLink("SDK\(sdk)/Headers\(index / 100)/h\(index).h", to: targets[index])
+                }
+            }
+        }
+    }
+
     /// One file of `size` bytes.
     static func large(_ size: Int) -> Tree {
         Tree { builder in builder.file("large.bin", SampleBytes.periodic(size, period: 1 << 20, seed: 1)) }

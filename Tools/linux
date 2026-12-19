@@ -163,7 +163,7 @@ fi
 hub_tags() { # hub_tags REPOSITORY NAME_PREFIX: tag names, one per line (Docker Hub's API, newest pages first)
     curl -fsS --max-time 20 "https://hub.docker.com/v2/repositories/$1/tags?page_size=100&name=$2" | jq -r '.results[].name'
 }
-local_image() { container image list -q 2>/dev/null | grep -qx "$1"; }
+local_image() { container image list -q 2>/dev/null | grep -xF -- "$1" > /dev/null; } # not -q: pipefail and SIGPIPE
 local_tags() { container image list -q 2>/dev/null | perl -ne "print if s{^\Q$1\E:}{}"; } # local_tags REPOSITORY
 # Ubuntu's codenames, newest first: Ubuntu's own release list, remembered a day in TOOLS_CACHE (an older copy, then a
 # built-in list, when it's unreachable). Includes releases Swift has no image for: the choice below skips them.

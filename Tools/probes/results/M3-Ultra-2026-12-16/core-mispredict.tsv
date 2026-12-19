@@ -1,0 +1,3 @@
+row	cycles_per_branch	penalty_cycles
+predictable (all zero)	2.00	-
+random (half zero)	10.75	17.5

@@ -21,3 +21,4 @@ BytesCrypto	ChaCha20\.seal\(	vector128,add,eor,usra	bl	ChaCha20-Poly1305 sealing
 Bytes	RawSpan\.firstByteOffset\(of:from:\)	vector128	bl,blr	Substring search: first and last bytes filtered 16 at a time, candidates checked by byte(at:) inline
 Bytes	static _ASCIIDigits\.checkedValue\(of:\)	ldrb	bl,blr	Decimal fields: digits loaded by byte(at:) inline, no calls
 Bytes	static _ASCIIDigits\.octalField\(	ldrb	bl,blr	Octal fields (tar, ar): byte(at:) inline, no calls
+BytesBenchmarks	count(Delimiters|Newlines)ByLanes\(	vector128	bl,blr	RawSpan.countBytes: compares subtracted into four counters per test, 64 bytes a pass, no calls (the second test's counters gone when it matches nothing)

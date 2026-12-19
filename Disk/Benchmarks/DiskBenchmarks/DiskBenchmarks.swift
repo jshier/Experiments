@@ -38,6 +38,7 @@ enum Trees {
     static let compressible = Lazy { Tree.compressible(2_000) }
     static let attributes = Lazy { Tree.withAttributes(2_000) }
     static let hardLinks = Lazy { Tree.hardLinks(2_000) }
+    static let siblingLinks = Lazy { Tree.siblingLinks(files: 1_000, siblings: 4) }
     static let xcodeLike = Lazy { Tree.xcodeLike(frameworks: 10) }
     static let gigabyte = Lazy { Tree.large(1 << 30) }
     static let oneFile = Lazy { Tree.large(32_768) }
@@ -134,6 +135,8 @@ let benchmarks: @Sendable () -> Void = {
 
     register("Extended attributes: 2,000 files x 3", tree: Trees.attributes, destinationOptions: exact)
     register("Hard links: 2,000 files + 2,000 links", tree: Trees.hardLinks)
+    register("Hard links: 1,000 files, 4 sibling links each", tree: Trees.siblingLinks)
+    register("Hard links: 1,000 files, 4 sibling links each, LZBITMAP", tree: Trees.siblingLinks, storage: .compressed(.appleArchive))
 
     // MARK: Xcode-like
 

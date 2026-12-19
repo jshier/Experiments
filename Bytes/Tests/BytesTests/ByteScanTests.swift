@@ -1,4 +1,5 @@
 import Bytes
+import BytesTestSupport
 import Testing
 
 /// The 16-lane scans against byte-at-a-time answers, at every length that takes a different path (empty,
@@ -107,5 +108,58 @@ import Testing
         let text = try reader.read(utf8PrefixedBy: Byte2.self, .bigEndian)
         #expect(String(copying: text) == "a#b")
         #expect(try String(copying: reader.read(utf8PrefixedBy: Byte2.self, .bigEndian, excluding: { $0.matching(0) })) == "a")
+    }
+}
+
+/// `countBytes` against a byte loop: every length through 300 (short spans gathered a byte at a time, whole and
+/// partial 16-byte blocks, 64-byte passes and their tails), at four alignments, with bytes drawn from a few values so
+/// that both tests match often and next to each other; then the 255-pass flush, where a lane that matched every byte
+/// would wrap if the counters weren't summed in time.
+@Suite struct ByteCountTests {
+    static let alphabet: [UInt8] = [0x0A, 0x2C, 0x61, 0x00, 0x80, 0xFF, 0x2C, 0x0A]
+
+    @Test(arguments: 0...300)
+    func countsMatchAByteLoop(count: Int) {
+        var random = SplitMix64(seed: UInt64(count) &* 0x9E37_79B9)
+        let backing = (0..<(count + 3)).map { _ in Self.alphabet[Int(random.next() % UInt64(Self.alphabet.count))] }
+        for start in 0...3 where start + count <= backing.count {
+            let bytes = Array(backing[start..<(start + count)])
+            let raw = bytes.span.bytes
+            let (newlines, commas) = raw.countBytes({ $0.matching(0x0A) }, { $0.matching(0x2C) })
+            #expect(newlines == bytes.count(where: { $0 == 0x0A }), "newlines in \(count) at \(start)")
+            #expect(commas == bytes.count(where: { $0 == 0x2C }), "commas in \(count) at \(start)")
+            // A zero byte matches the lanes a short span leaves unused: they must not count.
+            #expect(raw.countBytes { $0.matching(0) } == bytes.count(where: { $0 == 0 }), "zeros in \(count)")
+            // High-bit matches leave the low bits arbitrary.
+            #expect(raw.countBytes(where: \.nonASCII) == bytes.count(where: { $0 >= 0x80 }), "non-ASCII in \(count)")
+        }
+    }
+
+    /// Around one and two flushes (255 passes of 64 bytes), with every tail.
+    static let flushLengths: [Int] = {
+        let pass = 64 * 255
+        return [pass - 1, pass, pass + 1, 2 * pass + 63, 2 * pass + 79, 3 * pass + 15]
+    }()
+
+    /// Mixed bytes across one and two flushes, with tails of every kind, counted with combined tests.
+    @Test(arguments: flushLengths)
+    func mixedBytesAcrossFlushes(count: Int) {
+        var random = SplitMix64(seed: UInt64(count))
+        let bytes = (0..<count).map { _ in Self.alphabet[Int(random.next() % UInt64(Self.alphabet.count))] }
+        let raw = bytes.span.bytes
+        let (newlines, commas) = raw.countBytes({ $0.matching(0x0A) }, { $0.matching(0x2C) })
+        #expect(newlines == bytes.count(where: { $0 == 0x0A }))
+        #expect(commas == bytes.count(where: { $0 == 0x2C }))
+        #expect(raw.countBytes { $0.nonASCII & $0.matching(0xFF) } == bytes.count(where: { $0 == 0xFF }))
+        #expect(raw.countBytes { $0.matching(0x0A) | $0.nonASCII } == bytes.count(where: { $0 == 0x0A || $0 >= 0x80 }))
+    }
+
+    @Test(arguments: flushLengths)
+    func everyByteMatchingDoesNotWrap(count: Int) {
+        let bytes = [UInt8](repeating: 0x0A, count: count)
+        let (newlines, none) = bytes.span.bytes.countBytes({ $0.matching(0x0A) }, { $0.matching(0x2C) })
+        #expect(newlines == count)
+        #expect(none == 0)
+        #expect(bytes.span.bytes.countBytes { $0.matching(0x0A) | $0.matching(0x2C) } == count)
     }
 }

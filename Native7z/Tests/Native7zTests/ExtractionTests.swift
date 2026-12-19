@@ -116,6 +116,16 @@ struct ExtractionTests {
             let failures = try await archive.verify()
             #expect(failures.isEmpty, "\(name): \(failures)")
         }
+        // A run per LZMA2 block, with one worker and several: entries' CRCs combined across runs.
+        var options = SevenZipExtractionOptions()
+        options.minimumSegment = 0
+        for name in ["lzma2-blocks", "solid-blocks", "lzma2"] {
+            for decoders in [1, 4] {
+                options.maxDecoders = decoders
+                let failures = try await Fixtures.archive(name).verify(options: options)
+                #expect(failures.isEmpty, "\(name), \(decoders): \(failures)")
+            }
+        }
     }
 
     /// A damaged byte in a stored file's data: its CRC fails, the file is removed, the rest is extracted.

@@ -411,6 +411,27 @@ public enum DiskDefaults {
     /// ``ExtractionSettings/fileSystemWidth`` to tune.
     public static var fileSystemWidth: Int { min(5, max(2, performanceCores / 4)) }
 
+    /// Workers in the passes after the writers (``ExtractionSettings/passWidth``): the performance cores of one cluster
+    /// (`hw.perflevel0.cpusperl2`), at least 2; ``fileSystemWidth`` where the system doesn't say. Measured on the M3
+    /// Ultra (6 cores to a cluster, 2026-12-18, Disk/RESULTS.md): `linkat`, file creation, and `mkdirat` from threads
+    /// of their own peak at 6 threads and fall at 7 (links 12.8 K/s at 6, 8.7 K/s at 7), and the Xcode RC's hard links
+    /// took 2.8 s at 6 against 3.1 s at 5 and 3.5 s at 7–8. The writers' lanes stay at ``fileSystemWidth``: with
+    /// decoders running, 6 lanes were slower there (an SDK tarball 163–181 → 179–206 ms). That a cluster is the limit
+    /// is inferred from one machine; set ``ExtractionSettings/passWidth`` to tune.
+    public static var passWidth: Int { performanceClusterCores.map { max(2, $0) } ?? fileSystemWidth }
+
+    /// Performance cores sharing an L2 cache (`hw.perflevel0.cpusperl2`), or `nil` where the system doesn't say.
+    static let performanceClusterCores: Int? = {
+        #if canImport(Darwin)
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        // Unsafe: `sysctlbyname` writes through pointers to `count` and `size`. Safe: locals that outlive the call;
+        // `size` is `count`'s size, so at most an `Int32` is written.
+        if unsafe sysctlbyname("hw.perflevel0.cpusperl2", &count, &size, nil, 0) == 0, count > 0 { return Int(count) }
+        #endif
+        return nil
+    }()
+
     /// Raises the process's soft descriptor limit as far as the system allows (directory descriptors).
     static func raiseDescriptorLimit() {
         var limit = rlimit()

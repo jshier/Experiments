@@ -52,7 +52,7 @@ extension Planner {
         }
         arena.append(0) // Never empty: lanes take its base.
         let arena = arena
-        let width = max(1, context.options.fileSystemWidth)
+        let width = max(1, context.options.passWidth)
         let progress = context.options.progress?.slot(0)
         // Unsafe: the array's base address, taken out of `withUnsafeBytes` and kept for the passes. Safe: `arena` is a
         // constant holding the array's storage (not empty: a byte was just appended, so the base isn't `nil`), never
@@ -88,16 +88,27 @@ extension Planner {
         }
     }
 
-    /// Runs `body` for items `0..<count` on up to `width` workers (`forEachClaimed`), each claiming the next item and
-    /// checking for cancellation and a stop before it. Their work is file system calls, each blocking its thread:
-    /// `width` is the file system width. Claimed, not strided: the calls' costs vary widely (a hard link, a copy).
+    /// Runs `body` for items `0..<count` on up to `width` workers (`forEachClaimed`), checking for cancellation and a
+    /// stop before each item. Their work is file system calls, each blocking its thread: `width` is the passes' width
+    /// (``ExtractionSettings/passWidth``).
+    ///
+    /// Claimed, so a slow call (a copy) holds up no other worker, but spread: claim `k` is item
+    /// `(k % workers) * stride + k / workers`, so the workers start `stride` items apart and stay apart. Claimed in
+    /// order, they'd all work on neighbouring items, which share folders and files: a `.xip`'s consecutive hard links
+    /// mostly name the same file from sibling SDKs. The Xcode 27.3 RC's 26,164 links took 5.9–6.3 s claimed in order,
+    /// 3.2 s spread, 2.8 s spread over six workers (Disk/RESULTS.md, 2026-12-18).
     private func inLanes(_ count: Int, width: Int, _ body: @escaping @Sendable (Int) throws(DiskError) -> Void) async throws(DiskError) {
         guard count > 0 else { return }
         // The first failure of the pass, over its lanes.
         let failure = FirstFailure<DiskError>()
         let context = context
-        // Every item is claimed after cancellation too (`forEachClaimed`): each returns at once.
-        await forEachClaimed(count, workers: width, state: {}) { index, _ in
+        let workers = min(max(width, 1), count)
+        let stride = (count + workers - 1) / workers
+        // Every claim is made after cancellation too (`forEachClaimed`): each returns at once. The claims past the last
+        // item (fewer than `workers`: the last stride's shortfall) do nothing.
+        await forEachClaimed(workers * stride, workers: workers, state: {}) { claim, _ in
+            let index = (claim % workers) * stride + claim / workers
+            guard index < count else { return }
             if Task.isCancelled {
                 failure.record(.cancelled)
                 return

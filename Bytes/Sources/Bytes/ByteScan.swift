@@ -160,6 +160,13 @@ public struct ByteMatches: Sendable {
         #endif
     }
 
+    /// Each lane all ones where it matched and zero where it didn't: the high bit spread through the lane, one
+    /// `sshr` that LLVM drops after a comparison, whose lanes are already full.
+    @inlinable @inline(__always)
+    var _fullLanes: SIMD16<UInt8> {
+        bitCast(bitCast(highBits, to: SIMD16<Int8>.self) &>> 7, to: SIMD16<UInt8>.self)
+    }
+
     /// The first matching lane, or `nil` if none matches: from ``nibbleMask``, four instructions and a test.
     @inlinable @inline(__always)
     public var firstIndex: Int? {
@@ -373,6 +380,122 @@ public extension RawSpan {
         // Unsafe: an unchecked sub-span. Safe: `0 <= start <= byteCount` (the precondition).
         let rest = unsafe extracting(unchecked: start..<byteCount)
         return rest.firstByteOffset(where: test).map { start &+ $0 }
+    }
+
+    /// The number of bytes that `test` matches: lines (`$0.matching(0x0A)`), a delimiter, bytes that aren't ASCII.
+    ///
+    /// ```swift
+    /// let lines = text.countBytes { $0.matching(0x0A) }
+    /// ```
+    ///
+    /// Counts 16 bytes per test without leaving the vector registers (each lane that matched adds 1 to its lane
+    /// of a counter), with four counters so that no add waits on the one before it: about one 16-byte block a
+    /// cycle on an M3 Ultra, where one counter, whose adds each wait 2 cycles for the last, runs at half that.
+    /// Every byte is tested once: the last bytes of a span not a multiple of 16 long are tested in a block that
+    /// overlaps the one before it, its repeated lanes cleared.
+    ///
+    /// - Parameter test: Builds the matches for one block of 16 bytes, from ``ByteLanes/matching(_:)-(UInt8)`` and
+    ///   ``ByteLanes/nonASCII``. It may see some bytes more than once; each byte is counted once.
+    /// - Returns: How many bytes `test` matched.
+    @inlinable @inline(__always)
+    func countBytes(where test: (ByteLanes) -> ByteMatches) -> Int {
+        // The second counter's test matches nothing, so its counters stay zero and LLVM removes them.
+        _countBytes(where: test) { _ in .none }.0
+    }
+
+    /// The numbers of bytes that each of two tests matches, counted in one pass: lines and fields, say.
+    ///
+    /// ```swift
+    /// let (newlines, commas) = csv.countBytes({ $0.matching(0x0A) }, { $0.matching(0x2C) })
+    /// ```
+    ///
+    /// As ``countBytes(where:)``, with the two tests' counters side by side: one load serves both, so counting two
+    /// bytes this way reads the span once instead of twice.
+    ///
+    /// - Parameters:
+    ///   - first: The first test, as in ``countBytes(where:)``.
+    ///   - second: The second test.
+    /// - Returns: How many bytes `first` matched, and how many `second` did.
+    @inlinable @inline(__always)
+    func countBytes(_ first: (ByteLanes) -> ByteMatches, _ second: (ByteLanes) -> ByteMatches) -> (Int, Int) {
+        _countBytes(where: first, second)
+    }
+
+    /// Both forms of `countBytes`: a test's matches, its high bits spread through each lane (all ones or zeros,
+    /// free after a comparison), are subtracted from a counter of byte lanes, adding 1 where a lane matched.
+    @inlinable @inline(__always)
+    internal func _countBytes(where first: (ByteLanes) -> ByteMatches, _ second: (ByteLanes) -> ByteMatches) -> (Int, Int) {
+        let count = byteCount
+        var totals = (0, 0)
+        var offset = 0
+        // 64 bytes a pass, each test's four blocks into four counters of their own. A lane gains at most 1 a pass, so
+        // the counters are summed and cleared every 255 passes (16,320 bytes), before a lane could wrap.
+        while count &- offset >= 64 {
+            let passes = Swift.min((count &- offset) &>> 6, 255)
+            var (a0, a1, a2, a3) = (SIMD16<UInt8>.zero, SIMD16<UInt8>.zero, SIMD16<UInt8>.zero, SIMD16<UInt8>.zero)
+            var (b0, b1, b2, b3) = (SIMD16<UInt8>.zero, SIMD16<UInt8>.zero, SIMD16<UInt8>.zero, SIMD16<UInt8>.zero)
+            for _ in 0..<passes {
+                // Unsafe: unchecked loads. Safe: the passes were counted from `count - offset`, so the 64 bytes from
+                // `offset` are inside the span on every pass.
+                let v0 = ByteLanes(unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self))
+                let v1 = ByteLanes(unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 16, as: SIMD16<UInt8>.self))
+                let v2 = ByteLanes(unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 32, as: SIMD16<UInt8>.self))
+                let v3 = ByteLanes(unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 48, as: SIMD16<UInt8>.self))
+                a0 &-= first(v0)._fullLanes
+                a1 &-= first(v1)._fullLanes
+                a2 &-= first(v2)._fullLanes
+                a3 &-= first(v3)._fullLanes
+                b0 &-= second(v0)._fullLanes
+                b1 &-= second(v1)._fullLanes
+                b2 &-= second(v2)._fullLanes
+                b3 &-= second(v3)._fullLanes
+                offset &+= 64
+            }
+            totals.0 &+= Self._laneSum(a0, a1, a2, a3)
+            totals.1 &+= Self._laneSum(b0, b1, b2, b3)
+        }
+        // The last 0 to 63 bytes: whole blocks, at most 3 (so a lane gains at most 4 with the last block), then the
+        // rest, 1 to 15 bytes, as the last 16 bytes of the span with the lanes already counted cleared; a span
+        // shorter than 16 bytes is gathered a byte at a time into one block, its unused lanes cleared.
+        var (a, b) = (SIMD16<UInt8>.zero, SIMD16<UInt8>.zero)
+        while count &- offset >= 16 {
+            // Unsafe: an unchecked load. Safe: `offset + 16 <= count`.
+            let lanes = ByteLanes(unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self))
+            a &-= first(lanes)._fullLanes
+            b &-= second(lanes)._fullLanes
+            offset &+= 16
+        }
+        let rest = count &- offset
+        if rest > 0 {
+            let lanes: ByteLanes
+            let kept: SIMD16<UInt8>
+            let laneIndices = SIMD16<UInt8>(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+            if count >= 16 {
+                // The 16 bytes ending at the end: lanes `16 - rest` on are the bytes not yet counted.
+                lanes = ByteLanes(load(fromByteOffset: count &- 16, as: SIMD16<UInt8>.self))
+                kept = SIMD16<UInt8>(repeating: 0).replacing(with: 0xFF, where: laneIndices .>= SIMD16(repeating: UInt8(truncatingIfNeeded: 16 &- rest)))
+            } else {
+                var block = SIMD16<UInt8>.zero
+                for index in 0..<count {
+                    block[index] = load(fromByteOffset: index, as: UInt8.self)
+                }
+                lanes = ByteLanes(block)
+                kept = SIMD16<UInt8>(repeating: 0).replacing(with: 0xFF, where: laneIndices .< SIMD16(repeating: UInt8(truncatingIfNeeded: count)))
+            }
+            a &-= first(lanes)._fullLanes & kept
+            b &-= second(lanes)._fullLanes & kept
+        }
+        totals.0 &+= Self._laneSum(a, .zero, .zero, .zero)
+        totals.1 &+= Self._laneSum(b, .zero, .zero, .zero)
+        return totals
+    }
+
+    /// The sum of every lane of four counters, each lane at most 255: widened to 16 bits before adding.
+    @inlinable @inline(__always)
+    internal static func _laneSum(_ c0: SIMD16<UInt8>, _ c1: SIMD16<UInt8>, _ c2: SIMD16<UInt8>, _ c3: SIMD16<UInt8>) -> Int {
+        let sum = SIMD16<UInt16>(truncatingIfNeeded: c0) &+ SIMD16<UInt16>(truncatingIfNeeded: c1)
+            &+ SIMD16<UInt16>(truncatingIfNeeded: c2) &+ SIMD16<UInt16>(truncatingIfNeeded: c3)
+        return Int(sum.wrappedSum())
     }
 
     /// The offset of the first occurrence of `needle` at or after `start`, or `nil`: a boundary or a

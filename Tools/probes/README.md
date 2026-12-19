@@ -7,11 +7,13 @@ of throwaway probes run on an M1 Max (2026-11-19) and repeated on the M3 Ultra (
 
 | File | What |
 |---|---|
-| `../probe` | the entry point: `machine`, `insn`, `mem`, `bytes`, `all`, `compare`, `steps` (`Tools/probe --help`) |
+| `../probe` | the entry point: `machine`, `insn`, `core`, `mem`, `bytes`, `all`, `summary`, `compare`, `steps` (`Tools/probe --help`) |
 | `gen-insn.pl` | generates the instruction probe's C (one inline-asm loop per instruction and chain count) |
+| `gen-core.pl` | generates the core probe's C: execution widths, the mispredict penalty, and what fits in flight |
 | `mem.c` | the memory probe: latency, one-thread bandwidth, bandwidth by thread count |
 | `BytesProbe/` | a package depending on `../../../Bytes` (with swift-argument-parser): checksums, parallel DEFLATE lanes and segments |
 | `compare.pl` | `Tools/probe compare`'s engine |
+| `summary.pl` | `Tools/probe summary`'s engine: a result set's headline figures, derived from its tables |
 | `results/CHIP-DATE/` | reference result sets, one TSV per table |
 
 The C probes are compiled with `xcrun clang -O2 -mcpu=apple-m1 -Wall` into `~/Scratch/tools-cache.noindex/`
@@ -31,8 +33,9 @@ Tools/corpus fetch            # once per machine
 Tools/probe all               # about 1.5 minutes on an M3 Ultra, plus 1-2 minutes to build BytesProbe the first time
 ```
 
-`all` writes `machine.tsv`, `insn.tsv`, `insn-clock.tsv`, `mem-latency.tsv`, `mem-bandwidth.tsv`, `mem-threads.tsv`,
-`checksums.tsv`, `lanes.tsv`, and `segments.tsv` into `~/Scratch/probes/CHIP-YYYY-MM-DD/` (for example
+`all` writes `machine.tsv`, `insn.tsv`, `insn-clock.tsv`, `core-units.tsv`, `core-mispredict.tsv`, `core-window.tsv`,
+`mem-latency.tsv`, `mem-bandwidth.tsv`, `mem-threads.tsv`, `checksums.tsv`, `lanes.tsv`, `segments.tsv`, and
+`summary.tsv` (below) into `~/Scratch/probes/CHIP-YYYY-MM-DD/` (for example
 `M3-Ultra-2026-11-20`; `-2`, `-3`… when it exists), or `--save DIR`, and prints the directory. `--quick` takes about a
 third of the time with noisier numbers; `--no-bytes` skips BytesProbe (no Swift build, no corpus). Each probe runs on
 its own too, printing TSV to stdout: `Tools/probe insn --only tbl`, `Tools/probe mem latency`, `Tools/probe bytes
@@ -42,6 +45,35 @@ Measure on an idle machine: quit other apps, wait for Spotlight to finish indexi
 clone), and on a laptop, plug it in and turn Low Power Mode off. `machine.tsv` records the power source, Low Power
 Mode, and the load average at the start (`loadavg_1m`) and end (`loadavg_1m_end`), so a run on a busy machine can
 be recognized afterwards. Under load the numbers move in ways that look like hardware (below).
+
+### The headline figures: `summary`
+
+```sh
+Tools/probe summary Tools/probes/results/M3-Ultra-2026-12-16 ~/Scratch/probes/M4-Max-2027-01-10 | column -t -s $'\t'
+```
+
+One line per figure (figure, unit, a value per set): the chip, its cores, memory and P-core caches; the clock; what
+one P core starts per cycle (dispatch, integer adds, `add.16b`, L1 loads, stores, both); what stays in flight (the
+window, integer and vector rename registers, loads, stores); the mispredict penalty; the latency of a scalar `mul`,
+`add.16b`, and `udot`; L1, L2, and memory load latency; and the read bandwidth of one core at each level and of all
+cores. These are the figures the Fast Swift slide deck shows for a machine, so a new machine's deck numbers are one
+command away. A set without a table (sets before 2026-12-16 have no `core` tables) shows `-` for its figures.
+
+The rules, all applied to the set's own tables:
+
+- **Dispatch** is the best of the `nop`, register `mov`, and `mix` rows of `core-units` (the mixes feed several kinds
+  of unit at once, so none of them limits it). Loads per cycle are the better of `ldr x` and `ldr q`.
+- **The window** is the larger of the register-`mov` and the `add` + `add.16b` 1:1 sizes in `core-window`: register
+  movs are eliminated at rename and the mix splits its results between the two register files, so neither runs out of
+  rename registers first. The `add x` and `add.16b` sizes are the rename registers; `ldr` and `str` the queues.
+- **L1** is the working sets of `mem-latency` within 10% of the smallest's latency; **L2** the sets after those up to
+  three quarters of the P cluster's L2 (`hw.perflevel0.l2cachesize`; past that the chase meets other clusters' lines,
+  the system cache, and TLB misses, 60 to 350 cycles on the M3 Ultra); **memory** the sets of 128 MB and more. Each is
+  a range of cycles and of ns.
+- **One core's bandwidth** is `mem-bandwidth`'s smallest working set (L1), its largest set within three quarters of the
+  L2, and its largest set (memory); **all cores'** the best `mem-threads` row, with its thread count.
+
+`Tools/tests/probe.sh` checks the figures of `results/M3-Ultra-2026-12-16` and that its saved `summary.tsv` is current.
 
 ### Comparing
 
@@ -108,6 +140,37 @@ Each measurement is a loop entirely in inline asm (48 instructions, then `subs`/
   dies on an older chip. SME isn't measured (it needs streaming mode, a different kind of probe); `machine` reports it.
 - The operands' values don't matter to these instructions' timing; the tables (v1-v4) and constants are fixed.
 
+### `core`: widths, the mispredict penalty, and what fits in flight
+
+Three tables (`core-units.tsv`, `core-mispredict.tsv`, `core-window.tsv` in `all`), each a loop entirely in inline
+asm on one P core, in cycles of the same dependent-`add` calibration `insn` uses:
+
+- **`units`**: a 360-instruction loop body of one kind (`add x` chained and unchained, `eor x`, register `mov`,
+  `add.16b`, L1 `ldr x` and `ldr q`, `str x`, loads with stores, `nop`), or a repeating mix of kinds, with enough
+  independent registers that no chain limits; `per_cycle` is body instructions per cycle (`per_cycle_with_loop` adds
+  the loop's `subs`/`b.ne`). One kind's rate is how many units take it, or the dispatch limit if lower; the mixes'
+  best rate, when no kind in them is saturated, is the dispatch width. Unchained adds show the ALU count: chained ones
+  read a little lower (7.6 against 8.0 on the M3 Ultra). Register `mov`s run at the dispatch width: the renamer
+  removes them.
+- **`mispredict`**: one `cbz` on each byte of 4 MB, random (half zero) against all zero; the extra cycles over the
+  mispredicts (half the branches) are the penalty. The bytes' loads don't depend on the branch, so they run ahead and
+  the branch's input is ready: the figure is the refill, not a load's latency.
+- **`window`**: two pointer chases through 512 MB (every load a DRAM miss) interleaved, `ldr x1,[x1]`, N fillers,
+  `ldr x2,[x2]`, N fillers. While the second load and N fillers fit in the structure a filler uses, the misses
+  overlap and an iteration takes one miss; past it, two. `size` is the N where an iteration crosses 1.5 misses, plus
+  one for the load. Fillers: register `mov`s and a 1:1 mix of scalar and vector adds give the reorder window (the mix
+  needs no more registers of either kind than the window); `add x` the integer registers rename can hand out beyond
+  the architectural ones; `add.16b` the vector registers; L1 loads and stores the load and store queues. `nop`s take
+  no window entry on the M3 Ultra (no step to 2,048), so they print `>2048`. `sweep` prints every N's cycles. The
+  chases continue across measurements (else every measurement re-reads the same cached lines), and their pointers
+  are stored XORed with a key (next item).
+- **The pointer prefetcher**: the M3 and later have a data memory-dependent prefetcher that scans loaded lines for
+  values that look like pointers and fetches their targets. With plain pointers it runs both chases ahead of the
+  core, so the misses overlapped at any filler count up to 4,096 (nops and integer adds alike). Stored XORed, the
+  pointers don't look like pointers, and each chase costs one `eor` a step. `mem`'s single latency chase isn't
+  helped by it (the core asks for each line as soon as the prefetcher could), and its 512 MB latency matches this
+  probe's one-miss figure.
+
 ### `mem`: latency and bandwidth
 
 - **Latency** (`mem-latency.tsv`): a pointer chase through one pointer per 128-byte line (the line size), lines
@@ -164,6 +227,8 @@ which). Fixed parameters, so rows compare across machines:
   only from an idle run.
 - **Shared resources**: the memory and lanes tables move with other processes' memory traffic (the busy M3 Ultra's
   16 MB latency read 26-35 ns against 15 idle; every one-core GB/s row read about 0.89 of idle, the clock's ratio); the instruction table barely does once the clock is calibrated.
+- **Pointer chases are prefetched on M3 and later** when their pointers look like pointers (the `core` section): a
+  probe that needs misses to wait for the core stores its pointers scrambled.
 - **The machine's own background work** after moving to it (Spotlight and `mediaanalysisd` indexing new files) made
   one row read 2.2x slow on the M1 Max: run something unchanged first, or wait (AGENTS.md, "A second machine").
 
@@ -173,6 +238,8 @@ which). Fixed parameters, so rows compare across machines:
 |---|---|---|
 | `results/M3-Ultra-2026-11-20/` | M3 Ultra (24 P + 8 E), 256 GB, macOS 27.2.1, Xcode 27.3 | `Tools/probe all` on the idle machine (load 3.1 at the start), right after Bytes' full benchmark run `m3-final`. Bytes as of that run: the 128-byte-step `udot` Adler-32 and the parallel DEFLATE decoder that no longer falls back (no one-segment rows at any lane count). `tbl 4 regs` read 1.08 a cycle here, 1.33–1.39 in two other idle runs the same day: it is bimodal, so rerun `insn --only tbl` before reading much into it. |
 | `results/M3-Ultra-2026-11-29/` | M3 Ultra (`Mac15,14`, 24 P + 8 E), 256 GB, macOS 27.2.1 (26B131), Xcode 27.3 (27C5035i), Swift 6.4.4, clang 21.0.0 | `Tools/probe all` on the idle machine (load 1.98 at the start, 4.26 at the end from its own threads), Bytes at commit 331729b (clean tree). Against 11-20: CRC-32 1.09–1.17x faster from 256 KB to 32 MB (84–86 GB/s; CRC commits since then), the decoder's lanes 5–14% faster, segment counts identical, memory and instructions within noise. `tbl 4 regs` read the high mode, 1.29–1.33 a cycle in three runs (the 11-20 set's 1.08 was the low one), and `tbl 3 regs` 2.0 at 8 chains (1.59 on 11-20, a loaded run). `extra/`: the `tbl`/`tbx` reruns and `Tools/cpu-probe`'s `freq`, `insn` (`umaxv`, `tbx 3 regs`, `sha1c`, `sri`, `shrn`, `addp`, `cmhs`, `ld4`, `ld1 x4`), and `bandwidth` (by thread count, cache-sized and 256 MB) tables; kept out of the top level so `compare` doesn't read them as probes. |
+
+| `results/M3-Ultra-2026-12-16/` | M3 Ultra (`Mac15,14`, 24 P + 8 E), 256 GB, macOS 27.3 (26C62), Xcode 27.3 (27C47), Swift 6.4.4, clang 21.0.0 | `Tools/probe all` (load 2.54 at the start, 2.62 at the end), the first set with the `core` tables: 9 instructions a cycle at dispatch, 8 integer adds, about 3 loads and 2 stores, 4 vector ops; a 17.5-cycle mispredict; a window of about 665 instructions, 342 integer and 393 vector rename registers, 137 loads and 120 stores in flight. Clock 4.055 GHz. Instructions and memory match 11-29 within noise. Measured for the Fast Swift slide deck (`~/Scratch/fast-swift-deck.noindex`), whose machine figures all come from this set; `summary.tsv` lists them. |
 
 ### The M1 Max (historical, not a result set)
 

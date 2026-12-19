@@ -86,7 +86,8 @@ public struct SevenZipExtractionOptions: Sendable {
     /// Called by a writer before it writes a file, with the entry's index (for tests: delaying one entry forces an
     /// order on writers that would otherwise race).
     package var beforeWrite: (@Sendable (_ entry: Int) async -> Void)?
-    /// Called by verification before it decodes a folder, with the folder's index (for tests: cancelling mid-way).
+    /// Called by verification before it decodes a folder (once, before its first run: later runs may already be
+    /// decoding), with the folder's index (for tests: cancelling mid-way). Folders with no entry's data aren't decoded.
     package var beforeVerify: (@Sendable (_ folder: Int) async -> Void)?
     /// Called once the extraction's or verification's decoders are done, with the most decoder memory their budgets
     /// granted at once (the larger of the folder workers' and the writers'): for tests of ``decoderMemory``.
@@ -293,48 +294,21 @@ struct ExtractionLayout {
                 folders.append(.failed(.unsupportedFeature("a folder of \(size) bytes")))
                 continue
             }
-            // Segmented: LZMA2 alone over one pack stream splits at its dictionary resets.
-            var blocks: [(start: Int, unpacked: Int)] = []
-            var dictionary = 0
-            var packed = 0..<0
-            if folder.coders.count == 1, coder.method == Coder.Method.lzma2, folder.packedInputs.count == 1,
-               let byte = database.properties[coder.properties].first {
-                dictionary = FolderDecoder.lzma2DictionarySize(byte)
-                packed = database.packOffsets[stream]..<database.packOffsets[stream + 1]
-                // Unsafe: the mapping's bytes of the pack stream (checked against the file's size with the header).
-                // Safe: `archive.file` keeps the mapping alive for the scan, and the span doesn't outlive it.
-                let span = unsafe RawSpan(_unsafeBytes: archive.file.buffer(packed))
-                blocks = Self.lzma2Blocks(span, size: size) ?? []
-            }
-            var plan = Pending(folder: index, chunkStarts: [], chunkSegments: [], blocks: [], dictionarySize: dictionary)
+            // Segments: LZMA2 blocks merged to at least `minimumSegment`, or the whole folder.
+            let split = Self.lzma2Runs(folder, in: archive, size: size, minimumSegment: minimumSegment)
+            var plan = Pending(folder: index, chunkStarts: [], chunkSegments: [], blocks: [], dictionarySize: split?.dictionarySize ?? 0)
             plan.chunkStarts.reserveCapacity(size / chunkSize + 2)
-            // Segments: the blocks merged to at least `minimumSegment`, or the whole folder.
-            var runs: [(start: Int, end: Int, packedStart: Int, packedEnd: Int)] = []
-            if blocks.count >= 2 {
-                var runStart = 0
-                for next in 1...blocks.count {
-                    let end = next < blocks.count ? blocks[next].unpacked : size
-                    let packedEnd = next < blocks.count ? blocks[next].start : packed.count
-                    if end - blocks[runStart].unpacked >= minimumSegment || next == blocks.count {
-                        runs.append((blocks[runStart].unpacked, end, blocks[runStart].start, packedEnd))
-                        runStart = next
-                    }
-                }
-            } else {
-                runs.append((0, size, 0, 0))
-            }
-            for run in runs {
+            for run in split?.runs ?? [Run(output: 0..<size, packed: nil)] {
                 let first = plan.chunkStarts.count
-                var offset = run.start
+                var offset = run.output.lowerBound
                 repeat {
                     plan.chunkStarts.append(offset)
                     plan.chunkSegments.append(Int32(segmentCount))
                     offset += chunkSize
-                } while offset < run.end
-                let block: Range<Int>? = runs.count > 1 ? (packed.lowerBound + run.packedStart)..<(packed.lowerBound + run.packedEnd) : nil
+                } while offset < run.output.upperBound
                 // A block run's dictionary is capped at what it decodes to; the whole folder's coders at theirs.
-                let memory = FolderDecoder.memory(of: folder, in: database, output: block == nil ? nil : run.end - run.start)
-                plan.blocks.append((first..<plan.chunkStarts.count, block, memory))
+                let memory = FolderDecoder.memory(of: folder, in: database, output: run.packed == nil ? nil : run.output.count)
+                plan.blocks.append((first..<plan.chunkStarts.count, run.packed, memory))
                 segmentCount += 1
             }
             plan.chunkStarts.append(size)
@@ -386,6 +360,42 @@ struct ExtractionLayout {
         for segment in segments {
             segment.table.fail(segment.chunks, .cancelled)
         }
+    }
+
+    /// A part of a folder's output decoded on its own.
+    struct Run {
+        /// The folder's output it decodes.
+        var output: Range<Int>
+        /// Its LZMA2 blocks in the archive file, for a raw LZMA2 decoder; `nil`: the whole folder, through its coders.
+        var packed: Range<Int>?
+    }
+
+    /// A folder of LZMA2 alone over one pack stream, cut at its dictionary resets into runs of at least
+    /// `minimumSegment` bytes of output (the last may be shorter), each decodable on its own: `nil` for any other
+    /// folder, or one that makes a single run. Extraction's segments and verification's items both.
+    static func lzma2Runs(_ folder: Folder, in archive: ArchiveStorage, size: Int, minimumSegment: Int) -> (dictionarySize: Int, runs: [Run])? {
+        let database = archive.database
+        let coder = database.coders[folder.coders.lowerBound]
+        guard folder.coders.count == 1, coder.method == Coder.Method.lzma2, folder.packedInputs.count == 1,
+              let byte = database.properties[coder.properties].first else { return nil }
+        let stream = folder.firstPackStream
+        let packed = database.packOffsets[stream]..<database.packOffsets[stream + 1]
+        // Unsafe: the mapping's bytes of the pack stream (checked against the file's size with the header).
+        // Safe: `archive.file` keeps the mapping alive for the scan, and the span doesn't outlive it.
+        let span = unsafe RawSpan(_unsafeBytes: archive.file.buffer(packed))
+        guard let blocks = lzma2Blocks(span, size: size), blocks.count >= 2 else { return nil }
+        var runs: [Run] = []
+        var runStart = 0
+        for next in 1...blocks.count {
+            let end = next < blocks.count ? blocks[next].unpacked : size
+            let packedEnd = next < blocks.count ? blocks[next].start : packed.count
+            if end - blocks[runStart].unpacked >= minimumSegment || next == blocks.count {
+                let start = packed.lowerBound + blocks[runStart].start
+                runs.append(Run(output: blocks[runStart].unpacked..<end, packed: start..<(packed.lowerBound + packedEnd)))
+                runStart = next
+            }
+        }
+        return runs.count > 1 ? (FolderDecoder.lzma2DictionarySize(byte), runs) : nil
     }
 
     /// The dictionary resets of a raw LZMA2 stream of `size` bytes of output: where each block starts, packed and

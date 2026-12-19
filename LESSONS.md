@@ -27,7 +27,7 @@ Where to look:
   lookups on `isLookupVectorized`, previous bytes as unaligned loads: "UTF-8 validation: the standard library's slow
   path…"; what `@once`/`@callable(once)` closures cost or save, and what still specializes: "Called-once closures…";
   `rethrowing` limits (inference, `~Escapable` results, `@inlinable` with internal imports), byte groups in output
-  spans: "Moving clients onto Bytes' own API".
+  spans: "Moving clients onto Bytes' own API". Counting matches without a chain (four counters per test), a pointer-chasing prefetcher in probes, allocations predicted from string lengths: "Counting in vector lanes…".
 - Constant time (counts, branch lists, DIT): "Signing, constant time by counts, and partial specialization"; a borrow
   chain that became a branch, guard pages: "A benchmark pass on the M3 Ultra…".
 - `~Copyable` optionals, exclusivity between stored properties, `@inlinable` and access: "Growing buffers, checked
@@ -76,7 +76,8 @@ Where to look:
   set", "exFAT, FAT, and what a volume refuses" (hard links, flags, compression, exclusive renames, AppleDouble),
   "Decoding multi-unit streams in parallel" (one file's writes in order), "Names an archive repeats…" (folding per
   volume, spellings on exFAT/FAT, what each tool keeps), "Disk as a whole, reviewed" (deep trees, re-opens by path,
-  link chains, exact bounds), "Against xaea…" (another extractor's syscalls, file-system width re-measured).
+  link chains, exact bounds), "Against xaea…" (another extractor's syscalls, file-system width re-measured), "Claim
+  order in file system passes…" (neighbouring claims share files and folders, a width per phase, `linkat` scaling).
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
 - Linux (swift.org's images in Apple's `container`, the static SDK's exact toolchain, DNS through a loopback proxy,
   Linux's arm64 baseline, what isn't portable yet, making tests portable, swift-crypto as CryptoKit on macOS,
@@ -97,7 +98,8 @@ Where to look:
   (per-config keys in `project.xcproj`), "Build actions as mise tasks" (Tera in run scripts, variadic arguments),
   "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`);
   "The app against its command-line tool" (equal spans, `nonisolated async` on the main actor, launch cost, cold header
-  walks).
+  walks); a command-line tool's startup by stage, what dyld's binding costs per import and library: "Verifying split
+  folders, and what a Swift tool's launch costs".
 - Tooling, Instruments, LLDB, the Edit tool's traps: "Every zip method in Swift", "The second cleanup pass", "The
   survey's bugs", "Masked tables…". xctrace 27.3's `show`, `triage`, and recording options (annotated source of the
   real function, not an inlined node; stdin without end-of-file; sampling recordings that lock each other out;
@@ -3641,3 +3643,85 @@ results, `RawSpan.integer(at:byteCount:_:)`, value-generic `Padding<N>`/`Reserve
 - **Stop a job by its process tree, not its group**: SwiftPM's compiler and test children start their own process
   groups, so killing the job's group left `swift-frontend`s running. `Tools/job stop` walks descendants by parent
   PID and start time (`stop_tree`), TERM then KILL.
+
+## Counting in vector lanes, and probing a core that prefetches pointers (2026-12-17)
+
+Numbers: `Bytes/Benchmarks/RESULTS.md` ("`RawSpan.countBytes`"), `FastSwiftExamples/RESULTS.md` ("Finding bytes",
+"Where versions 0 and 1 allocate"), `Tools/probes/README.md` (`core`, `summary`).
+
+- **A counting loop with one counter per test is a latency chain**, like the OR-accumulate scan (2026-12-07): each
+  block's `sub.16b` into a counter waits 2 cycles for the last, so one 16-byte block every 2 cycles, 32 GB/s at
+  4.05 GHz however few instructions the loop has. Four counters per test (one per block of a 64-byte pass) make it
+  throughput-bound: two tests, 16 vector ops per 64 bytes, 59 GB/s measured; one test, 107 GB/s, near the L2's 114.
+  Finding tools (`bitmask` + popcount per block) are the wrong shape for counting: 10.8 GB/s.
+- **A comparison's lanes are already full**, so `cmeq` then `sub` counts a match with no `and #1`; spreading a high-bit
+  mask with `sshr #7` (`ByteMatches._fullLanes`) is free after a compare and one instruction after `nonASCII`.
+- **A constant `.none` second test costs nothing**: `countBytes(where:)` is the two-test core with `{ _ in .none }`,
+  and LLVM drops the second set of counters (4 `cmeq` + 4 `sub` per 64 bytes, checked with `Tools/loops`).
+- **A closure-taking `@inline(__always)` API has no loop of its own to gate**: `Tools/loops` on the library target
+  finds "no loops". Gate a concrete caller in the benchmark target (`BytesBenchmarks` rows in `codegen-gates.tsv`).
+- **The M3's data memory-dependent prefetcher chases pointers it finds in memory**: a pointer-chase window probe
+  overlapped its misses at any filler size until the stored pointers were XOR-scrambled (and unscrambled with an
+  `eor` per hop). Latency probes over random chains are unaffected (the prefetcher can't run ahead of a random
+  chain far enough to matter), but anything that relies on misses *not* overlapping must scramble.
+- **Strings predict their allocations**: Swift stores up to 15 UTF-8 bytes inline, so a `String`-based header parser's
+  mallocs are the lines, values, and names over 15 bytes plus collection growth (73 for the 747-byte head, exactly).
+  Measure by cutting the code off after each stage (`HeaderStages.swift`) and reading the malloc count per row.
+- **Count the fixture, don't copy its description**: the sample head was described as "15 headers, 763 bytes" in every
+  document; compiling the literal gave 14 headers, 747 bytes.
+- **A lookup written as control flow mispredicts on random data**: Base64's character `switch` (ranges, or an `if`
+  chain, which LLVM compiles identically and merges) ran 2.4–6.3x slower than a table, with 36–49% of cycles
+  discarded, at the same or fewer instructions. A 64-case switch becomes a lookup table in a group loop (no
+  mispredicts) but a jump table in a one-character loop (the slowest). Measure branchy code on input as random as
+  the real data: a patterned fixture made the same switches 2–3x faster (`FastSwiftExamples/RESULTS.md`, "Side
+  experiment").
+
+## Claim order in file system passes, and a width per phase (2026-12-18)
+
+Disk/RESULTS.md and Unwrap/RESULTS.md, 2026-12-17 and 2026-12-18; `Writeups/Unwrap-Performance-Plan-2026-12-17.md`.
+
+- **Workers that claim neighbouring items share their files and folders.** Moving Disk's passes from strided lanes to
+  `forEachClaimed` in order (a cleanup, no measurement asked for) doubled Xcode's hard-link pass (3.2 → 6.2 s): the
+  `.xip`'s links are in archive order, two in three name the same file as the one before, and the next file's links
+  go into the same sibling folders. Spread the claims (slot `k` → item `(k % w) * stride + k / w`, slots past the end
+  doing nothing) so workers start `stride` items apart, whatever drift would do. Grouping each file's links on one
+  worker gained nothing more. A shared primitive swapped in for a hand-written loop changes the work's order: time the
+  callers, not just the instruction counts (CPU time and instructions were unchanged here; only the wall time moved).
+- **A phase with the machine to itself has its own best width.** `linkat`, file creation and `mkdirat` from threads
+  of their own all peak at 6 on the M3 Ultra (its performance cores to an L2 cluster) and fall at 7 (links 12.8 →
+  8.7 K/s); the writers' file system lanes, beside running decoders, stay best at 5. Disk's passes now have
+  `passWidth` (cluster cores) beside `fileSystemWidth`. Find a width with a probe of the bare call on threads of its
+  own, then confirm on the real workload.
+- **A test sweep over widths has to leave remainders.** Every existing test passed with the spread slots miscounted
+  (items silently skipped); widths 1–7 over 13 links and 7 folders caught it at four widths.
+- **A benchmark has to have the real input's order, not just its counts.** Disk's hard-link row (each folder's links
+  together, one link a file) showed no difference between the loops; the same counts laid out as the `.xip` has them
+  (a file's links in 4 sibling folders, one after another) showed 763 → 436 ms.
+
+## Verifying split folders, and what a Swift tool's launch costs (2026-12-18)
+
+Numbers: `Native7z/RESULTS.md` and `Unwrap/RESULTS.md`, 2026-12-18.
+
+- **A parallel path for one operation doesn't cover its siblings.** Extraction split LZMA2 folders into segments in
+  2026-11; verification of the same folder stayed on one thread (big.7z: 7.48 s against `7zz t`'s 0.56 s) because the
+  run planning lived inside extraction's layout. Factored out, both share it, and verification combines each entry's
+  CRC from its runs' pieces (`CRC32.combine`). When a mode gets parallel, list the other modes reading the same data
+  (verify, list, read-through) and time each against the reference tool.
+- **Pieces' merges must cover every item, not only those in some piece.** An empty entry at a split folder's start
+  fell in no run and went unchecked; the merge now walks the folder's entries, not the runs' ranges.
+- **A Swift command-line tool's launch, by stage** (a scratch executable linking the same modules and returning at
+  chosen points; instructions from `time -l`, medians): a Swift "hello" with Foundation 23.5 M (async: 24.9 M);
+  `unwrap` returning at the top of `main` 45.9 M; after swift-argument-parser's parse +9.1 M; listing a one-file zip
+  +1.8 M; `--help` +8 M. Page faults differ by 17, so the 21 M before `main` is CPU work.
+- **What's before `main` is dyld binding imports**: profiles of 800 launches each (`xctrace record --all-processes`
+  while a loop runs, read with `Tools/profile --trace`) put the difference in `GenericTrie::find`, `parse_segment_command`,
+  and `hasExportedSymbol`. C programs importing exactly the binary's symbols from one library, against a baseline
+  loading the same libraries: libSystem's 137 cost 39 K instructions each (dyld searches its ~40 re-exported
+  sub-libraries in turn), libswiftCore's 927 about 10 K each, Foundation's 67 and Concurrency's 82 next to nothing.
+  Lazy binding (`-no_fixup_chains`) is worse (+3 M): most imports are data (descriptors, metadata), bound at load either
+  way.
+- **Binding libSystem's sub-libraries directly saves the re-export walk**: passing `/usr/lib/system/*.tbd` to the
+  linker before libSystem makes the imports name `libsystem_kernel`, `libsystem_c`, … (the linker allows it): 137
+  imports +6.4 M → +1.8 M in C, `unwrap` −3.8 M a launch (−7%). The risk: a symbol Apple moves between sub-libraries
+  in a later macOS fails the launch (the umbrella would have found it), which is why the linker doesn't do this itself.
+  Declined for shipped tools (2026-12-18): compatibility over 0.4 ms.

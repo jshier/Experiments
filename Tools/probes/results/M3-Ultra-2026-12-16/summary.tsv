@@ -1,0 +1,36 @@
+figure	unit	M3-Ultra-2026-12-16
+chip	name	Apple M3 Ultra
+performance cores	cores	24
+efficiency cores	cores	8
+memory	GB	256
+P-core L1 data cache	KB	128
+P-core L2 (shared by a cluster)	MB	16 (/6)
+clock	GHz	4.05
+instructions started (dispatch)	per cycle	9.0
+integer adds	per cycle	8.0
+vector ops (add.16b)	per cycle	4.0
+L1 loads	per cycle	2.9
+L1 stores	per cycle	2.0
+loads + stores	per cycle	3.6
+instructions in flight (window)	instructions	670
+integer rename registers (adds in flight)	instructions	342
+vector rename registers (add.16b in flight)	instructions	393
+loads in flight	loads	137
+stores in flight	stores	120
+branch mispredict	cycles	17.5
+scalar add	cycles	1 (the calibration)
+scalar mul	cycles	3.0
+vector add (add.16b)	cycles	2.0
+udot.4s	cycles	3.0
+L1 load	cycles	4.0
+L1 load	ns	0.99-1.02
+L1 load	working sets	to 128 KB
+L2 load	cycles	14.7-34.8
+L2 load	ns	3.64-8.59
+L2 load	working sets	192 KB to 12288 KB
+memory load	cycles	484-531
+memory load	ns	119-131
+one core reads, L1	GB/s	131.2
+one core reads, L2	GB/s	113.1
+one core reads, memory	GB/s	79.3
+all cores read, memory	GB/s	254 (28 threads)

@@ -32,12 +32,19 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `unwrap` (its command in the `UnwrapCommand` library, which the app embeds) | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `PLAN.md`, `WRITEUP.md` |
-| `Unwrap` | macOS app (TCA26, Xcode project; Nunarchiver until 1.1) replacing Archive Utility, embedding the `unwrap` tool (`Contents/Helpers/unwrap`, installed from Settings); build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Unwrap/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `publish`, `bench`, `icons`; notarizing uploads to Apple and publishing makes a public GitHub release on jshier/Unwrap and pushes the casks in jshier/homebrew-tap (`~/Code/Unwrap`, `~/Code/homebrew-tap`): both the user's call; `bench` and any launch of the app pass `--args -RevealsExpandedItems NO`, else a Finder window per archive) | `RESULTS.md` |
+| `Unwrap` | macOS app (TCA26, Xcode project; Nunarchiver until 1.1) replacing Archive Utility, embedding the `unwrap` tool (`Contents/Helpers/unwrap`, installed from Settings); build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Unwrap/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `publish`, `bench`, `icons`; notarizing uploads to Apple and publishing makes a public GitHub release on jshier/Unwrap and pushes the casks in jshier/homebrew-tap (`~/Code/Unwrap`, `~/Code/homebrew-tap`): both the user's call; `bench` and any launch of the app pass `--args -RevealsExpandedItems NO`, else a Finder window per archive) | `RESULTS.md`; `COMPARISONS.md` (`mise run compare`: the CLI against the release and every other tool) |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md`, `COMPARISON.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
 | `SwiftWASMFetch` | The web Fetch API from Swift compiled to WebAssembly (JavaScriptKit); open-source toolchain `swift-6.4.3` plus its wasm Swift SDK (Xcode's can't target wasm); `./run` packages it and drives it under Node against the local Firewalk server | `README.md` |
 | `ListLaziness` | Xcode project (macOS and iOS app): what SwiftUI's `List` reads from its collection versus which row bodies it evaluates, per step; `LazyRows`, lazy row handles over any collection; `./run.sh [--ios] [--lazy indices\|ids] [MODE…]`, `--checks` | `RESULTS.md` |
+| `AsyncSequenceLaziness` | Standalone: what an `AsyncSequence` chain (`compactMap(\.property).first(where:)`) pulls from its source, over custom sequences, `AsyncStream`s, Combine's `.values`, and `FileHandle.bytes.lines`; what each source's producer is told when the consumer stops (`onTermination`, `onCancel`, cancellation, `yield`'s result); `.lazy`, which ends a source (`Sendable` iterators, `AsyncStream`, `AsyncThrowingStream`) when its iterator is released early (a cancelled `next()` in a `Task.immediate`); `swift run laziness` prints both tables | `RESULTS.md` |
 | `NativeISO8601`, `*Benchmark` | Smaller benchmarks | READMEs |
+
+**Standalone experiments** (for now, those the user asks for as such: `AsyncSequenceLaziness`) depend on nothing in
+this repository: Xcode's toolchain and the SDK only, no Bytes or its support products (`BytesTesting`,
+`BytesTestSupport`), no `Tools/toolchains.json` entry. Their tests are plain Swift Testing, with `.timeLimit` as the
+hang detector where the shared rules say `.ownThreads`. The rules about the shared packages (Bytes first, Shared
+designs, support products) don't apply to them; the rest (measure, no warnings, SwiftFormat, scratch, cleanup) do.
 
 Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark); baselines in each
 package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
@@ -194,7 +201,7 @@ One line each; the reference is `Tools/README.md`.
 | `disk-space [--check GB]` | Free, available (with purgeable), and opportunistic space: use instead of `df` before large writes |
 | `untracked -- CMD` | Runs CMD as a launchd job, outside provenance tracking |
 | `socket-ceiling` | The kernel's local-socket throughput: the ceiling for networking benchmarks |
-| `cpu-probe`, `probe` | What a core can do (clock, instruction latency/throughput, memory); `probe all`/`compare` across Macs (`Tools/probes/README.md`) |
+| `cpu-probe`, `probe` | What a core can do (clock, instruction latency/throughput, widths, what stays in flight, mispredict penalty, memory); `probe all` per Mac, `summary` (headline figures) and `compare` across Macs (`Tools/probes/README.md`) |
 | `toolchain` | Non-Xcode toolchains: list, install, register, run with one |
 | `linux image\|swift\|shell\|cross\|exec\|sdk\|list\|prune` | Swift on Linux arm64 in Apple's `container`, swift.org's image for the compiler in use on the newest Ubuntu: `swift PKG build\|test\|run` in the full image, `cross` with the matching static Linux SDK on the Mac, `exec` a Linux program in the slim image; `list`/`prune` what Linux work leaves (images, builds, SDKs, containers) |
 | `test-data`, `corpus` | `TestData/` sets (downloaded and pinned, or generated); the compression corpus in `~/Scratch/corpus.noindex` |
@@ -258,7 +265,9 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   input can expand; reserve from claims with a cap.
 - **Compare with the real tool, item by item** (manifests of every attribute) before believing what it reportedly
   does; find its rules from every file, in its units.
-- **File systems**: APFS creation peaks around 4–8 threads; keep CPU work outside the file-system limiter. A nearly full
+- **File systems**: APFS creation and links peak at a cluster's performance cores (6 on the M3 Ultra) with nothing
+  else running, 5 lanes beside decoders; keep CPU work outside the file-system limiter. Parallel file system work
+  claims spread items, not neighbours (they share files and folders). A nearly full
   volume inflates kernel-heavy rows (`Tools/disk-space`); benchmark output goes in a `*.noindex` directory.
 - Swift's `&>>` binds tighter than `&*`: parenthesize. Foundation's file APIs decompose names; compare paths by `utf8`.
 

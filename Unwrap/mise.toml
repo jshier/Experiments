@@ -13,6 +13,8 @@
 #   mise run publish [--dry-run] [--tap DIR] [--notes FILE] [EXPORT]   GitHub release on jshier/Unwrap and the casks in
 #                                                    jshier/homebrew-tap (public: --dry-run sends nothing)
 #   mise run bench [--app APP] [--rounds N] [--xcode] [--keep] [ARCHIVE...]   the app's baseline (RESULTS.md)
+#   mise run compare [--old UNWRAP|none] [--new UNWRAP] [--rounds N] [--out DIR] [SET...]   `unwrap` against an older
+#                                                    one and each format's usual tool (Scripts/compare-cli; --help)
 #   mise run icons                                   AppIcon and AppIcon-Debug, drawn by Icon/make-icon.swift
 #
 # The two builds are separate apps: their own names, bundle identifiers (com.jonshier.Unwrap,
@@ -1108,3 +1110,8 @@ run = [
   "swift Icon/make-icon.swift Unwrap/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
   "swift Icon/make-icon.swift --debug Unwrap/Assets.xcassets/AppIcon-Debug.appiconset/AppIcon.png",
 ]
+
+[tasks.compare]
+description = "Time the unwrap tool against an older one (default: the installed app's) and each format's usual tool, interleaved (COMPARISONS.md)"
+quiet = true
+run = "Scripts/compare-cli"

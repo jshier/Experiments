@@ -496,3 +496,31 @@ included):
 
 The wall barely moves (one derivation is on the critical path either way, and the load average was 11 from other
 work): what's saved is the other workers' CPU.
+
+## Verification splits a folder of LZMA2 blocks (2026-12-18; Apple M3 Ultra 24P+8E, macOS 27.3, Xcode 27.3)
+
+`unwrap -t big.7z` took 7.48 s on one thread against `7zz t`'s 0.56 s: verification decoded each folder on one worker,
+and big.7z is one folder (LZMA2:18, 4.8 GB out) of many blocks, which extraction already split into segments.
+Verification now cuts such a folder into the same runs (`ExtractionLayout.lzma2Runs`, factored out of extraction's
+planning: blocks merged to `minimumSegment`, 16 MiB), decodes them in parallel with a raw LZMA2 decoder, keeps each
+run's CRC of every entry's bytes in it, and folds an entry's pieces with Bytes' `CRC32.combine`. Whole folders check
+their entries directly, as before.
+
+| `big.7z` | Wall | User |
+|---|---:|---:|
+| `unwrap -t` before | 7.48 s | 7.47 s |
+| `unwrap -t` now (SwiftPM build, 3 runs) | 0.36–0.62 s | 8.41–8.62 s |
+| `7zz t` | 0.55–0.59 s | 8.57 s |
+
+Same CPU, 12–20× less wall. `sdk.7z` (one block) is unchanged at 0.22 s, as is `7zz t`.
+
+What a split folder reports differs in one way: a run that fails to decode fails only the entries with bytes in it,
+and the runs after it are still checked; a whole folder fails every entry from the failing one on. Extraction already
+behaved this way per segment.
+
+Tests: `CraftedTests.verificationCombinesRuns` (stored LZMA2 chunks of 300, 200, 250, 150 bytes; entries across runs,
+one across three; a wrong CRC; an undecodable chunk with intact sizes; an empty first entry with a wrong CRC; one run
+per block, two blocks a run, and the whole folder; one worker and three), and `verifiesEveryFixture` with a run per
+block on `lzma2-blocks`, `solid-blocks` and `lzma2`. The test failed with the combined length off by one byte. Review
+found the empty first entry unchecked in split folders (no run holds it); fixed: the merge covers every entry of the
+folder.

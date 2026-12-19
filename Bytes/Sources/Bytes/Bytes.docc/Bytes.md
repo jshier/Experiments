@@ -81,7 +81,7 @@ Beyond the types below, `Bytes` extends the standard library (DocC can't link th
 `copyBytes(within:toByteOffset:)` on `MutableRawSpan` and `MutableSpan<UInt8>`; one value at an offset without a
 cursor, `read(_:_:at:)` (a byte group, or a record in a byte order) and `read(_:at:)` (a record), and `bytes(from:)`
 (empty past the end) on `RawSpan`; `hasPrefix`, `hasSuffix`,
-`bytesEqual`, `containsByte(where:)`, `isASCII`, `firstByteOffset(where:)`, `firstByteOffset(where:from:)`,
+`bytesEqual`, `containsByte(where:)`, `isASCII`, `countBytes(where:)` and `countBytes(_:_:)` (two counts in one pass), `firstByteOffset(where:)`, `firstByteOffset(where:from:)`,
 `firstByteOffset(of:from:)` (a byte group or a span of any length), `commonPrefixLength(at:and:from:maxLength:)`,
 and its unchecked form `unsafeCommonPrefixLength` on `RawSpan`; `byteBlock(at:)` and `byteBlock(at:padding:)` on `RawSpan`
 (see ``ByteBlock``); `chunks(of:)` on `RawSpan`, its whole fixed-size chunks as a typed view (`InlineArray<n, UInt8>`
