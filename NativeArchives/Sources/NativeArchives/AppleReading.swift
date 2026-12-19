@@ -1,3 +1,4 @@
+import Bytes
 import Disk
 import Foundation
 import NativeAEA
@@ -8,6 +9,18 @@ protocol AppleArchiveFormat: Sendable {
     @concurrent func forEachEntry(options: AEAReadOptions, _ body: @escaping (AAEntry) -> Void) async throws(AEAError) -> AEAStatistics
     @concurrent func verify(options: AEAReadOptions) async throws(AEAError) -> AEAStatistics
     func close()
+    /// A walk giving each entry's header to `decide`, and the entries it reads to the bodies.
+    func readContents(
+        options: AEAReadOptions, selecting decide: (_ entry: StreamEntryHeader, _ names: RawSpan) -> EntryDecision,
+        range: Range<Int>?, verifies: Bool, begin: (StreamEntryHeader) -> ContentFlow, piece: (RawSpan) -> ContentFlow,
+        end: (StreamEntryHeader, ContentCheck<AEAError>) -> ContentFlow
+    ) async throws(AEAError) -> Bool
+    /// The entries at `locations` (a walk's), read without walking where the format allows.
+    func readContents(
+        at locations: some Collection<StreamEntryLocation>, options: AEAReadOptions, range: Range<Int>?, verifies: Bool,
+        begin: (StreamEntryLocation) -> ContentFlow, piece: (RawSpan) -> ContentFlow,
+        end: (StreamEntryLocation, ContentCheck<AEAError>) -> ContentFlow
+    ) async throws(AEAError) -> Bool
 }
 
 extension AEAArchive: AppleArchiveFormat {}
@@ -25,27 +38,13 @@ struct AppleReading<Format: AppleArchiveFormat>: ArchiveReading {
     }
 
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
-        try await appleSummary { () async throws(AEAError) in try await archive.extract(into: destination, options: options.aea) }
-    }
-
-    @concurrent func list(options: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        do throws(AEAError) {
-            _ = try await archive.forEachEntry(options: options.read) { entry in
-                let kind: ArchiveEntry.Kind = switch entry.header.type {
-                // (A cluster's names: Apple Archive's and cpio's; a link to an earlier path: tar's.)
-                case .regularFile?: entry.header.hardLinkCluster == nil && entry.header.hardLinkTarget == nil ? .file : .hardLink
-                case .directory?: .directory
-                case .symbolicLink?: .symbolicLink
-                default: .other
-                }
-                body(ArchiveEntry(
-                    path: entry.path, kind: kind, size: entry.size, linkTarget: entry.linkTarget,
-                    modificationTime: entry.header.modificationTime
-                ))
-            }
-        } catch {
-            throw .appleArchive(error)
-        }
+        var aea = options.aea
+        // A selection: the walk asks the filter per entry (a catalog would be a second walk, a second decode).
+        let filter = options.selection.map(SelectionFilter.init)
+        aea.filter = filter
+        var summary = try await appleSummary { () async throws(AEAError) in try await archive.extract(into: destination, options: aea) }
+        summary.unmatched = filter?.unmatched ?? []
+        return summary
     }
 
     /// The first failure is thrown.
@@ -114,11 +113,6 @@ struct CompressedFileReading: ArchiveReading {
         try await appleSummary { () async throws(AEAError) in try await file.extract(into: destination, name: name, options: options.aea) }
     }
 
-    /// One file, its size unknown without decoding (gzip's trailer has it modulo 2^32 for one member only).
-    @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        body(ArchiveEntry(path: name, kind: .file, size: 0, linkTarget: nil, modificationTime: nil))
-    }
-
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(AEAError) {
             _ = try await file.verify(options: options.read)
@@ -177,5 +171,272 @@ extension Archive {
                 throw .appleArchive(error)
             }
         }
+    }
+}
+
+extension AppleReading {
+    /// A walk of the headers, recording each (its data passed, decoded and dropped where the stream is compressed):
+    /// each entry's place in the walk its location.
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        var catalog = ArchiveCatalog()
+        catalog.archiveID = options.archiveID
+        do throws(AEAError) {
+            _ = try await archive.readContents(
+                options: options.aeaReadOptions(listing: true), selecting: { header, names in
+                    Self.record(header, names: names, in: &catalog)
+                    return .skip
+                }, range: nil, verifies: options.verifies,
+                begin: { _ in .skipEntry }, piece: { _ in .skipEntry }, end: { _, _ in .continue }
+            )
+        } catch {
+            throw Self.wrap(error)
+        }
+        return catalog
+    }
+
+    /// One walk: each header recorded and matched as it comes, the selected entries read, and the walk stopped once
+    /// every exact path has matched (with ``ContentRequest/Occurrence/first``, no globs, entries' scope). Items of a
+    /// catalog: a walk stopped after the last.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        if case let .items(indices, of) = request.entries,
+           indices.allSatisfy({ of.locations[$0].primary >= 0 && of.locations[$0].secondary >= 0 }) {
+            return try await read(indices, of: of, request: request, options: options, into: &sink)
+        }
+        var catalog: ArchiveCatalog
+        var wanted: Set<Int> = []
+        var last = -1
+        let selection: EntrySelection?
+        switch request.entries {
+        case let .items(indices, of):
+            catalog = of
+            wanted = Set(indices)
+            last = indices.max() ?? -1
+            selection = nil
+        case let .selection(chosen):
+            catalog = ArchiveCatalog()
+            catalog.archiveID = options.archiveID
+            selection = chosen
+        }
+        var result = ContentReadResult()
+        var matched = [Bool](repeating: false, count: selection?.selectors.count ?? 0)
+        var remaining = matched.count
+        var seen: Set<ArchivePath> = []
+        var pastLast = false
+        var foundAll = false
+        let stopsWhenFound = selection?.canStopWhenFound == true
+            && request.occurrence == .first
+        // Following links, each path's first entry claims it, and entries beneath an earlier link or file are skipped
+        // (`PathClaims`): decided from the entries passed, as a whole walk and the catalog's resolver decide.
+        let followsLinks = request.followsLinks && selection != nil
+        var claims = PathClaims()
+        // Exact paths through links, resolved against the claims as the walk goes.
+        var throughLinks = stopsWhenFound && followsLinks ? WalkLinkResolution(selection!) : nil
+        // Selectors whose entry was behind the walk when found: `Archive.read` resolves them in the catalog and reads
+        // them by location.
+        var behind: [Int] = []
+        let progress = options.progress?.slot(0)
+        do throws(AEAError) {
+            result.stoppedEarly = try await archive.readContents(
+                options: options.aeaReadOptions(listing: false), selecting: { header, names in
+                    guard let selection else {
+                        if header.index > last {
+                            pastLast = true
+                            return .stopWalk
+                        }
+                        return wanted.contains(header.index) ? .read : .skip
+                    }
+                    let index = Self.record(header, names: names, in: &catalog)
+                    let path = catalog.path(at: index)
+                    var reads = false
+                    var status = PathClaims.Status.claimant
+                    if followsLinks {
+                        // New claims matter only to probes waiting on one.
+                        if throughLinks != nil { claims.collectsClaims = throughLinks!.isWaiting }
+                        status = claims.record(path, kind: catalog.kinds[index])
+                        // Never the root (an empty name), nor an entry beneath an earlier link or file.
+                        if status == .shadowed || path.count == 0 { return .skip }
+                    }
+                    if let selector = selection.matchMatchingSelector(path),
+                       request.occurrence == .all || (followsLinks ? status == .claimant : seen.insert(path).inserted) {
+                        reads = true
+                        if !selection.matchesAll, !matched[selector] {
+                            matched[selector] = true
+                            remaining -= 1
+                        }
+                    }
+                    // Only a symbolic link, or a claim a probe waits on, can change what a selector resolves to.
+                    if throughLinks != nil, header.kind == .symbolicLink || !claims.recentClaims.isEmpty {
+                        throughLinks!.update(entry: index, status: status, claims: claims, catalog: catalog, matched: matched)
+                        claims.recentClaims.removeAll(keepingCapacity: true)
+                        for outcome in throughLinks!.outcomes where !matched[outcome.selector] {
+                            matched[outcome.selector] = true
+                            remaining -= 1
+                            if outcome.behind { behind.append(outcome.selector) } else { reads = true }
+                        }
+                        // Every selector found, the last behind: nothing later can change the answers.
+                        if !reads, remaining == 0 {
+                            foundAll = true
+                            return .stopWalk
+                        }
+                    }
+                    return reads ? .read : .skip
+                }, range: request.range, verifies: options.verifies,
+                begin: { header in
+                    sink.begin(catalog[header.index])
+                }, piece: { bytes in
+                    progress?.add(entries: 0, bytes: bytes.byteCount)
+                    return sink.piece(bytes)
+                }, end: { header, check in
+                    progress?.add(entries: 1, bytes: 0)
+                    let flow = sink.end(catalog[header.index], verification: Verification(check, Self.wrap))
+                    // Every exact path found: nothing later can match.
+                    guard flow == .continue, stopsWhenFound, remaining == 0 else { return flow }
+                    foundAll = true
+                    return .stop
+                }
+            )
+        } catch {
+            throw Self.wrap(error)
+        }
+        // A stop because every selector was found, or past the last item asked for, isn't the sink's.
+        let stoppedBySink = result.stoppedEarly && !foundAll && !pastLast
+        result.stoppedEarly = stoppedBySink
+        if let selection {
+            result.unmatched = zip(selection.selectors, matched).compactMap { $1 ? nil : $0 }
+            // Selectors found behind the walk through a link stay unmatched here: `Archive.read` resolves them in the
+            // catalog and reads them by location.
+            result.unmatched += behind.map { selection.selectors[$0] }
+            // Stopped (every selector found, or the sink): the entries after the stop weren't recorded.
+            catalog.isComplete = !foundAll && !stoppedBySink
+            result.catalog = catalog
+        }
+        return result
+    }
+
+    /// Records `header` (its name and link target in `names`) in `catalog`.
+    ///
+    /// - Returns: Its index in the catalog.
+    @discardableResult
+    static func record(_ header: StreamEntryHeader, names: RawSpan, in catalog: inout ArchiveCatalog) -> Int {
+        let kind: ArchiveItem.Kind = switch header.kind {
+        case .file: .file
+        case .directory: .directory
+        case .symbolicLink: .symbolicLink
+        case .hardLink: .hardLink
+        case .other: .other
+        }
+        // Unsafe: the name's and target's bytes, copied into the catalog within the call.
+        return names.extracting(header.path).withUnsafeBytes { name in
+            let target = header.linkTarget.map { names.extracting($0).withUnsafeBytes { unsafe Array($0) } }
+            return unsafe catalog.append(
+                name: name, kind: kind, size: header.size, storedSize: header.location.dataSize < 0 ? nil : header.location.dataSize,
+                modificationTime: header.modificationTime, mode: header.mode, linkTarget: target, isEncrypted: false,
+                location: ArchiveItem.Location(primary: header.location.headerOffset, secondary: header.location.dataOffset),
+                hardLinkCluster: header.hardLinkCluster
+            )
+        }
+    }
+
+    static func wrap(_ error: AEAError) -> ArchiveError {
+        error.isCancellation ? .cancelled : .appleArchive(error)
+    }
+}
+
+extension CompressedFileReading {
+    /// One item: the decompressed name, its size unknown without decoding.
+    func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        var catalog = ArchiveCatalog(reservingCapacity: 1)
+        catalog.archiveID = options.archiveID
+        catalog.append(
+            name: Array(name.utf8), kind: .file, size: nil, storedSize: nil, modificationTime: nil, mode: nil,
+            linkTarget: [UInt8]?.none, isEncrypted: false, location: ArchiveItem.Location(primary: 0)
+        )
+        return catalog
+    }
+
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        let catalog = try await catalog(options: options)
+        let (indices, unmatched) = ContentSelection.indices(for: request, in: catalog)
+        var result = ContentReadResult()
+        result.unmatched = unmatched
+        if case .selection = request.entries { result.catalog = catalog }
+        guard !indices.isEmpty else { return result }
+        let item = catalog[0]
+        let progress = options.progress?.slot(0)
+        do throws(AEAError) {
+            result.stoppedEarly = try await file.readContents(
+                options: options.aeaReadOptions(listing: false), selecting: { _, _ in .read }, range: request.range, verifies: options.verifies,
+                begin: { _ in sink.begin(item) },
+                piece: { bytes in
+                    progress?.add(entries: 0, bytes: bytes.byteCount)
+                    return sink.piece(bytes)
+                }, end: { _, check in
+                    progress?.add(entries: 1, bytes: 0)
+                    return sink.end(item, verification: Verification(check, AppleReading<StreamArchive>.wrap))
+                }
+            )
+        } catch {
+            throw AppleReading<StreamArchive>.wrap(error)
+        }
+        return result
+    }
+}
+
+extension AppleReading {
+    /// Items of a walk's catalog, read by their locations: an `.aea`'s segments or a `pbz`'s blocks holding them, a
+    /// plain stream's bytes in place; formats that can't go back walk again (NativeAEA decides).
+    func read<Sink: ContentSink & ~Copyable>(
+        _ indices: [Int], of catalog: ArchiveCatalog, request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        // Archive order, each entry once.
+        let ordered = Set(indices).sorted { catalog.locations[$0].primary < catalog.locations[$1].primary }
+        var byHeader: [Int: Int] = [:]
+        byHeader.reserveCapacity(ordered.count)
+        for index in ordered {
+            byHeader[catalog.locations[index].primary] = index
+        }
+        let locations = ordered.map { index in
+            StreamEntryLocation(
+                headerOffset: catalog.locations[index].primary, dataOffset: catalog.locations[index].secondary,
+                dataSize: catalog[index].storedSize ?? -1
+            )
+        }
+        let progress = options.progress?.slot(0)
+        var result = ContentReadResult()
+        do throws(AEAError) {
+            result.stoppedEarly = try await archive.readContents(
+                at: locations, options: options.aeaReadOptions(listing: false), range: request.range, verifies: options.verifies,
+                begin: { location in
+                    // A location given back is one of `locations`.
+                    sink.begin(catalog[byHeader[location.headerOffset]!])
+                }, piece: { bytes in
+                    progress?.add(entries: 0, bytes: bytes.byteCount)
+                    return sink.piece(bytes)
+                }, end: { location, check in
+                    progress?.add(entries: 1, bytes: 0)
+                    return sink.end(catalog[byHeader[location.headerOffset]!], verification: Verification(check, Self.wrap))
+                }
+            )
+        } catch {
+            throw Self.wrap(error)
+        }
+        return result
+    }
+}
+
+extension ContentOptions {
+    /// NativeAEA's settings for this read: ``decoders`` and ``memoryBudget`` where given; a read of contents (`cat`)
+    /// holds twice the decoders' worth of segments ahead of the walk, a listing NativeAEA's own default (four times:
+    /// throughput, nothing written).
+    func aeaReadOptions(listing: Bool) -> AEAReadOptions {
+        var read = AEAReadOptions()
+        if let decoders { read.decodeThreads = max(1, decoders) }
+        if !listing { read.extraBuffers = 2 * min(read.decodeThreads, 1 << 12) }
+        read.bufferBudget = memoryBudget
+        return read
     }
 }

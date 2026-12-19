@@ -231,6 +231,11 @@ public enum DecompressionFormat: Hashable, Sendable {
 public struct Decompressor: ~Copyable {
     /// The format the decoder was last reset for; `nil` before the first.
     public private(set) var format: DecompressionFormat?
+    /// Whether the data the last ``decompressAll(_:into:decodedSize:)`` decoded carried a check of its own that was
+    /// verified: for a whole `.xz` file, `true` when every stream's check was CRC-32 or CRC-64, `false` when one's was
+    /// none or SHA-256 (read, not verified). `nil` for the other formats and for streaming calls (their decoders don't
+    /// say), and after a failure.
+    public private(set) var dataCheckVerified: Bool?
 
     /// Which decoder the current format uses.
     private enum Codec {
@@ -627,6 +632,7 @@ public struct Decompressor: ~Copyable {
             guard decodedSize >= 0 else { throw .invalidValue }
             guard decodedSize <= output.freeCapacity else { throw .insufficientCapacity }
         }
+        dataCheckVerified = nil
         let start = output.byteCount
         let consumed: Int
         switch codec {
@@ -667,6 +673,7 @@ public struct Decompressor: ~Copyable {
                 consumed = try lzma2!.decompressAll(input, dictionarySize: dictionarySize, into: &output)
             } else {
                 consumed = try lzma2!.decompressAll(input, into: &output)
+                dataCheckVerified = lzma2!.xzDataVerified
             }
         case .lzfse:
             if lzfse == nil { lzfse = LZFSEDecoder() }

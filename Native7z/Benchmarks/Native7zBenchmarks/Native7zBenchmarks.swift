@@ -112,6 +112,43 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // MARK: Subsets
+
+    // One file extracted (`SevenZipExtractionOptions.subset`): the last of 4,000 small files, a folder each (the others
+    // not decoded: against `Extract-solid-off-4000files`) or one solid folder (decoded to its end, nothing else
+    // written); the first and the last file of the SDK's solid folder (decoded up to it: against `Extract-sdk-shaped`).
+    for (row, file, which) in [
+        ("solid-off-4000files", "bench-4000-solid-off.7z", "last"), ("solid-on-4000files", "bench-4000-solid-on.7z", "last"),
+        ("sdk-shaped", "", "first"), ("sdk-shaped", "", "last"),
+    ] {
+        Benchmark(
+            "Extract-subset-\(which)-\(row)",
+            configuration: .init(
+                metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                warmupIterations: 1,
+                maxDuration: .seconds(3),
+                maxIterations: 10,
+                setup: { Fixtures.removeOutput() },
+                teardown: { Fixtures.removeOutput() }
+            )
+        ) { benchmark in
+            let path = file.isEmpty ? try FilePath(TestData.file(set: "sdk-shaped", name: "sdk.7z").path(percentEncoded: false)) : try Fixtures.path(file)
+            let archive = try SevenZipArchive(path: path)
+            let files = archive.entries.filter { $0.kind == .file && $0.size > 0 }.map(\.index)
+            var options = SevenZipExtractionOptions()
+            options.existingItems = .replace
+            options.subset = EntrySubset(selected: [which == "first" ? files.first! : files.last!])
+            let targets = Fixtures.targets("subset-\(which)-\(row)", benchmark.scaledIterations)
+            var summary = SevenZipSummary()
+            benchmark.startMeasurement()
+            for iteration in benchmark.scaledIterations {
+                summary = try await archive.extract(to: targets[iteration - benchmark.scaledIterations.lowerBound], options: options)
+            }
+            benchmark.stopMeasurement()
+            precondition(summary.failures.isEmpty && summary.report.files == 1, "\(row): \(summary.failures)")
+        }
+    }
+
     // MARK: Decoding
 
     // Each coder over the sample tree (5 MB: text, random, zeros), verified: decoded and every CRC checked, nothing
@@ -151,6 +188,39 @@ let benchmarks: @Sendable () -> Void = {
         benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
             try await blackHole(archive.verify())
+        }
+    }
+
+    // MARK: Contents
+
+    // `readContents`: one small entry at the end of a solid folder (4,000 files of 1–3 KB, the folder decoded up to it,
+    // the rest dropped), and every entry of it (the folder decoded once). Bodies that only count; a malloc per entry
+    // shows as 4,000.
+    for selection in ["last", "every"] {
+        Benchmark(
+            "Contents-\(selection)-entry-solid-4000files",
+            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal], maxDuration: .seconds(2), maxIterations: 50)
+        ) { benchmark in
+            let archive = try SevenZipArchive(path: Fixtures.path("bench-4000-solid-on.7z"))
+            let files = archive.entries.filter { $0.kind == .file && $0.size > 0 }.map(\.index)
+            let indices = selection == "last" ? [files.last!] : files
+            // Checked once, outside the measurement.
+            var count = 0
+            _ = try archive.readContents(at: indices, begin: { _ in .continue }, piece: { count += $0.byteCount
+                return .continue
+            }, end: { _, check in
+                if case .checked = check {} else { preconditionFailure("\(check)") }
+                return .continue
+            })
+            precondition(count > 0)
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                var bytes = 0
+                try blackHole(archive.readContents(at: indices, begin: { _ in .continue }, piece: { bytes += $0.byteCount
+                    return .continue
+                }, end: { _, _ in .continue }))
+                blackHole(bytes)
+            }
         }
     }
 }

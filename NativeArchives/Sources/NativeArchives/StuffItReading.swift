@@ -79,28 +79,17 @@ struct StuffItReading: ArchiveReading {
         stuffItOptions.disk = options.disk
         stuffItOptions.existingItems = options.existingItems
         stuffItOptions.password = password
+        let chosen = try await chosenEntries(options)
+        stuffItOptions.subset = chosen?.subset
         let result: StuffItSummary
         do throws(StuffItError) {
             result = try await archive.extract(into: destination, options: stuffItOptions)
         } catch {
             throw .stuffIt(error)
         }
-        return ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .stuffIt($0.error)) })
-    }
-
-    /// Files' sizes are their data forks'.
-    @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        for entry in archive.entries {
-            let kind: ArchiveEntry.Kind = switch entry.kind {
-            case .file: .file
-            case .directory: .directory
-            case .symbolicLink: .symbolicLink
-            }
-            body(ArchiveEntry(
-                path: entry.path, kind: kind, size: entry.kind == .file ? entry.dataFork?.size ?? 0 : 0, linkTarget: nil,
-                modificationTime: entry.modificationTime
-            ))
-        }
+        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .stuffIt($0.error)) })
+        summary.unmatched = chosen?.unmatched ?? []
+        return summary
     }
 
     /// Every fork checked, each failure reported; a cancellation before the last is thrown.
@@ -109,6 +98,58 @@ struct StuffItReading: ArchiveReading {
             return try await archive.verify(password: password).map { ArchiveFailure(path: $0.path, error: .stuffIt($0.error)) }
         } catch {
             throw .stuffIt(error)
+        }
+    }
+}
+
+extension StuffItReading {
+    /// Each entry's data fork as an item, then its resource fork (where it has one) as `NAME/..namedfork/rsrc`, as
+    /// macOS names it: each entry's index its location, the fork its secondary (1 for the resource fork).
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        let entries = archive.entries
+        var catalog = ArchiveCatalog(reservingCapacity: entries.count * 2)
+        catalog.archiveID = options.archiveID
+        for entry in entries {
+            let kind: ArchiveItem.Kind = switch entry.kind {
+            case .file: .file
+            case .directory: .directory
+            case .symbolicLink: .symbolicLink
+            }
+            catalog.append(
+                name: entry.path.utf8, kind: kind, size: entry.dataFork?.size, storedSize: entry.dataFork?.packedSize,
+                modificationTime: entry.modificationTime, mode: nil, linkTarget: nil as [UInt8]?, isEncrypted: entry.isEncrypted,
+                location: ArchiveItem.Location(primary: entry.index)
+            )
+            if entry.kind == .file, let fork = entry.resourceFork {
+                catalog.append(
+                    name: Array(entry.path.utf8) + resourceForkSuffix, kind: .file, size: fork.size, storedSize: fork.packedSize,
+                    modificationTime: entry.modificationTime, mode: nil, linkTarget: nil as [UInt8]?, isEncrypted: fork.isEncrypted,
+                    location: .resourceFork(of: entry.index)
+                )
+            }
+        }
+        return catalog
+    }
+
+    /// Each fork decoded alone, a StuffIt X stream once up to its last selected fork.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        let (catalog, made) = try await request.catalog { () async throws(ArchiveError) in try await self.catalog(options: options) }
+        return try IndexedContentRead.run(request, catalog: catalog, madeCatalog: made, options: options, into: &sink, wrap: { error in
+            switch error {
+            case .passwordRequired: .credential(CredentialRequest(kind: .password))
+            case .incorrectPassword: .credential(CredentialRequest(kind: .password, isRetry: true))
+            case .cancelled: .cancelled
+            default: .stuffIt(error)
+            }
+        }) { locations, begin, piece, end throws(StuffItError) in
+            try archive.readContents(
+                of: locations.map { (entry: $0.primary, fork: $0.secondary == 1 ? StuffItFork.Kind.resource : .data) },
+                range: request.range, verifies: options.verifies, password: password,
+                begin: { begin(ArchiveItem.Location(primary: $0, secondary: $1 == .resource ? 1 : 0)) }, piece: piece,
+                end: { end(ArchiveItem.Location(primary: $0, secondary: $1 == .resource ? 1 : 0), $2) }
+            )
         }
     }
 }

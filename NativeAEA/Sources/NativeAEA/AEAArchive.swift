@@ -2,6 +2,7 @@ import Bytes
 import BytesCrypto
 public import Disk
 import Foundation
+import Synchronization
 
 /// An opened Apple Encrypted Archive: its prologue verified, its segments indexed.
 ///
@@ -30,6 +31,8 @@ public final class AEAArchive: Sendable {
     /// The largest compressed segment's stored size (segments stored as they are left out: they're read into their output
     /// buffers), for sizing read buffers; 0 if every segment is stored.
     public let largestCompressedSegment: Int
+    /// What the segments hold (`PayloadKind`): unknown until a walk or a read by location decides it.
+    let payloadKind = Atomic<UInt8>(PayloadKind.unknown)
 
     /// Whether `bytes` start with an Apple Encrypted Archive's magic (`AEA1`): `false` for fewer than 4 bytes.
     public static func hasMagic(_ bytes: RawSpan) -> Bool {

@@ -1022,6 +1022,141 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         return token
     }
 
+    /// Queues a file under a hidden name in the destination's probe directory, at no entry's path: an unselected entry
+    /// that selected ones link to or copy (an ``EntrySubset``'s source). Its token names it to
+    /// ``hardLink(_:to:tag:)`` and ``fileCopy(_:of:metadata:tag:)``; the hidden name goes with the probe directory,
+    /// after the links and copies are made. Nothing is claimed: no duplicate or existing item is decided for it, and it
+    /// isn't a top-level name.
+    ///
+    /// The call takes `contents`: they're released (``ContentSource/release(_:)``) exactly once, whether or not it
+    /// succeeds.
+    ///
+    /// - Parameters:
+    ///   - size: The file's size, if known (a file of unknown size is streamed, and stored plain).
+    ///   - contents: What the source's ``ContentSource/write(_:to:)`` is given to write it.
+    ///   - metadata: Its mode, times, flags, and owner (what its hard links share).
+    ///   - storage: Plain, or APFS-compressed by a policy.
+    ///   - attachments: Whether extended attributes or an ACL will be added to its token
+    ///     (``addExtendedAttributes(_:to:)``), as for ``file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``.
+    ///   - resourceForkSize: The size of the resource fork its writer writes (`FileOutput.writeResourceFork(_:)`), 0 for
+    ///     none.
+    ///   - tag: The caller's tag for failures.
+    /// - Returns: The file's token.
+    /// - Throws: What planning throws: ``DiskError/stopped`` once stopped; the probe directory's failure, or a resource
+    ///   fork over 4 GiB, as a failure of the entry (recorded without stopping, if the settings say so: then the token
+    ///   names nothing).
+    @discardableResult
+    public mutating func hiddenFile(
+        size: Int?, contents: Source.Contents, metadata: EntryMetadata = .init(), storage: Storage = .plain, attachments: Bool = false,
+        resourceForkSize: Int = 0, tag: Int = 0
+    ) async throws(DiskError) -> EntryToken {
+        let place: (count: Int, directory: Int32, leaf: Int)
+        do throws(DiskError) {
+            try checkStopped()
+        } catch {
+            context.source.release(contents)
+            throw error
+        }
+        let bytes = max(0, size ?? 0).addingSaturating(max(0, resourceForkSize))
+        do throws(DiskError) {
+            guard resourceForkSize >= 0, resourceForkSize <= Int(UInt32.max) else {
+                throw .invalidMetadata("a resource fork of \(resourceForkSize) bytes, a hidden file")
+            }
+            place = try setHiddenPath()
+        } catch {
+            context.source.release(contents)
+            return try entryFailed(error, tag: tag, bytes: bytes)
+        }
+        let stored = storePath(place.count)
+        // Deferred as a file planned `hardLinked` is: flags that stop `link` wait until its links are made; and for its
+        // attachments, as any file's.
+        let defers = attachments || metadata.flags & Self.lockingFlags != 0
+        let identity = defers && destination.identifiesFiles ? context.identities.next() : -1
+        var deferredIndex = -1
+        if defers {
+            deferred.append(DeferredEntry(kind: .file, path: stored, count: place.count, metadata: metadata, tag: tag, identity: identity))
+            deferred[deferred.count - 1].forked = resourceForkSize > 0
+            deferredIndex = deferred.count - 1
+        }
+        var job = WriteJob<Source.Contents>(kind: .file, contents: contents)
+        job.identity = identity
+        job.directory = place.directory
+        job.leaf = place.leaf
+        job.size = size ?? -1
+        job.metadata = metadata
+        // Plain with a resource fork, as for any file.
+        job.storage = destination.compresses && resourceForkSize == 0 ? storage : .plain
+        job.count = resourceForkSize
+        job.deferred = defers
+        job.tag = tag
+        job.order = filesPushed
+        filesPushed += 1
+        // Unsafe: a buffer over the path buffer's first `count` bytes, to `push`, across its waits. Safe: the hidden
+        // name (`setHiddenPath`), in the planner's own buffer, which nothing changes until `push` returns (the planner is
+        // suspended in this call); the queue copies the bytes into its ring before then.
+        _ = unsafe await context.queue.push(job, path: unsafe UnsafeRawBufferPointer(start: path.base, count: place.count))
+        return EntryToken(deferred: deferredIndex, path: stored, identity: identity)
+    }
+
+    /// Records a copy of the file a token names under a hidden name in the probe directory, at no entry's path, as
+    /// ``hiddenFile(size:contents:metadata:storage:attachments:resourceForkSize:tag:)`` writes a file: an unselected file copy that a selected hard
+    /// link links (an ``EntrySubset`` source), with its own `metadata`. Made with the other copies, after the writers and
+    /// before the hard links; its token names it to ``hardLink(_:to:tag:)``.
+    ///
+    /// - Returns: The copy's token (``EntryToken/none`` if the source's token names no file: nothing is recorded).
+    /// - Throws: What planning throws: ``DiskError/stopped`` once stopped; the probe directory's failure, as a failure of
+    ///   the entry (recorded without stopping, if the settings say so: then the token names nothing).
+    @discardableResult
+    public mutating func hiddenCopy(of file: EntryToken, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) -> EntryToken {
+        try checkStopped()
+        guard file.path >= 0 else { return .none }
+        let place: (count: Int, directory: Int32, leaf: Int)
+        do throws(DiskError) {
+            place = try setHiddenPath()
+        } catch {
+            return try entryFailed(error, tag: tag)
+        }
+        let stored = storePath(place.count)
+        var record = HardLinkRecord(path: stored, target: linkTarget(file.path), tag: tag, targetIdentity: file.identity)
+        record.copy = copies.count
+        copies.append(metadata)
+        hardLinks.append(record)
+        return EntryToken(deferred: -1, path: stored)
+    }
+
+    /// Records a copy of the file a token names (one planned `hardLinked`, or ``hiddenFile(size:contents:metadata:storage:attachments:resourceForkSize:tag:)``),
+    /// as ``fileCopy(_:ofPath:metadata:tag:)`` records one of a path: a file of its own at `entry` with the file's data
+    /// and `metadata`, made after the writers and before the hard links. The duplicate policy and
+    /// ``DestinationOptions/existingItems`` apply to its own path.
+    ///
+    /// - Throws: What planning throws: ``DiskError/stopped`` once stopped; for the entry (recorded without stopping, if
+    ///   the settings say so), ``DiskError/refused(_:)`` for a token that names no file to copy.
+    public mutating func fileCopy(_ entry: EntryPath, of file: EntryToken, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
+        try checkStopped()
+        let count = setPath(entry)
+        noteTopLevel(count)
+        var token = EntryToken.none
+        let checked: (replacing: Int, hash: UInt64, aside: Int)?
+        do throws(DiskError) {
+            guard count > 0 else { throw .unsafePath("") }
+            guard file.path >= 0 else { throw .refused("a copy of a file not planned as hardLinked: \(currentPath)") }
+            _ = try parent(count)
+            checked = try checkRecorded(count, kind: .hardLink, tag: tag, attachments: false, token: &token)
+        } catch {
+            try entryFailed(error, tag: tag, count: count)
+            return
+        }
+        guard let checked else { return }
+        let stored = storePath(count)
+        var record = HardLinkRecord(path: stored, target: linkTarget(file.path), tag: tag, aside: checked.aside, targetIdentity: file.identity)
+        record.copy = copies.count
+        copies.append(metadata)
+        hardLinks.append(record)
+        var claim = Claim(hash: checked.hash, start: stored, count: count, kind: .hardLink, index: hardLinks.count - 1)
+        claim.modification = metadata.times.modification
+        if checked.replacing >= 0 { claims[checked.replacing] = claim } else { claims.insert(claim) }
+    }
+
     /// Checks a link's or special file's path (its parent made) against the claims: `nil` if it's dropped or refused
     /// (done), else the claim it replaces (-1: none), its hash, and what it sets aside first.
     private mutating func checkRecorded(

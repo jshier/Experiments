@@ -35,14 +35,6 @@ struct MacEncodedReading: ArchiveReading {
         return summary
     }
 
-    @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        for item in file.files {
-            body(ArchiveEntry(
-                path: item.name, kind: .file, size: item.dataForkSize ?? 0, linkTarget: nil, modificationTime: item.modificationDate
-            ))
-        }
-    }
-
     /// The first failure is thrown.
     @concurrent func verify(options _: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(MacEncodingError) {
@@ -51,5 +43,44 @@ struct MacEncodedReading: ArchiveReading {
             throw .macEncoding(error)
         }
         return []
+    }
+}
+
+extension MacEncodedReading {
+    /// Each file's data fork, then its resource fork (where it has one) as `NAME/..namedfork/rsrc`, as macOS names it.
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        var catalog = ArchiveCatalog(reservingCapacity: file.files.count * 2)
+        catalog.archiveID = options.archiveID
+        for (index, item) in file.files.enumerated() {
+            catalog.append(
+                name: item.name.utf8, kind: .file, size: item.dataForkSize, storedSize: nil, modificationTime: item.modificationDate,
+                mode: item.mode, linkTarget: nil as [UInt8]?, isEncrypted: false, location: ArchiveItem.Location(primary: index)
+            )
+            if item.resourceForkSize > 0 {
+                catalog.append(
+                    name: Array(item.name.utf8) + resourceForkSuffix, kind: .file, size: item.resourceForkSize, storedSize: nil,
+                    modificationTime: item.modificationDate, mode: item.mode, linkTarget: nil as [UInt8]?, isEncrypted: false,
+                    location: .resourceFork(of: index)
+                )
+            }
+        }
+        return catalog
+    }
+
+    /// Mapped forks as spans of the file; encoded ones decoded, from where the fork starts.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        let (catalog, made) = try await request.catalog { () async throws(ArchiveError) in try await self.catalog(options: options) }
+        return try IndexedContentRead.run(request, catalog: catalog, madeCatalog: made, options: options, into: &sink, wrap: { error in
+            error == .cancelled ? .cancelled : .macEncoding(error)
+        }) { locations, begin, piece, end throws(MacEncodingError) in
+            try file.readContents(
+                of: locations.map { (file: $0.primary, fork: $0.secondary == 1 ? MacFork.resource : .data) }, range: request.range,
+                verifies: options.verifies,
+                begin: { begin(ArchiveItem.Location(primary: $0, secondary: $1 == .resource ? 1 : 0)) }, piece: piece,
+                end: { end(ArchiveItem.Location(primary: $0, secondary: $1 == .resource ? 1 : 0), $2) }
+            )
+        }
     }
 }

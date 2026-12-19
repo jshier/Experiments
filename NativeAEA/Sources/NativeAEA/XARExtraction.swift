@@ -20,6 +20,11 @@ public struct XARExtractionOptions: Sendable {
     public var restoresTimestamps = true
     /// The most bytes of extended attributes (decoded) one member may have; past it, the member fails.
     public var maximumMetadataByteCount = 256 << 20
+    /// The members to extract, by ``XAREntry/index`` (the TOC's order; `nil`: every member). Others aren't checked
+    /// (their claims, names, and attributes' limits fail nothing), planned, announced, or counted. A `source` is the
+    /// original of a selected hard link: written under a hidden name (its data, resource fork, and extended attributes)
+    /// for the link, and gone afterwards. Folders above a selected member are made with default metadata.
+    public var subset: EntrySubset?
 }
 
 /// What an extraction did: every failure, and Disk's report.
@@ -248,8 +253,23 @@ enum XARExtractor {
                 skippedCount += 1
                 continue
             }
+            // With a subset: selected members, and sources (written hidden, counted as the files they are).
+            if let subset = options.subset {
+                switch subset.membership(of: index) {
+                case .selected: break
+                case .source: if record.kind != .file || !record.isReferenced { continue }
+                case .none: continue
+                }
+            }
             switch record.kind {
-            case .file: expected.addEntry(fileBytes: UInt64(record.data.map(XARCatalog.plausibleSize) ?? 0))
+            case .file:
+                // Its data and its resource fork (both written, both in progress's bytes).
+                var bytes = record.data.map(XARCatalog.plausibleSize) ?? 0
+                for attribute in record.attributes {
+                    let stored = catalog.attributes[Int(attribute)]
+                    if catalog.text(stored.name).bytesEqual(Self.resourceForkName.bytes) { bytes += XARCatalog.plausibleSize(stored.data) }
+                }
+                expected.addEntry(fileBytes: UInt64(bytes))
             default: expected.addEntry(fileBytes: nil)
             }
         }
@@ -279,6 +299,25 @@ enum XARExtractor {
                 walker.move(to: index, in: catalog)
                 let record = records[index]
                 if skipped[index] { continue }
+                if let subset = options.subset {
+                    switch subset.membership(of: index) {
+                    case .selected: break
+                    case .source:
+                        // The original of a selected hard link: written hidden, for the link.
+                        do throws(XARError) {
+                            if let token = try await planSource(
+                                index, record, in: archive, options: options, blob: &blob, attributeBytes: &attributeBytes, reader: &reader, &planner
+                            ) {
+                                originals[Int(record.ordinal)] = token
+                            }
+                        } catch {
+                            try fail(index, error)
+                        }
+                        continue
+                    // Not checked, planned, or announced.
+                    case .none: continue
+                    }
+                }
                 if record.parent >= 0, failed[Int(record.parent)] {
                     // Beneath a member that failed: not made (its folder isn't), and not reported again.
                     failed[index] = true
@@ -325,13 +364,20 @@ enum XARExtractor {
         return XARSummary(failures: failures.sorted(), report: report)
     }
 
-    /// One member: a folder, a file (its writer decodes its data), a symbolic link, a FIFO, or a device, with its
-    /// extended attributes. `nil` for what isn't made (sockets, unknown types). Its errors name no member.
-    static func plan(
-        _ index: Int, _ record: XARRecord, in archive: XARArchive, path bytes: [UInt8], options: XARExtractionOptions,
-        blob: inout ExtendedAttributeBlob, attributeBytes: inout [UInt8], reader: inout XARMemberReader, _ planner: inout Planner<XARContentSource>
+    /// The original of a selected hard link, not itself selected (an ``EntrySubset`` source): its data under a hidden
+    /// name, with its mode, flags, owner, and times (what its links share), not announced. `nil` for anything but a
+    /// file (its links then fail as links to an original that wasn't extracted).
+    static func planSource(
+        _ index: Int, _ record: XARRecord, in archive: XARArchive, options: XARExtractionOptions, blob: inout ExtendedAttributeBlob,
+        attributeBytes: inout [UInt8], reader: inout XARMemberReader, _ planner: inout Planner<XARContentSource>
     ) async throws(XARError) -> EntryToken? {
-        let catalog = archive.catalog
+        guard record.kind == .file, record.isReferenced else { return nil }
+        // Its claims and attributes' names, as its links share them.
+        try archive.catalog.check(index)
+        let (resourceFork, resourceForkSize) = try decodeAttributes(
+            record, in: archive, options: options, blob: &blob, attributeBytes: &attributeBytes, reader: &reader
+        )
+        let hasAttributes = !blob.bytes.isEmpty
         var metadata = EntryMetadata(mode: record.mode, flags: record.flags)
         if options.restoresOwnership, let uid = record.uid, let gid = record.gid { metadata.owner = Owner(user: uid, group: gid) }
         if options.restoresTimestamps {
@@ -339,7 +385,27 @@ enum XARExtractor {
                 modification: record.modification.map { Timestamp(seconds: $0) }, access: record.access.map { Timestamp(seconds: $0) }
             )
         }
-        // Extended attributes, decoded now (but a file's resource fork, which its writer decodes).
+        let contents = XARContentSource.Contents(record: Int32(index), resourceFork: resourceFork)
+        return try await rethrowingAsync(as: { XARError($0) }) { () async throws(DiskError) -> EntryToken in
+            let token = try await planner.hiddenFile(
+                size: record.data?.size ?? 0, contents: contents, metadata: metadata, attachments: hasAttributes,
+                resourceForkSize: resourceForkSize, tag: index
+            )
+            if hasAttributes, token != .none { try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token) }
+            return token
+        }
+    }
+
+    /// A member's extended attributes decoded into `blob` (empty for none), all but a file's resource fork, which its
+    /// writer decodes: returned as its attribute (-1 for none) and size.
+    ///
+    /// - Throws: ``XARError/limitExceeded(_:)`` past ``XARExtractionOptions/maximumMetadataByteCount``; what decoding
+    ///   throws.
+    static func decodeAttributes(
+        _ record: XARRecord, in archive: XARArchive, options: XARExtractionOptions, blob: inout ExtendedAttributeBlob,
+        attributeBytes: inout [UInt8], reader: inout XARMemberReader
+    ) throws(XARError) -> (resourceFork: Int32, resourceForkSize: Int) {
+        let catalog = archive.catalog
         blob.removeAll(keepingCapacity: true)
         var resourceFork: Int32 = -1
         var resourceForkSize = 0
@@ -358,6 +424,26 @@ enum XARExtractor {
             try reader.decode(stored.data, in: archive) { (piece: RawSpan) throws(XARError) in attributeBytes.append(copying: piece) }
             blob.append(name: name, value: attributeBytes.span.bytes)
         }
+        return (resourceFork, resourceForkSize)
+    }
+
+    /// One member: a folder, a file (its writer decodes its data), a symbolic link, a FIFO, or a device, with its
+    /// extended attributes. `nil` for what isn't made (sockets, unknown types). Its errors name no member.
+    static func plan(
+        _ index: Int, _ record: XARRecord, in archive: XARArchive, path bytes: [UInt8], options: XARExtractionOptions,
+        blob: inout ExtendedAttributeBlob, attributeBytes: inout [UInt8], reader: inout XARMemberReader, _ planner: inout Planner<XARContentSource>
+    ) async throws(XARError) -> EntryToken? {
+        let catalog = archive.catalog
+        var metadata = EntryMetadata(mode: record.mode, flags: record.flags)
+        if options.restoresOwnership, let uid = record.uid, let gid = record.gid { metadata.owner = Owner(user: uid, group: gid) }
+        if options.restoresTimestamps {
+            metadata.times = EntryTimes(
+                modification: record.modification.map { Timestamp(seconds: $0) }, access: record.access.map { Timestamp(seconds: $0) }
+            )
+        }
+        let (resourceFork, resourceForkSize) = try decodeAttributes(
+            record, in: archive, options: options, blob: &blob, attributeBytes: &attributeBytes, reader: &reader
+        )
         let hasAttributes = !blob.bytes.isEmpty
         return try await rethrowingAsync(as: { XARError($0) }) { () async throws(DiskError) -> EntryToken? in
             let path = try EntryPath(validating: bytes.span.bytes)

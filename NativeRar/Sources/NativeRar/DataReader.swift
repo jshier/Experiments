@@ -472,6 +472,32 @@ struct DataReader: ~Copyable {
         }
     }
 
+    /// Whether the entry started is stored and unencrypted: its bytes are its packed bytes, so ``skip(_:)`` can seek.
+    var canSeek: Bool { stored && cipher == nil }
+
+    /// Skips the next `count` bytes of a stored, unencrypted entry (``canSeek``) without reading them: a contents read's
+    /// range from past the entry's start. Their packed checksums aren't run (a reader that skips has no log).
+    mutating func skip(_ count: Int) {
+        precondition(canSeek, "only a stored, unencrypted entry seeks")
+        var count = min(count, left)
+        while count > 0, piece < pieceEnd {
+            let range = archive.catalog.pieces[piece].range
+            if offset == range.count {
+                guard piece + 1 < pieceEnd else { break }
+                piece += 1
+                offset = 0
+                enterPiece()
+                continue
+            }
+            let step = min(count, range.count - offset)
+            offset += step
+            left -= step
+            produced += step
+            count -= step
+        }
+        if left == 0 { finished = true }
+    }
+
     private mutating func readStored(into output: inout OutputRawSpan) throws(RarError) {
         if cipher != nil {
             // Decrypted, and cut at the size (the padding to 16 bytes dropped).

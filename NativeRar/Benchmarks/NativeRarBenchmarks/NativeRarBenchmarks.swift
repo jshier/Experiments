@@ -138,6 +138,42 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // MARK: Subsets
+
+    // One file extracted (`RarExtractionOptions.subset`): the last of the volume set's 6,714 (a stream each: the others
+    // not decoded; against `Extract-7volumes`), and the first and last file of RARLAB's solid RAR 2.9 installer (its
+    // one stream decoded up to the file), with the whole installer for comparison.
+    for (row, name, which) in [
+        ("7volumes", Corpora.volumes, "last"), ("wrar420", "rarlab-sfx/wrar420.exe", "all"), ("wrar420", "rarlab-sfx/wrar420.exe", "first"),
+        ("wrar420", "rarlab-sfx/wrar420.exe", "last"),
+    ] {
+        Benchmark(
+            which == "all" ? "Extract-\(row)" : "Extract-subset-\(which)-\(row)",
+            configuration: .init(
+                metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                maxDuration: .seconds(5),
+                maxIterations: 10,
+                setup: { Corpora.removeOutput() },
+                teardown: { Corpora.removeOutput() }
+            )
+        ) { benchmark in
+            let archive = try RarArchive(path: Corpora.path(name))
+            defer { archive.close() }
+            let files = archive.entries.filter { $0.kind == .file && ($0.size ?? 0) > 0 }.map(\.index)
+            var options = RarExtractionOptions()
+            options.existingItems = .replace
+            if which != "all" { options.subset = EntrySubset(selected: [which == "first" ? files.first! : files.last!]) }
+            var summary = RarSummary()
+            benchmark.startMeasurement()
+            for iteration in benchmark.scaledIterations {
+                let target = Corpora.output.appending(path: "subset-\(which)-\(row)-\(iteration)-\(UUID().uuidString)")
+                summary = try await archive.extract(to: FilePath(target.path(percentEncoded: false)), options: options)
+            }
+            benchmark.stopMeasurement()
+            precondition(summary.failures.isEmpty && (which == "all" || summary.report.files == 1), "\(name): \(summary.failures)")
+        }
+    }
+
     // MARK: RAR 1.5–4.x
 
     // The RAR 1.5–4.x corpora opened, verified, and extracted, single-threaded (one decoder, one writer: the reference
@@ -240,5 +276,42 @@ let benchmarks: @Sendable () -> Void = {
         }
         benchmark.stopMeasurement()
         precondition(failures.isEmpty, "howfar: \(failures)")
+    }
+
+    // MARK: Contents
+
+    contentsBenchmarks()
+}
+
+/// The contents reads (`RarArchive.readContents`): one small file late in a solid stream (every file before it decoded
+/// and dropped), and every file of the stream at once (decoded once). The largest multi-file solid stream in TestData
+/// is the RAR samples' `sharpcompress/Rar5.solid.rar` (6 files, 101 KB): a large one needs a corpus made by `rar`.
+/// Instructions and mallocs: the work is under a millisecond.
+let contentsBenchmarks: @Sendable () -> Void = {
+    for (row, last) in [("lastEntry", true), ("allEntries", false)] {
+        Benchmark(
+            "Contents-solid-\(row)",
+            configuration: .init(metrics: [.wallClock, .instructions, .mallocCountTotal], maxDuration: .seconds(5), maxIterations: 100)
+        ) { benchmark in
+            let archive = try RarArchive(path: FilePath(TestData.file(set: "rar-samples", name: "sharpcompress/Rar5.solid.rar").path(percentEncoded: false)))
+            defer { archive.close() }
+            let files = archive.entries.filter { $0.kind == .file }.map(\.index)
+            let indices = last ? [files[files.count - 1]] : files
+            var given = 0
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                _ = try archive.readContents(at: indices, range: nil, verifies: true) { _ in
+                    .continue
+                } piece: { bytes in
+                    given &+= bytes.byteCount
+                    return .continue
+                } end: { _, check in
+                    if case .failed = check { given = -1 << 40 }
+                    return .continue
+                }
+            }
+            benchmark.stopMeasurement()
+            precondition(given > 0, "Rar5.solid.rar: a file failed its check")
+        }
     }
 }

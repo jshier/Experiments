@@ -64,6 +64,9 @@ public final class AEAPayload: OrderedBlockSource {
     /// The block stream, if ``prepare()`` found a `pbz` stream.
     public var blocks: PBZInSegments? { decision.currentValue ?? nil }
 
+    /// Whether the segments hold a `pbz` stream, once decided (`nil` before).
+    var holdsPBZ: Bool? { decision.currentValue.map { $0 != nil } }
+
     public var pool: BlockBufferPool { current.pool }
     public var pools: [BlockBufferPool] { current.pools }
     public var counters: BlockDecodingCounters { current.counters }
@@ -142,8 +145,8 @@ public final class AppleArchiveFile: Sendable {
     /// The largest block (`pbz`), or the slice plain streams are read in.
     public let blockSize: Int
     /// The archive file, open for reading (Disk's `InputFile`).
-    private let file: InputFile
-    private let size: Int
+    let file: InputFile
+    let size: Int
 
     public init(path: FilePath) throws(AEAError) {
         // Closed by `close()`, or here if `init` throws.
@@ -199,14 +202,18 @@ public final class AppleArchiveFile: Sendable {
     @concurrent @discardableResult
     public func extract(to destination: FilePath, options: AEAExtractionOptions = .init()) async throws(AEAError) -> AEAStatistics {
         let target = try Extractor.open(destination, options: options, archivePath: path, quarantinesDestination: true)
-        return try await Extractor.extract(source(options.read, heldBeyondDecoding: options.heldBuffers), into: target, options: options, expectedBytes: size)
+        return try await Extractor.extract(
+            source(options.read, heldBeyondDecoding: options.heldBuffers), into: target, options: options, expectedBytes: size, reader: self
+        )
     }
 
     /// Extracts the archive into `destination`, a directory the caller opened; see ``AEAArchive/extract(into:options:)``.
     @concurrent @discardableResult
     public func extract(into destination: Destination, options: AEAExtractionOptions = .init()) async throws(AEAError) -> AEAStatistics {
         let target = try Extractor.reopen(destination, options: options)
-        return try await Extractor.extract(source(options.read, heldBeyondDecoding: options.heldBuffers), into: target, options: options, expectedBytes: size)
+        return try await Extractor.extract(
+            source(options.read, heldBeyondDecoding: options.heldBuffers), into: target, options: options, expectedBytes: size, reader: self
+        )
     }
 
     /// Decodes the archive and calls `body` with each entry, in order; see ``AEAArchive/forEachEntry(options:_:)``.

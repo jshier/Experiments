@@ -28,6 +28,9 @@ public struct DecodedBlock: ~Copyable, Sendable {
     /// Where its bytes are in the decoded stream, and how many.
     public var rawOffset: Int
     public var rawSize: Int
+    /// What vouched for its bytes, where the source knows (``ParallelBlockDecoder``'s blocks): ``BlockCheck/unknown``
+    /// otherwise.
+    public var check = BlockCheck.unknown
 
     @inlinable
     public init(index: Int, buffer: consuming BlockBufferPool.Buffer, rawOffset: Int, rawSize: Int) {
@@ -36,6 +39,18 @@ public struct DecodedBlock: ~Copyable, Sendable {
         self.rawOffset = rawOffset
         self.rawSize = rawSize
     }
+}
+
+/// What vouched for a decoded block's bytes.
+public enum BlockCheck: UInt8, Sendable, Hashable {
+    /// The source doesn't say (a stage that decodes its blocks itself, or a source other than ``ParallelBlockDecoder``).
+    case unknown
+    /// Stored as is (its sizes equal): copied, nothing checked.
+    case stored
+    /// Decoded, and the format's own check of the data was verified (an `.xz` block's CRC-32 or CRC-64).
+    case verified
+    /// Decoded, and the data carried no check that was verified (an `.xz` block whose check is none or SHA-256).
+    case unverified
 }
 
 /// Nanoseconds a source's decoders were busy (summed) and spent reading, and its consumer waited.
@@ -198,6 +213,9 @@ public struct BlockContext: ~Copyable {
     /// bytes). Its pages past a floor go back after each use (`reuse` before, `giveBack` after).
     public let scratch: RawStorage?
     public let counters: BlockDecodingCounters
+    /// What vouched for the bytes of the block ``decompress(_:into:block:)`` last made: ``BlockCheck/stored`` when
+    /// copied, else the decoder's report (`Decompressor.dataCheckVerified`). The engine resets it before each block.
+    public var lastCheck = BlockCheck.unknown
 
     @inlinable
     init(format: DecompressionFormat?, kind: BlockKind, scratchCapacity: Int?, counters: BlockDecodingCounters) {
@@ -221,6 +239,7 @@ public struct BlockContext: ~Copyable {
         if input.count == output.count {
             // Stored: blocks that don't compress are kept as they are.
             unsafe output.copyMemory(from: input) // Both are `count` bytes: safe.
+            lastCheck = .stored
             return
         }
         guard decompressor.format != nil else { throw .notCompressed(block: block) }
@@ -234,6 +253,7 @@ public struct BlockContext: ~Copyable {
             throw .decoding(error, block: block, kind: kind)
         }
         let written = unsafe span.finalize(for: output)
+        lastCheck = decompressor.dataCheckVerified.map { $0 ? .verified : .unverified } ?? .unknown
         guard written == output.count, consumed == input.count else {
             throw .decoding(written == output.count ? .trailingData : .mismatch, block: block, kind: kind)
         }
@@ -424,15 +444,17 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
         @usableFromInline var buffer = -1
         @usableFromInline var rawOffset = 0
         @usableFromInline var rawSize = 0
+        @usableFromInline var check = BlockCheck.unknown
 
         @inlinable init() {}
 
         @inlinable
-        init(index: Int, buffer: Int, rawOffset: Int, rawSize: Int) {
+        init(index: Int, buffer: Int, rawOffset: Int, rawSize: Int, check: BlockCheck = .unknown) {
             self.index = index
             self.buffer = buffer
             self.rawOffset = rawOffset
             self.rawSize = rawSize
+            self.check = check
         }
     }
 
@@ -646,6 +668,71 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
         )
     }
 
+    /// A `pbz` stream's blocks in the stage's input, `file` (its 12-byte header first), described from their headers as
+    /// far as the decoded stream's offset `rawEnd` (the blocks covering everything before it, or all of them): a read
+    /// each, cancellation checked every 1,024. The table grows with the blocks read, never from a claim (each block takes
+    /// at least 17 bytes of the input). It's what ``init(stage:pbz:blockSize:blocks:chosen:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``
+    /// decodes chosen blocks of (a reader that goes back to an entry by its offset in the decoded stream).
+    ///
+    /// - Throws: The read's failure, the framing's (``BlockDecodingError/framing(_:)``: a header cut short, sizes out of
+    ///   bounds), or ``BlockDecodingError/cancelled``.
+    @inlinable
+    public static func pbzBlocks(
+        stage: Stage, file: Range<Int>, blockSize: Int, through rawEnd: Int = .max
+    ) throws(Failure) -> [BlockJob] where Stage: BlockReadingStage {
+        let end = file.upperBound
+        var offset = file.lowerBound + PBZ.headerSize, rawOffset = 0
+        let header = RawStorage(byteCount: PBZ.blockHeaderSize, alignment: RawStorage.small)
+        var blocks: [BlockJob] = []
+        while offset < end, rawOffset < rawEnd {
+            if blocks.count & 1023 == 1023, Task.isCancelled { throw Failure(.cancelled) }
+            let job = try blockJob(stage: stage, header: header, at: offset, end: end, index: blocks.count, rawOffset: rawOffset, blockSize: blockSize)
+            blocks.append(job)
+            offset = job.fileOffset + job.storedSize
+            rawOffset += job.rawSize
+        }
+        return blocks
+    }
+
+    /// Blocks `chosen` (indices into `blocks`, increasing) of a `pbz` stream whose blocks are `blocks`
+    /// (``pbzBlocks(stage:file:blockSize:through:)``), decoded into a pool of their own as an indexed stream's: the
+    /// `i`th block taken is `blocks[chosen[i]]`, its ``DecodedBlock/index`` `i` and its ``DecodedBlock/rawOffset`` its own.
+    ///
+    /// - Parameters: As ``init(stage:pbz:blockSize:file:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s.
+    /// - Precondition: `chosen` increases within `blocks`' indices, and every chosen block has a pbz block's sizes:
+    ///   raw from 1 to `blockSize` bytes, stored from 1 to its raw size, at a nonnegative offset (as
+    ///   ``pbzBlocks(stage:file:blockSize:through:)`` describes them).
+    @inlinable
+    public convenience init(
+        stage: Stage, pbz compression: AppleArchiveCompression, blockSize: Int, blocks: [BlockJob], chosen: [Int], decoders: Int,
+        extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
+    ) where Stage: BlockReadingStage {
+        var previous = -1
+        for index in chosen {
+            precondition(index > previous && index < blocks.count, "chosen blocks of the table, increasing")
+            let job = blocks[index]
+            precondition(
+                job.rawSize >= 1 && job.rawSize <= blockSize && job.storedSize >= 1 && job.storedSize <= job.rawSize && job.fileOffset >= 0,
+                "a pbz block's sizes"
+            )
+            previous = index
+        }
+        let sizing = BlockBufferPool.sizing(
+            blockCapacity: blockSize, carryCapacity: carryCapacity, decoders: min(decoders, max(1, chosen.count)), extraBuffers: extraBuffers,
+            heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, scratchCapacity: blockSize + 64, budget: budget
+        )
+        self.init(
+            stage: stage, source: .indexed(0..<chosen.count, describe: { _, index in
+                var job = blocks[chosen[index]]
+                job.index = index
+                return job
+            }), kind: .pbz,
+            format: DecompressionFormat(pbzBlock: compression), decoders: sizing.decoders,
+            pool: BlockBufferPool(sizing: sizing, blockCapacity: blockSize), scratchCapacity: blockSize + 64, staging: nil,
+            tail: sizing.decoders + sizing.extraBuffers
+        )
+    }
+
     /// A plain stream in the stage's input, `file`, read in slices of `size`, into a pool of its own, by one reader: a
     /// slice is a read or a copy, which one task does faster than a consumer uses it (a reader per core was 32 tasks,
     /// each with its waits, to read a 3.3 MB tar).
@@ -806,7 +893,9 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
         } else {
             pool.retain(slot.buffer)
         }
-        return .taken(DecodedBlock(index: index, buffer: .init(adopting: slot.buffer, in: pool), rawOffset: slot.rawOffset, rawSize: slot.rawSize))
+        var block = DecodedBlock(index: index, buffer: .init(adopting: slot.buffer, in: pool), rawOffset: slot.rawOffset, rawSize: slot.rawSize)
+        block.check = slot.check
+        return .taken(block)
     }
 
     @inlinable
@@ -1005,6 +1094,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             if context == nil { context = BlockContext(format: format, kind: kind, scratchCapacity: scratchCapacity, counters: counters) }
             let started = MonotonicClock.now
             do throws(Failure) {
+                context!.lastCheck = .unknown
                 try decode(job, into: buffer.index, context: &context!)
             } catch {
                 releaseStaging(job)
@@ -1015,10 +1105,11 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             }
             releaseStaging(job)
             counters.busy.add(MonotonicClock.nanoseconds(since: started), ordering: .relaxed)
+            let check = job.isStored ? BlockCheck.stored : context!.lastCheck
             // Published: the slot holds the reference, by index, until the consumer takes it.
             let held = buffer.detach()
             let consumer: Continuation<Void, Never>? = state.withLock { state in
-                state.slots[job.index % state.slots.count] = Slot(index: job.index, buffer: held, rawOffset: job.rawOffset, rawSize: job.rawSize)
+                state.slots[job.index % state.slots.count] = Slot(index: job.index, buffer: held, rawOffset: job.rawOffset, rawSize: job.rawSize, check: check)
                 published(job.index)
                 guard state.waitingFor == job.index else { return nil }
                 return state.consumer.take()

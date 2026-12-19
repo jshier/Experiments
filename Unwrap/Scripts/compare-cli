@@ -196,6 +196,11 @@ tee -a "$log" < "$out/info.txt"
 # runs (separated by |; none for the other tools), COMMAND runs in bash with @D standing for that folder.
 # tool NAME COMMAND: another tool's command
 tool() { printf '%s\037\037%s\n' "$1" "$2"; }
+# verify_verb UNWRAP: how UNWRAP verifies: `test` since the subcommands (after 1.2.1 (7)), `-t` before. Asked of the
+# tool's own help rather than its app's version, so a build between releases answers too.
+verify_verb() {
+    if grep -q '^SUBCOMMANDS:' <<< "$("$1" --help 2> /dev/null)"; then echo test; else echo -t; fi
+}
 # unwrap_cmd NAME UNWRAP ARCHIVE [MORE…]: UNWRAP expanding a clone of ARCHIVE (MORE: further volumes, cloned too)
 unwrap_cmd() {
     local name=$1 bin=$2 files
@@ -341,8 +346,8 @@ run_big() {
     if need "$b"; then
         sdk_row "big.7z" "$b" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$b\"")"
         # Verifying (`-t`, `7zz t`): decoding and CRCs only, nothing written, read from the archive in place.
-        [ "$old" = none ] || cmds+=("$(tool old "exec \"$old\" -t \"$b\"")")
-        cmds+=("$(tool new "exec \"$new\" -t \"$b\"")" "$(tool 7zz "exec 7zz t \"$b\"")")
+        [ "$old" = none ] || cmds+=("$(tool old "exec \"$old\" $(verify_verb "$old") \"$b\"")")
+        cmds+=("$(tool new "exec \"$new\" $(verify_verb "$new") \"$b\"")" "$(tool 7zz "exec 7zz t \"$b\"")")
         section "big.7z, verify" 10 1 3 "${cmds[@]}"
         cmds=()
     fi

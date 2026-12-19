@@ -62,6 +62,8 @@ Where to look:
   `SIGPIPE` from a reference tool's input: "A buffer pool, the system zone's changes…".
 - Lifetimes through closures (`@_lifetime(copy value)` on a closure parameter), one-character literals and their
   overloads, value generics' negative arguments, stopping a job's process tree: "Lifetimes through closures…".
+- Starting a command per entry from a tool that ignores signals (inherited `SIG_IGN`, a shell holding `SIGTERM`): "A
+  command per entry…".
 - Measuring: branch predictors memorizing repeated inputs, profilers naming inlined code: "Matching libzstd 1.6.0's
   encoder…".
 - Concurrency and parallel work: "Allocations, concurrency, and codegen", "Threads to structured concurrency", "Bytes
@@ -3725,3 +3727,22 @@ Numbers: `Native7z/RESULTS.md` and `Unwrap/RESULTS.md`, 2026-12-18.
   imports +6.4 M → +1.8 M in C, `unwrap` −3.8 M a launch (−7%). The risk: a symbol Apple moves between sub-libraries
   in a later macOS fails the launch (the umbrella would have found it), which is why the linker doesn't do this itself.
   Declined for shipped tools (2026-12-18): compatibility over 0.4 ms.
+
+## A command per entry, and the signals a child inherits (2026-12-18)
+
+`unwrap cat --exec CMD` starts `/bin/sh -c CMD` per entry with the entry on its standard input
+(`NativeArchives/Sources/UnwrapCommand/EntryCommand.swift`).
+
+- **An ignored signal is inherited across `execve`, and so is the mask**: unwrap ignores `SIGPIPE` (to see `EPIPE`)
+  and `SIGINT`/`SIGTERM` (routed to cancellation through dispatch sources, which need `SIG_IGN`). A child started with
+  `posix_spawn` kept all three ignored: its own `| head` got errors instead of ending, and the `SIGTERM` meant to end
+  it on a failed read did nothing, so it read to end-of-file and took a cut-off entry as whole. Spawn with
+  `POSIX_SPAWN_SETSIGDEF` over every signal the parent ignores and `POSIX_SPAWN_SETSIGMASK` with an empty set.
+- **A shell holds `SIGTERM` until its foreground command ends**: signalling `sh -c 'cat; echo done'` alone lets `cat`
+  run on. Put the child in a process group of its own (`POSIX_SPAWN_SETPGROUP`, 0) and signal the group (`kill(-pid,
+  …)`) before closing its input, so nothing sees end-of-file first.
+- **A pipe's write end whose reader left reports `POLLHUP`** to a zero-timeout `poll` for `POLLOUT` (probed): how to
+  tell "the child died of `SIGPIPE` because our shared standard output is gone" (a quiet stop) from a child killing
+  itself (a failure).
+- **An orphaned child shows up in a test without a sleep**: it inherits the test's output pipe, so reading that pipe to
+  end-of-file waits for the child; a marker file it writes on finishing is then there or not, deterministically.

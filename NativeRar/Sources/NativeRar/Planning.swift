@@ -23,6 +23,8 @@ struct RarExtractor: ~Copyable {
     private var groups: [[UInt8]: UInt32?] = [:]
     /// The entry's path in the destination, built here.
     private var path = [UInt8](repeating: 0, count: Int(PATH_MAX) * 2)
+    /// With a subset: the hidden files written for selected hard links and copies (``planSource(_:)``), by entry.
+    private var sourceTokens: [Int: EntryToken] = [:]
 
     private init(
         planner: consuming Planner<RarContentSource>, archive: ArchiveStorage, layout: ExtractionLayout, options: RarExtractionOptions,
@@ -50,14 +52,23 @@ struct RarExtractor: ~Copyable {
         // The totals, from the headers, before anything is written (copies are made from the destination: no bytes):
         // for progress, and for Disk, which starts no more writers than the work can use.
         var expected = ExpectedWork()
+        let record = PlanRecord()
         for index in 0..<catalog.count where catalog.version(index) == nil {
+            if let subset = options.subset {
+                switch subset.membership(of: index) {
+                case .selected: break
+                // Sources made hidden are counted in the progress as they're made (files and copies; nothing else is).
+                case .source where catalog.kind(index) == .file || catalog.kind(index) == .fileCopy: break
+                default: continue
+                }
+            }
             expected.addEntry(fileBytes: catalog.kind(index) == .file ? catalog.size(index) ?? 0 : nil)
         }
+        if let subset = options.subset { record.resolveLinks(archive, subset) }
         // Clamped as Disk starts them, so the source's per-writer slots match.
         let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
         let source = RarContentSource(archive: archive, writers: settings.writers, options: options)
-        let record = PlanRecord()
         // The most decoder memory either budget granted at once (the workers' and the writers' own), for tests.
         defer {
             if let probe = options.probe {
@@ -65,7 +76,7 @@ struct RarExtractor: ~Copyable {
             }
         }
 
-        let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: RarError.init) {
+        var report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: RarError.init) {
             (planner: inout Planner<RarContentSource>) async throws(RarError) in
             var extractor = RarExtractor(planner: planner, archive: archive, layout: layout, options: options, observer: observer, record: record)
             var failure: RarError?
@@ -105,6 +116,7 @@ struct RarExtractor: ~Copyable {
         failures += report.entryFailures(count: catalog.count) { index, path, error in
             RarExtractionFailure(entry: catalog.entry(index), path: path, error: error)
         }
+        if let subset = options.subset { record.accountSources(&failures, &report, subset, catalog) }
         failures.sort { $0.entry.index < $1.entry.index }
         return RarSummary(failures: failures, skipped: record.skipped, warnings: source.state.packedChecks.warnings(archive), report: report)
     }
@@ -115,12 +127,26 @@ struct RarExtractor: ~Copyable {
         for index in 0..<catalog.count {
             if Task.isCancelled { throw .cancelled }
             do throws(RarError) {
+                if let subset = options.subset {
+                    switch subset.membership(of: index) {
+                    case .selected: try await plan(index)
+                    case .source: try await planSource(index)
+                    // Not planned, checked, or announced (its chunks, if decoded, went back at layout).
+                    case .none: continue
+                    }
+                    continue
+                }
                 try await plan(index)
             } catch {
                 if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
+                releaseChunks(index)
+                // A hidden source's failure is the selected entries' that need it (they throw it when planned).
+                if let subset = options.subset, subset.membership(of: index) == .source {
+                    record.failedSources[index] = error
+                    continue
+                }
                 let entry = catalog.entry(index)
                 record.failures.append(RarExtractionFailure(entry: entry, path: FilePath(entry.path), error: error))
-                releaseChunks(index)
             }
         }
     }
@@ -305,9 +331,35 @@ struct RarExtractor: ~Copyable {
             // Another name for an earlier entry, by its archived path (unrar links what it extracted there; a link to
             // a file copy links the copy).
             let target = try target(of: index)
+            // With a subset: by the selected entry its target comes to, or from a hidden source (``SubsetLink``).
+            let how = record.links[index] ?? .byTarget
+            let source: EntryToken? = switch how {
+            case let .file(file), let .copy(file): try sourceToken(file, for: index)
+            default: nil
+            }
+            var linkedPath = target
+            if case let .byPath(named) = how, let resolved = catalog.withPath(named, { RarPaths.destination($0) }) { linkedPath = resolved }
+            if case let .symbolicLink(link) = how {
+                // The unselected symbolic link it names, made as a symbolic link of its own at the link's path.
+                let text = catalog.linkTarget(link) ?? ""
+                guard Self.isSafeLink(target: text, at: path[0..<count]) else {
+                    skip(index, .unsafeLink)
+                    return
+                }
+                event(index) { .linking($0, path: relativePath(path, count), destination: text) }
+                let times = options.restoresTimestamps && options.restoresLinkTimestamps ? catalog.times(link) : EntryTimes()
+                _ = try rethrowing(as: RarError.init) { () throws(DiskError) in
+                    try planner.symbolicLink(entryPath, target: text.utf8.span.bytes, metadata: EntryMetadata(times: times), tag: tag)
+                }
+                return
+            }
             event(index) { .hardLinking($0, path: relativePath(path, count), destination: relativePath(target, target.count)) }
             try rethrowing(as: RarError.init) { () throws(DiskError) in
-                try planner.hardLink(entryPath, toPath: EntryPath(validating: target.span.bytes), tag: tag)
+                if let source {
+                    try planner.hardLink(entryPath, to: source, tag: tag)
+                } else {
+                    try planner.hardLink(entryPath, toPath: EntryPath(validating: linkedPath.span.bytes), tag: tag)
+                }
             }
 
         case .fileCopy:
@@ -316,28 +368,84 @@ struct RarExtractor: ~Copyable {
             // again). Duplicates and existing items are decided at its own path, as for any file.
             let target = try target(of: index)
             if archive.copiesLaterEntry(index) { throw .missingLinkSource(catalog.path(index), catalog.linkTarget(index) ?? "") }
+            // With a subset: from the file its data comes from (planned for it, or hidden).
+            let source: EntryToken? = if case let .file(file) = record.links[index] { try sourceToken(file, for: index) } else { nil }
             event(index) { .extracting($0, path: relativePath(path, count)) }
             try rethrowing(as: RarError.init) { () throws(DiskError) in
-                try planner.fileCopy(entryPath, ofPath: EntryPath(validating: target.span.bytes), metadata: metadata, tag: tag)
+                if let source {
+                    try planner.fileCopy(entryPath, of: source, metadata: metadata, tag: tag)
+                } else {
+                    try planner.fileCopy(entryPath, ofPath: EntryPath(validating: target.span.bytes), metadata: metadata, tag: tag)
+                }
             }
 
         case .file:
             if case let .failed(error) = layout.plans[index] { throw error.named(catalog.path(index)) }
             event(index) { .extracting($0, path: relativePath(path, count)) }
-            let entry = Int32(index)
-            let contents: RarContentSource.Contents = switch layout.plans[index] {
-            case .none, .failed: .init(kind: .empty, entry: entry, table: nil, file: -1)
-            case .stored: .init(kind: .stored, entry: entry, table: nil, file: -1)
-            case .decoded: .init(kind: .decoded, entry: entry, table: nil, file: -1)
-            case let .streamed(table, file): .init(kind: .streamed, entry: entry, table: table, file: file)
+            let (contents, size) = fileContents(index)
+            // A subset's links and copies made from it need its token.
+            let linked = record.tokenFiles.contains(index)
+            let token = try await rethrowingAsync(as: RarError.init) { () throws(DiskError) in
+                try await planner.file(entryPath, size: size, contents: contents, metadata: metadata, hardLinked: linked, tag: tag)
             }
-            // Disk holds a file to its size. Without a checksum, unrar writes what the data gives and calls it right: so
-            // does this (no size given).
-            let size: Int? = if case .none = layout.plans[index] { 0 } else { plannedSize(index) }
-            _ = try await rethrowingAsync(as: RarError.init) { () throws(DiskError) in
-                try await planner.file(entryPath, size: size, contents: contents, metadata: metadata, tag: tag)
-            }
+            if linked { sourceTokens[index] = token }
         }
+    }
+
+    /// A file's contents for its writer, and the size Disk holds it to. Without a checksum, unrar writes what the data
+    /// gives and calls it right: so does this (no size given).
+    private func fileContents(_ index: Int) -> (RarContentSource.Contents, Int?) {
+        let entry = Int32(index)
+        let contents: RarContentSource.Contents = switch layout.plans[index] {
+        case .none, .failed: .init(kind: .empty, entry: entry, table: nil, file: -1)
+        case .stored: .init(kind: .stored, entry: entry, table: nil, file: -1)
+        case .decoded: .init(kind: .decoded, entry: entry, table: nil, file: -1)
+        case let .streamed(table, file): .init(kind: .streamed, entry: entry, table: table, file: file)
+        }
+        let size: Int? = if case .none = layout.plans[index] { 0 } else { plannedSize(index) }
+        return (contents, size)
+    }
+
+    /// An unselected entry that selected hard links and copies are made from (an ``EntrySubset`` source), not
+    /// announced: a file written under a hidden name, or a file copy (a selected hard link's target) made hidden from
+    /// its own source, with its own metadata; its token kept for them. Anything else is passed over (not needed).
+    private mutating func planSource(_ index: Int) async throws(RarError) {
+        let kind = catalog.kind(index)
+        guard kind == .file || kind == .fileCopy, catalog.version(index) == nil else {
+            releaseChunks(index)
+            return
+        }
+        var metadata = EntryMetadata(mode: mode(of: index))
+        if options.restoresTimestamps { metadata.times = catalog.times(index) }
+        if kind == .fileCopy {
+            guard case let .file(file) = archive.subsetLink(of: index, isSelected: { options.subset?.membership(of: $0) == .selected }),
+                  let source = try sourceToken(file, for: index) else {
+                throw .missingLinkSource(catalog.path(index), catalog.linkTarget(index) ?? "")
+            }
+            let token = try rethrowing(as: RarError.init) { () throws(DiskError) in
+                try planner.hiddenCopy(of: source, metadata: metadata, tag: index)
+            }
+            sourceTokens[index] = token
+            record.hiddenCopies.append(index)
+            return
+        }
+        if case let .failed(error) = layout.plans[index] { throw error.named(catalog.path(index)) }
+        let (contents, size) = fileContents(index)
+        let token = try await rethrowingAsync(as: RarError.init) { () async throws(DiskError) in
+            try await planner.hiddenFile(size: size, contents: contents, metadata: metadata, tag: index)
+        }
+        sourceTokens[index] = token
+        record.hiddenFiles.append((index, size ?? Int(clamping: catalog.size(index) ?? 0)))
+    }
+
+    /// The token of `source`, the entry a selected hard link or copy at `index` (or a hidden copy) is made from.
+    ///
+    /// - Throws: The source's own failure, if it failed (named by its archived path); else
+    ///   ``RarError/missingLinkSource(_:_:)`` if it wasn't made (not among the subset's sources, or dropped).
+    private func sourceToken(_ source: Int, for index: Int) throws(RarError) -> EntryToken? {
+        if let token = sourceTokens[source], token != .none { return token }
+        if let error = record.failedSources[source] { throw error }
+        throw .missingLinkSource(catalog.path(index), catalog.linkTarget(index) ?? "")
     }
 
     /// The size Disk holds a file to: its own, when a checksum will say the data is right (else `nil`: whatever the
@@ -403,6 +511,73 @@ struct RarExtractor: ~Copyable {
 final class PlanRecord {
     var failures: [RarExtractionFailure] = []
     var skipped: [RarSkippedEntry] = []
+
+    // With a subset (``RarExtractionOptions/subset``):
+
+    /// How each selected hard link and copy is made, and each unselected copy a selected hard link names.
+    var links: [Int: SubsetLink] = [:]
+    /// Files whose tokens links and copies need: selected ones are planned for them.
+    var tokenFiles: Set<Int> = []
+    /// The selected entries each source is made for (through a hidden copy too).
+    var users: [Int: [Int]] = [:]
+    /// Sources that failed when planned, and why.
+    var failedSources: [Int: RarError] = [:]
+    /// Hidden files written (entry, planned size) and hidden copies made: not in the report.
+    var hiddenFiles: [(index: Int, size: Int)] = []
+    var hiddenCopies: [Int] = []
+
+    /// Resolves every selected hard link and copy (``SubsetLink``), before planning.
+    func resolveLinks(_ archive: ArchiveStorage, _ subset: EntrySubset) {
+        let catalog = archive.catalog
+        let isSelected = { (index: Int) in subset.membership(of: index) == .selected }
+        for index in 0..<min(subset.lastNeeded + 1, catalog.count) where isSelected(index) {
+            guard catalog.kind(index) == .hardLink || catalog.kind(index) == .fileCopy else { continue }
+            let how = archive.subsetLink(of: index, isSelected: isSelected)
+            links[index] = how
+            switch how {
+            case let .file(file):
+                tokenFiles.insert(file)
+                if !isSelected(file) { users[file, default: []].append(index) }
+            case let .copy(copy):
+                users[copy, default: []].append(index)
+                if case let .file(file) = archive.subsetLink(of: copy, isSelected: isSelected) {
+                    tokenFiles.insert(file)
+                    if !isSelected(file) { users[file, default: []].append(index) }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    /// Makes hidden sources invisible in the summary: a source's failure (none is an entry the caller selected) is
+    /// given to the selected entries that need it, named by its archived path, in place of theirs (a missing hidden
+    /// name); the sources made aren't counted in the report.
+    func accountSources(_ failures: inout [RarExtractionFailure], _ report: inout ExtractionReport<RarError>, _ subset: EntrySubset, _ catalog: Catalog) {
+        var errors = failedSources
+        failures.removeAll { failure in
+            guard subset.membership(of: failure.entry.index) != .selected else { return false }
+            if errors[failure.entry.index] == nil { errors[failure.entry.index] = failure.error }
+            return true
+        }
+        for (source, error) in errors.sorted(by: { $0.key < $1.key }) {
+            for user in users[source] ?? [] {
+                if let at = failures.firstIndex(where: { $0.entry.index == user }) {
+                    failures[at] = RarExtractionFailure(entry: failures[at].entry, path: failures[at].path, error: error)
+                } else {
+                    let entry = catalog.entry(user)
+                    failures.append(RarExtractionFailure(entry: entry, path: FilePath(entry.path), error: error))
+                }
+            }
+        }
+        for (index, size) in hiddenFiles where errors[index] == nil {
+            report.files -= 1
+            report.fileBytes -= size
+        }
+        for index in hiddenCopies where errors[index] == nil {
+            report.files -= 1
+        }
+    }
 }
 
 /// Decodes every file and checks its checksum, writing nothing (`unrar t`): streams in parallel, each by one task with

@@ -126,6 +126,40 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // `readContents`: 4 KiB at 30 MiB into a 32 MiB data fork (BinHex decodes and drops what's before it; MacBinary
+    // seeks), the instructions and mallocs of a late range.
+    for format in [Inputs.Format.binHex, .macBinary] {
+        Benchmark(
+            "Contents-\(format)-LateRange-32MiB",
+            configuration: .init(
+                setup: {
+                    let file = try MacEncodedFile(path: Inputs.file(format, mebibytes: 32))
+                    defer { file.close() }
+                    var given = 0
+                    _ = try file.readContents(
+                        of: [(file: 0, fork: MacFork.data)], range: (30 << 20)..<((30 << 20) + 4096), verifies: true,
+                        begin: { _, _ in .continue }, piece: { given += $0.byteCount; return .continue }, end: { _, _, _ in .continue }
+                    )
+                    precondition(given == 4096, "\(format): gave \(given)")
+                },
+                teardown: { Inputs.remove() }
+            )
+        ) { (benchmark: Benchmark) in
+            let file = try MacEncodedFile(path: Inputs.file(format, mebibytes: 32))
+            defer { file.close() }
+            let range = (30 << 20)..<((30 << 20) + 4096)
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                var given = 0
+                try blackHole(file.readContents(
+                    of: [(file: 0, fork: MacFork.data)], range: range, verifies: true,
+                    begin: { _, _ in .continue }, piece: { given += $0.byteCount; return .continue }, end: { _, _, _ in .continue }
+                ))
+                blackHole(given)
+            }
+        }
+    }
+
     // Files from macOS's own encoders, for the comparisons with the system's tools (RESULTS.md).
     let external = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(5), maxIterations: 5, teardown: { Inputs.remove() })
     for url in Inputs.external {

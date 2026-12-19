@@ -47,7 +47,12 @@ struct RarReading: ArchiveReading {
     /// owners as asked, older versions of files and links leaving the destination skipped. A password failure mid-way
     /// (RAR 1.5–4.x can't tell a wrong password from damage before decoding) asks for the password again.
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
-        let rarOptions = options.rarOptions
+        var rarOptions = options.rarOptions
+        let chosen = try await chosenEntries(options)
+        if let chosen {
+            // RAR's own sources: file copies (files in the catalog) as well as hard links.
+            rarOptions.subset = EntrySubset(selected: chosen.selected, sources: archive.linkSources(of: chosen.selected))
+        }
         let result: RarSummary
         do throws(RarError) {
             result = try await archive.extract(into: destination, options: rarOptions)
@@ -57,23 +62,9 @@ struct RarReading: ArchiveReading {
             }
             throw .rar(error)
         }
-        return ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .rar($0.error)) })
-    }
-
-    @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        for entry in archive.entries {
-            let kind: ArchiveEntry.Kind = switch entry.kind {
-            // A copy of an earlier file is a file of its own once extracted.
-            case .file, .fileCopy: .file
-            case .directory: .directory
-            case .symbolicLink: .symbolicLink
-            case .hardLink: .hardLink
-            }
-            body(ArchiveEntry(
-                path: entry.path, kind: kind, size: Int(clamping: entry.size ?? 0), linkTarget: entry.linkTarget,
-                modificationTime: entry.modificationTime
-            ))
-        }
+        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .rar($0.error)) })
+        summary.unmatched = chosen?.unmatched ?? []
+        return summary
     }
 
     /// Every file checked, each failure reported; a cancellation before the last is thrown.
@@ -97,5 +88,54 @@ package extension ArchiveOptions {
         rarOptions.restoresOwnership = restoresOwnership
         if let decoders { rarOptions.maxDecoders = decoders }
         return rarOptions
+    }
+}
+
+extension RarReading {
+    /// The catalog's entries, as items: each entry's index its location; a copy of an earlier file is a file (its
+    /// contents are its source's), a hard link names its target.
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        let entries = archive.entries
+        var catalog = ArchiveCatalog(reservingCapacity: entries.count)
+        catalog.archiveID = options.archiveID
+        for entry in entries {
+            let kind: ArchiveItem.Kind = switch entry.kind {
+            case .file, .fileCopy: .file
+            case .directory: .directory
+            case .symbolicLink: .symbolicLink
+            case .hardLink: .hardLink
+            }
+            catalog.append(
+                name: entry.path.utf8, kind: kind, size: entry.size.map { Int(clamping: $0) }, storedSize: Int(clamping: entry.packedSize),
+                modificationTime: entry.modificationTime, mode: entry.mode, linkTarget: entry.linkTarget.map { Array($0.utf8) },
+                isEncrypted: entry.isEncrypted, location: ArchiveItem.Location(primary: entry.index)
+            )
+        }
+        return catalog
+    }
+
+    /// Each solid stream decoded once, up to its last selected file; copies from their source's one pass.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        let (catalog, made) = try await request.catalog { () async throws(ArchiveError) in try await self.catalog(options: options) }
+        let archive = archive
+        return try IndexedContentRead.run(request, catalog: catalog, madeCatalog: made, options: options, into: &sink, wrap: { error in
+            // RAR 1.5–4.x can't tell a wrong password from damage before decoding: as extraction, ask again.
+            if error.isPasswordFailure, archive.hasEncryptedData, !archive.needsPassword {
+                return .credential(CredentialRequest(kind: .password, isRetry: true))
+            }
+            return switch error {
+            case .passwordRequired: .credential(CredentialRequest(kind: .password))
+            case .cancelled: .cancelled
+            default: .rar(error)
+            }
+        }) { locations, begin, piece, end throws(RarError) in
+            try archive.readContents(
+                at: locations.map(\.primary), range: request.range, verifies: options.verifies,
+                begin: { begin(ArchiveItem.Location(primary: $0)) }, piece: piece,
+                end: { end(ArchiveItem.Location(primary: $0), $1) }
+            )
+        }
     }
 }

@@ -1,4 +1,5 @@
 import BytesAsync
+package import Disk
 import Synchronization
 
 /// StuffIt X streams holding several files' forks, decoded once per extraction: Disk's writers take files in no
@@ -56,8 +57,9 @@ import Synchronization
     let wholeStreams: [StuffItFork?]
 
     /// The archive's StuffIt X streams that two or more files' forks share (links aren't counted: they're read while
-    /// planning).
-    package init(archive: StuffItArchive, maximumHeld: Int = SolidStreams.maximumHeld) {
+    /// planning), among the files of `subset` (`nil`: every file; an extraction of a subset plans no others, so they'd
+    /// never release a stream).
+    package init(archive: StuffItArchive, maximumHeld: Int = SolidStreams.maximumHeld, subset: EntrySubset? = nil) {
         self.maximumHeld = maximumHeld
         let streamCount = archive.streams.count
         var users = [Int](repeating: 0, count: streamCount)
@@ -65,6 +67,7 @@ import Synchronization
         if archive.format == .stuffItX {
             let entries = archive.entries
             for position in entries.indices where !archive.records[position].isDirectory && !archive.records[position].isLink {
+                if let subset, subset.membership(of: position) != .selected { continue }
                 let forks = entries.forks(of: position)
                 let second = Self.secondStream(forks)
                 for fork in [forks.resource, second] {

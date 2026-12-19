@@ -43,6 +43,10 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// The archive's folder can't be written in, so it can't be expanded beside the archive: the folder, and whether
     /// its volume is read-only (otherwise permission is denied).
     case notWritable(folder: FilePath, readOnlyVolume: Bool)
+    /// No entry has the path asked for: the path.
+    case entryNotFound(String)
+    /// A read was asked for what it can't give (another archive's items, an entry past a size limit): why.
+    case invalidRequest(String)
 
     /// Whether the operation ended because it was cancelled, whichever package noticed.
     public var isCancellation: Bool {
@@ -55,7 +59,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .rar(error): error.isCancellation
         case let .stuffIt(error): error.isCancellation
         case let .xar(error): error.isCancellation
-        case .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable: false
+        case .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable, .entryNotFound, .invalidRequest: false
         }
     }
 
@@ -109,6 +113,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .disk(error): error.description
         case .cancelled: "cancelled"
         case let .option(why): why
+        case let .entryNotFound(path): "the archive has no entry named “\(path)”"
+        case let .invalidRequest(why): "the request can’t be read: \(why)"
         case let .notWritable(folder, readOnlyVolume):
             readOnlyVolume
                 ? "“\(folder.lastComponent?.string ?? folder.string)” is on a read-only volume, so the archive can’t be expanded beside itself"

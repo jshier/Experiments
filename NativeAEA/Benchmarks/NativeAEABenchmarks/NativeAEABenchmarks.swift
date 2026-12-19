@@ -4,6 +4,7 @@ import BytesTestSupport
 import Disk
 import Foundation
 import NativeAEA
+import Synchronization
 
 // How package-benchmark runs this executable: once to list the benchmarks, then once more for each benchmark it runs,
 // and every start runs the registration closure (`benchmarks`, below). So registration only names benchmarks;
@@ -357,6 +358,83 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // MARK: Contents reads
+
+    // `readContents` of the coverage tree's `.aar` (lzfse, 1 MiB blocks): the first file, the walk stopped after it
+    // (`.stopWalk`: what `cat` of one early entry decodes), and the last file (the whole walk, every other entry
+    // skipped). Instructions and mallocs: nothing per entry passed.
+    for late in [false, true] {
+        Benchmark(
+            late ? "Contents-aar-lastFile" : "Contents-aar-firstFile-stop",
+            configuration: .init(
+                metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 20,
+                setup: { _ = try await ContentsFixtures.lastFile() }
+            )
+        ) { (benchmark: Benchmark) async throws in
+            let archive = try AppleArchiveFile(path: FilePath(coverage.path))
+            defer { archive.close() }
+            let target = try await ContentsFixtures.lastFile()
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                var bytes = 0
+                var done = false
+                let stopped = try await archive.readContents(
+                    selecting: { header, names in
+                        if done { return .stopWalk }
+                        guard header.kind == .file else { return .skip }
+                        if !late {
+                            done = true
+                            return .read
+                        }
+                        return names.extracting(header.path).bytesEqual(target.span.bytes) ? .read : .skip
+                    },
+                    begin: { _ in .continue }, piece: { bytes += $0.byteCount; return .continue },
+                    end: { _, _ in .continue }
+                )
+                blackHole((stopped, bytes))
+            }
+        }
+    }
+
+    // A late entry of a multi-segment `.aea` (the coverage tree's, signed, LZMA in 1 MiB segments): by its location (a
+    // walk recorded it: the segments holding it only) and by a walk stopped after it (every segment before it too).
+    // Instructions and mallocs.
+    // Scattered: every other file, by location in one call (the segments holding them, each decoded once).
+    for mode in ["byWalk", "byLocation", "scattered"] {
+        let byLocation = mode != "byWalk"
+        Benchmark(
+            mode == "scattered" ? "Contents-aea-scatteredFiles-byLocation" : "Contents-aea-lateFile-\(mode)",
+            configuration: .init(
+                metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 20,
+                setup: { _ = try await ContentsFixtures.lateAEAFile() }
+            )
+        ) { (benchmark: Benchmark) async throws in
+            let (url, key, files) = try await ContentsFixtures.lateAEAFile()
+            let location = files.last!
+            let chosen = mode == "scattered" ? files.enumerated().filter { $0.offset.isMultiple(of: 2) }.map(\.element) : [location]
+            let archive = try AEAArchive(url: url, signingKey: AEASigningKey.publicKey(contentsOf: key))
+            defer { archive.close() }
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                var bytes = 0
+                let stopped = if byLocation {
+                    try await archive.readContents(
+                        at: chosen, begin: { _ in .continue }, piece: { bytes += $0.byteCount; return .continue }, end: { _, _ in .continue }
+                    )
+                } else {
+                    try await archive.readContents(
+                        selecting: { header, _ in
+                            if header.location.headerOffset > location.headerOffset { return .stopWalk }
+                            return header.location == location ? .read : .skip
+                        },
+                        begin: { _ in .continue }, piece: { bytes += $0.byteCount; return .continue }, end: { _, _ in .continue }
+                    )
+                }
+                blackHole((stopped, bytes))
+            }
+        }
+    }
+
     // MARK: Single compressed files
 
     // One stream decoded by one task into 1 MiB pieces that Disk's writers write (`CompressedFile`, 2026-11-27): mixed
@@ -692,4 +770,47 @@ enum CompressedFixtures {
 @inline(never)
 func keep(_ decoder: consuming SegmentDecoder) {
     _ = consume decoder
+}
+
+/// The contents-read rows' fixture: the coverage `.aar`'s last file's path bytes, found by one walk in setup.
+enum ContentsFixtures {
+    private static let found = Mutex<[UInt8]?>(nil)
+
+    static func lastFile() async throws -> [UInt8] {
+        if let path = found.withLock({ $0 }) { return path }
+        let url = try TestData.file(set: "archive-coverage", name: "tree-lzfse-1m.aar")
+        let archive = try AppleArchiveFile(path: FilePath(url.path))
+        defer { archive.close() }
+        let last = Mutex<String?>(nil)
+        try await archive.forEachEntry { entry in
+            if entry.header.type == .regularFile, entry.size > 0 { last.withLock { $0 = entry.path } }
+        }
+        let path = Array((last.withLock { $0 } ?? "").utf8)
+        found.withLock { $0 = path }
+        return path
+    }
+
+    private static let lateAEA = Mutex<(URL, URL, [StreamEntryLocation])?>(nil)
+
+    /// The coverage tree's signed `.aea` (LZMA, 1 MiB segments), its public key, and the location of its last file
+    /// with data (the last is the late one), recorded by a walk.
+    static func lateAEAFile() async throws -> (URL, URL, [StreamEntryLocation]) {
+        if let found = lateAEA.withLock({ $0 }) { return found }
+        let url = try TestData.file(set: "archive-coverage", name: "tree-p0-lzma-1m.aea")
+        let key = try TestData.file(set: "archive-coverage", name: "signing.pub.pem")
+        let archive = try AEAArchive(url: url, signingKey: AEASigningKey.publicKey(contentsOf: key))
+        defer { archive.close() }
+        var files: [StreamEntryLocation] = []
+        _ = try await archive.readContents(
+            selecting: { header, _ in
+                if header.kind == .file, (header.size ?? 0) > 0 { files.append(header.location) }
+                return .skip
+            },
+            begin: { _ in .continue }, piece: { _ in .continue }, end: { _, _ in .continue }
+        )
+        guard !files.isEmpty, archive.segments.count > 1 else { throw AEAError.invalidArchive("no late file in segments") }
+        let found = (url, key, files)
+        lateAEA.withLock { $0 = found }
+        return found
+    }
 }

@@ -269,6 +269,9 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``TransformFlush``
 - ``TransformStatus``
 - ``TransformProgress``
+- ``ContentFlow``
+- ``ContentCheck``
+- ``ContentWindow``
 - ``PromotedTransform``
 - ``PromotedInPlaceTransform``
 - ``MappedErrorTransform``

@@ -46,6 +46,8 @@ struct SevenZipReading: ArchiveReading {
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
         var sevenZipOptions = options.sevenZipOptions
         sevenZipOptions.password = password
+        let chosen = try await chosenEntries(options)
+        sevenZipOptions.subset = chosen?.subset
         let result: SevenZipSummary
         do throws(SevenZipError) {
             result = try await archive.extract(into: destination, options: sevenZipOptions)
@@ -53,21 +55,9 @@ struct SevenZipReading: ArchiveReading {
             if error.isPasswordFailure, password != nil { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
             throw .sevenZip(error)
         }
-        return ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) })
-    }
-
-    /// Anti-items (deletions recorded by an update) aren't listed: nothing is extracted for them.
-    @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        for entry in archive.entries where !entry.isAnti {
-            let kind: ArchiveEntry.Kind = switch entry.kind {
-            case .file: .file
-            case .directory: .directory
-            case .symbolicLink: .symbolicLink
-            }
-            body(ArchiveEntry(
-                path: entry.path, kind: kind, size: Int(clamping: entry.size), linkTarget: nil, modificationTime: entry.modificationTime
-            ))
-        }
+        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) })
+        summary.unmatched = chosen?.unmatched ?? []
+        return summary
     }
 
     /// Every entry checked, each failure reported; a cancellation before the last folder is thrown.
@@ -92,5 +82,53 @@ package extension ArchiveOptions {
         sevenZipOptions.keepsSpecialBits = keepsSpecialBits
         if let decoders { sevenZipOptions.maxDecoders = decoders }
         return sevenZipOptions
+    }
+}
+
+extension SevenZipReading {
+    /// The header's entries, as items: each entry's index its location. A link's target is its data (read with its
+    /// contents), not recorded here: reading it would decode its folder.
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        let entries = archive.entries
+        var catalog = ArchiveCatalog(reservingCapacity: entries.count)
+        catalog.archiveID = options.archiveID
+        for entry in entries {
+            let kind: ArchiveItem.Kind = switch entry.kind {
+            case .file: entry.isAnti ? .other : .file
+            case .directory: .directory
+            case .symbolicLink: .symbolicLink
+            }
+            catalog.append(
+                name: entry.path.utf8, kind: kind, size: Int(clamping: entry.size), storedSize: nil,
+                modificationTime: entry.modificationTime, mode: entry.mode, linkTarget: nil as [UInt8]?, isEncrypted: entry.isEncrypted,
+                location: ArchiveItem.Location(primary: entry.index)
+            )
+        }
+        return catalog
+    }
+
+    /// Each folder decoded once, up to its last selected entry.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        let (catalog, made) = try await request.catalog { () async throws(ArchiveError) in try await self.catalog(options: options) }
+        return try IndexedContentRead.run(request, catalog: catalog, madeCatalog: made, options: options, into: &sink, wrap: Self.wrap) {
+            locations, begin, piece, end throws(SevenZipError) in
+            try archive.readContents(
+                at: locations.map(\.primary), range: request.range, verifies: options.verifies,
+                begin: { begin(ArchiveItem.Location(primary: $0)) }, piece: piece,
+                end: { end(ArchiveItem.Location(primary: $0), $1) }
+            )
+        }
+    }
+
+    /// Native7z's error as the archive layer's: a password asked for, as opening does.
+    static func wrap(_ error: SevenZipError) -> ArchiveError {
+        switch error {
+        case .passwordRequired: .credential(CredentialRequest(kind: .password))
+        case .incorrectPassword: .credential(CredentialRequest(kind: .password, isRetry: true))
+        case .cancelled: .cancelled
+        default: .sevenZip(error)
+        }
     }
 }

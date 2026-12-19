@@ -107,10 +107,11 @@ struct StuffItXWriter {
     }
 
     /// Objects, their forks in one stream (id 100: stored, or `coded` with `algorithm`), a stored catalog; the stream's
-    /// CRC unless `crc` replaces it.
+    /// CRC unless `crc` replaces it. The stream's bytes are in blocks of `blockSize` (small ones put a coded unit across
+    /// two blocks: the readers' straddle path).
     static func archive(
         _ objects: [Object], forks: [Fork], stream: [UInt8], crc: UInt32? = nil, catalogAlgorithm: UInt64? = nil,
-        coded: (algorithm: UInt64, bytes: [UInt8])? = nil
+        coded: (algorithm: UInt64, bytes: [UInt8])? = nil, blockSize: Int = 7
     ) -> [UInt8] {
         var writer = StuffItXWriter()
         writer.element(7)
@@ -149,7 +150,7 @@ struct StuffItXWriter {
         writer.element(5, attributes: [(5, UInt64(catalog.bytes.count))], algorithms: catalogAlgorithm.map { [(UInt64(1), $0)] } ?? [])
         writer.payload(catalog.bytes, crc: nil)
         writer.element(1, attributes: [(1, 100), (5, UInt64(stream.count))], algorithms: [(2, 0)] + (coded.map { [(UInt64(1), $0.algorithm)] } ?? []))
-        writer.payload(coded?.bytes ?? stream, crc: crc ?? CRC32.checksum(stream.span.bytes))
+        writer.payload(coded?.bytes ?? stream, blockSize: blockSize, crc: crc ?? CRC32.checksum(stream.span.bytes))
         writer.element(0)
         writer.align()
         return writer.bytes
@@ -335,5 +336,42 @@ struct StuffItXWriter {
                 return archive.entries.count
             }
         }
+    }
+}
+
+extension StuffItXWriter {
+    /// `stream` as StuffIt X's Deflate codes it: the window byte (15), then stored Deflate blocks of at most 9 bytes.
+    static func deflateCoded(_ stream: [UInt8]) -> [UInt8] {
+        var coded: [UInt8] = [15]
+        var start = 0
+        repeat {
+            let end = min(stream.count, start + 9)
+            let count = UInt16(end - start)
+            coded += [end == stream.count ? 1 : 0, UInt8(count & 0xFF), UInt8(count >> 8), UInt8(~count & 0xFF), UInt8(~count >> 8)]
+            coded += stream[start..<end]
+            start = end
+        } while start < stream.count
+        return coded
+    }
+
+    /// `stream` "obscured": 2 bytes, the key byte, then the bytes under RC4 with that key (written out here, apart
+    /// from the package's).
+    static func obscuredCoded(_ stream: [UInt8], key: UInt8) -> [UInt8] {
+        var state = Array(0...255).map(UInt8.init)
+        var j = 0
+        for i in 0..<256 {
+            j = (j + Int(state[i]) + Int(key)) & 0xFF
+            state.swapAt(i, j)
+        }
+        var i = 0
+        j = 0
+        var coded: [UInt8] = [0x12, 0x34, key]
+        for byte in stream {
+            i = (i + 1) & 0xFF
+            j = (j + Int(state[i])) & 0xFF
+            state.swapAt(i, j)
+            coded.append(byte ^ state[(Int(state[i]) + Int(state[j])) & 0xFF])
+        }
+        return coded
     }
 }

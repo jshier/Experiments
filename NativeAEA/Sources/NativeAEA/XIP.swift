@@ -247,7 +247,7 @@ public final class XIPArchive: Sendable {
 
     /// The decoded content as a chunk source (not yet running): BytesCompressionAsync's engine over the pbzx stream's
     /// place in the file. The cpio walker reads the blocks: they carry its headers and names.
-    private func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> FileBlocks {
+    func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> FileBlocks {
         FileBlocks(
             stage: ArchiveFileStage(file: file), pbz: .lzma, blockSize: blockSize, file: contentStart..<(contentStart + contentSize),
             decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held,
@@ -285,7 +285,7 @@ public final class XIPArchive: Sendable {
         async let mismatch = check?.run()
         let statistics = try await Extractor.extract(
             source(options.read, heldBeyondDecoding: options.heldBuffers), format: .xipCpio, into: target, options: options,
-            expectedBytes: metadata?.uncompressedSize ?? contentSize
+            expectedBytes: metadata?.uncompressedSize ?? contentSize, reader: self
         )
         if let failure = await mismatch { throw failure }
         return statistics
@@ -314,15 +314,15 @@ public final class XIPArchive: Sendable {
     }
 
     /// The check of the content as stored, if the TOC gives its SHA-1.
-    private func contentCheck() -> ContentCheck? {
+    func contentCheck() -> ContentDigestCheck? {
         guard let expected = contentChecksum else { return nil }
-        return ContentCheck(file: file, start: contentStart, count: contentSize, expected: expected)
+        return ContentDigestCheck(file: file, start: contentStart, count: contentSize, expected: expected)
     }
 }
 
 /// SHA-1 of a range of a file: positioned reads of 4 MiB into one buffer, made once, run as a child task beside the
 /// decoding.
-struct ContentCheck: Sendable {
+struct ContentDigestCheck: Sendable {
     let file: InputFile
     let start: Int
     let count: Int

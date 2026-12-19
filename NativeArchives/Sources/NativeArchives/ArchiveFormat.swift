@@ -3,13 +3,13 @@ import BytesCompression
 package import Disk
 import Native7z
 import NativeAEA
-package import NativeMacEncodings
+public import NativeMacEncodings
 import NativeRar
 import NativeStuffIt
 
 /// The archive formats `NativeArchives` reads, recognized by their first bytes (then by extension): which reader opens
 /// a file. (Moved from NativeAEA's `ArchiveKind`, 2026-11-27.)
-package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
+public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// `.zip` (NativeZip): a local file header, an empty archive's end record, or a spanned archive's marker (`PK` and
     /// 3 4, 5 6, or 7 8).
     case zip
@@ -55,7 +55,7 @@ package enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// cpio). The one table names and detection read (``Archive/decompressedName(for:)``, `ArchiveExpansion.folderName`).
     static let compressedExtensions = compressionExtensions.union(compressedTarExtensions).union(["cpgz"])
 
-    package var description: String {
+    public var description: String {
         switch self {
         case .zip: "ZIP"
         case .appleEncryptedArchive: "Apple Encrypted Archive"

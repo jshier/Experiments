@@ -91,6 +91,13 @@ public struct RarExtractionOptions: Sendable {
     public var restoresOwnership = false
     /// The password for encrypted data, instead of the one the archive was opened with.
     public var password: String?
+    /// The entries to extract, by ``RarEntry/index`` (`nil`: every entry). Others aren't checked (a missing password
+    /// or an unsupported method of theirs fails nothing), planned, or announced; streams with no selected or source
+    /// entry aren't decoded, and a solid stream is decoded only up to its last one. `sources` are the files selected
+    /// hard links and copies need whose targets aren't selected (``RarArchive/linkSources(of:)``): each is written
+    /// under a hidden name and the links and copies made from it. Folders above a selected entry are made with default
+    /// metadata.
+    public var subset: EntrySubset?
     /// The most streams (solid streams and large files) decoded at once by the stream workers. `nil`: Disk's default
     /// writers (`DiskDefaults.writers`).
     public var maxDecoders: Int?
@@ -321,6 +328,8 @@ struct ExtractionLayout {
         let groups = StreamGroups(archive)
         for stream in 0..<groups.count {
             let index = groups.files(stream).first!
+            // Not extracted (``RarExtractionOptions/subset``): not checked.
+            if let subset = options.subset, !subset.isNeeded(index) { continue }
             let data = catalog.data(index)
             // A redirection of a type unrar doesn't know: its data isn't extracted (nor part of a stream).
             if data.isRedirection {
@@ -335,13 +344,21 @@ struct ExtractionLayout {
         }
         var pending: [(files: [Int], sizes: [Int])] = []
         for stream in 0..<groups.count {
-            let files = groups.files(stream)
+            var files = groups.files(stream)
+            // Whether the whole stream is one file (a subset's cut doesn't change the full extraction's rules).
+            let alone = files.count == 1
             guard let head = files.first, !catalog.data(head).isRedirection, !catalog.data(head).isStored else { continue }
+            // With a subset: decoded up to its last selected or source file, not at all without one. The files before
+            // it that aren't extracted are decoded into nothing (released below).
+            if let subset = options.subset {
+                guard let last = files.lastIndex(where: { subset.isNeeded($0) }) else { continue }
+                files = files[...last]
+            }
             // The files that can be decoded: those before the first that can't (the stream breaks there).
             var decodable = 0
             var broken: (index: Int, error: RarError)?
             for index in files {
-                if let error = Self.failure(archive, index, options: options, alone: files.count == 1) {
+                if let error = Self.failure(archive, index, options: options, alone: alone) {
                     broken = (index, error)
                     break
                 }
@@ -410,6 +427,8 @@ struct ExtractionLayout {
             tables.append(table)
             for (local, index) in stream.files.enumerated() {
                 plans[index] = .streamed(table, Int32(local))
+                // Not extracted: no writer will need its chunks.
+                if let subset = options.subset, !subset.isNeeded(index) { table.releaseAll(file: local) }
             }
         }
     }

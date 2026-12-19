@@ -35,30 +35,17 @@ struct XARReading: ArchiveReading {
         xarOptions.existingItems = options.existingItems
         xarOptions.restoresOwnership = options.restoresOwnership
         xarOptions.keepsSpecialBits = options.keepsSpecialBits
+        let chosen = try await chosenEntries(options)
+        xarOptions.subset = chosen?.subset
         let result: XARSummary
         do throws(XARError) {
             result = try await archive.extract(into: destination, options: xarOptions)
         } catch {
             throw .xar(error)
         }
-        return ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path, error: .xar($0.error)) })
-    }
-
-    @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        // One entry at a time: an array of every path could be far larger than the TOC.
-        archive.forEachEntry { entry in
-            let kind: ArchiveEntry.Kind = switch entry.kind {
-            case .file: .file
-            case .directory: .directory
-            case .symbolicLink: .symbolicLink
-            case .hardLink: .hardLink
-            case .fifo, .characterDevice, .blockDevice, .socket, .other: .other
-            }
-            body(ArchiveEntry(
-                path: entry.path, kind: kind, size: entry.size, linkTarget: entry.linkTarget,
-                modificationTime: entry.modificationTime.map { Timestamp(seconds: $0) }
-            ))
-        }
+        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path, error: .xar($0.error)) })
+        summary.unmatched = chosen?.unmatched ?? []
+        return summary
     }
 
     /// Every member's data and attributes checked, each failure reported; a cancellation before the last is thrown.
@@ -67,6 +54,46 @@ struct XARReading: ArchiveReading {
             return try await archive.verify().map { ArchiveFailure(path: $0.path, error: .xar($0.error)) }
         } catch {
             throw .xar(error)
+        }
+    }
+}
+
+extension XARReading {
+    /// The TOC's members, as items: each member's place in the TOC its location.
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        var catalog = ArchiveCatalog()
+        catalog.archiveID = options.archiveID
+        archive.forEachEntry { entry in
+            let kind: ArchiveItem.Kind = switch entry.kind {
+            case .file: .file
+            case .directory: .directory
+            case .symbolicLink: .symbolicLink
+            case .hardLink: .hardLink
+            case .fifo, .characterDevice, .blockDevice, .socket, .other: .other
+            }
+            catalog.append(
+                name: entry.path.utf8, kind: kind, size: entry.size, storedSize: nil,
+                modificationTime: entry.modificationTime.map { Timestamp(seconds: $0) }, mode: entry.mode,
+                linkTarget: entry.linkTarget.map { Array($0.utf8) }, isEncrypted: false, location: ArchiveItem.Location(primary: entry.index)
+            )
+        }
+        return catalog
+    }
+
+    /// Each member decoded alone from the heap, with its checksum.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        let (catalog, made) = try await request.catalog { () async throws(ArchiveError) in try await self.catalog(options: options) }
+        return try IndexedContentRead.run(request, catalog: catalog, madeCatalog: made, options: options, into: &sink, wrap: { error in
+            if case .cancelled = error { return .cancelled }
+            return .xar(error)
+        }) { locations, begin, piece, end throws(XARError) in
+            try archive.readContents(
+                at: locations.map(\.primary), range: request.range, verifies: options.verifies,
+                begin: { begin(ArchiveItem.Location(primary: $0)) }, piece: piece,
+                end: { end(ArchiveItem.Location(primary: $0), $1) }
+            )
         }
     }
 }

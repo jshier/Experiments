@@ -104,4 +104,34 @@ let benchmarks: @Sendable () -> Void = {
             precondition(summary.failures.isEmpty, "\(name): \(summary.failures)")
         }
     }
+
+    // MARK: Contents
+
+    // `readContents` on the largest sample (the solid StuffIt X one): its last fork with bytes (the stream decoded up to
+    // it, the forks before it dropped), and every fork (the stream decoded once). Pieces are counted, not kept.
+    for (row, late) in [("late", true), ("all", false)] {
+        Benchmark(
+            "Contents-solid-\(row)",
+            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident], maxIterations: 20)
+        ) { benchmark in
+            let archive = try StuffItArchive(path: Samples.path(Samples.solid))
+            defer { archive.close() }
+            let entries = archive.entries
+            var selection: [StuffItForkSelection] = entries.indices.flatMap { [($0, StuffItFork.Kind.resource), ($0, .data)] }
+            if late, let last = entries.last(where: { ($0.dataFork?.size ?? 0) > 0 }) { selection = [(last.index, .data)] }
+            var given = 0
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                given = 0
+                _ = try archive.readContents(
+                    of: selection, begin: { _, _ in .continue }, piece: { piece in
+                        given += piece.byteCount
+                        return .continue
+                    }, end: { _, _, _ in .continue }
+                )
+            }
+            benchmark.stopMeasurement()
+            precondition(given > 0, "nothing read")
+        }
+    }
 }

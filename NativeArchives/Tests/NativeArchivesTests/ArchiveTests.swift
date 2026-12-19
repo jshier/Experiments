@@ -42,8 +42,7 @@ import Testing
         defer { archive.close() }
         #expect(archive.format == (name.hasSuffix(".zip") ? .zip : .appleArchive))
 
-        var listed: [String] = []
-        try await archive.list { listed.append($0.path) }
+        let listed = try await archive.catalog().map(\.path.description)
         #expect(listed.contains("Project/hello.txt") && listed.contains("Project/inner/long.txt"), "\(listed)")
         #expect(try await archive.verify().isEmpty)
 
@@ -230,8 +229,7 @@ import Testing
         let archive = try Archive.open(path)
         defer { archive.close() }
         #expect(archive.format == .compressedFile)
-        var listed: [String] = []
-        try await archive.list { listed.append($0.path) }
+        let listed = try await archive.catalog().map(\.path.description)
         #expect(listed == ["notes.txt"])
         #expect(try await archive.verify().isEmpty)
         let first = try await ArchiveExpansion.expand(path)
@@ -293,8 +291,7 @@ import Testing
         try FileManager.default.removeItem(at: source)
         let archive = try Archive.open(path)
         #expect(archive.format == .xar)
-        var listed: [String] = []
-        try await archive.list { listed.append($0.path) }
+        let listed = try await archive.catalog().map(\.path.description)
         #expect(Set(listed) == ["Project", "Project/hello.txt", "Project/inner", "Project/inner/long.bin"])
         #expect(try await archive.verify().isEmpty)
         archive.close()
@@ -437,8 +434,7 @@ import Testing
         let archive = try Archive.open(path)
         #expect(archive.format == .rar)
         #expect(try await archive.verify().isEmpty)
-        var listed = 0
-        try await archive.list { _ in listed += 1 }
+        let listed = try await archive.catalog().count
         #expect(listed > 0)
         archive.close()
         let expanded = try await ArchiveExpansion.expand(path)
@@ -528,8 +524,8 @@ import Testing
         let archive = try Archive.open(path)
         defer { archive.close() }
         #expect(archive.format == .stuffIt)
-        var listed: [String] = []
-        try await archive.list { listed.append($0.path) }
+        // Entries, not their resource forks (the catalog's `NAME/..namedfork/rsrc` items).
+        let listed = try await archive.catalog().map(\.path.description).filter { !$0.hasSuffix("/..namedfork/rsrc") }
         #expect(listed.count == 27 && listed.contains("dilbert icons/alice"), "\(listed)")
         #expect(try await archive.verify().isEmpty)
         let out = directory.path("out")
@@ -541,8 +537,7 @@ import Testing
 
         let sitx = try Archive.open(FilePath(TestData.file(set: "stuffit-samples", name: "archive.org-misc/BirdFluWAVE.sitx").path(percentEncoded: false)))
         defer { sitx.close() }
-        var entries: [String] = []
-        try await sitx.list { entries.append($0.path) }
+        let entries = try await sitx.catalog().map(\.path.description)
         #expect(sitx.format == .stuffIt && entries.contains("BirdFluWAVE/Strain"), "\(entries)")
     }
 
@@ -604,14 +599,12 @@ import Testing
         #expect(paths.count == 3)
         let plain = try Archive.open(original)
         defer { plain.close() }
-        var expected: [String] = []
-        try await plain.list { expected.append($0.path) }
+        let expected = try await plain.catalog().map(\.path.description)
         for path in [paths[0], paths[2]] {
             let split = try Archive.open(path)
             defer { split.close() }
             #expect(split.format == .stuffIt, "\(path)")
-            var listed: [String] = []
-            try await split.list { listed.append($0.path) }
+            let listed = try await split.catalog().map(\.path.description)
             #expect(listed == expected)
             #expect(try await split.verify().isEmpty)
         }
@@ -626,8 +619,7 @@ import Testing
             try Archive.open(FilePath(TestData.file(set: "stuffit-samples", name: name).path(percentEncoded: false)))
         }
         func contents(_ archive: Archive) async throws -> (paths: [String], failures: [String]) {
-            var paths: [String] = []
-            try await archive.list { paths.append($0.path) }
+            let paths = try await archive.catalog().map(\.path.description)
             let failures = try await archive.verify().map(\.path)
             return (paths, failures)
         }
@@ -661,8 +653,7 @@ import Testing
         // A Windows self-extractor is StuffIt; another program named `.exe` is nothing.
         let exe = try open("ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.exe")
         defer { exe.close() }
-        var exePaths: [String] = []
-        try await exe.list { exePaths.append($0.path) }
+        let exePaths = try await exe.catalog().map(\.path.description)
         #expect(exe.format == .stuffIt && !exePaths.isEmpty)
         let program = directory.path("program.exe")
         try Data(Array("MZ".utf8) + [UInt8](repeating: 0, count: 600)).write(to: program)

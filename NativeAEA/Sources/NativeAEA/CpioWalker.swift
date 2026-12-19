@@ -200,7 +200,7 @@ enum CpioWalker {
         var gatheringAppleDouble = false
         var target: [UInt8] = []
         var appleDoubleBytes: [UInt8] = []
-        let appleDoubleLimit = min(sink.maximumMetadataByteCount, TarWalker.maximumGathered)
+        let appleDoubleLimit = min(sink.maximumMetadataByteCount, sink.maximumAppleDoubleByteCount, TarWalker.maximumGathered)
         while let chunk = try await source.nextBlock() {
             let buffer = chunk.buffer.index, segment = chunk.index
             let start = chunk.rawOffset
@@ -316,6 +316,7 @@ enum CpioWalker {
                         }
                         planned.insert(cluster)
                     }
+                    sink.entryStarts(at: headerStart)
                     try await sink.entry(entry, header: headerBytes, buffer: buffer)
                     if let data = entry.data, !data.isEmpty {
                         inHeader = false

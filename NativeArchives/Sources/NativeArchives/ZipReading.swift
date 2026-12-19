@@ -1,3 +1,4 @@
+import Bytes
 import Disk
 import NativeZip
 
@@ -53,9 +54,12 @@ struct ZipReading: ArchiveReading {
         let observer = ZipExtractionObserver(onEvent: { event in
             if case let .skipped(_, path) = event { kept.append(path.string) }
         })
+        // A selection: only its entries (ZIP links nothing by path, so there are no sources).
+        let chosen = try await chosenEntries(options)
+        let entries = chosen.map { chosen in chosen.selected.map { zip.entries[$0] } }
         let result: ZipExtractionSummary
         do throws(ZipError) {
-            result = try await zip.extract(into: destination, options: zipOptions, observer: observer)
+            result = try await zip.extract(entries, into: destination, options: zipOptions, observer: observer)
         } catch {
             if password != nil, case .incorrectPassword = error { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
             if let password, zip.mayBeWrongPassword(error, password: password) { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
@@ -68,20 +72,9 @@ struct ZipReading: ArchiveReading {
             guard !options.disk.stopsOnFirstFailure else { throw .disk(.exists(first)) }
             failures += kept.map { ArchiveFailure(path: $0, error: .disk(.exists($0))) }
         }
-        return ArchiveSummary(report: result.report, failures: failures)
-    }
-
-    @concurrent func list(options _: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        for entry in zip.entries {
-            let kind: ArchiveEntry.Kind = switch entry.kind {
-            case .file: .file
-            case .directory: .directory
-            case .symlink: .symbolicLink
-            }
-            body(ArchiveEntry(
-                path: entry.path, kind: kind, size: Int(clamping: entry.uncompressedSize), linkTarget: nil, modificationTime: entry.modificationTime
-            ))
-        }
+        var summary = ArchiveSummary(report: result.report, failures: failures)
+        summary.unmatched = chosen?.unmatched ?? []
+        return summary
     }
 
     /// Every entry checked, each failure reported; a cancellation before the last is thrown.
@@ -96,6 +89,123 @@ struct ZipReading: ArchiveReading {
         } catch {
             throw .zip(error)
         }
+    }
+}
+
+extension ZipReading {
+    /// The central directory, as items: each entry's index its location, a symbolic link's target read from its data
+    /// (a few bytes, decoded once here).
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        let entries = zip.entries
+        var catalog = ArchiveCatalog(reservingCapacity: entries.count)
+        catalog.archiveID = options.archiveID
+        var decoder = ZipDecoder()
+        for (index, entry) in entries.enumerated() {
+            if index & 0xFFF == 0, Task.isCancelled { throw .cancelled }
+            var target: [UInt8]?
+            if entry.kind == .symlink, entry.uncompressedSize <= 4096, !entry.isEncrypted || password != nil {
+                var bytes: [UInt8] = []
+                // A link whose target can't be read is listed without one (reading it reports the failure).
+                try? zip.contents(of: entry, using: &decoder, password: password) { (chunk: RawSpan) throws(ZipError) in
+                    // Unsafe: the chunk's bytes, copied for the call.
+                    chunk.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+                }
+                target = bytes
+            }
+            let kind: ArchiveItem.Kind = switch entry.kind {
+            case .file: .file
+            case .directory: .directory
+            case .symlink: .symbolicLink
+            }
+            catalog.append(
+                name: entry.path.utf8, kind: kind, size: Int(clamping: entry.uncompressedSize),
+                storedSize: Int(clamping: entry.compressedSize), modificationTime: entry.modificationTime,
+                mode: entry.posixPermissions.map { UInt16(truncatingIfNeeded: $0) }, linkTarget: target,
+                isEncrypted: entry.isEncrypted, location: ArchiveItem.Location(primary: index)
+            )
+        }
+        options.progress?.setExpected(entries: entries.count, bytes: 0)
+        return catalog
+    }
+
+    /// Each selected entry decoded alone (the central directory says where each is), into one reused decoder.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        let catalog: ArchiveCatalog
+        var result = ContentReadResult()
+        if case let .items(_, of) = request.entries {
+            catalog = of
+        } else {
+            catalog = try await self.catalog(options: options)
+            result.catalog = catalog
+        }
+        let selected = ContentSelection.indices(for: request, in: catalog)
+        result.unmatched = selected.unmatched
+        let entries = zip.entries
+        let progress = options.progress?.slot(0)
+        options.progress?.setExpected(
+            entries: selected.indices.count,
+            bytes: selected.indices.reduce(0) { $0 &+ (catalog.kinds[$1] == .file ? Int(clamping: entries[catalog.locations[$1].primary].uncompressedSize) : 0) }
+        )
+        var decoder = ZipDecoder()
+        for index in selected.indices {
+            guard !Task.isCancelled else { throw .cancelled }
+            let item = catalog[index]
+            let position = item.location.primary
+            guard entries.indices.contains(position) else { throw .invalidRequest("an item this archive doesn’t have") }
+            switch sink.begin(item) {
+            case .continue: break
+            case .skipEntry:
+                if sink.end(item, verification: .unchecked(.skipped)) == .stop { result.stoppedEarly = true
+                    return result
+                }
+                continue
+            case .stop:
+                result.stoppedEarly = true
+                return result
+            }
+            var verification = Verification.unchecked(.noContents)
+            if item.kind == .file {
+                let entry = entries[position]
+                var window = ContentWindow(range: request.range, size: Int(clamping: entry.uncompressedSize))
+                do throws(ZipContentsError<ContentRangeStop>) {
+                    try zip.contents(of: entry, using: &decoder, password: password) { (chunk: RawSpan) throws(ContentRangeStop) in
+                        progress?.add(entries: 0, bytes: chunk.byteCount)
+                        switch window.give(chunk, to: { sink.piece($0) }) {
+                        case .continue: break
+                        case .rangeEnd: throw .rangeEnd
+                        case .skipEntry: throw .skipped
+                        case .stop: throw .stopped
+                        }
+                    }
+                    verification = options.verifies ? .checked : .unchecked(.disabled)
+                } catch {
+                    switch error {
+                    case .body(.rangeEnd): verification = .unchecked(.partialRange)
+                    case .body(.skipped): verification = .unchecked(.skipped)
+                    case .body(.stopped):
+                        result.stoppedEarly = true
+                        return result
+                    case let .zip(error):
+                        switch error {
+                        case .crcMismatch, .sizeMismatch: verification = .failed(.zip(error))
+                        case .incorrectPassword where window.given == 0:
+                            throw .credential(CredentialRequest(kind: .password, isRetry: password != nil))
+                        case .passwordRequired where window.given == 0: throw .credential(CredentialRequest(kind: .password))
+                        case .cancelled: throw .cancelled
+                        default: throw .zip(error)
+                        }
+                    }
+                }
+            }
+            progress?.add(entries: 1, bytes: 0)
+            if sink.end(item, verification: verification) == .stop {
+                result.stoppedEarly = true
+                return result
+            }
+        }
+        return result
     }
 }
 

@@ -326,6 +326,8 @@ extension LZMA2Decoder {
         var position = 0
         var end = 0
         let count = input.byteCount
+        var verified = true
+        defer { xzDataVerified = verified }
         repeat {
             // Stream header: magic, flags, and the flags' CRC-32.
             guard count &- position >= XZ.headerSize else {
@@ -335,6 +337,7 @@ extension LZMA2Decoder {
             }
             let check = try XZ.streamHeader(input.extracting(droppingFirst: position))
             position &+= XZ.headerSize
+            if check == .none || check == .sha256 { verified = false }
 
             // Blocks, up to the index's indicator (a 0 where a block header's size would be).
             var blocks = XZIndexSummary()

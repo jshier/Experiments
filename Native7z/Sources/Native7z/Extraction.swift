@@ -58,6 +58,11 @@ public struct SevenZipExtractionOptions: Sendable {
     public var keepsSpecialBits = false
     /// The password for encrypted data, instead of the one the archive was opened with.
     public var password: String?
+    /// The entries to extract, by ``SevenZipEntry/index`` (`nil`: every entry). Others aren't checked (a missing
+    /// password or an unsupported method of theirs fails nothing), planned, or announced; folders with none of the
+    /// entries aren't decoded, and a solid folder is decoded only up to its last selected entry. Folders above a
+    /// selected entry are made with default metadata. 7z has no links by path: `sources` are passed over.
+    public var subset: EntrySubset?
     /// The most folders (and LZMA2 blocks) decoded at once by the folder workers, and by verification. `nil`: the
     /// performance cores.
     public var maxDecoders: Int?
@@ -223,6 +228,8 @@ enum FolderPlan {
     case segmented(FolderTable)
     /// Can't be decoded (an unsupported method, no password): every entry in it fails with this.
     case failed(SevenZipError)
+    /// None of its entries is extracted (``SevenZipExtractionOptions/subset``): not checked or decoded.
+    case unneeded
 }
 
 /// A run of a folder's data one worker decodes.
@@ -258,7 +265,22 @@ struct ExtractionLayout {
         // as a failure, its chunks used and given back as a file's: nothing is allocated for its claimed size.
         var isLink = [Bool](repeating: false, count: database.substreamSizes.count)
         for entry in archive.entries where entry.kind == .symbolicLink && entry.substream >= 0 && !SevenZipArchive.isOversizedLink(entry) {
+            if let subset = options.subset, subset.membership(of: entry.index) != .selected { continue }
             isLink[entry.substream] = true
+        }
+        // With a subset: each folder's last selected substream (its index in the folder, -1 for none), and which
+        // substreams are selected. Unselected ones are given back as soon as their chunks are decoded.
+        var lastSelected: [Int]?
+        var selected: [Bool]?
+        if let subset = options.subset {
+            var last = [Int](repeating: -1, count: database.folders.count)
+            var substreams = [Bool](repeating: false, count: database.substreamSizes.count)
+            for entry in archive.entries where entry.folder >= 0 && entry.substream >= 0 && subset.membership(of: entry.index) == .selected {
+                last[entry.folder] = max(last[entry.folder], entry.substream - database.folders[entry.folder].substreams.lowerBound)
+                substreams[entry.substream] = true
+            }
+            lastSelected = last
+            selected = substreams
         }
         struct Pending {
             var folder: Int
@@ -271,6 +293,20 @@ struct ExtractionLayout {
         var segmentCount = 0
         folders.reserveCapacity(database.folders.count)
         for (index, folder) in database.folders.enumerated() {
+            // The end of the last selected substream's data: the folder is decoded that far (a run of LZMA2 blocks
+            // holding it to the run's end). A folder with none isn't checked or decoded.
+            var selectedEnd = Int.max
+            if let lastSelected {
+                guard lastSelected[index] >= 0 else {
+                    folders.append(.unneeded)
+                    continue
+                }
+                let first = folder.substreams.lowerBound
+                selectedEnd = 0
+                for substream in first...(first + lastSelected[index]) {
+                    selectedEnd += database.substreamSizes[substream]
+                }
+            }
             do throws(SevenZipError) {
                 try FolderDecoder.check(folder, in: database, hasPassword: archive.password != nil)
             } catch {
@@ -298,7 +334,11 @@ struct ExtractionLayout {
             let split = Self.lzma2Runs(folder, in: archive, size: size, minimumSegment: minimumSegment)
             var plan = Pending(folder: index, chunkStarts: [], chunkSegments: [], blocks: [], dictionarySize: split?.dictionarySize ?? 0)
             plan.chunkStarts.reserveCapacity(size / chunkSize + 2)
-            for run in split?.runs ?? [Run(output: 0..<size, packed: nil)] {
+            var runs = split?.runs ?? [Run(output: 0..<min(size, selectedEnd), packed: nil)]
+            // Runs past the last selected substream aren't decoded (the first is always kept).
+            if selectedEnd < size, split != nil { runs = Array(runs.prefix { $0.output.lowerBound < max(selectedEnd, 1) }) }
+            let decodedEnd = runs.last!.output.upperBound
+            for run in runs {
                 let first = plan.chunkStarts.count
                 var offset = run.output.lowerBound
                 repeat {
@@ -311,7 +351,7 @@ struct ExtractionLayout {
                 plan.blocks.append((first..<plan.chunkStarts.count, run.packed, memory))
                 segmentCount += 1
             }
-            plan.chunkStarts.append(size)
+            plan.chunkStarts.append(decodedEnd)
             pending.append(plan)
             folders.append(.decoded) // Replaced below, once the pool exists.
         }
@@ -342,6 +382,12 @@ struct ExtractionLayout {
                 fileStarts: fileStarts, linkSubstreams: links, pool: pool
             )
             folders[plan.folder] = .segmented(table)
+            // Unselected substreams need no chunk: theirs go back as they're decoded.
+            if let selected {
+                for (local, substream) in folder.substreams.enumerated() where !selected[substream] {
+                    table.releaseAll(file: local)
+                }
+            }
             for block in plan.blocks {
                 segments.append(Segment(
                     table: table, index: segmentIndex, chunks: block.chunks, block: block.block, dictionarySize: plan.dictionarySize,
@@ -575,6 +621,7 @@ struct SevenZipExtractor: ~Copyable {
         var expected = ExpectedWork()
         var segmentedLinks = 0
         for entry in archive.entries where !entry.isAnti {
+            if let subset = options.subset, subset.membership(of: entry.index) != .selected { continue }
             expected.addEntry(fileBytes: entry.kind == .file ? entry.size : nil)
             if entry.kind == .symbolicLink, entry.folder >= 0, case .segmented = layout.folders[entry.folder] { segmentedLinks += 1 }
         }
@@ -635,6 +682,8 @@ struct SevenZipExtractor: ~Copyable {
     private mutating func planEntries() async throws(SevenZipError) {
         for entry in archive.entries {
             if Task.isCancelled { throw .cancelled }
+            // Not selected: not planned, checked, or announced (its chunks, if decoded, went back at layout).
+            if let subset = options.subset, subset.membership(of: entry.index) != .selected { continue }
             do throws(SevenZipError) {
                 try await plan(entry)
             } catch {
@@ -732,7 +781,7 @@ struct SevenZipExtractor: ~Copyable {
             .init(kind: .stored, entry: Int32(entry.index), table: nil, substream: -1, offset: offset + entry.folderOffset)
         case let .segmented(table):
             .init(kind: .segmented, entry: Int32(entry.index), table: table, substream: Int32(substream), offset: 0)
-        case .decoded, .failed:
+        case .decoded, .failed, .unneeded:
             .init(kind: .decoded, entry: Int32(entry.index), table: nil, substream: -1, offset: 0)
         }
         _ = try await rethrowingAsync(as: SevenZipError.init) { () throws(DiskError) in

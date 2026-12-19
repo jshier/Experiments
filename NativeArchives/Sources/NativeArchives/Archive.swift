@@ -24,6 +24,11 @@ public struct ArchiveOptions: Sendable {
     /// - `duplicates`: `.fail` by default, as ``existingItems`` (Archive Utility's expansion keeps the first, `-d
     ///   --overwrite` the last).
     public var disk = Self.defaultDisk
+    /// Only these entries, with what they need (`extract -- SELECTORS`): matched as `list` shows names (a folder brings
+    /// what's beneath it), never through links; a hard link's data entry is written under a hidden name and linked
+    /// from there; folders above a selected entry are made with default metadata. Selectors that matched nothing are in
+    /// ``ArchiveSummary/unmatched``. `nil` (the default): everything.
+    public var selection: EntrySelection?
     /// What happens to an item already where an entry goes: fail (the default, as `aa extract`), replace, or skip.
     /// (ZIP has no failing policy of its own: under `.fail` the entry is skipped, the rest extracted, and then the first
     /// such item is thrown, or each is a failure with `disk.stopsOnFirstFailure` off.)
@@ -79,6 +84,8 @@ public struct ArchiveSummary: Sendable {
     /// The archive's top-level names, as Archive Utility counts them to choose one item or a folder; `nil` where the
     /// format doesn't say (the folder is then decided from what's on disk).
     public var topLevelNames: TopLevelNames?
+    /// With ``ArchiveOptions/selection``: the selectors that matched no entry.
+    public var unmatched: [ArchivePath] = []
     public var seconds = 0.0
     /// Disk's time per phase (Disk times every phase, whatever `collectsTimings` says).
     package var phaseSeconds: [ExtractionPhase: Double] = [:]
@@ -111,20 +118,6 @@ public struct ArchiveFailure: Sendable, CustomStringConvertible {
     public var description: String { "\(path): \(error)" }
 }
 
-/// An archive's entry, for listing.
-package struct ArchiveEntry: Sendable {
-    package enum Kind: Sendable, Hashable {
-        case file, directory, symbolicLink, hardLink, other
-    }
-
-    package var path: String
-    package var kind: Kind
-    /// A file's size (0 otherwise).
-    package var size: Int
-    package var linkTarget: String?
-    package var modificationTime: Timestamp?
-}
-
 /// An archive opened and ready to extract, list, or verify, whatever its format: its directory or prologue read, its
 /// keys accepted. Close it when done with it (the Apple formats keep their file open).
 ///
@@ -136,7 +129,7 @@ package struct ArchiveEntry: Sendable {
 ///
 /// Each format's extraction, listing, and verification is behind ``ArchiveReading`` (``reading``); ``Reader`` is kept
 /// for what only one format does.
-package struct Archive: Sendable {
+public struct Archive: Sendable {
     /// The format's reader, for what only one format does (an `.aea`'s info and decryption, a ZIP's comment).
     package enum Reader: Sendable {
         case zip(ZipArchive, password: String?)
@@ -158,7 +151,7 @@ package struct Archive: Sendable {
         case xar(XARArchive)
     }
 
-    package let path: FilePath
+    public let path: FilePath
     package let reader: Reader
 
     /// An archive from a reader the caller opened (a tool with keys `open(_:credentials:)` doesn't take: a
@@ -166,7 +159,12 @@ package struct Archive: Sendable {
     package init(path: FilePath, reader: Reader) {
         self.path = path
         self.reader = reader
+        id = archiveIDs.add(1, ordering: .relaxed).newValue
     }
+
+    /// Names this opening of the archive, so a catalog it made can be told from another archive's (and copies of the
+    /// archive share it).
+    package let id: UInt64
 
     /// The reader behind the format-independent operations: the one switch over ``Reader``.
     package var reading: any ArchiveReading {
@@ -185,7 +183,7 @@ package struct Archive: Sendable {
         }
     }
 
-    package var format: ArchiveFormat { reading.format }
+    public var format: ArchiveFormat { reading.format }
 
     /// What a single compressed file decodes to, as `gunzip` and Archive Utility name it: its name less its
     /// compression's extension (`notes.txt.gz` → `notes.txt`), a compressed tar's short forms becoming `.tar`
@@ -214,7 +212,7 @@ package struct Archive: Sendable {
     ///   chain; profiles 1 and 2 the symmetric key; profile 5 the password. Profiles 3 and 4 (a recipient's private
     ///   key) are ``ArchiveError/unsupported(_:)`` here (a tool opens them itself: ``init(path:reader:)``).
     /// - `.xip`: its signature checked against its certificate chain.
-    package static func open(_ path: FilePath, credentials: ArchiveCredentials = .init()) throws(ArchiveError) -> Archive {
+    public static func open(_ path: FilePath, credentials: ArchiveCredentials = .init()) throws(ArchiveError) -> Archive {
         guard let format = try ArchiveFormat(detecting: path) else {
             throw .unrecognizedFormat(path.lastComponent?.string ?? path.string)
         }
@@ -254,7 +252,7 @@ package struct Archive: Sendable {
 
     /// Closes the archive's file once it's read: the Apple formats keep a descriptor open from opening to here (a ZIP
     /// is a mapping, released with the last copy of its reader). Safe to call more than once.
-    package func close() {
+    public func close() {
         reading.close()
     }
 
@@ -265,7 +263,19 @@ package struct Archive: Sendable {
     /// quarantine.
     @concurrent
     package func extract(into destination: Destination, options: ArchiveOptions = .init()) async throws(ArchiveError) -> ArchiveSummary {
-        try await reading.extract(into: destination, options: options)
+        guard let selection = options.selection else { return try await reading.extract(into: destination, options: options) }
+        switch format {
+        case .zip, .sevenZip, .rar, .stuffIt, .xar, .appleEncryptedArchive, .appleArchive, .xip, .tar, .cpio:
+            return try await reading.extract(into: destination, options: options)
+        case .compressedFile, .macEncoded:
+            // One item (a Mac encoding's resource fork goes with its file): all of it, or nothing.
+            let choice = try await reading.catalog(options: ContentOptions()).extractionChoice(selection)
+            var everything = options
+            everything.selection = nil
+            var summary = choice.selected.isEmpty ? ArchiveSummary() : try await reading.extract(into: destination, options: everything)
+            summary.unmatched = choice.unmatched
+            return summary
+        }
     }
 
     /// Extracts everything into the directory `path` (made if needed), with `quarantine` on everything extracted
@@ -282,12 +292,6 @@ package struct Archive: Sendable {
         }
         defer { destination.close() }
         return try await extract(into: destination, options: options)
-    }
-
-    /// Calls `body` with each entry, in archive order.
-    @concurrent
-    package func list(options: ArchiveOptions = .init(), _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError) {
-        try await reading.list(options: options, body)
     }
 
     /// Reads everything and checks it (CRCs, MACs, checksums), writing nothing.

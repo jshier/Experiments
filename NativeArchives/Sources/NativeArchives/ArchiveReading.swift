@@ -17,9 +17,28 @@ package protocol ArchiveReading: Sendable {
     /// Extracts everything into `destination`, with ``ArchiveOptions/disk`` as the format's Disk settings.
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary
 
-    /// Calls `body` with each entry, in archive order.
-    @concurrent func list(options: ArchiveOptions, _ body: @escaping (ArchiveEntry) -> Void) async throws(ArchiveError)
-
     /// Reads everything and checks it, writing nothing: see ``Archive/verify(options:)``.
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure]
+
+    /// Every entry, its metadata, and where its data is: see ``Archive/catalog(options:)``.
+    @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog
+
+    /// The contents `request` asks for, into `sink`: see ``Archive/read(_:options:into:)``.
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult
+}
+
+extension ArchiveReading {
+    // The formats whose contents API isn't written yet (the plan's phases 1 and 2 replace each).
+
+    @concurrent func catalog(options _: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
+        throw .unsupported("Reading the contents of \(format) archives")
+    }
+
+    @concurrent func read<Sink: ContentSink & ~Copyable>(
+        _: ContentRequest, options _: ContentOptions, into _: inout Sink
+    ) async throws(ArchiveError) -> ContentReadResult {
+        throw .unsupported("Reading the contents of \(format) archives")
+    }
 }

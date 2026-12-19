@@ -523,8 +523,8 @@ enum CollisionMatrix {
             let opened = try Archive.open(path)
             defer { opened.close() }
             var listed: [String] = []
-            try await opened.list { entry in
-                if entry.kind != .directory { listed.append(render(Array(entry.path.utf8), [])) }
+            for item in try await opened.catalog() where item.kind != .directory {
+                listed.append(render(Array(item.path.description.utf8), []))
             }
             let expected = entries(kase, format, trailed: trailed).filter { $0.contents != nil }.map { render($0.path, []) }
             #expect(listed == expected, "the \(format.rawValue) archive of (\(kase.rawValue))")

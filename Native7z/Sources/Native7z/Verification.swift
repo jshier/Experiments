@@ -342,7 +342,9 @@ enum SevenZipVerifier {
         }
     }
 
-    private static func skip(_ count: Int, stream: any ByteStream, buffer: RawStorage) throws(SevenZipError) {
+    /// Decodes `count` bytes of `stream` into `buffer` and drops them (also the contents reads' way past unselected
+    /// entries).
+    static func skip(_ count: Int, stream: any ByteStream, buffer: RawStorage) throws(SevenZipError) {
         var remaining = count
         while remaining > 0 {
             if Task.isCancelled { throw .cancelled }

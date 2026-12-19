@@ -3,7 +3,8 @@ public import Disk
 internal import Synchronization
 
 /// A RAR archive, opened: every volume found and mapped, its headers read, its entries listed. Read with
-/// ``extract(into:options:observer:)``, ``verify(password:)``, and ``contents(of:)``.
+/// ``extract(into:options:observer:)``, ``verify(password:)``, ``contents(of:maximumDictionarySize:)``, and
+/// ``readContents(at:range:verifies:maximumDictionarySize:begin:piece:end:)``.
 ///
 /// ```swift
 /// let archive = try RarArchive(path: FilePath("/tmp/a.part2.rar"))   // any volume of a set
@@ -305,8 +306,19 @@ final class ArchiveStorage: Sendable {
         return entries
     }
 
-    /// Follows `index`'s target back to a file: each step goes to an earlier entry, so it ends.
-    private static func resolve(_ index: Int, in entries: [[UInt8]: [Int]], _ catalog: Catalog) -> Int? {
+    /// The entry a hard link or file copy at `index` names: the last entry before it at its target's path (a file, a
+    /// hard link, or a copy), not followed further; or `nil`.
+    func linkedEntry(of index: Int) -> Int? {
+        entriesByPath.withLock { entries in
+            let built = entries ?? Self.entriesByPath(catalog)
+            entries = built
+            return Self.resolve(index, in: built, catalog, followsLinks: false)
+        }
+    }
+
+    /// Follows `index`'s target back to a file (or, with `followsLinks` off, to the entry it names): each step goes to
+    /// an earlier entry, so it ends.
+    private static func resolve(_ index: Int, in entries: [[UInt8]: [Int]], _ catalog: Catalog, followsLinks: Bool = true) -> Int? {
         var at = index
         while true {
             guard let text = catalog.linkTarget(at), let path = RarPaths.target(text), let candidates = entries[path] else { return nil }
@@ -318,6 +330,7 @@ final class ArchiveStorage: Sendable {
             }
             guard low > 0 else { return nil }
             at = candidates[low - 1]
+            if !followsLinks { return at }
             switch catalog.kind(at) {
             case .file: return at
             case .hardLink, .fileCopy: continue
@@ -368,7 +381,9 @@ final class ArchiveStorage: Sendable {
         return blamed.isPasswordFailure ? blamed : .precedingFailure("", catalog.path(cause))
     }
 
-    private func ownFailure(_ index: Int, named: Bool) -> RarError? {
+    /// Why `index`'s own data can't be read before anything is decoded (its encryption, an unsupported compression),
+    /// named when `named`, or `nil`: ``failure(of:)`` without the stream's earlier files.
+    func ownFailure(_ index: Int, named: Bool) -> RarError? {
         let record = catalog.records[index]
         let name = named ? catalog.path(index) : ""
         if let error = encryptionFailure(index, named: name) { return error }

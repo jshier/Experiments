@@ -22,11 +22,12 @@ struct StuffItContentSource: ContentSource {
     /// The password's bytes, for encrypted forks.
     let password: [UInt8]?
 
-    init(archive: StuffItArchive, writers: Int, password: [UInt8]?) {
+    /// A source for the files of `subset` (`nil`: every file), which are the only ones that share streams.
+    init(archive: StuffItArchive, writers: Int, password: [UInt8]?, subset: EntrySubset?) {
         self.archive = archive
         self.password = password
         readers = WriterLocal(writers: writers) { ForkReader() }
-        solid = SolidStreams(archive: archive)
+        solid = SolidStreams(archive: archive, subset: subset)
     }
 
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<StuffItError>) {

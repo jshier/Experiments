@@ -17,6 +17,12 @@ public struct StuffItExtractionOptions: Sendable {
     public var restoresTimestamps = true
     /// The password, for encrypted forks (``StuffItArchive/passwordMatches(_:)`` checks it first).
     public var password: String?
+    /// The entries to extract, by ``StuffItEntry/index`` (`nil`: every entry). Others aren't checked (a missing
+    /// password or an unsupported method of theirs fails nothing), planned, announced, or counted, and a symbolic
+    /// link's target isn't decoded unless it's selected; a StuffIt X stream is shared only among selected files (one
+    /// with a single selected file is decoded by that file alone, up to its fork). Folders above a selected entry are
+    /// made with default metadata. StuffIt has no links by path: `sources` are passed over.
+    public var subset: EntrySubset?
 }
 
 /// An entry that failed to extract, and why.
@@ -113,6 +119,7 @@ enum StuffItExtractor {
         // The totals, from the headers, before anything is written: both forks of every file.
         var expected = ExpectedWork()
         for position in entries.indices {
+            if let subset = options.subset, subset.membership(of: position) != .selected { continue }
             if archive.records[position].isDirectory || archive.records[position].isLink {
                 expected.addEntry(fileBytes: nil)
             } else {
@@ -124,7 +131,7 @@ enum StuffItExtractor {
         let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
         let password = options.password.map(StuffItArchive.passwordBytes)
-        let source = StuffItContentSource(archive: archive, writers: settings.writers, password: password)
+        let source = StuffItContentSource(archive: archive, writers: settings.writers, password: password, subset: options.subset)
         var planFailures: [StuffItExtractionFailure] = []
         let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: StuffItError.init) {
             (planner: inout Planner<StuffItContentSource>) async throws(StuffItError) in
@@ -135,6 +142,8 @@ enum StuffItExtractor {
             var links: ForkReader?
             for position in entries.indices {
                 if Task.isCancelled { throw .cancelled }
+                // Not selected: not checked, planned, or announced (the walker builds a path whose folders it skipped from the top).
+                if let subset = options.subset, subset.membership(of: position) != .selected { continue }
                 walker.move(to: position, in: entries)
                 do throws(StuffItError) {
                     try await plan(position, of: entries, path: walker.path, options: options, blob: &blob, links: &links, password: password, &planner)
@@ -212,17 +221,25 @@ enum StuffItExtractor {
     /// Refuses a fork that can't be read: encrypted without the password (or in a way this can't decrypt), or a method
     /// without a decoder.
     static func check(_ fork: StuffItFork?, in archive: StuffItArchive, password: [UInt8]?) throws(StuffItError) {
-        guard let fork else { return }
+        _ = try checkedCipher(fork, in: archive, password: password)
+    }
+
+    /// ``check(_:in:password:)``, returning an encrypted fork's cipher (`nil` for others), so a reader that goes on to
+    /// decode the fork (the contents read) derives its key once.
+    static func checkedCipher(_ fork: StuffItFork?, in archive: StuffItArchive, password: [UInt8]?) throws(StuffItError) -> ForkCipher? {
+        guard let fork else { return nil }
+        var cipher: ForkCipher?
         if fork.isEncrypted {
             if fork.stream >= 0 { throw .encrypted("") }
-            _ = try archive.cipher(for: fork, password: password, path: "")
+            cipher = try archive.cipher(for: fork, password: password, path: "")
         }
         if fork.stream >= 0 {
             _ = try ForkReader.format(of: archive.streams[Int(fork.stream)], method: fork.method, path: "")
-            return
+            return cipher
         }
         if fork.method != .stored, DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) == nil {
             throw .unsupportedMethod(fork.method, "")
         }
+        return cipher
     }
 }

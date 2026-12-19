@@ -185,6 +185,9 @@ struct LZMA2ChunkHeader {
 @safe
 package struct LZMA2Decoder: ~Copyable {
     var workspace = LZMAWorkspace(count: LZMAProbabilities.count(lc: 4, lp: 0))
+    /// Whether every stream of the last whole `.xz` file decoded (``decompressAll(_:into:)``) had a check of its data
+    /// that was verified (CRC-32 or CRC-64): `false` if one's check was none or SHA-256 (read, not verified).
+    package var xzDataVerified = false
 
     /// Creates a decoder, allocating its probability model.
     package init() {}

@@ -30,6 +30,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.8.2"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk"),
@@ -117,6 +118,19 @@ let package = Package(
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
             swiftSettings: testSettings
+        ),
+        // The archive layer's own benchmarks: catalogs, selection, link resolution over synthetic names.
+        .executableTarget(
+            name: "NativeArchivesBenchmarks",
+            dependencies: [
+                "NativeArchives",
+                .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "Benchmark", package: "benchmark"),
+            ],
+            path: "Benchmarks/NativeArchivesBenchmarks",
+            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
+            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

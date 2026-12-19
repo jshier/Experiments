@@ -17,7 +17,7 @@ public final class StreamArchive: Sendable {
     public let compression: DecompressionFormat?
     /// The file's size.
     public let size: Int
-    private let file: InputFile
+    let file: InputFile
     /// The compressed stream's start (after `.lzma`'s header), or 0.
     private let streamStart: Int
 
@@ -121,7 +121,7 @@ public final class StreamArchive: Sendable {
         let target = try Extractor.reopen(destination, options: options)
         return try await Extractor.extract(
             source(options.read, heldBeyondDecoding: options.heldBuffers), format: streamFormat, into: target, options: options,
-            expectedBytes: compression == nil ? size : 3 * size
+            expectedBytes: compression == nil ? size : 3 * size, reader: self
         )
     }
 

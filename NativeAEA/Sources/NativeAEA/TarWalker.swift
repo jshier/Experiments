@@ -223,14 +223,17 @@ struct TarWalker: ~Copyable {
     /// The entry's path and link target, as the sink gets them (the header range's bytes).
     var entryBytes: [UInt8] = []
     let maximumMetadataByteCount: Int
+    /// The largest `._NAME` entry merged (the sink's ``ArchiveSink/maximumAppleDoubleByteCount``, within the metadata's).
+    let maximumAppleDoubleByteCount: Int
 
-    init(maximumMetadataByteCount: Int) {
+    init(maximumMetadataByteCount: Int, maximumAppleDoubleByteCount: Int) {
         self.maximumMetadataByteCount = min(maximumMetadataByteCount, Self.maximumGathered)
+        self.maximumAppleDoubleByteCount = min(maximumAppleDoubleByteCount, self.maximumMetadataByteCount)
         entryBytes.reserveCapacity(2 * Int(PATH_MAX) + 2)
     }
 
     nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
-        var walker = TarWalker(maximumMetadataByteCount: sink.maximumMetadataByteCount)
+        var walker = TarWalker(maximumMetadataByteCount: sink.maximumMetadataByteCount, maximumAppleDoubleByteCount: sink.maximumAppleDoubleByteCount)
         try await walker.walk(source, into: &sink)
     }
 
@@ -285,6 +288,7 @@ struct TarWalker: ~Copyable {
                     position = bodyStart
                     if let made = emitted {
                         emitted = nil
+                        sink.entryStarts(at: headerStart)
                         try await give(made, into: &sink)
                         entryOpen = true
                     }
@@ -449,7 +453,7 @@ struct TarWalker: ~Copyable {
         // magic, is the file it is.)
         let path = entryBytes[pathOffset..<(pathOffset + pathCount)]
         let pathBytes = entryBytes
-        if entryType == .regularFile, type != "1", size >= 4, size <= maximumMetadataByteCount,
+        if entryType == .regularFile, type != "1", size >= 4, size <= maximumAppleDoubleByteCount,
            Self.appleDoubleTarget(pathBytes.span.bytes.extracting(pathOffset..<(pathOffset + pathCount)), into: &targetBuffer) {
             guard following.byteCount >= 4 else { return nil }
             if AppleDouble.hasMagic(following) {

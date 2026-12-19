@@ -12,11 +12,33 @@ import Synchronization
 // What unwrap and nunzip share: unbuffered output, prompts that Ctrl-C ends cleanly, Ctrl-C cancelling the work
 // (a second one exits at once), a progress line, and the notes for what a volume couldn't hold.
 
+/// `write(2)`, under a name Console's own `write` members don't shadow.
+private func systemWrite(_ descriptor: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
+    // Unsafe: the caller's bytes. Safe: the caller passes a valid range.
+    unsafe write(descriptor, bytes, count)
+}
+
 /// Unbuffered output, so prompts and progress interleave correctly with input and binary output.
+///
+/// Writes go through `write(2)` from the bytes, looping on short writes and `EINTR`. The first write to standard
+/// output that fails (`EPIPE` once a reader such as `head` exits, when `SIGPIPE` is ignored) closes standard output for
+/// the process: later writes are dropped, the failure is kept (``outputFailure``), and the handler given to
+/// ``onOutputFailure(_:)`` runs once (unwrap's cancels the work). Without a handler (nunzip) the writes are dropped, as
+/// before.
 package enum Console {
+    /// The `errno` of the write that closed standard output, or 0 while it's open.
+    private static let failure = Atomic<Int32>(0)
+    private static let failureHandler = Mutex<(@Sendable () -> Void)?>(nil)
+
     /// A line on standard output. While a progress line shows, it's erased first (it's redrawn at its next reading).
     package static func out(_ line: String, terminator: String = "\n") {
-        try? FileHandle.standardOutput.write(contentsOf: Data((ProgressLine.erasure + line + terminator).utf8))
+        let text = ProgressLine.erasure + line + terminator
+        write(output: text.utf8.span.bytes)
+    }
+
+    /// Bytes on standard output, as given.
+    package static func out(bytes: RawSpan) {
+        write(output: bytes)
     }
 
     /// A line on standard error, after erasing a progress line that shows.
@@ -24,9 +46,65 @@ package enum Console {
         raw(ProgressLine.erasure + line + terminator)
     }
 
-    /// Standard error as given: the progress line's own drawing.
+    /// Standard error as given: the progress line's own drawing. Its failures are dropped (there's nowhere to say so).
     static func raw(_ text: String) {
-        try? FileHandle.standardError.write(contentsOf: Data(text.utf8))
+        _ = writeAll(STDERR_FILENO, text.utf8.span.bytes)
+    }
+
+    /// Runs `handler` once, when a write to standard output first fails (from whichever thread wrote).
+    package static func onOutputFailure(_ handler: @escaping @Sendable () -> Void) {
+        failureHandler.withLock { $0 = handler }
+    }
+
+    /// The `errno` of the write that closed standard output (`EPIPE`: its reader went away), or `nil` while it's open.
+    package static var outputFailure: Int32? {
+        let errorNumber = failure.load(ordering: .relaxed)
+        return errorNumber == 0 ? nil : errorNumber
+    }
+
+    /// Whether standard output's reader went away (`EPIPE`): the tool then ends quietly.
+    package static var outputClosedByReader: Bool { outputFailure == EPIPE }
+
+    /// Lines ``Lines`` was given after standard output closed: how far a walk went on into a closed pipe (tests check
+    /// that it stopped).
+    package static let droppedLineCount = Atomic<Int>(0)
+
+    private static func write(output bytes: RawSpan) {
+        guard failure.load(ordering: .relaxed) == 0 else { return }
+        let errorNumber = writeAll(STDOUT_FILENO, bytes)
+        guard errorNumber != 0 else { return }
+        // The first failure only: one handler call, however many threads saw it.
+        guard failure.compareExchange(expected: 0, desired: errorNumber, ordering: .relaxed).exchanged else { return }
+        failureHandler.withLock { $0 }?()
+    }
+
+    /// Writes all of `bytes` to `descriptor`, looping on short writes, `EINTR`, and `EAGAIN` (a non-blocking descriptor
+    /// waits until it's writable).
+    ///
+    /// - Returns: 0, or the `errno` of the write that failed.
+    package static func writeAll(_ descriptor: Int32, _ bytes: RawSpan) -> Int32 {
+        var offset = 0
+        while offset < bytes.byteCount {
+            // Unsafe: `write` reads the bytes past `offset`. Safe: `offset < byteCount`, within the span's memory, which
+            // the closure borrows for the call.
+            let written = bytes.withUnsafeBytes { buffer in
+                unsafe systemWrite(descriptor, buffer.baseAddress! + offset, buffer.count - offset)
+            }
+            if written > 0 {
+                offset += written
+                continue
+            }
+            let errorNumber = written < 0 ? errno : EIO
+            switch errorNumber {
+            case EINTR: continue
+            case EAGAIN:
+                var request = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+                // Unsafe: `poll` reads and writes one local. Safe: valid for the call.
+                _ = unsafe poll(&request, 1, -1)
+            default: return errorNumber
+            }
+        }
+        return 0
     }
 
     /// Lines on standard output gathered into writes of about `capacity` bytes, for output of many lines (a listing:
@@ -43,6 +121,11 @@ package enum Console {
         }
 
         package func append(_ line: String) {
+            // Nothing more reaches a closed standard output (counted: how far a walk went on after it closed).
+            guard Console.outputFailure == nil else {
+                Console.droppedLineCount.add(1, ordering: .relaxed)
+                return
+            }
             bytes.append(contentsOf: line.utf8)
             bytes.append(0x0A)
             if bytes.count >= capacity { flush() }
@@ -52,8 +135,8 @@ package enum Console {
         package func flush() {
             guard !bytes.isEmpty else { return }
             let erasure = ProgressLine.erasure
-            if !erasure.isEmpty { try? FileHandle.standardOutput.write(contentsOf: Data(erasure.utf8)) }
-            try? FileHandle.standardOutput.write(contentsOf: bytes)
+            if !erasure.isEmpty { Console.write(output: erasure.utf8.span.bytes) }
+            Console.out(bytes: bytes.span.bytes)
             bytes.removeAll(keepingCapacity: true)
         }
     }
@@ -176,6 +259,12 @@ package enum Interrupts {
 
     /// Whether an interrupt cancelled the work.
     package static var wasInterrupted: Bool { interrupted.load(ordering: .relaxed) }
+
+    /// Cancels the work as an interrupt would, without counting as one (standard output closed: the tool ends quietly,
+    /// and its status isn't 130).
+    package static func cancelWork() {
+        state.withLock { $0.cancel }?()
+    }
 
     /// A tool's work: `work` in a task of its own at `.userInitiated` (the user waits for it, and its child tasks, the
     /// decoders and writers, inherit it: at the default priority, Xcode's `.aea` expanded 0.3 s slower, Unwrap's

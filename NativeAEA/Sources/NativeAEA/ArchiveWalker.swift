@@ -21,6 +21,19 @@ protocol ArchiveSink: ~Copyable {
     /// Extended attributes and an ACL for the entry at `path`, from an AppleDouble entry that isn't next to it (`ditto`'s
     /// cpio puts `._NAME` after `NAME`): applied after the files are written.
     mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError)
+    /// The largest `._NAME` AppleDouble entry the tar and cpio walkers merge into the entry it belongs to (as
+    /// attributes or attachments): a larger one, or any with 0, is an entry of its own. By default
+    /// ``maximumMetadataByteCount``.
+    var maximumAppleDoubleByteCount: Int { get }
+    /// The next entry's header starts at `offset` in the decoded stream: called just before ``entry(_:header:buffer:)``
+    /// for entries read in place (not a cpio hard link's names held until its data), for readers that record where
+    /// entries are. By default nothing.
+    mutating func entryStarts(at offset: Int)
+}
+
+extension ArchiveSink where Self: ~Copyable {
+    var maximumAppleDoubleByteCount: Int { maximumMetadataByteCount }
+    @inline(__always) mutating func entryStarts(at offset: Int) {}
 }
 
 /// The blobs an entry may carry besides its contents.
@@ -79,6 +92,7 @@ enum ArchiveWalker {
                     }
                     let header = pool.bytes(buffer, at: position - start, count: count)
                     entry = try AppleArchive.parseHeader(header, maximumMetadataByteCount: maximumMetadataByteCount)
+                    sink.entryStarts(at: position)
                     try await sink.entry(entry, header: header, buffer: buffer)
                     position += count
                     if entry.blobByteCount == 0 {

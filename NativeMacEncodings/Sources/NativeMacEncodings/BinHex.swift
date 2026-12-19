@@ -265,6 +265,9 @@ struct BinHexDecoder: ~Copyable {
     /// Data fork bytes not yet read.
     private(set) var dataRemaining: Int
     private var dataCRC = CRC16()
+    /// Resource fork bytes not yet read through ``readResource(into:count:)``.
+    private(set) var resourceRemaining: Int
+    private var resourceCRC = CRC16()
 
     /// Reads and checks the header.
     ///
@@ -319,6 +322,7 @@ struct BinHexDecoder: ~Copyable {
             resourceLength: fields.resourceLength
         )
         dataRemaining = fields.dataLength
+        resourceRemaining = fields.resourceLength
         self.stream = stream
     }
 
@@ -342,6 +346,40 @@ struct BinHexDecoder: ~Copyable {
         precondition(dataRemaining == 0, "the data fork isn't read")
         let expected = try readCRC("data fork")
         guard expected == dataCRC.value else { throw .checksumMismatch("BinHex data fork", expected: expected, actual: dataCRC.value) }
+    }
+
+    /// After the whole data fork: reads its CRC.
+    ///
+    /// - Returns: The mismatch, if the CRC doesn't match (not thrown: a read of the resource fork alone goes on).
+    /// - Throws: ``MacEncodingError/truncated(_:)`` if the text ends first.
+    mutating func finishDataReportingMismatch() throws(MacEncodingError) -> MacEncodingError? {
+        precondition(dataRemaining == 0, "the data fork isn't read")
+        let expected = try readCRC("data fork")
+        return expected == dataCRC.value ? nil : .checksumMismatch("BinHex data fork", expected: expected, actual: dataCRC.value)
+    }
+
+    /// After the data fork's CRC: reads up to `count` bytes of the resource fork into `output`, its CRC kept as it goes.
+    ///
+    /// - Returns: The bytes read: `min(count, resourceRemaining)`.
+    /// - Throws: ``MacEncodingError/truncated(_:)`` if the text ends first; the stream's errors.
+    mutating func readResource(into output: inout OutputRawSpan, count: Int) throws(MacEncodingError) -> Int {
+        let wanted = min(count, resourceRemaining)
+        guard wanted > 0 else { return 0 }
+        let start = output.byteCount
+        let read = try stream.read(into: &output, count: wanted)
+        guard read == wanted else { throw .truncated("BinHex resource fork") }
+        resourceCRC.update(output.bytes.extracting(start..<(start + read)))
+        resourceRemaining -= read
+        return read
+    }
+
+    /// After the whole resource fork has been read through ``readResource(into:count:)``: reads its CRC.
+    ///
+    /// - Returns: The mismatch, if the CRC doesn't match.
+    mutating func finishResourceReportingMismatch() throws(MacEncodingError) -> MacEncodingError? {
+        precondition(resourceRemaining == 0, "the resource fork isn't read")
+        let expected = try readCRC("resource fork")
+        return expected == resourceCRC.value ? nil : .checksumMismatch("BinHex resource fork", expected: expected, actual: resourceCRC.value)
     }
 
     /// After the data fork's CRC: the resource fork, its CRC checked.
