@@ -83,6 +83,13 @@ func resolveAll(_ resolver: LinkResolver, _ paths: [ArchivePath]) -> Int {
     return resolved
 }
 
+extension ArchiveTree {
+    /// Every entry appended is written (at or under the root), a duplicate, shadowed, or an attachment.
+    var accountedEntries: Int {
+        totalCount(of: Self.root) + duplicateCount + shadowedCount + attachmentCount
+    }
+}
+
 let benchmarks: @Sendable () -> Void = {
     let metrics: [BenchmarkMetric] = [.wallClock, .instructions, .mallocCountTotal, .throughput]
     let zeroMallocs: [BenchmarkMetric: BenchmarkThresholds] = [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 0])]
@@ -96,6 +103,43 @@ let benchmarks: @Sendable () -> Void = {
     // Catalog building: `append` for every name into an empty catalog (as a walk records entries).
     register("Catalog append 170K", configuration: configuration(iterations: 20), names, check: { $1.count == $0.count }) {
         ArchiveCatalog.make($0)
+    }
+    // The same with a feed set (`Archive.catalog` with `ContentOptions.feed`): every row copied once more, into a batch
+    // of 1,024 published under the feed's lock.
+    register("Catalog append 170K feed", configuration: configuration(iterations: 20), names, check: { $1 == $0.count }) { names in
+        let feed = CatalogFeed()
+        var catalog = ArchiveCatalog()
+        catalog.startFeeding(feed)
+        catalog.append(names)
+        catalog.finishFeeding()
+        return feed.take().reduce(0) { $0 + $1.count }
+    }
+
+    // The inspector's tree (ArchiveTree): built from the whole catalog, and appended in a feed's 1,024-row batches.
+    // Allocations grow only with the arrays (×2), never per entry.
+    let logMallocs: [BenchmarkMetric: BenchmarkThresholds] = [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 600])]
+    register(
+        "Tree build 170K",
+        configuration: .init(
+            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(5), maxIterations: 20,
+            thresholds: logMallocs
+        ),
+        catalog, check: { $1.accountedEntries == $0.count && $1.entryCount == $0.count }
+    ) { ArchiveTree($0) }
+    let batches = Lazy { stride(from: 0, to: catalog.value.count, by: 1024).map { CatalogBatch(catalog.value, range: $0..<min($0 + 1024, catalog.value.count)) } }
+    register(
+        "Tree append 170K in 1,024-row batches",
+        configuration: .init(
+            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(5), maxIterations: 20,
+            thresholds: logMallocs
+        ),
+        batches, check: { $1.accountedEntries == catalog.value.count && $1.entryCount == catalog.value.count }
+    ) { batches in
+        var tree = ArchiveTree()
+        for batch in batches {
+            tree.append(batch)
+        }
+        return tree
     }
 
     // Compiling selections: exact paths into the selection's table.
@@ -125,6 +169,9 @@ let benchmarks: @Sendable () -> Void = {
     match("Match exact 150K", expected: nil) { EntrySelection(paths: selectors150K.value) }
     match("Match subtrees 10 folders", expected: nil) { EntrySelection(paths: frameworkFolders(), scope: .subtrees) }
     match("Match subtrees 10K exact", expected: nil) { EntrySelection(paths: selectors10K.value, scope: .subtrees) }
+    // `-i`: every (ASCII) name folded sixteen bytes at a time on the stack, then looked up in the folded tables.
+    match("Match exact 10K -i", expected: nil) { EntrySelection(paths: selectors10K.value, caseInsensitive: true) }
+    match("Match subtrees 10K exact -i", expected: nil) { EntrySelection(paths: selectors10K.value, scope: .subtrees, caseInsensitive: true) }
     match("Match glob **/*.json", expected: nil) { EntrySelection(["**/*.json"]) }
     match("Match glob 100 mixed", expected: nil) { EntrySelection(mixedGlobs) }
 
@@ -132,7 +179,7 @@ let benchmarks: @Sendable () -> Void = {
     let links = Lazy { LinkFixture(names.value) }
     register("LinkResolver init 170K", configuration: configuration(iterations: 20), links) { LinkResolver($0.catalog) }
     let resolver = Lazy { (LinkResolver(links.value.catalog), links.value.paths) }
-    register("LinkResolver resolve 10K", configuration: configuration(iterations: 20), resolver, check: { $1 == $0.1.count }) {
+    register("LinkResolver resolve 10K", configuration: configuration(iterations: 20, zero: true), resolver, check: { $1 == $0.1.count }) {
         resolveAll($0.0, $0.1)
     }
 }

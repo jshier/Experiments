@@ -1,6 +1,6 @@
 # NativeRar: results
 
-RAR5 archives in Swift (Writeups/RAR-Plan-2026-12-09.md, step 3, RAR5 part): the container, volumes, checksums,
+RAR5 archives in Swift (the RAR work's step 3, RAR5 part; "Open items" at the end): the container, volumes, checksums,
 encryption parsed, and extraction through Disk, decoding with BytesCompression's `RAR5Decoder`. M3 Ultra (32 cores),
 macOS 27.2, Xcode 27.3's toolchain (Swift 6.4.4); unrar 7.30 beta 2 (`TestData/rar-references`) and unar 1.10.7
 (Homebrew) as references.
@@ -263,8 +263,8 @@ A review of Disk's new copy pass found three defects, each fixed in Disk with a 
 
 ## The decoder's shape (2026-12-10; Apple M3 Ultra, macOS 27.2.1, Swift 6.4.4)
 
-BytesCompression's `RAR5Decoder` took the decoders' common shape (`Writeups/Decompressor-Design-Plan-2026-12-10.md`,
-"Decisions after review"), and NativeRar's readers moved onto it:
+BytesCompression's `RAR5Decoder` took the decoders' common shape (`BytesCompression/ARCHITECTURE.md`,
+"Decoder shape"), and NativeRar's readers moved onto it:
 
 - **One decoder per reader, reset per file.** `RAR5Decoder(maximumDictionarySize:)` once; `reset(for: RAR5Parameters,
   solid:, decodedSize:)` per file (`RAR5Parameters(compressionInfo:)` reads the header's field, and the catalog's
@@ -302,7 +302,8 @@ snapshots, `decoder-shape-old` → `decoder-shape-new` here). Instructions don't
 
 ## Shared primitives and Bytes' cursor (phase C1, 2026-12-10; Apple M3 Ultra, macOS 27.2.1, Swift 6.4.4)
 
-`Writeups/Archive-Shared-Plan-2026-12-10.md`'s NativeRar items: NativeRar's own machinery replaced by the shared kind.
+The shared extractor shape's NativeRar items (`NativeArchives/ARCHITECTURE.md`): NativeRar's own machinery replaced
+by the shared kind.
 
 - **BytesAsync**: the chunk pool is `AsyncSegmentBufferPool`; the stream workers' and the verifier's loops are
   `forEachClaimed` (claiming after cancellation, as before; one stream runs on the calling task); planning beside the
@@ -560,9 +561,20 @@ Each with its default threads:
 - Peak memory is the trade: parallel verification holds a decoder window and buffers per worker (80–101 MiB here);
   one thread is within a few MiB of the references.
 
+Leads left: lookahead in the sub-decoders (needs `BitRegister.refill` to take a negative count), range claims in
+BytesAsync (`RarVerifier.batches` the only user), and a possible compiler report on copying a class's `let` struct for
+a `borrowing` argument.
+
 ## RAR 1.5–4.x PPMd budget in extraction, round 1 (2026-12-12; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
-The plan is in `Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`, with its "Decisions after review".
+**The gap.** Extraction budgets each stream's decoder memory in stream order: the window, the decoder's overhead, and
+the PPMd model the stream's first block asks for (peeked from its first two packed bytes). Every `RAR4Decoder` was
+made with `maximumPPMdMemory = 257 MiB`, so a stream starting with LZ or a small model that later reset PPMd with a
+larger one took memory its share never paid for, once per stream worker and per writer. (Verification already closed
+this: a batch decodes under its share, and a stream past it is verified again alone with the full limit.) What must
+hold: `largestHeld ≤ max(decoderMemory, the largest single share)` (a share larger than the whole budget is granted
+alone), no deadlock, legitimate archives byte-identical with the same summary and progress, the common path unchanged.
+Round 1 takes the larger model at once if it's free; round 2 defers what it can't take.
 
 **What changed:**
 - `RAR4Decoder` takes its PPMd limit per stream, in `reset(for:solid:decodedSize:maximumPPMdMemory:)`, and says what
@@ -594,7 +606,34 @@ five. Columns: wall, CPU, instructions, cycles, peak memory.
 
 ## RAR 1.5–4.x PPMd budget in extraction, round 2: deferral (2026-12-13; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
-The plan's "Round 2 as built" (`Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`) has the details.
+**The design, and why it can't deadlock.** Waiting mid-stream for a larger share would: a worker that gives up its
+share and waits keeps its stream unfinished, and the stream's writers wait on its chunks. So a worker never waits; it
+defers the rest of the stream to a second pass.
+
+- Deferral is `DiskError.deferred`, thrown by the source as `.disk(.deferred)`: a thrown error, so no flag can
+  disagree with it, and `DiskError` (unlike `EntryError`, switched exhaustively in ~15 client places) already holds
+  the extraction's control cases. `StreamTable.deferStream(from:)` marks the table, publishes the current chunk, and
+  fails the later ones; a deferral while draining file `k-1`'s overrun defers `k-1` too. Writers check `isDeferred`
+  before writing a chunk and before finishing. Files before `k` are written normally.
+- Disk parks a deferred job: the partial file removed as for a failure, streamed bytes taken back out of the progress,
+  the job's fields and path bytes copied (`ParkedJob`, ordered by a push counter), state `parked` (waiters resume
+  `.unmade`). `supersedeParked` and `displace` keep `keepLast` duplicates right; `deferredTags()` drops parked jobs
+  displaced without a hide (counted as a superseded skip) and returns the rest in push order; `requeueDeferred(_:)`
+  checks for a stop before each job and pushes it with new contents (a job displaced with a hide goes straight to its
+  `hN`). Pieces never park. Parked jobs never queued again fail with `deferred` unless the extraction stopped.
+- The second pass runs after the first `withBackgroundWork`: wait until each deferred table's files are released
+  (writers don't wait on the planner, and every chunk is published or failed, so every queued job reaches
+  `release`), build a table per deferred stream with all its files on the pool's spare segment (one spare per RAR
+  1.5–4.x stream, so chunk memory isn't doubled) and tickets from the same ordered budget, release every file not
+  re-queued, then run the workers and `requeueDeferred` concurrently in one `withBackgroundWork` (one after the other,
+  a stream longer than its reservation would block in `pool.acquire` with no writer). A pass-2 share is the stream's
+  whole window less the peeked model plus 257 MiB, and its limit is the largest model, so it never defers again.
+- Totals are counted once at planning; the summary gets the second pass's failures, never the deferral. Claims stay
+  with the job, so the second attempt isn't a duplicate; one run (not a second `Extraction.run`) keeps Disk's
+  after-writer passes (directory times and modes) after the deferred files.
+- Costs, on archives that defer only: a deferred stream is decoded twice, its drained prefix bounded by one more
+  decode; 257 MiB shares serialize (3 at a time in a 1 GiB budget). Replaying moves `ReadAhead` back: performance
+  only.
 
 **What changed.**
 - A stream worker that can't take a larger PPMd model from the budget at once no longer fails the stream. It defers
@@ -635,3 +674,21 @@ Its three samples are 15, 15, and 42 mallocs (p90 of three is the largest). The 
 batches (a few arrays per verification, `RarVerifier.batches`), which cut parallel verification's syscalls 97%; the
 trees before both PPMd budget rounds measure the same 15/42. One verification of howfar's 29,210 entries allocating
 15–42 times stays the goal; the threshold follows the measurement.
+
+## Open items
+
+From the RAR work (begun 2026-12-09; every version 1.4–7.x, encryption, volumes, and parallel streams are done):
+
+- **Minor decoder deferrals** (`RAR5Decoder`, 2026-12-10): register spills from rare calls (`readFilter`, `copyFar`,
+  `LZCopy.repeating`); a 32-byte `LZCopy.repeating`; a zero-copy output API. Performance; no gain estimated.
+- **BLAKE2sp's review**: recorded as unreviewed on 2026-12-10, and no later review is recorded.
+- **BLAKE2sp hashing beside decoding** for one large BLAKE2sp-hashed file: the hash, not the decoder, is the serial
+  path there (`BytesCompression/RESULTS.md`, 2026-12-10, "multithreading one stream, declined"). Performance; waits
+  for such a file.
+- **Multithreading one RAR5 stream**: declined (~1.3× on one large file for ~55% more CPU; the same section).
+- Leads left from verification against unrar and 7-Zip (above): lookahead in the sub-decoders, range claims in
+  BytesAsync, a possible compiler report; and from the malloc/syscall round's phase B: volume names derived once,
+  8 MiB chunks, verify without an output buffer.
+- Not built by design: creating archives (the compressor is licensed), repairing with recovery records or `.rev`
+  volumes, NTFS ACLs and alternate streams (skipped, as unar does on macOS), executing non-standard RarVM bytecode
+  (unrar 5+ refuses it too), trusting quick-open records.

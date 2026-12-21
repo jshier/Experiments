@@ -5,7 +5,7 @@ import Foundation
 /// One unarchiver for every format `NativeArchives` reads: ZIP, 7z, RAR, StuffIt, Apple Archive (`.aar`), Apple
 /// Encrypted Archive (`.aea`), `.xip`, XAR, tar, cpio, compressed files, and the classic Mac encodings. A subcommand
 /// for each thing to do (`expand`, the default, as Archive Utility and the Unwrap app expand; `extract`, `list`, `cat`,
-/// `test`, `info`, `decrypt`), selectors after `--` (`Writeups/Unwrap-Inspect-Plan-2026-12-18.md`, part 1).
+/// `test`, `info`, `decrypt`), selectors after `--` (`NativeArchives/ARCHITECTURE.md`, section 3).
 ///
 /// A library, so the package's `unwrap` executable and the copy the Unwrap app embeds (its own Xcode target) run the
 /// same command: each is an `@main` type whose async `main()` calls ``main()``.
@@ -23,6 +23,7 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
         the next expansion in that folder). A reader of standard output that goes away (`| head`) ends the work \
         quietly.
         """,
+        version: "unwrap \(UnwrapVersion.version) (\(UnwrapVersion.build))",
         subcommands: [Expand.self, Extract.self, List.self, Cat.self, Test.self, Info.self, Decrypt.self],
         defaultSubcommand: Expand.self
     )

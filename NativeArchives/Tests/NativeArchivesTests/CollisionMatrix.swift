@@ -6,7 +6,7 @@ import Foundation
 import NativeArchives
 import Testing
 
-// The cross-format collision matrix (Writeups/Leftovers-Plan-2026-11-27.md, Tests: "Collisions, fast" and "bulk"):
+// The cross-format collision matrix (LESSONS.md, "Names an archive repeats, full and read-only volumes"):
 // the measurement's cases (a)–(e) (`~/Scratch/step7-measure.noindex/REPORT.md`), plus (e) in the other order, as zip,
 // aar, tar, tar.gz, cpio, and 7z, in the three modes, on a volume. What each row should leave is computed by a model of
 // the policy over the volume's own folding (confirmed on the volume with exclusive creates), so one table serves every

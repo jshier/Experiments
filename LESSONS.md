@@ -46,7 +46,8 @@ Where to look:
   (2026-12-10)"; whether to decode one stream on several threads (no: ~1.3× for +55% CPU), pairs at a write border,
   checksums' cost: "RAR5 multithreading: measured, reviewed, and declined". A shared bit register and lenient canonical
   Huffman builder (code runs, a slow path's precondition, crafted bzip2 blocks): "One bit register and one lenient
-  Huffman builder…". The decoders' common shape (ending without `.finish`, the
+  Huffman builder…". A fixed shape over a mispredicted loop, and inlined helpers that cost cycles at equal
+  instructions: "bzip2's move-to-front in one fixed shape…". The decoders' common shape (ending without `.finish`, the
   progress rule, unrar checksumming a filtered block past the size, giving exactly what the checksum covers, `mismatch`
   past a stated size, mapped windows):
   "Decoders in one shape…". RAR 1.5–4.x (legacy loops as locals-only runs, staging slack zeroed at reset, literal
@@ -80,6 +81,9 @@ Where to look:
   volume, spellings on exFAT/FAT, what each tool keeps), "Disk as a whole, reviewed" (deep trees, re-opens by path,
   link chains, exact bounds), "Against xaea…" (another extractor's syscalls, file-system width re-measured), "Claim
   order in file system passes…" (neighbouring claims share files and folders, a width per phase, `linkat` scaling).
+  Several extractions at once, admission by kind and stage, signals the process can't see: "Many expansions at once…".
+  Page faults through a mapping, `willNeed` or not: "A mapping faults every page…".
+  Readiness checks of many waiters (archives extracted together): "Coordinators that re-check every waiter…".
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
 - Linux (swift.org's images in Apple's `container`, the static SDK's exact toolchain, DNS through a loopback proxy,
   Linux's arm64 baseline, what isn't portable yet, making tests portable, swift-crypto as CryptoKit on macOS,
@@ -101,7 +105,18 @@ Where to look:
   "Versions, a release Xcode, and notarization's checks" (editing `project.xcproj`, beta Xcodes, `syspolicy_check`);
   "The app against its command-line tool" (equal spans, `nonisolated async` on the main actor, launch cost, cold header
   walks); a command-line tool's startup by stage, what dyld's binding costs per import and library: "Verifying split
-  folders, and what a Swift tool's launch costs".
+  folders, and what a Swift tool's launch costs"; a streaming view off the main actor (the cooperative pool starving
+  a pump, `DispatchSourceTimer.cancel` not waiting, feature tasks on the main actor, a lock the main actor shares with
+  layouts, a canvas swap's first draw): "The inspector: streaming a tree into a drawn view"; tests without real time
+  (a test clock that can't wait for a sleep, `addTask(id:)` not cancelling, staging removed under a test's directory)
+  and UI tests in Swift Testing (a sandboxed runner, `open(_:)` launching a second instance, a fatal missing-element
+  read, parallel runners, XCUI's one-second first check, text in values): "Unwrap's three test sets (2026-12-19)";
+  a map zoomed in place (a range cache keyed by its start, XCUI's scroll, in-app scripted probes): "Continuous zoom in
+  Unwrap's map (2026-12-19)"; Finder context-menu actions as Services (`NSRequiredContext`, `NSPortName`, a service
+  that launches the app, testing with `NSPerformService`), one version for an app and its tool: "Finder services, and
+  one version for the app and its tool (2026-12-19)"; a drag SwiftUI held back to mouse-up (`MagnifyGesture`), XCUI
+  drags on the Mac (`click`, not `press`), probes a UI test can read, a sidebar's toggle, Automation Mode's prompt:
+  "Live panning, a real sidebar, and tabs read when seen (2026-12-20)".
 - Tooling, Instruments, LLDB, the Edit tool's traps: "Every zip method in Swift", "The second cleanup pass", "The
   survey's bugs", "Masked tables…". xctrace 27.3's `show`, `triage`, and recording options (annotated source of the
   real function, not an inlined node; stdin without end-of-file; sampling recordings that lock each other out;
@@ -392,7 +407,11 @@ Zstandard, native crypto and TLS, parallel sealing; numbers in each package's RE
   too-large counts at once; `n >= 0 && n <= remaining` cost BinaryParsingComparison's LZ4 2% in instructions.
 - **`InlineArray` passed `borrowing` can be copied at every subscript.** The zstd decoder's FSE spreading loop copied a
   512-byte table (`memmove`) per access: 16,000 copies per 4 KB frame, 22% of its time. Hot tables go in raw memory
-  the decoder owns (a workspace), indexed through a pointer, with the safety argument in a comment.
+  the decoder owns (a workspace), indexed through a pointer, with the safety argument in a comment. Again 2026-12-20:
+  Brotli's fragment encoder passed its four code tables (`InlineArray<256|128, …>`) `borrowing` to the command
+  writer, and the loop made 6 `memcpy` calls per command: 8.7× Google's instructions on x-ray. Passing each table's
+  `span` instead (a `Span` parameter, lookups `[unchecked:]` after one count precondition) made it 0.85× Google's;
+  `Tools/calls --callee memcpy` on the hot function finds it.
 - **An out-of-line `mutating` call makes its struct live in memory for the whole loop.** The zstd bit reader's reload
   (and Brotli's bit buffer before it) kept the reader spilled while one cold path called a `mutating` method on it:
   make such helpers static functions that take values and return them.
@@ -1075,7 +1094,7 @@ NativeZipArchive/Benchmarks/RESULTS.md, NativeAEA/RESULTS.md, BytesCompression/R
 
 ## The fix plan (2026-11-24)
 
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md`, each package's RESULTS.md.
+Numbers in each package's RESULTS.md.
 
 - **Review a fix plan adversarially against the code before implementing it.** The first draft would have corrupted
   output silently (a Zstandard size hint shrinking the window's memory but not the window matches may use: the decoder
@@ -1247,8 +1266,7 @@ BytesCompression/RESULTS.md ("Memory given back"); probes in `~/Scratch/release-
 
 ## Block loads, `cmeq`, and dense candidates (2026-11-25)
 
-Numbers: `Bytes/Benchmarks/RESULTS.md` (2026-11-25), BytesCompression's and HTTPBytes' RESULTS.md the same day; plan
-and reviews in `Writeups/Scan-Items-Plan-2026-11-25.md`.
+Numbers: `Bytes/Benchmarks/RESULTS.md` (2026-11-25), BytesCompression's and HTTPBytes' RESULTS.md the same day.
 
 - **Checked offset loads don't fold into an enclosing check.** `byteBlock(at:)`'s precondition covered all 64 bytes, and
   comments said the four `load(fromByteOffset: o + 16k)` checks folded into it; in a loop each kept a compare and a
@@ -1283,8 +1301,7 @@ and reviews in `Writeups/Scan-Items-Plan-2026-11-25.md`.
 ## Noncopyable continuations and buffer leases (2026-11-25)
 
 BytesAsync on the standard library's `Continuation`, `withPermit`, a closable `AsyncIndexPool`, and
-`BlockBufferPool.Buffer` leases. Plan, review, and what changed: `Writeups/Async-Leases-Plan-2026-11-25.md`; numbers:
-`Bytes/Benchmarks/RESULTS.md`, Disk's and NativeAEA's RESULTS.md (2026-11-25).
+`BlockBufferPool.Buffer` leases. Numbers: `Bytes/Benchmarks/RESULTS.md`, Disk's and NativeAEA's RESULTS.md (2026-11-25).
 
 - **macOS 27's `Continuation<Success, Failure>` is noncopyable**: `resume` consumes it, and one dropped unresumed traps
   ("deinitialized without being resumed"). A lost path is now a crash where it was a hang, and a double resume doesn't
@@ -1382,8 +1399,7 @@ The zstd encoder against libzstd 1.6.0, levels 1–4 (open items 10, 11, 13a). N
 
 ## Errors that say what failed, `Compressor`'s gaps, detection, and limits that aren't reservations (2026-11-25)
 
-Open items 27, 25, 24, and 15. Plan and review: `Writeups/API-Items-Plan-2026-11-25.md`; numbers:
-`BytesCompression/RESULTS.md` (2026-11-25, "Errors, `Compressor`, detection").
+Open items 27, 25, 24, and 15. Numbers: `BytesCompression/RESULTS.md` (2026-11-25, "Errors, `Compressor`, detection").
 
 - **One rule tells "unsupported" from "corrupt"**: what a format's specification *reserves for future use* (gzip's
   reserved FLG bits, xz's reserved flags and check types, zstd's reserved frame bit) is `unsupported`, since a newer
@@ -1415,8 +1431,7 @@ Open items 27, 25, 24, and 15. Plan and review: `Writeups/API-Items-Plan-2026-11
 
 ## Growing buffers, checked storage, and cancellation as its own error (2026-11-25)
 
-Bytes' API items 18–21 and 23; plan, review, and what changed in `Writeups/Bytes-API-Items-Plan-2026-11-25.md`;
-numbers in `Bytes/Benchmarks/RESULTS.md`.
+Bytes' API items 18–21 and 23; numbers in `Bytes/Benchmarks/RESULTS.md`.
 
 - **A `~Copyable` optional stored property**: `x!.method()` works for a `mutating` method, but `x!.property` in a read
   consumes it ("cannot partially consume 'self'", or "'self' used after consume"); borrow with `switch x { case let
@@ -1439,8 +1454,7 @@ numbers in `Bytes/Benchmarks/RESULTS.md`.
 
 ## Twelve AES chains, a GCM loop that's busy not waiting, and arrays lent across an await (2026-11-27)
 
-Items 7 and 8; numbers in `Bytes/Benchmarks/RESULTS.md`, plan and review in
-`Writeups/AES-Depth-and-Async-Append-Plan-2026-11-26.md`.
+Items 7 and 8; numbers in `Bytes/Benchmarks/RESULTS.md`.
 
 - **Count every vector µop, not just the bound you're attacking**: 12 AES chains gave −18% (AES-128) and −25% (AES-256),
   not the 1.5x of counting rounds alone; once the chains don't bind, every vector µop does: the rounds, the counter,
@@ -1468,7 +1482,7 @@ Items 7 and 8; numbers in `Bytes/Benchmarks/RESULTS.md`, plan and review in
 
 ## Patterns from registers, complemented tables, and one more fold lane (2026-11-27, later)
 
-Item 9; numbers in `Bytes/Benchmarks/RESULTS.md`, plan and review in `Writeups/Item-9-Plan-2026-11-27.md`.
+Item 9; numbers in `Bytes/Benchmarks/RESULTS.md`.
 
 - **A short back-reference is a pattern, not a copy**: load the 16 bytes before the destination once, `tbl` them into
   the pattern from phase 0 and from byte 16 (index `(16 − d) + i % d`), store, then store the first register at a stride
@@ -1489,8 +1503,7 @@ Item 9; numbers in `Bytes/Benchmarks/RESULTS.md`, plan and review in `Writeups/I
 
 ## exFAT, FAT, and what a volume refuses (2026-11-27)
 
-The survey's extraction bugs; probes, review, and outcome in `Writeups/Extraction-Volumes-Plan-2026-11-27.md`, numbers
-in `Disk/RESULTS.md`. `hdiutil` images on macOS 27.2.
+The survey's extraction bugs; numbers in `Disk/RESULTS.md`. `hdiutil` images on macOS 27.2.
 
 - **exFAT and FAT refuse far more than hard links**: `link` and `mkfifo` are `ENOTSUP`; of the user flags only
   `UF_HIDDEN` and `UF_IMMUTABLE` stick (`UF_NODUMP`, `APPEND`, `OPAQUE`, `COMPRESSED`, `TRACKED`, `DATAVAULT`:
@@ -1530,7 +1543,7 @@ in `Disk/RESULTS.md`. `hdiutil` images on macOS 27.2.
 
 ## One archive layer, two tools, and the app (2026-11-27)
 
-`NativeArchives` (Writeups/Archives-Plan-2026-11-27.md, steps 4 and 5).
+`NativeArchives` (the archive layer's steps 4 and 5; `NativeArchives/ARCHITECTURE.md`).
 
 - **A moved tool is checked against its old binary, output and exit status and tree**: a script running both on every
   archive of a set in every mode, and on prompts, wildcards, and errors, diffing all three. 44 cases, 0 differences,
@@ -1555,7 +1568,7 @@ in `Disk/RESULTS.md`. `hdiutil` images on macOS 27.2.
 
 ## tar and cpio (2026-11-27)
 
-NativeAEA's `TarWalker` and generalized `CpioWalker` (`Writeups/Archives-Plan-2026-11-27.md`, step 6).
+NativeAEA's `TarWalker` and generalized `CpioWalker` (`NativeArchives/RESULTS.md`, "Step 6's timings").
 
 - **The archivers' own quirks decide the tests**: macOS `tar`'s ustar and gnutar carry no extended attributes (pax
   does, as AppleDouble `._` entries before each item and, with `--mac-metadata`, as records); bsdcpio has no `crc`
@@ -1725,7 +1738,7 @@ BytesCompression's `LZWDecoder`, `LZ4FrameDecoder`, `AppleFrameStream` (BytesCom
 
 ## Names an archive repeats, full and read-only volumes (2026-11-28)
 
-Step 7 (`Writeups/Leftovers-Plan-2026-11-27.md`; numbers in Disk/RESULTS.md, NativeAEA/RESULTS.md, Native7z/RESULTS.md,
+Step 7 (numbers in Disk/RESULTS.md, NativeAEA/RESULTS.md, Native7z/RESULTS.md,
 NativeZipArchive/Benchmarks/RESULTS.md).
 
 - **No folding function matches every volume**: APFS folds full case (σ/ς, ß/ss) and composes; HFS+ keeps Kelvin and K
@@ -1792,7 +1805,7 @@ Disk/RESULTS.md, "2026-11-28, review 3: the package as a whole" (14 findings, al
 
 ## The record macros' expansions (2026-11-28)
 
-Writeups/Macros-Plan-2026-11-28.md (plan, two reviews, progress); numbers in NativeAEA/RESULTS.md,
+Numbers in NativeAEA/RESULTS.md,
 NativeZipArchive/Benchmarks/RESULTS.md, Bytes/Benchmarks/RESULTS.md.
 
 - **Forcing a callee inline can push its caller over the hint**: with `@BinaryRecord`'s initializer `@inline(always)`,
@@ -1885,7 +1898,7 @@ Writeups/Codecs-Crypto-Plan-2026-11-28.md (phase 3); numbers in Bytes/Benchmarks
 
 ## Beating BoringSSL: what Swift can and can't reach (2026-11-28, later)
 
-Writeups/Crypto-Performance-Plan-2026-11-28.md (progress, phases 3–9); numbers in CryptoComparison/RESULTS.md.
+CryptoComparison/RESULTS.md, phases 3–9 (what changed and the numbers).
 
 - **Borrows through UInt128's bit 127 compile badly**: `sbb` as `(a − b − borrow) >> 127` on UInt128 became five
   instructions a limb (`subs`, `ngc`, `adds`, `adc`, `asr`); two `subtractingReportingOverflow` calls become one `sbcs`.
@@ -1929,7 +1942,8 @@ Writeups/Crypto-Performance-Plan-2026-11-28.md (progress, phases 3–9); numbers
 
 ## BytesCrypto against BoringSSL, and a regression nobody saw (2026-11-28, last)
 
-Writeups/Crypto-Performance-Plan-2026-11-28.md; numbers in Bytes/Benchmarks/RESULTS.md.
+CryptoComparison/RESULTS.md, "Method" and "2026-11-28: phase 0, the curves' 2.4× regression"; numbers also in
+Bytes/Benchmarks/RESULTS.md.
 
 - **A function past the inliner's budget keeps `InlineArray`'s index checks as calls**, even for constant indices:
   P-256's ladder, with point doubling and addition inlined into it, had 5,383 calls to `specialized
@@ -1981,8 +1995,8 @@ Numbers in Disk/RESULTS.md and BytesCompression/RESULTS.md ("allocations and sys
 
 ## Variable indices into stored arrays, and what writing the docs found (2026-11-29)
 
-Numbers in CryptoComparison/RESULTS.md "2026-11-29: round 2"; plan, review, and counts in
-`Writeups/Crypto-Performance-Round2-2026-11-29.md`.
+Numbers in CryptoComparison/RESULTS.md "2026-11-29: round 2"; the review's findings and counts in its "Round 2 in
+detail".
 
 - **A stored `InlineArray` indexed by a variable is copied to the stack for the access**, around every round of a
   loop: `AES.encryptBlocks` (`roundKeys[round]`) and `AESGCM.absorbAggregated` (`powers[count − 1 − index]`) moved the
@@ -2072,8 +2086,8 @@ Numbers in CryptoComparison/RESULTS.md "2026-11-29: round 2"; plan, review, and 
 
 ## A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)
 
-Numbers: `Bytes/Benchmarks/RESULTS.md`, `BytesCompression/RESULTS.md`, `CryptoComparison/RESULTS.md`; the plan and
-every finding's disposition: `Writeups/Perf-Pass-Plan-2026-12-05.md`.
+Numbers: `Bytes/Benchmarks/RESULTS.md`, `BytesCompression/RESULTS.md`, `CryptoComparison/RESULTS.md`; what was
+deferred, with the reasons: the first two's 2026-12-05 sections.
 
 **`@export` and cross-module optimization** (Swift 6.4.4, measured on every benchmark binary):
 
@@ -2322,7 +2336,7 @@ Bytes changed").
 
 ## The parsing plan's phase A: protocol requirements, restored cursors, conformers (2026-12-06)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`; numbers in `Bytes/Benchmarks/RESULTS.md` (the parsing additions).
+Numbers in `Bytes/Benchmarks/RESULTS.md` (the parsing additions).
 
 - **Swift 6.4.4 doesn't devirtualize a `throws(E)` protocol requirement**, even on a concrete type in fully
   specialized code: `reader.read(.quic)` and `.leb128()` called `IntegerEncoding.decode` through the witness table
@@ -2349,7 +2363,7 @@ Bytes changed").
 
 ## The parsing plan's phase B: clients on the new API, and what each move cost (2026-12-06)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`; numbers in each client's RESULTS.md (`parsing-1206-after` against
+Numbers in each client's RESULTS.md (`parsing-1206-after` against
 `pr-1206-before`). Five agents in four layers (BytesCrypto and MQTT; BytesCompression; Disk with NativeMacEncodings,
 and HTTPBytes with SocketStream; NativeZip, and NativeAEA with Native7z), each replaced parser checked against a copy
 of the old one kept in its tests (cuts at every byte, mutations, walkers at many block sizes).
@@ -2555,7 +2569,7 @@ Set up for `SwiftWASMFetch` (`README.md`).
 ## RAR5 in Swift: a register loop, rare calls, and unrar's write schedule (2026-12-10)
 
 `RAR5Decoder`, `RARHuffman`, `RARFilters` in BytesCompression; numbers in `BytesCompression/RESULTS.md`, 2026-12-10;
-plan and progress in `Writeups/RAR-Plan-2026-12-09.md`. Result: fastest of Swift, 7-Zip, and unrar (`-mt1` and
+what's left in `NativeRar/RESULTS.md` ("Open items"). Result: fastest of Swift, 7-Zip, and unrar (`-mt1` and
 multithreaded) in time and cycles on every stream, 37.2 G instructions on sg2 from 42.7 G.
 
 - **An `inout` bit reader stays in memory.** Passing the reader `inout` to an out-of-line function kept it in memory
@@ -2590,7 +2604,7 @@ multithreaded) in time and cycles on every stream, 37.2 G instructions on sg2 fr
 
 ## RAR5 multithreading: measured, reviewed, and declined (2026-12-10)
 
-M3 Ultra. `Writeups/RAR-MT-Plan-2026-12-10.md` has the numbers and the reviewed design.
+M3 Ultra. `BytesCompression/RESULTS.md` (2026-12-10, "multithreading one stream, declined") has the numbers.
 
 - **Split the work before designing it.** A probe that decoded VTK's blocks into sequences (A, parallelizable) and
   applied them (B, serial) gave A 0.76 s and B 0.56–0.6 s. B is slow because matches reach 1–32 MB back (cache misses
@@ -2633,7 +2647,7 @@ M3 Ultra. Numbers in `Nunarchiver/RESULTS.md` and `NativeRar/RESULTS.md`, 2026-1
 
 ## Decoders in one shape: self-termination, stated sizes, and windows that cost what they touch (2026-12-10)
 
-`Writeups/Decompressor-Design-Plan-2026-12-10.md` ("Decisions after review"), `NativeRar/RESULTS.md` ("The decoder's
+`BytesCompression/ARCHITECTURE.md` ("Decoder shape"), `NativeRar/RESULTS.md` ("The decoder's
 shape").
 
 - **A format that marks its last block can end without `.finish`.** RAR5's last block header says so; the decoder
@@ -2667,7 +2681,7 @@ shape").
 
 ## One bit register and one lenient Huffman builder for RAR5 and bzip2 (2026-12-11)
 
-M3 Ultra. `Writeups/Bits-Huffman-Plan-2026-12-10.md` ("Outcome"), `Bytes/Benchmarks/RESULTS.md` and
+M3 Ultra. `Bytes/Benchmarks/RESULTS.md` and
 `BytesCompression/RESULTS.md`, 2026-12-11.
 
 - **Filling a primary table by code runs, not by index, is where the gain was.** One `update(repeating:count:)` per
@@ -2699,7 +2713,7 @@ M3 Ultra. `Writeups/Bits-Huffman-Plan-2026-12-10.md` ("Outcome"), `Bytes/Benchma
 
 ## Async tests behind a full run's backlog (2026-12-11)
 
-`Writeups/Timing-Tests-Plan-2026-12-11.md`. BytesCompression's parallel-engine tests and Disk's lane-hazard test
+BytesCompression's parallel-engine tests and Disk's lane-hazard test
 failed only in full debug runs; neither was a library bug.
 
 - **A full debug run fills the cooperative pool for minutes** (all ~24 threads running synchronous test bodies,
@@ -3144,7 +3158,7 @@ Bytes/CRYPTO-OPTIMIZATION.md §3.8 has the numbers (CryptoTiming, M3 Ultra).
 
 ## RAR 1.5–4.x in BytesCompression: what the decoder work taught (2026-12-12)
 
-`BytesCompression/RESULTS.md` ("RAR 1.5–4.x") has the numbers; `Writeups/RAR4-Plan-2026-12-12.md` the plan.
+`BytesCompression/RESULTS.md` ("RAR 1.5–4.x") has the numbers.
 
 - **Legacy loops get the modern loop's shape: a run with every piece of state in locals.** RAR 2.0's loop ran its
   whole top (write-out state, staging, borders) once per symbol, from `self`. Stepping until a border would act, then
@@ -3206,7 +3220,7 @@ Bytes/CRYPTO-OPTIMIZATION.md §3.8 has the numbers (CryptoTiming, M3 Ultra).
   15 K `ulock_wait`s per verify before and after, cycles and wall unchanged, since each call still takes the contended
   lock once. Declined: concurrency code in a shared primitive needs a measured win to justify its review.
 - **A worker that finds mid-task it needs more of an ordered budget must not wait for it** (2026-12-13,
-  `Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`). A RAR stream switching to PPMd mid-stream holds its share while
+  `NativeRar/RESULTS.md`, PPMd budget round 2). A RAR stream switching to PPMd mid-stream holds its share while
   writers wait on its chunks; waiting for more deadlocks against later streams holding theirs. What holds: take the
   extra only if it's free now (`AsyncOrderedByteBudget.tryAcquire`, never ahead of a waiting ticket), doubled each time
   so a hostile stream replays a bounded number of times (exact raises were quadratic: 9× the stream's work after 16
@@ -3294,9 +3308,9 @@ redundant `@_lifetime(self: copy self)` lines removed.
   _dispatch_async_f`. Not `@_silgen_name`: that's Swift's calling convention.
 - **SE-0524's `withTemporaryAllocation` with an output span** (Xcode 27.3) keeps `withUnsafeTemporaryAllocation`'s
   stack rule (1,024 bytes) and makes the building safe: checked appends (Bytes' `append(copying:)` for a span; the
-  standard library has no span append), then `bytes.withUnsafeBytes` for the C pointer. It doesn't fit buffers
-  rewritten per chunk and read back as other types (Bytes' group shuffle and reader iteration), nor NativeRar's
-  replay scratch (an output span can't shrink to what's left each round).
+  standard library has no span append), then `bytes.withUnsafeBytes` for the C pointer. Buffers rewritten per chunk
+  and read back as other types fit too, zeroed once and used through `mutableSpan` (2026-12-20, "Small CRC-32…");
+  NativeRar's replay scratch doesn't (an output span can't shrink to what's left each round).
 - **`@_lifetime(self: copy self)` on a `mutating` method of a `~Escapable` type restates the default**: SILGen
   declarations identical across Bytes, BytesAsync, BytesCrypto, BytesCompression, MQTT, Native7z, NativeISO8601,
   NativeRar, NativeStuffIt before and after removing 297 lines (compare `-emit-silgen`, not optimized SIL, which drops
@@ -3332,7 +3346,7 @@ with the static Linux SDK (`Tools/README.md`, "Linux").
 - **What isn't portable yet**: the format packages' and Disk's tests and benchmarks (`import System`, Darwin-only
   helpers). `swift test` builds every target first (benchmark executables included), so one target that doesn't
   compile stops the package's tests. Bytes was made portable the same day, and `unwrap` and `nunzip` (below).
-- **Porting Disk, the formats, and `unwrap`** (2026-12-13; `Writeups/Linux-Unwrap-Plan-2026-12-13.md`, "Outcome"):
+- **Porting Disk, the formats, and `unwrap`** (2026-12-13; `Disk/ARCHITECTURE.md` §10, "Linux"):
   - **Swift's Glibc module is imported without `_GNU_SOURCE`**: no `O_PATH`, `openat2`, `renameat2`, `RENAME_NOREPLACE`,
     `copy_file_range`, `AT_EMPTY_PATH`, `UTIME_OMIT`, `FNM_CASEFOLD`, `fstatfs`, `mallinfo2`. A C target's `.c` can
     define it before its includes, but its **header must include no system header**: one that did claimed `struct
@@ -3393,8 +3407,7 @@ with the static Linux SDK (`Tools/README.md`, "Linux").
     no `python3`, `xz`, `zstd`, `bzip2`, `7z`, or `unrar`.
   - `RawStorage`'s `madvise` is Darwin-only, so `giveBack`/`reuse` do nothing on Linux (left as is: memory hints, not
     behavior).
-- **One interface per platform difference, for tests and benchmarks too** (2026-12-13;
-  `Writeups/Linux-Tests-Benchmarks-Plan-2026-12-13.md`):
+- **One interface per platform difference, for tests and benchmarks too** (2026-12-13):
   - **swift-system doesn't provide `System`**: it builds `SystemPackage`, whose `FilePath`/`FileDescriptor`/`Errno`
     are different types even on macOS, and the app passes Apple's `FilePath` into Disk, so macOS stays on `System`.
     One file in Disk, `@_exported public import System` (or `SystemPackage`), replaces the `#if canImport(System)` pair
@@ -3680,7 +3693,7 @@ Numbers: `Bytes/Benchmarks/RESULTS.md` ("`RawSpan.countBytes`"), `FastSwiftExamp
 
 ## Claim order in file system passes, and a width per phase (2026-12-18)
 
-Disk/RESULTS.md and Unwrap/RESULTS.md, 2026-12-17 and 2026-12-18; `Writeups/Unwrap-Performance-Plan-2026-12-17.md`.
+Disk/RESULTS.md and Unwrap/RESULTS.md, 2026-12-17 and 2026-12-18.
 
 - **Workers that claim neighbouring items share their files and folders.** Moving Disk's passes from strided lanes to
   `forEachClaimed` in order (a cleanup, no measurement asked for) doubled Xcode's hard-link pass (3.2 → 6.2 s): the
@@ -3746,3 +3759,280 @@ Numbers: `Native7z/RESULTS.md` and `Unwrap/RESULTS.md`, 2026-12-18.
   itself (a failure).
 - **An orphaned child shows up in a test without a sleep**: it inherits the test's output pipe, so reading that pipe to
   end-of-file waits for the child; a marker file it writes on finishing is then there or not, deterministically.
+
+## Frame timing for a SwiftUI app: what records (2026-12-19)
+
+Proving an animating window keeps its frame rate (`Tools/frames`, `Tools/README.md`); the test app is a
+`TimelineView(.animation)` Canvas with an optional main-thread stall each second (`Tools/tests/frames.sh`). xctrace
+27.3, M3 Ultra, screen locked, display asleep.
+
+- **Check the display before judging a frame recording**: with the screen locked (`ioreg -n Root -d1 -a`,
+  `CGSSessionScreenIsLocked`) and the display asleep (`system_profiler SPDisplaysDataType`), AppKit still runs its
+  update cycles, but at 60 Hz (a 16.2 ms budget) on a 120 Hz display, and a `CADisplayLink` from a view never fires
+  (0 callbacks in 2 s, while `NSScreen.maximumFramesPerSecond` says 120).
+- **Animation Hitches recorded nothing for a launched app** in that state: `hitches`, `hitches-frame-lifetimes`,
+  `display-vsyncs-interval`, `display-surface-swap`, `displayed-surfaces-interval` empty with 50 ms stalls running;
+  Metal command buffers (one per 16.8 ms) and run-loop events recorded. Unproven with the display awake.
+- **AppKit signposts every update cycle**: `com.apple.AppKit`/`UpdateCycle`/`UpdateTiming`, message `start=S,
+  deadline=D`, one per frame of any AppKit or SwiftUI app; the gaps between them show each stall (52–64 ms against
+  16.7). The os_signpost instrument records them (`--instrument os_signpost`); the Time Profiler template's signpost
+  table doesn't hold them. `UpdateCycle.Stalls` and CoreAnimation's `Transaction.Stalls` mark slow update sequences
+  and commits, not a stall in a timer outside them.
+- **Instruments prints signpost integers with grouping** (`target_us=8,333`): parse `[\d,]+`. An event costs about
+  0.4 µs whether recorded or not, and none were dropped at 200,000 in 78 ms.
+
+## The inspector: streaming a tree into a drawn view (2026-12-19)
+
+Unwrap's inspector reads an archive's catalog into a tree off the main actor and draws a treemap of it while entries
+arrive (Unwrap/DESIGN.md, "Performance rules for UI"; numbers in Unwrap/RESULTS.md, 2026-12-19, "The inspector").
+Xcode 27.3 RC's `.aea` (167,552 entries), Release build, M3 Ultra, screen locked (60 Hz).
+
+- **Don't pump a feed from the cooperative pool while a walk decodes in parallel**: the walk's decoding tasks fill the
+  pool, and a 33 ms pump and its layouts there ran about every 300 ms. A serial `DispatchQueue` of the document's own
+  (userInitiated) and a `DispatchSourceTimer` on it ran on time.
+- **`DispatchSourceTimer.cancel()` doesn't wait for a running handler**: a tick that took batches from the feed and was
+  preempted before appending them lets the final take (after the cancel) append first, out of order (the tree's
+  precondition traps). Cancel and take the last batches on the timer's own serial queue, where no tick can be running.
+  (The adversarial review found it; every test passed.)
+- **A TCA26 feature's `.run` task runs on the main actor** (it starts as an immediate task inheriting the store's
+  isolation), so a dependency's `nonisolated async` method awaited there runs on the main thread too: opening an
+  archive (key derivation, signature checks) and walking a selection. Mark such methods `@concurrent`, as the expander
+  already was.
+- **A lock the main actor takes must not be the one held across a layout**: `setSize` on every resize step, `setView`
+  on a zoom, waited a whole layout behind the tree's lock. Two locks: a small one for what the window sets, and the
+  tree's, taken only by the document's queue and `@concurrent` calls.
+- **Keep a `Canvas` in the hierarchy rather than swap it for another**: replacing the base canvas with a transition
+  canvas (an `if`/`else`) cost a 6.9 ms first draw after each transition; drawing the transition over a base that stays
+  brought the worst draw to 1.44 ms.
+- **What's left at 60 Hz is the window's own first appearance** (one frame at 1.5–1.7× the budget, about 385 ms after
+  the open, in every run; 91 of 127 main-thread samples in that gap made the window and its SwiftUI hierarchy) and,
+  in some runs, the frame where reading ends (toolbar, status line). Hiding rather than removing the status line's
+  spinner, and keeping its "grouped" text's place, didn't remove the end-of-read frame; neither did loading ICU's
+  formatters early.
+- **Tests of a feature whose task finishes at once see its changes in `send`**: with a scripted dependency that answers
+  immediately, `store.modify` in a `.run` lands within `send`, so its trailing closure asserts the change (a later
+  `expect` reports "state unexpectedly changed").
+
+## Unwrap's three test sets (2026-12-19)
+
+Unwrap's tests became three sets (`mise run test`, `--archives`, `--ui`, `--all`): unit tests on scripted clients in
+Debug (46 tests, 0.02–0.04 s), real archives in Release (`UnwrapArchiveTests`: TestData's archive-coverage set swept
+through the live expander and inspector, 35 tests, 6.5–8.3 s), and UI tests in Swift Testing with XCUIAutomation in
+Release (`UnwrapUITests`, 7 tests, 27 s). Xcode 27.3 RC, M3 Ultra.
+
+- **swift-clocks' `TestClock` can't wait for a sleep to start**: a test that advances it before the feature's task
+  reaches its `sleep` hangs until the receive times out ("Did not receive expected action"), and it reports "cannot
+  sleep in nonisolated contexts" under `NonsendingClock`. `UnwrapTests/ControlledClock.swift` registers sleepers and
+  has `waitForSleep(endingIn:)`; the test waits for the debounce's sleep, then advances.
+- **TCA26's `store.addTask(id:)` groups tasks but doesn't cancel an earlier one with the same id**: a superseded
+  search still ran. `.run(id:)` restarts.
+- **A failed or cancelled expansion's staging is removed in the background**: a test that removes its temporary
+  directory right after sees Disk's descriptors still open there (`.diskLifetimes`). Wait with
+  `LiveArchiveExpander.waitForRemovals()` first, as quitting does; it also replaced a 10 ms polling loop.
+- **Expansions of the coverage tree leave user-immutable files and read-only folders**: cleaning up takes
+  `chflags -R nouchg` and `chmod -R u+w` before `rm -r`.
+- **ZIP names come out decomposed through the archive layer** (`archiveUtility`, Archive Utility's measured rule,
+  2026-11-21), while `ditto -x -k` (whose trees the manifests record) keeps them as archived: compare ZIP expansions
+  against the manifest's names decomposed.
+- **The UI tests' runner is sandboxed**: it reads anywhere but writes only in its container
+  (`~/Library/Containers/…xctrunner/Data/tmp`), and the app may not open what's in another app's container. The mise
+  task makes the folder the app works in and passes it as `TEST_RUNNER_UNWRAP_UI_WORK` (xcodebuild hands the runner
+  `TEST_RUNNER_` variables without the prefix).
+- **`XCUIApplication.open(_:)` launches a new instance with the launch arguments and the URL, even when one is
+  running**: the archive went to a second process the test never saw. It's a launch only. It also waits to set up its
+  session with the app, so an app that expands and quits first makes it wait out a 60 s timeout. Opening an archive in
+  the running app goes through the open panel (⌘O, Go to Folder, the default button once it's enabled). AppKit doesn't
+  open paths given as launch arguments (`NSTreatUnknownArgumentsAsOpen` didn't either).
+- **Reading a missing element's `label` in a failure message is fatal**: XCUIAutomation's failure ends the runner
+  process, xcodebuild starts another for the remaining tests ("Selected tests"), and every suite's shared launch
+  repeats per test. Failure messages read through a check for existence.
+- **Xcode's parallel testing runs several runner processes**, each launching the app and closing the one another
+  drives: `parallelizable = "NO"` in the scheme and `-parallel-testing-enabled NO`. A parent suite's `.serialized`
+  didn't keep a nested suite's tests apart: each suite says it itself.
+- **XCUIAutomation's waits make their first check a second after they start**: looking once with `exists` before
+  `waitForExistence` (every action already waits for the app to go idle) took the run from 62 s to 34 s.
+- **On macOS a static text's string is its accessibility value, not its label**: queries match either.
+- **The open panel took 13 s to enable its default button for a file in `$TMPDIR`** (tens of thousands of entries
+  beside the work folder) and none in `~/Scratch/unwrap-ui-tests.noindex`.
+- **The UI tests found an accessibility defect every other test passed**: the outline's rows, combined with a chevron
+  button inside, had no label or value (VoiceOver read nothing). Rows now say their name and size, with expand,
+  collapse, and "show on map" as actions.
+
+## Continuous zoom in Unwrap's map (2026-12-19)
+
+The map became one picture magnified in place, laid out again only off the main actor and only when the drawn snapshot
+would show too little (`Unwrap/DESIGN.md`, "Data colors", "Zoom"; numbers in `Unwrap/RESULTS.md`,
+2026-12-19, "Continuous zoom").
+
+- **A cache keyed by a range's start collides with the ranges inside it**: a run of small items, opened, merges its
+  smallest members into a run again, often from the same first member. Keyed by `(parent, first)`, the inner run found
+  the outer one's layout and opened it again: a stack overflow in the walk, and an endless loop in the fit-to-item
+  lookup. Key ranges by both ends, and make each step strictly smaller (the run's largest member always stands alone)
+  so recursion ends whatever the floating point does. The tests passed; a scripted deep zoom on a real archive found it.
+- **XCUIAutomation's `scroll(byDeltaX:deltaY:)` posts one precise scroll event of the points given**, and it never
+  starts hover: a local scroll monitor checks the event's location against the view's bounds rather than
+  `onContinuousHover`.
+- **A scripted interaction inside the app beats driving it from outside** for timing: a launch argument
+  (`-MapZoomProbe YES`) that zooms in signposted steps once the archive is read needs no Accessibility permission and
+  records in the same trace as the layout and draw signposts.
+
+## Many expansions at once: what the process can and can't see (2026-12-19)
+
+Unwrap 1.3 opens several archives together (`Unwrap/DESIGN.md`, "Archives together"; `Unwrap/RESULTS.md`).
+
+- **Contention inside APFS is invisible from the process.** A lone Xcode archive leaves two-thirds of the cores and
+  most of its lanes idle, and its lanes' queue barely backlogs, yet a second one beside it on the same volume gains
+  nothing (2 together = 2 in turn) and four together took 1.65× in turn. A shared slot pool per container (Disk's
+  `VolumeSlots`) cut the four from 64.3 to 44.7 s; only running many-file archives in turn matched in turn (40.1 s
+  against 38.9 s), with the first result at a quarter of the time. Admit by what the archive is (entries) and its
+  stage, and use the measured backlog only where it can be seen (archives of few large files, which then run
+  together).
+- **Ramp-up hides saturation.** An extraction shows no backlog for about a second while its decoders fill (and 0%
+  before its first write): a signal read right after admission admits everything. Wait a settle time per kind, measured
+  from when the work started, not from the first write.
+- **Single-sample fractions are noise.** A backlog fraction over one 100 ms tick swung enough to let a third archive
+  in; keep a short history and take the fraction over a window, and give no fraction when the points are further apart
+  than the window (after a quiet spell with no ticks, a fraction over the whole spell dilutes a saturated last second).
+- **Compute each allowance once per evaluation**, from the state before it admits anything: recomputed per waiter, the
+  just-admitted (which show nothing yet) let the next in, one per tick. And doubling ("as many as run there") is right
+  only for work known to be small: at a batch's tail it put two Xcode archives in at once (41.2 s).
+- **Clocks read before a lock can go backwards relative to it.** A sum of start times read outside the lock, with a
+  later begin summed first, wrapped to ~292 years (`Int64(clamping:)` hid it as `Int64.max`): read the clock inside.
+- **A pool narrower than a client's own width makes the client queue behind itself**: it hands over to itself every
+  64 jobs, churning lanes. Cap clients at the pool's width.
+
+## A mapping faults every page, `willNeed` or not (2026-12-19)
+
+NativeAEA reads unencrypted segments through a mapping on internal volumes (2026-12-19). Against positioned reads, an
+Xcode `.aea` took 132,587 page faults (one per 16 KB page of the 2.17 GB archive) against 28, although each segment is
+asked for whole with `madvise(MADV_WILLNEED)` before it's decoded: the advice reads ahead into the page cache, but every
+page is still mapped into the process by its own fault. The cost is kernel instructions (2–8 G, up to 0.8% of the
+run) and resident size (1.7 GB of file pages), at the same cycles, system time, and wall time; what it buys is 200 MB
+less footprint and no read buffers. When an instruction count moves and cycles don't, read `/usr/bin/time -l`'s page
+faults and resident size before profiling user code (`Unwrap/RESULTS.md`, "Performance pass against 1.2.1").
+
+- A queue's order can make a rule's test pass without the rule: an older extraction was protected by the slot pool's
+  seniority order alone (a younger lane handing over queues behind it), so breaking the hand-over check changed
+  nothing a test could see; break each mechanism separately and keep a test that fails for each.
+
+## Coordinators that re-check every waiter against every peer (2026-12-19)
+
+`unwrap extract -d DIR` runs archives together, each waiting for the earlier ones whose paths it may meet. The first
+version re-evaluated, at every event (an archive saying its paths, starting, ending), every waiter against every earlier
+archive by intersecting path sets under the lock. It passed every test and cost nothing for eight archives; with 200
+disjoint 500-entry ZIPs it was two thirds of the samples, +44 G instructions, and wall 6–14 s against 2.4 s in turn,
+because disjoint archives (the common case) never stop the scan early. Found once per archive instead (look its paths
+up in an index of those already said, record each pair's meeting as the later archive's set of blockers, remove an
+ended archive from the sets it's in), a waiter's check is two comparisons and the whole run matches one process's
+instruction count. A coordinator's readiness check runs per event per waiter: make it O(1) with state updated
+incrementally, and measure it with hundreds of participants, not the handful the tests use (`Unwrap/RESULTS.md`,
+"`extract` runs its archives together").
+
+- Differential-test the incremental form against the pairwise one (`ExtractionFootprintIndex` against `meets`): they
+  must agree on every pair.
+- An adversarial review measured the slowdown (200 archives, more CPU, no gain) but couldn't attribute it; one
+  `Tools/profile --calltree 3` did.
+
+## Finder services, and one version for the app and its tool (2026-12-19)
+
+An "Inspect with Unwrap" item in Finder's context menu, whatever a double-click does, is a Service in the app's
+Info.plist (`NSServices`: `NSMenuItem`, `NSMessage`, `NSSendFileTypes` as UTIs, `NSRequiredContext`), provided by an
+object set as `NSApp.servicesProvider` with `@objc func NAME(_: NSPasteboard, userData: String?, error:
+AutoreleasingUnsafeMutablePointer<NSString?>)` reading file URLs off the pasteboard. No extension target: an Action
+extension (Quick Actions) is off until the person turns it on, and a Finder Sync extension covers only folders it
+watches.
+
+- `NSRequiredContext`, even an empty dictionary, is what shows a service without a trip to System Settings; without
+  it the service is registered but not presented (Apple's Services Implementation Guide).
+- `NSPortName` must be the executable's name, which AppKit registers the provider under: write `$(EXECUTABLE_NAME)`.
+  A literal "Unwrap" in a Debug build named "Unwrap Debug" launched the app, which even read the pasteboard, and
+  `NSPerformService` returned true, but the method never ran.
+- A service that launches the app arrives before `applicationDidFinishLaunching`, as `application(_:open:)` does:
+  treat it as a launch with documents (no launch window; quit when done), or the launch window opens behind the
+  result.
+- Test without Finder: register the build (`lsregister -f`), `pbs -update`, then a small AppKit program calling
+  `NSPerformService("Inspect with Unwrap", pasteboard)` with file URLs written to a named pasteboard: the same
+  request the menu sends, cold or warm. `pbs -dump_pboard` lists what's registered. Unregister the build after
+  (`lsregister -u`, `pbs -update`).
+- `plutil -insert` rewrites the whole plist and drops its XML comments: edit commented plists as text.
+
+The `unwrap` tool's `--version` first read `Bundle.main.infoDictionary`, which the app's embedded copy has (an
+`__info_plist` section) and the package's build doesn't. Both builds now compile the same literals
+(`UnwrapCommand/Version.swift`), which the app's `mise run version` writes with the project's settings and checks
+against them (it fails when they disagree), and archiving's preflight checks the embedded tool says the app's
+version: one source, checked at both ends, and no Info.plist read at launch.
+
+## Live panning, a real sidebar, and tabs read when seen (2026-12-20)
+
+Unwrap 1.3.0's map panned only when the button came up. The drag's `onChanged` ran 195 times, but all at once at
+mouse-up, after every `leftMouseDragged` event had reached the app over 1.7 s (an event monitor logged them as they
+came). The cause was a `MagnifyGesture` attached with `simultaneousGesture` beside the `DragGesture`: without it, each
+step came and was drawn while the button was down. The two `SpatialTapGesture`s (count 1 and 2) and `.contextMenu`
+weren't the cause (each bisected alone). The map now takes pinches from AppKit's `.magnify` events through the same
+event monitor as its scrolls, and press, click, double-click, pan, and marquee are one `DragGesture(minimumDistance:
+0)`: up within 4 pt is a click (a second within `NSEvent.doubleClickInterval` a double-click), moved further a pan,
+or a marquee with ⌥/⌘/⇧ held.
+
+- **Find a gesture's timing from inside the app.** Log the gesture's steps and the draws, and a local event monitor's
+  `NSEvent`s beside them. The difference between when events arrive and when the gesture sees them is the answer.
+- **Events made with `NSEvent.mouseEvent` and `NSApp.postEvent` reach the hosting view but never SwiftUI's gestures**
+  (the monitor saw all 62, `onChanged` none). The drag has to come from XCUIAutomation.
+- **On the Mac, XCUI's mouse drag is `XCUICoordinate.click(forDuration:thenDragTo:…)`.** The `press(forDuration:
+  thenDragTo:…)` forms are touch: they passed without posting a single event to the app.
+- **A probe a UI test can assert on**: the app, launched with a probe argument (`-MapPanProbe YES`, through
+  `.appSession(arguments:)`), puts a measurement in an accessibility element's *label*: how long the last pan followed
+  the pointer, its first step to mouse-up. A live pan reads about the drag's length; with the `MagnifyGesture` put
+  back it read 0.0012 s, and the test failed. Container elements (`children: .contain`) publish no value; an
+  `.accessibilityElement()` of role Other publishes its label but not its value; a background or overlay on the map
+  took the map's identifier. A sibling in a `ZStack` works.
+- **XCUI's `scroll(byDeltaX:deltaY:)` isn't one event**: 50 points arrived as one event or as two of 25. Per-event caps
+  then make the result vary (two uncapped 1.133× steps make 1.284×, one capped step 1.25×). This made the zoom-out
+  test fail about 3 runs in 7. A test that undoes a scroll undoes it with margin.
+- **`toolbar(removing: .sidebarToggle)` goes on the sidebar column's view.** On the `NavigationSplitView` itself the
+  system toggle stayed, beside the app's own.
+- **A screenshot from a UI test**: `Attachment.record(window.screenshot().pngRepresentation, named:)`, then `xcrun
+  xcresulttool export attachments` from DerivedData's result bundle. The runner's temporary folder is emptied when it
+  exits, and other apps' containers are closed to the shell ("Operation not permitted"). Shoot the window, not
+  `XCUIScreen.main`, which captures everything on the screen.
+- **UI test runs prompt for authentication** because `automationmodetool` reports "This device requires user
+  authentication to enable Automation Mode", and every run enables it. A run whose prompt goes unanswered fails
+  before any test with "Timed out while enabling automation mode". `sudo automationmodetool
+  enable-automationmode-without-authentication` is the user's call. The runner's signature is stable (Apple
+  Development), so it isn't a code-signing problem.
+
+Tabs of archives inspected together now read when first seen. The inspector's read waits for `windowBecameVisible`,
+which the hosting window sends once it's visible, unoccluded, and its tab group's selected window. A unit test checks
+that the second archive isn't read until its window is shown; the UI test selects the other tab and waits for its
+Extract button.
+
+## Small CRC-32 by folding, divisions a loop hoists, and output spans rewritten per chunk (2026-12-20)
+
+Numbers in `Bytes/Benchmarks/RESULTS.md`, "2026-12-20: small CRC-32…".
+
+- **Under 256 bytes, a four-lane `pmull` fold beats interleaved `crc32x` chains**: three chains merged by `pmull`
+  (x^(8m − 33), bit-reflected: `crc32x(0, a·K)` multiplies by x^33 more) cut one chain's time by a quarter to a half
+  but took *more* instructions, and stay bound by the one CRC unit; four 16-byte accumulators folded 64 bytes a step
+  took fewer instructions and half the chains' time at 255 bytes, and already won at 64. The vector pipes are the
+  wider resource: try the fold before more scalar chains.
+- **A gate on a benchmark can miss what a decoder pays**: a `% distance` on a loop-invariant distance was hoisted out
+  of the benchmark's loop, so `--forbid udiv` there passed with the division in place; the decoders' loops (distance
+  per match) failed as they should. Check a gate fails with the defect put back.
+- **SE-0524 output spans fit chunk buffers**: `append(repeating: 0, count: capacity)` once, then the span's
+  `mutableSpan` (checked stores, `unsafe` raw views for vector loads where every bit pattern is valid) compiled to the
+  same vector loops as `withUnsafeTemporaryAllocation` (group shuffle, staged `forEach`: +0.0% instructions).
+
+## bzip2's move-to-front in one fixed shape, and helpers that cost cycles (2026-12-20)
+
+Numbers in `BytesCompression/Benchmarks/RESULTS-bzip2.md`, "2026-12-20: move-to-front past the front…".
+
+- **A loop with a data-dependent trip count can lose to doing all the work**: moving a byte past index 15 shifted
+  16 bytes at a time down to the index, and the loop's exit mispredicted on most large indices (x-ray: 34% of issued
+  work discarded). Shifting every block of the list under a mask (load, `ext`, `cmhi`, `bsl`, store: ~90
+  instructions, no branch on the index) took +26% instructions and −23% cycles (discarded 18%). Pick the shape by
+  something fixed for many items (here the block's byte count: 7 blocks or 15), not by the data per item. Tiers by
+  index (another data-dependent branch) and a loop bounded per block (not unrolled) both lost.
+- **`@inline(__always)` helpers can keep instructions and still cost cycles**: sharing the front-register path and
+  the push with `move` as `@inline(__always)` functions retired the same instructions (±0.7%) but took dickens from
+  14.3 to 17.4 cycles a byte, in two interleaved runs; writing them out in the caller restored 14.3. The cause wasn't
+  analyzed (same work, so likely the hot loop's block layout or scheduling around the front register's dependency
+  chain, not extra instructions). After moving hot code into helpers, compare cycles, not only instruction counts.

@@ -44,6 +44,46 @@ import Testing
         }
     }
 
+    /// Inputs around the short fold (64–255 bytes) and the long one: every length 0–600 at every start
+    /// 0–16 (64, 96, 255, 256 and their neighbours among them), continuing from several registers, against the bitwise
+    /// reference (run along each start's prefixes) and the tables.
+    @Test func shortAndChainedLengths() {
+        let data = Self.random(620)
+        var rng = SplitMix64(seed: Self.splitSeed)
+        for crc: UInt32 in [0, 0xFFFF_FFFF, 0x8000_0001, UInt32.random(in: 0...UInt32.max, using: &rng)] {
+            for start in 0...16 {
+                var state = ~crc // The reference's register after the prefix so far.
+                for count in 0...600 {
+                    if count > 0 {
+                        state ^= UInt32(data[start + count - 1])
+                        for _ in 0..<8 {
+                            state = state & 1 == 1 ? state >> 1 ^ 0xEDB8_8320 : state >> 1
+                        }
+                    }
+                    let bytes = data.span.bytes.extracting(start..<(start + count))
+                    #expect(CRC32.checksum(bytes, continuing: crc) == ~state, "from \(crc), start \(start), \(count) bytes, seed \(Self.dataSeed)")
+                    if crc == 0 {
+                        #expect(CRC32.tableChecksum(bytes) == ~state, "tables: start \(start), \(count) bytes")
+                    }
+                }
+            }
+        }
+    }
+
+    /// A checksum continued at every cut of inputs around the thresholds equals the whole one.
+    @Test func continuedAtEveryCut() {
+        let data = Self.random(300)
+        for count in [63, 64, 65, 95, 96, 97, 200, 254, 255, 256, 257, 300] {
+            let bytes = data.span.bytes.extracting(0..<count)
+            let whole = Self.reference(Array(data[0..<count]))
+            #expect(CRC32.checksum(bytes) == whole, "\(count) bytes")
+            for cut in 0...count {
+                let first = CRC32.checksum(bytes.extracting(0..<cut))
+                #expect(CRC32.checksum(bytes.extracting(cut..<count), continuing: first) == whole, "\(count) bytes cut at \(cut)")
+            }
+        }
+    }
+
     /// Updating in pieces gives the same value as all at once, including through `init(continuing:)`.
     @Test func incremental() {
         let data = Self.random(100_000)
@@ -85,6 +125,26 @@ import Testing
         #expect(~register == CRC32.checksum(data.span.bytes))
     }
 
+    /// Eight bytes at a time through the register (low byte first), and a span's bytes inline: every length to 70 at
+    /// every start to 16, from several registers, against the bitwise reference.
+    @Test func updateRegisterByWordAndSpan() {
+        var rng = SplitMix64(seed: Self.splitSeed)
+        let data = Self.random(100)
+        for register: UInt32 in [0, 0xFFFF_FFFF, UInt32.random(in: 0...UInt32.max, using: &rng)] {
+            for start in 0..<8 {
+                let word = data[start..<(start + 8)].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+                #expect(CRC32.updateRegister(register, word: word) == ~Self.reference(Array(data[start..<(start + 8)]), from: ~register))
+            }
+            for start in 0...16 {
+                for count in 0...70 {
+                    let bytes = data.span.bytes.extracting(start..<(start + count))
+                    let expected = ~Self.reference(Array(data[start..<(start + count)]), from: ~register)
+                    #expect(CRC32.updateRegister(register, bytes: bytes) == expected, "register \(register), start \(start), count \(count)")
+                }
+            }
+        }
+    }
+
     /// The byte table: each entry is its byte's register change, bitwise (the reflected polynomial).
     @Test func byteTable() {
         let table = CRC32.byteTable
@@ -109,6 +169,7 @@ import Testing
             return UInt64(UInt32(remainder).bitReversed) << 1
         }
         #expect(bitCast(CRC32.fold128, to: SIMD2<UInt64>.self) == SIMD2(constant(128 + 32), constant(128 - 32)))
+        #expect(bitCast(CRC32.fold512, to: SIMD2<UInt64>.self) == SIMD2(constant(512 + 32), constant(512 - 32)))
         #expect(bitCast(CRC32.fold1024, to: SIMD2<UInt64>.self) == SIMD2(constant(1024 + 32), constant(1024 - 32)))
         #expect(bitCast(CRC32.fold1536, to: SIMD2<UInt64>.self) == SIMD2(constant(1536 + 32), constant(1536 - 32)))
     }

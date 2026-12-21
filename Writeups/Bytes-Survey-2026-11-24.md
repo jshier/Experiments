@@ -1,6 +1,6 @@
 # Bytes and its libraries: API, macros, and realistic scenarios (2026-11-24)
 
-A survey after the codec unification and the completed fix plan (`BytesCompression-Fix-Plan-2026-11-23.md`). It builds
+A survey after the codec unification and the completed fixes of `BytesCompression-Review-2026-11-23.md`. It builds
 on `Library-Survey-2026-11-23.md` (whose items are given a status, not repeated) and covers four slices: Bytes' own API,
 the libraries built on it, the macros, and how realistic the tests and benchmarks are.
 
@@ -10,10 +10,9 @@ with Xcode 27.3 (Swift 6.4.4). Numbers are instruction counts (static from `objd
 parallel). Fewer instructions can be slower: every performance item below needs cycles measured before it lands.
 **Verified by the lead** marks claims re-checked independently; the rest are the agents' probes or readings.
 
-**Status, 2026-11-25:** bugs 4 and 5 are done (BytesCompression/RESULTS.md, "Memory given back"). What's still open
-from this survey and the ones before it, checked against the code, is in `Open-Items-2026-11-25.md`.
+**Status, 2026-11-25:** bugs 4 and 5 are done (BytesCompression/RESULTS.md, "Memory given back").
 
-**Status, 2026-11-27:** bugs 1–3 and scenario 1 are done (`Extraction-Volumes-Plan-2026-11-27.md`, Disk/RESULTS.md):
+**Status, 2026-11-27:** bugs 1–3 and scenario 1 are done (Disk/RESULTS.md):
 hard links the volume refuses are copies, and every shortfall is counted, printed, and (for the user's concerns) shown
 by the app. Not as proposed: no `EPERM`/`EXDEV` fallback (a locked file is `EPERM` on every volume), and the counts are
 `VolumeShortfalls` on the destination rather than one `ExtractionSummary`. The matrix leaves `ENOSPC` and colliding

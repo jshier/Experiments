@@ -17,8 +17,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// named by the file's name in the message.
     case archiveFile(call: String, path: FilePath, code: Int32)
     /// A format recognized and not read (an installer package, `.pkg` or `.mpkg`; RAR 1.4, RAR 1.5–4.x, or a RAR format newer
-    /// than RAR5), or an encryption that can't be asked for (an `.aea` for a recipient's private key, an encrypted
-    /// RAR): what it is.
+    /// than RAR5), or an encryption that can't be asked for (an encrypted RAR): what it is.
     case unsupported(String)
     /// NativeZip's.
     case zip(ZipError)
@@ -99,6 +98,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
             case (.key, true): "the key is incorrect (or isn’t 32 bytes in hex or base64)"
             case (.signingPublicKey, false): "the archive is signed without a certificate chain and needs its signer’s public key"
             case (.signingPublicKey, true): "the signer’s public key doesn’t match the archive’s signature"
+            case (.recipientPrivateKey, false): "the archive is encrypted for a recipient and needs the recipient’s private key"
+            case (.recipientPrivateKey, true): "the private key isn’t the archive’s recipient’s (or isn’t a P-256 key in PEM, hex, or base64)"
             }
         case let .unrecognizedFormat(name): "“\(name)” isn’t an archive or a compressed file"
         case let .archiveFile(call, path, code): "\(call) “\(path.lastComponent?.string ?? path.string)”: \(Errno(rawValue: code).description)"

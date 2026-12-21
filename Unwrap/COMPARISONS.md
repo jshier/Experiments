@@ -20,6 +20,97 @@ To update this file: run every set (`mise run compare sdk xar big rar4 stuffit x
 add a dated section on top with `summary.md`'s two tables (old against new; new against the others, in the README's
 form). Times are means; at the loads these run under, compare rows within one run, not across runs.
 
+## 2026-12-19: archive inspection, the selection followups, and the `.aea`'s mapping, against 1.2.1 and every other tool
+
+M3 Ultra (24P+8E, 256 GB), macOS 27.3 (26C62). Old: the released 1.2.1 (7) (SHA-256 7c1c40e1…). New: `mise run build
+--release` of today's tree (Info.plist still 1.2.1 (7)). It adds the `cat`/`list`/`test`/`extract -- SELECTORS`
+subcommands, the selection followups, and NativeAEA's mapped
+segments with three times the decoders' buffers for readers (`NativeAEA/RESULTS.md`, 2026-12-19). All six sets, 10 runs
+(`rar4` 5, `xcode` 3), two passes: `~/Scratch/unwrap-compare.noindex/2026-12-19-0611/`. Load 2.3 at the start.
+Five rows were flagged and re-run: four with 20 runs and 5 counting rounds (`2026-12-19-0703/`), and the `.aea` with
+8 runs (`2026-12-19-0706/`).
+
+The `.aea` was real: +10% in the re-run. An A/B on one binary put it on the mapping, which cost 8.5% against
+positioned reads. Asking `MADV_WILLNEED` over each segment before decoding it removed the cost (`NativeAEA/RESULTS.md`,
+"Later the same day"). The row below is that build, 8 runs (`2026-12-19-0742/`).
+
+**`unwrap`, 1.2.1 against new.** Mean ± σ seconds (hyperfine); instructions are the minimum over `compare-runs`' rounds.
+Peak memory is within 3% except where noted.
+
+| Archive | 1.2.1 s | new s | Time | 1.2.1 instructions | new | Instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| SDK zip (`ditto`), re-run | 0.181 ± 0.008 | 0.184 ± 0.007 | +2% | 6.89 G | 6.94 G | +0.7% |
+| SDK zip (`zip -ry`) | 0.215 ± 0.043 | 0.201 ± 0.035 | −6% | 7.32 G | 7.12 G | −2.7% |
+| SDK 7z, re-run | 0.259 ± 0.006 | 0.259 ± 0.005 | 0 | 8.77 G | 8.77 G | 0 |
+| SDK aar | 0.322 ± 0.173 | 0.300 ± 0.118 | −7% | 7.09 G | 7.04 G | −0.7% |
+| SDK cpgz | 0.165 ± 0.013 | 0.160 ± 0.005 | −3% | 6.86 G | 6.83 G | −0.4% |
+| SDK tar | 0.169 ± 0.010 | 0.164 ± 0.010 | −3% | 6.59 G | 6.59 G | 0 |
+| SDK tar.gz | 0.179 ± 0.013 | 0.171 ± 0.006 | −5% | 6.94 G | 6.80 G | −2.0% |
+| SDK tar.bz2 | 0.181 ± 0.012 | 0.175 ± 0.011 | −3% | 10.3 G | 10.2 G | −1.0% |
+| SDK tar.xz | 0.235 ± 0.013 | 0.223 ± 0.008 | −5% | 9.09 G | 8.90 G | −2.1% |
+| SDK tar.lzma | 0.256 ± 0.007 | 0.256 ± 0.005 | 0 | 8.79 G | 8.96 G | +1.9% |
+| SDK tar.lz4 | 0.180 ± 0.012 | 0.178 ± 0.014 | −1% | 7.10 G | 6.96 G | −2.0% |
+| SDK tar.lzfse | 0.178 ± 0.014 | 0.183 ± 0.027 | +3% | 7.12 G | 7.10 G | −0.3% |
+| SDK tar.Z | 0.216 ± 0.007 | 0.214 ± 0.007 | −1% | 8.19 G | 7.97 G | −2.7% |
+| SDK tar.zst, re-run | 0.185 ± 0.013 | 0.191 ± 0.012 | +3% | 6.95 G | 7.04 G | +1.3% |
+| SDK tar.br | 0.180 ± 0.009 | 0.178 ± 0.013 | −2% | 7.66 G | 7.56 G | −1.3% |
+| SDK tar.lz (one member) | 0.260 ± 0.005 | 0.260 ± 0.005 | 0 | 9.43 G | 9.02 G | −4.3% |
+| SDK tar.lz (16 MiB members) | 0.219 ± 0.010 | 0.217 ± 0.010 | −1% | 9.14 G | 9.21 G | +0.8% |
+| SDK XAR (gzip) | 0.208 ± 0.013 | 0.210 ± 0.010 | +1% | 7.68 G | 7.84 G | +2.1% |
+| big.7z | 0.814 ± 0.054 | 0.807 ± 0.043 | −1% | 111 G | 111 G | 0 |
+| big.7z, verify (`-t`) | 7.482 ± 0.009 | 0.362 ± 0.002 | **−95%** | 108 G | 108 G | 0 |
+| VTK RAR5 solid | 0.989 ± 0.019 | 0.986 ± 0.010 | 0 | 10.2 G | 10.2 G | 0 |
+| sg2 RAR5, 7 volumes | 1.222 ± 0.058 | 1.223 ± 0.054 | 0 | 48.1 G | 48.0 G | −0.2% |
+| howfar, RAR 2.9 | 1.475 ± 0.125 | 1.309 ± 0.159 | −11% | 48.0 G | 47.4 G | −1.2% |
+| MITgcm, RAR 2.9 | 0.144 ± 0.004 | 0.147 ± 0.005 | +2% | 9.54 G | 9.62 G | +0.8% |
+| S3, RAR 2.9 PPMd | 0.194 ± 0.004 | 0.192 ± 0.004 | −1% | 16.1 G | 16.1 G | 0 |
+| code4bench, RAR 2.9 | 2.970 ± 0.015 | 2.997 ± 0.039 | +1% | 42.7 G | 42.7 G | 0 |
+| BirdFluWAVE.sitx | 0.317 ± 0.006 | 0.320 ± 0.004 | +1% | 4.67 G | 4.68 G | +0.2% |
+| iGlasses.sitx | 0.080 ± 0.000 | 0.081 ± 0.001 | +1% | 779 M | 787 M | +1.0% |
+| OrgPlus1.0.sit, re-run | 0.012 ± 0.001 | 0.012 ± 0.001 | +3% | 148 M | 155 M | +4.7% |
+| YellowView_2.1.2.sit | 0.015 ± 0.000 | 0.016 ± 0.000 | +4% | 324 M | 331 M | +2.2% |
+| Xcode 27.3 RC `.xip` | 10.35 ± 0.69 | 10.17 ± 0.41 | −2% | 1,400 G | 1,410 G | +0.7% |
+| Xcode 27.3 RC `.aea`, with `willNeed` | 8.66 ± 0.36 | 8.24 ± 0.56 | **−5%** | 1,020 G | 1,020 G | 0 |
+
+- **The `.aea` is 5% faster than 1.2.1 and peaks at 1,256 MiB instead of 1,464** (−14%). Before the `willNeed` fix
+  the mapping made it 8.5–10% slower.
+- **OrgPlus1.0.sit runs 7 M more instructions** (+4.7%, repeated with 5 rounds) in an 11 ms process, within σ in
+  time. YellowView is +2.2% (7 M). Both are classic StuffIt; NativeStuffIt changed for the stream-count work
+  (followups item 15). Small enough to leave, noted for the next StuffIt pass.
+- **`code4bench` peaks at 116 MiB instead of 100** (the RAR 2.9 decoder's buffers, unchanged code; it was 100 → 100 on
+  2026-12-18): one run's peak, not repeated.
+- Every other row is within ±7% and its σ, with instructions within ±2.7%. The `SDK aar` row's σ (0.17 s) is one
+  slow run on each side.
+
+**The README's tables, new `unwrap` against each format's usual tool.** Mean seconds (hyperfine); in brackets, the
+other tool's time over `unwrap`'s. Rows as in the run above; the re-run rows from the re-runs.
+
+| Archive | `unwrap` s | Others s |
+|---|---:|---|
+| SDK zip (`zip -ry`) | 0.20 | `ditto -x -k` 2.63 (13.1×), `unzip` 1.59 (7.9×) |
+| … 7z | 0.27 | `7zz x -snld20` 1.81 (6.7×; σ 1.56 s, one 5 s run) |
+| … aar | 0.30 | `aa extract` 1.43 (4.8×; 12.7 s CPU) |
+| … tar / tar.gz / tar.bz2 / tar.xz | 0.16 / 0.17 / 0.18 / 0.22 | `bsdtar -xf` 1.50 / 1.55 / 2.48 / 1.87 (9.2× / 9.1× / 14.2× / 8.4×) |
+| … tar.zst | 0.18 | `zstd -dc \| bsdtar -xf -` 1.58 (8.6×) |
+| … tar.br | 0.18 | `brotli -dc \| bsdtar -xf -` 1.62 (9.1×) |
+| … tar.lz (one member / 16 MiB members) | 0.26 / 0.22 | `xz --format=lzip -dc \| bsdtar -xf -` 1.57 / 1.58 (6.0× / 7.3×) |
+| … XAR (gzip) | 0.21 | `xar -xf` 1.33 (6.3×) |
+| big.7z | 0.81 | `7zz x` 1.00 (1.2×) |
+| … verified (`-t`) | 0.36 | `7zz t` 0.56 (1.6×) |
+| VTK RAR5 solid | 0.99 | `unrar x` 1.17 (1.2×), `unar` 3.62 (3.7×) |
+| sg2 RAR5, 7 volumes | 1.22 | `unrar x` 7.37 (6.0×), `unar` 11.61 (9.5×) |
+| howfar, RAR 2.9 | 1.31 | `unrar x` 5.81 (4.4×), `7zz x` 5.21 (4.0×), `unar` 8.76 (6.7×) |
+| MITgcm, RAR 2.9 | 0.15 | `unrar x` 1.39 (9.5×), `7zz x` 1.13 (7.7×), `unar` 2.00 (13.6×) |
+| S3, RAR 2.9 PPMd | 0.19 | `unrar x` 2.22 (11.6×), `7zz x` 1.79 (9.3×), `unar` 2.55 (13.3×) |
+| code4bench, RAR 2.9 | 3.00 | `unrar x` 7.53 (2.5×), `7zz x` 7.46 (2.5×), `unar` 12.01 (4.0×) |
+| BirdFluWAVE.sitx / iGlasses.sitx | 0.32 / 0.08 | `unar` 1.00 / 0.13 (3.1× / 1.6×) |
+| OrgPlus1.0.sit / YellowView_2.1.2.sit | 0.011 / 0.016 | `unar` 0.019 / 0.056 (1.6× / 3.5×) |
+| Xcode 27.3 RC `.xip` | 10.17 | `xip --expand` 47.5 (4.7×; 186 s CPU) |
+
+The other tools' SDK rows ran slower than on 2026-12-18 (`ditto` 2.63 against 1.63 s, `aa` 1.43 against 1.06,
+`7zz` 1.81 against 0.76), with `fseventsd` and Spotlight busy during the first sets. The `unwrap` rows didn't move,
+so the ratios above run high: the 2026-12-18 ratios are the steadier figures.
+
 ## 2026-12-18: the passes spread and split 7z verification, against 1.2.1 and every other tool
 
 M3 Ultra (24P+8E, 256 GB), macOS 27.3 (26C62). Old: the released 1.2.1 (7) (`/Applications/Unwrap.app`'s helper,
@@ -170,8 +261,8 @@ line) and is unchanged. Two suspects in the diff, neither confirmed here (the fi
 - f8f8e01 (Linux support) added `ExtractionSettings.scheduled(for:)`, which re-derives the file system width the pass
   gets.
 
-Planning's +0.86 s comes before any of those passes. The first steps of `Writeups/Unwrap-Performance-Plan-2026-12-17.md`
-tell these apart.
+Planning's +0.86 s comes before any of those passes. Disk/RESULTS.md and Native7z/RESULTS.md, 2026-12-18, tell these
+apart.
 
 **howfar: more instructions, not slower.** +5.0% instructions in the first run (48.0 → 50.4 G, 1.49 → 1.80 s at load
 7) and +10.8% in the re-run, whose 20 runs' means are 1.66 and 1.64 s. Decoding is identical (`unwrap -t`: 17.1 G

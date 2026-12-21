@@ -75,13 +75,27 @@ package extension Unwrap {
             options.diskCompression = storage.diskCompression
             let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options, outputIsProduct: false)
             let command = self
-            try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
+            let shown = storage.showsProgress(quiet: verbosity.quiet)
+            // Several archives all open at once, each a row, as Unwrap's window takes them: NativeArchives' admission
+            // starts each as the machine and its volume take it (few-entry archives at once, Xcode-sized ones on one
+            // volume in turn), and each finishes as it does. One archive skips the admission.
+            let admission: ExpansionAdmission? = archives.count > 1 ? .shared : nil
+            try await run.run(archives, together: true) { archive async throws(ArchiveError) -> Bool in
                 if command.verbosity.verbose { ArchiveRun.printInfo(archive) }
                 let progress = ExtractionProgress()
-                let result = try await ProgressLine.around(progress, shown: command.storage.progress) { () async throws(ArchiveError) in
-                    try await ArchiveExpansion.expand(archive, progress: progress, options: run.options, copiesQuarantine: command.storage.quarantine)
+                let name = archive.path.lastComponent?.string ?? archive.path.string
+                let started = ContinuousClock.now
+                let result = try await ArchiveRow.around(progress, name: name, verb: .expand, shown: shown) { () async throws(ArchiveError) in
+                    try await ArchiveExpansion.expand(
+                        archive, progress: progress, options: run.options, copiesQuarantine: command.storage.quarantine, admission: admission
+                    )
                 }
-                run.note("unwrap: \(archive.path.lastComponent?.string ?? archive.path.string): expanded to \(result.path)")
+                // With rows, the note says what the row did: items, the rate over its own time, the saving, the time (and any
+                // wait for others before it, apart).
+                let total = (ContinuousClock.now - started) / .seconds(1)
+                let waited = result.waited / .seconds(1)
+                let details = shown ? ArchiveRow.summary(progress.read(), seconds: total - waited, waited: waited) : ""
+                run.note("unwrap: \(name): expanded to \(result.path)\(details)")
                 // The expansion keeps the first of entries with one name, whatever the options say.
                 run.report(result.summary, duplicates: .keepFirst)
                 return true
@@ -97,7 +111,11 @@ package extension Unwrap {
             usage: "unwrap extract -d <directory> [<options>] <archives> ... [-- <selectors> ...]",
             discussion: """
             Into the directory as the archive lays it out, as aa extract -d and unzip -d do; items already there fail \
-            unless --existing says otherwise. Selectors after `--` name the entries to extract.
+            unless --existing says otherwise. Selectors after `--` name the entries to extract: each a path's first \
+            entry (--duplicates governs whole extractions). With exact paths of files only, .aar, .aea, and .xip are \
+            read only as far as the last of them: an archive damaged further on still extracts them (as cat reads \
+            them), and duplicates are counted only as far as read; an .aar entry stored later as `FILE/..namedfork/rsrc` \
+            for a selected FILE (an odd or hostile name) is extracted only when the whole archive is read.
             """
         )
 
@@ -125,7 +143,11 @@ package extension Unwrap {
         @Flag(help: "Archive Utility's choices: the root entry's mode and times on the folder, a .xip's directory times, ZIP link times, decomposed ZIP names.")
         var archiveUtility = false
 
+        @Flag(help: ".xip with selectors: also check the content's SHA-1 (reads all of it; without selectors it's always checked).")
+        var authenticate = false
+
         @Selectors package var selectors: [String]
+        @OptionGroup var matching: Matching
 
         @OptionGroup var verbosity: Verbosity
         @OptionGroup var storage: Storage
@@ -138,6 +160,7 @@ package extension Unwrap {
 
         package func validate() throws {
             if archives.isEmpty { throw ValidationError("No archive given.") }
+            if authenticate, !verification.verify { throw ValidationError("--authenticate checks what --no-verify skips.") }
         }
 
         package func run() async throws {
@@ -153,12 +176,19 @@ package extension Unwrap {
             options.restoresOwnership = owners
             options.keepsSpecialBits = specialBits
             options.archiveUtility = archiveUtility
+            options.authenticatesContent = authenticate
             let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options, outputIsProduct: false)
             let command = self
             let destination = FilePath(directory)
             // Selectors: those entries, as `list` shows their names (a folder with what's beneath it).
-            let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees)
-            try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
+            let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees, caseInsensitive: matching.ignoreCase)
+            let shown = storage.showsProgress(quiet: verbosity.quiet)
+            // Several archives all at once, as `expand` runs them (NativeArchives' admission, on the directory's volume),
+            // except that one which may make a path an earlier one makes waits for it to end (`ExtractionTurns`): every
+            // result is the one extracting them in turn gives. One archive skips both.
+            let several = archives.count > 1
+            let admission: ExpansionAdmission? = several ? .shared : nil
+            try await run.run(archives, together: true, inTurnsWhereTheyMeet: several) { archive, turn async throws(ArchiveError) -> Bool in
                 if command.verbosity.verbose { ArchiveRun.printInfo(archive) }
                 // Every format sets the progress's totals itself (ZIP and 7z add their directories' to it).
                 let progress = ExtractionProgress()
@@ -168,16 +198,31 @@ package extension Unwrap {
                 // The archive's quarantine on everything, as `aa extract` copies it; a `.xip`'s contents get none, as
                 // `xip --expand` leaves them.
                 let quarantine = !command.storage.quarantine || archive.format == .xip ? nil : Quarantine(copyingFrom: archive.path)
-                let summary = try await ProgressLine.around(progress, shown: command.storage.progress) { () async throws(ArchiveError) in
-                    try await archive.extract(to: destination, quarantine: quarantine, options: options)
+                let name = archive.path.lastComponent?.string ?? archive.path.string
+                let started = ContinuousClock.now
+                var waited = Duration.zero
+                let summary = try await ArchiveRow.around(progress, name: name, verb: .extract, shown: shown) { () async throws(ArchiveError) in
+                    if let turn {
+                        progress.setStage(.waiting)
+                        try await turn.wait(for: archive, options: options)
+                        waited = ContinuousClock.now - started
+                    }
+                    return try await archive.extract(to: destination, quarantine: quarantine, options: options, admission: admission)
                 }
+                // Which archive an entry is from, when several run at once.
+                let from = several ? "\(name): " : ""
                 for failure in summary.failures {
-                    Console.error("unwrap: \(failure.path): \(failure.error.message)")
+                    Console.error("unwrap: \(from)\(failure.path): \(failure.error.message)")
+                }
+                if shown, summary.failures.isEmpty {
+                    // Its own time, the waits (for an earlier archive it meets, and for room) apart.
+                    let total = (ContinuousClock.now - started) / .seconds(1)
+                    let wait = (waited + summary.waited) / .seconds(1)
+                    run.note("unwrap: \(name): extracted to \(destination)\(ArchiveRow.summary(progress.read(), seconds: total - wait, waited: wait))")
                 }
                 run.report(summary, duplicates: options.disk.duplicates)
-                let name = archive.path.lastComponent?.string ?? archive.path.string
                 for selector in summary.unmatched {
-                    Console.error("unwrap: \(name): no entry “\(selector)”")
+                    Console.error("unwrap: \(name): \(selector)")
                 }
                 return summary.failures.isEmpty && summary.unmatched.isEmpty
             }
@@ -207,6 +252,7 @@ package extension Unwrap {
         var json = false
 
         @Selectors package var selectors: [String]
+        @OptionGroup var matching: Matching
 
         @OptionGroup var verbosity: Verbosity
         @OptionGroup var verification: Verification
@@ -264,6 +310,7 @@ package extension Unwrap {
         var keepGoing = false
 
         @Selectors package var selectors: [String]
+        @OptionGroup var matching: Matching
 
         @OptionGroup var verbosity: Verbosity
         @OptionGroup var verification: Verification
@@ -310,6 +357,7 @@ package extension Unwrap {
         var authenticate = false
 
         @Selectors package var selectors: [String]
+        @OptionGroup var matching: Matching
 
         @OptionGroup var verbosity: Verbosity
         @OptionGroup var verification: Verification
@@ -331,7 +379,7 @@ package extension Unwrap {
             // the status.
             let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options, outputIsProduct: false)
             let command = self
-            let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees)
+            let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees, caseInsensitive: matching.ignoreCase)
             try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
                 if command.verbosity.verbose { ArchiveRun.printInfo(archive) }
                 if command.authenticate { return try await Self.authenticate(archive, run: run) }

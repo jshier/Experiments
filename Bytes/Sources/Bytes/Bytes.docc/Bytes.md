@@ -82,7 +82,8 @@ Beyond the types below, `Bytes` extends the standard library (DocC can't link th
 cursor, `read(_:_:at:)` (a byte group, or a record in a byte order) and `read(_:at:)` (a record), and `bytes(from:)`
 (empty past the end) on `RawSpan`; `hasPrefix`, `hasSuffix`,
 `bytesEqual`, `containsByte(where:)`, `isASCII`, `countBytes(where:)` and `countBytes(_:_:)` (two counts in one pass), `firstByteOffset(where:)`, `firstByteOffset(where:from:)`,
-`firstByteOffset(of:from:)` (a byte group or a span of any length), `commonPrefixLength(at:and:from:maxLength:)`,
+`firstByteOffset(of:from:)` (a byte group or a span of any length), `lastByteOffset(of:in:)` (a backward scan for a byte),
+`commonPrefixLength(at:and:from:maxLength:)`,
 and its unchecked form `unsafeCommonPrefixLength` on `RawSpan`; `byteBlock(at:)` and `byteBlock(at:padding:)` on `RawSpan`
 (see ``ByteBlock``); `chunks(of:)` on `RawSpan`, its whole fixed-size chunks as a typed view (`InlineArray<n, UInt8>`
 elements, which ``ByteBlock/init(_:)`` takes for 64); `UTF8Span(validating:)` and
@@ -230,6 +231,8 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``ByteMatches``
 - ``ByteBlock``
 - ``ByteLanes/matching(in:)``
+- ``ByteLanes/asciiLowercased``
+- ``ByteMatches/lastIndex``
 - ``ByteLanes/asciiDigits``
 - ``ByteLanes/lookup(in:)-(SIMD16<UInt8>)``
 - ``ByteLanes/lookup(in:)-(((SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>)))``
@@ -253,6 +256,8 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``HuffmanTable/CanonicalCode``
 - ``CRC32``
 - ``CRC32/byteTable``
+- ``CRC32/updateRegister(_:word:)``
+- ``CRC32/updateRegister(_:bytes:)``
 - ``CarrylessFold``
 - ``CRC16ARC``
 - ``Adler32``

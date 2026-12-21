@@ -552,6 +552,26 @@ import Testing
         #expect(report.failures.count == 1)
     }
 
+    /// Attachments by a hard link's path (a tar's `._l` for `l -> f`, before or after the link, through a link to the
+    /// link) go to the inode the names share: no failure for the file's extra names.
+    @Test(.needs(.extendedAttributes), arguments: [false, true])
+    func attachmentsByAHardLinksPathReachItsFile(_ before: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let files = [Array("shared".utf8)]
+        let attachment = Step.attachments("l2", attribute: Array("linked".utf8))
+        let links: [Step] = [.hardLinkPath("l", target: "f"), .hardLinkPath("l2", target: "l")]
+        let steps: [Step] = before ? [attachment, .file("f", 0)] + links : [.file("f", 0)] + links + [attachment]
+        let out = try Destination(directory.filePath("out"))
+        defer { out.close() }
+        let report = try await extract(steps, source: GatedSource(files), into: out, settings: duplicateSettings(.fail))
+        #expect(report.failures.isEmpty, "\(report.failures)")
+        let tree = try readTree(directory.path("out"), including: [.contents, .attributes])
+        for name in ["f", "l", "l2"] {
+            #expect(tree[name]?.contents == files[0] && tree[name]?.attributes?["com.example.t"] == Array("linked".utf8), "\(name): \(tree)")
+        }
+    }
+
     /// A hidden item locked by its deferred flags: removing the probe directory doesn't clear the flags its links share.
     @Test(.needs(.fileFlags), arguments: [DuplicatePolicy.keepFirst, .keepLast])
     func hiddenItemsKeepTheirLinksFlags(_ policy: DuplicatePolicy) async throws {

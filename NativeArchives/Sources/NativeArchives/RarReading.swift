@@ -6,6 +6,7 @@ struct RarReading: ArchiveReading {
     let archive: RarArchive
 
     var format: ArchiveFormat { .rar }
+    var knownEntryCount: Int? { archive.entries.count }
 
     func close() {
         archive.close()
@@ -97,7 +98,7 @@ extension RarReading {
     @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
         let entries = archive.entries
         var catalog = ArchiveCatalog(reservingCapacity: entries.count)
-        catalog.archiveID = options.archiveID
+        catalog.adopt(options)
         for entry in entries {
             let kind: ArchiveItem.Kind = switch entry.kind {
             case .file, .fileCopy: .file

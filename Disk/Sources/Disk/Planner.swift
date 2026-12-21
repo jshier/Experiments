@@ -93,8 +93,12 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     private var requeueing: [ParkedJob] = []
     /// Two paths for a job: its own and the earlier item's it sets aside.
     private var twoPaths: RawStorage?
-    /// The archive's top-level names.
+    /// The archive's top-level names (after stripping).
     var topLevel = TopLevelNames()
+    /// Leading components every entry path and path-named target loses (``ExtractionSettings/strippedComponents``).
+    let strippedComponents: Int
+    /// Whether the last ``setPath(_:)`` stripped its path to nothing: the entry is skipped (``strippedEntry(bytes:attachments:)``).
+    private var strippedAway = false
     /// Whether the directory pass ran to its end (else directories that were there get their modes back without it).
     var directoriesDone = false
 
@@ -220,6 +224,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         directories = DirectoryTable()
         progress = context.options.progress?.slot(0)
         policy = context.options.duplicates
+        strippedComponents = max(0, context.options.strippedComponents)
         arena.reserveCapacity(1 << 16)
         var info = stat()
         if context.destination.options.quarantine != nil, context.destination.identifiesFiles, Sys.fstat(root, &info) == 0 {
@@ -272,6 +277,13 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         return attachments ? ignoredAttachments() : .none
     }
 
+    /// The current entry was stripped to nothing (``ExtractionSettings/strippedComponents``): skipped, not counted in
+    /// the report, done in the progress; its attachments go nowhere.
+    private mutating func strippedEntry(bytes: Int = 0, attachments: Bool = false) -> EntryToken {
+        progress?.add(entries: 1, bytes: bytes)
+        return attachments ? ignoredAttachments() : .none
+    }
+
     /// The current entry fails without stopping the extraction (done, in the progress). Its attachments by path that
     /// follow go with it, as a dropped entry's do.
     private mutating func refused(_ error: DiskError, count: Int, tag: Int, bytes: Int, attachments: Bool, countsProgress: Bool = true) -> EntryToken {
@@ -313,11 +325,23 @@ public struct Planner<Source: ContentSource>: ~Copyable {
 
     // MARK: Paths
 
-    /// Copies `entry` into the path buffer, NUL-terminated.
+    /// Copies `entry` into the path buffer, NUL-terminated, less its first ``strippedComponents`` components; with
+    /// nothing left (the root entry too, when stripping), ``strippedAway`` is set and the buffer holds the empty path.
     @inline(__always)
     private mutating func setPath(_ entry: borrowing EntryPath) -> Int {
-        let count = entry.bytes.byteCount
-        entry.bytes.withUnsafeBytes { bytes in
+        var entryBytes = entry.bytes
+        if strippedComponents > 0 {
+            guard let start = EntryPath.strippedStart(of: entryBytes, components: strippedComponents) else {
+                strippedAway = true
+                // Unsafe: stores the empty path's NUL. Safe: offset 0, within the buffer.
+                unsafe path.base.storeBytes(of: 0, toByteOffset: 0, as: UInt8.self)
+                return 0
+            }
+            entryBytes = entryBytes.extracting(droppingFirst: start)
+        }
+        strippedAway = false
+        let count = entryBytes.byteCount
+        entryBytes.withUnsafeBytes { bytes in
             // Unsafe: copies the entry's bytes into the path buffer. Safe: `count` is under `PATH_MAX` (an
             // `EntryPath`) and the buffer holds `PATH_MAX + 1`; the span's buffer is valid inside `withUnsafeBytes`
             // and, with `count > 0`, not `nil`.
@@ -788,6 +812,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     public mutating func directory(_ entry: EntryPath, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> EntryToken {
         try checkStopped()
         let count = setPath(entry)
+        if strippedAway { return strippedEntry(attachments: attachments) }
         noteTopLevel(count)
         let final = destination.finalMode(metadata.mode, default: 0o755)
         var descriptor: Int32 = -1
@@ -895,7 +920,9 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             throw error
         }
         var count = setPath(entry)
-        noteTopLevel(count)
+        // Stripped to nothing: skipped, unless other names link to it (then written under a hidden name, as below).
+        let stripped = strippedAway
+        if !stripped { noteTopLevel(count) }
         // The fork counts with the data, for the progress of a file dropped, refused, or failed here.
         let bytes = max(0, size ?? 0).addingSaturating(max(0, resourceForkSize))
         guard resourceForkSize >= 0, resourceForkSize <= Int(UInt32.max) else {
@@ -905,13 +932,19 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                 attachments: attachments
             )
         }
+        if stripped, !hardLinked {
+            context.source.release(contents)
+            return strippedEntry(bytes: bytes, attachments: attachments)
+        }
         var resolved: (directory: Int32, leaf: Int) = (root, 0)
         // A dropped or refused file other names link to (its own path, or its parent's, collides) is written under a
         // hidden name, its links made from there.
-        var hidden = false
+        var hidden = stripped
         do throws(DiskError) {
-            guard count > 0 else { throw .unsafePath("") }
-            resolved = try parent(count)
+            if !hidden {
+                guard count > 0 else { throw .unsafePath("") }
+                resolved = try parent(count)
+            }
         } catch {
             guard hardLinked, hiddenAfterCollision(count, tag: tag, bytes: bytes) else {
                 context.source.release(contents)
@@ -1134,6 +1167,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     public mutating func fileCopy(_ entry: EntryPath, of file: EntryToken, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
         try checkStopped()
         let count = setPath(entry)
+        if strippedAway {
+            _ = strippedEntry()
+            return
+        }
         noteTopLevel(count)
         var token = EntryToken.none
         let checked: (replacing: Int, hash: UInt64, aside: Int)?
@@ -1194,6 +1231,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     public mutating func reserveSymbolicLink(_ entry: EntryPath, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> LinkReservation {
         try checkStopped()
         let count = setPath(entry)
+        if strippedAway { return LinkReservation(record: -1, entry: strippedEntry(attachments: attachments)) }
         noteTopLevel(count)
         var token = EntryToken.none
         let checked: (replacing: Int, hash: UInt64, aside: Int)?
@@ -1258,6 +1296,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     public mutating func hardLink(_ entry: EntryPath, to file: EntryToken, tag: Int = 0) throws(DiskError) {
         try checkStopped()
         let count = setPath(entry)
+        if strippedAway {
+            _ = strippedEntry()
+            return
+        }
         noteTopLevel(count)
         var token = EntryToken.none
         let checked: (replacing: Int, hash: UInt64, aside: Int)?
@@ -1324,6 +1366,32 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         deferred.append(record)
     }
 
+    /// Once the plan is complete: attachments by path recorded before anything was planned at their path (a tar's
+    /// `._NAME` before a later, not adjoining `NAME`) take the file planned there since, as if it had come first (its
+    /// identity checked, and the names linked to it allowed: without them, a hard-linked file looked replaced, and its
+    /// attachments were refused). Attachments by the path of a hard link (a tar's `._l` for a link `l` to `f`) take the
+    /// link's file, the inode they share (they were refused the same way: the file had more names than the record
+    /// allowed). Records whose path still names nothing are applied by path, as before.
+    mutating func resolveAttachmentTargets() throws(DiskError) {
+        for index in deferred.indices where deferred[index].attachmentsOnly && deferred[index].file < 0 && !deferred[index].struck {
+            var count = setPath(stored: deferred[index].path)
+            var found = try findClaim(count, hash: fold(count))
+            // A hard link's file: its target's claim, through links to links (bounded, as a file system bounds links).
+            var steps = 0
+            while found >= 0, claims[found].kind == .hardLink, steps < 32 {
+                let link = hardLinks[Int(claims[found].index)]
+                guard !link.struck, !link.isFileCopy, !link.toLink else { break }
+                count = setPath(stored: link.target)
+                found = try findClaim(count, hash: fold(count))
+                steps += 1
+            }
+            guard found >= 0, claims[found].kind == .file || claims[found].kind == .largeFile else { continue }
+            deferred[index].file = claims[found].start
+            deferred[index].forked = claims[found].flags & Claim.forked != 0
+            if claims[found].deferred >= 0 { deferred[index].identity = deferred[Int(claims[found].deferred)].identity }
+        }
+    }
+
     /// Records another name for the entry at `target`, an earlier entry's path (a tar archive's hard links name their
     /// target by path, not by a planned file), made after the writers as ``hardLink(_:to:tag:)``'s are: `linkat` within
     /// the destination, following no link in either path. The target is the entry the volume says is at that path now
@@ -1357,6 +1425,12 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     private mutating func byPath(_ entry: EntryPath, target: EntryPath, copy: EntryMetadata?, tag: Int) throws(DiskError) {
         try checkStopped()
         let isCopy = copy != nil
+        // Stripped to nothing: skipped (a target stripped to nothing fails the link below, as one not extracted).
+        _ = setPath(entry)
+        if strippedAway {
+            _ = strippedEntry()
+            return
+        }
         let targetCount = setPath(target)
         guard targetCount > 0 else {
             // The failure names the link.
@@ -1527,6 +1601,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     public mutating func specialFile(_ entry: EntryPath, _ kind: SpecialFileKind, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
         try checkStopped()
         let count = setPath(entry)
+        if strippedAway {
+            _ = strippedEntry()
+            return
+        }
         noteTopLevel(count)
         var token = EntryToken.none
         let checked: (replacing: Int, hash: UInt64, aside: Int)?
@@ -1608,14 +1686,21 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         try checkStopped()
         precondition(largeFile < 0, "a large file is already open")
         var count = setPath(entry)
-        noteTopLevel(count)
+        // As for `file`: stripped to nothing, skipped unless other names link to it.
+        let stripped = strippedAway
+        if !stripped { noteTopLevel(count) }
         let bytes = size == LargeFileToken.unknownSize ? 0 : size
+        if stripped, !hardLinked {
+            return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: strippedEntry(bytes: bytes, attachments: attachments))
+        }
         var resolved: (directory: Int32, leaf: Int) = (root, 0)
         // As for `file`: written under a hidden name if its parent collides and other names link to it.
-        var hidden = false
+        var hidden = stripped
         do throws(DiskError) {
-            guard count > 0 else { throw .unsafePath("") }
-            resolved = try parent(count)
+            if !hidden {
+                guard count > 0 else { throw .unsafePath("") }
+                resolved = try parent(count)
+            }
         } catch {
             guard hardLinked, hiddenAfterCollision(count, tag: tag, bytes: bytes) else {
                 let token = try entryFailed(error, tag: tag, count: count, bytes: bytes, attachments: attachments)

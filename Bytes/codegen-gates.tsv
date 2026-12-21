@@ -3,6 +3,7 @@
 # checks every loop. Gates require ops, not counts: blocks in flight are checked by eye (Tools/loops prints the mix).
 Bytes	CRC32\._fold\(	vector128,pmull,pmull2,eor3	bl	CRC-32: 128-bit folding by PMULL, three-way eor
 Bytes	CRC32\._hardwareUpdate\(	crc32x	bl	CRC-32 after folding: the CRC32 instruction, 8 bytes at a time
+Bytes	CRC32\._hardwareUpdate\(	vector128,pmull,pmull2,eor3	bl	CRC-32 of 64–255 bytes: four accumulators folded 64 bytes a step by PMULL (_foldShort, inlined)
 Bytes	specialized static Adler32\.checksum\(_:continuing:\)	vector128,udot	bl	Adler-32: byte sums and weighted sums by udot
 BytesBase64	Base64\.encodeBlocks\(	vector128,tbl	bl	Base64 encoding: the alphabet by tbl lookups
 BytesBase64	Base64\.decodeBlocks\(	vector128,tbl,tbx	bl	Base64 decoding: the alphabet back by tbl/tbx lookups

@@ -15,7 +15,7 @@ let testSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
 ]
 
-// One archive layer over the format packages (Writeups/Archives-Plan-2026-11-27.md): what unwrap, nunzip, and the
+// One archive layer over the format packages (ARCHITECTURE.md): what unwrap, nunzip, and the
 // Unwrap app share.
 let package = Package(
     name: "NativeArchives",

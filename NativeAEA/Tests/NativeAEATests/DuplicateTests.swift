@@ -161,9 +161,10 @@ enum Duplicates {
     }
 }
 
-/// The measured collision cases (Writeups/Leftovers-Plan-2026-11-27.md): (a) one path twice, (b) a case pair, (c) NFC
-/// then NFD, (d) a directory listed twice (two spellings, two modes), (e) a file and a directory at one name, both
-/// orders. What each policy leaves, on a volume that folds case (or not), and what it counts.
+/// The measured collision cases (LESSONS.md, "Names an archive repeats, full and read-only volumes"): (a) one path
+/// twice, (b) a case pair, (c) NFC then NFD, (d) a directory listed twice (two spellings, two modes), (e) a file and a
+/// directory at one name, both orders. What each policy leaves, on a volume that folds case (or not), and what it
+/// counts.
 enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
     case sameName, casePair, normalization, directoryTwice, fileThenDirectory, directoryThenFile
 

@@ -5,7 +5,7 @@ import BytesReferenceCodecs
 import BytesTestSupport
 import Foundation
 
-// The single-file formats added for `.Z`, `.lz4`, and `.lzfse` (Writeups/Archives-Plan-2026-11-27.md, step 6), decoded
+// The single-file formats added for `.Z`, `.lz4`, and `.lzfse` (the archive layer's step 6), decoded
 // as NativeAEA's `CompressedFile` decodes them: through `ChunkedDecompressor`, a chunk at a time, input staged in
 // pieces (as `StreamBlockSource` reads a file) or borrowed whole; and whole, into an exactly sized buffer, for
 // comparison. Chunks are counted, not copied (the consumer's copy is the walker's cost, not the decoder's).

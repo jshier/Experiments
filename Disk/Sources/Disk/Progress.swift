@@ -92,6 +92,8 @@ public final class ExtractionProgress: @unchecked Sendable {
     public enum Stage: UInt8, Sendable, Hashable {
         /// Opening the archive, making the destination.
         case preparing
+        /// Waiting to start: other expansions take what the machine or the destination's volume has.
+        case waiting
         /// Planning and writing entries (`Extraction.run`).
         case extracting
         /// The passes after the writers: links, metadata, directories.

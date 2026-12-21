@@ -357,7 +357,7 @@ struct LZBitmapDecoderTests {
         #expect(try LZBitmapDecoder.decompressedSize(of: (compressed + [1, 2, 3]).span.bytes) == data.count)
     }
 
-    @Test("Every truncation throws", arguments: [0, 1, 4])
+    @Test("Every truncation throws", arguments: [0, 1, 2, 3, 4])
     func truncation(kind: Int) {
         var decoder = LZBitmapDecoder()
         for size in [0, 5, 100, 3000] {
@@ -645,6 +645,154 @@ struct LZBitmapDecoderTests {
         }
         #expect(throws: BytesError.insufficientData) { _ = try LZBitmapDecoder.decompressedSize(of: magic.span.bytes) }
     }
+
+    // MARK: Runs of copies
+
+    /// A chunk with a run: the padding, `offset` literal groups (the run starting at every offset in a block of 16
+    /// groups, the padding's 20 before them), a copy setting `period`, `length - 1` more copies at it (their
+    /// bitmaps alternately from the table and the bitmap area), then a literal group if `trailing`. Its bytes.
+    static func runChunk(offset: Int, period: Int, length: Int, trailing: Bool) -> (CraftedChunk, [UInt8]) {
+        var chunk = CraftedChunk()
+        var expected = padding
+        var next: UInt8 = 0x30
+        func literalGroup() {
+            let bytes = (0..<8).map { _ in
+                next &+= 1
+                return next
+            }
+            chunk.literalGroup(bytes)
+            expected += bytes
+        }
+        func copy() {
+            // (A period reaching before the start: no bytes, the stream being invalid.)
+            for _ in 0..<8 where period <= expected.count {
+                expected.append(expected[expected.count - period])
+            }
+        }
+        for _ in 0..<offset {
+            literalGroup()
+        }
+        chunk.group(0x00, periodBytes: period > 255 ? 2 : 1, period: period)
+        copy()
+        for index in 1..<max(length, 1) {
+            if index % 3 == 1 {
+                chunk.group(0x00)
+            } else {
+                chunk.nibbles.append(3)
+                chunk.groups += 1
+            }
+            copy()
+        }
+        if trailing { literalGroup() }
+        return (chunk, expected)
+    }
+
+    @Test("Runs of copies at one period: every block offset, periods 8–17, ending mid-chunk and at its end")
+    func runs() {
+        var decoder = LZBitmapDecoder()
+        for period in 8...17 {
+            for offset in 0..<16 {
+                for length in [1, 2, 3, 15, 16, 17, 18, 31, 33, 40] {
+                    for trailing in [false, true] {
+                        let (chunk, expected) = Self.runChunk(offset: offset, period: period, length: length, trailing: trailing)
+                        let label = "period \(period), offset \(offset), length \(length), trailing \(trailing)"
+                        let stream = chunk.stream
+                        #expect(referenceLZBitmapDecode(stream) == expected, "\(label): the reference")
+                        // Exactly the room needed (the run ending at the output's end when not trailing), and more.
+                        for capacity in [expected.count, expected.count + 64] {
+                            let ours = try? lzbitmapDecode(stream, capacity: capacity, decoder: &decoder).get().output
+                            #expect(ours == expected, "\(label), room \(capacity)")
+                        }
+                        #expect(throws: BytesError.insufficientCapacity, "\(label)") {
+                            _ = try lzbitmapDecode(stream, capacity: expected.count - 1, decoder: &decoder).get()
+                        }
+                    }
+                }
+            }
+        }
+        // Compression agrees, on a sample of them.
+        for period in [8, 9, 15, 16, 17] {
+            for offset in [0, 1, 7, 14, 15] {
+                for length in [2, 17, 33] {
+                    let (chunk, expected) = Self.runChunk(offset: offset, period: period, length: length, trailing: offset % 2 == 0)
+                    check(chunk, expected)
+                }
+            }
+        }
+    }
+
+    @Test("Runs: ending in a partial group, next to another period's run, and reaching before the output's start")
+    func runEdges() {
+        for offset in 0..<16 {
+            for length in [2, 16, 17, 33] {
+                // The chunk's last group partial, in the run: its bytes past the end aren't written.
+                var (chunk, expected) = Self.runChunk(offset: offset, period: 13, length: length, trailing: false)
+                chunk.size = chunk.groups * 8 - 3
+                check(chunk, Array(expected.dropLast(3)))
+                // Two runs at different periods, back to back: the second doesn't continue the first.
+                (chunk, expected) = Self.runChunk(offset: offset, period: 16, length: length, trailing: false)
+                chunk.group(0x00, periodBytes: 1, period: 9)
+                for _ in 0..<length {
+                    chunk.nibbles.append(3)
+                    chunk.groups += 1
+                }
+                for _ in 0..<((length + 1) * 8) {
+                    expected.append(expected[expected.count - 9])
+                }
+                check(chunk, expected)
+                // A run ending mid-block, then in that block a group the checks must still see: a period under 8
+                // (a byte at a time), or one reaching before the start (rejected). Against the reference: Compression's
+                // fast loop is lax about both.
+                for (period, valid) in [(3, true), (5000, false)] {
+                    (chunk, expected) = Self.runChunk(offset: offset, period: 16, length: length, trailing: false)
+                    chunk.group(0x0F, periodBytes: 2, period: period, literals: Array("WXYZ".utf8))
+                    for _ in 0..<6 {
+                        chunk.literalGroup(Array("abcdefgh".utf8))
+                    }
+                    let stream = chunk.stream
+                    let reference = referenceLZBitmapDecode(stream)
+                    #expect((reference != nil) == valid, "offset \(offset), length \(length), period \(period)")
+                    let ours = try? lzbitmapDecode(stream, capacity: 1 << 16).get().output
+                    #expect(ours == reference, "offset \(offset), length \(length), period \(period)")
+                }
+                // A run whose period reaches before the stream's first byte: rejected, however long the run, as
+                // the reference does. (Compression's fast loop copies such a group from the output's start instead,
+                // and decodes some of these: RESULTS-lzbitmap.md, "Where Compression is lax".)
+                (chunk, _) = Self.runChunk(offset: offset, period: 5000, length: length, trailing: true)
+                #expect(referenceLZBitmapDecode(chunk.stream) == nil)
+                #expect((try? lzbitmapDecode(chunk.stream, capacity: 1 << 16).get()) == nil, "offset \(offset), length \(length)")
+            }
+        }
+    }
+
+    @Test("Periodic content, periods 8–17 at 64 KB and more, agreeing with Compression", arguments: 8...17)
+    func periodicRuns(period: Int) {
+        var decoder = LZBitmapDecoder()
+        for size in [65_536, 100_003] {
+            let data = LZSamples.periodic(size, period: period, seed: UInt64(period))
+            let compressed = lzbitmapCompress(data)
+            #expect(appleLZBitmapDecode(compressed, capacity: size) == data)
+            let ours = try? lzbitmapDecode(compressed, capacity: size, decoder: &decoder).get().output
+            #expect(ours == data, "period \(period), size \(size)")
+        }
+    }
+
+    @Test("Room: exactly enough decodes, any less throws", arguments: [2, 3])
+    func capacities(kind: Int) {
+        var decoder = LZBitmapDecoder()
+        for size in [200, 4097, 40_000] {
+            let data = Self.content(kind, size: size)
+            let compressed = lzbitmapCompress(data)
+            for capacity in max(0, size - 40)...(size + 40) {
+                let result = lzbitmapDecode(compressed, capacity: capacity, decoder: &decoder)
+                if capacity >= size {
+                    #expect((try? result.get().output) == data, "kind \(kind), size \(size), room \(capacity)")
+                } else {
+                    #expect(throws: BytesError.insufficientCapacity) { _ = try result.get() }
+                }
+            }
+        }
+    }
 }
 
 /// 3,600 corruption trials and 7 MB through one decoder.
@@ -657,5 +805,26 @@ struct LZBitmapDecoderTests {
         LZBitmapDecoderTests.checkLarge(
             largeSample() + LZBitmapDecoderTests.content(4, size: 3 << 20) + LZBitmapDecoderTests.content(3, size: (1 << 20) + 13)
         )
+    }
+}
+
+/// The corpus, each file's first 16 MiB whole and its first 4 MiB as 64 KiB streams (an APFS-compressed file's
+/// chunks), Compression's streams decoded by Bytes and Compression alike; skipped without the corpus.
+@Suite(.bulk, .appleReference("Compression")) struct LZBitmapDecoderCorpusTests {
+    @Test(.enabled(if: !LZEncoderSamples.corpus.isEmpty, "needs the corpus (Tools/corpus fetch)"))
+    func corpus() {
+        var decoder = LZBitmapDecoder()
+        for (name, bytes) in LZEncoderSamples.corpus {
+            var pieces = [(name, bytes)]
+            for start in stride(from: 0, to: min(bytes.count, 4 << 20), by: 65_536) {
+                pieces.append(("\(name) at \(start)", Array(bytes[start..<min(start + 65_536, bytes.count)])))
+            }
+            for (label, piece) in pieces {
+                let compressed = lzbitmapCompress(piece)
+                let ours = try? lzbitmapDecode(compressed, capacity: piece.count, expectedSize: piece.count, decoder: &decoder).get().output
+                #expect(ours == piece, "\(label)")
+                #expect(appleLZBitmapDecode(compressed, capacity: piece.count) == piece, "\(label): Compression")
+            }
+        }
     }
 }

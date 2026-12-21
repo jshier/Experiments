@@ -54,6 +54,12 @@ public struct ParallelDeflateEncoder: ~Copyable {
     /// The one-shot forms' output slots and scheduler (`ChunkScheduler`).
     private var slots: UniqueArray<ChunkSlot>
     private let scheduler: ChunkScheduler
+    /// Tests' hooks into the one-shot forms' scheduler (`ChunkSchedulerHooks`), read once per call.
+    package var schedulerHooks = ChunkSchedulerHooks()
+
+    /// Whether the one-shot forms' scheduler is at rest, for tests between calls: no worker registered as waiting, no
+    /// semaphore keeping a signal.
+    package var schedulerIsQuiescent: Bool { scheduler.isQuiescent() }
 
     // Streaming (``compress(_:into:flush:)``): the window (32 KB of history, then up to one round of input),
     // allocated on first use; where the history ends and the input ends; the lanes of the last round still
@@ -182,7 +188,7 @@ public struct ParallelDeflateEncoder: ~Copyable {
             let (lanes, slots) = unsafe buffers()
             return unsafe scheduler.run(
                 job, chunkCount: job.chunkCount, format: job.format, lanes: lanes, slots: slots, input: source, output: target,
-                checksum: job.initialChecksum
+                checksum: job.initialChecksum, hooks: schedulerHooks
             )
         }
         try Self.end(delivery, job: job, into: &output)
@@ -211,7 +217,7 @@ public struct ParallelDeflateEncoder: ~Copyable {
         let (lanes, slots) = unsafe buffers()
         return unsafe scheduler.batch(
             job, chunkCount: job.chunkCount, format: job.format, lanes: lanes, slots: slots, input: input, output: output,
-            checksum: job.initialChecksum
+            checksum: job.initialChecksum, hooks: schedulerHooks
         )
     }
 

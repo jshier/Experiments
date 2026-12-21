@@ -31,6 +31,12 @@ package struct ParallelBrotliEncoder: ~Copyable {
     private var lanes: UniqueArray<BrotliLane>
     private var slots: UniqueArray<ChunkSlot>
     private let scheduler: ChunkScheduler
+    /// Tests' hooks into the scheduler (`ChunkSchedulerHooks`), read once per call.
+    package var schedulerHooks = ChunkSchedulerHooks()
+
+    /// Whether the scheduler is at rest, for tests between calls: no worker registered as waiting, no semaphore
+    /// keeping a signal.
+    package var schedulerIsQuiescent: Bool { scheduler.isQuiescent() }
 
     /// The largest chunk: two meta-blocks, which a lane's staging buffer holds even uncompressed.
     static var maximumChunkSize: Int { 512 << 10 }
@@ -99,7 +105,8 @@ package struct ParallelBrotliEncoder: ~Copyable {
         let delivery = unsafe input.withLent(output: &output) { source, target in
             let (lanes, slots) = unsafe buffers()
             return unsafe scheduler.run(
-                job, chunkCount: job.chunkCount, format: .raw, lanes: lanes, slots: slots, input: source, output: target, checksum: 0
+                job, chunkCount: job.chunkCount, format: .raw, lanes: lanes, slots: slots, input: source, output: target, checksum: 0,
+                hooks: schedulerHooks
             )
         }
         try Self.end(delivery)
@@ -112,7 +119,8 @@ package struct ParallelBrotliEncoder: ~Copyable {
         // Unsafe and safe as `ParallelDeflateEncoder.batch`.
         let (lanes, slots) = unsafe buffers()
         return unsafe scheduler.batch(
-            job, chunkCount: job.chunkCount, format: .raw, lanes: lanes, slots: slots, input: input, output: output, checksum: 0
+            job, chunkCount: job.chunkCount, format: .raw, lanes: lanes, slots: slots, input: input, output: output, checksum: 0,
+            hooks: schedulerHooks
         )
     }
 

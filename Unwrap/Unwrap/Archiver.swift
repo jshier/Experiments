@@ -20,28 +20,56 @@ import System
     public struct State {
         public var alerts: [FailureAlert] = []
         public var expansions: [Expansion.State] = []
+        /// One per inspector window, in the order they opened.
+        public var inspectors: [Inspector.State] = []
+        /// An inspector whose window should come forward (its archive was opened again).
+        public var inspectorFocusRequest: FocusRequest?
+        /// The window a plain launch shows: expand or inspect an archive.
+        public var isLaunchWindowVisible = false
         public var isProgressWindowVisible = false
 
-        public init(alerts: [FailureAlert] = [], expansions: [Expansion.State] = [], isProgressWindowVisible: Bool = false) {
+        public init(
+            alerts: [FailureAlert] = [], expansions: [Expansion.State] = [], inspectors: [Inspector.State] = [],
+            isLaunchWindowVisible: Bool = false, isProgressWindowVisible: Bool = false
+        ) {
             self.alerts = alerts
             self.expansions = expansions
+            self.inspectors = inspectors
+            self.isLaunchWindowVisible = isLaunchWindowVisible
             self.isProgressWindowVisible = isProgressWindowVisible
         }
 
         /// A row is asking for a password or key: its window needs the keyboard.
         public var isAwaitingCredential: Bool { expansions.contains { $0.credentialRequest != nil } }
 
-        /// Nothing running and nothing to report: the app may quit.
-        public var isIdle: Bool { expansions.isEmpty && alerts.isEmpty }
+        /// Nothing running, nothing to report, and no window someone is using: the app may quit.
+        public var isIdle: Bool { expansions.isEmpty && alerts.isEmpty && inspectors.isEmpty && !isLaunchWindowVisible }
     }
 
     public enum Action {
-        case alertDismissed
+        /// The failure alert's OK button: the next queued alert, if any, shows.
+        case alertOKButtonTapped
+        /// The open panel's choice (none: cancelled), for one action whatever the setting says.
+        case archivesChosen([URL], OpenAction)
+        /// Archives dropped on one half of the launch window: that half's action, whatever the setting says.
+        case archivesDropped([URL], OpenAction)
+        /// Archives opened from the Finder (double-clicked, `open`, the Dock): expanded or inspected as the setting says.
         case archivesOpened([URL])
+        /// The launch window's Choose Archives… buttons: the open panel for that half's action.
+        case chooseArchivesButtonTapped(OpenAction)
+        /// File › Expand Archive… (⌘O) and Inspect Archive… (⇧⌘O): the open panel for that action.
+        case chooseArchivesMenuItemSelected(OpenAction)
         case expansions(Expansion.State.ID, Expansion.Action)
+        case inspectors(Inspector.State.ID, Inspector.Action)
+        case launchWindowClosed
+        /// A plain launch, or reopening with nothing to show.
+        case launchWindowRequested
         /// The app is quitting (the Quit command, logout, `SIGTERM`): stop every expansion, as each row's cancel
         /// button does (``Expansion/State/cancel``), so nothing staged is left behind.
         case quitRequested
+        /// The Expand with Unwrap and Inspect with Unwrap services (Finder's context menu, the Services menu): that
+        /// action, whatever the setting says.
+        case serviceInvoked([URL], OpenAction)
     }
 
     /// How long expansion runs before the window appears.
@@ -50,6 +78,7 @@ import System
     public static let pollInterval = Duration.milliseconds(250)
 
     @FeatureEnvironment(\.archiveExpander) var archiveExpander
+    @FeatureEnvironment(\.archiveInspector) var archiveInspector
     @FeatureEnvironment(\.continuousClock) var clock
     @FeatureEnvironment(\.uuid) var uuid
     @FeatureEnvironment(\.workspace) var workspace
@@ -59,18 +88,34 @@ import System
     public var body: some Feature {
         Update { state, action in
             switch action {
-            case .alertDismissed:
+            case .alertOKButtonTapped:
                 if !state.alerts.isEmpty { state.alerts.removeFirst() }
 
+            case let .archivesChosen(archives, action),
+                 let .archivesDropped(archives, action),
+                 let .serviceInvoked(archives, action):
+                // A cancelled panel leaves the launch window up.
+                guard !archives.isEmpty else { return }
+                state.isLaunchWindowVisible = false
+                open(archives, as: action, in: &state)
+
             case let .archivesOpened(archives):
-                for archive in archives {
-                    // Any volume of a RAR set expands the whole set: another volume of one already expanding (or
-                    // opened with it) is the same archive.
-                    if let set = Self.volumeSet(of: archive), state.expansions.contains(where: { Self.volumeSet(of: $0.archive) == set }) {
-                        continue
-                    }
-                    state.expansions.append(Expansion.State(id: uuid(), archive: archive))
+                open(archives, as: workspace.openAction, in: &state)
+
+            case let .chooseArchivesButtonTapped(action), let .chooseArchivesMenuItemSelected(action):
+                store.addTask {
+                    let archives = await workspace.chooseArchives(for: action)
+                    try store.send(.archivesChosen(archives, action))
                 }
+
+            case .inspectors:
+                break
+
+            case .launchWindowClosed:
+                state.isLaunchWindowVisible = false
+
+            case .launchWindowRequested:
+                state.isLaunchWindowVisible = true
 
             case let .expansions(id, .expansionFinished(outcome)):
                 guard let index = state.expansions.firstIndex(where: { $0.id == id }) else { return }
@@ -100,7 +145,10 @@ import System
                 break
 
             case .quitRequested:
-                // Each expansion's own trigger: nothing is sent on a row's behalf.
+                // Inspectors close (their reads are cancelled as they dismount); each expansion is stopped through its
+                // own trigger: nothing is sent on a row's behalf.
+                state.inspectors = []
+                state.isLaunchWindowVisible = false
                 store.addTask {
                     for expansion in store.expansions {
                         try expansion.cancel()
@@ -110,6 +158,19 @@ import System
         }
         .forEach(\.expansions) {
             Expansion()
+        }
+        .forEach(\.inspectors) {
+            Inspector()
+        }
+        .onEvent(ExtractionRequested.self) { request, state in
+            var expansion = Expansion.State(id: uuid(), archive: request.archive, selection: request.selection)
+            expansion.credentials = request.credentials
+            state.expansions.append(expansion)
+        }
+        .onEvent(InspectorClosed.self) { id, state in
+            state.inspectors.removeAll { $0.id == id }
+            // Its read was cancelled as it dismounted; its tree and layouts go with the window.
+            archiveInspector.close(id)
         }
         // The last expansion ending closes the window in the same change that removes its row.
         .onChange(of: store.expansions.isEmpty) { state in
@@ -122,6 +183,30 @@ import System
         }
         .run(id: store.isProgressWindowVisible) {
             try await pollWhileVisible()
+        }
+    }
+
+    /// Expands or inspects each archive. Any volume of a RAR set stands for the whole set: another volume of one
+    /// already expanding (or opened with it) is the same archive, and so is one already inspected (its window comes
+    /// forward instead, by the app delegate's observation of the inspectors).
+    private func open(_ archives: [URL], as action: OpenAction, in state: inout State) {
+        for archive in archives {
+            let set = Self.volumeSet(of: archive)
+            func isSame(_ other: URL) -> Bool {
+                other == archive || (set != nil && Self.volumeSet(of: other) == set)
+            }
+            switch action {
+            case .expand:
+                guard !state.expansions.contains(where: { $0.selection == nil && isSame($0.archive) }) else { continue }
+                state.expansions.append(Expansion.State(id: uuid(), archive: archive))
+            case .inspect:
+                if let open = state.inspectors.first(where: { isSame($0.archive) }) {
+                    // Already open: its window comes forward (the app delegate observes the request).
+                    state.inspectorFocusRequest = FocusRequest(id: open.id, serial: (state.inspectorFocusRequest?.serial ?? 0) + 1)
+                    continue
+                }
+                state.inspectors.append(Inspector.State(id: uuid(), archive: archive))
+            }
         }
     }
 
@@ -168,6 +253,17 @@ import System
     }
 }
 
+/// A window to bring forward: a new serial each time, so asking twice for the same one is a change.
+public struct FocusRequest: Equatable, Sendable {
+    public let id: UUID
+    public let serial: Int
+
+    public init(id: UUID, serial: Int) {
+        self.id = id
+        self.serial = serial
+    }
+}
+
 /// An expansion that failed, or finished with a warning, reported in an alert naming the archive.
 public struct FailureAlert: Equatable, Identifiable, Sendable {
     public enum Kind: Equatable, Sendable {
@@ -191,16 +287,8 @@ public struct FailureAlert: Equatable, Identifiable, Sendable {
 
     public var title: LocalizedStringResource {
         switch kind {
-        case .failure:
-            LocalizedStringResource(
-                "Unable to expand “\(archive.lastPathComponent)”.",
-                comment: "Title of the alert for an archive that couldn't be expanded. The variable is the archive's file name."
-            )
-        case .warning:
-            LocalizedStringResource(
-                "“\(archive.lastPathComponent)” was expanded with a warning.",
-                comment: "Title of the alert for an archive expanded onto a volume that couldn't hold all of it (a USB drive, a network volume). The variable is the archive's file name."
-            )
+        case .failure: .alertUnableToExpand(archive: archive.lastPathComponent)
+        case .warning: .alertExpandedWithWarning(archive: archive.lastPathComponent)
         }
     }
 }

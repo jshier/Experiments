@@ -24,6 +24,9 @@ public enum ArchiveExpansion {
         /// What was published: the single top-level item, or the folder holding several.
         public var path: FilePath
         public var summary: ArchiveSummary
+        /// How long it waited for others to make room (``ExpansionAdmission``) before anything was made: zero without an
+        /// admission, or when it started at once.
+        public var waited: Duration = .zero
     }
 
     /// Expands `archive` next to itself.
@@ -33,25 +36,40 @@ public enum ArchiveExpansion {
     ///     keeping the first of entries with one name) and counts into `progress`.
     ///   - copiesQuarantine: Whether everything expanded gets the archive's quarantine, as Archive Utility gives it (a
     ///     `.xip`'s contents never do).
+    ///   - admission: Where other expansions run at once (the app's ``ExpansionAdmission/shared``): this one waits, its
+    ///     progress at `.waiting`, after the archive is opened and before anything is made, until it may start.
     @concurrent
     public static func expand(
         _ archive: FilePath, credentials: ArchiveCredentials = .init(), progress: ExtractionProgress = ExtractionProgress(),
-        options: ArchiveOptions = .init(), copiesQuarantine: Bool = true
+        options: ArchiveOptions = .init(), copiesQuarantine: Bool = true, admission: ExpansionAdmission? = nil
     ) async throws(ArchiveError) -> Result {
         progress.setStage(.preparing)
         let opened = try Archive.open(absolute(archive), credentials: credentials)
-        return try await expand(opened, progress: progress, options: options, copiesQuarantine: copiesQuarantine)
+        return try await expand(opened, progress: progress, options: options, copiesQuarantine: copiesQuarantine, admission: admission)
     }
 
-    /// Expands an archive the caller opened (with keys ``Archive/open(_:credentials:)`` doesn't take: a recipient's
-    /// private key, a signature check left out), next to itself; closes it.
+    /// Expands an archive the caller opened (with keys ``Archive/open(_:credentials:)`` doesn't take: a key from a
+    /// server, a signature check left out), next to itself; closes it.
     @concurrent
     package static func expand(
-        _ opened: Archive, progress: ExtractionProgress = ExtractionProgress(), options: ArchiveOptions = .init(), copiesQuarantine: Bool = true
+        _ opened: Archive, progress: ExtractionProgress = ExtractionProgress(), options: ArchiveOptions = .init(), copiesQuarantine: Bool = true,
+        admission: ExpansionAdmission? = nil
     ) async throws(ArchiveError) -> Result {
         progress.setStage(.preparing)
         defer { opened.close() }
         let archive = absolute(opened.path)
+        guard let admission else {
+            return try await expandAdmitted(opened, at: archive, progress: progress, options: options, copiesQuarantine: copiesQuarantine, waited: .zero)
+        }
+        return try await admission.whileAdmitted(opened, into: archive.removingLastComponent(), options: options, progress: progress) { waited async throws(ArchiveError) in
+            try await expandAdmitted(opened, at: archive, progress: progress, options: options, copiesQuarantine: copiesQuarantine, waited: waited)
+        }
+    }
+
+    /// ``expand(_:progress:options:copiesQuarantine:admission:)`` once it may start.
+    private static func expandAdmitted(
+        _ opened: Archive, at archive: FilePath, progress: ExtractionProgress, options: ArchiveOptions, copiesQuarantine: Bool, waited: Duration
+    ) async throws(ArchiveError) -> Result {
         let folder = archive.removingLastComponent().appending(folderName(for: archive))
         var destinationOptions = DestinationOptions()
         destinationOptions.quarantine = opened.format == .xip || !copiesQuarantine ? nil : Quarantine(copyingFrom: archive)
@@ -91,7 +109,7 @@ public enum ArchiveExpansion {
                 throw .disk(error)
             }
             progress.setStage(.done)
-            return Result(path: published, summary: summary)
+            return Result(path: published, summary: summary, waited: waited)
         } catch {
             progress.setStage(.discarding)
             opened.close()

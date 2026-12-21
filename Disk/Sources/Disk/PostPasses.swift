@@ -44,6 +44,7 @@ extension Planner {
         // Links leaving the destination are refused first: struck before the passes (what such a link replaced is set
         // aside all the same, as for a link whose target failed).
         try refuseLinksLeavingDestination()
+        try resolveAttachmentTargets()
         var phaseStarted = MonotonicClock.now
         func phase(_ name: ExtractionPhase, _ phases: inout [ExtractionPhase: Double]) {
             let now = MonotonicClock.now

@@ -110,6 +110,34 @@ import Testing
         file.close()
     }
 
+    /// A mapping can't fault only on a local, internal volume whose file system keeps a truncated mapping's bytes:
+    /// every other combination (FAT or exFAT, a network volume, an external disk or a disk image) can.
+    @Test func mappingCanFaultByVolume() {
+        for keeps in [false, true] {
+            for local in [false, true] {
+                for removable in [false, true] {
+                    let expected = !(keeps && local && !removable)
+                    #expect(
+                        MappedFile.mappingCanFault(keepsTruncatedMappings: keeps, isLocal: local, isRemovable: removable) == expected,
+                        "keeps \(keeps), local \(local), removable \(removable)"
+                    )
+                }
+            }
+        }
+    }
+
+    /// The temporary directory's volume (the internal disk's APFS data volume) can't fault a mapping.
+    @Test func mappingOnTheTemporaryVolumeCantFault() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        try Data([1, 2, 3]).write(to: directory.path("file"))
+        let file = try InputFile(directory.filePath("file"))
+        defer { file.close() }
+        #if canImport(Darwin)
+        #expect(!file.mappingCanFault)
+        #endif
+    }
+
     /// Several tasks read one file at once (`pread` keeps no position).
     @Test func readsConcurrently() async throws {
         let directory = try TemporaryDirectory()

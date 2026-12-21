@@ -45,16 +45,24 @@ final class ProgressWindowController {
 struct ExpansionsView: View {
     let store: StoreOf<Archiver>
 
+    /// The tallest the list grows before it scrolls: about six rows, as the Finder's copy window grows.
+    static let maximumHeight: CGFloat = 400
+
     var body: some View {
-        VStack(spacing: 0) {
-            ForEach(store.scope(\.expansions)) { row in
-                ExpansionRow(store: row)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(store.scope(\.expansions)) { row in
+                    ExpansionRow(store: row)
+                        .padding(.horizontal, Spacing.inset)
+                        .padding(.vertical, Spacing.rowVertical)
+                }
             }
+            .padding(.vertical, Spacing.related)
         }
-        .padding(.vertical, 6)
+        .scrollBounceBehavior(.basedOnSize)
         .frame(width: 440)
+        // The window takes the rows' height up to the limit, then scrolls.
+        .frame(maxHeight: Self.maximumHeight)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -67,28 +75,20 @@ struct ExpansionRow: View {
     let store: StoreOf<Expansion>
 
     var body: some View {
-        HStack(spacing: 12) {
-            ArchiveIcon(archive: store.archive)
+        HStack(spacing: Spacing.standard) {
+            // A view of its own taking only the URL: the icon lookup runs when the row appears, not on every poll.
+            ArchiveIcon(archive: store.archive, size: .medium)
             if let request = store.credentialRequest {
-                CredentialPrompt(store: store, request: request)
+                @Bindable var store = store
+                CredentialPrompt(
+                    name: store.name, request: request, text: $store.credentialText,
+                    submitTitle: .credentialExpandButton,
+                    cancel: { store.send(.cancelButtonTapped) }, submit: { store.send(.credentialSubmitButtonTapped) }
+                )
             } else {
                 ExpansionProgressView(store: store)
             }
         }
-    }
-}
-
-/// The Finder's icon for the archive. A view of its own, taking only the URL, so the lookup runs when the row
-/// appears, not on every poll.
-struct ArchiveIcon: View {
-    let archive: URL
-
-    var body: some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: archive.path))
-            .resizable()
-            .frame(width: 32, height: 32)
-            // Decoration: the row's text names the archive.
-            .accessibilityHidden(true)
     }
 }
 
@@ -97,9 +97,10 @@ struct ExpansionProgressView: View {
     let store: StoreOf<Expansion>
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: Spacing.standard) {
+            VStack(alignment: .leading, spacing: Spacing.text) {
                 Text(store.title)
+                    .textRole(.body)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 // Always a determinate bar, bound to the polled fraction: empty until there is one, full while the
@@ -107,10 +108,11 @@ struct ExpansionProgressView: View {
                 // screen after it got a value, though the control underneath reported the value.)
                 ProgressView(value: store.progress.fraction ?? 0)
                     .progressViewStyle(.linear)
-                caption
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                // The counts, holding their line before there's anything to count.
+                ReservedLine {
+                    store.caption.map { Text($0) }
+                }
+                .textRole(.numeric)
             }
             // One element for VoiceOver: "Expanding “Photos.zip”, 40%, 1,234 items — 312 MB/s", not three unrelated
             // ones (the bar alone has no label, and no value while it's indeterminate).
@@ -118,101 +120,100 @@ struct ExpansionProgressView: View {
             .accessibilityLabel(Text(store.title))
             .accessibilityValue(accessibilityValue)
             .accessibilityAddTraits(.updatesFrequently)
-            Button("Stop", systemImage: "xmark.circle.fill") {
+            Button(.rowStop, systemImage: "xmark.circle.fill") {
                 store.send(.cancelButtonTapped)
             }
-            .labelStyle(.iconOnly)
-            .font(.title2)
-            .foregroundStyle(.secondary)
-            .buttonStyle(.plain)
-            .help(Text("Stop expanding “\(store.name)”", comment: "Help tag of a row's stop button. The variable is the archive's file name."))
+            .buttonStyle(.icon)
+            .help(Text(.rowStopHelp(archive: store.name)))
             .disabled(store.isCancelling)
         }
     }
 
-    /// The counts, or a blank line of the same height before there's anything to count.
-    private var caption: Text {
-        store.caption.map { Text($0) } ?? Text(verbatim: " ")
-    }
-
     /// How far along, and the counts: whichever of the two there are.
     private var accessibilityValue: Text {
-        let percent = store.progress.barFraction.map { Text($0, format: .percent.precision(.fractionLength(0))) }
+        let percent = store.progress.barFraction.map { $0.formatted(.percent.precision(.fractionLength(0))) }
         return switch (percent, store.caption) {
-        case let (percent?, caption?): Text("\(percent), \(Text(caption))", comment: "VoiceOver value of a row: the percent done, then the counts.")
-        case let (percent?, nil): percent
+        case let (percent?, caption?): Text(.rowAccessibilityValue(percent: percent, counts: String(localized: caption)))
+        case let (percent?, nil): Text(verbatim: percent)
         case let (nil, caption?): Text(caption)
         case (nil, nil): Text(verbatim: "")
         }
     }
 }
 
-/// A row asking for what its archive needs: a secure field for a password or key (a plain one for a signer's public
-/// key, which is no secret), Cancel, and Expand. A wrong entry comes back here with a note.
+/// Asking for what an archive needs: a secure field for a password or key (a plain one for a signer's public key,
+/// which is no secret), Cancel, and the action's button. A wrong entry comes back here with a note. A progress row's
+/// prompt and the inspector's.
 struct CredentialPrompt: View {
-    @Bindable var store: StoreOf<Expansion>
+    let name: String
     let request: CredentialRequest
+    @Binding var text: String
+    let submitTitle: LocalizedStringResource
+    let cancel: () -> Void
+    let submit: () -> Void
     @FocusState private var isFocused: Bool
 
-    // The variable in each title is the archive's file name.
     private var title: LocalizedStringResource {
         switch request.kind {
-        case .password: "“\(store.name)” needs a password."
-        case .key: "“\(store.name)” needs its encryption key."
-        case .signingPublicKey: "“\(store.name)” needs its signer’s public key."
+        case .password: .credentialPasswordTitle(archive: name)
+        case .key: .credentialKeyTitle(archive: name)
+        case .signingPublicKey: .credentialSigningKeyTitle(archive: name)
+        case .recipientPrivateKey: .credentialPrivateKeyTitle(archive: name)
         }
     }
 
     private var placeholder: LocalizedStringResource {
         switch request.kind {
-        case .password: "Password"
-        case .key: "Key (hex or base64:…)"
-        case .signingPublicKey: "Public key (PEM, hex, or base64:…)"
+        case .password: .credentialPasswordPlaceholder
+        case .key: .credentialKeyPlaceholder
+        case .signingPublicKey: .credentialSigningKeyPlaceholder
+        case .recipientPrivateKey: .credentialPrivateKeyPlaceholder
         }
     }
 
     /// Why the prompt is (still) here, when there's something to say.
     private var note: LocalizedStringResource? {
         guard request.isRetry else {
-            return request.kind == .signingPublicKey ? "The archive is signed but doesn’t say by whom." : nil
+            return request.kind == .signingPublicKey
+                ? .credentialSignerUnknownNote
+                : nil
         }
         return switch request.kind {
-        case .password: "That password didn’t open the archive. Try again."
-        case .key: "That key didn’t open the archive. Try again."
-        case .signingPublicKey: "That key didn’t sign the archive. Try again."
+        case .password: .credentialWrongPassword
+        case .key, .recipientPrivateKey: .credentialWrongKey
+        case .signingPublicKey: .credentialWrongSigningKey
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: Spacing.related) {
             Text(title)
+                .textRole(.body)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Group {
                 if request.kind == .signingPublicKey {
-                    TextField(placeholder, text: $store.credentialText)
+                    TextField(placeholder, text: $text)
                 } else {
-                    SecureField(placeholder, text: $store.credentialText)
+                    SecureField(placeholder, text: $text)
                 }
             }
             .textFieldStyle(.roundedBorder)
+            .accessibilityIdentifier(AccessibilityID.Credential.field)
             .focused($isFocused)
-            .onSubmit { store.send(.credentialSubmitButtonTapped) }
+            .onSubmit(submit)
             HStack {
-                // A blank line of the same height when there's no note.
-                (note.map { Text($0) } ?? Text(verbatim: " "))
-                    .font(.caption)
-                    .foregroundStyle(request.isRetry ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                // Holds its line when there's no note, so the buttons don't move when one appears.
+                ReservedLine {
+                    note.map { StatusNote(request.isRetry ? .critical : .info, $0) }
+                }
+                .textRole(.secondary)
                 Spacer()
-                Button("Cancel", role: .cancel) {
-                    store.send(.cancelButtonTapped)
-                }
-                .keyboardShortcut(.cancelAction)
-                Button("Expand") {
-                    store.send(.credentialSubmitButtonTapped)
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(store.credentialText.isEmpty)
+                Button(.credentialCancel, role: .cancel, action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                Button(submitTitle, action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(text.isEmpty)
             }
         }
         .onAppear { isFocused = true }
@@ -237,6 +238,25 @@ struct CredentialPrompt: View {
                         credentialRequest: CredentialRequest(kind: .password, isRetry: true)
                     ),
                 ]
+            )
+        ) {
+            Archiver()
+        }
+    )
+}
+
+#Preview("Many archives") {
+    ExpansionsView(
+        store: Store(
+            initialState: Archiver.State(
+                expansions: (1...10).map { index in
+                    Expansion.State(
+                        id: UUID(),
+                        archive: URL(filePath: "/tmp/Archive \(index).zip"),
+                        byteSamples: [0, 200_000_000],
+                        progress: ExpansionProgress(entries: 1_000 * index, bytes: 100_000_000 * index, fraction: Double(index) / 11)
+                    )
+                }
             )
         ) {
             Archiver()

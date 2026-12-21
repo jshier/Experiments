@@ -12,6 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Archiver()
     }
 
+    /// Settings' Command Line pane (a store of its own: it shares nothing with the archives').
+    let commandLineStore = Store(initialState: CommandLineSettings.State()) {
+        CommandLineSettings()
+    }
+
     /// The archive types Unwrap expands (Info.plist's document types: the system's, and those it imports).
     static let archiveTypes: [UTType] = [
         .zip,
@@ -44,6 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ].compactMap(\.self)
 
     private lazy var progressWindow = ProgressWindowController(store: store)
+    private var launchWindow: HostedWindow?
+    /// One window per inspector in the store, by its id.
+    private var inspectorWindows: [UUID: HostedWindow] = [:]
     private var observations: [Task<Void, Never>] = []
     private var terminationSource: any DispatchSourceSignal?
     /// Whether archives were opened at launch: then the app quits when they're done, as Archive Utility does.
@@ -56,15 +64,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        guard !isTesting else { return }
-        // Before archives opened at launch arrive (`application(_:open:)`), which read the settings as they start.
-        NunarchiverMigration.run()
+        // Before launching ends, so a service that launched the app finds its provider.
+        NSApp.servicesProvider = self
+    }
+
+    /// The Inspect with Unwrap service (Info.plist's `NSServices`): Finder's context menu and the Services menu open
+    /// the selected archives in the inspector, whatever Settings says a double-click does.
+    @objc func inspectArchives(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        // unsafe: AppKit's out-parameter for the service's error, valid for the length of this call.
+        if let message = receive(pasteboard, as: .inspect) { unsafe error.pointee = message as NSString }
+    }
+
+    /// The Expand with Unwrap service: the selected archives expanded, whatever a double-click does.
+    @objc func expandArchives(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        // unsafe: as in `inspectArchives`.
+        if let message = receive(pasteboard, as: .expand) { unsafe error.pointee = message as NSString }
+    }
+
+    /// The file URLs a service was sent, opened for `action` whatever the setting says; the error to report when it
+    /// was sent none.
+    private func receive(_ pasteboard: NSPasteboard, as action: OpenAction) -> String? {
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !urls.isEmpty else {
+            return String(localized: .serviceNoArchivesSelected)
+        }
+        // A service that launches the app arrives before launching finishes, as a Finder open does: no launch window,
+        // and the app quits once these are done (measured 2026-12-19, macOS 27.3, through `NSPerformService`).
+        if isLaunching { launchedWithArchives = true }
+        store.send(.serviceInvoked(urls, action))
+        return nil
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         isLaunching = false
         // As the tests' host, the app shows nothing and watches nothing (IssueReporting's check).
         guard !isTesting else { return }
+        #if DEBUG
+        MapPreviewRenderer.renderIfAsked()
+        #endif
         // Launched background-only (Info.plist's `LSBackgroundOnly`), so launching to expand archives left the app the
         // person is in active: LaunchServices brings a launched regular app forward before any of its code runs, and
         // a policy set in `applicationWillFinishLaunching` is too late. Now a regular app (the Dock, the menu bar,
@@ -75,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SweepJournal.shared.sweepLeftovers()
         observe()
         if !launchedWithArchives {
-            chooseArchives()
+            store.send(.launchWindowRequested)
         }
     }
 
@@ -95,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !hasVisibleWindows && store.isIdle { chooseArchives() }
+        if !hasVisibleWindows && store.isIdle { store.send(.launchWindowRequested) }
         return true
     }
 
@@ -107,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// discarded staging directory in the background; quitting earlier would leave it hidden until a later expansion
     /// in that folder sweeps it).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !store.expansions.isEmpty || LiveArchiveExpander.hasPendingRemovals else {
+        guard !store.expansions.isEmpty || !store.inspectors.isEmpty || LiveArchiveExpander.hasPendingRemovals else {
             SweepJournal.shared.prune()
             return .terminateNow
         }
@@ -123,19 +160,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    /// File > Expand Archive…: an open panel for archives.
-    func chooseArchives() {
-        Self.comeForward()
-        let panel = NSOpenPanel()
-        panel.title = String(localized: "Expand Archive", comment: "Title of the panel for choosing archives to expand.")
-        panel.prompt = String(localized: "Expand", comment: "Default button of the panel for choosing archives to expand.")
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = Self.archiveTypes
-        panel.begin { [store] response in
-            guard response == .OK, !panel.urls.isEmpty else { return }
-            store.send(.archivesOpened(panel.urls))
+    /// Shows or closes the launch window as the store says.
+    private func setLaunchWindowVisible(_ isVisible: Bool) {
+        if isVisible, launchWindow == nil {
+            let content = LaunchView(store: store)
+            let window = HostedWindow(
+                title: String(localized: .launchWindowTitle), content: content,
+                size: CGSize(width: 520, height: 380)
+            ) { [store] in store.send(.launchWindowClosed) }
+            launchWindow = window
+            window.show()
+        } else if !isVisible, let window = launchWindow {
+            launchWindow = nil
+            window.close()
         }
+    }
+
+    /// The tab group inspector windows share.
+    private static let inspectorTabbing = "Inspector"
+
+    /// Makes a window for each new inspector and closes those of inspectors that are gone. Every inspector is a tab of
+    /// one window: those opened together (one panel's choice, one drop, one Finder open) in the archives' order, and
+    /// those opened later at the end of the frontmost inspector window's tabs; the first new tab is selected.
+    private func updateInspectorWindows(_ ids: [UUID]) {
+        let current = Set(ids)
+        for (id, window) in inspectorWindows where !current.contains(id) {
+            inspectorWindows[id] = nil
+            window.close()
+        }
+        // The tab the next one goes after, so tabs keep the archives' order: the last tab of the frontmost inspector
+        // window (one the person dragged out of the group counts as its own window).
+        let inspectors = Set(inspectorWindows.values.map { ObjectIdentifier($0.window) })
+        let frontmost = NSApp.orderedWindows.first { inspectors.contains(ObjectIdentifier($0)) }
+        var lastTab: NSWindow? = frontmost.map { $0.tabbedWindows?.last ?? $0 }
+        var first: HostedWindow?
+        // The child stores in the state's order (a store's own `id` is the store's, not the inspector's).
+        for (id, child) in zip(ids, store.scope(\.inspectors)) where inspectorWindows[id] == nil {
+            // No document: its window was closed before this update (the feature is on its way out).
+            guard let document = LiveArchiveInspector.shared.document(for: id) else { continue }
+            let content = InspectorView(store: child, document: document)
+            let window = HostedWindow(
+                title: child.name, content: content, size: CGSize(width: 1_100, height: 720),
+                minimumSize: CGSize(width: 720, height: 460), autosaveName: lastTab == nil ? "Inspector" : nil,
+                tabbingIdentifier: Self.inspectorTabbing, hasSidebar: true,
+                // Reading waits for this: of archives opened together, the tab in front reads first, the rest when shown.
+                becameVisible: { [child] in child.send(.windowBecameVisible) }
+            ) { [child] in child.send(.closeButtonTapped) }
+            window.window.representedURL = child.archive
+            inspectorWindows[id] = window
+            if let lastTab {
+                lastTab.addTabbedWindow(window.window, ordered: .above)
+            } else {
+                window.show()
+            }
+            first = first ?? window
+            lastTab = window.window
+        }
+        // Adding tabs selects each; the first new one comes to the front.
+        first?.show()
     }
 
     private func observe() {
@@ -152,6 +234,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 progressWindow.setVisible(isVisible)
             }
         })
+        observations.append(Task { [store, weak self] in
+            for await isVisible in Observations({ store.isLaunchWindowVisible }) {
+                self?.setLaunchWindowVisible(isVisible)
+            }
+        })
+        observations.append(Task { [store, weak self] in
+            for await ids in Observations({ store.inspectors.map(\.id) }) {
+                self?.updateInspectorWindows(ids)
+            }
+        })
+        observations.append(Task { [store, weak self] in
+            for await request in Observations({ store.inspectorFocusRequest }) {
+                guard let request else { continue }
+                self?.inspectorWindows[request.id]?.show()
+            }
+        })
         observations.append(Task { [store, progressWindow] in
             // A row asking for a password or key needs the keyboard: the app comes forward and the window takes it.
             for await isAsking in Observations({ store.isProgressWindowVisible && store.isAwaitingCredential }) where isAsking {
@@ -164,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for await alert in Observations({ store.alerts.first }) {
                 guard let alert, alert.id != presented else { continue }
                 presented = alert.id
-                Self.present(alert) { store.send(.alertDismissed) }
+                Self.present(alert) { store.send(.alertOKButtonTapped) }
             }
         })
         observations.append(Task { [store, weak self] in
@@ -195,7 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 panel.alertStyle = .warning
                 panel.messageText = String(localized: alert.title)
                 panel.informativeText = alert.message
-                panel.addButton(withTitle: String(localized: "OK", comment: "Button that dismisses a failure alert."))
+                panel.addButton(withTitle: String(localized: .failureAlertOK))
                 comeForward()
                 panel.runModal()
                 dismissed()

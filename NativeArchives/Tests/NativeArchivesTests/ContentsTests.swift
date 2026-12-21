@@ -108,7 +108,7 @@ import Testing
         let result = try await archive.read(
             ContentRequest(.selection(EntrySelection(["d/a.txt", "d/b.txt", "missing"]))), into: &log
         )
-        #expect(result.unmatched == [ArchivePath("missing")])
+        #expect(result.unmatched.map(\.selector) == [ArchivePath("missing")])
         #expect(result.catalog != nil)
         #expect(!result.stoppedEarly)
         #expect(log.lines.contains("piece hello world, this is inside\n"))
@@ -281,7 +281,7 @@ extension ContentsFormatTests {
 
         var missing = Collect()
         let none = try await archive.read(ContentRequest(.selection(EntrySelection(["no/such/entry"]))), into: &missing)
-        #expect(none.unmatched == [ArchivePath("no/such/entry")])
+        #expect(none.unmatched.map(\.selector) == [ArchivePath("no/such/entry")])
         #expect(none.catalog?.count == full.count)
 
         // Items of the catalog, read back by a walk that stops after the last.
@@ -313,7 +313,7 @@ extension ContentsFormatTests {
     private static func read(_ archive: Archive, _ selectors: [String]) async throws -> (bytes: [String: [UInt8]], unmatched: [String]) {
         var collect = ContentsFormatTests.Collect()
         let result = try await archive.read(ContentRequest(.selection(EntrySelection(selectors))), into: &collect)
-        return (collect.bytes, result.unmatched.map(\.description))
+        return (collect.bytes, result.unmatched.map(\.selector.description))
     }
 
     @Test(.systemTools("zip", "tar"), arguments: ["zip", "tar", "cpio"]) func linksResolveInsideTheArchive(kind: String) async throws {
@@ -389,7 +389,7 @@ extension ContentsLinkTests {
         #expect(try await archive.contents(of: ArchivePath("notes.txt"), range: 100_000..<100_010) == Array(data[100_000..<100_010]))
         var collect = ContentsFormatTests.Collect()
         let result = try await archive.read(ContentRequest(.selection(EntrySelection(["notes.txt", "other"]))), into: &collect)
-        #expect(result.unmatched.map(\.description) == ["other"])
+        #expect(result.unmatched.map(\.selector.description) == ["other"])
         #expect(collect.checks["notes.txt"] == "checked")
     }
 }
@@ -415,6 +415,125 @@ extension ContentsTests {
         let subtrees = EntrySelection(["*/Headers"], scope: .subtrees)
         #expect(subtrees.matches(ArchivePath("Kit.framework/Headers/Kit.h")))
         #expect(!subtrees.matches(ArchivePath("Kit.framework/Modules/x")))
+    }
+
+    /// A match says whether the selector named the whole name or one of its ancestors (subtrees only): exact paths,
+    /// globs, either normalization form, literal selectors, names deeper than the ancestors one pass keeps.
+    @Test func selectorMatchKinds() {
+        typealias Match = EntrySelection.SelectorMatch
+        func whole(_ selector: Int) -> Match { Match(selector: selector, isWholeName: true) }
+        func ancestor(_ selector: Int) -> Match { Match(selector: selector, isWholeName: false) }
+        let deep = (0..<40).map { "d\($0)" }.joined(separator: "/")
+
+        let subtrees = EntrySelection(["Foo", "*/Headers", "caf\u{E9}", "lit[1]", "a/b/c", "d0"], scope: .subtrees)
+        for (name, expected) in [
+            ("Foo", whole(0)), ("Foo/bar", ancestor(0)), ("Foo/bar/baz", ancestor(0)),
+            ("Kit.framework/Headers", whole(1)), ("Kit.framework/Headers/Kit.h", ancestor(1)),
+            ("caf\u{E9}", whole(2)), ("cafe\u{301}", whole(2)), ("cafe\u{301}/x", ancestor(2)), ("caf\u{E9}/x/y", ancestor(2)),
+            ("lit[1]", whole(3)), ("lit1", whole(3)), ("lit[1]/x", ancestor(3)), ("lit1/x", ancestor(3)),
+            ("a/b/c", whole(4)), ("a/b/c/d", ancestor(4)), ("d0", whole(5)), (deep, ancestor(5)),
+        ] as [(String, Match)] {
+            #expect(subtrees.match(ArchivePath(name)) == expected, "\(name)")
+            #expect(subtrees.matchMatchingSelector(ArchivePath(name)) == expected.selector, "\(name)")
+        }
+        for name in ["Foobar", "a/b", "a/b/cd", "x/Headers2", "lit2/x", "Kit.framework/Modules/x"] {
+            #expect(subtrees.match(ArchivePath(name)) == nil, "\(name)")
+        }
+
+        // The whole name before its ancestors: `a/b` and `a` both match `a/b`, the deeper as itself.
+        let nested = EntrySelection(["a", "a/b"], scope: .subtrees)
+        #expect(nested.match(ArchivePath("a/b")) == whole(1))
+        #expect(nested.match(ArchivePath("a/b/c")) == ancestor(1))
+
+        // Literal: a glob's characters are only its path.
+        let literal = EntrySelection(["a/*"], scope: .subtrees, literal: true)
+        #expect(literal.match(ArchivePath("a/*")) == whole(0))
+        #expect(literal.match(ArchivePath("a/*/x")) == ancestor(0))
+        #expect(literal.match(ArchivePath("a/b")) == nil)
+
+        // Entries: only whole names.
+        let entries = EntrySelection(["Foo", "x/*.json", "caf\u{E9}"])
+        for (name, expected) in [("Foo", whole(0)), ("x/y.json", whole(1)), ("cafe\u{301}", whole(2))] as [(String, Match)] {
+            #expect(entries.match(ArchivePath(name)) == expected, "\(name)")
+        }
+        for name in ["Foo/bar", "x/y.json/z", "caf\u{E9}/x"] {
+            #expect(entries.match(ArchivePath(name)) == nil, "\(name)")
+        }
+
+        // Everything: each name whole.
+        #expect(EntrySelection.all.match(ArchivePath("Foo/bar")) == whole(0))
+    }
+
+    /// The subtree walk finds every `/` sixteen bytes at a time (the last load overlapping) and continues one CRC across
+    /// the prefixes: names of 15–65 bytes with slashes at every lane edge (first and last bytes of a load, the byte past
+    /// it), names deeper than 32 components, non-ASCII names in either normalization form; with and without globs (two
+    /// walks). Each against a reference: the whole name, then each prefix before a `/` deepest first, matched as an
+    /// entry.
+    @Test func subtreeWalkAtLaneEdges() {
+        typealias Match = EntrySelection.SelectorMatch
+        // Slash positions (past the first byte, never adjacent, never last): the edges of the first four loads.
+        let edges = [1, 14, 15, 16, 17, 30, 31, 32, 33, 47, 48, 49]
+        var names: [[UInt8]] = []
+        for count in [2, 3, 15, 16, 17, 18, 31, 32, 33, 34, 47, 48, 49, 50, 64, 65] {
+            let fill = (0..<count).map { UInt8(ascii: "a") + UInt8($0 % 26) }
+            let fits = edges.filter { $0 < count - 1 }
+            for slash in fits {
+                var name = fill
+                name[slash] = 0x2F
+                names.append(name)
+            }
+            for set in [[14, 16, 30, 32, 48], [15, 17, 31, 33, 47, 49], [1, 16, 32, 48], [count - 2]] {
+                var name = fill
+                for slash in set where slash > 0 && slash < count - 1 {
+                    name[slash] = 0x2F
+                }
+                names.append(name)
+            }
+        }
+        // Deeper than the 32 ancestors a glob walk keeps; non-ASCII components (NFC and NFD) around the edges.
+        names.append(Array((0..<40).map { "c\($0)" }.joined(separator: "/").utf8))
+        names.append(Array((0..<40).map { "e\u{301}\($0)" }.joined(separator: "/").utf8))
+        names.append(Array("caf\u{E9}0123456/r\u{E9}sum\u{E9}abcdefgh/x".utf8))
+        names.append(Array("cafe\u{301}0123456/re\u{301}sume\u{301}abcdefgh/x".utf8))
+
+        // Selectors: some names' prefixes at a slash and some whole names, plus deep and non-ASCII paths.
+        var selectors: [String] = []
+        for (index, name) in names.enumerated() {
+            if index % 3 == 0, let slash = name.firstIndex(of: 0x2F) {
+                selectors.append(String(decoding: name[..<slash], as: UTF8.self))
+            }
+            if index % 4 == 1, let slash = name.lastIndex(of: 0x2F) {
+                selectors.append(String(decoding: name[..<slash], as: UTF8.self))
+            }
+            if index % 5 == 2 { selectors.append(String(decoding: name, as: UTF8.self)) }
+        }
+        selectors += [
+            (0..<36).map { "c\($0)" }.joined(separator: "/"), (0..<34).map { "e\u{301}\($0)" }.joined(separator: "/"),
+            "caf\u{E9}0123456", "re\u{301}sume\u{301}abcdefgh",
+        ]
+        for globs in [[], ["*/zz*", "abcdefghijklmnop*/*"]] {
+            let subtrees = EntrySelection(selectors + globs, scope: .subtrees)
+            let entries = EntrySelection(selectors + globs)
+            var matched = 0
+            for bytes in names {
+                let name = ArchivePath(bytes: bytes)
+                var expected: Match? = entries.match(name).map { Match(selector: $0.selector, isWholeName: true) }
+                if expected == nil {
+                    for end in stride(from: bytes.count - 1, to: 0, by: -1) where bytes[end] == 0x2F {
+                        if let found = entries.match(ArchivePath(bytes: bytes[..<end])) {
+                            expected = Match(selector: found.selector, isWholeName: false)
+                            break
+                        }
+                    }
+                }
+                let label = String(decoding: bytes, as: UTF8.self)
+                #expect(subtrees.match(name) == expected, "\(label) globs: \(globs)")
+                #expect(subtrees.matchMatchingSelector(name) == expected?.selector, "\(label) globs: \(globs)")
+                if expected != nil { matched += 1 }
+            }
+            // Both kinds of match occur (the reference isn't vacuous).
+            #expect(matched > names.count / 4, "globs: \(globs)")
+        }
     }
 }
 

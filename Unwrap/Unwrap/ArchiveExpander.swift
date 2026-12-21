@@ -15,10 +15,38 @@ import NativeArchives
 /// ``progress(of:)`` is polled by the app feature a few times a second while the progress window is up; it reads the
 /// extraction's counters and nothing is ever pushed to the UI.
 public protocol ArchiveExpander: Sendable {
-    /// Expands `archive` next to itself. `id` names it for ``progress(of:)`` while it runs.
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome
+    /// Expands `archive` next to itself, or only `selection` of it (the inspector's), re-rooted as the selection says.
+    /// `id` names it for ``progress(of:)`` while it runs.
+    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome
     /// Where the expansion `id` has got, or `nil` if it isn't running (not started yet, or finished).
     func progress(of id: UUID) -> ExpansionProgress?
+}
+
+public extension ArchiveExpander {
+    /// Expands all of `archive`.
+    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome {
+        await expand(archive, id: id, credentials: credentials, selection: nil)
+    }
+}
+
+/// Part of an archive to expand, chosen in the inspector: the entries, and how many leading folders to drop from their
+/// paths (their common parent's depth), so one item comes out as itself beside the archive and several in a folder
+/// named for it, Finder-like (Disk's `ExtractionSettings.strippedComponents`).
+public struct ExpansionSelection: Equatable, Sendable {
+    public let entries: EntrySelection
+    public let strippedComponents: Int
+    /// Items the person selected (not entries: a folder is one), for the row's title.
+    public let itemCount: Int
+
+    public init(entries: EntrySelection, strippedComponents: Int, itemCount: Int) {
+        self.entries = entries
+        self.strippedComponents = strippedComponents
+        self.itemCount = itemCount
+    }
+
+    public static func ==(lhs: ExpansionSelection, rhs: ExpansionSelection) -> Bool {
+        lhs.entries.selectors == rhs.entries.selectors && lhs.strippedComponents == rhs.strippedComponents && lhs.itemCount == rhs.itemCount
+    }
 }
 
 /// How an expansion ended.
@@ -35,55 +63,11 @@ public enum ExpansionOutcome: Equatable, Sendable {
     case needsCredential(CredentialRequest)
 }
 
-/// A progress reading: the extraction's relaxed counters, summed.
-public struct ExpansionProgress: Equatable, Sendable {
-    /// Entries written so far.
-    public var entries = 0
-    /// Bytes of file contents written to disk so far (the files' own sizes, before any APFS compression).
-    public var bytes = 0
-    /// Done, from 0 to 1, when the totals are known: Disk's `ExtractionProgress.read()`, by bytes and entries together
-    /// (each entry as 64 KiB, so a `.xip`'s hard links, which write no bytes, move the bar), never going back.
-    public var fraction: Double?
-    /// The extraction said it's past writing entries (Disk's `finishing` and `publishing` stages).
-    public var isPastEntries = false
-    /// Bytes of the files finished so far at their own sizes, and the same files as stored on disk (APFS compression
-    /// makes the second smaller): Disk's `finishedBytes` and `storedBytes`, read with the counters above.
-    public var finishedBytes = 0
-    public var storedBytes = 0
-    /// The codecs of the files stored compressed so far (none for ZIP, 7z, or uncompressed expansions).
-    public var codecs: Set<DiskCodec> = []
-
-    public init(
-        entries: Int = 0, bytes: Int = 0, fraction: Double? = nil, isPastEntries: Bool = false, finishedBytes: Int = 0,
-        storedBytes: Int = 0, codecs: Set<DiskCodec> = []
-    ) {
-        self.entries = entries
-        self.bytes = bytes
-        self.fraction = fraction
-        self.isPastEntries = isPastEntries
-        self.finishedBytes = finishedBytes
-        self.storedBytes = storedBytes
-        self.codecs = codecs
-    }
-
-    /// The row's saving, `6.5 GB saved (61%, LZBITMAP)`, or `nil` (see ``SpaceSaving``).
-    public var saving: LocalizedStringResource? {
+public extension ExpansionProgress {
+    /// The row's saving, `6.5 GB saved (61%, LZBITMAP)`, or `nil` (see ``SpaceSaving``). The reading itself is
+    /// NativeArchives' `ExpansionProgress`, which `unwrap`'s terminal rows read too.
+    var saving: LocalizedStringResource? {
         SpaceSaving.label(finishedBytes: finishedBytes, storedBytes: storedBytes, codecs: codecs)
-    }
-
-    /// Everything counted is written and the expansion hasn't ended: what's left is counted by nothing (directories'
-    /// permissions and times, moving the result into place). The row says so instead of showing a full bar. Known from
-    /// the extraction's stage, or from a full fraction when a stage comes late (a bar can fill before the stage moves).
-    public var isFinishing: Bool {
-        isPastEntries || (fraction ?? 0) >= 1
-    }
-
-    /// The percent a row reports (VoiceOver's value, the first-fraction log line): `nil` until the extraction has
-    /// counted anything, and again for the moment it's finishing. The bar itself is always determinate, drawn from
-    /// ``fraction`` (empty without one).
-    public var barFraction: Double? {
-        guard !isFinishing else { return nil }
-        return entries > 0 || (fraction ?? 0) > 0 ? fraction : nil
     }
 }
 
@@ -91,8 +75,12 @@ public struct ExpansionProgress: Equatable, Sendable {
 public protocol Workspace: Sendable {
     /// Whether finished expansions are revealed (the Settings toggle).
     var revealsExpandedItems: Bool { get }
+    /// What opening an archive from the Finder does (the Settings picker).
+    var openAction: OpenAction { get }
     /// Selects `url` in the Finder.
     func reveal(_ url: URL) async
+    /// Asks for archives to expand or inspect (the open panel): those chosen, none when it was cancelled.
+    func chooseArchives(for action: OpenAction) async -> [URL]
 }
 
 public extension FeatureEnvironmentValues {
@@ -112,7 +100,7 @@ public extension FeatureEnvironmentValues {
 // MARK: Test and preview values
 
 struct UnimplementedArchiveExpander: ArchiveExpander {
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome {
+    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
         reportIssue("UnimplementedArchiveExpander.\(#function)")
         return .failed("unimplemented")
     }
@@ -125,7 +113,7 @@ struct UnimplementedArchiveExpander: ArchiveExpander {
 
 /// Never finishes, always half done: for SwiftUI previews.
 struct PreviewArchiveExpander: ArchiveExpander {
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome {
+    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
         try? await Task.sleep(for: .seconds(1_000_000))
         return .cancelled
     }
@@ -141,12 +129,24 @@ struct UnimplementedWorkspace: Workspace {
         return false
     }
 
+    var openAction: OpenAction {
+        reportIssue("UnimplementedWorkspace.\(#function)")
+        return .expand
+    }
+
     func reveal(_ url: URL) async {
         reportIssue("UnimplementedWorkspace.\(#function)")
+    }
+
+    func chooseArchives(for action: OpenAction) async -> [URL] {
+        reportIssue("UnimplementedWorkspace.\(#function)")
+        return []
     }
 }
 
 struct PreviewWorkspace: Workspace {
     var revealsExpandedItems: Bool { false }
+    var openAction: OpenAction { .expand }
     func reveal(_ url: URL) async {}
+    func chooseArchives(for action: OpenAction) async -> [URL] { [] }
 }

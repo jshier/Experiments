@@ -120,7 +120,7 @@ verification lost 17 at the minimum (346 → 329). No `Thresholds/` here.
 
 ## 2026-12-10: shared worker loop, writer-local decoders, record loops, Disk's settings (baselines `phasec3-before` → `phasec3-after`, M3 Ultra, under load)
 
-`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase C3. Verification claims entries through BytesAsync's
+`NativeArchives/ARCHITECTURE.md`'s shared shape, phase C3. Verification claims entries through BytesAsync's
 `forEachClaimed` (NativeZip's own `Concurrency.swift` is gone; one worker keeps archive order) and returns
 `[ZipExtractionFailure]`, throwing `.cancelled` only when entries went unchecked; the writers' decoders are Disk's
 `WriterLocal` slots instead of raw pointers; the extra-field loops are Bytes' `forEachRecord(…stoppingAtIncompleteRecord:
@@ -147,8 +147,6 @@ worker count.
 
 ## 2026-11-28 (step 8): records inlined for certain, signatures as `@Magic` (baselines `macro-before` → `macro-p1` → `macro-p1b` → `macro-p3`, M1 Max)
 
-Writeups/Macros-Plan-2026-11-28.md.
-
 | Row | `macro-before` | `@inline(always)` generated | + Bytes' wrappers | + `@Magic`, new records |
 |---|---:|---:|---:|---:|
 | Parse central directory (2,000 entries) | 4.321 M | 4.334 M | 4.301 M | 4.301 M |
@@ -163,8 +161,7 @@ with one bounds check) measured 4.289 M (−0.3%, the control row's noise) and w
 
 ## 2026-11-28 (step 7): an archive's own duplicates through Disk (baselines `step7-before` → `step7-after`, M1 Max, under load)
 
-`Writeups/Leftovers-Plan-2026-11-27.md`, decisions 2, 5, 6. Other agents were building throughout: instructions and
-mallocs only.
+Other agents were building throughout: instructions and mallocs only.
 
 **What changed.** NativeZip's own ordering is gone: `ClaimKey` (whose `==` compared non-ASCII names by canonical
 equivalence while its hash took their bytes, so an NFC/NFD pair trapped a dictionary: "Duplicate keys of type
@@ -289,7 +286,7 @@ allocations an item. Not chased here; `Tools/allocations --history` would attrib
 
 ## 2026-11-24, later (fix plan D4): LZMA's output limit in the decoder (baselines `fix-E1-before` → `fix-E1-after`)
 
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` D4 (review §3.8). An LZMA entry whose stream ends with its marker
+`Writeups/BytesCompression-Review-2026-11-23.md` §3.8. An LZMA entry whose stream ends with its marker
 (general-purpose flag bit 1) gave the decoder no size, only a window hint, so `ZipDecoder` counted the output itself
 (`outputLimit`, `produced`) and threw `sizeMismatch` after the chunk that ran past the entry's size: up to 1 MiB of
 output past it, and in the whole-buffer path (small unencrypted entries) the decoder decoded on to the buffer's end
@@ -308,7 +305,7 @@ stops at the first byte past; `ZipError`'s doc says so). Its own counting is gon
 
 ## 2026-11-24 (fix plan, phase A): contents checked per chunk, staged input's end
 
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md`, items A1 and A2 (reproducers in
+The fixes for `Writeups/BytesCompression-Review-2026-11-23.md` (reproducers in
 `~/Scratch/compression-review-2026-11-23/`).
 
 **Contents stop at the recorded size (A1, review §1.2).** Both `contents(of:…)` forms (the decoder's own loop for
@@ -1517,7 +1514,7 @@ Two costs found and removed on the way:
 
 ## The parsing plan (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `pr-1206-before` → `parsing-1206-after`)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B2's zip part: the `ByteReader` control deleted (its two rows,
+The 2026-12-06 parsing work, item B2's zip part: the `ByteReader` control deleted (its two rows,
 `entriesUsingByteReader(of:)`, `payloadCountUsingByteReader(of:)`; `payloadCount(of:)` is now `package`), signatures
 through the records' `hasMagic`, extra-field IDs as an enum, flags as `BitFlag`s, `readSizedID` through `read(UInt64.self,
 byteCount:)`, AppleDouble detection through Disk's `hasMagic`, entries' errors located at their file offset, and DOS

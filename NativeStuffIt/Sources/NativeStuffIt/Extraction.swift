@@ -23,6 +23,8 @@ public struct StuffItExtractionOptions: Sendable {
     /// with a single selected file is decoded by that file alone, up to its fork). Folders above a selected entry are
     /// made with default metadata. StuffIt has no links by path: `sources` are passed over.
     public var subset: EntrySubset?
+    /// Given the extraction's ``SolidStreams`` before any file is written (tests: what it holds once the extraction ends).
+    package var observesSolidStreams: (@Sendable (SolidStreams) -> Void)?
 }
 
 /// An entry that failed to extract, and why.
@@ -132,6 +134,7 @@ enum StuffItExtractor {
         settings.progress?.addExpected(expected)
         let password = options.password.map(StuffItArchive.passwordBytes)
         let source = StuffItContentSource(archive: archive, writers: settings.writers, password: password, subset: options.subset)
+        options.observesSolidStreams?(source.solid)
         var planFailures: [StuffItExtractionFailure] = []
         let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: StuffItError.init) {
             (planner: inout Planner<StuffItContentSource>) async throws(StuffItError) in

@@ -22,6 +22,273 @@ Xcode archives in `~/Scratch`.
 **The CLI against the last release and the other tools** (`mise run compare`, `Scripts/compare-cli`): its runs, and
 how they're made, are in `COMPARISONS.md` from 2026-12-17 on; the README's tables come from there.
 
+## Open items
+
+Left open by the inspector and "archives together" work (2026-12-19; designs in `DESIGN.md`).
+
+**Inspector, not built**: the Stream and Layers views (`Designs/Inspector/DESIGNS.md`); Quick Look on Space (it needs
+the item extracted to a temporary place first); drag-out with file promises; "Extract to…" a chosen folder (needs a
+public destination in NativeArchives); window restoration; listing an encrypted ZIP without its password (a later
+library option).
+
+**Inspector, unconfirmed**: 120 Hz. Every frame recording ran with the screen locked (60 Hz); confirm on an awake,
+unlocked XDR display (`Tools/frames`, whose `target_ms` should read about 8.1), and HDR's look there too. While
+zooming the base canvas's Draw runs p50 3.14 ms, max 5.99 ms, against the zoom design's 1.5 ms target (under a 120 Hz
+frame's 8.3 ms, but over a third of it: "Continuous zoom" below).
+
+**Inspector, known defects** (found by the reviews, left):
+- A tar's stored `.` component makes its reader refuse the path as unsafe, in whole-archive expansion too (Disk's
+  sanitizer would drop it).
+- A path's empty and `.` components show as folders in the tree (`a//b`, `a/./c`; from `PathClaims`).
+- A duplicate's resource fork adds its bytes to the first entry's node.
+- Copies of an `ArchiveTree` share `PathClaims`' fold arena: safe to read while the original appends, not to append to
+  two copies at once.
+- A truncated tar catalogues without an error.
+- A hard link to a duplicated name gets the later entry's data on extraction.
+
+**Archives together, deferred or kept**:
+- Disk's post passes, a lone extraction's first 4 inline jobs, and `Removal` take no `VolumeSlots` slots: contention
+  from them never showed once admission ran Xcode-sized expansions in turn.
+- The width formulas (`DiskDefaults.fileSystemWidth`, `passWidth`) rest on M3 Ultra measurements only; admission adapts
+  instead, and they stay until another machine is measured.
+- No CPU share per expansion (the cooperative pool shares the cores); revisit only if decoders crowd writers.
+- Across containers each admits on its own, not measured in the app (two Xcode archives, SSD and RAM disk, by hand:
+  12.1 s against 8.9 s alone).
+- A younger extraction may hold an older one's slot for up to 64 jobs (hand-over counts jobs, not time); the
+  oldest-waiter atomic shares a cache line with the pool's lock (one relaxed load a job past 64).
+- `Archive.knownEntryCount` counts entries, not the folders they imply, and 1 for uuencode, which can hold a few
+  files (both still small).
+- `unwrap extract -d` runs stream-format archives (`.aea`, `.aar`, `.xip`, tar, cpio) in turn with any other: they have
+  no footprint without reading them through.
+- With several archives, `expand`'s published names (`X`, `X 2`) follow which finishes first, as in the app; tool rows
+  count East Asian ambiguous characters as one column; off a terminal, notes come in the order archives finish.
+
+## 2026-12-19, later: `extract` runs its archives together (1.3)
+
+`unwrap extract -d DIR A B …` runs them through the same admission as `expand` and the app, in turns only where their
+paths may meet (`DESIGN.md`, "Archives together"). M3 Ultra (24P+8E),
+release build, `Tools/compare-runs`, 3 rounds, minimum wall times. Eight disjoint ZIPs each time; "in turn" is one
+process per archive (the old behaviour plus 7 process starts, ~5 ms each); "expand together" copies the ZIPs beside
+themselves and expands them (`unwrap A B …`, the app's path); 1.2.1 is the release's tool, which ran `-d` archives in turn.
+
+| Archives | together | in turn | expand together | 1.2.1 |
+|---|---|---|---|---|
+| SDK frameworks split by framework (33,552 files, 298 MB: small files) | 0.36 s | 0.44 s | 0.43 s | 0.36 s |
+| 8 × one 50 MB text file (4 MB ZIPs) | 0.15 s | 0.21 s | 0.30 s | 0.14 s |
+| 8 × one 100 MB base64 file (77 MB ZIPs, deflate -1) | **0.75 s** | 1.65 s | 0.90 s | 1.58 s |
+
+Where one archive leaves the machine idle (one large file: a single decoding stream each), eight together take 2.1×
+less time than in turn. Small files are bound by the volume's file-system lanes, which one archive already fills
+(the admission runs many-entry archives in turn on one container): no gain, no loss. Instructions match 1.2.1's
+(13.3 against 13.2 G; 11.6 against 11.5 G): footprints and turns cost nothing measurable. After the review's fixes
+(footprints from cleaned, folded paths, folder entries), the framework set again: 0.41 s against 1.2.1's 0.38 s in one
+interleaved run, 13.4 against 13.2 G instructions (each of its 33,552 names cleaned and folded: ~0.1 G). `extract`
+together beats `expand` together because nothing is staged, published, or copied.
+
+200 disjoint ZIPs of 500 small files (the review's case), 3 rounds:
+
+| Run | Wall | CPU | Instructions | Peak memory |
+|---|---|---|---|---|
+| together, before | 6.16–14.1 s | 16.5 s | 127 G | 39 MiB |
+| together, after | **2.35 s** | 11.5 s | 83.6 G | 55 MiB |
+| 1.2.1, one process, in turn | 2.44 s | 11.6 s | 82.7 G | 9.5 MiB |
+| `expand` together | 2.74 s | 12.6 s | 86.5 G | 27.5 MiB |
+
+The extra CPU was the turns' bookkeeping: every event (an archive saying its footprint, starting, ending) re-checked
+every waiting archive against every earlier one with set intersections under the lock. Disjoint archives never stop
+the check early, so 200 waiters × 200 earlier archives × 5 intersections of 500 paths, hundreds of times (two thirds
+of the samples). Meetings are now found once, as each archive says its footprint, by looking its paths up in an index
+of those said before (`ExtractionFootprintIndex`), and kept as each archive's set of earlier ones it waits for; a
+waiter's check is two comparisons. Small files gain nothing together (the volume's lanes are the limit, as in turn);
+the memory is 200 archives open at once and the index's 100,000 paths.
+
+## 2026-12-19, late night: the tool takes several archives as the app does (1.3)
+
+`unwrap A B C` expands them together through `ExpansionAdmission.shared`, a row each on a terminal
+(`DESIGN.md`, "Archives together"). M3 Ultra (24P+8E), release build.
+
+| Run | Time | Notes |
+|---|---|---|
+| Xcode `.xip` and `.aea` together, rows | 20.2 s | the `.xip` first (~10 s), the `.aea` waiting for its writing, then ~9.9 s: the app's order and times (8.5 + 10.2 s) |
+| Xcode `.aea` alone, rows against `--no-progress`, both in a pty, alternated | 9.10, 9.52 s against 9.35, 9.02 s | instructions 1,021.5 and 1,020.4 G against 1,022.0 G twice: rows cost nothing measurable |
+| A 2,171-entry ZIP, rows against none | 0.08–0.09 s | +24–34 M instructions: Foundation's number formats loading (ICU) and the summary, once |
+
+Rows are redrawn every 250 ms from polled counters (one `ioctl` for the size and one `write` per tick); nothing
+changes where standard error isn't a terminal (pipes, files, `compare-cli`).
+
+## 2026-12-19, night: performance pass against 1.2.1, and late opens
+
+M3 Ultra (24P+8E), macOS 27.3, load 2–10 (`corespotlightd` at 2+ cores much of the time). 1.2.1 is the installed
+release (`/Applications/Unwrap.app`); the new build is `mise run build --release`.
+
+**One Xcode archive, the tool** (`Scripts/compare-cli --runs 4 xcode`, `~/Scratch/unwrap-compare.noindex/2026-12-19-2006`):
+
+| Archive | 1.2.1 | 1.3 | Instructions | CPU s |
+|---|---|---|---|---|
+| Xcode 27.3 RC `.xip` | 11.24 ± 0.65 s | 11.32 ± 0.75 s | 1.40 → 1.41 T (+0.7%) | 143.0 → 146.1 |
+| Xcode 27.3 RC `.aea` | 8.64 ± 0.25 s | 8.71 ± 0.45 s | 1.02 → 1.03 T (+1.0%) | 113.1 → 113.1 |
+
+Where the instructions went (exact counts from `/usr/bin/time -l`, the `.aea`, alternated): 1.2.1 1,019.9 and 1,021.1 G;
+1.3 with positioned reads (`--read-mode read`) 1,022.6 and 1,023.6 G; 1.3 as shipped (mapped segments) 1,024.4–1,029.2
+G. The mapping (2026-12-19, `InputFile.mappingCanFault`) faults each 16 KB page once though every segment is asked
+for ahead (`willNeed`): 132,587 page faults against 28, 1.7 GB more resident (file pages), 2–8 G kernel instructions,
+at the same cycles (401–404 G every run), system time, and wall time, for 200 MB less peak footprint (1.26 against
+1.46–1.55 GB) and no read buffers or `pread`s. Kept. The rest is within 0.2% of 1.2.1, the noise of a 32-thread run.
+
+**One Xcode archive, the app** (`mise run bench --app`, alternated): `.aea` 8.96 and 8.84 s (1.2.1) against 8.86 and
+8.40 s; `.xip` 10.17 and 10.15 s against 10.28 and 10.09 s.
+
+**Small archives** (`compare-cli --runs 6 sdk xar stuffit`): every time within noise. Instructions swing ±4% both ways
+between runs of the same path on the SDK tree (6,649 items: ditto's ZIP −2.6%, Info-ZIP's +4.1%). The StuffIt rows
+each grew by the same ~8 M instructions, a cost per launch: `unwrap --version` runs 67.7 M instructions against 61.5 M
+(about 1.5 ms). A launch's ~7 ms is dyld binding (~3.8 ms; 20 K fixups against 17 K) and swift-argument-parser
+building the command tree (~2 ms, `ArgumentSet.init`): 1.3's subcommands (expand, extract, list, cat, test, info,
+decrypt) and a 22% larger `__text` (5.74 → 7.02 MB). Not changed: hand-parsing is against the rules, and the
+libraries' binding stays through the umbrella.
+
+**Late opens** (`~/Scratch/parallel-expand.noindex/run-late.sh`: the app launched expanding the `.aea`, another archive
+opened in it 2 s later as the Finder does):
+
+| Run | The `.aea`'s own time | The late one |
+|---|---|---|
+| Alone | 8.55, 9.12 s | — |
+| A 611-entry ZIP opened 2 s in | 8.85, 8.32 s | 0.12 s, started at once |
+| Xcode's `.xip` opened 2 s in | 8.47 s | 16.70 s from its open: waited for the first's writing, then ~10.2 s (alone-speed) |
+
+Inspecting both Xcode archives opened together: the first read 1.61 s (alone 1.6–1.9 s), the second 3.49 s from its
+open (read in turn). Three archives inspected one after another (2 s apart) made one window of three tabs.
+
+## 2026-12-19, late: many archives at once (1.3)
+
+Archives opened together (one Finder open; `~/Scratch/parallel-expand.noindex/run-app.sh`, wall from launch to each
+archive's log line; M3 Ultra 24P+8E, 256 GB, one volume):
+
+| Set | Before (each takes the machine) | 1.3 (`ExpansionAdmission`) | In turn |
+|---|---|---|---|
+| 4 Xcode archives (2 `.aea`, 2 `.xip`, 167 K entries each) | 64.3 s | 40.1 s, ready at 12.0 / 23.3 / 30.4 / 40.1 s | 38.9 s (sum alone) |
+| 2 Xcode archives | 17.8 s | not re-measured (slots alone: 18.8 s) | 18.9 s |
+| 8 × 400 MB single-file `.xz` | 2.47 s | 2.74 s | ~17 s (2.17 s each) |
+
+Many-file archives on one volume run in turn (each starts as the last reaches its passes): together they took as long
+(2) or 1.65× (4), because file creation inside APFS is the limit and nothing the process sees (lanes, CPU) says so.
+Archives of few large files run together. Design: `DESIGN.md`, "Archives together".
+
+**Before the design** (Xcode archives, 167 K entries, 10 GB written, 3.8 GB stored; `unwrap extract` unless "the
+app"):
+
+| Run | Wall |
+|---|---|
+| One `.aea` alone | 8.9–9.1 s (79.6 s user, 35 s sys: ~12.5 cores busy) |
+| 2 / 4 / 6 processes at once, defaults | 18.6 / 62.3 / 134.9 s |
+| 4 processes at once, budget split (6 writers, 8 decoders, 1–2 lanes each; post passes still 6 each) | 41.5 / 39.6 s |
+| 2 `.aea`, one after the other / 2 processes at once, half budget each | 17.2 / 17.3 s, same CPU (227 s) |
+| 2 `.aea` at once, one on the SSD, one on an APFS RAM disk (alone 8.9 / 7.7 s) | 12.1 s (~25 cores busy) |
+| The app, archives opened together: 1 / 2 / 4 | 8.7 / 17.8 / 64.3 s (the last archive's own time) |
+| The app, a 400 MB single-stream `.xz`: 1 alone / 8 together | 2.17 / 2.47 s (7× the throughput) |
+
+Past APFS's peak of about 6 creators, contention collapses throughput; splitting lanes alone didn't fix it (41.5 s)
+because post passes and inline jobs weren't bounded. Across containers runs overlap up to the CPU.
+
+**Admission, each iteration** (4 Xcode archives, two `.aea` and two `.xip`, one volume; 8 × 400 MB `.xz`):
+
+| Admission | 4 Xcode | 8 `.xz` |
+|---|---|---|
+| None (each expansion takes the machine) | 64.3 s | 2.47 s |
+| `VolumeSlots` only, no admission | 44.7 s | — |
+| Saturation (the lanes' backlog) from the first write | all 4 admitted (no backlog while decoders ramp) | — |
+| Settle scaled by entries, single-tick fraction | a third let in by noise | one per 200 ms |
+| Windowed fraction, doubling for every kind | 41.2 s (two at once at the tail) | — |
+| Heavy archives 1 per step | 39.7 s (pairs) | — |
+| **Shipped: many entries in turn, few entries doubling** | **40.1 s** (ready at 12.0 / 23.3 / 30.4 / 40.1 s) | **2.74 s** |
+| In turn, each alone (sum) | 38.9 s (8.98 + 9.95 + 9.54 + 10.41) | ~17 s |
+
+`VolumeSlots` cost a lone extraction +2.5% instructions and one `fstatfs` on Disk's 32 KB one-file row (2.28 → 2.33
+M); the 2,000- and 20,000-file rows were unchanged or better (`Disk/RESULTS.md`).
+
+## 2026-12-19, night: continuous zoom
+
+Apple M3 Ultra, the Release build on `Xcode_27.3_Release_Candidate.aea`, launched with `-FrameProbe YES -MapZoomProbe
+YES` (once the archive is read, 90 zoom steps of 6% into the view's centre 8 ms apart, to about 190×, settled, then 90
+back out), os_signposts recorded with xctrace (design: `DESIGN.md`, "Data colors", "Zoom"). Targets were Layout p95
+≤ 5 ms and Draw ≤ 1.5 ms: Layout meets it, Draw (p50 3.14 ms) doesn't, though every draw fits a 120 Hz frame.
+
+| Signpost | Count | p50 | p95 | Max |
+|---|---|---|---|---|
+| Layout (a snapshot for the transform) | 62 | 0.42 ms | 3.23 ms | 3.86 ms |
+| Draw (the base canvas) | 199 | 3.14 ms | 4.94 ms | 5.99 ms |
+| Apply | 62 | 0.01 ms | 0.03 ms | 0.05 ms |
+| ZoomProbe (each direction, 90 steps) | 2 | 911 ms | | |
+
+A layout runs about one step in three (a new snapshot only when the scale leaves [0.8, 1.25] of the last one's or the
+view leaves its overscan), off the main actor; every draw is under the 8.3 ms of a 120 Hz frame. The first runs of the
+probe crashed: opening a run of small items whose own first members merge into a run again found the outer run's
+cached layout (keyed by parent and first member) and opened it without end, a stack overflow in `Walk.place`. Runs are
+now keyed by both ends and open with their largest member alone, so each inner run is smaller;
+`UnwrapArchiveTests`' "a small item inside runs within runs has its own place" hangs with the old key.
+
+## 2026-12-19, evening: the map's cells and HDR
+
+Same machine, build, archive, and recording as below (screen locked, 60 Hz; the os_signpost instrument for 7 s), after
+the map's cells became rounded, bordered, and translucent (three paths per palette entry instead of one) and the
+brighter palette (DESIGN.md, "Data colors"). One run each:
+
+| Map signpost | Flat fills (below, three runs) | Cells, SDR | Cells, HDR |
+|---|---|---|---|
+| Draw (main) p50 | 0.85–1.09 ms | 0.91 ms | 0.93 ms |
+| Draw max | 1.23–1.34 ms | 1.36 ms | 1.56 ms |
+| Layout (off main, builds the paths) p50 | 1.9–2.7 ms | 2.25 ms | 2.22 ms |
+| Transition frame p50 | 0.14 ms | 0.20 ms | 0.19 ms |
+
+The Draw interval measures what the canvas records on the main thread; rasterizing happens later in the render
+server and isn't in it. HDR can't be seen on a locked screen: whether it reaches the display needs a look on an
+awake XDR display.
+
+## 2026-12-19, later: the inspector
+
+M3 Ultra (24P+8E), macOS 27.3, `mise run build --release`, Xcode 27.3 RC's `.aea` (167,552 entries) opened in the
+inspector (`-OpenAction inspect -FrameProbe YES`), recorded with xctrace's os_signpost instrument for 7 s from launch
+(`record.sh` in the session's scratch: launch, attach, open after 2.5 s). **The screen was locked for every run**, so
+AppKit ran its update cycles at 60 Hz (a 16.2 ms budget), not 120: these runs show the map's own costs, and 120 Hz
+remains to be confirmed on an awake, unlocked display (`Tools/frames --trace … --process Unwrap --warmup 0.3 --list`,
+whose `target_ms` should then read about 8.1).
+
+- **Reading**: 1.89–1.92 s from open to the last entry (the app's log line), the map laid out about 14 times on the
+  way and 6 transitions while streaming.
+- **Frames** (`Tools/frames`, after the first 0.3 s), the last three runs: 389–397 frames, p99 19.6–19.9 ms, max
+  24.6–28.0 ms; one or two frames over 1.5× per run: the window's first appearance (about 385 ms in, every run) and,
+  in one of three, the frame where reading ends (1,936 ms, 25.4 ms).
+- **The map's own work** (its signposts, category `inspection`, Begin/End pairs; the three runs of the final build):
+  Layout (off the main actor, 14 per read) p50 1.9–2.7 ms, max 3.5–6.9 ms; Draw (main) p50 0.85–1.09 ms, max
+  1.23–1.34 ms; Apply (main) 0.02 ms, max 0.03; a transition frame 0.14 ms, max 0.21; ingesting the feed's batches
+  (off the main actor) up to 20.6–26.6 ms for a burst. Time Profiler (before the review's changes): the main thread
+  busy about 390 ms of 6 s, about 1 ms per frame.
+- **What the window's first frame spends** (Time Profiler with the signposts, the 143 ms gap at the open): 91 of 127
+  main-thread samples in making the inspector window (the app delegate's observation creating the `NSWindow` and its
+  SwiftUI hierarchy, type metadata, generic instantiation); the later 25–28 ms gaps held about 17 samples each, mostly
+  SwiftUI layout and text.
+
+What changed to get here: the pump and layouts moved from the cooperative pool (where the walk's decoding left a 33 ms
+timer running every 300 ms) to a queue of the document's own; the base canvas stays in the hierarchy under
+transitions (a swap cost a 6.9 ms first draw); after the adversarial review, the main actor takes only a small lock of
+its own (it had waited behind layouts on resize and zoom), and the reader's calls are `@concurrent` (they ran on the
+main actor from the feature's task). `LESSONS.md`, 2026-12-19, "The inspector".
+
+## 2026-12-19: inspection and the selection followups, no app regression
+
+M3 Ultra (24P+8E), macOS 27.3, load 2–5. New: `mise run build --release` of the tree with `unwrap`'s inspection
+subcommands, the selection followups, and NativeAEA's mapped segments (later with `willNeed` per segment). The CLI's full
+comparison against 1.2.1 and the other tools is in `COMPARISONS.md`, 2026-12-19. Nothing is slower outside noise. The
+`.aea` is 5% faster and peaks 207 MiB lower; that took one fix found by the comparison (mapped segments faulted page
+by page: `NativeAEA/RESULTS.md`, "Later the same day").
+
+`mise run bench`, one round, every default archive through the app (app seconds from its log line): the SDK-shaped
+set 0.156–0.260 s (aar 0.168, ditto zip 0.177, 7z 0.252, tar.lzma 0.260), archive-coverage 0.054–0.073 s, big.7z
+0.875 s, sg2 1.207 s, VTK 0.984 s, each within the run-to-run spread of the 2026-12-18 rows. Per-row output:
+`~/Scratch/jobs.noindex/unwrap-final.log`.
+
+One file out of Xcode's `.aea` (`unwrap extract … -- …/SDKSettings.json`): 8,315 heap allocations in the whole
+process, none per entry walked (`NativeArchives/RESULTS.md`, 2026-12-19).
+
 ## 2026-12-18: the `.xip` fixed, howfar cleared, and what the margins are made of
 
 M3 Ultra (24P+8E), macOS 27.3. New: `mise run build --release` with Disk's passes spread and given their own width

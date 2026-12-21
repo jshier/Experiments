@@ -41,6 +41,14 @@ public struct RarArchive: Sendable {
         }
     }
 
+    /// Where an entry named `name` is extracted, relative to the destination: unrar's `ConvertPath` (past the last
+    /// `/../`, a `//server/share/` prefix, leading `.`s and `/`s), then cleaned as Disk cleans names; `nil` when nothing
+    /// is left. For callers that must know an archive's paths before extracting it (archives extracted together into one
+    /// directory).
+    public static func destinationPath(of name: RawSpan) -> [UInt8]? {
+        RarPaths.destination(name)
+    }
+
     /// The volume set a file's name says it belongs to, without opening it, as unrar names volumes: new numbering's
     /// `name.partN.rar` (`backup.part03.rar`: first volume `backup.part01.rar`, set `backup`), old numbering's
     /// `name.rar` and `name.r00` … `name.z99` (`backup.r07`: first volume `backup.rar`). A plain `name.rar` is its own

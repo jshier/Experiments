@@ -16,14 +16,39 @@ extension ParallelStreamSource {
     /// Slots beyond one per decoder: how far decoding may run ahead of the unit being handed out.
     static var extraSlots: Int { 2 }
 
+    /// LZ4: the decoded bytes a run of a frame's blocks reaches before another starts: 512 KiB (128 KiB for tests'
+    /// small units), or one block where blocks are larger.
+    static func lz4UnitTarget(blockMaximum: Int, smallUnits: Bool) -> Int {
+        max(blockMaximum, smallUnits ? 128 << 10 : 512 << 10)
+    }
+
+    /// LZ4: whether a block (`blockBound` decoded bytes at most, `blockBytes` with its header and checksum) starts a new
+    /// run after one of `bound` and `bytes`: when either would pass the target. A run then decodes to at most the target,
+    /// and its bytes are at most a block's past it (a stored block's 8 bytes of header and checksum are counted, so runs
+    /// of tiny stored blocks stay within a read buffer).
+    static func lz4ClosesUnit(bound: Int, bytes: Int, blockBound: Int, blockBytes: Int, target: Int) -> Bool {
+        bound + blockBound > target || bytes + blockBytes > target
+    }
+
+    /// LZ4: the most the block whose header word is `value` decodes to (``LZ4FrameBlocks/decodedBound(header:blockMaximum:)``),
+    /// a compressed one also at most what the frame's stated content size leaves after its stored bytes so far
+    /// (`storedBefore`; compressed blocks may decode to nothing). A run bounded so groups small blocks into runs of
+    /// their real size; one decoding past it overflows its slot (``BytesError/mismatch``: past the stated size).
+    static func lz4BlockBound(header value: UInt32, frame: LZ4FrameDescriptor, storedBefore: Int) -> Int {
+        let bound = LZ4FrameBlocks.decodedBound(header: value, blockMaximum: frame.blockMaximum)
+        guard value & 0x8000_0000 == 0, let contentSize = frame.contentSize else { return bound }
+        return min(bound, max(0, contentSize - storedBefore))
+    }
+
     /// A source for the compressed stream `file` of the stage's input: a ``ParallelStreamSource`` when its units decode
     /// independently (a multi-block `.xz` file, a `.zst` file of several frames, a `.bz2` file of 1 MiB or more,
-    /// an `.lz` file of several members) and at least two decoders fit the budget, a ``StreamBlockSource`` otherwise. Both hand out the same blocks, in the same
+    /// an `.lz` file of several members, an `.lz4` file of independent blocks, two runs or more) and at least two
+    /// decoders fit the budget, a ``StreamBlockSource`` otherwise. Both hand out the same blocks, in the same
     /// pool sizing, with the same contract.
     ///
     /// Reads a little of the stream through the stage first: an `.xz` file's indexes (from its end), a `.zst` file's
     /// first two frames' headers and block headers, a `.bz2` file's header, an `.lz` file's members' trailers and headers
-    /// (from its end). Anything irregular (an index that doesn't
+    /// (from its end), an `.lz4` file's first frame's header and block headers. Anything irregular (an index that doesn't
     /// check out, a frame that doesn't walk, a read that fails) chooses the source decoding in order, which then reports
     /// it as it always has.
     ///
@@ -185,6 +210,81 @@ extension ParallelStreamSource {
             else { return nil }
             // Slots for most blocks' bytes as handed out (a `-9` block's 900,000 bytes, a few times over through runs).
             return Shape(plan: .bzip2, units: .max, slotCapacity: 4 << 20, readCapacity: bzip2Reach, stateSize: 8 << 20)
+        case .lz4Frame:
+            // The first frame: independent blocks and no dictionary. Then the units the producer would queue, counted by
+            // walking the headers as it does: at least two (or the stream decodes in order), and, when the stage maps
+            // its input (no reads), up to the decoders, so a stream of fewer units starts only as many.
+            var bytes: [UInt8] = []
+            guard read(0, min(LZ4FrameDescriptor.maximumSize, file.count), &bytes), bytes.count >= 4,
+                  UInt32(littleEndian: bytes.span.bytes.load(fromByteOffset: 0, as: UInt32.self)) == LZ4FrameDescriptor.magic,
+                  let first = try? LZ4FrameDescriptor(parsing: bytes.span.bytes), first.independentBlocks, !first.hasDictionary
+            else { return nil }
+            let target = lz4UnitTarget(blockMaximum: first.blockMaximum, smallUnits: smallUnits)
+            let limit = unsafe mapped != nil ? max(2, decoders) : 2
+            var units = 0
+            var exact = false
+            var position = 0
+            func word(_ offset: Int, _ bytes: inout [UInt8]) -> UInt32? {
+                guard read(offset, 4, &bytes) else { return nil }
+                return UInt32(littleEndian: bytes.span.bytes.load(fromByteOffset: 0, as: UInt32.self))
+            }
+            frames: while units < limit {
+                if position == file.count {
+                    exact = true
+                    break
+                }
+                // Bytes that aren't a frame's or a skippable frame's magic (a legacy frame, trailing bytes) aren't
+                // counted: the producer decodes the rest in order from there.
+                guard let magic = word(position, &bytes) else { break }
+                if magic & 0xFFFF_FFF0 == LZ4FrameDescriptor.skippableMagic {
+                    guard let size = word(position + 4, &bytes), Int(size) <= file.count - position - 8 else { break }
+                    position += 8 + Int(size)
+                    continue
+                }
+                guard magic == LZ4FrameDescriptor.magic, read(position, min(LZ4FrameDescriptor.maximumSize, file.count - position), &bytes),
+                      let frame = try? LZ4FrameDescriptor(parsing: bytes.span.bytes), !frame.hasDictionary
+                else { break }
+                let runs = frame.independentBlocks && frame.contentChecksum == first.contentChecksum && frame.blockMaximum <= target
+                let checksumSize = frame.blockChecksums ? 4 : 0
+                var offset = position + frame.size
+                var run = (bound: 0, bytes: 0)
+                var stored = 0
+                while true {
+                    guard let value = word(offset, &bytes) else { break frames }
+                    offset += 4
+                    if value == 0 {
+                        if frame.contentChecksum {
+                            guard file.count - offset >= 4 else { break frames }
+                            offset += 4
+                        }
+                        break
+                    }
+                    let size = Int(value & 0x7FFF_FFFF)
+                    let blockBytes = 4 + size + checksumSize
+                    guard size <= frame.blockMaximum, blockBytes - 4 <= file.count - offset else { break frames }
+                    if runs {
+                        let blockBound = lz4BlockBound(header: value, frame: frame, storedBefore: stored)
+                        if value & 0x8000_0000 != 0 { stored += size }
+                        if run.bytes > 0, lz4ClosesUnit(bound: run.bound, bytes: run.bytes, blockBound: blockBound, blockBytes: blockBytes, target: target) {
+                            units += 1
+                            run = (0, 0)
+                        }
+                        run.bound += blockBound
+                        run.bytes += blockBytes
+                    }
+                    offset += blockBytes - 4
+                }
+                // The frame's last run (or its only unit, decoded in order).
+                units += 1
+                position = offset
+            }
+            guard units >= 2 else { return nil }
+            // Slots for a run and the decoder's slack; read buffers for a run's bytes (at most a block's past the target:
+            // ``lz4ClosesUnit``) and its frame's end mark and checksum. No codec: blocks decode from their bytes alone.
+            return Shape(
+                plan: .lz4(unitTarget: target, contentChecksums: first.contentChecksum), units: exact ? units : .max,
+                slotCapacity: target + LZ4FrameBlocks.slack, readCapacity: target + 64, stateSize: 4 << 10
+            )
         default:
             return nil
         }

@@ -85,7 +85,7 @@ import Testing
     /// the replacement is under way (the planner past `beginLargeFile`, or the small replacement's write started: its
     /// writer is past its wait for X); nothing else opens it but the time limit's cancellation, a rescue. The wait used
     /// to last until a rescue: with one writer, every time. (Until 2026-12-11 a watchdog rescued after 3 s of wall
-    /// clock, which a full run's load outlasted: Writeups/Timing-Tests-Plan-2026-12-11.md.)
+    /// clock, which a full run's load outlasted: LESSONS.md, 2026-12-11.)
     @Test(.ownThreads(timeLimit: .minutes(2)), arguments: [(Replacement.large, 1), (.large, 2), (.large, 4), (.largeEarly, 1), (.largeEarly, 2), (.small, 2), (.small, 4)])
     func aWaitTakesFilesTheirWriterHoldsPrepared(_ replacement: Replacement, _ writers: Int) async throws {
         var rescues = 0

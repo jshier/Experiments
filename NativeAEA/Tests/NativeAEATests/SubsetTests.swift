@@ -15,16 +15,26 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
     var asked: [String] = []
     var selected: [String] = []
     var ordinals: [Int] = []
+    /// Each asked entry's kind and link target, in order.
+    var kinds: [FilteredEntryKind] = []
+    var linkTargets: [String?] = []
 
     init(_ decide: @escaping (String, FilteredEntryKind, Int) -> Bool) {
         self.decide = decide
     }
 
-    func selects(_ path: RawSpan, kind: FilteredEntryKind, ordinal: Int) -> Bool {
+    func selects(_ path: RawSpan, kind: FilteredEntryKind, linkTarget: RawSpan?, ordinal: Int) -> Bool {
         // Unsafe: the path's bytes, copied during the call. Safe: valid for the call.
         let name = path.withUnsafeBytes { unsafe String(decoding: $0, as: UTF8.self) }
         asked.append(name)
         ordinals.append(ordinal)
+        kinds.append(kind)
+        // Unsafe: the target's bytes, copied during the call. Safe: valid for the call.
+        if let linkTarget {
+            linkTargets.append(linkTarget.withUnsafeBytes { unsafe String(decoding: $0, as: UTF8.self) })
+        } else {
+            linkTargets.append(nil)
+        }
         let answer = decide(name, kind, ordinal)
         if answer { selected.append(name) }
         return answer
@@ -68,6 +78,10 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
         _ = try await extract(everything, options)
         #expect(try readTree(root(everything), including: parts) == fullTree, "\(label): everything selected")
         #expect(all.ordinals == Array(0..<all.ordinals.count), "\(label)")
+        // Symbolic links, and only they, come with a target.
+        for (index, kind) in all.kinds.enumerated() {
+            #expect((kind == .symbolicLink) == (all.linkTargets[index] != nil), "\(label): \(all.asked[index]), \(kind)")
+        }
 
         // The first name of each hard-linked file refused (its other names selected), and every third other entry.
         let order = all.asked.map { RecordingFilter.destinationPath($0, dropping: prefix) }
@@ -213,6 +227,22 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
         #expect(differences.isEmpty, "\(differences)")
         // The folder and the two links: the refused files aren't counted.
         #expect(statistics.entries == 3 && statistics.files == 2, "\(statistics.entries) entries, \(statistics.files) files")
+    }
+
+    /// The filter is given a symbolic link's target as stored, refused or selected, and no target for a hard link or a
+    /// file.
+    @Test(arguments: [false, true]) func symbolicLinkTargets(selected: Bool) async throws {
+        let directory = try TemporaryDirectory(prefix: "StreamFilterLinkTests", resolvingSymbolicLinks: true)
+        defer { directory.remove() }
+        let bytes = TarEdgeTests.entry("d/f", Array("abc".utf8)) + TarEdgeTests.entry("d/s", type: "2", link: "../d/./f")
+            + TarEdgeTests.entry("d/l", type: "1", link: "d/f") + [UInt8](repeating: 0, count: 1024)
+        let archive = try TarEdgeTests.archive(bytes, in: directory)
+        defer { archive.close() }
+        let filter = RecordingFilter { name, _, _ in selected || name != "d/s" }
+        _ = try await Self.extract(archive, into: directory.path("out"), filter: filter)
+        #expect(filter.asked == ["d/f", "d/s", "d/l"])
+        #expect(filter.kinds == [.file, .symbolicLink, .hardLink])
+        #expect(filter.linkTargets == [nil, "../d/./f", nil])
     }
 
     /// tar link chains (`l1 -> f`, `l2 -> l1`), each way of refusing some of them: what's selected is made.

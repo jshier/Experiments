@@ -1,5 +1,6 @@
 import BytesAsync
 import BytesTesting
+import BytesTestSupport
 import Disk
 import DiskTestSupport
 import Foundation
@@ -78,65 +79,6 @@ final class GatedSource: ContentSource, PieceSource, @unchecked Sendable {
     struct Events: Sendable {
         var started: [Int] = []
         var released: [Int] = []
-    }
-}
-
-/// A value tests wait on without polling: ``until(_:)`` returns once the value satisfies a condition, woken by the
-/// ``update(_:)`` that made it so, or once the waiting task is cancelled (a time limit's cancellation ends the wait, and
-/// the test's expectations then fail).
-final class Watched<Value: Sendable>: Sendable {
-    private struct Waiter {
-        let condition: @Sendable (Value) -> Bool
-        let continuation: CheckedContinuation<Void, Never>
-    }
-
-    private struct State {
-        var value: Value
-        var waiters: [Int: Waiter] = [:]
-        var next = 0
-    }
-
-    private let state: Mutex<State>
-
-    init(_ value: Value) { state = Mutex(State(value: value)) }
-
-    var value: Value { state.withLock { $0.value } }
-
-    /// Changes the value and resumes every waiter whose condition now holds.
-    func update(_ body: (inout Value) -> Void) {
-        let ready = state.withLock { state -> [CheckedContinuation<Void, Never>] in
-            body(&state.value)
-            var ready: [CheckedContinuation<Void, Never>] = []
-            for (id, waiter) in state.waiters where waiter.condition(state.value) {
-                ready.append(waiter.continuation)
-                state.waiters[id] = nil
-            }
-            return ready
-        }
-        for continuation in ready {
-            continuation.resume()
-        }
-    }
-
-    /// Suspends until `condition` holds for the value (at once if it does), or the task is cancelled.
-    func until(_ condition: @escaping @Sendable (Value) -> Bool) async {
-        let id = state.withLock { state in
-            defer { state.next += 1 }
-            return state.next
-        }
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                // Cancelled before this registers: the handler found nothing to resume, so resume here.
-                let now = state.withLock { state -> Bool in
-                    if condition(state.value) || Task.isCancelled { return true }
-                    state.waiters[id] = Waiter(condition: condition, continuation: continuation)
-                    return false
-                }
-                if now { continuation.resume() }
-            }
-        } onCancel: {
-            state.withLock { $0.waiters.removeValue(forKey: id) }?.continuation.resume()
-        }
     }
 }
 

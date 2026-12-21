@@ -100,6 +100,8 @@ let benchmarks: @Sendable () -> Void = {
         var options = ExtractionSettings()
         options.writers = 24
         options.fileSystemWidth = width
+        // A pool as wide as the row (the container's, ``VolumeSlots/defaultWidth``, would cap it).
+        options.volumeSlots = VolumeSlots(width: width)
         register("Workers: 20,000 small files: 24 writers, width \(width)", tree: Trees.small20k, iterations: 3, options: options)
     }
     for writers in [1, 2, 4, 8, 16, 32] {

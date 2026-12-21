@@ -730,8 +730,12 @@ struct SevenZipExtractor: ~Copyable {
         let entryPath = try rethrowing(as: SevenZipError.init, from: path.span.bytes.extracting(0..<count)) {
             bytes throws(DiskError) in try EntryPath(validating: bytes)
         }
-        // Every named entry's, as Archive Utility counts them (dropped duplicates and failures included).
-        record.topLevel.add(path.span.bytes.extracting(0..<count))
+        // Every named entry's, as Archive Utility counts them (dropped duplicates and failures included), after the
+        // components Disk strips (an entry with none left isn't made).
+        let named = path.span.bytes.extracting(0..<count)
+        if let start = EntryPath.strippedStart(of: named, components: options.disk.strippedComponents) {
+            record.topLevel.add(named.extracting(droppingFirst: start))
+        }
         let tag = entry.index
         var metadata = EntryMetadata(mode: mode(of: entry))
         if options.restoresTimestamps, entry.kind != .symbolicLink || options.restoresLinkTimestamps {

@@ -101,8 +101,10 @@ struct ArchiveStreamWriter {
 
     /// A file; `diskCompression` and `flags` as Xcode's archive has them (`AFT1` 14, `FLG1` 0x20); `cluster`, a hard-link
     /// cluster (`HLC8`: every name of one file carries it, the first with the contents).
+    /// `attributes`: extended attributes (an `XAT` blob after the contents), each name and value.
     mutating func file(
-        _ path: String, _ data: [UInt8], mode: UInt16 = 0o644, diskCompression: UInt8? = nil, flags: UInt8? = nil, cluster: UInt64? = nil
+        _ path: String, _ data: [UInt8], mode: UInt16 = 0o644, diskCompression: UInt8? = nil, flags: UInt8? = nil, cluster: UInt64? = nil,
+        attributes: [(name: String, value: [UInt8])] = []
     ) {
         var fields = Self.common("F", path, mode: mode)
         if let cluster { fields += Self.field("HLC", "8", cluster, as: Byte8.self) }
@@ -111,9 +113,16 @@ struct ArchiveStreamWriter {
         } else {
             fields += Self.field("DAT", "B", UInt32(data.count), as: Byte4.self)
         }
+        // Each attribute: its size (itself included), its name with a NUL, its value.
+        var blob: [UInt8] = []
+        for attribute in attributes {
+            blob.append(UInt32(4 + attribute.name.utf8.count + 1 + attribute.value.count), as: Byte4.self, .littleEndian)
+            blob += Array(attribute.name.utf8) + [0] + attribute.value
+        }
+        if !blob.isEmpty { fields += Self.field("XAT", "A", UInt16(blob.count), as: Byte2.self) }
         if let flags { fields += Self.field("FLG", "1") + [flags] }
         if let diskCompression { fields += Self.field("AFT", "1") + [diskCompression] }
-        entry(fields, blobs: data)
+        entry(fields, blobs: data + blob)
     }
 
     mutating func link(_ path: String, to target: String, mode: UInt16 = 0o755) {

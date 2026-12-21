@@ -115,7 +115,7 @@ enum StreamSourceFixtures {
         while start < data.count {
             let end = min(data.count, start + frameSize)
             var compressor = try! Compressor(for: .zstd(level: 3))
-            var frame = [UInt8](repeating: 0, count: (end - start) * 2 + 4_096)
+            var frame = [UInt8](repeating: 0, count: (end - start) * 2 + 4096)
             let count = try! frame.withOutputRawSpan { span throws(BytesError) -> Int in
                 try compressor.compressAll(data.span.bytes.extracting(start..<end), into: &span)
                 return span.byteCount
@@ -133,18 +133,38 @@ enum StreamSourceFixtures {
         // allocates: the counts are flat only at equal decoder counts).
         case "xz": return StreamSourceFixture(original: original, compressed: xzBlocks(original, preset: 3, blockSize: 512 << 10), format: .xz())
         case "zstd": return StreamSourceFixture(original: original, compressed: zstdFrames(original, frameSize: 512 << 10), format: .zstd())
+        // `lz4 -B5`: one frame of independent 256 KiB blocks with a content checksum, decoded in runs of two blocks.
+        case "lz4":
+            let compressed = StreamedFormatFixtures.lz4Frame(original, ["-B5"], key: "stream-source-mixed51-\(megabytes)MiB")
+            return StreamSourceFixture(original: original, compressed: compressed, format: .lz4Frame)
+        // A streaming writer's shape: 4 KiB blocks in a frame whose header says 4 MiB (`lz4 -B4096`'s blocks, its
+        // header's block size made 4 MiB and its checksum byte to match), decoded in runs of 4 MiB by what each block
+        // can decode to, not one block a run by the header's maximum.
+        case "lz4 4 KiB blocks":
+            var compressed = StreamedFormatFixtures.lz4Frame(original, ["-B4096"], key: "stream-source-mixed51-\(megabytes)MiB")
+            precondition(compressed[4] & 0x0C == 0x04, "a 2-byte descriptor")
+            compressed[5] = 0x70
+            compressed[6] = UInt8(truncatingIfNeeded: XXHash32.hash(compressed.span.bytes.extracting(4..<6)) >> 8)
+            return StreamSourceFixture(original: original, compressed: compressed, format: .lz4Frame)
         default: return StreamSourceFixture(original: original, compressed: BZip2Fixtures.compress(original, level: 9), format: .bzip2)
         }
+    }
+
+    /// The formats benchmarked: `.lz4` where Homebrew's (or the distribution's) `lz4` makes the fixture.
+    static var formats: [String] {
+        ["xz", "zstd", "bzip2"] + (ExternalTool.locate("lz4") != nil ? ["lz4"] : [])
     }
 }
 
 /// One compressed stream into NativeAEA's 1 MiB blocks: multi-block `.xz` (`-3`, 512 KiB blocks: `xz -T0`'s shape at
-/// a smaller size), Zstandard in 512 KiB frames (pzstd's shape), and `bzip2 -9` (one stream, its blocks found by
-/// scanning), each decoded in parallel (`ParallelStreamSource`, every core) and in order (`StreamBlockSource`), at 8
-/// and 32 MiB. Setup checks every block against the input.
+/// a smaller size), Zstandard in 512 KiB frames (pzstd's shape), `bzip2 -9` (one stream, its blocks found by scanning),
+/// and `lz4 -B5` (one frame of 256 KiB blocks), each decoded in parallel (`ParallelStreamSource`, every core) and in
+/// order (`StreamBlockSource`), at 8 and 32 MiB; and, at 32 MiB, `.lz4` of 4 KiB blocks in a frame of 4 MiB ones.
+/// Setup checks every block against the input.
 func registerStreamSourceBenchmarks() {
-    for format in ["xz", "zstd", "bzip2"] {
-        for megabytes in [8, 32] {
+    let small = ExternalTool.locate("lz4") != nil ? [("lz4 4 KiB blocks", [32])] : []
+    for (format, sizes) in StreamSourceFixtures.formats.map({ ($0, [8, 32]) }) + small {
+        for megabytes in sizes {
             let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
             for parallel in [true, false] {
                 let name = "Stream source \(format) \(megabytes) MiB: \(parallel ? "parallel" : "in order")"
@@ -171,7 +191,7 @@ func registerStreamSourceBenchmarks() {
 ///     swift package --disable-sandbox benchmark thresholds check --filter 'Allocations:Stream_.*'
 func registerStreamSourceAllocationBenchmarks() {
     let decoders = 10
-    for format in ["xz", "zstd", "bzip2"] {
+    for format in StreamSourceFixtures.formats {
         for megabytes in [8, 32] {
             let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
             let name = "Allocations:Stream_\(format)_parallel_\(megabytes)MiB"

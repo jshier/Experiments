@@ -123,13 +123,13 @@ import FoundationXML
         #expect(ExtractionSink.walkBuffers(held: writers, blockCapacity: 9_362) == 1) // Stored plain: no chunks.
     }
 
-    /// The window by reader when none is asked for: 8 for an extraction (writers hold buffers), four times the decoders
+    /// The window by reader when none is asked for: 8 for an extraction (writers hold buffers), three times the decoders
     /// for a reader that writes nothing; what was asked for, whenever it was.
     @Test func extraBuffersByReader() {
         var options = AEAReadOptions()
         options.decodeThreads = 6
         #expect(options.resolvedExtraBuffers(held: 4) == 8)
-        #expect(options.resolvedExtraBuffers(held: 0) == 24)
+        #expect(options.resolvedExtraBuffers(held: 0) == 18)
         options.extraBuffers = 3
         #expect(options.resolvedExtraBuffers(held: 4) == 3)
         #expect(options.resolvedExtraBuffers(held: 0) == 3)
@@ -137,12 +137,42 @@ import FoundationXML
         #expect(options.resolvedExtraBuffers(held: 0) == 0)
         options.extraBuffers = nil
         options.decodeThreads = 0
-        #expect(options.resolvedExtraBuffers(held: 0) == 4)
+        #expect(options.resolvedExtraBuffers(held: 0) == 3)
         // A caller's extreme count is clamped, not multiplied into a trap.
         options.decodeThreads = .max
-        #expect(options.resolvedExtraBuffers(held: 0) == 4 << 12)
+        #expect(options.resolvedExtraBuffers(held: 0) == 3 << 12)
         options.decodeThreads = .min
-        #expect(options.resolvedExtraBuffers(held: 0) == 4)
+        #expect(options.resolvedExtraBuffers(held: 0) == 3)
+    }
+
+    /// Segments' input when none is asked for: mapped for an archive that isn't encrypted on a volume whose mappings
+    /// can't fault (internal); positioned reads for an encrypted one (decrypting needs a writable copy) or where a
+    /// mapping can fault; what was asked for, whenever it was.
+    @Test func segmentInputByArchive() {
+        var options = AEAReadOptions()
+        #expect(options.input == nil)
+        #expect(options.resolvedInput(encrypted: false, mappingCanFault: false) == .mapped)
+        #expect(options.resolvedInput(encrypted: true, mappingCanFault: false) == .read)
+        #expect(options.resolvedInput(encrypted: false, mappingCanFault: true) == .read)
+        #expect(options.resolvedInput(encrypted: true, mappingCanFault: true) == .read)
+        for input in SegmentInput.allCases {
+            options.input = input
+            for encrypted in [false, true] {
+                for faults in [false, true] {
+                    #expect(options.resolvedInput(encrypted: encrypted, mappingCanFault: faults) == input)
+                }
+            }
+        }
+    }
+
+    /// The temporary directory's volume (internal APFS here) can't fault a mapping: the default maps there.
+    @Test func mappingsOnTheTemporaryVolumeDontFault() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        try Data([1, 2, 3]).write(to: directory.path("file"))
+        let file = try InputFile(FilePath(directory.path("file").path))
+        defer { file.close() }
+        #expect(!file.mappingCanFault)
     }
 
     /// The budget by reader when none is given: an extraction's stays 64 MiB a core (at least 1 GiB); a reader that

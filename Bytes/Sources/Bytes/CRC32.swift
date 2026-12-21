@@ -16,7 +16,8 @@ internal import Builtin
 /// ```
 ///
 /// On Apple silicon it folds 192 bytes per step with carry-less multiplies (`pmull`), twelve 16-byte
-/// lanes at a time, and finishes with the CPU's CRC32 instructions: faster than zlib's `crc32`. Elsewhere
+/// lanes at a time (four lanes under 256 bytes, none under 64), and finishes with the CPU's CRC32 instructions:
+/// faster than zlib's `crc32`. Elsewhere
 /// it uses tables, five interleaved CRCs over 40 bytes per step, as zlib does.
 // The wrappers are `@inlinable` (clients call `_update` directly: −11 instructions a call, CRC-32 of 64 B −14%;
 // 2026-12-05); `_update` and what it calls aren't, which keeps the hardware path chosen at Bytes' build time and the C
@@ -145,6 +146,77 @@ public struct CRC32: Hashable, Sendable {
         #endif
     }
 
+    /// The unconditioned register after eight more bytes, `word` in little-endian order (its low byte first): one
+    /// `crc32x` on Apple silicon, eight byte steps elsewhere.
+    ///
+    /// - Parameters:
+    ///   - register: The register so far.
+    ///   - word: The next eight bytes, loaded little-endian.
+    /// - Returns: The register after them.
+    @inlinable @inline(__always)
+    public static func updateRegister(_ register: UInt32, word: UInt64) -> UInt32 {
+        #if HardwareCRC && arch(arm64) && !Portable
+        UInt32(Builtin.int_aarch64_crc32x(register._value, word._value))
+        #else
+        var register = register
+        for shift in stride(from: 0 as UInt64, to: 64, by: 8) {
+            register = updateRegister(register, byte: UInt8(truncatingIfNeeded: word &>> shift))
+        }
+        return register
+        #endif
+    }
+
+    /// The unconditioned register after `bytes`, inline: on Apple silicon sixteen bytes a step (two `crc32x`), then
+    /// `crc32x`, `crc32w`, `crc32h`, and `crc32b` for the tail; elsewhere `checksum(_:continuing:)`'s path. For
+    /// short runs inside other work (a name's hash, continued prefix by prefix), where `checksum`'s call and its
+    /// folding setup cost more than the bytes; long buffers are `update(_:)`'s.
+    ///
+    /// ```swift
+    /// register = CRC32.updateRegister(register, bytes: name.extracting(hashed..<end))
+    /// let hash = ~register
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - register: The register so far: the complement of a checksum.
+    ///   - bytes: The next bytes.
+    /// - Returns: The register after them.
+    @inlinable @inline(__always)
+    public static func updateRegister(_ register: UInt32, bytes: RawSpan) -> UInt32 {
+        #if HardwareCRC && arch(arm64) && !Portable
+        var register = register
+        let end = bytes.byteCount
+        var offset = 0
+        // Unsafe (every load below): within `bytes` (each `offset + size <= end`, checked).
+        while offset &+ 16 <= end {
+            let low = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self)
+            let high = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 8, as: UInt64.self)
+            register = updateRegister(updateRegister(register, word: UInt64(littleEndian: low)), word: UInt64(littleEndian: high))
+            offset &+= 16
+        }
+        if offset &+ 8 <= end {
+            let word = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self)
+            register = updateRegister(register, word: UInt64(littleEndian: word))
+            offset &+= 8
+        }
+        if offset &+ 4 <= end {
+            let word = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt32.self)
+            register = UInt32(Builtin.int_aarch64_crc32w(register._value, UInt32(littleEndian: word)._value))
+            offset &+= 4
+        }
+        if offset &+ 2 <= end {
+            let half = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt16.self)
+            register = UInt32(Builtin.int_aarch64_crc32h(register._value, UInt32(UInt16(littleEndian: half))._value))
+            offset &+= 2
+        }
+        if offset < end {
+            register = updateRegister(register, byte: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt8.self))
+        }
+        return register
+        #else
+        _update(register, bytes)
+        #endif
+    }
+
     /// The byte-at-a-time table (reflected polynomial 0xEDB88320): entry `b` is the register's change for byte `b`,
     /// zlib's `crc_table` and unrar's `CRCTab`. For ciphers that index it directly (RAR 1.5's and 2.0's key schedules);
     /// a CRC a byte at a time is ``updateRegister(_:byte:)``'s, which uses `crc32b` where it can.
@@ -199,12 +271,21 @@ extension CRC32 {
     package static var fold1024: SIMD16<UInt8> { bitCast(SIMD2<UInt64>(0x1_E88E_F372, 0x1_4A7F_E880), to: SIMD16<UInt8>.self) }
     package static var fold1536: SIMD16<UInt8> { bitCast(SIMD2<UInt64>(0x1_821D_8BC0, 0x1_2E95_8AC4), to: SIMD16<UInt8>.self) }
     package static var fold128: SIMD16<UInt8> { bitCast(SIMD2<UInt64>(0x1_7519_97D0, 0x0_CCAA_009E), to: SIMD16<UInt8>.self) }
+    package static var fold512: SIMD16<UInt8> { bitCast(SIMD2<UInt64>(0x1_5444_2BD4, 0x1_C6E4_1596), to: SIMD16<UInt8>.self) }
 
-    /// Inputs this long or longer are folded; shorter ones take the CRC32 instructions 8 bytes at a time
-    /// (one per 3 cycles, a dependency chain) rather than pay for combining the eight lanes.
+    /// Inputs this long or longer take twelve accumulators (``_fold(_:_:)``).
     static var foldThreshold: Int { 256 }
 
+    /// Inputs this long or longer, and shorter than ``foldThreshold``, take four accumulators
+    /// (``_foldShort(_:_:)``); shorter ones the CRC32 instructions 8 bytes at a time (one per 3 cycles, a dependency
+    /// chain). At 64 bytes the fold already took 18% fewer instructions and 26% less time than the chain (2026-12-20).
+    static var shortFoldThreshold: Int { 64 }
+
     static func _hardwareUpdate(_ state: UInt32, _ bytes: RawSpan) -> UInt32 {
+        let count = bytes.byteCount
+        if count >= shortFoldThreshold, count < foldThreshold {
+            return _foldShort(state, bytes)
+        }
         var state = state
         var reader = BytesReader(bytes)
         if reader.remainingByteCount >= foldThreshold {
@@ -213,6 +294,65 @@ extension CRC32 {
         reader.forEach(Byte8.self, .littleEndian) { state = bytes_crc32_u64(state, $0) }
         reader.forEach(Byte.self) { state = bytes_crc32_u8(state, $0.rawValue) }
         return state
+    }
+
+    /// The register after `bytes`, 64 to 255 of them: four accumulators folded 64 bytes a step, combined, the
+    /// remaining whole 16-byte blocks folded in, reduced by two `crc32x`, then the last 0–15 bytes by `crc32x`,
+    /// `crc32w`, `crc32h`, and `crc32b`. The vector pipes do the work a single `crc32x` chain would wait on: against
+    /// that chain, −18% instructions and −26% time at 64 bytes, −29% and −72% at 255; three `crc32x` chains merged by
+    /// `pmull` took more instructions than the chain and twice the fold's time at 255 bytes (`RESULTS.md`, 2026-12-20).
+    ///
+    /// - Parameters:
+    ///   - state: The unconditioned register.
+    ///   - bytes: The bytes: at least 64 (``shortFoldThreshold``), fewer than 256 (``foldThreshold``).
+    /// - Returns: The register after them.
+    @inline(__always)
+    static func _foldShort(_ state: UInt32, _ bytes: RawSpan) -> UInt32 {
+        let count = bytes.byteCount
+        precondition(count >= 64, "At least 64 bytes")
+        // Unsafe (every load below): unchecked. Safe: each load ends at or before `count` (checked before it).
+        @inline(__always) func load(_ at: Int) -> SIMD16<UInt8> {
+            unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: at, as: SIMD16<UInt8>.self)
+        }
+        let fold512 = Self.fold512
+        let fold128 = Self.fold128
+        var x0 = load(0) ^ bitCast(SIMD4<UInt32>(state, 0, 0, 0), to: SIMD16<UInt8>.self)
+        var x1 = load(16), x2 = load(32), x3 = load(48)
+        var at = 64
+        while at &+ 64 <= count {
+            x0 = CarrylessFold.fold(x0, load(at), fold512)
+            x1 = CarrylessFold.fold(x1, load(at &+ 16), fold512)
+            x2 = CarrylessFold.fold(x2, load(at &+ 32), fold512)
+            x3 = CarrylessFold.fold(x3, load(at &+ 48), fold512)
+            at &+= 64
+        }
+        var x = CarrylessFold.fold(x0, x1, fold128)
+        x = CarrylessFold.fold(x, x2, fold128)
+        x = CarrylessFold.fold(x, x3, fold128)
+        while at &+ 16 <= count {
+            x = CarrylessFold.fold(x, load(at), fold128)
+            at &+= 16
+        }
+        let halves = bitCast(x, to: SIMD2<UInt64>.self)
+        var crc = bytes_crc32_u64(bytes_crc32_u64(0, halves[0]), halves[1])
+        if at &+ 8 <= count {
+            crc = bytes_crc32_u64(crc, UInt64(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: at, as: UInt64.self)))
+            at &+= 8
+        }
+        if at &+ 4 <= count {
+            let value = UInt32(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: at, as: UInt32.self))
+            crc = UInt32(Builtin.int_aarch64_crc32w(crc._value, value._value))
+            at &+= 4
+        }
+        if at &+ 2 <= count {
+            let value = UInt16(littleEndian: unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: at, as: UInt16.self))
+            crc = UInt32(Builtin.int_aarch64_crc32h(crc._value, UInt32(value)._value))
+            at &+= 2
+        }
+        if at < count {
+            crc = bytes_crc32_u8(crc, unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: at, as: UInt8.self))
+        }
+        return crc
     }
 
     /// Folds whole 16-byte blocks of `reader` (at least 192 bytes) into 16 bytes, then reduces them with

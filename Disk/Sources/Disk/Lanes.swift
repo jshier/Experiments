@@ -71,6 +71,13 @@ final class FileSystemLanes: @unchecked Sendable {
         /// Jobs left to run on the caller instead (``inlineJobs``).
         var inlineLeft = FileSystemLanes.inlineJobs
         var closed = false
+        /// Whether the lanes are queued in the pool for a slot (at most once).
+        var isQueuedForSlot = false
+        /// The quality of service of the work that last started a lane or queued for a slot: a lane started from a slot
+        /// offer runs at it, not at the releasing thread's (another extraction's lane).
+        var quality = DispatchQoS.QoSClass.default
+        /// When jobs began waiting for a lane, while they do (counted in the pool's ``VolumeSlots/backlogTime()``).
+        var backlogStart: UInt64?
 
         /// Takes the oldest job, or `nil`.
         mutating func popFirst() -> LaneJob? {
@@ -101,11 +108,18 @@ final class FileSystemLanes: @unchecked Sendable {
     private let destination: Destination
     /// The most lanes running at once.
     let count: Int
+    /// The container's slots, one per lane running, shared with every extraction there.
+    let slots: VolumeSlots
+    /// When these lanes were made among the container's extractions: an older extraction is offered slots first.
+    package let seniority = VolumeSlots.nextSeniority()
 
-    /// Lanes for files in `destination`, at most `count` running at once.
-    init(count: Int, destination: Destination) {
-        self.count = max(1, count)
+    /// Lanes for files in `destination`, at most `count` running at once, each holding one of `slots`.
+    init(count: Int, destination: Destination, slots: VolumeSlots) {
+        // No wider than the pool: lanes past it would queue the extraction behind itself, handing its slots over to
+        // itself every ``handOverJobs`` jobs.
+        self.count = max(1, min(count, slots.width))
         self.destination = destination
+        self.slots = slots
         state = Mutex(State())
     }
 
@@ -159,17 +173,51 @@ final class FileSystemLanes: @unchecked Sendable {
         return try result.get()
     }
 
-    /// Queues `job` (its call, continuation, and task-locals set), starting a lane if fewer than `count` run.
+    /// Queues `job` (its call, continuation, and task-locals set), starting a lane if fewer than `count` run and the
+    /// container has a slot free; without one, the lanes wait in the pool's queue and start when offered one.
     private func submit(_ job: LaneJob) {
-        let starts = state.withLock { state -> Bool in
+        let starts = state.withLock { state -> DispatchQoS.QoSClass? in
             precondition(!state.closed, "file system lane work submitted after the lanes closed")
             state.append(job)
-            guard state.running < count else { return false }
+            guard state.running < count else {
+                markBacklog(&state)
+                return nil
+            }
+            // Queued in the pool already: no slot is free (a release frees one only when its queue is empty).
+            guard !state.isQueuedForSlot else {
+                markBacklog(&state)
+                return nil
+            }
+            // The pool's lock nests inside this one: the failed acquire and joining its queue are one step, so no slot
+            // is released between them unseen.
+            state.quality = Self.currentQualityOfService
+            guard slots.acquireOrEnqueue(self) else {
+                state.isQueuedForSlot = true
+                markBacklog(&state)
+                return nil
+            }
             state.running += 1
-            return true
+            return state.quality
         }
-        guard starts else { return }
-        let queue = DispatchQueue.global(qos: Self.currentQualityOfService)
+        if let starts { startLane(at: starts) }
+    }
+
+    /// Jobs now wait for a lane: counted in the container's saturation until the queue empties.
+    private func markBacklog(_ state: inout State) {
+        guard state.backlogStart == nil else { return }
+        state.backlogStart = slots.backlogBegan()
+    }
+
+    /// The queue emptied: the backlog, if any, is over.
+    private func endBacklog(_ state: inout State) {
+        guard let start = state.backlogStart, state.first == nil else { return }
+        state.backlogStart = nil
+        slots.backlogEnded(startedAt: start)
+    }
+
+    /// Starts a lane at `quality` (`running` already counts it, and it holds a slot).
+    private func startLane(at quality: DispatchQoS.QoSClass) {
+        let queue = DispatchQueue.global(qos: quality)
         #if canImport(Darwin)
         // Unsafe: `dispatch_async_f` with this object, retained, as its context. Safe: the function takes the context
         // back exactly once (`takeRetainedValue`), on the lane's thread; the queue is a global one (never freed).
@@ -185,7 +233,8 @@ final class FileSystemLanes: @unchecked Sendable {
     }
 
     /// A lane: runs jobs until the queue is empty, with a core of the lanes' own (an idle one, or made), which it keeps
-    /// for the next lane.
+    /// for the next lane; then gives its slot back. After ``handOverJobs`` jobs it gives the slot back early if an older
+    /// extraction waits for one, and queues these lanes again behind it if jobs are left.
     private func drain() {
         // Another lane may have taken the job this one was started for: then it ends at once.
         let (first, idle) = state.withLock { state -> (LaneJob?, WriterScratch?) in
@@ -193,21 +242,44 @@ final class FileSystemLanes: @unchecked Sendable {
                 state.running -= 1
                 return (nil, nil)
             }
+            endBacklog(&state)
             return (job, state.popCore())
         }
-        guard var job = first else { return }
+        guard var job = first else {
+            slots.release()
+            return
+        }
         let scratch = idle ?? makeCore()
+        var jobs = 0
         while true {
             Self.perform(job, core: &scratch.core)
+            jobs += 1
+            let handsOver = jobs >= Self.handOverJobs && slots.hasWaiter(olderThan: seniority)
             guard let next = state.withLock({ state -> LaneJob? in
-                if let next = state.popFirst() { return next }
+                if !handsOver, let next = state.popFirst() {
+                    endBacklog(&state)
+                    return next
+                }
                 state.running -= 1
                 state.pushCore(scratch)
+                // Handing over with jobs left: queued again for a slot, behind the waiters. The release below offers
+                // this lane's slot to the oldest of them (these lanes again, if the others were served meanwhile), so
+                // the queue never holds a waiter while a slot is free.
+                if state.first != nil, !state.isQueuedForSlot {
+                    slots.enqueue(self)
+                    state.isQueuedForSlot = true
+                }
                 return nil
-            }) else { return }
+            }) else {
+                slots.release()
+                return
+            }
             job = next
         }
     }
+
+    /// Jobs a lane runs before it gives its slot to an older extraction waiting for one.
+    static var handOverJobs: Int { 64 }
 
     /// Runs a job: its call, with its submitter's task-locals in debug builds; then clears the node and resumes the
     /// submitter, after which it touches the node no more (the submitter takes the result and frees it).
@@ -370,5 +442,22 @@ struct LaneCall<Values: Sendable, R: Sendable>: LaneCallable {
         // Unsafe: initializes the result. Safe: `resultCapacity` bytes, uninitialized (the last result was moved out),
         // which hold it (`LaneJob.check`).
         unsafe result.initializeMemory(as: Result<R, DiskError>.self, to: outcome)
+    }
+}
+
+extension FileSystemLanes: SlotWaiter {
+    /// A slot from the container's pool: a lane starts with it if jobs wait and fewer than `count` lanes run.
+    /// Declined otherwise: the lanes running take the jobs left (and hand their slots over, queuing these again, while
+    /// others wait).
+    package func slotOffered() -> Bool {
+        let takes = state.withLock { state -> DispatchQoS.QoSClass? in
+            state.isQueuedForSlot = false
+            guard state.first != nil, state.running < count else { return nil }
+            state.running += 1
+            return state.quality
+        }
+        guard let takes else { return false }
+        startLane(at: takes)
+        return true
     }
 }

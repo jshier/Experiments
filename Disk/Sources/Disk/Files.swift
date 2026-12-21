@@ -108,23 +108,68 @@ public final class MappedFile: Sendable {
     }
 
     /// Whether a mapping of `descriptor`'s file can fault when someone else truncates it: true except on APFS and HFS+
-    /// (and when the volume can't be asked).
+    /// (and when the volume can't be asked). ``Source/automatic``'s rule.
     static func truncationFaults(_ descriptor: Int32) -> Bool {
         #if !canImport(Darwin)
         // Linux: a mapping faults past a truncated end on every file system, but archives are mapped directly, as
         // Linux's own tools map them: a private copy of every archive costs its size in time and space.
         return false
         #else
-        var volume = statfs()
-        Sys.countOther()
-        // Unsafe: a pointer to `volume` to `fstatfs`. Safe: it writes one `statfs` into the local, during the call.
-        guard unsafe fstatfs(descriptor, &volume) == 0 else { return true }
-        // Unsafe: the type's name, a NUL-terminated C string in the fixed-size field. Safe: `fstatfs` filled it,
-        // terminated within `MFSTYPENAMELEN` bytes; read only inside the closure.
-        let name = withUnsafeBytes(of: volume.f_fstypename) { unsafe String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
-        return name != "apfs" && name != "hfs"
+        guard let volume = Volume(descriptor) else { return true }
+        return !volume.keepsTruncatedMappings
         #endif
     }
+
+    /// Whether a mapping of `descriptor`'s file can fault (`SIGBUS`) while it's read: when someone else truncates the
+    /// file (any file system but APFS and HFS+), or when the volume goes away under it (a network volume, or storage
+    /// the user can remove: an external disk, a disk image, wherever its own file lives), as positioned reads, which
+    /// fail with an error instead, never do. One `fstatfs` (``mappingCanFault(keepsTruncatedMappings:isLocal:isRemovable:)``).
+    static func mappingCanFault(_ descriptor: Int32) -> Bool {
+        #if !canImport(Darwin)
+        // Linux: as ``truncationFaults(_:)`` (Linux's own tools map archives directly).
+        return false
+        #else
+        guard let volume = Volume(descriptor) else { return true }
+        return mappingCanFault(keepsTruncatedMappings: volume.keepsTruncatedMappings, isLocal: volume.isLocal, isRemovable: volume.isRemovable)
+        #endif
+    }
+
+    /// The rule of ``mappingCanFault(_:)``: a mapping can't fault only on a local, internal volume (not removable) whose
+    /// file system keeps a truncated mapping's bytes.
+    ///
+    /// Removable is the kernel's `MNT_REMOVABLE` ("storage which can be removed from the system by the user"): set for
+    /// external disks (USB, Thunderbolt) and every disk image (the simulators' runtimes, a mounted `.dmg`, wherever the
+    /// image is), clear for the internal disk's volumes (macOS 27.3: `/`, the data volume, the temporary directory's).
+    /// Foundation's `volumeIsInternal` agrees, but answers through Disk Arbitration; `volumeIsRemovable` and
+    /// `volumeIsEjectable` describe the media and the drive, and are false for an external disk.
+    package static func mappingCanFault(keepsTruncatedMappings: Bool, isLocal: Bool, isRemovable: Bool) -> Bool {
+        !(keepsTruncatedMappings && isLocal && !isRemovable)
+    }
+
+    #if canImport(Darwin)
+    /// What one `fstatfs` says about a file's volume, for whether mapping it can fault.
+    private struct Volume {
+        /// APFS or HFS+: a mapping keeps its bytes when someone else truncates the file (Disk/RESULTS.md, 2026-11-23).
+        var keepsTruncatedMappings: Bool
+        /// `MNT_LOCAL`: not a network volume.
+        var isLocal: Bool
+        /// `MNT_REMOVABLE`: an external disk or a disk image.
+        var isRemovable: Bool
+
+        init?(_ descriptor: Int32) {
+            var volume = statfs()
+            Sys.countOther()
+            // Unsafe: a pointer to `volume` to `fstatfs`. Safe: it writes one `statfs` into the local, during the call.
+            guard unsafe fstatfs(descriptor, &volume) == 0 else { return nil }
+            // Unsafe: the type's name, a NUL-terminated C string in the fixed-size field. Safe: `fstatfs` filled it,
+            // terminated within `MFSTYPENAMELEN` bytes; read only inside the closure.
+            let name = withUnsafeBytes(of: volume.f_fstypename) { unsafe String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+            keepsTruncatedMappings = name == "apfs" || name == "hfs"
+            isLocal = volume.f_flags & UInt32(MNT_LOCAL) != 0
+            isRemovable = volume.f_flags & UInt32(MNT_REMOVABLE) != 0
+        }
+    }
+    #endif
 
     /// An open descriptor (read and write) on a new, empty file in the user's temporary directory, unlinked at once: no
     /// one else can open or truncate it, and its blocks go with the last descriptor or mapping. For bytes decoded out of

@@ -541,7 +541,7 @@ Dependencies at their latest versions (swift-binary-parsing among them), Bytes a
 
 ## 2026-12-06: the parsing plan's adopters (baselines `bpc-1206-final`, `bpc-1206-final-elf` → `parsing-1206-after`)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`: the ELF port switches byte order by converting the identification's
+The 2026-12-06 parsing work: the ELF port switches byte order by converting the identification's
 cursor (`LittleEndianBytesReader(reader)`, the new mode conversion) instead of a second reader at offset 16; the
 PCAPNG port pads packets with `skip(toMultipleOf: 4, relativeTo: blockStart)` (a new test puts a 13-byte block before
 the packets, so padding counted from the file's start fails it; it did, with the origin removed). `readArray(of:)`

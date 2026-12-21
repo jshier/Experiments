@@ -1,20 +1,23 @@
 import AppKit
+import ComposableArchitecture
 import Disk
 import NativeAEA
 import SwiftUI
 
 /// The Settings window: macOS's tabs, each with its SF Symbol in the toolbar, and a grouped form in each.
 struct SettingsView: View {
+    let commandLine: StoreOf<CommandLineSettings>
+
     var body: some View {
         TabView {
-            Tab("General", systemImage: "gearshape") {
+            Tab(.settingsGeneralTab, systemImage: "gearshape") {
                 GeneralSettingsView()
             }
-            Tab("Compression", systemImage: "archivebox") {
+            Tab(.settingsCompressionTab, systemImage: "archivebox") {
                 CompressionSettingsView()
             }
-            Tab("Command Line", systemImage: "terminal") {
-                CommandLineSettingsView()
+            Tab(.settingsCommandLineTab, systemImage: "terminal") {
+                CommandLineSettingsView(store: commandLine)
             }
         }
         .frame(width: 500)
@@ -36,21 +39,67 @@ private struct SettingsForm<Content: View>: View {
 }
 
 struct GeneralSettingsView: View {
+    @AppStorage(LiveWorkspace.openActionKey) private var openAction = OpenAction.expand.rawValue
     @AppStorage(LiveWorkspace.revealsExpandedItemsKey) private var revealsExpandedItems = false
     @AppStorage(LiveWorkspace.ignoresQuarantineKey) private var ignoresQuarantine = false
+    @AppStorage(MapPalette.usesHDRKey) private var mapUsesHDR = false
+    @AppStorage(MapScrolling.actionKey) private var mapScrollAction = MapScrolling.Action.zoom
+    @AppStorage(MapScrolling.modifierKey) private var mapScrollModifier = MapScrolling.Modifier.command
 
     var body: some View {
         SettingsForm {
             Section {
+                Picker(selection: $openAction) {
+                    Text(.settingsOpeningExpands)
+                        .tag(OpenAction.expand.rawValue)
+                    Text(.settingsOpeningInspects)
+                        .tag(OpenAction.inspect.rawValue)
+                } label: {
+                    Text(.settingsOpening)
+                    Text(.settingsOpeningExplanation)
+                }
+            }
+            Section {
                 Toggle(isOn: $revealsExpandedItems) {
-                    Text("Reveal expanded items in the Finder")
-                    Text("Selects what each archive expanded to.")
+                    Text(.settingsReveal)
+                    Text(.settingsRevealExplanation)
                 }
             }
             Section {
                 Toggle(isOn: $ignoresQuarantine) {
-                    Text("Don't quarantine expanded items")
-                    Text("The system won't check apps from downloaded archives.")
+                    Text(.settingsNoQuarantine)
+                    Text(.settingsNoQuarantineExplanation)
+                }
+            }
+            Section {
+                Toggle(isOn: $mapUsesHDR) {
+                    Text(.settingsHighDynamicRange)
+                    Text(.settingsHighDynamicRangeExplanation)
+                }
+            }
+            Section {
+                Picker(selection: $mapScrollAction) {
+                    Text(.settingsScrollingZooms)
+                        .tag(MapScrolling.Action.zoom)
+                    Text(.settingsScrollingMoves)
+                        .tag(MapScrolling.Action.pan)
+                } label: {
+                    Text(.settingsScrolling)
+                    Text(.settingsScrollingExplanation)
+                }
+                Picker(selection: $mapScrollModifier) {
+                    ForEach(MapScrolling.Modifier.allCases, id: \.self) { modifier in
+                        Text(modifier.title).tag(modifier)
+                    }
+                } label: {
+                    if mapScrollAction == .zoom {
+                        Text(.settingsMoveKey)
+                    } else {
+                        Text(.settingsZoomKey)
+                    }
+                    if mapScrollModifier == .control {
+                        Text(.settingsControlKeyNote)
+                    }
                 }
             }
         }
@@ -70,147 +119,111 @@ struct CompressionSettingsView: View {
                         Text(Self.label(mode)).tag(mode.rawValue)
                     }
                 } label: {
-                    Text("Compress expanded files")
-                    Text("Apple's archives only. Smaller takes longer to expand.")
+                    Text(.settingsCompress)
+                    Text(.settingsCompressExplanation)
                 }
             }
         }
     }
 
     /// A choice's name in the picker, from the fastest to the smallest.
-    static func label(_ mode: DiskCompressionMode) -> String {
+    static func label(_ mode: DiskCompressionMode) -> LocalizedStringResource {
         switch mode {
-        case .archived: "As the archive asks"
-        case .none: "Don't compress (fastest)"
-        case .compressed(.lzbitmap, _): "LZBITMAP (fast)"
-        case .compressed(.lzfse, _): "LZFSE (smaller)"
-        case .compressed(.lzvn, _): "LZVN"
-        case let .compressed(.zlib, level): level == nil || level == 6 ? "zlib (smallest)" : "zlib \(level ?? 6)"
+        case .archived: .compressionAsArchived
+        case .none: .compressionNone
+        case .compressed(.lzbitmap, _): .compressionLzbitmap
+        case .compressed(.lzfse, _): .compressionLzfse
+        case .compressed(.lzvn, _): .compressionLzvn
+        case let .compressed(.zlib, level):
+            level == nil || level == 6 ? .compressionZlibSmallest : .compressionZlibLevel(level: level ?? 6)
         }
     }
 }
 
 /// Installs the `unwrap` command: a link in /usr/local/bin to the copy inside the app.
 struct CommandLineSettingsView: View {
-    /// The app's tool; `nil` in a build without it (previews).
-    private let tool: CommandLineTool?
-    @State private var state: CommandLineTool.State?
-    @State private var isLinkedByHomebrew = false
-    @State private var failure: CommandLineTool.Failure?
-    @State private var isWorking = false
-
-    init(tool: CommandLineTool? = .embedded()) {
-        self.tool = tool
-    }
+    let store: StoreOf<CommandLineSettings>
 
     var body: some View {
         SettingsForm {
             Section {
                 LabeledContent {
                     HStack {
-                        switch state {
+                        switch store.toolState {
                         case .notInstalled?:
-                            Button("Install") { perform(.install) }
+                            Button(.commandLineInstall) { store.send(.installButtonTapped) }
                         case .otherCopy?:
-                            Button("Update") { perform(.install) }
-                                .help("Link to this copy of Unwrap instead.")
-                            Button("Uninstall") { perform(.uninstall) }
+                            Button(.commandLineUpdate) { store.send(.updateButtonTapped) }
+                                .help(Text(.commandLineUpdateHelp))
+                            Button(.commandLineUninstall) { store.send(.uninstallButtonTapped) }
                         case .installed?:
-                            Button("Uninstall") { perform(.uninstall) }
+                            Button(.commandLineUninstall) { store.send(.uninstallButtonTapped) }
                         case .occupied?, nil:
                             EmptyView()
                         }
                     }
-                    .disabled(isWorking)
+                    .disabled(store.isWorking)
                 } label: {
-                    Text("unwrap command")
+                    Text(.commandLineLabel)
                     Text(status)
                 }
-                if let failure {
-                    Text(failure.message)
-                        .foregroundStyle(.red)
+                if let failure = store.failure {
+                    StatusNote(.critical, failure.message)
                 }
             } footer: {
-                Text("A link in \(CommandLineTool.shownPath(CommandLineTool.defaultDirectory)) to the copy inside Unwrap, so it updates with the app. Installing may ask for an administrator's password.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(.commandLineFooter(folder: CommandLineTool.shownPath(CommandLineTool.defaultDirectory)))
+                    .textRole(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Section("Examples") {
-                Self.example("Expand beside the archive, as Unwrap does", "unwrap Archive.zip")
-                Self.example("Extract into a folder", "unwrap -d Folder Archive.7z")
-                Self.example("List the contents", "unwrap -l Archive.rar")
-                Self.example("Every option", "unwrap --help")
+            Section {
+                Self.example(.commandLineExampleExpand, "unwrap Archive.zip")
+                Self.example(.commandLineExampleExtract, "unwrap -d Folder Archive.7z")
+                Self.example(.commandLineExampleList, "unwrap -l Archive.rar")
+                Self.example(.commandLineExampleHelp, "unwrap --help")
+            } header: {
+                Text(.commandLineExamples)
             }
         }
-        .onAppear(perform: refresh)
+        .onAppear { store.send(.paneAppeared) }
         // Something else may have changed the link meanwhile (Terminal, Homebrew).
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
-    }
-
-    private var status: String {
-        let directory = CommandLineTool.shownPath(CommandLineTool.defaultDirectory)
-        let homebrewDirectory = CommandLineTool.shownPath(CommandLineTool.homebrewDirectory)
-        let homebrew = isLinkedByHomebrew ? " Homebrew also links it in \(homebrewDirectory)." : ""
-        return switch state {
-        case nil: "Not included in this build."
-        case .notInstalled?: isLinkedByHomebrew ? "Installed by Homebrew in \(homebrewDirectory)." : "Not installed."
-        case .installed?: "Installed in \(directory).\(homebrew)"
-        case .otherCopy?: "Installed in \(directory), linked to another copy of Unwrap.\(homebrew)"
-        case .occupied?: "\(directory)/unwrap is another program.\(homebrew)"
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            store.send(.applicationBecameActive)
         }
     }
 
-    private static func example(_ title: LocalizedStringKey, _ command: String) -> some View {
-        LabeledContent(title) {
+    /// Where the command is installed, as whole sentences (no pieces glued together: word order varies by language).
+    private var status: LocalizedStringResource {
+        let directory = CommandLineTool.shownPath(CommandLineTool.defaultDirectory)
+        let homebrew = CommandLineTool.shownPath(CommandLineTool.homebrewDirectory)
+        return switch (store.toolState, store.isLinkedByHomebrew) {
+        case (nil, _): .commandLineNotIncluded
+        case (.notInstalled?, false): .commandLineNotInstalled
+        case (.notInstalled?, true): .commandLineInstalledByHomebrew(homebrew: homebrew)
+        case (.installed?, false): .commandLineInstalled(folder: directory)
+        case (.installed?, true): .commandLineInstalledAlsoHomebrew(folder: directory, homebrew: homebrew)
+        case (.otherCopy?, false): .commandLineOtherCopy(folder: directory)
+        case (.otherCopy?, true): .commandLineOtherCopyAlsoHomebrew(folder: directory, homebrew: homebrew)
+        case (.occupied?, false): .commandLineOtherProgram(folder: directory)
+        case (.occupied?, true): .commandLineOtherProgramAlsoHomebrew(folder: directory, homebrew: homebrew)
+        }
+    }
+
+    private static func example(_ title: LocalizedStringResource, _ command: String) -> some View {
+        LabeledContent {
             Text(verbatim: command)
                 .monospaced()
                 .textSelection(.enabled)
-        }
-    }
-
-    private func refresh() {
-        state = tool?.state
-        if let tool {
-            isLinkedByHomebrew = CommandLineTool(tool: tool.tool, directory: CommandLineTool.homebrewDirectory).state == .installed
-        }
-    }
-
-    /// Installs or uninstalls as the user, else (where the user can't write) as an administrator.
-    private func perform(_ action: CommandLineTool.Action) {
-        guard let tool else { return }
-        failure = nil
-        isWorking = true
-        Task {
-            defer {
-                isWorking = false
-                refresh()
-            }
-            do throws(CommandLineTool.Failure) {
-                do throws(CommandLineTool.Failure) {
-                    switch action {
-                    case .install: try tool.install()
-                    case .uninstall: try tool.uninstall()
-                    }
-                } catch .needsAdministrator {
-                    try await tool.runAsAdministrator(action)
-                }
-            } catch .cancelled {
-                // The administrator prompt was dismissed: nothing to say.
-            } catch {
-                failure = error
-            }
+        } label: {
+            Text(title)
         }
     }
 }
 
 #Preview("Settings") {
-    SettingsView()
+    SettingsView(commandLine: Store(initialState: CommandLineSettings.State()) { CommandLineSettings() })
 }
 
 #Preview("Command Line") {
-    CommandLineSettingsView(
-        tool: CommandLineTool(tool: URL(filePath: "/Applications/Unwrap.app/Contents/Helpers/unwrap"))
-    )
-    .frame(width: 500)
+    CommandLineSettingsView(store: Store(initialState: CommandLineSettings.State()) { CommandLineSettings() })
+        .frame(width: 500)
 }

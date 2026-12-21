@@ -84,10 +84,12 @@ public struct StreamEntryHeader: Sendable, Hashable {
     }
 }
 
-/// Blocks the walker took from the decoding (segments, `pbz` blocks, slices): for tests that a stopped read stops
-/// decoding.
+/// Blocks the walker took from the decoding (segments, `pbz` blocks, slices), and an `.aea`'s segments decoded: for
+/// tests that a stopped read stops decoding.
 package final class ContentReadCounter: Sendable {
     package let blocksTaken = Atomic<Int>(0)
+    /// An `.aea`'s segments decoded (``AEAReadOptions/decodeCounter``), counted as each finishes, before its checksum.
+    package let segmentsDecoded = Atomic<Int>(0)
 
     package init() {}
 }

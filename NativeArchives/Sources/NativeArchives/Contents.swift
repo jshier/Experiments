@@ -1,11 +1,12 @@
 public import Bytes
 public import Disk
 import Foundation
+import NativeAEA
 import Synchronization
 
 // Reading entries' contents without extracting: a catalog of the entries, a selection of them, and reads into a sink,
-// the same for every format (Writeups/Unwrap-Inspect-Plan-2026-12-18.md). Public: the `unwrap` tool's `cat` and `list`,
-// and the app's browsing, are clients.
+// the same for every format (NativeArchives/ARCHITECTURE.md, "Reading contents"). Public: the `unwrap` tool's `cat`
+// and `list`, and the app's browsing, are clients.
 
 // MARK: Names
 
@@ -79,6 +80,11 @@ public struct ArchivePath: @unchecked Sendable, Hashable, Comparable, CustomStri
     init(bytes: some BidirectionalCollection<UInt8>, in arena: NameArena) {
         let normalized = Self.normalized(bytes)
         unsafe self.init(arena: arena, buffer: arena.store(normalized))
+    }
+
+    /// A name of `bytes` as given, already normalized (a selector's forms and unescaped path), stored in `arena`.
+    init(normalized bytes: some Collection<UInt8>, in arena: NameArena) {
+        unsafe self.init(arena: arena, buffer: arena.store(bytes))
     }
 
     /// A name of `string`'s UTF-8 (normalized as ``init(bytes:)`` does).
@@ -214,34 +220,62 @@ public struct ArchiveItem: Sendable, Hashable, Identifiable {
 public struct ArchiveCatalog: @unchecked Sendable, RandomAccessCollection {
     // Unchecked `Sendable`: the name pointers point into `arena`'s immutable bytes, which `arena` keeps alive; the
     // arena's chunk table is written only by the catalog's builder (``append(name:…)``), never by a copy's reader.
-    let arena = NameArena()
+    let arena: NameArena
     /// The archive the catalog describes (``Archive``'s, set when it's made).
     package internal(set) var archiveID: UInt64 = 0
     /// Whether every entry is here: a walk stopped early (every exact selector found, or a sink's stop) records only the
     /// entries before its stop, a prefix of the whole catalog (the same indices).
     public internal(set) var isComplete = true
-    private var nameBases: [UnsafeRawPointer?] = unsafe []
-    private var nameCounts: [Int32] = []
+    private(set) var nameBases: [UnsafeRawPointer?] = unsafe []
+    private(set) var nameCounts: [Int32] = []
     /// A link's target as an index into `targets`, or -1.
     private var targetIndices: [Int32] = []
     private var targets: [UnsafeRawBufferPointer] = unsafe []
     package private(set) var kinds: [ArchiveItem.Kind] = []
     /// -1 for unknown.
-    private var sizes: [Int] = []
-    private var storedSizes: [Int] = []
+    private(set) var sizes: [Int] = []
+    private(set) var storedSizes: [Int] = []
     private var modificationTimes: [Timestamp?] = []
     /// -1 for unknown.
-    private var modes: [Int32] = []
+    private(set) var modes: [Int32] = []
     private var encrypted: [Bool] = []
     package private(set) var locations: [ArchiveItem.Location] = []
     /// Hard-link clusters (Apple Archive's and cpio's), by entry: every name of one file carries its cluster, one of
     /// them its data. Sparse: few entries are in one.
     package private(set) var hardLinkClusters: [Int: UInt64] = [:]
+    /// Where entries are published as they're appended (``Archive/catalog(options:)`` with ``ContentOptions/feed``);
+    /// `nil` otherwise, and in the catalog returned.
+    var feeder: CatalogFeeder?
 
-    public init() {}
+    public init() {
+        arena = NameArena()
+    }
+
+    /// An empty catalog whose names are in `arena` (a feed's batch, holding rows of the catalog that owns it).
+    init(sharing arena: NameArena) {
+        self.arena = arena
+    }
+
+    /// Publishes the entries appended from now on to `feed`, as ``Archive/catalog(options:)`` does with
+    /// ``ContentOptions/feed`` (benchmarks measure the cost); ``finishFeeding()`` publishes the rest.
+    package mutating func startFeeding(_ feed: CatalogFeed) {
+        feeder = CatalogFeeder(feed: feed, archiveID: archiveID)
+    }
+
+    package mutating func finishFeeding() {
+        feeder?.flush()
+        feeder = nil
+    }
+
+    /// Takes the archive id and the feed (if any) of the read or walk `options` describe.
+    mutating func adopt(_ options: ContentOptions) {
+        archiveID = options.archiveID
+        feeder = options.feeder
+    }
 
     /// A catalog with room for `count` entries.
     package init(reservingCapacity count: Int) {
+        arena = NameArena()
         unsafe nameBases.reserveCapacity(count)
         nameCounts.reserveCapacity(count)
         targetIndices.reserveCapacity(count)
@@ -281,7 +315,45 @@ public struct ArchiveCatalog: @unchecked Sendable, RandomAccessCollection {
         encrypted.append(isEncrypted)
         locations.append(location)
         if let hardLinkCluster { hardLinkClusters[kinds.count - 1] = hardLinkCluster }
+        // One nil check per entry without a feed.
+        if let feeder { feeder.add(self, at: kinds.count - 1) }
         return kinds.count - 1
+    }
+
+    /// Appends `source`'s row `index` as it is (its name and target already in `source`'s arena, which this catalog
+    /// shares): a feed's batch taking the entry its walk's catalog just appended.
+    mutating func appendRow(of source: borrowing ArchiveCatalog, at index: Int) {
+        unsafe nameBases.append(source.nameBases[index])
+        nameCounts.append(source.nameCounts[index])
+        let target = source.targetIndices[index]
+        if target >= 0 {
+            targetIndices.append(Int32(clamping: unsafe targets.count))
+            unsafe targets.append(source.targets[Int(target)])
+        } else {
+            targetIndices.append(-1)
+        }
+        kinds.append(source.kinds[index])
+        sizes.append(source.sizes[index])
+        storedSizes.append(source.storedSizes[index])
+        modificationTimes.append(source.modificationTimes[index])
+        modes.append(source.modes[index])
+        encrypted.append(source.encrypted[index])
+        locations.append(source.locations[index])
+        if let cluster = source.hardLinkClusters[index] { hardLinkClusters[kinds.count - 1] = cluster }
+    }
+
+    /// Room for `count` more entries.
+    mutating func reserveCapacity(_ count: Int) {
+        unsafe nameBases.reserveCapacity(count)
+        nameCounts.reserveCapacity(count)
+        targetIndices.reserveCapacity(count)
+        kinds.reserveCapacity(count)
+        sizes.reserveCapacity(count)
+        storedSizes.reserveCapacity(count)
+        modificationTimes.reserveCapacity(count)
+        modes.reserveCapacity(count)
+        encrypted.reserveCapacity(count)
+        locations.reserveCapacity(count)
     }
 
     public var startIndex: Int { 0 }
@@ -324,7 +396,12 @@ public struct ArchiveCatalog: @unchecked Sendable, RandomAccessCollection {
 /// entries it matches); `literal` makes every selector a literal path. Selectors are normalized as names are
 /// (``ArchivePath``), and each matches its NFC and NFD forms: names match exactly in case but insensitively to
 /// normalization, as a Mac volume treats them (a path's NFC and NFD forms are one path, claimed by the first entry of
-/// either; case isn't folded, since that depends on the volume).
+/// either; case isn't folded, since that depends on the volume), unless ``caseInsensitive`` asks.
+///
+/// "Insensitively to normalization" means a name wholly in one form: a selector's NFC form matches an NFC name and its
+/// NFD form an NFD name, but a name mixing them (an NFC folder holding an NFD file, as a tool that normalizes only
+/// some components writes) matches neither form of a selector spelling it in one. A glob's wildcard steps over the
+/// mixed part (`caf*/*` matches every mixture).
 public struct EntrySelection: Sendable {
     /// What a selector naming a directory takes.
     public enum Scope: Sendable {
@@ -345,32 +422,73 @@ public struct EntrySelection: Sendable {
     public let scope: Scope
     /// Whether every entry is selected (no selectors).
     public let matchesAll: Bool
-    /// The selectors with escapes that name their unescaped path (not compiled `literal`): what resolving through links
-    /// takes them as (usually empty).
-    private(set) var unescapedSelectors: Set<ArchivePath> = []
+    /// Whether selectors match names regardless of case (``CaseFolding``: Unicode's full case folding on top of the
+    /// normalization-insensitive match), as `-i` asks.
+    ///
+    /// Only matching folds case. Claims stay case-exact: `Foo` and `foo` are two paths with an entry each, and a
+    /// selector matching both selects both (``Scope/entries`` with ``ContentRequest/Occurrence/first``, `cat`'s way,
+    /// gives only an exact selector's first claimant matching). Paths resolve through links case-exactly, as on a
+    /// case-sensitive volume. And it isn't a volume's rule: extracting `Foo` and `foo` onto a case-insensitive volume
+    /// writes one path twice, which Disk's duplicates policy decides.
+    ///
+    /// It takes what the case-sensitive match takes, and names differing in case: names fold to the canonical form
+    /// (NFD), exact selectors are compared there, and globs are compiled in both normalization forms of their caseless
+    /// pattern, a name past ASCII tried in both (`caf?`, `CAF?`, and `caf[É]` match an NFC `café`, as `caf?` does
+    /// case-sensitively). Where caseless semantics differ by design, it's not a superset: a negated class excludes
+    /// every case (`[^a]` doesn't match `A`), a range whose ends fold out of order matches nothing (`[Z-a]`), and a
+    /// letter whose folding has another length is that length (`ß` is `ss`: `stra?e` matches `straße` case-sensitively,
+    /// `stra??e` under `-i`).
+    public let caseInsensitive: Bool
+    /// Whether matching leaves the case-sensitive path (``matchesAll`` or ``caseInsensitive``): one test per name,
+    /// as ``matchesAll`` alone was, so the case-sensitive matcher's instructions don't change.
+    private let leavesExactPath: Bool
+    /// With ``caseInsensitive`` in ``Scope/entries``: each selector that's exact (no glob), which `cat` takes only the
+    /// first claimant of; empty otherwise.
+    private var exactSelectors: [Bool] = []
+    /// The indices of selectors with escapes that name their unescaped path (not compiled `literal`): what resolving
+    /// through links takes them as (usually empty). By index, not bytes: `a\*` given as a glob names `a*`, and as a
+    /// literal path names `a\*`.
+    private(set) var unescapedSelectors: Set<Int> = []
+    /// Those selectors' bytes, for ``literalForms(of:)``.
+    private(set) var unescapedPaths: Set<ArchivePath> = []
+    /// What a folded name is lent as an ``ArchivePath`` from (no bytes of its own).
+    private let foldedNames = NameArena(chunkSize: 0)
+    /// Where ``selectors`` given as literal paths (`literalPaths`) start.
+    private var literalStart = 0
+    /// Whether every selector was compiled literal.
+    private var isLiteral = false
 
     /// Every entry.
     public static let all = EntrySelection(matchesAll: true)
 
     private init(matchesAll: Bool) {
         self.matchesAll = matchesAll
+        caseInsensitive = false
+        leavesExactPath = matchesAll
         selectors = []
         scope = .subtrees
         exact = SelectorTable([], selectors: [])
     }
 
-    /// Compiles `selectors` (paths and globs, as typed).
-    public init(_ selectors: [String], scope: Scope = .entries, literal: Bool = false) {
+    /// Compiles `selectors` (paths and globs, as typed); with `caseInsensitive`, matching folds case
+    /// (``caseInsensitive``).
+    public init(_ selectors: [String], scope: Scope = .entries, literal: Bool = false, caseInsensitive: Bool = false) {
         let arena = NameArena()
-        self.init(paths: selectors.map { ArchivePath(bytes: $0.utf8, in: arena) }, scope: scope, literal: literal)
+        self.init(paths: selectors.map { ArchivePath(bytes: $0.utf8, in: arena) }, scope: scope, literal: literal, caseInsensitive: caseInsensitive)
     }
 
     /// Compiles `paths` (names as bytes: `--paths-from`'s `base64:` lines, a catalog's names), and `literalPaths`, which
-    /// are names only, never globs (``selectors`` holds both, `paths` first).
-    public init(paths: [ArchivePath], literalPaths: [ArchivePath] = [], scope: Scope = .entries, literal: Bool = false) {
+    /// are names only, never globs (``selectors`` holds both, `paths` first); with `caseInsensitive`, matching folds
+    /// case (``caseInsensitive``).
+    public init(paths: [ArchivePath], literalPaths: [ArchivePath] = [], scope: Scope = .entries, literal: Bool = false, caseInsensitive: Bool = false) {
         matchesAll = false
+        self.caseInsensitive = caseInsensitive
+        leavesExactPath = caseInsensitive
         selectors = paths + literalPaths
+        literalStart = paths.count
+        isLiteral = literal
         self.scope = scope
+        if caseInsensitive, scope == .entries { exactSelectors = [Bool](repeating: true, count: selectors.count) }
         var patterns: [[UInt8]] = []
         let arena = NameArena()
         // Each exact form and its selector, in order (the table keeps a form's first selector).
@@ -384,15 +502,33 @@ public struct EntrySelection: Sendable {
             let isLiteral = literal || index >= paths.count
             let isGlob = !isLiteral && Self.isGlob(path)
             let named = isLiteral ? path : Self.unescaped(path)
-            if !isLiteral, named != path { unescapedSelectors.insert(path) }
+            if !isLiteral, named != path {
+                unescapedSelectors.insert(index)
+                unescapedPaths.insert(path)
+            }
             let start = names.count
-            Self.appendNormalizationForms(of: named, in: arena, to: &names)
+            if caseInsensitive {
+                // The one caseless form (canonical: every normalization form of every case folds to it), as names are
+                // folded before they're looked up.
+                names.append(Self.caseFolded(named, in: arena))
+            } else {
+                Self.appendNormalizationForms(of: named, in: arena, to: &names)
+            }
             for _ in start..<names.count {
                 owners.append(index)
             }
             if isGlob {
+                if caseInsensitive, scope == .entries { exactSelectors[index] = false }
                 forms.removeAll(keepingCapacity: true)
-                Self.appendNormalizationForms(of: path, in: arena, to: &forms)
+                if caseInsensitive {
+                    // A pattern's caseless form matches folded names (`[A-Z]` becomes `[a-z]`; a range whose ends fold
+                    // out of order, `[Z-a]`, matches nothing), in both normalization forms, as the case-sensitive
+                    // pattern's are compiled: names are tried folded (NFD) and, past ASCII, precomposed too, so `?`
+                    // and `[é]` match a precomposed `é` (`caf?` and `CAF?` match an NFC `café`).
+                    Self.appendNormalizationForms(of: Self.caseFolded(path, in: arena), in: arena, to: &forms)
+                } else {
+                    Self.appendNormalizationForms(of: path, in: arena, to: &forms)
+                }
                 for form in forms {
                     // Unsafe: the form's bytes, copied within the call.
                     patterns.append(unsafe Array(form.buffer))
@@ -401,7 +537,8 @@ public struct EntrySelection: Sendable {
             }
         }
         exact = SelectorTable(names, selectors: owners)
-        if !patterns.isEmpty { globs = GlobSet(patterns) }
+        // Normalized once already, as the selectors' paths (again would drop a second trailing `/`).
+        if !patterns.isEmpty { globs = GlobSet(patterns, areNormalized: true) }
     }
 
     /// Whether `name` (normalized, as a catalog holds it) is selected.
@@ -409,60 +546,246 @@ public struct EntrySelection: Sendable {
         matchMatchingSelector(name) != nil
     }
 
+    /// Marks in `matched` (one flag per selector) every selector still unmatched that matches one of `names`: the
+    /// names a read or an extraction took, each credited only to the first selector it matched as it went (``match(_:)``),
+    /// so a selector whose every match another selector took first (`c*` after `caf*`; `d` after `d/sub` in
+    /// ``Scope/subtrees``, `d` having no entry of its own) isn't reported as matching nothing. Any name an unmatched
+    /// selector matches was taken (some selector matched it), so the taken names are all there is to check.
+    ///
+    /// Nothing is done when every selector matched; otherwise the unmatched selectors are compiled alone and `names`
+    /// matched against them, again while a pass credits one (each pass credits at least one): work proportional to the
+    /// unmatched selectors and the names, only when a selector is unmatched.
+    package func creditOverlaps(_ matched: inout [Bool], names: some Collection<ArchivePath>) {
+        guard !matchesAll, selectors.count > 1, !names.isEmpty else { return }
+        var unmatched = matched.indices.filter { !matched[$0] }
+        while !unmatched.isEmpty {
+            let split = unmatched.partition { $0 >= literalStart }
+            let paths = unmatched[..<split].map { selectors[$0] }, literalPaths = unmatched[split...].map { selectors[$0] }
+            let rest = EntrySelection(paths: paths, literalPaths: literalPaths, scope: scope, literal: isLiteral, caseInsensitive: caseInsensitive)
+            var credited = false
+            for name in names {
+                guard let match = rest.matchMatchingSelector(name) else { continue }
+                let selector = unmatched[match]
+                guard !matched[selector] else { continue }
+                matched[selector] = true
+                credited = true
+            }
+            guard credited else { return }
+            unmatched.removeAll { matched[$0] }
+        }
+    }
+
+    /// `path`'s canonical caseless form (``CaseFolding``), stored in `arena`.
+    static func caseFolded(_ path: ArchivePath, in arena: NameArena) -> ArchivePath {
+        // Unsafe: the name's bytes, read within the call; the folded bytes are stored, already normalized.
+        unsafe ArchivePath(arena: arena, buffer: arena.store(CaseFolding.folded(path.buffer)))
+    }
+
     /// The index of a selector `name` matches (the first exact one, else the first glob), or `nil`.
     package func matchMatchingSelector(_ name: ArchivePath) -> Int? {
-        if matchesAll { return 0 }
+        // Not a call to ``match(_:)`` (~12 instructions more per name), and the subtree walk's copy that carries no match
+        // kind (~4 fewer per name).
+        if leavesExactPath { return matchesAll ? 0 : caseInsensitiveMatch(name)?.selector }
         // Unsafe: the name's bytes, read within the call (`name` keeps them alive).
         let buffer = unsafe name.buffer
-        guard scope == .subtrees else {
-            if exact.mayHold(count: buffer.count), let index = unsafe exact.find(buffer, hash: SelectorTable.hash(buffer)) {
-                return index
-            }
-            if let globs, let glob = globs.firstMatch(name.bytes) { return globSelectors[glob] }
-            return nil
+        guard scope == .subtrees else { return unsafe matchingSelectorInEntries(name, buffer)?.selector }
+        return unsafe selectorInSubtrees(name, buffer)
+    }
+
+    /// Which selector matched a name, and how.
+    package struct SelectorMatch: Sendable, Hashable {
+        /// The selector's index in ``EntrySelection/selectors``.
+        package let selector: Int
+        /// Whether it matched the whole name (exactly, or as a glob fitting all of it), rather than one of the name's
+        /// ancestors (``Scope/subtrees``: `Foo` matching `Foo/bar`). Always true in ``Scope/entries`` and for
+        /// ``EntrySelection/all``.
+        package let isWholeName: Bool
+
+        package init(selector: Int, isWholeName: Bool) {
+            self.selector = selector
+            self.isWholeName = isWholeName
         }
-        return unsafe matchingSelectorInSubtrees(name, buffer)
+    }
+
+    /// The selector `name` matches and how (the whole name before its ancestors, deepest first; at each, the first
+    /// exact selector, else the first glob), or `nil`.
+    package func match(_ name: ArchivePath) -> SelectorMatch? {
+        if leavesExactPath { return matchesAll ? SelectorMatch(selector: 0, isWholeName: true) : caseInsensitiveMatch(name) }
+        // Unsafe: the name's bytes, read within the call (`name` keeps them alive).
+        let buffer = unsafe name.buffer
+        guard scope == .subtrees else { return unsafe matchingSelectorInEntries(name, buffer) }
+        return unsafe matchInSubtrees(name, buffer)
+    }
+
+    /// ``match(_:)`` with ``caseInsensitive``: the name folded (an ASCII name on the stack, sixteen bytes at a time),
+    /// then matched as any name against the folded tables. Out of line: the case-sensitive path never reaches it.
+    /// Folding keeps every `/` where its component ends, so the folded name's ancestors are its ancestors' folded forms.
+    @inline(never)
+    private func caseInsensitiveMatch(_ name: ArchivePath) -> SelectorMatch? {
+        // Unsafe: the name's bytes, read within the call (`name` keeps them alive); the folded bytes live for the
+        // closure, lent as a name of no arena's bytes (`foldedNames` holds none).
+        unsafe CaseFolding.withFolded(name.buffer) { folded, isASCII in
+            if let match = unsafe caseInsensitiveMatch(folded: folded) { return match }
+            // The folded name's precomposed form, for the globs' precomposed forms (``CaseFolding/precomposed(_:)``):
+            // only a name past ASCII has one, and only globs need it (exact names are compared in the canonical form).
+            guard !isASCII, globs != nil, let precomposed = unsafe CaseFolding.precomposed(folded) else { return nil }
+            // Unsafe: the precomposed bytes, valid within the closure.
+            return precomposed.withUnsafeBytes { unsafe caseInsensitiveMatch(folded: $0) }
+        }
+    }
+
+    /// ``caseInsensitiveMatch(_:)`` for one form of the folded name, lent as a name of no arena's bytes.
+    @inline(__always)
+    private func caseInsensitiveMatch(folded: UnsafeRawBufferPointer) -> SelectorMatch? {
+        let foldedName = unsafe ArchivePath(arena: foldedNames, buffer: folded)
+        return unsafe scope == .subtrees ? matchingSelectorInSubtrees(foldedName, folded) : matchingSelectorInEntries(foldedName, folded)
+    }
+
+    /// Whether `cat` (``Scope/entries``, ``ContentRequest/Occurrence/first``) gives only the first claimant matching
+    /// `selector`: an exact selector with ``caseInsensitive`` (two names differing in case are two claimants).
+    package func takesFirstMatchOnly(_ selector: Int) -> Bool {
+        !exactSelectors.isEmpty && exactSelectors[selector]
+    }
+
+    /// ``match(_:)`` for ``Scope/entries``: the whole name, exact then glob.
+    @inline(__always)
+    private func matchingSelectorInEntries(_ name: ArchivePath, _ buffer: UnsafeRawBufferPointer) -> SelectorMatch? {
+        if exact.mayHold(count: buffer.count), let index = unsafe exact.find(buffer, hash: SelectorTable.hash(buffer)) {
+            return SelectorMatch(selector: index, isWholeName: true)
+        }
+        if let globs, let glob = globs.firstMatch(name.bytes) { return SelectorMatch(selector: globSelectors[glob], isWholeName: true) }
+        return nil
+    }
+
+    /// The subtree walk for ``matchMatchingSelector(_:)``: its own copy, out of line (inlined, its frame costs every
+    /// ``Scope/entries`` name), with the match kind dropped.
+    @inline(never)
+    private func selectorInSubtrees(_ name: ArchivePath, _ buffer: UnsafeRawBufferPointer) -> Int? {
+        unsafe matchingSelectorInSubtrees(name, buffer)?.selector
+    }
+
+    /// The subtree walk for ``match(_:)``, out of line.
+    @inline(never)
+    private func matchInSubtrees(_ name: ArchivePath, _ buffer: UnsafeRawBufferPointer) -> SelectorMatch? {
+        unsafe matchingSelectorInSubtrees(name, buffer)
     }
 
     /// The most ancestors (slashes) whose hashes one pass over a name keeps; a deeper name's further ancestors are
     /// hashed on their own.
     private static let keptAncestorHashes = 32
 
-    /// ``matchMatchingSelector(_:)`` for ``Scope/subtrees``: the name, then its ancestors deepest first (each prefix
-    /// before a `/` past the first byte), each exact then glob. One pass of CRC-32 over the name gives the hash of every
-    /// prefix as long as some exact name (each hashed only up to the next such prefix, a call each); no `ArchivePath`
-    /// is made per ancestor.
-    private func matchingSelectorInSubtrees(_ name: ArchivePath, _ buffer: UnsafeRawBufferPointer) -> Int? {
-        let bytes = name.bytes
+    /// ``match(_:)`` for ``Scope/subtrees``: the name, then its ancestors deepest first (each prefix before a `/` past
+    /// the first byte), each exact then glob. One pass over the name, sixteen bytes at a time, gives every `/` (a nibble
+    /// mask per load); the CRC-32 is continued, inline, only up to each prefix as long as some exact name, and only
+    /// those prefixes are looked up; no `ArchivePath` is made per ancestor. Without globs the deepest exact ancestor
+    /// found is the answer (looked up as the pass meets it: nothing is kept per ancestor); with globs, ancestors are
+    /// kept for the deepest-first walk. Inlined into both of its out-of-line copies.
+    @inline(__always)
+    private func matchingSelectorInSubtrees(_ name: ArchivePath, _ buffer: UnsafeRawBufferPointer) -> SelectorMatch? {
+        guard let base = buffer.baseAddress, buffer.count > 0 else { return unsafe matchingSelectorInEntries(name, buffer) }
+        return unsafe globs == nil ? exactMatchInSubtrees(base, buffer.count) : globMatchInSubtrees(name, base, buffer.count)
+    }
+
+    /// The slashes among the sixteen bytes at `start` (`count - 16` at most) of a name `count` bytes long, as bit `4i +
+    /// 3` for the byte at `start + i`; bytes before `seen` left out. A name shorter than sixteen bytes is read byte by
+    /// byte (a load past it could cross into an unmapped page).
+    @inline(__always)
+    private static func slashes(_ base: UnsafeRawPointer, count: Int, at start: Int, seen: Int) -> UInt64 {
+        var mask: UInt64 = 0
+        if count >= 16 {
+            // Unsafe: sixteen bytes at `start` ≤ count - 16.
+            let lanes = unsafe base.loadUnaligned(fromByteOffset: start, as: SIMD16<UInt8>.self)
+            mask = ByteLanes(lanes).matching(0x2F).nibbleMask & 0x8888_8888_8888_8888
+        } else {
+            for offset in 0..<count {
+                // Unsafe: a byte within the name.
+                if unsafe base.load(fromByteOffset: offset, as: UInt8.self) == 0x2F { mask |= 8 &<< UInt64(offset &<< 2) }
+            }
+        }
+        return mask & ~0 &<< UInt64(truncatingIfNeeded: (seen &- start) &<< 2)
+    }
+
+    /// The subtree walk without globs: the whole name, else its deepest exact ancestor. Each prefix as long as an exact
+    /// name is looked up as the pass meets it (its CRC continued from the last one's), the deepest found kept.
+    @inline(__always)
+    private func exactMatchInSubtrees(_ base: UnsafeRawPointer, _ count: Int) -> SelectorMatch? {
+        // The CRC register (a hash's complement) over the name's first `hashed` bytes.
+        var state: UInt32 = ~0
+        var hashed = 0
+        var deepest = -1
+        var start = 0
+        // Slashes before this offset were seen (`start` steps back only for the last, overlapping load); none at 0.
+        var seen = 1
+        while true {
+            var mask = unsafe Self.slashes(base, count: count, at: start, seen: seen)
+            while mask != 0 {
+                let slash = start &+ mask.trailingZeroBitCount &>> 2
+                mask &= mask &- 1
+                guard exact.mayHold(count: slash) else { continue }
+                // Unsafe: bytes `hashed..<slash` of the name.
+                state = unsafe SelectorTable.register(state, base, from: hashed, to: slash)
+                hashed = slash
+                // Unsafe: the name's first `slash` bytes.
+                if let index = unsafe exact.find(UnsafeRawBufferPointer(start: base, count: slash), hash: ~state) { deepest = index }
+            }
+            seen = start &+ 16
+            if seen >= count { break }
+            start = Swift.min(seen, count &- 16)
+        }
+        if exact.mayHold(count: count) {
+            // Unsafe: the name's bytes from the last hashed prefix.
+            state = unsafe SelectorTable.register(state, base, from: hashed, to: count)
+            if let index = unsafe exact.find(UnsafeRawBufferPointer(start: base, count: count), hash: ~state) {
+                return SelectorMatch(selector: index, isWholeName: true)
+            }
+        }
+        return deepest >= 0 ? SelectorMatch(selector: deepest, isWholeName: false) : nil
+    }
+
+    /// The subtree walk with globs: every ancestor's end kept (the first ``keptAncestorHashes``, with the hash of those
+    /// as long as an exact name), then the whole name and the ancestors deepest first, each exact then glob.
+    @inline(never)
+    private func globMatchInSubtrees(_ name: ArchivePath, _ base: UnsafeRawPointer, _ count: Int) -> SelectorMatch? {
+        // Unsafe: the name's bytes, which `name` keeps alive for the call.
+        let buffer = unsafe UnsafeRawBufferPointer(start: base, count: count)
         // Each kept ancestor's end (high 32 bits) and, where its length is an exact name's, its hash (low 32).
         var ancestors = InlineArray<32, UInt64>(repeating: 0)
         var slashes = 0
-        var hash: UInt32 = 0
+        var state: UInt32 = ~0
         var hashed = 0
-        var next = bytes.byteCount > 1 ? SIMDSearch.firstSlash(bytes, from: 1) : nil
-        while let slash = next {
-            if exact.mayHold(count: slash) {
-                // Unsafe: bytes `hashed..<slash` of the name.
-                hash = unsafe SelectorTable.hash(UnsafeRawBufferPointer(rebasing: buffer[hashed..<slash]), continuing: hash)
-                hashed = slash
+        var start = 0
+        var seen = 1
+        while true {
+            var mask = unsafe Self.slashes(base, count: count, at: start, seen: seen)
+            while mask != 0 {
+                let slash = start &+ mask.trailingZeroBitCount &>> 2
+                mask &= mask &- 1
+                if exact.mayHold(count: slash) {
+                    // Unsafe: bytes `hashed..<slash` of the name.
+                    state = unsafe SelectorTable.register(state, base, from: hashed, to: slash)
+                    hashed = slash
+                }
+                if slashes < Self.keptAncestorHashes { ancestors[slashes] = UInt64(slash) << 32 | UInt64(~state) }
+                slashes &+= 1
             }
-            if slashes < Self.keptAncestorHashes { ancestors[slashes] = UInt64(slash) << 32 | UInt64(hash) }
-            slashes &+= 1
-            next = SIMDSearch.firstSlash(bytes, from: slash &+ 1)
+            seen = start &+ 16
+            if seen >= count { break }
+            start = Swift.min(seen, count &- 16)
         }
-        if exact.mayHold(count: buffer.count) {
+        if exact.mayHold(count: count) {
             // Unsafe: the name's bytes from the last hashed prefix.
-            hash = unsafe SelectorTable.hash(UnsafeRawBufferPointer(rebasing: buffer[hashed...]), continuing: hash)
-            if let index = unsafe exact.find(buffer, hash: hash) { return index }
+            state = unsafe SelectorTable.register(state, base, from: hashed, to: count)
+            if let index = unsafe exact.find(buffer, hash: ~state) { return SelectorMatch(selector: index, isWholeName: true) }
         }
-        if let globs, let glob = globs.firstMatch(bytes) { return globSelectors[glob] }
-        var end = bytes.byteCount
+        let bytes = name.bytes
+        if let globs, let glob = globs.firstMatch(bytes) { return SelectorMatch(selector: globSelectors[glob], isWholeName: true) }
+        var end = count
         while slashes > 0 {
             slashes &-= 1
             let kept = slashes < Self.keptAncestorHashes
             if kept {
                 end = Int(truncatingIfNeeded: ancestors[slashes] >> 32)
-            } else if let slash = SIMDSearch.lastSlash(bytes, before: end, notBefore: 1) {
+            } else if end > 1, let slash = bytes.lastByteOffset(of: 0x2F, in: 1..<end) {
                 end = slash
             } else {
                 break
@@ -471,16 +794,19 @@ public struct EntrySelection: Sendable {
                 // Unsafe: the name's first `end` bytes.
                 let prefix = unsafe UnsafeRawBufferPointer(rebasing: buffer[..<end])
                 let prefixHash = unsafe kept ? UInt32(truncatingIfNeeded: ancestors[slashes]) : SelectorTable.hash(prefix)
-                if let index = unsafe exact.find(prefix, hash: prefixHash) { return index }
+                if let index = unsafe exact.find(prefix, hash: prefixHash) { return SelectorMatch(selector: index, isWholeName: false) }
             }
-            if let globs, let glob = globs.firstMatch(bytes.extracting(0..<end)) { return globSelectors[glob] }
+            if let globs, let glob = globs.firstMatch(bytes.extracting(0..<end)) {
+                return SelectorMatch(selector: globSelectors[glob], isWholeName: false)
+            }
         }
         return nil
     }
 
-    /// Whether a walk can stop once every selector has matched: exact paths only, each naming one entry.
+    /// Whether a walk can stop once every selector has matched: exact paths only, each naming one entry (never
+    /// ``caseInsensitive``: a later name differing in case matches too).
     package var canStopWhenFound: Bool {
-        !matchesAll && globs == nil && scope == .entries
+        !matchesAll && globs == nil && scope == .entries && !caseInsensitive
     }
 
     /// `path` with its backslash escapes removed (a trailing backslash kept).
@@ -498,7 +824,9 @@ public struct EntrySelection: Sendable {
             bytes.append(byte)
         }
         if escaped { bytes.append(0x5C) }
-        return ArchivePath(bytes: bytes)
+        // Not normalized again: the selector was, on its bytes before escapes are read (as globs are), so `\./a` names
+        // `./a` (no entry) and `a\*//` names `a*/` (an entry stored `a*//`), as their globs would.
+        return ArchivePath(normalized: bytes, in: NameArena(chunkSize: 0))
     }
 
     /// The longest selector compiled as a glob (4 KiB: four times `PATH_MAX`).
@@ -529,7 +857,9 @@ public struct EntrySelection: Sendable {
         // ASCII is its own NFC and NFD form.
         guard unsafe path.buffer.contains(where: { $0 >= 0x80 }), let text = path.validatedString else { return }
         for form in [text.precomposedStringWithCanonicalMapping, text.decomposedStringWithCanonicalMapping] {
-            let other = ArchivePath(bytes: form.utf8, in: arena)
+            // Normalized already (normalization leaves the ASCII `/` and `.` as they are); again would drop a second
+            // trailing `/`.
+            let other = ArchivePath(normalized: form.utf8, in: arena)
             if !forms[start...].contains(other) { forms.append(other) }
         }
     }
@@ -585,8 +915,13 @@ public struct ContentOptions: Sendable {
     /// `bytes` the archive's data decoded so far (a walk's stream; the selected entries' contents otherwise), against
     /// expected totals set when known (the stream's size; the selected entries' sizes).
     public var progress: ExtractionProgress?
+    /// Where ``Archive/catalog(options:)`` publishes the entries as its walk records them, for another thread to take
+    /// in batches (``CatalogFeed``); ignored by reads.
+    public var feed: CatalogFeed?
     /// The archive read: the id catalogs made during the read carry, so items given are equal to the catalog's.
     var archiveID: UInt64 = 0
+    /// What the catalog a walk builds publishes to (set by ``Archive/catalog(options:)`` from ``feed``, only there).
+    var feeder: CatalogFeeder?
 
     public init() {}
 }
@@ -594,8 +929,9 @@ public struct ContentOptions: Sendable {
 /// What a read found.
 public struct ContentReadResult: Sendable {
     /// The selectors that matched no entry, in the order given; empty when a sink stopped the read
-    /// (``stoppedEarly``): what the read didn't reach is unknown, not missing.
-    public var unmatched: [ArchivePath] = []
+    /// (``stoppedEarly``): what the read didn't reach is unknown, not missing. Following links, a selector that passes
+    /// a link and still names nothing says where the path led (``UnmatchedSelector/missingPath``).
+    public var unmatched: [UnmatchedSelector] = []
     /// The catalog the read made or used: a stream format's walk records every entry it passed (all of them, unless
     /// it stopped early), so a client can keep it rather than walk again.
     public var catalog: ArchiveCatalog?
@@ -689,6 +1025,8 @@ enum ContentSelection {
             for index in catalog.indices {
                 let path = catalog.path(at: index)
                 guard let selector = selection.matchMatchingSelector(path) else { continue }
+                // `cat -i`: an exact selector's first claimant matching, not every name differing in case.
+                if request.occurrence == .first, selection.takesFirstMatchOnly(selector), matched[selector] { continue }
                 if let claims {
                     // As a walk decides: never the root (an empty name), nor an entry beneath an earlier link or file;
                     // with `.first`, only the entry claiming its path.
@@ -701,6 +1039,8 @@ enum ContentSelection {
                 if !selection.matchesAll { matched[selector] = true }
                 indices.append(index)
             }
+            // A selector whose matches another selector took first matched all the same.
+            selection.creditOverlaps(&matched, names: indices.lazy.map { catalog.path(at: $0) })
             let unmatched = zip(selection.selectors, matched).compactMap { $1 ? nil : $0 }
             return (indices, unmatched)
         }
@@ -726,7 +1066,7 @@ enum IndexedContentRead {
     ) throws(ArchiveError) -> ContentReadResult {
         let selected = ContentSelection.indices(for: request, in: catalog)
         var result = ContentReadResult()
-        result.unmatched = selected.unmatched
+        result.unmatched = selected.unmatched.map { UnmatchedSelector(selector: $0) }
         if madeCatalog { result.catalog = catalog }
         var byLocation: [ArchiveItem.Location: Int] = [:]
         byLocation.reserveCapacity(selected.indices.count)
@@ -775,12 +1115,50 @@ public extension Archive {
     /// RAR, StuffIt, XAR, the Mac encodings); a walk of the headers for the stream formats (`.aea`, `.aar`, `.xip`, tar,
     /// cpio).
     ///
+    /// With ``ContentOptions/feed``, the entries are published to the feed as they're recorded (every 1,024, and the
+    /// rest when the walk ends, however it ends), and the feed says how it ended.
+    ///
     /// - Throws: The format's error for a damaged directory or stream; a cancellation.
     @concurrent
     func catalog(options: ContentOptions = .init()) async throws(ArchiveError) -> ArchiveCatalog {
-        var catalog = try await reading.catalog(options: options)
-        catalog.archiveID = id
-        return catalog
+        var options = options
+        // Before the walk: fed items carry it, and equal the finished catalog's.
+        options.archiveID = id
+        guard let feed = options.feed else {
+            var catalog = try await reading.catalog(options: options)
+            catalog.archiveID = id
+            return catalog
+        }
+        let feeder = CatalogFeeder(feed: feed, archiveID: id)
+        options.feeder = feeder
+        feed.setExpectedSize(expectedCatalogSize)
+        var end = CatalogFeed.End.cancelled
+        // Whatever ends the walk (a return, a throw, a cancellation), the entries recorded so far are published first.
+        defer {
+            feeder.flush()
+            feed.finish(end)
+        }
+        do throws(ArchiveError) {
+            var catalog = try await reading.catalog(options: options)
+            catalog.archiveID = id
+            catalog.feeder = nil
+            end = .completed
+            return catalog
+        } catch {
+            if case .cancelled = error {} else { end = .failed(error) }
+            throw error
+        }
+    }
+
+    /// The decoded total a catalog walk reads, where the format states it without decoding: an `.aea`'s (its root
+    /// header's raw size), a plain `.aar`'s (the file's size); else `nil`.
+    private var expectedCatalogSize: Int? {
+        switch reader {
+        case let .appleEncryptedArchive(archive): archive.rootHeader.rawSize
+        case let .appleArchive(file):
+            file.compression == nil ? (try? FileManager.default.attributesOfItem(atPath: path.string)[.size] as? Int) ?? nil : nil
+        default: nil
+        }
     }
 
     /// Reads the contents `request` asks for into `sink`, decoding only what the entries need where the format allows

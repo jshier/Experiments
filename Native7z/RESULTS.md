@@ -1,6 +1,6 @@
 # Native7z: results
 
-7z extraction in Swift (Writeups/Archives-Plan-2026-11-27.md, step 6): the container, every coder 7-Zip writes but
+7z extraction in Swift (NativeArchives/RESULTS.md, step 6): the container, every coder 7-Zip writes but
 its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27.3's toolchain (Swift 6.4), 7-Zip
 26.06 (Homebrew's `7zz`) as the reference.
 
@@ -93,7 +93,7 @@ folders; B (six files, 335 MB) one folder of three blocks; C (one 1 GB file) one
 archive either way.
 
 **Through `nunarchive -d`, idle (2026-11-27, after the step-6 review's fixes; `hyperfine`, 3 runs,
-`Writeups/Archives-Plan-2026-11-27.md`):** A 1.05 s against `7zz x` 2.22 (non-solid 1.22 against 3.96), B 94 ms ± 14%
+`NativeArchives/RESULTS.md`, step 6):** A 1.05 s against `7zz x` 2.22 (non-solid 1.22 against 3.96), B 94 ms ± 14%
 against 153 (non-solid 75 against 277), C 256 against 368 (non-solid 263 against 366): the same ratios under no load.
 The review (9 findings: two traps, a 2 GB reservation from a claimed link, passwords and damage told apart, `./a`
 ordered with `a`) is in LESSONS.md, "7z extraction".
@@ -134,8 +134,7 @@ Thresholds (`Thresholds/Native7zBenchmarks.Extract-*`): mallocs at the 1,000- an
 
 ## Step 7 (2026-11-28): an archive's own duplicates through Disk (baselines `step7-before` → `step7-after`)
 
-`Writeups/Leftovers-Plan-2026-11-27.md`, decisions 2, 5, 6. M1 Max, other agents building throughout: instructions and
-mallocs only.
+M1 Max, other agents building throughout: instructions and mallocs only.
 
 **What changed.** Native7z's own ordering is gone (`claims`, `Contents.replaces`, `SourceState.waitUntilWritten`): it
 keyed on the cleaned path's `String`, so `./a` and `a` were ordered but case pairs and NFC/NFD pairs raced (whichever
@@ -189,7 +188,7 @@ here: NativeZip's `zip -ry` row of the same tree has about as many (10 K); not a
 
 ## The parsing plan (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `pr-1206-before` → `parsing-1206-after`)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B2: the signature header as a `@BinaryRecord` (its start-header CRC
+The 2026-12-06 parsing work, item B2: the signature header as a `@BinaryRecord` (its start-header CRC
 over `bytes(since:)`), `number()` as one leading-ones count plus one `read(UInt64.self, byteCount:)` inlined into its
 callers (34 out-of-line calls → 0), coder flags and 7zAES properties as `@BitFields`, names through
 `read(utf16TerminatedBy:)` borrowed from the header instead of a `[UInt16]` per name, `SevenZipArchive.hasMagic`.
@@ -224,7 +223,7 @@ pass, debug and release (the `AESTests` suite moved to BytesCrypto's `AESDecrypt
 
 ## Shared primitives, a decoder budget, raw LZMA2 (2026-12-10, M3 Ultra, macOS 27.2.1, Swift 6.4.4; baselines `c2-before` → `c2-after`)
 
-`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase C2. Native7z's own copies gave way to the shared ones:
+`NativeArchives/ARCHITECTURE.md`'s shared shape, phase C2. Native7z's own copies gave way to the shared ones:
 `ChunkPool` → BytesAsync's `AsyncSegmentBufferPool`, the claim loops → `forEachClaimed`, planning beside the workers →
 `withBackgroundWork`, writer slots → Disk's `WriterLocal`, the driver → `Extraction.run(…mappingDisk:)` with
 `ExpectedWork` and `EntryError.flattened`, the header primitives' do/catch → `rethrowing(as:)`, the number reader →

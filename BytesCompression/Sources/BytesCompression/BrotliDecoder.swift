@@ -21,6 +21,10 @@ public import Bytes
 /// that it didn't run past it, starting the unit again on the next call if it did, with the units before it
 /// kept. The largest unit is a command tree's prefix code: to make progress the decoder needs at most
 /// ``maximumUnitByteCount`` (451 bytes) of unconsumed input, however large a meta-block's header.
+///
+/// Only ``decompressAll(_:into:)``, whose input is the whole stream, decodes its last commands with the fast loop (over a
+/// zero-padded copy of the input's tail); ``decompress(_:into:)`` can't know its input is final, so it decodes the last
+/// bytes of each call's input with the careful, unit-by-unit loop.
 @safe
 public struct BrotliDecoder: ~Copyable {
     private var stream: BrotliStream
@@ -42,6 +46,13 @@ public struct BrotliDecoder: ~Copyable {
     /// Creates a decoder, allocating its tables and a first window.
     public init() {
         stream = BrotliStream()
+        window = StagingBuffer(count: 2 &* Self.area)
+    }
+
+    /// A decoder whose categories with one block type have blocks of `singleTypeBlockLength` symbols, not 2^24: for
+    /// tests, which reach the end of such a block (an error) without 2^24 commands.
+    package init(singleTypeBlockLength: Int) {
+        stream = BrotliStream(singleTypeBlockLength: singleTypeBlockLength)
         window = StagingBuffer(count: 2 &* Self.area)
     }
 
@@ -69,7 +80,7 @@ public struct BrotliDecoder: ~Copyable {
     public mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
         reset()
         return try output.withFreeCapacity { span, written throws(BytesError) -> Int in
-            let result = try stream.run(input, from: 0, into: &span, at: 0)
+            let result = try stream.run(input, from: 0, into: &span, at: 0, inputIsFinal: true)
             switch result.stop {
             case .finished: break
             case .needsInput, .fastAgain: throw .insufficientData // `run` never returns `fastAgain`.

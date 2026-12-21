@@ -947,7 +947,7 @@ public extension GenericBytesWriter {
     static func copyShortMatch(distance: Int, count: Int, in bytes: inout MutableRawSpan, at offset: Int) {
         // Unsafe (the loads and stores here): unchecked. Safe: the caller's preconditions keep the load within the
         // 16 bytes before `offset`, the stores within `count + 32` bytes after it, and the index loads within the
-        // table's 480 bytes (`distance` 1–15).
+        // table's 510 bytes (`distance` 1–15).
         let table = unsafe bytes.bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &- 16, as: SIMD16<UInt8>.self)
         let indices = _shortMatchIndices.bytes
         let at = 32 &* (distance &- 1)
@@ -959,9 +959,11 @@ public extension GenericBytesWriter {
         unsafe bytes.storeBytes(of: second, toUncheckedByteOffset: offset &+ 16, as: SIMD16<UInt8>.self)
         guard count > 32 else { return }
         // Stores of `first` start at multiples of the distance (phase 0), at most 16 apart: from `32 − 32 % d`, which
-        // the two stores above reach, two a round; the last ends before `count + 32`.
-        let step = 16 &- 16 % distance
-        var index = 32 &- 32 % distance
+        // the two stores above reach, two a round; the last ends before `count + 32`. Both from the table, not
+        // divisions (a `sdiv` and `msub` each).
+        let stepAndStart = Int(unsafe indices.unsafeLoadUnaligned(fromUncheckedByteOffset: 480 &+ 2 &* (distance &- 1), as: UInt16.self))
+        let step = stepAndStart & 0xFF
+        var index = stepAndStart &>> 8
         while index < count {
             unsafe bytes.storeBytes(of: first, toUncheckedByteOffset: offset &+ index, as: SIMD16<UInt8>.self)
             unsafe bytes.storeBytes(of: first, toUncheckedByteOffset: offset &+ index &+ step, as: SIMD16<UInt8>.self)
@@ -970,8 +972,9 @@ public extension GenericBytesWriter {
     }
 
     /// `copyShortMatch`'s `tbl` indices into the 16 loaded bytes: for each distance d (1–15), 16 bytes repeating the
-    /// pattern from phase 0, then 16 from phase `16 % d`; pattern byte `i` is loaded byte `(16 − d) + i % d`. A
-    /// literal, so the table is constant data (a `static let` would be a lazy global).
+    /// pattern from phase 0, then 16 from phase `16 % d`; pattern byte `i` is loaded byte `(16 − d) + i % d`. Then, at
+    /// 480, two bytes per distance for copies over 32 bytes: the stride `16 − 16 % d` and the first store's offset
+    /// `32 − 32 % d`. A literal, so the table is constant data (a `static let` would be a lazy global).
     @usableFromInline
     internal static var _shortMatchIndices: StaticString {
         """
@@ -1004,7 +1007,9 @@ public extension GenericBytesWriter {
         \u{02}\u{03}\u{04}\u{05}\u{06}\u{07}\u{08}\u{09}\u{0A}\u{0B}\u{0C}\u{0D}\u{0E}\u{0F}\u{02}\u{03}\
         \u{04}\u{05}\u{06}\u{07}\u{08}\u{09}\u{0A}\u{0B}\u{0C}\u{0D}\u{0E}\u{0F}\u{02}\u{03}\u{04}\u{05}\
         \u{01}\u{02}\u{03}\u{04}\u{05}\u{06}\u{07}\u{08}\u{09}\u{0A}\u{0B}\u{0C}\u{0D}\u{0E}\u{0F}\u{01}\
-        \u{02}\u{03}\u{04}\u{05}\u{06}\u{07}\u{08}\u{09}\u{0A}\u{0B}\u{0C}\u{0D}\u{0E}\u{0F}\u{01}\u{02}
+        \u{02}\u{03}\u{04}\u{05}\u{06}\u{07}\u{08}\u{09}\u{0A}\u{0B}\u{0C}\u{0D}\u{0E}\u{0F}\u{01}\u{02}\
+        \u{10}\u{20}\u{10}\u{20}\u{0F}\u{1E}\u{10}\u{20}\u{0F}\u{1E}\u{0C}\u{1E}\u{0E}\u{1C}\u{10}\u{20}\
+        \u{09}\u{1B}\u{0A}\u{1E}\u{0B}\u{16}\u{0C}\u{18}\u{0D}\u{1A}\u{0E}\u{1C}\u{0F}\u{1E}
         """
     }
 }

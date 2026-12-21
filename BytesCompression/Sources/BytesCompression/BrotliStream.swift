@@ -12,18 +12,24 @@ internal import Bytes
 struct BrotliPrefixCodes: ~Copyable {
     private var arena: UninitializedBuffer<UInt32>
     private var used = 0
-    /// Scratch for reading a code, kept so nothing is zeroed per code: the used symbols in value order, their
-    /// lengths, and the symbols in canonical order.
-    private var readSymbols: UniqueArray<UInt16>
-    private var readLengths: UniqueArray<UInt8>
-    private var sortedSymbols: UniqueArray<UInt16>
+    /// Scratch for reading a code, kept so nothing is zeroed per code: the used symbols in value order
+    /// (``Scratch/symbols``), their lengths, and the symbols in canonical order. In the stream's workspace, which
+    /// owns it and outlives these codes (both are the stream's).
+    private let scratch: UnsafeMutableRawPointer
     static var rootBits: Int { 8 }
 
-    init() {
+    /// The scratch's layout: 704 `UInt16`s, 704 more, then 704 bytes.
+    enum Scratch {
+        static var symbols: Int { 0 }
+        static var sorted: Int { 704 &* 2 }
+        static var lengths: Int { 704 &* 4 }
+        static var byteCount: Int { 704 &* 5 }
+    }
+
+    /// Codes reading with `scratch` (``Scratch/byteCount`` bytes, aligned for `UInt16`), which must outlive them.
+    init(scratch: UnsafeMutableRawPointer) {
         arena = UninitializedBuffer(count: 64 << 10)
-        readSymbols = UniqueArray(repeating: 0, count: 704)
-        readLengths = UniqueArray(repeating: 0, count: 704)
-        sortedSymbols = UniqueArray(repeating: 0, count: 704)
+        unsafe self.scratch = scratch
     }
 
     /// Forgets the codes, for the next meta-block.
@@ -43,6 +49,38 @@ struct BrotliPrefixCodes: ~Copyable {
     @inline(__always)
     func decode(_ bits: inout BitBuffer, tree: Int) -> Int {
         Self.decode(&bits, table: arena.span, tree: tree)
+    }
+
+    /// The arena's start, for the fast loop's unchecked loads: valid while the codes live and no code is read (only
+    /// ``read(_:alphabetSize:)`` grows the arena).
+    var arenaBase: UnsafePointer<UInt32> {
+        // Unsafe: the arena's address. Safe: as the property says; its users hold it only within one call.
+        @inline(__always) get { unsafe UnsafePointer(arena.base) }
+    }
+
+    /// ``decode(_:table:tree:)`` without bounds checks (the fast loop's form): every entry it reads is in the arena's
+    /// first `used` entries, which `limit` is (checked in debug builds).
+    ///
+    /// The invariant, which every `tree` the fast loop passes satisfies: `tree` is a table's offset from ``read``, which
+    /// built its root (256 entries) and subtables at `tree..<tree + maximumTableSize(alphabet)`, within `used`, with
+    /// every entry written and every link's offset plus its index inside its own table. The fast loop's trees come from
+    /// slots indexed by block types below their counts (``BrotliBlocks/switchBlock(_:category:table:)`` keeps them
+    /// below, and throws for a category of one type, whose codes another meta-block may have left) and
+    /// by context map values below the tree counts (read below them, and inverse move-to-front keeps values at positions
+    /// below a count below it); slots past the counts aren't read, and a zeroed slot is offset 0, the meta-block's
+    /// first table, which every meta-block builds. A code cut short by the input's end builds the one-symbol table.
+    @unsafe @inline(__always)
+    static func decode(_ bits: inout BitBuffer, arena: UnsafePointer<UInt32>, limit: Int, tree: Int) -> Int {
+        assert(tree >= 0 && tree &+ (1 &<< rootBits) <= limit, "a tree outside the arena's tables")
+        // Unsafe: unchecked loads. Safe: the invariant above.
+        var entry = unsafe arena[tree &+ Int(truncatingIfNeeded: bits.bits & 0xFF)]
+        if entry & 0x60 == 0x20 {
+            let index = Int(truncatingIfNeeded: bits.bits &>> 8) & ((1 &<< Int(entry & 0x1F)) &- 1)
+            assert(tree &+ Int(entry &>> 8) &+ index < limit, "a subtable outside the arena's tables")
+            entry = unsafe arena[tree &+ Int(entry &>> 8) &+ index]
+        }
+        bits.consume(bitCount: Int(entry & 0x1F))
+        return Int(entry &>> 8)
     }
 
     /// The arena, for decoding many symbols without re-borrowing it each time.
@@ -71,6 +109,11 @@ struct BrotliPrefixCodes: ~Copyable {
     mutating func read(_ bits: inout BitBuffer, alphabetSize: Int) throws(BytesError) -> Int32 {
         var counts = InlineArray<17, Int>(repeating: 0)
         var symbolCount = 0
+        // Unsafe (the three): spans over the scratch's arrays. Safe: each holds 704 values of its type, aligned for it,
+        // in the stream's workspace, which outlives this call; the spans are locals, one per array.
+        var readSymbols = unsafe MutableSpan(_unsafeStart: (scratch + Scratch.symbols).assumingMemoryBound(to: UInt16.self), count: 704)
+        var readLengths = unsafe MutableSpan(_unsafeStart: (scratch + Scratch.lengths).assumingMemoryBound(to: UInt8.self), count: 704)
+        var sorted = unsafe MutableSpan(_unsafeStart: (scratch + Scratch.sorted).assumingMemoryBound(to: UInt16.self), count: 704)
         bits.refill()
         let skip = Int(bits.read(bitCount: 2))
         var singleSymbol = -1
@@ -114,7 +157,6 @@ struct BrotliPrefixCodes: ~Copyable {
                     }
                     keys[slot] = key
                 }
-                var sorted = sortedSymbols.mutableSpan
                 for index in 0..<count {
                     sorted[index] = UInt16(truncatingIfNeeded: keys[index])
                     counts[keys[index] &>> 16] &+= 1
@@ -122,10 +164,8 @@ struct BrotliPrefixCodes: ~Copyable {
                 symbolCount = count
             }
         } else {
-            var symbols = readSymbols.mutableSpan
-            var lengths = readLengths.mutableSpan
             symbolCount = try Self.readComplexCodeLengths(
-                &bits, skip: skip, alphabetSize: alphabetSize, symbols: &symbols, lengths: &lengths, counts: &counts
+                &bits, skip: skip, alphabetSize: alphabetSize, symbols: &readSymbols, lengths: &readLengths, counts: &counts
             )
             // A counting sort of the used symbols, read in value order, into canonical order.
             // `while` loops, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per
@@ -136,9 +176,6 @@ struct BrotliPrefixCodes: ~Copyable {
                 offsets[length &+ 1] = offsets[length] &+ counts[length]
                 length &+= 1
             }
-            let readSymbols = readSymbols.span
-            let readLengths = readLengths.span
-            var sorted = sortedSymbols.mutableSpan
             var index = 0
             while index < symbolCount {
                 let length = Int(readLengths[index]) & 0xF
@@ -176,7 +213,7 @@ struct BrotliPrefixCodes: ~Copyable {
             used &+= 1 << Self.rootBits
         } else {
             used &+= try HuffmanTable.build(
-                sortedSymbols: sortedSymbols.span.extracting(0..<symbolCount), counts: counts,
+                sortedSymbols: sorted.span.extracting(0..<symbolCount), counts: counts,
                 bitOrder: .leastSignificantFirst, rootBits: Self.rootBits, maximumCodeLength: 15,
                 allowingIncomplete: false, into: &table, invalid: 2 &<< 5,
                 symbol: { symbol, length in UInt32(truncatingIfNeeded: length | symbol &<< 8) },
@@ -332,9 +369,18 @@ struct BrotliBlocks {
     /// address taken: passed `inout` to a call, it lived in memory for the whole loop (stored and reloaded
     /// around every literal, with its bit order tested at run time).
     ///
+    /// A category with one block type has no block-type or block-count code: its single block is 2^24 symbols long,
+    /// and running past it (zero-output commands, such as dictionary words whose transform omits the whole word, let a
+    /// meta-block hold more) is an error, as in Google's decoder (`DecodeBlockTypeAndLength`). Reading on would use
+    /// another meta-block's codes, and types outside the count, which the fast loop's unchecked decodes rely on not
+    /// seeing. With two or more types the codes are this meta-block's: a type code is below the count plus 2, so
+    /// `code - 2`, the previous type, and the last type plus 1 (wrapped once) are all below the count.
+    ///
     /// - Returns: The bits used.
+    /// - Throws: ``BytesError/invalidValue`` if the category has one block type.
     @inline(never)
-    mutating func switchBlock(_ window: UInt64, category: Int, table: Span<UInt32>) -> Int {
+    mutating func switchBlock(_ window: UInt64, category: Int, table: Span<UInt32>) throws(BytesError) -> Int {
+        guard typeCounts[category] >= 2 else { throw .invalidValue }
         var used = 0
         let code = Self.decode(window, table: table, tree: Int(UInt32(bitPattern: typeTrees[category])), used: &used)
         var type: Int = switch code {
@@ -368,22 +414,78 @@ struct BrotliBlocks {
 /// A Brotli stream's state, tables, and context maps, decoding into whatever buffer it's given.
 @safe
 package struct BrotliStream: ~Copyable {
-    private var codes = BrotliPrefixCodes()
-    /// Each literal, command, and distance tree's offset in the codes' arena.
-    private var literalTrees: UniqueArray<Int32>
-    private var commandTrees: UniqueArray<Int32>
-    private var distanceTrees: UniqueArray<Int32>
-    /// For each literal block type whose 64 contexts all map to one tree, that tree's offset; -1 otherwise.
-    private var trivialLiteralTrees: UniqueArray<Int32>
+    /// The stream's tables, the codes' scratch, and the padded tail, in one zeroed allocation (``Layout``): making a
+    /// decoder took 13 mallocs, one per table (RESULTS.md, 2026-12-20). Its tables, by offset:
+    ///
+    /// - The insert-and-copy symbols' lengths (``commandTable``).
+    /// - Each literal, command, and distance tree's offset in the codes' arena (256 `Int32`s each), and for each
+    ///   literal block type whose 64 contexts all map to one tree, that tree's offset (the "trivial" trees).
+    /// - Each literal block type's context mode, times 512: the offset of its lookup table.
+    /// - The literal context map (64 entries per block type) and the distance context map (4 per block type). Zeroed:
+    ///   uninitialized, the literal map (16 KB) saved its fill but the fast loop ran up to 0.4% more instructions on
+    ///   Brotli's decode rows (RESULTS.md, 2026-11-24, E1).
+    ///
+    /// Zeroed, every tree offset is a table's: offset 0 is the meta-block's first table, and every meta-block builds
+    /// one before its commands.
+    private let workspace: CodecWorkspace
+    /// The fast loop's tables' addresses in ``workspace``, each stored: made from the workspace's base and constant
+    /// offsets, the loop ran up to 0.5% more instructions on the large rows (the offsets rematerialized in it,
+    /// RESULTS.md, 2026-12-20), as separate loads it runs as with an allocation per table.
+    private let fastTables: FastTables
+    private var codes: BrotliPrefixCodes
+
+    /// See ``fastTables``.
+    @unsafe
+    private struct FastTables {
+        let commandTable: UnsafePointer<UInt64>
+        let literalTrees: UnsafePointer<Int32>
+        let commandTrees: UnsafePointer<Int32>
+        let distanceTrees: UnsafePointer<Int32>
+        let trivialTrees: UnsafePointer<Int32>
+        let contextModes: UnsafePointer<UInt16>
+        let literalMap: UnsafePointer<UInt8>
+        let distanceMap: UnsafePointer<UInt8>
+    }
+
     private var blocks = BrotliBlocks()
 
-    /// The literal context map (64 entries per block type) and the distance context map (4 per block type). Zeroed: as
-    /// an `UninitializedBuffer`, the literal map (16 KB) saved its fill but the fast loop ran up to 0.4% more
-    /// instructions on Brotli's decode rows (RESULTS.md, 2026-11-24, E1).
-    private var literalContextMap: UniqueArray<UInt8>
-    private var distanceContextMap: UniqueArray<UInt8>
-    /// Each literal block type's context mode, times 512: the offset of its lookup table.
-    private var contextModes: UniqueArray<UInt16>
+    /// ``workspace``'s regions: offsets in bytes.
+    private enum Layout {
+        static var commandTable: Int { 0 } // 704 `UInt64`s.
+        static var literalTrees: Int { 704 &* 8 } // 256 `Int32`s each.
+        static var commandTrees: Int { literalTrees &+ 1024 }
+        static var distanceTrees: Int { commandTrees &+ 1024 }
+        static var trivialTrees: Int { distanceTrees &+ 1024 }
+        static var contextModes: Int { trivialTrees &+ 1024 } // 256 `UInt16`s.
+        static var literalMap: Int { contextModes &+ 512 } // 64 × 256 bytes.
+        static var distanceMap: Int { literalMap &+ 64 &* 256 } // 4 × 256 bytes.
+        static var scratch: Int { distanceMap &+ 4 &* 256 } // `BrotliPrefixCodes.Scratch`.
+        static var tail: Int { scratch &+ BrotliPrefixCodes.Scratch.byteCount } // `tailBytes`.
+        static var byteCount: Int { tail &+ BrotliStream.tailBytes }
+    }
+
+    /// A span over `count` values of `workspace` from `offset`.
+    @_lifetime(borrow workspace)
+    @inline(__always)
+    private static func region<T: BitwiseCopyable>(
+        _ workspace: borrowing CodecWorkspace, _ offset: Int, count: Int, as type: T.Type
+    ) -> Span<T> {
+        // Unsafe: a span over the workspace. Safe: ``Layout`` puts `count` values of `T` at `offset`, aligned for it,
+        // and the span borrows the workspace, which owns the memory.
+        let span = unsafe Span(_unsafeStart: workspace.pointer(offset, as: T.self), count: count)
+        return unsafe _overrideLifetime(span, borrowing: workspace)
+    }
+
+    /// The same, to write.
+    @_lifetime(borrow workspace)
+    @inline(__always)
+    private static func mutableRegion<T: BitwiseCopyable>(
+        _ workspace: borrowing CodecWorkspace, _ offset: Int, count: Int, as type: T.Type
+    ) -> MutableSpan<T> {
+        // Unsafe: as `region`; callers hold one span over a region at a time, and nothing else reaches the regions.
+        let span = unsafe MutableSpan(_unsafeStart: workspace.pointer(offset, as: T.self), count: count)
+        return unsafe _overrideLifetime(span, borrowing: workspace)
+    }
 
     enum Stage {
         case streamHeader
@@ -462,11 +564,10 @@ package struct BrotliStream: ~Copyable {
     /// The command's distance is the last one, without a distance code (insert-and-copy cells 0 and 1).
     private var implicitDistance = false
 
-    /// Each insert-and-copy symbol's lengths, one load in the fast loop: insert base (bits 0–15), copy base (16–31),
-    /// insert extra bits (32–39), copy extra bits (40–47), and bit 48 for an implicit distance. A copy of
-    /// `brotliCommandTable`, a literal (RESULTS.md, 2026-11-24): computing it was 79% of making a decoder, and the fast
-    /// loop reading the global itself ran 1.1–1.7% more instructions than with this copy.
-    private let commandTable: UniqueArray<UInt64>
+    // The command table (``Layout/commandTable``): each insert-and-copy symbol's lengths, one load in the fast loop:
+    // insert base (bits 0–15), copy base (16–31), insert extra bits (32–39), copy extra bits (40–47), and bit 48 for an
+    // implicit distance. A copy of `brotliCommandTable`, a literal (RESULTS.md, 2026-11-24): computing it was 79% of
+    // making a decoder, and the fast loop reading the global itself ran 1.1–1.7% more instructions than with this copy.
 
     /// The command table's derivation, which tests check the literal against.
     package static func makeCommandTable() -> [UInt64] {
@@ -483,24 +584,32 @@ package struct BrotliStream: ~Copyable {
         return table
     }
 
-    init() {
-        literalTrees = UniqueArray(repeating: 0, count: 256)
-        commandTrees = UniqueArray(repeating: 0, count: 256)
-        distanceTrees = UniqueArray(repeating: 0, count: 256)
-        trivialLiteralTrees = UniqueArray(repeating: -1, count: 256)
-        literalContextMap = UniqueArray(repeating: 0, count: 64 &* 256)
-        distanceContextMap = UniqueArray(repeating: 0, count: 4 &* 256)
-        contextModes = UniqueArray(repeating: 0, count: 256)
-        var commands = UniqueArray<UInt64>(repeating: 0, count: 704)
-        do {
-            var span = commands.mutableSpan
-            let source = brotliCommandTable
-            for index in 0..<704 {
-                span[index] = source[index]
-            }
-        }
-        commandTable = commands
+    /// The length of a category's single block when it has one block type: 2^24 (RFC 7932, 9.2). Tests set it lower to
+    /// reach the end of that block without 2^24 commands.
+    private let singleTypeBlockLength: Int
+
+    init(singleTypeBlockLength: Int = 1 << 24) {
+        self.singleTypeBlockLength = singleTypeBlockLength
+        workspace = CodecWorkspace(byteCount: Layout.byteCount)
+        // Unsafe: the scratch's address. Safe: in the workspace, which the stream keeps as long as the codes.
+        codes = unsafe BrotliPrefixCodes(scratch: workspace.pointer(Layout.scratch))
+        // Unsafe: the tables' addresses. Safe: in the workspace, which the stream keeps as long as these.
+        unsafe fastTables = FastTables(
+            commandTable: UnsafePointer(workspace.pointer(Layout.commandTable, as: UInt64.self)),
+            literalTrees: UnsafePointer(workspace.pointer(Layout.literalTrees, as: Int32.self)),
+            commandTrees: UnsafePointer(workspace.pointer(Layout.commandTrees, as: Int32.self)),
+            distanceTrees: UnsafePointer(workspace.pointer(Layout.distanceTrees, as: Int32.self)),
+            trivialTrees: UnsafePointer(workspace.pointer(Layout.trivialTrees, as: Int32.self)),
+            contextModes: UnsafePointer(workspace.pointer(Layout.contextModes, as: UInt16.self)),
+            literalMap: UnsafePointer(workspace.pointer(Layout.literalMap, as: UInt8.self)),
+            distanceMap: UnsafePointer(workspace.pointer(Layout.distanceMap, as: UInt8.self))
+        )
         distances = [16, 15, 11, 4]
+        var commands = Self.mutableRegion(workspace, Layout.commandTable, count: 704, as: UInt64.self)
+        let source = brotliCommandTable
+        for index in 0..<704 {
+            commands[index] = source[index]
+        }
     }
 
     mutating func reset() {
@@ -537,17 +646,28 @@ package struct BrotliStream: ~Copyable {
     static var fastInput: Int { 48 }
     static var fastRoom: Int { 64 }
 
+    /// The padded tail's size: the last input bytes (fewer than ``fastInput``) and zeros after them, at least
+    /// ``fastInput`` + 16 (so the fast loop's guard holds until it's 16 bytes past the input's end), plus a refill's
+    /// 8-byte load.
+    static var tailBytes: Int { 128 }
+
     /// Input within which units are checked for overrunning the end: more than any unit needs.
     static var safeInput: Int { 16 }
 
     /// Decodes from bit `start` of `input` into `output` from `outputStart` until more input is needed, the
     /// output is full, or the stream ends. Bytes before `outputStart` are the latest output (history).
+    ///
+    /// With `inputIsFinal`, nothing follows `input`: running past its end is a truncated stream
+    /// (``BytesError/insufficientData``), and the fast loop decodes the last commands from a zero-padded copy of the
+    /// input's tail (``decodeTailFast(_:from:into:at:)``).
     mutating func run(
-        _ input: RawSpan, from start: Int, into output: inout MutableRawSpan, at outputStart: Int
+        _ input: RawSpan, from start: Int, into output: inout MutableRawSpan, at outputStart: Int, inputIsFinal: Bool = false
     ) throws(BytesError) -> (position: Int, end: Int, stop: Stop) {
         var bitPosition = start
         var end = outputStart
         let inputBits = input.byteCount &<< 3
+        /// Whether the input's last commands go through the fast loop (until it fails once).
+        var tailFast = inputIsFinal
         while true {
             switch stage {
             case .done:
@@ -604,14 +724,24 @@ package struct BrotliStream: ~Copyable {
                 phase = .start
             case .commands:
                 var done = false
-                if phase == .start && input.byteCount &- (bitPosition &>> 3) >= Self.fastInput && output.byteCount &- end >= Self.fastRoom {
-                    let fast = try decodeCommandsFast(input, from: bitPosition, into: &output, at: end)
-                    bitPosition = fast.position
-                    end = fast.end
-                    done = fast.metablockDone
+                if phase == .start && output.byteCount &- end >= Self.fastRoom {
+                    if input.byteCount &- (bitPosition &>> 3) >= Self.fastInput {
+                        let fast = try decodeCommandsFast(input, from: bitPosition, into: &output, at: end)
+                        bitPosition = fast.position
+                        end = fast.end
+                        done = fast.metablockDone
+                    } else if tailFast {
+                        if let fast = try decodeTailFast(input, from: bitPosition, into: &output, at: end) {
+                            bitPosition = fast.position
+                            end = fast.end
+                            done = fast.metablockDone
+                        } else {
+                            tailFast = false // The careful loop finds the error.
+                        }
+                    }
                 }
                 if !done {
-                    let result = try decodeCommands(input, from: bitPosition, into: &output, at: end)
+                    let result = try decodeCommands(input, from: bitPosition, into: &output, at: end, tailFast: tailFast)
                     bitPosition = result.position
                     end = result.end
                     if result.stop == .fastAgain { continue }
@@ -741,7 +871,7 @@ package struct BrotliStream: ~Copyable {
                     bits.refill()
                     blocks.lengths[category] = codes.readBlockCount(&bits, tree: Int(blocks.countTrees[category]))
                 } else {
-                    blocks.lengths[category] = 1 << 24
+                    blocks.lengths[category] = singleTypeBlockLength
                 }
                 next = category < 2 ? .blockTypes(category &+ 1) : .literalMapStart
             case .literalMapStart:
@@ -750,7 +880,7 @@ package struct BrotliStream: ~Copyable {
                 directCodes = Int(bits.read(bitCount: 4)) &<< postfixBits
                 distanceAlphabetSize = 16 &+ directCodes &+ (48 &<< postfixBits)
                 do {
-                    var modes = contextModes.mutableSpan
+                    var modes = Self.mutableRegion(workspace, Layout.contextModes, count: 256, as: UInt16.self)
                     for type in 0..<blocks.typeCounts[0] {
                         bits.refill()
                         modes[type] = UInt16(bits.read(bitCount: 2)) &<< 9
@@ -761,12 +891,12 @@ package struct BrotliStream: ~Copyable {
                 if try startContextMap(&bits, treeCount: literalTreeCount) {
                     next = .literalMap
                 } else {
-                    var map = literalContextMap.mutableSpan
+                    var map = Self.mutableRegion(workspace, Layout.literalMap, count: 64 &* 256, as: UInt8.self)
                     Self.clear(&map, count: 64 &* blocks.typeCounts[0])
                     next = .distanceMapStart
                 }
             case .literalMap:
-                var map = literalContextMap.mutableSpan
+                var map = Self.mutableRegion(workspace, Layout.literalMap, count: 64 &* 256, as: UInt8.self)
                 let complete = try Self.readContextMapEntries(
                     &bits, index: &mapIndex, size: 64 &* blocks.typeCounts[0], tree: mapTree, maximumRun: mapMaximumRun,
                     table: codes.table, into: &map, position: &bitPosition
@@ -774,7 +904,7 @@ package struct BrotliStream: ~Copyable {
                 guard complete else { return false }
                 next = .literalMapEnd
             case .literalMapEnd:
-                var map = literalContextMap.mutableSpan
+                var map = Self.mutableRegion(workspace, Layout.literalMap, count: 64 &* 256, as: UInt8.self)
                 guard Self.finishContextMap(&bits, size: 64 &* blocks.typeCounts[0], into: &map) else { return false }
                 next = .distanceMapStart
             case .distanceMapStart:
@@ -783,12 +913,12 @@ package struct BrotliStream: ~Copyable {
                 if try startContextMap(&bits, treeCount: distanceTreeCount) {
                     next = .distanceMap
                 } else {
-                    var map = distanceContextMap.mutableSpan
+                    var map = Self.mutableRegion(workspace, Layout.distanceMap, count: 4 &* 256, as: UInt8.self)
                     Self.clear(&map, count: 4 &* blocks.typeCounts[2])
                     next = .literalTrees(0)
                 }
             case .distanceMap:
-                var map = distanceContextMap.mutableSpan
+                var map = Self.mutableRegion(workspace, Layout.distanceMap, count: 4 &* 256, as: UInt8.self)
                 let complete = try Self.readContextMapEntries(
                     &bits, index: &mapIndex, size: 4 &* blocks.typeCounts[2], tree: mapTree, maximumRun: mapMaximumRun,
                     table: codes.table, into: &map, position: &bitPosition
@@ -796,37 +926,32 @@ package struct BrotliStream: ~Copyable {
                 guard complete else { return false }
                 next = .distanceMapEnd
             case .distanceMapEnd:
-                var map = distanceContextMap.mutableSpan
+                var map = Self.mutableRegion(workspace, Layout.distanceMap, count: 4 &* 256, as: UInt8.self)
                 guard Self.finishContextMap(&bits, size: 4 &* blocks.typeCounts[2], into: &map) else { return false }
                 next = .literalTrees(0)
             case let .literalTrees(tree):
                 let offset = try codes.read(&bits, alphabetSize: 256)
-                var trees = literalTrees.mutableSpan
+                var trees = Self.mutableRegion(workspace, Layout.literalTrees, count: 256, as: Int32.self)
                 trees[tree] = offset
                 if tree &+ 1 < literalTreeCount {
                     next = .literalTrees(tree &+ 1)
                 } else {
                     // Each literal block type whose contexts all use one tree (recomputed if this part is read again).
-                    let map = literalContextMap.span
-                    var trivial = trivialLiteralTrees.mutableSpan
+                    let map = Self.region(workspace, Layout.literalMap, count: 64 &* 256, as: UInt8.self)
+                    var trivial = Self.mutableRegion(workspace, Layout.trivialTrees, count: 256, as: Int32.self)
                     for type in 0..<blocks.typeCounts[0] {
-                        let first = map[type &<< 6]
-                        var same = true
-                        for context in 1..<64 where map[type &<< 6 | context] != first {
-                            same = false
-                        }
-                        trivial[type] = same ? trees[Int(first)] : -1
+                        trivial[type] = Self.isTrivial(map, type: type) ? trees[Int(map[type &<< 6])] : -1
                     }
                     next = .commandTrees(0)
                 }
             case let .commandTrees(tree):
                 let offset = try codes.read(&bits, alphabetSize: 704)
-                var trees = commandTrees.mutableSpan
+                var trees = Self.mutableRegion(workspace, Layout.commandTrees, count: 256, as: Int32.self)
                 trees[tree] = offset
                 next = tree &+ 1 < blocks.typeCounts[1] ? .commandTrees(tree &+ 1) : .distanceTrees(0)
             case let .distanceTrees(tree):
                 let offset = try codes.read(&bits, alphabetSize: distanceAlphabetSize)
-                var trees = distanceTrees.mutableSpan
+                var trees = Self.mutableRegion(workspace, Layout.distanceTrees, count: 256, as: Int32.self)
                 trees[tree] = offset
                 next = tree &+ 1 < distanceTreeCount ? .distanceTrees(tree &+ 1) : nil
             }
@@ -849,9 +974,27 @@ package struct BrotliStream: ~Copyable {
 
     /// Zeros a context map's first `count` entries: the map of a single tree, which isn't sent.
     private static func clear(_ map: inout MutableSpan<UInt8>, count: Int) {
-        for index in 0..<count {
-            map[index] = 0
+        // Unsafe: a fill through the span's memory. Safe: `count` is at most its size, checked.
+        precondition(count <= map.count)
+        map.withUnsafeMutableBufferPointer { buffer in
+            unsafe buffer.baseAddress?.initialize(repeating: 0, count: count)
         }
+    }
+
+    /// Whether literal block type `type`'s 64 contexts all map to one tree: 16 bytes at a time, compared with the
+    /// first entry splatted.
+    @inline(__always)
+    private static func isTrivial(_ map: Span<UInt8>, type: Int) -> Bool {
+        let bytes = map.bytes.extracting((type &<< 6)..<((type &<< 6) &+ 64))
+        let first = SIMD16<UInt8>(repeating: bytes.byte(at: 0))
+        var differences = SIMD16<UInt8>()
+        var offset = 0
+        while offset < 64 {
+            // Unsafe: a load as a SIMD vector. Safe: any 16 bytes are a valid `SIMD16<UInt8>`; the load is checked.
+            differences |= unsafe bytes.unsafeLoadUnaligned(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ first
+            offset &+= 16
+        }
+        return differences.max() == 0
     }
 
     /// Starts a context map (RFC 7932, 7.3) of `treeCount` trees: reads its longest zero-run code and its prefix
@@ -914,22 +1057,7 @@ package struct BrotliStream: ~Copyable {
         let isTransformed = bits.read(bitCount: 1) == 1
         guard !bits.isOverrun else { return false }
         if isTransformed {
-            // Inverse move-to-front.
-            var order = InlineArray<256, UInt8>(repeating: 0)
-            for value in 0..<256 {
-                order[value] = UInt8(value)
-            }
-            for index in 0..<size {
-                let position = Int(map[index])
-                let value = order[position]
-                map[index] = value
-                var shift = position
-                while shift > 0 {
-                    order[shift] = order[shift &- 1]
-                    shift &-= 1
-                }
-                order[0] = value
-            }
+            MoveToFront.inverse(&map, count: size)
         }
         return true
     }
@@ -942,10 +1070,13 @@ package struct BrotliStream: ~Copyable {
     /// lengths, a literal, a distance, a piece of a copy. While 16 bytes of input remain no unit can run past
     /// the end; within them, each unit is checked afterwards and abandoned (its state untouched) if it did.
     ///
+    /// With `tailFast` (a final input), it goes back to the fast loop at each command start after its first unit,
+    /// with room for it: ``decodeTailFast(_:from:into:at:)`` decodes the input's last commands.
+    ///
     /// - Returns: The bit position, output end, whether the meta-block is complete, and otherwise why it
     ///   stopped.
     private mutating func decodeCommands(
-        _ input: RawSpan, from start: Int, into output: inout MutableRawSpan, at outputStart: Int
+        _ input: RawSpan, from start: Int, into output: inout MutableRawSpan, at outputStart: Int, tailFast: Bool
     ) throws(BytesError) -> (position: Int, end: Int, metablockDone: Bool, stop: Stop) {
         var bits = try BitBuffer(input, atBitPosition: start, bitOrder: .leastSignificantFirst)
         var writer = try AlignedBytesWriter(&output, atByteOffset: outputStart)
@@ -955,12 +1086,14 @@ package struct BrotliStream: ~Copyable {
         let origin = position &- outputStart
         let lookupTable = brotliContextLookup // A local to borrow from: a global's span can't outlive the access.
         let lookup = lookupTable.span
-        let literalMap = literalContextMap.span
-        let distanceMap = distanceContextMap.span
-        let modes = contextModes.span
-        let literalTrees = literalTrees.span
-        let commandTrees = commandTrees.span
-        let distanceTrees = distanceTrees.span
+        // Unsafe (the six): spans over the workspace's tables, as in `decodeCommandsFast`. Safe: the same.
+        let tables = unsafe fastTables
+        let literalMap = unsafe Span(_unsafeStart: tables.literalMap, count: 64 &* 256)
+        let distanceMap = unsafe Span(_unsafeStart: tables.distanceMap, count: 4 &* 256)
+        let modes = unsafe Span(_unsafeStart: tables.contextModes, count: 256)
+        let literalTrees = unsafe Span(_unsafeStart: tables.literalTrees, count: 256)
+        let commandTrees = unsafe Span(_unsafeStart: tables.commandTrees, count: 256)
+        let distanceTrees = unsafe Span(_unsafeStart: tables.distanceTrees, count: 256)
         var stop = Stop.needsInput
         var done = false
 
@@ -981,7 +1114,8 @@ package struct BrotliStream: ~Copyable {
                     break units
                 }
                 // Room again (well past the fast loop's thresholds, so the two don't alternate): back to it.
-                if inputBits &- unitStart >= 2 &* Self.fastInput &* 8 && writer.remainingByteCount >= 4096 {
+                if inputBits &- unitStart >= 2 &* Self.fastInput &* 8 && writer.remainingByteCount >= 4096
+                    || tailFast && unitStart != start && writer.remainingByteCount >= Self.fastRoom {
                     stop = .fastAgain
                     break units
                 }
@@ -989,7 +1123,7 @@ package struct BrotliStream: ~Copyable {
                 if blocks.lengths[1] == 0 {
                     // A block switch is a unit of its own.
                     let saved = blocks
-                    let used = blocks.switchBlock(bits.bits, category: 1, table: codes.table)
+                    let used = try blocks.switchBlock(bits.bits, category: 1, table: codes.table)
                     bits.consume(bitCount: used)
                     if checked && bits.bitPosition > inputBits {
                         blocks = saved
@@ -1034,7 +1168,7 @@ package struct BrotliStream: ~Copyable {
                 bits.refill()
                 if blocks.lengths[0] == 0 {
                     let saved = blocks
-                    let used = blocks.switchBlock(bits.bits, category: 0, table: codes.table)
+                    let used = try blocks.switchBlock(bits.bits, category: 0, table: codes.table)
                     bits.consume(bitCount: used)
                     if checked && bits.bitPosition > inputBits {
                         blocks = saved
@@ -1078,7 +1212,7 @@ package struct BrotliStream: ~Copyable {
                     bits.refill()
                     if blocks.lengths[2] == 0 {
                         let saved = blocks
-                        let used = blocks.switchBlock(bits.bits, category: 2, table: codes.table)
+                        let used = try blocks.switchBlock(bits.bits, category: 2, table: codes.table)
                         bits.consume(bitCount: used)
                         if checked && bits.bitPosition > inputBits {
                             blocks = saved
@@ -1158,6 +1292,49 @@ package struct BrotliStream: ~Copyable {
         return (bits.bitPosition, writer.byteCount, done, stop)
     }
 
+    /// The fast loop over the last of a final input (fewer than ``fastInput`` bytes from `start`'s byte), copied into
+    /// the workspace's tail with zeros after it: small streams were mostly decoded by the careful loop, 15% of a
+    /// 1.6 KB stream's time (RESULTS.md, 2026-12-20).
+    ///
+    /// Zeros past the input's end decode as some symbols, so the fast loop's result counts only if it stopped
+    /// within the input. Past it, the stream is truncated (the input is final). If it throws, nothing it read is
+    /// kept (the fast loop writes its state back only when it returns), and the careful loop decodes the same
+    /// commands from the real input, finding the error there (or the truncation): `nil`.
+    ///
+    /// - Returns: As ``decodeCommandsFast(_:from:into:at:)``, or `nil` for the careful loop to decode.
+    /// - Throws: ``BytesError/insufficientData`` if the commands run past the input's end.
+    private mutating func decodeTailFast(
+        _ input: RawSpan, from start: Int, into output: inout MutableRawSpan, at outputStart: Int
+    ) throws(BytesError) -> (position: Int, end: Int, metablockDone: Bool)? {
+        let first = start &>> 3
+        let count = input.byteCount &- first
+        precondition(count >= 0 && count < Self.fastInput && Self.tailBytes >= Self.fastInput &+ 16 &+ 8)
+        do {
+            var tail = Self.mutableRegion(workspace, Layout.tail, count: Self.tailBytes, as: UInt8.self)
+            var index = 0
+            while index < count {
+                tail[index] = input.byte(at: first &+ index)
+                index &+= 1
+            }
+            while index < Self.tailBytes {
+                tail[index] = 0
+                index &+= 1
+            }
+        }
+        // Unsafe: a span over the workspace's tail, not borrowing `self` (the fast loop is a mutating call). Safe: the
+        // workspace lives as long as `self`, and nothing writes the tail until this call returns.
+        let padded = unsafe RawSpan(_unsafeStart: UnsafeRawPointer(workspace.pointer(Layout.tail)), byteCount: Self.tailBytes)
+        let fast: (position: Int, end: Int, metablockDone: Bool)
+        do throws(BytesError) {
+            fast = try decodeCommandsFast(padded, from: start &- (first &<< 3), into: &output, at: outputStart)
+        } catch {
+            return nil
+        }
+        let position = fast.position &+ (first &<< 3)
+        guard position <= input.byteCount &<< 3 else { throw .insufficientData }
+        return (position, fast.end, fast.metablockDone)
+    }
+
     /// Decodes whole commands while the input and output have room, with no checks for their ends: Google's
     /// fast path. At least ``fastInput`` bytes of input at each command's start cover its lengths; its
     /// literals are decoded only as far as the input certainly reaches (15 bits each, keeping 128 bits for the
@@ -1180,15 +1357,22 @@ package struct BrotliStream: ~Copyable {
         let origin = position &- outputStart
         let lookupTable = brotliContextLookup // A local to borrow from: a global's span can't outlive the access.
         let lookup = lookupTable.span
-        let literalMap = literalContextMap.span
-        let distanceMap = distanceContextMap.span
-        let modes = contextModes.span
-        let literalTrees = literalTrees.span
-        let trivialTrees = trivialLiteralTrees.span
-        let commandTrees = commandTrees.span
-        let distanceTrees = distanceTrees.span
-        let commands = commandTable.span
+        // Unsafe (the eight): spans over the workspace's tables from their stored addresses (``fastTables``). Safe: each
+        // address holds the count given, in the workspace, which outlives this call; nothing writes the tables during it.
+        let tables = unsafe fastTables
+        let literalMap = unsafe Span(_unsafeStart: tables.literalMap, count: 64 &* 256)
+        let distanceMap = unsafe Span(_unsafeStart: tables.distanceMap, count: 4 &* 256)
+        let modes = unsafe Span(_unsafeStart: tables.contextModes, count: 256)
+        let literalTrees = unsafe Span(_unsafeStart: tables.literalTrees, count: 256)
+        let trivialTrees = unsafe Span(_unsafeStart: tables.trivialTrees, count: 256)
+        let commandTrees = unsafe Span(_unsafeStart: tables.commandTrees, count: 256)
+        let distanceTrees = unsafe Span(_unsafeStart: tables.distanceTrees, count: 256)
+        let commands = unsafe Span(_unsafeStart: tables.commandTable, count: 704)
         let table = codes.table
+        // The arena's address, once per call, for unchecked symbol decodes: `BrotliPrefixCodes.decode(_:arena:limit:tree:)`
+        // states the invariant every tree below satisfies, asserted at each in debug builds.
+        let arena = unsafe codes.arenaBase
+        let limit = codes.mark
         precondition(commands.count == 704 && lookup.count == 2048 && literalMap.count == 64 &* 256
             && distanceMap.count == 4 &* 256 && modes.count == 256 && literalTrees.count == 256
             && trivialTrees.count == 256 && commandTrees.count == 256 && distanceTrees.count == 256)
@@ -1206,11 +1390,15 @@ package struct BrotliStream: ~Copyable {
             guard inputBits &- bits.bitPosition >= Self.fastInput &* 8, output.byteCount &- end >= Self.fastRoom else { break }
             bits.refill()
             if blocks.lengths[1] == 0 {
-                let used = blocks.switchBlock(bits.bits, category: 1, table: table)
+                let used = try blocks.switchBlock(bits.bits, category: 1, table: table)
                 bits.consume(bitCount: used)
                 bits.refill()
             }
-            let symbol = BrotliPrefixCodes.decode(&bits, table: table, tree: Int(UInt32(bitPattern: commandTrees[blocks.types[1] & 0xFF])))
+            assert(blocks.types[1] < blocks.typeCounts[1])
+            // Unsafe: an unchecked decode. Safe: a command block type's tree (the invariant).
+            let symbol = unsafe BrotliPrefixCodes.decode(
+                &bits, arena: arena, limit: limit, tree: Int(UInt32(bitPattern: commandTrees[blocks.types[1] & 0xFF]))
+            )
             let entry = commands[symbol]
             bits.refill()
             let insertBits = Int(truncatingIfNeeded: entry &>> 32 & 0xFF)
@@ -1229,7 +1417,7 @@ package struct BrotliStream: ~Copyable {
             while remaining > 0 {
                 bits.refill()
                 if blocks.lengths[0] == 0 {
-                    let used = blocks.switchBlock(bits.bits, category: 0, table: table)
+                    let used = try blocks.switchBlock(bits.bits, category: 0, table: table)
                     bits.consume(bitCount: used)
                     bits.refill()
                 }
@@ -1252,11 +1440,14 @@ package struct BrotliStream: ~Copyable {
                     // no context to compute, so successive literals don't wait on each other.
                     // Three literals per refill: 15 bits each of the 56 or more buffered.
                     let tree = Int(trivial)
+                    assert(type < blocks.typeCounts[0])
+                    // Unsafe (the four decodes below): unchecked. Safe: a literal block type's single tree, computed
+                    // from its map entries, which are below the tree count (the invariant).
                     while index &+ 3 <= count {
                         bits.refill()
-                        let first = UInt8(truncatingIfNeeded: BrotliPrefixCodes.decode(&bits, table: table, tree: tree))
-                        let second = UInt8(truncatingIfNeeded: BrotliPrefixCodes.decode(&bits, table: table, tree: tree))
-                        let third = UInt8(truncatingIfNeeded: BrotliPrefixCodes.decode(&bits, table: table, tree: tree))
+                        let first = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
+                        let second = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
+                        let third = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
                         // Unsafe: stores without bounds checks. Safe: `count` is at most the room after `end`,
                         // checked above, and `index + 3 <= count`.
                         unsafe output.storeBytes(of: first, toUncheckedByteOffset: end &+ index, as: UInt8.self)
@@ -1266,7 +1457,7 @@ package struct BrotliStream: ~Copyable {
                     }
                     while index < count {
                         bits.refill()
-                        let literal = UInt8(truncatingIfNeeded: BrotliPrefixCodes.decode(&bits, table: table, tree: tree))
+                        let literal = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
                         output.storeBytes(of: literal, toByteOffset: end &+ index, as: UInt8.self)
                         index &+= 1
                     }
@@ -1287,8 +1478,11 @@ package struct BrotliStream: ~Copyable {
                         var step = 0
                         repeat {
                             let context = Int(lookup[mode | Int(p1)] | lookup[mode | 256 | Int(p2)]) & 0x3F
+                            assert(type < blocks.typeCounts[0] && Int(literalMap[mapBase | context]) < literalTreeCount)
                             let tree = Int(UInt32(bitPattern: literalTrees[Int(literalMap[mapBase | context])]))
-                            let literal = UInt8(truncatingIfNeeded: BrotliPrefixCodes.decode(&bits, table: table, tree: tree))
+                            // Unsafe: an unchecked decode. Safe: a literal tree a map entry below the tree count
+                            // names, of a block type below the type count (the invariant).
+                            let literal = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
                             // Unsafe: a store without a bounds check. Safe: `count` is at most the room after
                             // `end`, checked above, and `index + step < count`.
                             unsafe output.storeBytes(of: literal, toUncheckedByteOffset: end &+ index &+ step, as: UInt8.self)
@@ -1313,13 +1507,17 @@ package struct BrotliStream: ~Copyable {
             } else {
                 bits.refill()
                 if blocks.lengths[2] == 0 {
-                    let used = blocks.switchBlock(bits.bits, category: 2, table: table)
+                    let used = try blocks.switchBlock(bits.bits, category: 2, table: table)
                     bits.consume(bitCount: used)
                     bits.refill()
                 }
                 let context = min(copy, 5) &- 2
+                assert(blocks.types[2] < blocks.typeCounts[2]
+                    && Int(distanceMap[(blocks.types[2] & 0xFF) &<< 2 | context & 3]) < distanceTreeCount)
                 let tree = Int(UInt32(bitPattern: distanceTrees[Int(distanceMap[(blocks.types[2] & 0xFF) &<< 2 | context & 3])]))
-                let code = BrotliPrefixCodes.decode(&bits, table: table, tree: tree)
+                // Unsafe: an unchecked decode. Safe: a distance tree a map entry below the tree count names, of a block
+                // type below the type count (the invariant).
+                let code = unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree)
                 bits.refill()
                 if code < 16 {
                     distance = Self.specialDistance(code, distances, distanceIndex)

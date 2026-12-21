@@ -161,7 +161,14 @@ don't apply (the path is the caller's, links in it followed as `open` follows th
   its first pass took 94 ms for 256 MB against 137 ms of page faults on the file; cached, 131 against 12. A clone
   would cost nothing to make but has its own page cache (1.5 s against 46 ms for a cached gigabyte), and FAT has none.
   Removing the media under a mapping of an APFS volume's file presumably still faults (not tested): only reading
-  instead of mapping would avoid that. `isPrivateCopy` says which was mapped. `willNeed(_:)` asks the kernel to read
+  instead of mapping would avoid that, so `InputFile.mappingCanFault` (since 2026-12-19; was `mappingFaultsOnTruncation`)
+  answers for readers that can choose positioned reads (NativeAEA's segments): a mapping can't fault only on a local
+  (`MNT_LOCAL`), internal (not `MNT_REMOVABLE`) APFS or HFS+ volume, from the same `fstatfs`. The kernel sets
+  `MNT_REMOVABLE` for external disks and every disk image (macOS 27.3: an external Thunderbolt APFS volume, the
+  simulators' and `/System/Developer`'s images, `hdiutil` images), never for the internal disk's volumes; Foundation's
+  `volumeIsInternal` agrees through Disk Arbitration, while `volumeIsRemovable`/`volumeIsEjectable` (the media's and
+  the drive's) are false for an external disk. `Source.automatic` keeps the truncation rule only: its alternative is a
+  copy of the whole file. `isPrivateCopy` says which was mapped. `willNeed(_:)` asks the kernel to read
   a range in ahead (`MADV_WILLNEED`, advice only), and `ReadAhead` keeps a sequential reader's window asked for with
   it: 32 MiB ahead, asked again once the reader is within half a window of the end, nothing for runs under 1 MiB,
   started over when the reader moves to another file (NativeRar's solid streams decoded on one thread: 1.6 s →
@@ -367,6 +374,20 @@ needed them, cost a one-file extraction 40% (dispatch's are reused); the first 4
 one-file extraction costs what it did before the lanes. Lane work never waits for anything but the file system, and
 nothing is submitted once the writers are done (`close`, checked). In debug builds a job carries its submitter's
 injected faults and descriptor audit (task locals, which a lane's thread hasn't).
+
+**Slots shared across extractions** (`VolumeSlots`): every running lane holds one of its container's slots, a
+process-wide pool per APFS container (`/dev/diskNsM…` → `diskN`; other file systems by `fsid`),
+`max(fileSystemWidth + 1, passWidth)` wide (the + 1 leaves a small archive a slot beside a large one where both are
+equal), so extractions into one container together never run more lanes than it takes. Lanes are capped at the pool's
+width, so a lone extraction runs as before. The pool's lock nests inside the lanes': a failed acquire
+and joining the pool's queue are one step; a release frees a slot only when nobody waits, otherwise it pops the
+oldest waiting extraction (by seniority: when its lanes were made) and offers it the slot outside the pool's lock
+(`slotOffered`: taken if it still has jobs and room, else declined and offered on). After 64 jobs a lane hands its slot
+over when an older extraction waits (queueing its own behind it first), never to a younger one: an extraction started
+later runs in the slots earlier ones leave and doesn't slow them. The pool also keeps **backlog time**: how long jobs
+on the container waited for a lane, which NativeArchives' `ExpansionAdmission` reads. Not slot-bound (deferred: contention from them never showed once admission
+ran Xcode-sized expansions in turn): inline jobs, post passes, removal. The design and its measurements: Unwrap's
+`DESIGN.md`, "Archives together", and `RESULTS.md`, "many archives at once".
 
 **Prepared files** (`PreparedFiles`): a whole file of up to one batch of chunks (1 MiB) is compressed on the writer and
 copied, with its path, into the writer's arena; up to 16 files or 512 KiB are made together in one lane job (create,
@@ -575,3 +596,76 @@ again) fails against the old code, and every descriptor closes once when any one
 
 The cost: an `OwnedDescriptor?` is 8 bytes (its kind is a byte), and taking it is a load, a tag test, and a store:
 13–17 instructions per file on the writers' paths, no calls (RESULTS.md, 2026-11-23).
+
+## 10. Linux
+
+Disk, the format packages, and `unwrap`/`nunzip` build and run on Linux arm64 (glibc; swift.org's image through
+`Tools/linux`) and extract the same trees as on macOS, with the same containment (2026-12-13). Every Linux path is
+behind `#if`, so the Darwin side compiles to what it did. The Linux calls are in `SyscallsLinux.swift`, the same `Sys`
+as Darwin's `Syscalls.swift` (counted and failed the same way), so call sites keep Darwin's names and flags.
+
+**Imports.** `import System` becomes swift-system's `SystemPackage` on Linux (a dependency built only there; public
+API keeps `FilePath`), `import Darwin` becomes `Glibc`; Core Foundation and `membership` are Darwin-only. Swift's Glibc
+module is imported without `_GNU_SOURCE` (no `O_PATH`, `openat2`, `renameat2`, `copy_file_range`, `AT_EMPTY_PATH`,
+`UTIME_OMIT`, `fstatfs`, `mallinfo2`), so the Linux-only C target `CDiskLinux` holds one-call wrappers; its header
+includes no system header (one that did claimed `struct stat` from Swift's Glibc module), its `.c` includes glibc's
+with `_GNU_SOURCE`.
+
+**Containment, as strong as macOS's.** Darwin's `O_NOFOLLOW_ANY`, `O_RESOLVE_BENEATH`, `AT_SYMLINK_NOFOLLOW_ANY`,
+`AT_RESOLVE_BENEATH` are Disk-private bits above every Linux flag (`__O_TMPFILE` is bit 22, `AT_RECURSIVE` bit 15),
+stripped before every call; `openat2` refuses unknown bits, so a stray one fails loudly.
+- A path opened with them goes through `openat2` with `RESOLVE_NO_SYMLINKS` (any link, the last component's included,
+  is `ELOOP`) and `RESOLVE_BENEATH`. No `openat2` (kernels before 5.6): extraction fails ("Function not implemented"),
+  never falls back to weaker containment.
+- An item by path (`fstatat`, `fchmodat`, `setattrlistat` with `*_NOFOLLOW_ANY`) is opened once with
+  `openat2(O_PATH | O_NOFOLLOW | O_CLOEXEC)` (a trailing link opens as itself; `link/` is `ELOOP`, `file/` `ENOTDIR`),
+  then `fstat`, or `fchown`/`fchmod`/`futimens` on an open descriptor; `fchownat`/`fchmodat`/`utimensat` with
+  `AT_EMPTY_PATH` on an `O_PATH` one, falling back to `/proc/self/fd/N` where `AT_EMPTY_PATH` is refused (only
+  `fchmodat2`, kernel 6.6, takes it for modes; `utimensat` before 5.8), never for a link, whose times are then left.
+  Not by splitting at the parent: an empty leaf, and a trailing slash follows a link even with `AT_SYMLINK_NOFOLLOW`.
+- A name to create, link, unlink, or rename: its parent resolved with `openat2(O_PATH | O_DIRECTORY, …)`, the call on
+  the leaf verbatim; `.`/`..` leaves refused when resolving beneath. `renameatx_np(RENAME_EXCL)` is
+  `renameat2(RENAME_NOREPLACE)`. (`linkat(AT_EMPTY_PATH)` needs `CAP_DAC_READ_SEARCH`: not used.)
+- `EXDEV` from an `openat2` resolution becomes Disk's own `ENOTCAPABLE` (past Linux's errno range), so
+  `escapesDestination`; `EXDEV` from `linkat`/`renameat2` stays a cross-device error. Refusals Linux spells
+  differently become `ENOTSUP`: `EPERM` from links, symlinks, and special files on vfat and exFAT, and
+  `renameat2(RENAME_NOREPLACE)`'s `EINVAL` off the local file systems.
+- `O_SYMLINK` is `O_PATH | O_NOFOLLOW`; `openat2` refuses `O_PATH` with an access mode or `O_NONBLOCK`, so it doesn't
+  combine with the private flags (no caller does).
+
+**Mac metadata** goes down the paths Disk has for volumes that refuse it, counted in `VolumeShortfalls`, never failing
+an entry: extended attributes and ACLs are dropped where they're applied (`withoutExtendedAttributes`,
+`withoutAccessControlList`); an `AttributeList` with BSD flags returns `ENOTSUP` before any call, so the retry drops
+them (`withoutFlags`); owner (`fchown` first: it clears set-ID bits), mode, and times are applied, creation times
+dropped, modes skipped for links. Volume capabilities: no `decmpfs` compression, native extended attributes (so no
+AppleDouble `._` files), file identities only on the local file systems `VolumeKind` lists by `f_type` (off on vfat,
+exFAT, network, FUSE, cluster). Case-insensitive: vfat and exFAT; everything else sensitive.
+
+**Everything else.** `fcopyfile` is `copy_file_range`, `pread`/`pwrite` where it refuses; archives are mapped directly
+(`truncationFaults` false), and the explicit private copy is an `O_TMPFILE` in `$TMPDIR` (or `/tmp`), `mkstemp` and
+unlink where that's refused. The umask comes from `/proc/self/status` (glibc's `getumask` exists only on Hurd), else
+0o077, never more permissive; Disk's public `getumask()` serves NativeZip, Native7z, NativeRar. CPUs from
+`sched_getaffinity` (a container's or `taskset`'s share). Staging tags: a hash of `/etc/machine-id` (stable across
+boots, so a crash's staging is swept) and the PID namespace's inode (containers sharing a volume don't judge each
+other's processes), a process's start from `/proc/PID/stat` field 22 parsed after the last `)`; unreadable, or a
+`/proc` that isn't this namespace's, no sweep. The sweep runs only on the local file systems `VolumeKind` lists (ext2–4,
+XFS, Btrfs, tmpfs, overlayfs, F2FS, ZFS, bcachefs, JFS, ReiserFS, ntfs3, HFS+, ramfs, vfat, exFAT), never on cluster
+ones (Lustre, GPFS, OCFS2, GFS2, BeeGFS) where one host could judge another's live PID gone. Devices: the walkers pack
+Darwin's `major << 24 | minor`, Linux's `mknodat` wrapper unpacks it for `makedev`. `HeapUsage.bytesInUse` is
+`malloc_zone_statistics` on Darwin, `mallinfo2` on Linux. Lanes start with `queue.async` (Dispatch's queue is a Swift
+object there), QoS classes compared by case. `dev_t`/`ino_t` widths differ (Darwin's `Int32`/`UInt64`, Linux's
+`UInt`); `MAXSYMLINKS` is 40.
+
+**Checked** (2026-12-13, kernel 6.18): the `archive-coverage` and `nativezip-formats` sets (54 archives) give the same
+paths, types, modes, sizes, mtimes, SHA-256s, and link targets as macOS, debug and release, and again with
+`fchmodat2` made to return `ENOSYS` under seccomp (an older kernel); hostile tars (links out then files through them,
+`../../x`, absolute names) refused or contained as on the Mac. Differences are the volume's: ext4 is case-sensitive, so
+the collision archives extract every name. DOS times are local: compare with `TZ=America/Detroit` (swift-foundation
+takes a zone name from `TZ`, not a POSIX rule).
+
+**Left open**: archived `user.*` extended attributes from Linux tars (a passthrough must never pass `security.*`,
+`trusted.*`, or `system.*`); ext4 `casefold` directories are treated as case-sensitive; device majors past 255 are cut
+by the walkers; a hard link whose source has a trailing slash fails (`EPERM`, nothing escaping; `EntryPath` gives no
+such source); on kernels before 5.8 a link's times are left; musl/static SDK builds, the Unwrap app, and benchmarks
+on Linux were out of the port's scope, and the archive packages' tests build there but haven't been run
+(`Tools/README.md`).

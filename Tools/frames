@@ -1,0 +1,161 @@
+#!/bin/bash
+# frames — an app's frame timing and hitches: frames, the target interval, the interval distribution, and frames over
+# 1.5x and 2x the target, from os_signpost events recorded with xctrace's os_signpost instrument (no kperf lock, so it
+# runs beside other recordings; no symbols needed).
+#
+# usage: Tools/frames [--seconds N] [--warmup S] [--source appkit|signpost] [--subsystem S] [--target-ms MS]
+#                     [--max-hitches N] [--list] [--keep FILE.trace] [--timeout S] -- PROGRAM [ARGS...]
+#        Tools/frames [those options] --trace FILE.trace --process NAME
+#
+#   --seconds N        record N seconds (default 5); PROGRAM is ended then (xctrace's --time-limit)
+#   --warmup S         leave out frames in the first S seconds after the first one (default 1: launch, first layout)
+#   --source appkit    (default) AppKit's own per-update-cycle signpost: subsystem com.apple.AppKit, category
+#                      UpdateCycle, event UpdateTiming, message "start=S, deadline=D" (seconds). One per update
+#                      cycle of any AppKit or SwiftUI app, no code in the app. Target: deadline - start, the cycle's
+#                      budget (its median; 16.6 ms on a sleeping display, 8.3 ms at 120 Hz).
+#   --source signpost  the app's own events: name Frame, category FrameTiming (any subsystem, or --subsystem), one
+#                      per CADisplayLink callback; intervals are the events' times, and a message holding
+#                      "target_us=M" (targetTimestamp - timestamp, in µs) gives the target (other text is ignored).
+#                      A display link doesn't fire while the display sleeps or the screen is locked: then no
+#                      frames (exit 2).
+#   --target-ms MS     the target interval instead of the one the source gives
+#   --max-hitches N    exit 1 when more than N frames are over 1.5x the target
+#   --list             also `== hitches`: every frame over 1.5x the target (ms from the first frame, interval ms,
+#                      intervals of the target it spans)
+#   --keep FILE.trace  keep the recording (a new path ending in .trace, or an earlier recording, replaced)
+#   --trace FILE.trace read a recording instead (made with `--instrument os_signpost`, or any template with it);
+#                      --process names the process (as Instruments shows it, without the pid)
+#
+# Output, tab-separated, one name and value per line: source, frames, seconds, target_ms, fps, p50_ms, p95_ms,
+# p99_ms, max_ms, over_1.5x, over_2x. A frame's interval is the time since the previous frame; a hitch is an interval
+# over 1.5x the target. Gaps are counted wherever they are: measure while the app animates continuously (an idle
+# window draws nothing, and its next frame's interval is the whole idle time).
+#
+# Exit: 0, 1 when --max-hitches fails, 2 for bad usage, a failed recording, or no frames (with the reason).
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+seconds=5 warmup=1 source=appkit subsystem='' target_ms='' max_hitches='' list='' keep='' trace='' process='' timeout=120
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --seconds) need_value "$@"; need_number "$1" "$2"; seconds="$2"; shift ;;
+        --warmup) need_value "$@"; need_decimal "$1" "$2"; warmup="$2"; shift ;;
+        --source) need_value "$@"; source="$2"; shift ;;
+        --subsystem) need_value "$@"; subsystem="$2"; shift ;;
+        --target-ms) need_value "$@"; need_decimal "$1" "$2"; target_ms="$2"; shift ;;
+        --max-hitches) need_value "$@"; need_number "$1" "$2"; max_hitches="$2"; shift ;;
+        --list) list=1 ;;
+        --keep) need_value "$@"; keep="$2"; shift ;;
+        --trace) need_value "$@"; trace="$2"; shift ;;
+        --process) need_value "$@"; process="$2"; shift ;;
+        --timeout) need_value "$@"; need_number "$1" "$2"; timeout="$2"; shift ;;
+        -h|--help) usage ;;
+        --) shift; break ;;
+        *) die "unknown option $1" ;;
+    esac
+    shift
+done
+case "$source" in appkit|signpost) ;; *) die "--source takes appkit or signpost, not '$source'" ;; esac
+[[ -z "$subsystem" || "$source" == signpost ]] || die "--subsystem goes with --source signpost"
+(( seconds >= 1 )) || die "--seconds needs at least 1"
+[[ -z "$target_ms" ]] || perl -e 'exit !($ARGV[0] > 0)' "$target_ms" || die "--target-ms needs more than 0"
+if [[ -n "$keep" ]]; then
+    [[ "$keep" == *.trace ]] || die "--keep takes a path ending in .trace: $keep"
+    if [[ -e "$keep" || -L "$keep" ]]; then
+        [[ -d "$keep" && ! -L "$keep" && -f "$keep/form.template" ]] ||
+            die "--keep $keep exists and isn't an Instruments recording: refusing to replace it"
+    fi
+fi
+
+scratch_dir
+if [[ -z "$trace" ]]; then
+    [[ $# -ge 1 ]] || usage 2
+    [[ -z "$process" ]] || die "--process goes with --trace (a launched program is its own process)"
+    program="$(debuggable "$1")"; shift
+    process="$(basename "$program")"
+    trace="${keep:-$SCRATCH/run.trace}"
+    [[ ! -d "$trace" ]] || rm -rf "$trace"
+    note "recording $process's signposts for $seconds s…"
+    rc=0
+    with_timeout $((seconds + timeout)) xctrace record --instrument os_signpost --output "$trace" \
+        --time-limit "${seconds}s" --launch -- "$program" "$@" > "$SCRATCH/record.log" 2>&1 < /dev/null || rc=$?
+    [[ $rc != 124 ]] || die "xctrace didn't finish within $((seconds + timeout)) s and was stopped ($AUTH_HINT)"
+    [[ -d "$trace" ]] || { tail -5 "$SCRATCH/record.log" >&2; die "xctrace record failed ($AUTH_HINT)"; }
+else
+    [[ $# -eq 0 ]] || die "--trace reads a recording: no PROGRAM"
+    [[ -n "$process" ]] || die "--trace needs --process NAME"
+    [[ -d "$trace" ]] || die "no recording $trace"
+fi
+
+if ! xctrace export --input "$trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="os-signpost"]' \
+    > "$SCRATCH/signposts.xml" 2> "$SCRATCH/export.err"; then
+    grep -q 'did not match anything' "$SCRATCH/export.err" && die "$trace has no os_signpost table"
+    tail -3 "$SCRATCH/export.err" >&2
+    die "xctrace couldn't export the signposts from $trace"
+fi
+
+# Rows are one per line; values are interned (an element with id="N" fmt="…" once, ref="N" after), and ids are global
+# to the document, so every id seen is remembered and each row's first element of a name is resolved through them.
+perl -e '
+    use strict; use warnings;
+    my ($source, $process, $subsystem, $warmup, $target_override, $list, $max) = @ARGV[0..6];
+    my %fmt; my %text; my (@t, @intervals, @targets);
+    sub unescape { my $s = shift; $s =~ s/&quot;/"/g; $s =~ s/&apos;/\x27/g; $s =~ s/&lt;/</g; $s =~ s/&gt;/>/g; $s =~ s/&amp;/&/g; $s }
+    open my $in, "<", $ARGV[7] or die "cannot read $ARGV[7]\n";
+    while (my $row = <$in>) {
+        next unless $row =~ /<row>/;
+        while ($row =~ /<([\w-]+) id="(\d+)"(?: fmt="([^"]*)")?\s*(\/?)>/g) {
+            my ($tag, $id, $f, $empty) = ($1, $2, $3, $4);
+            $fmt{$id} = unescape($f // "");
+            if (!$empty && substr($row, pos($row)) =~ /^([^<]*)</) { $text{$id} = $1 }
+        }
+        my %v;
+        for my $tag (qw(event-time process signpost-name subsystem category os-log-metadata)) {
+            if ($row =~ /<\Q$tag\E (?:id|ref)="(\d+)"/) { $v{$tag} = $1 }
+        }
+        next unless defined $v{"signpost-name"} && defined $v{process};
+        my $proc = $fmt{$v{process}} // ""; $proc =~ s/ \(\d+\)$//;
+        next unless $proc eq $process;
+        my ($sub, $cat, $name) = map { defined $v{$_} ? $fmt{$v{$_}} // "" : "" } qw(subsystem category signpost-name);
+        my $msg = defined $v{"os-log-metadata"} ? $fmt{$v{"os-log-metadata"}} // "" : "";
+        my $time = $text{$v{"event-time"}} // next;
+        if ($source eq "appkit") {
+            next unless $sub eq "com.apple.AppKit" && $cat eq "UpdateCycle" && $name eq "UpdateTiming";
+            push @t, $time;
+            push @targets, ($2 - $1) * 1e3 if $msg =~ /start=(-?[\d.]+), deadline=(-?[\d.]+)/;
+        } else {
+            next unless $cat eq "FrameTiming" && $name eq "Frame" && ($subsystem eq "" || $sub eq $subsystem);
+            push @t, $time;
+            # Instruments formats the numbers with grouping separators (8,333).
+            if ($msg =~ /target_us=([\d,]+)/) { (my $us = $1) =~ s/,//g; push @targets, $us / 1e3 if $us > 0 }
+        }
+    }
+    my @order = sort { $t[$a] <=> $t[$b] } 0 .. $#t; @t = @t[@order];
+    my $what = $source eq "appkit" ? "AppKit update cycles (com.apple.AppKit UpdateCycle UpdateTiming)"
+                                   : "Frame signposts in category FrameTiming" . ($subsystem ne "" ? " of $subsystem" : "");
+    if (@t < 3) { print STDERR "error: " . scalar(@t) . " $what from $process: too few to time" .
+        ($source eq "signpost" ? " (a display link stops while the display sleeps or the screen is locked)" : "") . "\n"; exit 2 }
+    my $start = $t[0] + $warmup * 1e9;
+    my (@iv, @at);
+    for my $i (1 .. $#t) { next if $t[$i - 1] < $start; push @iv, ($t[$i] - $t[$i - 1]) / 1e6; push @at, ($t[$i] - $t[0]) / 1e6 }
+    if (@iv < 2) { print STDERR "error: fewer than 2 frames after the ${warmup} s warmup\n"; exit 2 }
+    my @sorted = sort { $a <=> $b } @iv;
+    sub pct { my ($p, $s) = @_; my $i = int($p / 100 * @$s + 0.999999) - 1; $i = 0 if $i < 0; $i = $#$s if $i > $#$s; $s->[$i] }
+    my $target;
+    if ($target_override ne "") { $target = $target_override }
+    elsif (@targets) { my @s = sort { $a <=> $b } @targets; $target = $s[int(@s / 2)] }
+    else { $target = pct(50, \@sorted) }
+    my $span = 0; $span += $_ for @iv;
+    my $over15 = grep { $_ > 1.5 * $target } @iv; my $over2 = grep { $_ > 2 * $target } @iv;
+    my $f = sub { sprintf "%.2f", shift };
+    print "source\t$source\n", "frames\t" . scalar(@iv) . "\n", "seconds\t" . $f->($span / 1e3) . "\n",
+          "target_ms\t" . $f->($target) . "\n", "fps\t" . sprintf("%.1f", @iv / ($span / 1e3)) . "\n",
+          "p50_ms\t" . $f->(pct(50, \@sorted)) . "\n", "p95_ms\t" . $f->(pct(95, \@sorted)) . "\n",
+          "p99_ms\t" . $f->(pct(99, \@sorted)) . "\n", "max_ms\t" . $f->($sorted[-1]) . "\n",
+          "over_1.5x\t$over15\n", "over_2x\t$over2\n";
+    if ($list) {
+        print "== hitches (ms from the first frame, interval ms, target intervals)\n";
+        for my $i (0 .. $#iv) { printf "%.1f\t%.2f\t%.1f\n", $at[$i], $iv[$i], $iv[$i] / $target if $iv[$i] > 1.5 * $target }
+    }
+    if ($max ne "" && $over15 > $max) { print STDERR "FAIL: $over15 frames over 1.5x the target, more than --max-hitches $max\n"; exit 1 }
+    exit 0
+' "$source" "$process" "$subsystem" "$warmup" "$target_ms" "$list" "$max_hitches" "$SCRATCH/signposts.xml"

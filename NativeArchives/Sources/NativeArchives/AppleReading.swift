@@ -65,6 +65,7 @@ extension ArchiveOptions {
         aea.restoresOwnership = restoresOwnership
         aea.restoresDestinationMetadata = archiveUtility
         aea.restoresXIPDirectoryTimes = archiveUtility
+        aea.authenticatesContent = authenticatesContent
         return aea
     }
 }
@@ -104,6 +105,7 @@ struct CompressedFileReading: ArchiveReading {
     let name: String
 
     var format: ArchiveFormat { .compressedFile }
+    var knownEntryCount: Int? { 1 }
 
     func close() {
         file.close()
@@ -147,7 +149,13 @@ extension Archive {
             decryptionKey = .password(Array(password.utf8))
             decryptionKind = .password
         case .ecdhe, .ecdheSigned:
-            throw .unsupported("An archive encrypted for a recipient’s private key")
+            guard let text = credentials[.recipientPrivateKey] else { throw .credential(CredentialRequest(kind: .recipientPrivateKey)) }
+            // Text that isn't a P-256 private key (PEM, or the scalar in hex or base64): ask again.
+            guard let key = try? AEADecryptionKey.recipientPrivateKey(text: text) else {
+                throw .credential(CredentialRequest(kind: .recipientPrivateKey, isRetry: true))
+            }
+            decryptionKey = key
+            decryptionKind = .recipientPrivateKey
         }
         var signingKey = AEASigningKey.certificateChain
         if let text = credentials[.signingPublicKey] {
@@ -179,7 +187,7 @@ extension AppleReading {
     /// each entry's place in the walk its location.
     @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
         var catalog = ArchiveCatalog()
-        catalog.archiveID = options.archiveID
+        catalog.adopt(options)
         do throws(AEAError) {
             _ = try await archive.readContents(
                 options: options.aeaReadOptions(listing: true), selecting: { header, names in
@@ -236,6 +244,10 @@ extension AppleReading {
         // Selectors whose entry was behind the walk when found: `Archive.read` resolves them in the catalog and reads
         // them by location.
         var behind: [Int] = []
+        // The entries the selection took, with more than one selector: for the selectors whose matches others took
+        // first (``EntrySelection/creditOverlaps(_:names:)``).
+        let keepsTaken = selection.map { !$0.matchesAll && $0.selectors.count > 1 } ?? false
+        var taken: [Int] = []
         let progress = options.progress?.slot(0)
         do throws(AEAError) {
             result.stoppedEarly = try await archive.readContents(
@@ -259,8 +271,10 @@ extension AppleReading {
                         if status == .shadowed || path.count == 0 { return .skip }
                     }
                     if let selector = selection.matchMatchingSelector(path),
-                       request.occurrence == .all || (followsLinks ? status == .claimant : seen.insert(path).inserted) {
+                       request.occurrence == .all || (followsLinks ? status == .claimant : seen.insert(path).inserted)
+                       && !(selection.takesFirstMatchOnly(selector) && matched[selector]) {
                         reads = true
+                        if keepsTaken { taken.append(index) }
                         if !selection.matchesAll, !matched[selector] {
                             matched[selector] = true
                             remaining -= 1
@@ -304,10 +318,11 @@ extension AppleReading {
         let stoppedBySink = result.stoppedEarly && !foundAll && !pastLast
         result.stoppedEarly = stoppedBySink
         if let selection {
-            result.unmatched = zip(selection.selectors, matched).compactMap { $1 ? nil : $0 }
+            selection.creditOverlaps(&matched, names: taken.lazy.map { catalog.path(at: $0) })
+            result.unmatched = zip(selection.selectors, matched).compactMap { $1 ? nil : UnmatchedSelector(selector: $0) }
             // Selectors found behind the walk through a link stay unmatched here: `Archive.read` resolves them in the
             // catalog and reads them by location.
-            result.unmatched += behind.map { selection.selectors[$0] }
+            result.unmatched += behind.map { UnmatchedSelector(selector: selection.selectors[$0]) }
             // Stopped (every selector found, or the sink): the entries after the stop weren't recorded.
             catalog.isComplete = !foundAll && !stoppedBySink
             result.catalog = catalog
@@ -348,7 +363,7 @@ extension CompressedFileReading {
     /// One item: the decompressed name, its size unknown without decoding.
     func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
         var catalog = ArchiveCatalog(reservingCapacity: 1)
-        catalog.archiveID = options.archiveID
+        catalog.adopt(options)
         catalog.append(
             name: Array(name.utf8), kind: .file, size: nil, storedSize: nil, modificationTime: nil, mode: nil,
             linkTarget: [UInt8]?.none, isEncrypted: false, location: ArchiveItem.Location(primary: 0)
@@ -362,7 +377,7 @@ extension CompressedFileReading {
         let catalog = try await catalog(options: options)
         let (indices, unmatched) = ContentSelection.indices(for: request, in: catalog)
         var result = ContentReadResult()
-        result.unmatched = unmatched
+        result.unmatched = unmatched.map { UnmatchedSelector(selector: $0) }
         if case .selection = request.entries { result.catalog = catalog }
         guard !indices.isEmpty else { return result }
         let item = catalog[0]
@@ -430,7 +445,7 @@ extension AppleReading {
 
 extension ContentOptions {
     /// NativeAEA's settings for this read: ``decoders`` and ``memoryBudget`` where given; a read of contents (`cat`)
-    /// holds twice the decoders' worth of segments ahead of the walk, a listing NativeAEA's own default (four times:
+    /// holds twice the decoders' worth of segments ahead of the walk, a listing NativeAEA's own default (three times:
     /// throughput, nothing written).
     func aeaReadOptions(listing: Bool) -> AEAReadOptions {
         var read = AEAReadOptions()

@@ -8,6 +8,552 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-20: scheduler: signal after unlock, encoder copy, parking at once (baselines `ci-sched-before` → `ci-sched-after`, `ci-sched-waits` under load 8–28 from other agents; `ci-sched-quiet-1`…`3`, `ci-sched-final` on an idle machine, load 3.9 before the first round, the benchmark itself the only load after; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
+
+`ChunkScheduler` (`ParallelScheduler.swift`), the parallel DEFLATE and Brotli encoders' one-shot forms
+(`Writeups/Codec-Improvements-Plan-2026-12-20.md`, "Scheduler", decisions 13, 14, 16).
+
+- **Signal after unlock.** A delivery frees one slot, and at most one worker waits for it: `record` (under the lock)
+  clears that worker's registration and returns its index, and the semaphore is signalled after the lock, in
+  `deliverInOrder`'s new `then` step (System Trace: every `semaphore_signal_trap` now comes from that closure). The
+  output-too-small path still wakes every parked worker under the lock (once per failed call, and a list). A
+  registration is still signalled exactly once: the worker is in `wait()` until it is, so it can't register again
+  meanwhile, and the semaphore keeps a signal that comes before the wait. On the existing `Parallel deflate`,
+  `Parallel Brotli`, and Pipeline rows (`ci-sched-before` → `ci-sched-after`) instructions are within 1% everywhere;
+  syscalls and context switches fell on the waiting rows (deflate 1 samba 24 lanes sync 300 → 36 syscalls, 63 → 29
+  switches; deflate 6 samba 32 lanes 198 → 65; dickens 32 lanes 123 → 54) but v0's count is mostly `sched_yield`,
+  which grows with how long waits last, which grows with the load (the `ci-sched-waits` run's v0 made 35 on the
+  first row): not attributable to the change. What it changes is where a woken worker first finds the lock: free.
+  Its wall effect is below what the rows resolve (the quiet pass's policies all signal after the unlock).
+- **Concurrent encoder copy: profiled, declined (decision 13's gate).** Time Profiler on `Parallel waits deflate 1
+  samba` (v0, sync): `_platform_memmove` is 16 of 6,441 ms of the workers' time at 24 lanes and 25 of 8,104 ms at 32
+  (0.25–0.31%); `deliverReady`'s own frames ~6 ms. Per call that is ~0.15–0.3 ms of copying by one worker at a time
+  in a 2.6–3.2 ms call, overlapped with the other lanes compressing, so the delivery role is busy 5–9% of the call,
+  never saturated. Only the tail is on the critical path: the last chunks ready together, copied one after another,
+  ~24 × 2–3 µs ≈ 50–70 µs (≤ 2% of the call), which concurrent copies would shorten but not remove (one chunk's copy
+  stays serial). A probe that skipped the copy entirely (same binary, a fifth policy, removed) ran the same
+  instructions (130 M Main.js, 660–677 M samba: the copy's instructions don't register) and its walls were
+  meaningless under load 15–28. Below the 5% gate: not built. The quiet pass doesn't point back at it: the 32-lane
+  level 1 rows' walls moved by at most 2% across four wait policies, all with the same serial copy.
+- **#5 wait policy: park at once (v1), decided (decision 14).** Four policies were built side by side (a `package`
+  `ChunkWaitPolicy` on both encoders, read once per call; rows `Parallel waits CODEC SAMPLE: Bytes, N lanes,
+  sync|async task group, vK`, each row's setup checking its own policy's stream with zlib or Google's brotli): v0
+  `yieldThenPark` (until now: 16 rounds of `deliverReady` + `sched_yield`, then park), v1 `park` (at once), v2
+  `hintThenPark` (a spin of at most 10,000 relaxed loads on an atomic copy of `delivered` and of `failed`, on a
+  128-byte line of their own, no delivering in the spin, then confirm under the lock and park), v3 `helpThenPark`
+  (one `deliverReady`, then confirm and park). Three interleaved rounds on the idle machine (`ci-sched-quiet-1`…`3`),
+  medians; syscalls / cpuTotal (ms) / wall p50 (ms), v0 / v1 / v2 / v3:
+
+  | Row | Syscalls | cpuTotal (ms) | wall p50 (ms) |
+  |---|---|---|---|
+  | Brotli q1 samba 8 lanes, sync | 14 / 14 / 14 / 14 | 81 / 81 / 81 / 81 | 11 / 11 / 11 / 11 |
+  | Brotli q1 samba 8 lanes, task group | 18 / 18 / 18 / 18 | 81 / 81 / 81 / 81 | 11 / 11 / 11 / 11 |
+  | Brotli q5 samba 8 lanes, sync | 14 / 14 / 14 / 14 | 245 / 245 / 245 / 245 | 32 / 32 / 32 / 32 |
+  | Brotli q5 samba 8 lanes, task group | 18 / 18 / 18 / 18 | 245 / 245 / 245 / 245 | 32 / 32 / 32 / 32 |
+  | deflate 1 Main.js 8 lanes, sync | 12 / 14 / 14 / 14 | 10 / 10 / 10 / 10 | 1.34 / 1.34 / 1.34 / 1.34 |
+  | deflate 1 Main.js 8 lanes, task group | 17 / 17 / 17 / 17 | 10 / 10 / 10 / 10 | 1.35 / 1.35 / 1.35 / 1.35 |
+  | deflate 1 samba 8 lanes, sync | 14 / 14 / 14 / 14 | 60 / 60 / 60 / 61 | 7.88 / 7.89 / 7.89 / 7.92 |
+  | deflate 1 samba 8 lanes, task group | 18 / 18 / 18 / 18 | 60 / 60 / 61 / 60 | 7.88 / 7.93 / 7.96 / 7.9 |
+  | deflate 6 samba 8 lanes, sync | 14 / 16 / 14 / 14 | 156 / 157 / 156 / 157 | 20 / 20 / 20 / 20 |
+  | deflate 6 samba 8 lanes, task group | 18 / 18 / 18 / 18 | 157 / 157 / 157 / 157 | 20 / 20 / 20 / 20 |
+  | Brotli q1 samba 24 lanes, sync | 35 / 35 / 35 / 35 | 83 / 83 / 83 / 84 | 4.04 / 4.02 / 4.01 / 4.02 |
+  | Brotli q1 samba 24 lanes, task group | 52 / 52 / 51 / 50 | 82 / 82 / 82 / 82 | 3.98 / 3.98 / 3.99 / 3.98 |
+  | Brotli q5 samba 24 lanes, sync | 36 / 35 / 35 / 34 | 250 / 253 / 250 / 250 | 12 / 12 / 12 / 12 |
+  | Brotli q5 samba 24 lanes, task group | 50 / 50 / 50 / 50 | 249 / 249 / 249 / 251 | 12 / 12 / 12 / 12 |
+  | deflate 1 Main.js 24 lanes, sync | 36 / 37 / 36 / 36 | 11 / 11 / 11 / 11 | 0.662 / 0.658 / 0.677 / 0.654 |
+  | deflate 1 Main.js 24 lanes, task group | 54 / 53 / 53 / 53 | 10 / 10 / 10 / 10 | 0.648 / 0.623 / 0.628 / 0.63 |
+  | deflate 1 samba 24 lanes, sync | 42 / 34 / 33 / 38 | 62 / 61 / 61 / 62 | 2.97 / 2.93 / 2.94 / 2.99 |
+  | deflate 1 samba 24 lanes, task group | 52 / 52 / 56 / 52 | 60 / 60 / 61 / 60 | 2.94 / 2.94 / 2.99 / 2.94 |
+  | deflate 6 samba 24 lanes, sync | 35 / 34 / 35 / 35 | 158 / 158 / 160 / 160 | 7.45 / 7.47 / 7.51 / 7.53 |
+  | deflate 6 samba 24 lanes, task group | 50 / 50 / 50 / 50 | 158 / 160 / 158 / 158 | 7.43 / 7.52 / 7.4 / 7.41 |
+  | Brotli q1 samba 32 lanes, sync | 88 / 54 / 51 / 49 | 92 / 92 / 93 / 93 | 3.62 / 3.61 / 3.69 / 3.69 |
+  | Brotli q1 samba 32 lanes, task group | 123 / 76 / 72 / 76 | 91 / 91 / 91 / 91 | 3.66 / 3.67 / 3.71 / 3.69 |
+  | Brotli q5 samba 32 lanes, sync | 193 / 64 / 59 / 62 | 286 / 287 / 288 / 287 | 11 / 11 / 11 / 11 |
+  | Brotli q5 samba 32 lanes, task group | 224 / 86 / 90 / 88 | 285 / 285 / 285 / 285 | 11 / 11 / 11 / 11 |
+  | deflate 1 Main.js 32 lanes, sync | 40 / 40 / 40 / 40 | 12 / 12 / 12 / 12 | 0.617 / 0.603 / 0.573 / 0.574 |
+  | deflate 1 Main.js 32 lanes, task group | 68 / 70 / 68 / 68 | 10 / 9.73 / 9.9 / 10 | 0.672 / 0.665 / 0.667 / 0.68 |
+  | deflate 1 samba 32 lanes, sync | 258 / 85 / 80 / 82 | 70 / 70 / 70 / 70 | 2.63 / 2.62 / 2.59 / 2.57 |
+  | deflate 1 samba 32 lanes, task group | 483 / 122 / 124 / 123 | 68 / 68 / 68 / 68 | 2.74 / 2.71 / 2.67 / 2.69 |
+  | deflate 6 samba 32 lanes, sync | 125 / 47 / 46 / 46 | 181 / 182 / 181 / 181 | 6.65 / 6.56 / 6.53 / 6.51 |
+  | deflate 6 samba 32 lanes, task group | 86 / 70 / 68 / 70 | 180 / 180 / 180 / 180 | 6.68 / 6.42 / 6.4 / 6.61 |
+
+  (Rows reported in whole milliseconds by package-benchmark, 11–32 ms, can't show 2%.) Instructions are the same
+  for all four on every row. **cpuTotal**: no policy differs beyond one unit of the reported precision on any row
+  (the largest, −2.7% v1 on Main.js 32 lanes task group, is 9.73 against 10 ms). **Syscalls**: at 8 and 24 lanes the
+  same (workers rarely wait; deflate 1 samba 24 sync 42 → 33–38); at 32 lanes (24P + 8E: an efficiency core's chunk
+  holds the others back) v0 makes 1.6–4× the syscalls of v1–v3 (deflate 1 samba 258 → 80–85 sync, 483 → 122–124
+  task group; Brotli q5 193 → 59–64, 224 → 86–90; deflate 6 125 → 46–47), and v1–v3 are within a few calls of each
+  other (`Tools/syscalls --callers`, under load earlier: v0 21,733 `swtch_pri`, all from `ChunkScheduler.work`; v1
+  337, the setup's v0 call). So v0 loses, and v1–v3 tie on the first two measures. **Wall**, v1 against v2 and v3,
+  is within 2% on 25 of the 30 rows; beyond it the differences go both ways and are within one round's noise (v0's
+  own Main.js 24 lanes sync rounds were 662, 668, 557 µs): v2 and v3 are 5% faster on deflate 1 Main.js 32 lanes
+  sync (0.573 against 0.603 ms; v1's rounds 593–608, v3's 573–574), v2 and v3 2.1% slower on Brotli q1 32 lanes
+  sync, v2 2.9% slower on Main.js 24 lanes sync, v3 2.9% slower on deflate 6 32 lanes task group. No consistent
+  winner, so the simplest: **v1, park at once.** Against v0, v1's wall is within 2% on every row but two, Main.js
+  24 lanes task group (−3.9%) and deflate 6 samba 32 lanes task group (−3.8%), both in v1's favour.
+
+  The other three, `ChunkWaitPolicy`, `waitPolicy`, the hints, and the 120 rows are deleted. The worker's wait is
+  now: confirm the slot under the lock, register if busy, park, re-check after waking. Of the rows, two stay
+  (`Parallel deflate 1 samba: Bytes, 32 lanes, sync`, `Parallel Brotli q5 samba: Bytes, 32 lanes, sync`, with
+  syscalls and context switches): the existing rows run level 1 and Brotli only on up to the performance cores,
+  where workers rarely wait, so nothing else measures the parking. The final code on them (`ci-sched-final`, one
+  run, idle machine) is v1's: deflate 1 674 M instructions, 78 syscalls, 72 context switches, 70 ms CPU, 2.57 ms wall
+  (v1's rounds: 674 M, 78–85, 73–76, 70 ms, 2.59–2.66 ms); Brotli q5 3,655 M, 64, 98, 287 ms, 11 ms (v1's: 3,655 M,
+  62–64, 100–107, 287–288 ms, 11 ms). The hooks' `nil` checks don't show.
+
+  The review's note on the task-group form, that v1 parks cooperative-pool threads sooner: it changes what a waiting
+  worker's thread does, not how many threads the call holds. Every policy keeps the worker's thread for as long as
+  its slot is busy (v0 yielding on it, v1 blocked in `wait()`); the call holds `min(lanes, chunks)` of the pool's
+  threads from start to end either way, and other tasks on the pool were never going to get those threads during
+  the call. A thread blocked on a semaphore in the cooperative pool doesn't make the pool add one, so at 32 lanes on
+  32 cores the pool is full until the call returns, the same as before. It can't deadlock (the lowest undelivered
+  chunk's worker never waits), and with v1 a parked thread uses no CPU, where v0's spent it yielding. The occupancy
+  that would matter is the call's width against other work, which `lanes` already sets.
+- **C6 (overlapping the streaming encoder's rounds): measured, needs its own plan.** 22% of the calling thread's
+  running time is idle lanes outside `concurrentPerform`, and each 256 KB flush is 4 chunks for 24 lanes. Time
+  Profiler (high frequency) on
+  `Pipeline parallel deflate 1 (24 lanes, 64 KB chunks) + TLS send Main.js`: the calling thread spent 30.2 ms in
+  `pipelineSend`, 23.6 ms of it in `concurrentPerform` (its own lane's chunk 21.1 ms), and 6.6 ms (22%) outside it
+  with every lane idle: TLS sealing and the pipeline's second stage 5.6 ms (19%), delivering, checksums, and the
+  history copy 1.0 ms (3%). Each 256 KB flush is a round of 4 chunks of 64 KB, so 20 of the 24 lanes have nothing
+  in any round; overlapping a round's sealing with the next round's compression could hide up to ~20% of the
+  calling thread's running time (Time Profiler samples running threads: its waits at the barrier aren't in the 30.2
+  ms, so the share of wall is somewhat lower). Not built (the plan: report, don't build); it changes the streaming
+  encoder's delivery (rounds in flight, two windows) and needs its own plan and review.
+- Tests: `ParallelSchedulerTests` (new; the policy suite it replaces, `ParallelWaitPolicyTests`, never made a worker
+  park, the review found). `ChunkSchedulerHooks`, a `package` struct on both encoders (`schedulerHooks`, read once
+  per call; `nil` closures by default, one check per chunk, registration, or wake-up): `willCompress(chunk)`,
+  `didRegister(worker)` after a worker registers and releases the lock, before it parks, `willSignal(worker)` after a
+  delivery clears a registration, before the signal. `schedulerIsQuiescent` checks between calls that nothing is
+  registered (`parked == 0`, every `waitingFor` −1) and that no semaphore keeps a signal (`wait(timeout: .now())`).
+  The tests hold chunk 0 in `willCompress` until every other worker has registered (7 of 8 lanes, 11 of 12; 2 MB in
+  32 KB chunks is 64 chunks, past the slots), waiting on the hook's own signal, then let it go: delivery in all three
+  forms (sync, task group, queue) and Brotli's; output too small with every other worker parked (capacities 12 and
+  100 bytes, a third, all but the trailer; Brotli at 100), then a whole stream from the same encoder; the batch
+  stopped from the last registration's hook, every parked worker then woken by deliveries; and a jittered run (12
+  lanes, 0–200 yields at each hook, between clearing a registration and signalling it too). Each asserts parks ≥
+  lanes − 1 and quiescence after every call. Signalling twice in `then` fails all four tests on the quiescence check
+  (11 issues); restored. `ParallelSchedulerBulkTests` is the review's stress probe on the hooks (yields, not
+  `usleep`; no globals): lanes 2, 3, 5, 8, 13, 16, 24, 32, 40 calls each over random sizes, a slow chunk that moves,
+  jitter at every hook, and each call delivering, failing for room, stopped at a random chunk, or a task group, the
+  stream and quiescence checked after each. Fast set: the 4 new tests with `ParallelCancellationTests`,
+  `ParallelDeflateTests`, `ParallelInflateTests`, `ParallelBrotli*`, `OneShotReuseTests`, `PipelineTests`,
+  `GzipMembersTests`, `FormatDetectionTests` pass (60 tests, 5.2 s debug). TSan (debug, `--sanitize=thread`) on
+  `ParallelSchedulerTests` and `ParallelCancellationTests`: 9 tests pass, no reports (51 s).
+
+## 2026-12-20: bzip2 move-to-front and Huffman (baselines `ci-bz-before` → `ci-bz-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4, other agents building: cycles from interleaved A/B runs)
+
+Details in `Benchmarks/RESULTS-bzip2.md` ("2026-12-20"). bzip2's moves past the list's front register take one
+fixed shape (`MoveToFront.moveInFixedShape`: 7 or 15 blocks shifted under a mask, by the block's byte count), not
+a loop whose exit mispredicted: x-ray 24.0 → 18.6 cycles a byte (−23%; discarded 34% → 18%), mozilla −15%, dickens
+and JSON unchanged in cycles and instructions; package-benchmark x-ray −25%, mozilla −17%, samba −12% wall, at
++26%, +13%, +6% instructions. `move` and the StuffIt decoders are unchanged (their rows too). Two-symbol Huffman
+entries weren't probed. Zero-malloc thresholds stay 0.
+
+## 2026-12-20: LZBITMAP run copies (built, not adopted) (baselines `ci-lzb-before` → `ci-lzb-try5`; M3 Ultra, Swift 6.4.4, other agents building: instructions only)
+
+Open-work item #10: copy runs of all-copy groups at one period (within and across 16-group blocks) with 16- or 8-byte
+moves, instead of only aligned all-copy blocks of 16. `resolveGroups` marked each group that is a copy after a copy at
+the same period and flagged blocks holding runs; `emitGroups` copied a run from a group whose next marks were set
+(`runEnd`: 16 marks a load), with the period checked on the run's first group only. Every variant passed the fast tests
+(crafted runs at every block offset, periods 8–17, ending at the chunk's and the output's end, partial last groups), and
+an adversarial review of the first found no defect (one should-fix, below). Every variant ran more instructions than
+before, so the decoder is unchanged:
+
+| Bytes, instructions | before | try 1 | try 4 | try 5 (best) | change | Compression |
+|---|---:|---:|---:|---:|---:|---:|
+| dickens 64 KB × 16 | 3.278 M | 3.510 M | 3.740 M | 3.463 M | +5.6% | 3.439 M |
+| mozilla 64 KB × 16 | 2.804 M | 2.993 M | 3.169 M | 2.942 M | +4.9% | 2.086 M |
+| samba 64 KB × 16 | 3.334 M | 3.621 M | 3.786 M | 3.508 M | +5.2% | 3.094 M |
+| x-ray 64 KB × 16 | 3.684 M | 3.916 M | 4.145 M | 3.867 M | +5.0% | 3.511 M |
+| xml 64 KB × 16 | 3.294 M | 3.405 M | 3.669 M | 3.391 M | +2.9% | — |
+| mozilla 16 MB | 53 M | 58 M | 60 M | 56 M | +5.7% | 49 M |
+| x-ray 8.1 MB | 29 M | 31 M | 32 M | 30 M | +3.4% | 28 M |
+| dickens 9.7 MB | 32 M | 34 M | 36 M | 34 M | +6.2% | 33 M |
+
+- Try 1: marks as "copy at the previous group's period" (the previous group needn't be a copy), lane 0 against the
+  previous block's last lane (lane picks, meant as one `ext`), run loop on blocks with 2 or more marks, runs from 2
+  groups. Text alternating literal and copy groups at one period set marks with no run, and LLVM merged the three
+  shifts with the code around them into lane moves: the vector pass went from about 110 to 161 instructions a block.
+- Try 2 (the review's fix: a mark needs the previous group to be a copy too; run starts gated on the next mark) and try 3
+  (shifts within the block by `tbl`, a constant 0xFF ORed into lane 0) were worse: LLVM took the constant lane as a
+  reason to rebuild the marks a lane at a time (~40 `umov`/`mov.b`).
+- Try 4 (period kept = the nibble has no period bytes, runs of 4 or more) kept that lane-move code: 165 instructions.
+- Try 5: lane 0's previous bitmap from a `tbx` with a 0xFF fallback (no constant lane): 131 instructions a block, the
+  run loop only on blocks with 3 marks in a row. Still +3–6%. The vector pass's extra ~20 instructions a block (0.16
+  instructions a byte, every byte) costs more than the runs save: an 8-byte group in the plain loop is 15 instructions,
+  and the run path's start test, count, and copy come to about the same for runs under 4 groups; long runs are what the
+  aligned all-copy blocks already take.
+
+What's left: mozilla's gap to Compression (1.34× its instructions) isn't runs of copies at one period. The next lead is
+where Compression's instructions go on mozilla (per-group work on mixed literal/copy groups, or its handling of
+literal-only groups), measured with `Tools/counters` against Compression before another decoder change. The variant is
+kept in `~/Scratch/codec-improvements.noindex/LZBitmapDecoder-runs-try5.swift` until that scratch is
+removed. The tests stay (`runs`, `runEdges`, `periodicRuns`, `capacities`, truncation of runs and period-3 streams, and
+`LZBitmapDecoderCorpusTests`: the corpus whole and as 64 KB streams, `.bulk`). Compatibility: the decoder rejects 0x0C
+streams' compressed chunks (level 0's variant, `COMPRESSION_LZBITMAP` at 0x700), as before. The encoder probe (two groups
+evaluated speculatively) wasn't attempted in the time box.
+
+## 2026-12-20: Brotli quality 1, Google's two-pass fragment encoder (built, not adopted) (baselines `ci-brenc-before` → `ci-brenc-after`; M3 Ultra 24P+8E, Swift 6.4.4, other agents building: instructions and mallocs; times indicative)
+
+`BrotliFragmentEncoder` (`package`) ports Google's quality 1, `BrotliCompressFragmentTwoPass` (brotli v1.2.1,
+pinned in `Tools/test-data`'s `c-references`): calls of `1 << windowBits` bytes, 128 KB meta-blocks, a one-entry hash
+table per call (4-byte hashes up to 2^15 entries, 6-byte above), the commands and literals saved, then codes built
+from their histograms and written; a stored meta-block where the literals look incompressible
+(`ShouldCompress`), and the whole call rewritten stored when that's smaller. Google's tree builders
+(`BrotliCreateHuffmanTree`, `BrotliBuildAndStoreHuffmanTreeFast`, `BrotliStoreHuffmanTree`) are a second algorithm in
+`HuffmanCodeBuilder`, beside `build`. Its one-shot entry, `compressAll(_:windowBits:into:)`, takes windows 18–24 (below 18 Google's
+header says 18 while its calls stay smaller). It is not wired into `BrotliEncoder`.
+
+**Identity**: the same bytes as Google's `BrotliEncoderCompress(quality: 1)` for every size 0–600 of five kinds of
+input (text, random, runs, repeats, and a mix), past the window at 18 and 20 bits, short inputs after long ones
+(nothing carries but the bit position), the benchmark samples, and (bulk) dickens, xml, x-ray, samba, mozilla,
+Main.js, and Main.css at windows 18 and 22. Matching needs Google's quirks: the first table update after a 4-byte match
+hashes its first position twice (breaking it fails two kinds), the unstable Shell sort's order for equal counts, and
+`ShouldCompress`'s entropy with the fused multiply-subtract that Homebrew's arm64 build compiles. Workspaces are made
+on first use (`BrotliFragmentEncoder()` allocates nothing), and `Allocations:Brotli_encode_q1_fragment` (one-shot,
+the 122 KB gate content) counts **0 mallocs** after setup's first call (threshold 0). `codegen-gates.tsv` forbids calls in
+the match finder (`createCommands4`/`6`: `blr`) and the command writer (`writeCommands`: `bl`, `blr`).
+
+Instructions (engine: today's `BrotliEncoder` at quality 1; Google: libbrotlienc 1.2.1, Homebrew):
+
+| Input | Engine | Fragment | Google | Fragment ÷ engine |
+|---|---:|---:|---:|---:|
+| JSON 1.6 KB | 150 K | 80 K | 69 K | 0.53 |
+| JSON 119 KB | 3.26 M | 2.05 M | 1.97 M | 0.63 |
+| Main.css 376 KB | 12.0 M | 5.54 M | 5.51 M | 0.46 |
+| Main.js 3.8 MB | 140 M | 67 M | 66 M | 0.48 |
+| dickens 9.7 MB | 600 M | 296 M | 292 M | 0.49 |
+| xml 5.1 MB | 119 M | 62 M | 60 M | 0.52 |
+| x-ray 8.1 MB | 331 M | 192 M | 226 M | 0.58 |
+| samba 20.6 MB | 670 M | 360 M | 359 M | 0.54 |
+
+Times (indicative, machine loaded): x-ray 19 ms fragment, 27 ms Google, 22 ms engine; 1.6 KB 5.5 µs fragment, 6.0 µs
+Google.
+
+Sizes, window 22 (`COMPRESSION_REPORT=1 swift test -c release --filter BrotliFragmentSizeReport`):
+
+| Input | Engine | Fragment | Change |
+|---|---:|---:|---:|
+| JSON 1.6 KB | 332 | 394 | +18.67% |
+| JSON 119 KB | 16,394 | 16,126 | −1.63% |
+| Main.css | 71,110 | 74,045 | +4.13% |
+| Main.js | 841,970 | 893,140 | +6.08% |
+| dickens | 3,819,337 | 4,042,051 | +5.83% |
+| xml | 730,658 | 764,228 | +4.59% |
+| x-ray | 6,644,204 | 6,688,645 | +0.67% |
+| samba | 5,260,824 | 5,568,490 | +5.85% |
+
+**Why decision 3 adopts nothing**: its rule takes the fragment path only where it is no larger than the engine's
+output, and that holds only for the 119 KB JSON. Small inputs lose most (1.6 KB +18.7%: the fragment path writes
+full code descriptions where the engine's are cheaper), and text 4–6% (one-entry hashing finds fewer and shorter
+matches than the engine's chains).
+
+**Option (A), for the user to decide**: quality 1 through the fragment encoder for windows of 18 bits and up: about 2×
+fewer instructions at every size (0.46–0.63 of the engine's), x-ray faster than Google's, the same bytes as Google's
+quality 1 (so its output is what other Brotli users get at quality 1), at the cost of text 4–6% larger and small
+inputs up to 19% larger.
+
+**The 1.6 KB fixed cost** stays at 80 K instructions, 11 K over Google's; the stage-2 goal was ≤ 70 K. Removing the
+`InlineArray(repeating:)` closures (literal initializers), no zeroing of the run-length scratch (now workspace memory,
+written before read, as Google's), and unchecked span accesses in `canonicalCodewords` changed nothing measurable
+(package-benchmark's counts are in thousands here). The unchecked accesses were reverted: an A/B of the Deflate
+encoder rows in one session (the shared functions at HEAD against these) gave +0.0–2.1% instructions, the
+level-1 64 B rows 47 → 48 K and 82 → 83 K (one count in package-benchmark's thousands), no gain. A time profile at 1.6 KB (400,000 calls) puts 77% in the second
+pass: the command and distance codes 40% (their complex-code writer over 704 depths 21%, of which the run-length
+pass 11%; tree building 10%; three canonical-codeword passes 9%) and the literal code 25% (tree building 11%,
+codewords 9%); span index checks inlined through `createTree`, `sortNodes`, and `writeRunLengths` add up to about 11%.
+Those are the next places to look.
+
+**One tree writer (decision 5, after review; baselines `ci-brenc3-before` → `ci-brenc3-after`)**: the engine's
+`storeComplex` now calls `HuffmanCodeBuilder.brotliRunLengths` and `writeBrotliTree`, the fragment encoder's
+run-length pass and writer; only the code-length code's builder differs (the engine's length-limited `build`, the
+port's `createTree` with ties broken), built by each caller between the two shared steps. The engine's output is
+byte-identical: 189 streams (qualities 1–9 over the two JSON samples, text and random at six sizes, and the first
+3 MB of Main.css, Main.js, xml, x-ray, dickens, samba, and mozilla) compared before and after, all equal.
+Instructions, engine rows: q1 1.6 KB 151 → 152 K (+0.7%, one count), q1 119 KB +0.1%, dickens +0.2%, Main.js q5
+−0.2%, every other q1/q5/q9 row and the 64 B `BrotliEncoder` rows +0.0%.
+
+Also after review: `log2` from Musl on static Linux builds; the corpus tests skip visibly
+(`.enabled(if:, "no corpus: Tools/corpus fetch")`); one window and a byte at windows 19 and 21 (fast) and 23 and 24
+(bulk: 16 MB is 7 s in debug); the remaining out-of-line `InlineArray(repeating:)` closures (`Tools/calls`) replaced by
+literals, except the engine's `size`-generic run-length scratch and `build`'s 180 buckets. `log2Table` stays a literal
+`static let` array: statically initialized, no `swift_once` (`Tools/calls`).
+
+## 2026-12-20: stream source frames, locks, parallel .lz4 (baselines `ci-stream-before` → `ci-stream-after` → `ci-stream-r10a` → `ci-stream-after2` → `ci-stream-after3`; M3 Ultra 24P+8E, Swift 6.4.4, load 6–42 from other agents: mallocs, syscalls, instructions; times indicative)
+
+Plan items R10a and #2 (`Writeups/Codec-Improvements-Plan-2026-12-20.md`, "Stream source"; decisions 10, 11, 16). Built
+in a COW clone with the other agents' in-progress Brotli/bzip2 files at HEAD (the tree didn't build mid-edit).
+
+- **R10a**: `decode(_:)` split into one async function per plan (`decodeXZ`, `decodeLzip`, `decodeZstd`, `decodeBZip2`,
+  `decodeLZ4`), each the decoder task's body (a dispatching `decode` kept a frame more: same counts). xz −9/−10 per
+  stream (10 decoders: −1 per task), zstd ±1, **bzip2 +10** (+1 per task: its frame past the task allocator's first
+  slab, fixed in stage 2 below: 97 / 101).
+- **#2 `.lz4` in parallel** (`Plan.lz4`): the producer walks frame and block headers (through the shared header window,
+  `readHeader`, or the mapping), each frame's independent blocks queued as runs of up to 512 KiB decoded (and bytes;
+  `lz4ClosesUnit`), decoded by `LZ4FrameBlocks.decodeIndependent` (block checksums checked) into slots of run + 16 bytes
+  of wild-copy slack. Frames of linked blocks, blocks larger than a run, or a content-checksum flag other than the first
+  frame's are one in-order unit each (the emitter's streaming decoder); a legacy frame, a dictionary, or a header that
+  doesn't check out sends the rest in order; a bad block header after runs of its frame were queued is a failing unit.
+  Content sizes are checked as the frontier passes each run; content XXH32s are hashed by the push token's holder,
+  outside the lock, splitting at per-frame decoded-offset boundaries recorded as the frontier passes each frame's
+  last run (a frame ending exactly at a block's end, recorded after the block was hashed, is checked under the lock
+  when it's recorded or when the token comes back). The descriptor parser is shared with `LZ4FrameDecoder`
+  (`LZ4FrameDescriptor`).
+- Fixture: `lz4 -B5` (256 KiB independent blocks, content checksum) of the mixed 8/32 MiB content.
+
+| Row | before | after | r10a | after2 (stage 2) | after3 (bzip2 frame) |
+|---|---:|---:|---:|---:|---:|
+| Allocations:Stream_xz_parallel_8MiB / 32MiB | 116 / 120 | 107 / 109 | 107 / 110 | 107 / 111 | 108 / 112 |
+| Allocations:Stream_zstd_parallel_8MiB / 32MiB | 117 / 120 | 118 / 119 | 120 / 120 | 120 / 121 | 120 / 121 |
+| Allocations:Stream_bzip2_parallel_8MiB / 32MiB | 106 / 110 | 116 / 120 | 117 / 121 | 117 / 121 | **97 / 101** |
+| Allocations:Stream_lz4_parallel_8MiB / 32MiB | — | 97 / 101 | 99 / 101 | 101 / 103 | 101 / 102 |
+| Stream source zstd 8 / 32 MiB: parallel, syscalls | 237 / 579 | 239 / 523 | — | 165 / 479 | — |
+| Stream source zstd 32 MiB: parallel, instructions | 144 M | 144 M | — | 144 M | — |
+| Stream source bzip2 8 / 32 MiB: parallel, instructions | 445 M / 1,807 M | — | — | 445 M / 1,807 M | 445 M / 1,807 M |
+| Stream source lz4 8 MiB: parallel / in order, instructions | — | 30 M / 27 M | — | 30 M / 27 M | — |
+| Stream source lz4 32 MiB: parallel / in order, instructions | — | 119 M / 111 M | — | 121 M / 111 M | — |
+| Stream source lz4 8 MiB: parallel / in order, wall | — | 0.97 / 1.78 ms | — | 0.98 / 1.80 ms | — |
+| Stream source lz4 32 MiB: parallel / in order, wall | — | 3.33 / 7.30 ms (2.19×) | — | 3.47 / 7.44 ms | — |
+| Stream source lz4 4 KiB blocks 32 MiB: parallel / in order, wall | — | — | — | 5.81 / 8.19 ms | — |
+| … instructions, syscalls, context switches (parallel) | — | — | — | 183 M (120 M in order), 5,891, 1,341 | — |
+
+Mallocs vary ±2 between runs (how many of the 10 decoders take a unit). lz4's 32 MiB syscalls rose 536 → 736 under
+load 14–42 (stage 2 took a critical section out of lz4's push path and added none); not rechecked on a quiet machine.
+
+The serial XXH32 is the ceiling: 11.5 GB/s here (`XXH32 random (1.0 MB)` 91 µs; dickens 10.6 GB/s), so 32 MiB hashes
+in ~3.0 ms and 8 MiB in ~0.76 ms; the parallel rows sit at 90% and 78% of that ceiling. `lz4 -d` is single-threaded
+(no like-for-like parallel reference). Thresholds: `Allocations:Stream_lz4_parallel_{8,32}MiB` 99 / 101 (flat), xz
+lowered to 107 / 110, bzip2 to 97 / 101 (stage 2). Locks: stage 2 below.
+
+Tests (`ParallelStreamSourceLZ4Tests.swift`, in `ParallelStreamSourceTests`): every option set (`-BX`,
+`--no-frame-crc`, `--content-size`, `-B4`–`-B6`, `-BD`) read and mapped at three block sizes, the concatenation (a
+skippable frame, an empty frame, five frames in order among runs), stored blocks, `chooses` (BI parallel; BD, legacy,
+dictionary, one run in order), wrong content sizes, damaged content and block checksums, a block header past the
+largest, a frame ending at a block's end with a bad checksum, 16 cuts, trickled consumer with the fewest buffers,
+cancellation mid-stream; bulk: every cut of a stream of small frames. Breaking the hash compare fails
+`lz4DamagedFrames`. 66 tests in the four stream-source and LZ4 suites pass.
+
+### Stage 2: review fixes, lock cuts, the malloc breakdown (`ci-stream-after2`, `ci-stream-after3`)
+
+A review of parallel `.lz4` (12 probes, the frame-boundary race among them) found no correctness bugs. Then:
+
+- **Blocks bounded by what they can decode to.** A compressed block of n bytes decodes to at most 255n − 1,001 bytes
+  (n ≥ 4; n − 1 below 4). The block's first match needs a literal before it, so the most is one literal and one
+  offset-1 match whose length uses every other byte (`LZ4FrameBlocks.maximumDecodedSize(compressedSize:)`). A second
+  sequence spends 3 bytes for 19 more, where 3 continuation bytes give 765. A run's bound is now the sum of
+  `min(blockMaximum, that)` over its blocks, each also clamped by what a stated content size leaves after the frame's
+  stored bytes (`lz4BlockBound`). So a run that overflows its slot can only be a frame that decodes past its stated
+  size, which is `.mismatch`, as in order. `lz4WorstCaseBlocks` decodes the worst block of each size (1–7, 100, 1,000
+  and 1,031 bytes) to exactly the bound, and decodes a frame of them in parallel. The 255:1 ratio limits the gain:
+  blocks group only when they compress below `blockMaximum / 255` (16 KiB in a 4 MiB-block frame, 1 KiB in a 256 KiB
+  one). The new row `Stream source lz4 4 KiB blocks 32 MiB` uses `lz4 -B4096`'s blocks under a header saying 4 MiB.
+  Its runs are about 8 blocks (32 KiB decoded) rather than one, about 1,000 units. Parallel takes 5.8 ms against
+  8.2 ms in order: not slower, but with the hand-off cost of small units (183 M instructions against 120 M).
+- **The shape walk** counts units as the producer will, across frames, skipping skippable frames. It counts bytes
+  after a frame only when they start a frame or a skippable frame, so one run followed by trailing junk now decodes in
+  order (`lz4TrailingBytes`). With mapped input, the decoders are clamped to the units counted when the walk reaches
+  the end below the decoder count, as Zstandard does (`lz4MappedRunsCountTheDecoders`).
+- **The hash travels with the push token.** `takePushable` returns a `Push` (the block and the hash), so taking the
+  token needs no second critical section.
+- **Frame checks are bounded.** A frame of no bytes compares its checksum with XXH32 of nothing at once, recording
+  nothing, and so does a frame whose end the hash has already reached. Records the hash has passed are dropped once
+  they're half the storage. Every 256 frames, the producer looks at the checks pending; past `maximumPendingChecks`
+  (65,536 records, 1 MiB), it leaves the rest of the file to be decoded in order. Before this, a file of one-byte
+  frames could record 16 bytes per frame for a pool's worth of bytes. Tests: `lz4EmptyBlocksAndFrames` (5,000 empty
+  frames) and `lz4ManyTinyFrames` (3,000 one-byte frames under a cap of 16, so one unit decodes in order after the
+  cap, with a damaged frame before and after it).
+- `checkFrame`'s doc now says what it does in each case (and that nothing changes when it fails).
+- **Shapes that decode in order, by design.** A file whose first four bytes aren't an LZ4 frame's magic (one that
+  starts with a skippable frame, or a legacy frame) decodes whole in order. A frame whose content-checksum flag
+  differs from the first frame's decodes in order (that frame only), because the content hash is per stream.
+- On trailing junk after good frames, `StreamBlockSource` names block 0 and hands out nothing. The junk fails in the
+  same `nextChunk` call that decoded the frames before it, and a failed step's chunk isn't handed out. This is left
+  as it is; the parallel source hands out more of the prefix.
+
+**Locks.** `Tools/syscalls --callers` on `Stream source zstd 32 MiB: parallel` (6 decodes) counts 1,124
+`sys_ulock_wait2` calls. By caller: `wait(in:)` 235 (copiers waiting for the copier taking buffers), `AsyncQueue.pop`
+221 (the jobs queue), `copyAssigned` 177, `blockBuffer` 166, `publish` 119 and `pushInOrder` 69. One cut: a copier
+that took a buffer from the pool now looks its block up again in the critical section that installs the buffer,
+where it used to take a second one. The other round trips are the R2 shape. A copy's last write is counted before the
+copier can wait, in one critical section with the next unit's lookup. Every full block is pushed before any await,
+and each unit is published once. Syscalls fell from 579 to 479 at 32 MiB and from 237 to 165 at 8 MiB, with
+instructions unchanged.
+
+**Mallocs per decode** come from `Tools/allocations --history` on `Allocations:Stream_bzip2_parallel_8MiB`: counts
+over the run's 7 decodes, divided by 7, taken at 117 per decode before the fix below.
+
+| Where | Per decode |
+|---|--:|
+| Tasks: 12 (10 decoders, producer, emitter), made in `run()`'s group | 41 |
+| Task allocator slabs (1 KiB): 2 per decoder task (its closure, `decodeBZip2`), emitter ~5, producer 2 | ~27 |
+| Slot and read memory (`RawStorage`, aligned allocations) | ~10 |
+| Structures: the source (its pools, queues, atomics) 14, `Results` 4, `AsyncQueue`s 5, waiter queues 2, index pool 2, shape and fixture 4 | ~31 |
+| Other (leftover slots, `withDecoding`, publish) | ~4 |
+
+bzip2's +1 per task after R10a came from `decodeBZip2`'s async frame. At 832 bytes (its async function pointer's
+size), it took the task past its first slab, so each decoder task malloc'd slabs for it and its callees. The per-unit
+body is now a synchronous `@inline(never)` function (`decodeBZip2Unit`). The frame is 640 bytes, and bzip2 is
+**97 / 101** (it was 117 / 121, and 106 / 110 before R10a). The same split for Zstandard took its frame from 1,072 to
+1,008 bytes but changed no count, because its `ZstdDecoder` lives across awaits; that split was left out.
+
+Tests: 72 in `ParallelStreamSourceTests`, `LZ4FrameDecoderTests`, `StreamBlockSourceTests` and `LZ4DecoderTests` pass
+(debug). `ParallelStreamSourceLZ4BulkTests` passes in release. The reviewer's 5 probe tests pass against this code,
+apart from the trailing-junk byte-count check, which expects `StreamBlockSource`'s count, as described above.
+
+A second review of these changes found no blockers, lost wake-ups, races or bound errors; TSan and 435 stress
+repetitions were clean. Two follow-ups:
+
+- When a content checksum fails, `pushInOrder` now keeps the push token rather than handing it back before `stop`.
+  No other copier then hashes or queues a later block and stops the source naming that block instead. `stop`'s close
+  still wakes everyone.
+- **Two faults (documented, kept).** Take a frame whose content checksum is wrong and that ends inside a pool block,
+  followed by a frame whose first unit fails. Decoding in order reports the checksum (`checksumMismatch`). The
+  parallel source reports the later unit's failure (`invalidValue`) whenever the frontier reaches that unit before the
+  hash reaches the first frame's end, since the block that frame ends in never fills. It reports the checksum when that
+  block fills first: when the frame ends at a block's end, or when the second frame's first runs come before its
+  failure. Both sources hand out a prefix of the stream, with the first frame unverified. `lz4TwoFaults` pins both
+  errors as they are, and `lz4Agree`'s comment describes the case. 73 tests pass in the four suites.
+
+### #4 (R3): designed, not built
+
+The design covers both steps of plan item #4, and its review decided against building them now. The per-decode
+malloc counts below come from `Tools/allocations --history` on `Allocations:Stream_bzip2_parallel_8MiB`; the slab row
+is after the `decodeBZip2Unit` fix, so the total is about 97.
+
+| Row | Today | R3-lite | Full set |
+|---|--:|--:|--:|
+| A. Tasks: 12 per stream (10 decoders, producer, emitter) | 41 | 41 | ~2 (`withDecoding`'s) |
+| B. Task-allocator slabs (1 KiB) | ~7 | ~7 | 0 |
+| C. Slot and read memory | ~10 | 0 | 0 |
+| D. Structures: the source with its pools, queues and atomics; `Results`; waiter queues; index pool; shape walk | ~31 | ~16 | 2–3 (the source and the `any StreamingBlockSource` box) |
+| E. Other | ~4 | ~4 | ~2 |
+| Codecs (made on each decoder's first unit, inside A–C) | 9–10 | 0 | 0 |
+| **Total** | **~97** | **~65** | **≤ 6** |
+
+- **R3-lite**: a `StreamResources` object passed to `make` and owned by the caller. It holds the slots, the read
+  storage, the block pool, the `Results` arrays, the queues and each format's codecs. It serves one stream at a time
+  (an atomic flag; a second user gets private resources and never waits). Between streams its storage is reset, regrown
+  when it's too small and never shrunk; codecs are reset with `reset()`. It holds no stage, so any `Stage` can use it.
+  Tasks are still made per stream.
+- **Full set**: `withStreamDecoders(_:decoders:budget:) { set in … }`, whose workers sit in a throwing discarding group
+  for the whole scope and take jobs. It would be prototyped here, shaped to move to BytesAsync, with
+  `ParallelBlockDecoder` as its second user. Its key points:
+  - **Claiming after cancellation:** cancelling the owner stops the current stream, but workers keep popping and fail
+    its queued jobs, as `forEachClaimed` does. `close()` wakes workers parked on the jobs queue.
+  - **Generation tags:** every job and result carries the stream's generation, so a stopped stream's late result is
+    dropped in `publish` and `takeCopy`.
+  - **Quiesce event:** an in-flight count per stream, checked under the results lock, so `run()` returns only once
+    every worker has released the stream's slots.
+  - **The producer as a job:** the producer runs as the stream's first job, the emitter on `run()`'s task. The jobs
+    queue has room for slots + 1, so the producer can't block every worker, and the set needs at least 2 decoders.
+  - **One stream at a time**, with `.busy` until the consumer has released every block; stopping a stream leaves the
+    set usable.
+  - **One set per `Stage` type:** erasing the stage would lose `Stage.Failure`.
+  - **Errors:** the body is `throws(E)`, and `source(…)` throws `StreamSetError`.
+  - **Rows and tests:** new `Allocations:Stream_*_set_*` rows would hold one set across iterations. The tests would be
+    the plan's list.
+
+**Verdict: not built.**
+- About 100 mallocs and 12 tasks cost roughly 20–40 µs per stream, under 1% of the milliseconds a parallel stream
+  takes. Streams small enough for it to matter already decode in order, with no tasks.
+- No caller decodes streams serially: NativeAEA makes one source per file.
+- A set that decodes one stream at a time would serialize NativeArchives' and Unwrap's concurrent expansions.
+- The new primitive's lifecycle (generations, quiesce, stopping a stream without closing the set) is where hangs come
+  from.
+- Build R3-lite when a client decodes many streams in a row, measured on that client's rows. Build the full set only
+  if such a client also needs per-stream task creation gone.
+
+## 2026-12-20: Brotli small-input decode (baselines `ci-brdec-before` → `ci-brdec-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4, other agents building: instructions and mallocs only)
+
+Plan item #9 (`Writeups/Codec-Improvements-Plan-2026-12-20.md`). Profile first (a probe decoding the 1.6 KB q5 stream in
+a loop, `Tools/profile --calltree`): the compressed header 48% (code lengths 24%, `HuffmanTable` building 17%), the
+fast loop 33%, the careful loop 15% (the last 48 input bytes of every stream).
+
+| Row | Instructions before | after | Change |
+|---|---|---|---|
+| Brotli decode q5 JSON (1.6 KB) | 55 K | 50 K | −9.1% |
+| Brotli decode q11 JSON (1.6 KB) | 67 K | 62 K | −7.5% |
+| … streaming 64 KB, q5 / q11 | 56 K / 68 K | 55 K / 67 K | −1.8% / −1.5% |
+| Reused coder, 64 B stream | 25 K | 20 K | −20% |
+| New coder per 64 B stream | 43 K | 29 K | −33% (allocations 13 → 3) |
+| q5 JSON 119 KB, one-shot / streaming 64 KB | 1.469 M / 1.492 M | 1.449 M / 1.476 M | −1.4% / −1.1% |
+| q11 JSON 119 KB, one-shot / streaming | 1.671 M / 1.694 M | 1.645 M / 1.672 M | −1.6% / −1.3% |
+| q5 / q11 Main.css, one-shot and streaming | | | −1.6 to −1.7% |
+| q5 x-ray, one-shot / streaming | 381 M / 383 M | 370 M / 373 M | −2.9% / −2.6% |
+| q11 x-ray, one-shot / streaming | 458 M / 461 M | 448 M / 451 M | −2.2% / −2.2% |
+| Main.js, dickens, samba, xml (q5, q11, both forms) | | | −1.6 to −2.4% |
+| Pipeline TLS + brotli receive 1.6 KB / 119 KB / Main.js | 57 K / 1.737 M / 80 M | 56 K / 1.716 M / 79 M | −1.8% / −1.2% / −1.2% |
+| BZip2 (all rows), StuffIt Arsenic, Cyanide, Iron | | | ±0.0–0.2% |
+
+`Allocations:Brotli_decode*` and `Allocations:StuffItArsenic_decode` stay at 0.
+
+Kept:
+
+- **(e) The fast loop to the end of a final input** (`decodeTailFast`): with `decompressAll`'s input (final, decision
+  8), a command start with fewer than 48 input bytes left copies them into a 128-byte region of the decoder's workspace,
+  zeros after, and runs the fast loop there. Its result counts only if it stopped within the input; past it the stream
+  is truncated (`insufficientData`). If it throws, it wrote nothing back and the careful loop decodes the same commands
+  from the real input (the error or truncation found there). The careful loop returns to it at each command start.
+  Most of the small rows' gain; streamed input (not known to be final) keeps the careful loop.
+- **R10b: one allocation for the stream's tables** (`CodecWorkspace`, zeroed, 31 KB): the command table, the tree
+  offsets, context modes, both context maps, the prefix codes' scratch, and the tail. A new decoder allocates 3 times
+  (workspace, Huffman arena, streaming window; counted with `Tools/runtime-count --break swift_slowAlloc`), not 13.
+- **(b) Inverse move-to-front, shared** (decision 9): bzip2's `BZip2Stream.moveToFront` is now `MoveToFront.move`
+  (`MoveToFront.swift`), which bzip2, StuffIt Arsenic, Cyanide, and Iron call unchanged (their rows ±0.0–0.2%), and
+  Brotli's `finishContextMap` uses through `MoveToFront.inverse`: the list initialized by 16-byte stores only as far as
+  the map's highest value (at least 32 bytes), moves in registers below 16 and 16-byte shifts above. Brotli's scalar
+  shift loop was there before.
+- **(c) Trivial literal trees** compared 16 map entries at a time (`eor`/`orr`/`umaxv`); single-tree context maps
+  cleared with one fill.
+- **The tables' addresses stored** (`FastTables`): R10b's first form made the command loops' spans from the
+  workspace's base plus constant offsets, and the large rows ran +0.1–0.5% more instructions (x-ray q5 streaming +0.5%,
+  JSON 119 KB streaming +0.4%; the offsets rematerialized in the loop: 9 more `mov`s, 13 fewer `ldr`s in its command
+  body). Each table's address stored in the stream and loaded once per call, as each `UniqueArray`'s was, brought a
+  probe of those rows (minimum of 3 runs) to +0.1% or less. The careful loop's extra return condition (`tailFast`)
+  measured nothing separately.
+- **C4: unchecked arena loads in the command loop**: `BrotliPrefixCodes.decode(_:arena:limit:tree:)`, the arena's
+  address taken once per `decodeCommandsFast` call. The invariant (stated on that function): every tree is a table's
+  offset from `read`, built whole inside the arena's used entries; the loop's trees come from slots indexed by block
+  types below their counts (`switchBlock` keeps them below; see the next item) and by context map values below the tree counts (read below them;
+  inverse move-to-front keeps values at positions below a count below it); slots past the counts aren't read, a zeroed
+  slot is offset 0 (the meta-block's first table, always built); a code cut short builds the one-symbol table. Debug
+  builds assert the type, map value, and arena bounds at each decode. Every large row −1.1 to −2.9% (above, with the
+  rest), past the 1% bar. The corrupt-stream tests (`BrotliDecoderTests`, `BrotliSmallInputTests`: 3,000 fixed-seed
+  mutations, every cut) pass under Address Sanitizer (`swift test --sanitize address`) with the asserts on.
+- **A hole review found in C4's invariant, fixed**: a category with one block type has no block-type or block-count
+  code and one block of 2^24 symbols, but zero-output commands (a 4-byte dictionary word with transform 34, "omit
+  first 4") let a meta-block hold more than 2^24 commands (the reviewer's stream: 31.5 MB). `switchBlock` then decoded
+  with that category's stale codes (another meta-block's, or offset 0): types outside the count, so the fast loop's
+  unchecked decode read a stale tree offset, and a count code past 25 trapped on the count tables. An old flaw (the
+  checked loads only trapped), made a memory-safety bug by C4. Google fails such streams (`DecodeBlockTypeAndLength`
+  with fewer than 2 types); `switchBlock` now throws `invalidValue` there, in both loops. With two or more types the
+  codes are the meta-block's, so types stay below the count (a type code is below the count plus 2). The test reaches
+  the end of a single block through a `package` decoder seam that shortens it (`BrotliDecoder(singleTypeBlockLength:)`,
+  no change otherwise) on Google's quality 0 and 1 streams (one block type everywhere): without the fix it traps (index
+  out of bounds); with it, `invalidValue`, one-shot and streamed. Cost: none seen (baseline `ci-brdec-fix` against
+  `ci-brdec-after`: every Brotli decode row 0 to −2.2%, but other agents' finished work landed in the tree between the
+  two, so the change isn't this fix's alone; no row rose). The suites and the corrupt-stream tests under Address
+  Sanitizer pass again.
+
+Not done (left for after the waves, needing Bytes changes): (a) single-symbol tables and replicate steps by vector
+stores: the fills are in Bytes' `HuffmanTable.build` (`_buildReversed` was 11–14% of the 1.6 KB profile); (f):
+`Tools/calls` on `run`/`readCompressedHeader` found no retain, outlined copy, or unspecialized closure, and the
+profile's inlined `_checkIndex` and `min` frames are in `HuffmanTable` (Bytes). The code-length reader
+(`readComplexCodeLengths`, 24% of the 1.6 KB profile with its callees, a refill per symbol) is the next lead in
+BrotliStream itself. Crafted streams (complex codes with longest code 1–15, the context map's RLE maximum, 256 block
+types) need a Brotli bit-writing test builder: not written. The targets q5 1.6 KB ≤ 45 K, q11 ≤ 50 K, and reused 64 B
+< 12 K are not met (50 K, 62 K, 20 K): the rest is the header, the two leads above.
+
+Gates (`codegen-gates.tsv`): `decodeCommandsFast` forbids `blr`; `MoveToFront.inverse` requires `vector128` and `umax`
+(the move loop, with `tbl` and `ext`, isn't innermost); `readCompressedHeader` requires `vector128` and `eor`. Tests:
+`BrotliSmallInputTests` (simple codes of 1–4 symbols in both 4-symbol shapes, values to 255, every cut throws
+`insufficientData`, output room around the fast margin, short after long and trickled a byte at a time, inverse
+move-to-front against the definition for every highest value, 2,000 corrupt small streams against Google's decoder;
+the corpus at q5/q11 one-shot and streamed 4 KB/64 KB and 20,000 corrupt streams in `BrotliSmallInputBulkTests`,
+which pass in release). The Brotli, bzip2, StuffIt, streaming-unit, pipeline, and decompressor suites pass, also under `MallocScribble`.
+Removing the tail's overrun check fails `everyCutIsTruncated`.
+
 ## 2026-12-16 Bytes API review parts A and B (baselines `partab-b-old` → `partab-new` → `rec6-fixes`; M3 Ultra, Swift 6.4.4, machine in use)
 
 Every decoder row within 0.3% in instructions (`Writeups/Bytes-API-Review-2026-12-15.md`, "Measurements"). The
@@ -138,7 +684,7 @@ fields at offsets that vary by template, one 16-byte bundle at a time). `RAR4Dec
 `.lzip` (`LzipDecoder`): members of versions 0 and 1 (xz decodes version 0, so this does), each LZMA stream (lc 3,
 lp 0, pb 2, an end marker) on the shared `LZMADecoder`, its CRC-32 (Bytes' PMULL fold) and sizes checked; bytes after
 the last member that don't start `LZIP` end the data unconsumed, as `xz --format=lzip -d` leaves them. `Decompressor`
-shares one `LZMAWindow` among `.lzma`, `.xz`, and `.lzip`. Plan: `Writeups/XAR-Lzip-Brotli-Plan-2026-12-12.md`.
+shares one `LZMAWindow` among `.lzma`, `.xz`, and `.lzip`.
 
 Chunked, one stream, against raw LZMA of the same encoding (`Chunked lzip -6` vs `Chunked LZMA raw -6`, both new;
 instructions, p50):
@@ -435,7 +981,7 @@ after-tree copy against these files: the working tree's tests were being edited)
 
 ## 2026-12-11, M3 Ultra (macOS 27.2.1, Swift 6.4.4): one bit register and one Huffman builder (baselines `bits-before` → `bits-after`)
 
-`Writeups/Bits-Huffman-Plan-2026-12-10.md` ("Outcome"). RAR5's `RARBits` became Bytes' `BitRegister<MostSignificantFirst>`;
+RAR5's `RARBits` became Bytes' `BitRegister<MostSignificantFirst>`;
 bzip2's `BZip2Bits` keeps its input bounds and wraps one. `RARCodeTable` and `BZip2Tables` build through
 `HuffmanTable.CanonicalCode` (RAR: `.firstPlace`, unrar's rule; bzip2: `.invalid` past the used symbols, libbzip2's
 rejection), which fills the primary lookup by code runs. RAR keeps its pair pass.
@@ -469,7 +1015,7 @@ instructions (−2.5%) and 37 → 36 G; mallocs 12 → 12 and 6,947 → 6,951 (t
 
 ## 2026-12-10, M3 Ultra (macOS 27.2.1, Swift 6.4.4): the decoders' shape (baselines `decoder-shape-old` → `decoder-shape-new`)
 
-`Writeups/Decompressor-Design-Plan-2026-12-10.md`, "Decisions after review": `RAR5Decoder` as a `ByteTransform`
+`ARCHITECTURE.md`, "Decoder shape": `RAR5Decoder` as a `ByteTransform`
 (`reset(for: RAR5Parameters, solid:, decodedSize:)`, ends by itself, `maximumDictionarySize`, `releaseMemory()`);
 LZMA/xz dictionaries up to 4 GiB by default through `Decompressor(maximumDictionarySize:)`; zip's marker-ended LZMA past
 its size is `.mismatch` (`.lzma(_, uncompressedSize:, endsWithMarker:)`); `.lzma2(dictionarySize:sizeHint:)`;
@@ -495,8 +1041,8 @@ Apple M3 Ultra (32 cores), macOS 27.2.1, Xcode 27.3, Swift 6.4.4. `RAR5Decoder` 
 dictionaries to 64 GiB; solid streams; delta, E8, E8E9, ARM filters), `RARHuffman` (11-bit quick table for main symbols,
 distance entries carrying slot base and length bonus), `RARFilters` (delta vectorized for 1–4 channels: NEON prefix sum
 with `tbl` lane shifts; `Tools/loops` says vector128 for all 4 loops), BLAKE2sp in BytesCrypto. Write-out follows
-unrar's `UnpWriteBuf` schedule exactly. Archives and extraction: `../NativeRar/RESULTS.md`. Plan and progress:
-`../Writeups/RAR-Plan-2026-12-09.md`; lessons: `../LESSONS.md`, 2026-12-10.
+unrar's `UnpWriteBuf` schedule exactly. Archives and extraction: `../NativeRar/RESULTS.md` (its "Open items" holds
+what the RAR work left); lessons: `../LESSONS.md`, 2026-12-10.
 
 ### Against the references (idle machine, `Tools/compare-runs --rounds 3`)
 
@@ -574,8 +1120,51 @@ Instructions on sg2 (driver, no CRC), by step:
 
 Decoding one stream on several threads (helpers Huffman-decode blocks into tokens, the decoder applies them) would gain
 ~1.3× on VTK for ~55% more CPU, and only on single large files. Single-threaded per stream, NativeRar already beats
-unrar's multithreaded `t` on VTK (0.86 s against 1.11 s) and DEF CON flac (0.42 s against 0.62 s). Not built: the
-measurements, the review, and the design are in `../Writeups/RAR-MT-Plan-2026-12-10.md`.
+unrar's multithreaded `t` on VTK (0.86 s against 1.11 s) and DEF CON flac (0.42 s against 0.62 s). Not built.
+
+What was measured (M3 Ultra, macOS 27.2.1, Swift 6.4.4; probes and the draft in `~/Scratch/rar-mt.noindex`, none of
+it in the package). unrar 7.3's `unpack50mt.cpp` finds blocks by their headers' sizes, Huffman-decodes two blocks per
+worker into items, then applies them on one thread, fork-join per 4 MiB of input. Every block of every corpus stream
+carries its tables, and none exceeds 128 KiB packed:
+
+| Stream | Blocks | Packed/block | Unpacked/block |
+|---|---|---|---|
+| VTK (one solid stream, 1.78 GB) | 4,648 | 41 KB median | 383 KB |
+| DEF CON flac (14 streams of ~27 MB) | 1,767 | 16 KB | 16 KB |
+| sg2 (6,714 streams) | 4–5 per stream | 22 KB | 80–100 KB |
+| rar7-md6g (zeros, 4.3 GB) | 69 | 2.7 KB | 66 MB |
+
+The decoder split in two by a temporary probe: **A**, each block's symbols decoded into literals and sequences
+(parallel per block); **B**, the sequences applied to the window (serial). One core, load ~4:
+
+| Stream | Whole decoder | A | B | Sequences | Literals |
+|---|---|---|---|---|---|
+| VTK | 0.88–1.0 s | 0.76 s | 0.56–0.6 s | 58.6 M | 17.6 M |
+| DEF CON flac, one 29 MB file | — | 0.085 s | 0.003 s | 40 K | 28.9 M |
+
+B is expensive on VTK because its matches reach 1–32 MB back into a 32 MB window (cache misses the fused loop hides
+behind Huffman work). Why it was declined after review:
+
+- **The ceiling is ~1.3×, not the first estimate's 1.6–2×**: B's 0.56–0.6 s left out the copy to the caller, the
+  per-symbol border logic, filters, and the exactness bookkeeping, against the fused decoder's 0.86 s; and it costs
+  ~55% more CPU (A + B = 1.36 s of work for 0.86 s).
+- **It applies to few archives**: groups can't cross files (NativeRar starts a solid stream's next file after the
+  previous one ends), so only one large compressed file gains; archives of many streams already fill the cores.
+- **Already ahead single-threaded per stream** (`Tools/compare-runs`, 3 rounds, warm, load ~4–6):
+
+  | Archive | unrar 7.30 `t -mt1` | unrar 7.30 `t` (all threads) | NativeRar |
+  |---|---|---|---|
+  | VTK (one 1.78 GB solid stream, CRC-32) | 1.94 s, 15.7 G instructions | 1.11 s, 17.6 G | 0.86 s, 8.9 G (`Verify-solid`) |
+  | DEF CON 33 flac (40 entries, BLAKE2sp) | 2.44 s, 36.8 G | 0.62 s, 36.5 G | 0.42 s, 13.6 G (`nunarchive -t`) |
+
+- **Large and risky**: new concurrency and unsafe code (slots, a shared helper thread pool, claiming), and a second
+  symbol loop that must match `decodeFast`/`decodeOne` bit for bit, with speculation on block boundaries accepted
+  only when proven (unrar's own multithreaded mode decodes crafted streams differently from `-mt1`).
+
+**Lead left: BLAKE2sp is the serial path for one large BLAKE2sp-hashed file** (`rar -htb`). CRC-32 costs 0.025 s for
+1.7 GB, BLAKE2sp (Bytes' 4-lane NEON) 1.29 s, more than decoding VTK; unrar hashes the leaves on several threads.
+Overlapping the hash with decoding (chunk k hashed while k+1 decodes), or splitting the eight leaves over two threads,
+is the multithreading that would pay. No corpus has such a file and none can be made here without `rar`.
 
 The review found a fused-loop bug. `decodeFast` stored a two-literal pair entry whose second literal was at its stop,
 which put the border write-out a byte later than unrar's; a byte that matters for solid files and sized files ended
@@ -586,8 +1175,8 @@ by a filter. Fixed, and covered by `RAR5CraftedTests.pairAtTheWriteBorder`, whic
 
 Every build (`-portable`, `-portable-no-c` too); the before tree from a snapshot made before any change; Swift 6.4.4,
 libdeflate 1.27, xz 5.8.5, zstd 1.6.0, brotli 1.2.1. Instructions from the full runs (load 4–27); times only from
-interleaved runs of before and after at load 3–6 (two to three rounds each). Plan and dispositions:
-`Writeups/Perf-Pass-Plan-2026-12-05.md`; lessons: `LESSONS.md`, 2026-12-05.
+interleaved runs of before and after at load 3–6 (two to three rounds each). What was deferred: the list at this
+section's end; lessons: `LESSONS.md`, 2026-12-05.
 
 What changed here: corrupt Zstandard blocks bounded by the block maximum, impossible content sizes refused, a forged
 `.xz` index that trapped the parallel plan refused (`HostileSizeTests`); Brotli streaming's window slides freeing as
@@ -619,7 +1208,9 @@ segments copied concurrently into uninitialized buffers. From Bytes: the copy bo
 - **System calls** (now recorded on the parallel and stream rows): the parallel encoders' 1,600–1,900 per call at 32
   lanes, nearly all `sched_yield` (measured on the code before the slot wait changed), are now 35–60. Context switches
   of parallel deflate at 32 lanes 68–79 → 47–49. The time didn't change: the yields were the cost of waiting, not its
-  cause.
+  cause. The slot wait's own review found a lost wake-up and an older hang (`LESSONS.md`, "Parking workers"); after
+  the fixes, ~17,000 stress runs with injected delays, and TSan, were clean. The parallel copy-out's review found no
+  defect (13 jittered points, four deliberate breaks each caught, segment buffers poisoned with random bytes).
 - **The zstd stream source's copies contend**: 823 syscalls on its 32 MiB row in the full run at load 27 (the change's
   author measured 130 before and 143 after at lower load: contention grows with load), nearly all
   `ulock_wait2`/`ulock_wake` on the source's lock from `copyAssigned`, `wrote`, `publish`, and `blockBuffer`
@@ -634,6 +1225,21 @@ segments copied concurrently into uninitialized buffers. From Bytes: the copy bo
 - Small rows that looked worse in the full runs (a new LZMA decoder per 64 B stream +48%, zstd L1 encode of 1 KB
   +4.8%) were equal in interleaved runs: the LZMA row swings 74–160 K instructions on either side with its dictionary's
   page faults.
+
+**Deferred by the pass's review, with the reason** (labels are the review's; Bytes' and BytesCrypto's items are in
+`Bytes/Benchmarks/RESULTS.md`, 2026-12-05):
+
+- C4: Brotli's fast loop's bounds-checked arena loads: speculative, a few percent.
+- C5: `copyShortMatch`'s divisions in inflate: a rare branch; inflate already beats libdeflate.
+- C6: ParallelDeflate's streaming rounds barrier: a large change.
+- D1-4: CRC-64 with more lanes (~0.3% of xz decode); XXH64's small inputs (checksums off by default).
+- D2-2: `.lz4` frames decoded in parallel (~2–2.5× on large files): a new `ParallelStreamSource` case, a feature.
+- D2-4: rapidgzip-style parallel decoding of sequential `.gz`, and BGZF members: projects of their own.
+- The stream source's lock contention (above: 823 lock syscalls per 32 MiB at load 27): fewer lock round trips per
+  unit.
+- The parallel encoders could copy chunks concurrently, as parallel inflate now does (one copier through
+  `deliverInOrder` today).
+- Signalling parked workers after unlocking (a shorter lock hold; parking is rare).
 
 ## 2026-11-28, later: allocations and system calls in the parallel sources, ParallelDeflate, and prefixes
 
@@ -686,22 +1292,21 @@ Not done (findings 5, 6, 8): task frames overflowing their first slab (1–2 a t
 
 ## 2026-11-28: one block-header layout for zstd, one footer check for xz (baseline `consolidate-zstd`)
 
-Writeups/Macros-Plan-2026-11-28.md, phase 7 (the record macros stay out of BytesCompression: swift-syntax builds from
-source here). `ZstdBlockHeader` holds the layout the two decoders, the frame walker, and the encoder share;
+The record macros stay out of BytesCompression: swift-syntax builds from source here. `ZstdBlockHeader` holds the layout the two decoders, the frame walker, and the encoder share;
 `XZStreamFooter` the checks `checkFooter`, the block finder, and the size estimate share. The small zstd decode rows
 (L3 at 1–64 KB, L19 at 4 KB) are equal or lower than `step6-zstd-window-new` (a flat 1–2 K: noise under 100 K, not one
 block header).
 
 ## 2026-11-27: multi-unit streams decoded in parallel (`ParallelStreamSource`; times provisional: load 25–474)
 
-Step 6 of `Writeups/Archives-Plan-2026-11-27.md`. `ParallelStreamSource.make` (BytesCompressionAsync) returns a parallel
-source when a stream has independent units, `StreamBlockSource` otherwise, with the same output contract (blocks in
-order, full but the last, carry region, `consumedInput`, failures as `.stream`): xz blocks located from the indexes
-read from the end (each block's header, padding, and CRC-32/CRC-64 checked against its record); Zstandard frames by
-walking frame and block headers; bzip2 blocks by a vectorized scan for the 48-bit magic at every bit offset, a match
-accepted only where the previous block ended (false matches decoded and dropped, their waste budgeted to a quarter of
-the file), each block's CRC checked before any of it is handed out. Anything irregular decodes in order. NativeAEA's
-`CompressedFile` and `StreamArchive` use it.
+Step 6 of the archive layer's work (`../NativeArchives/RESULTS.md`, "Step 6's timings"). `ParallelStreamSource.make`
+(BytesCompressionAsync) returns a parallel source when a stream has independent units, `StreamBlockSource` otherwise,
+with the same output contract (blocks in order, full but the last, carry region, `consumedInput`, failures as
+`.stream`): xz blocks located from the indexes read from the end (each block's header, padding, and CRC-32/CRC-64
+checked against its record); Zstandard frames by walking frame and block headers; bzip2 blocks by a vectorized scan
+for the 48-bit magic at every bit offset, a match accepted only where the previous block ended (false matches decoded
+and dropped, their waste budgeted to a quarter of the file), each block's CRC checked before any of it is handed out.
+Anything irregular decodes in order. NativeAEA's `CompressedFile` and `StreamArchive` use it.
 
 | Benchmark (p50) | Instructions in order → parallel | Wall in order → parallel |
 |---|---|---|
@@ -741,8 +1346,6 @@ Idle, through `nunarchive -d` (the plan's step-6 table): `big.bin.xz` 277 ms aga
 242 (it tied before Disk wrote one file's pieces in order: Disk/RESULTS.md).
 
 ## 2026-11-25, latest: Errors, `Compressor`, detection, and limits that aren't reservations (open items 27, 25, 24, 15; baselines `api-before` → `api-after`)
-
-Plan, its two adversarial reviews, and what changed: `../Writeups/API-Items-Plan-2026-11-25.md`.
 
 - **Errors (27).** `BytesError` gains `checksumMismatch` (a stored check value fails: gzip/zlib/bzip2/xz/Zstandard
   checksums and CRCs) and `unsupported` (valid data using what no decoder here does: Zstandard dictionaries, zlib's
@@ -1085,8 +1688,8 @@ XXH64's, and CRC-64's are within ±0.3%. HTTPBytes' HPACK and QPACK rows: 27 of 
 ## 2026-11-24, E1: making decoders, one spelling for whole buffers, LZMA's exact limit, `limitExceeded` (fix plan C4's decoders, D2, D4, D3; baselines `fix-E1-before` → `fix-E1-after`)
 
 M1 Max; the machine also ran test suites during some runs: instruction counts judge the rows.
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` C4 (the decoders Phase C left, and the LZFSE and Zstandard encoders),
-D2, D4, and D3 (review §2.4, §3.6, §3.8, §3.7).
+`Writeups/BytesCompression-Review-2026-11-23.md` §2.4 (the decoders, and the LZFSE and Zstandard encoders), §3.6, §3.8,
+and §3.7.
 
 ### Making decoders (C4)
 
@@ -1226,8 +1829,7 @@ HTTPBytes' decoders made per body: gzip −0.8 to −0.9%, `br` −4.3%.
 ## 2026-11-24, later: `PBZ.header`, HTTP's decoding knowledge, one DEFLATE decoder, shared in-order delivery, the carry region (fix plan D1, D5, D6, D8, D10's parts; baselines `fix-D-before` → `fix-D1-after`, and `fix-D6-old-N`/`fix-D6-new-N`)
 
 M1 Max, shared with another agent's builds: instruction counts judge the rows.
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` Phase D items D1, D5, D6, D8, and D10's parts in these files (review
-§3.3, §3.9, §3.10, §3.12, §4).
+`Writeups/BytesCompression-Review-2026-11-23.md` §3.3, §3.9, §3.10, §3.12, and §4's parts in these files.
 
 **D1: `PBZ.header(_:)`.** A stream's compression and block size from its first bytes, `nil` when they don't start a
 `pbz` stream (no magic, fewer than 4 bytes, an unknown letter), `PBZError.headerCutShort` when they start one but end
@@ -1308,7 +1910,7 @@ engine. The stage-2 note below that HTTPBytes keeps its Zstandard decoder now sa
 
 M1 Max, shared with another agent's builds: instruction counts judge the rows, and cycles come from a driver reading
 `proc_pid_rusage` around each case (the minimum of 12 runs, old and new builds alternated).
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` Phase C, the review's §2.1–2.5.
+`Writeups/BytesCompression-Review-2026-11-23.md` §2.1–2.5.
 
 ### New rows (C0)
 
@@ -1473,7 +2075,7 @@ this one; nothing was changed without a measured gain to show.
 ## 2026-11-24: Honest units, and headers read a part at a time (fix plan A3 and B9; baselines `a3-before` → `a3-after`)
 
 M1 Max, shared with another agent's builds: instruction counts, not times, judge the rows.
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` items A3 and B9, the review's §1.3 and §3.1.
+`Writeups/BytesCompression-Review-2026-11-23.md` §1.3 and §3.1.
 
 ### What was wrong
 
@@ -1585,8 +2187,7 @@ tables restarted the same way failed `largestBZip2TablesInSteps`; the step bound
 
 ## 2026-11-24 (fix plan, phases A and B): where a stream ends, parallel inflate's budget, Zstandard's window and one-shot, Compressor's parameters
 
-The fixes for `Writeups/BytesCompression-Review-2026-11-23.md`, in the order of
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` (reproducers in `~/Scratch/compression-review-2026-11-23/`). Each
+The fixes for `Writeups/BytesCompression-Review-2026-11-23.md` (reproducers in `~/Scratch/compression-review-2026-11-23/`). Each
 fix's test was run against the code with the fix disabled and failed, as noted.
 
 **A stream's end with input still to come (plan A2, review §1.1).** For the formats that concatenate (gzip members,

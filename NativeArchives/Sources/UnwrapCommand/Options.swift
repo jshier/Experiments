@@ -1,10 +1,11 @@
+import ArchiveCommandLine
 import ArgumentParser
 import Disk
 import NativeAEA
 import NativeArchives
 
 // The option groups the subcommands share. Each subcommand takes only the groups it uses; one letter has one meaning
-// everywhere (-d directory, -o output file, -v verbose, -q quiet, -l long listing, -r range, -a all, -j JSON), and
+// everywhere (-d directory, -o output file, -v verbose, -q quiet, -l long listing, -r range, -a all, -j JSON, -i ignore case), and
 // secrets and tuning have no short names.
 
 /// `-v` and `-q`.
@@ -41,7 +42,7 @@ struct Credentials: ParsableArguments, Sendable {
     @Option(help: ".aea profiles 1, 2: a file holding the symmetric key's bytes (- for standard input).")
     var keyFile: String?
 
-    @Option(help: ".aea profiles 3, 4: a file holding the recipient's P-256 private key, PEM (- for standard input).")
+    @Option(help: ".aea profiles 3, 4 (aea's -recipient-priv): a file holding the recipient's P-256 private key: PEM (SEC1 or PKCS #8), the 32-byte scalar, or it in hex or `base64:…` (- for standard input).")
     var recipientKeyFile: String?
 
     @Option(help: ".aea: a file holding the signer's P-256 public key (PEM or X9.63; - for standard input), to verify the signature with instead of the archive's certificate chain.")
@@ -66,7 +67,7 @@ struct Credentials: ParsableArguments, Sendable {
 
     /// Whether the options ask for what only NativeAEA's reader takes directly.
     var needsDirectAEA: Bool {
-        recipientKeyFile != nil || wkmsKeyFile != nil || fetchWkmsKey || signerKeyFile != nil || noTrustEvaluation
+        wkmsKeyFile != nil || fetchWkmsKey || signerKeyFile != nil || noTrustEvaluation
     }
 }
 
@@ -92,11 +93,11 @@ struct ReadTuning: ParsableArguments, Sendable {
     @Option(help: "Streams decoded at once, a task each: the Apple formats' segments (default: one per active core), RAR's streams and 7z's folders (default: one per writer), ZIP's entries when verifying (default: one per active core).")
     var decoders: Int?
 
-    @Option(help: "Decoded segments held beyond one per decoder and writer: 8 extracting, twice the decoders verifying, listing, or decrypting.")
+    @Option(help: "Decoded segments held beyond one per decoder and writer: 8 extracting, twice the decoders printing (cat), three times verifying, listing, or decrypting.")
     var extraBuffers: Int?
 
-    @Option(help: "How segments are read: positioned reads (read) or a mapping (map).")
-    var readMode = ReadMode.read
+    @Option(help: "How segments are read: positioned reads (read) or a mapping (map). Default: a mapping, positioned reads for an encrypted archive or one on a volume where a mapping can fault (FAT, exFAT, network).")
+    var readMode: ReadMode?
 
     func validate() throws {
         if let decoders, !(1...maximumWorkers).contains(decoders) {
@@ -111,7 +112,7 @@ struct ReadTuning: ParsableArguments, Sendable {
             options.read.decodeThreads = decoders
             options.decoders = decoders
         }
-        options.read.input = readMode.input
+        options.read.input = readMode?.input
         options.read.extraBuffers = extraBuffers
     }
 }
@@ -159,8 +160,13 @@ struct Storage: ParsableArguments, Sendable {
     )
     var diskCompression = DiskCompressionMode.archived
 
-    @Flag(help: "Show the progress on standard error.")
-    var progress = false
+    @Flag(inversion: .prefixedNo, help: "Show progress on standard error, a row per archive (default: when it's a terminal, unless -q).")
+    var progress: Bool?
+
+    /// Whether progress rows are drawn: as asked, else on a terminal that takes them, unless `-q`.
+    func showsProgress(quiet: Bool) -> Bool {
+        progress ?? (!quiet && ProgressBoard.isAvailable)
+    }
 }
 
 /// What to do with an item already where an entry goes.
@@ -253,4 +259,20 @@ package struct ByteRange: Sendable, Hashable, ExpressibleByArgument {
 
 extension DiskCompressionMode: @retroactive ExpressibleByArgument {
     public static var allValueStrings: [String] { allRawValues }
+}
+
+/// `-i`: how selectors match names.
+struct Matching: ParsableArguments, Sendable {
+    @Flag(
+        name: [.customShort("i"), .customLong("ignore-case")],
+        help: ArgumentHelp(
+            "Selectors match names regardless of case (Unicode case folding: ß is ss, Σ σ ς are one; no Turkish rules).",
+            discussion: """
+            Only matching folds case: links resolve case-exactly, and names differing only in case are separate \
+            entries (cat gives an exact selector's first unless -a). It isn't the volume's rule: extracting two such \
+            names onto a case-insensitive volume writes one path twice, which --duplicates decides.
+            """
+        )
+    )
+    var ignoreCase = false
 }

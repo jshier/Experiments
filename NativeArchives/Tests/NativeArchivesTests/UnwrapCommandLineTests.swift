@@ -4,7 +4,7 @@ import Foundation
 import Testing
 import UnwrapCommand
 
-/// `unwrap`'s command line: the split at `--` and its rules (`Writeups/Unwrap-Inspect-Plan-2026-12-18.md`, part 1),
+/// `unwrap`'s command line: the split at `--` and its rules (`NativeArchives/ARCHITECTURE.md`, section 3),
 /// the default subcommand's trap, the renames, `-r`'s ranges, and standard output's writes.
 struct UnwrapCommandLineTests {
     // MARK: The split
@@ -475,54 +475,13 @@ enum UnwrapExecutable {
     static func manyEntryTar(count: Int) -> Data {
         ustar((0..<count).map { index in
             let digits = String(index)
-            return TarMember(name: Array("entries/file-\(String(repeating: "0", count: max(0, 5 - digits.count)) + digits).txt".utf8))
+            return .file("entries/file-\(String(repeating: "0", count: max(0, 5 - digits.count)) + digits).txt", "")
         })
     }
 
-    /// A ustar member: names are bytes (any but NUL, up to 100), its contents, its type (`0` a file, `5` a folder, `2` a
-    /// symbolic link to `link`).
-    struct TarMember {
-        var name: [UInt8]
-        var contents: [UInt8] = []
-        var type = UInt8(ascii: "0")
-        var link: [UInt8] = []
-    }
-
-    /// A ustar archive of `members`, in order.
-    static func ustar(_ members: [TarMember]) -> Data {
-        var bytes = [UInt8]()
-        bytes.reserveCapacity(members.reduce(2) { $0 + 1 + ($1.contents.count + 511) / 512 } * 512)
-        for member in members {
-            var header = [UInt8](repeating: 0, count: 512)
-            func put(_ field: some Sequence<UInt8>, at offset: Int) {
-                for (position, byte) in field.enumerated() {
-                    header[offset + position] = byte
-                }
-            }
-            func octal(_ value: Int, width: Int) -> [UInt8] {
-                let digits = String(value, radix: 8)
-                return Array((String(repeating: "0", count: max(0, width - digits.count)) + digits).utf8)
-            }
-            put(member.name, at: 0)
-            put(octal(member.type == UInt8(ascii: "5") ? 0o755 : 0o644, width: 7), at: 100)
-            put(octal(0, width: 7), at: 108)
-            put(octal(0, width: 7), at: 116)
-            put(octal(member.contents.count, width: 11), at: 124)
-            put("15000000000".utf8, at: 136)
-            put("        ".utf8, at: 148)
-            header[156] = member.type
-            put(member.link, at: 157)
-            put("ustar".utf8, at: 257)
-            put("00".utf8, at: 263)
-            put(octal(header.reduce(0) { $0 + Int($1) }, width: 6), at: 148)
-            header[154] = 0
-            header[155] = UInt8(ascii: " ")
-            bytes += header
-            bytes += member.contents
-            bytes += [UInt8](repeating: 0, count: (512 - member.contents.count % 512) % 512)
-        }
-        bytes += [UInt8](repeating: 0, count: 1_024)
-        return Data(bytes)
+    /// A ustar archive of `members`, in order (``TarBuilder``'s, at the command-line tests' time).
+    static func ustar(_ members: [ArchiveMember]) -> Data {
+        Data(TarBuilder.tar(members, modificationTime: TarBuilder.commandLineTime))
     }
 }
 

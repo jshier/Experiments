@@ -1572,14 +1572,14 @@ struct WideByte5: ByteGroup {
     }
 
     /// Distances 1–15 with room to overrun (`copyShortMatch`: one load before the cursor, two `tbl`s, stores at a
-    /// stride of `16 − 16 % d`), from prefixes of `d` to 17 bytes (under 16, the exact path), at every count 0–100
-    /// and 258, 300 (each stride boundary): the same bytes as a byte-at-a-time copy, nothing touched past
-    /// `copyOverrun`.
+    /// stride of `16 − 16 % d`), from prefixes of `d` to 17 bytes (under 16, the exact path), at every count 0–300
+    /// (each stride boundary, and the table's step and start per distance): the same bytes as a byte-at-a-time copy,
+    /// nothing touched past `copyOverrun`.
     @Test func shortDistanceOverrunCopiesEveryCount() throws {
         for distance in 1...15 {
             for prefixLength in distance...17 {
                 let prefix = (0..<prefixLength).map { UInt8(truncatingIfNeeded: $0 &* 53 &+ 7) }
-                for count in Array(0...100) + [258, 300] {
+                for count in 0...300 {
                     var expected = prefix
                     for _ in 0..<count {
                         expected.append(expected[expected.count - distance])

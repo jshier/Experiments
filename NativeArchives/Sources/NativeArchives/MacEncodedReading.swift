@@ -7,6 +7,7 @@ struct MacEncodedReading: ArchiveReading {
     let file: MacEncodedFile
 
     var format: ArchiveFormat { .macEncoded(file.format) }
+    var knownEntryCount: Int? { 1 }
 
     func close() {
         file.close()
@@ -50,7 +51,7 @@ extension MacEncodedReading {
     /// Each file's data fork, then its resource fork (where it has one) as `NAME/..namedfork/rsrc`, as macOS names it.
     @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
         var catalog = ArchiveCatalog(reservingCapacity: file.files.count * 2)
-        catalog.archiveID = options.archiveID
+        catalog.adopt(options)
         for (index, item) in file.files.enumerated() {
             catalog.append(
                 name: item.name.utf8, kind: .file, size: item.dataForkSize, storedSize: nil, modificationTime: item.modificationDate,

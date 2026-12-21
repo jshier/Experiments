@@ -24,5 +24,21 @@ public protocol EntryFilter: AnyObject, Sendable {
     /// the `ordinal`th entry (from 0) the walk gives: archive order, except that a cpio hard link's names that come
     /// before its data are given after the name carrying it, and `._NAME` AppleDouble entries merged into their entry
     /// aren't given (nor counted).
-    func selects(_ path: RawSpan, kind: FilteredEntryKind, ordinal: Int) -> Bool
+    ///
+    /// `linkTarget` is a symbolic link's target, its bytes as the archive stores them (valid for the call), and `nil`
+    /// for every other kind. A hard link's is `nil` too: it names another entry of the archive (a tar link's earlier
+    /// path, or nothing at all for a cpio or Apple Archive cluster's name), not a path a selector can be resolved
+    /// through, and the walk itself makes a selected link from its file.
+    func selects(_ path: RawSpan, kind: FilteredEntryKind, linkTarget: RawSpan?, ordinal: Int) -> Bool
+
+    /// Whether nothing later in the walk can be selected: once true, the walk may stop after the current entry ends.
+    ///
+    /// Read after ``selects(_:kind:linkTarget:ordinal:)`` returns. A hint: walks may ignore it and ask about every
+    /// entry, so a conformance still answers ``selects(_:kind:linkTarget:ordinal:)`` correctly after it's true.
+    /// `false` unless a conformance says otherwise.
+    var isComplete: Bool { get }
+}
+
+public extension EntryFilter {
+    var isComplete: Bool { false }
 }

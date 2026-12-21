@@ -39,6 +39,48 @@ import Testing
         }
     }
 
+    /// The backward scan against a byte-at-a-time answer: every range of spans up to 48 bytes, with the byte at no,
+    /// one, and two positions (one match before the range, one inside), in every lane.
+    @Test(arguments: lengths)
+    func lastByteOffsetFindsTheLastMatchInRange(count: Int) {
+        let plain = [UInt8](repeating: UInt8(ascii: "a"), count: count)
+        func reference(_ bytes: [UInt8], _ range: Range<Int>) -> Int? { range.last { bytes[$0] == 0x2F } }
+        func check(_ bytes: [UInt8], _ label: String) {
+            for lowest in 0...count {
+                for end in lowest...count {
+                    let found = bytes.span.bytes.lastByteOffset(of: 0x2F, in: lowest..<end)
+                    #expect(found == reference(bytes, lowest..<end), "\(label), \(lowest)..<\(end) of \(count)")
+                }
+            }
+        }
+        check(plain, "none")
+        for position in 0..<count {
+            var bytes = plain
+            bytes[position] = 0x2F
+            check(bytes, "at \(position)")
+            if position + 5 < count {
+                bytes[position + 5] = 0x2F
+                check(bytes, "at \(position) and \(position + 5)")
+            }
+        }
+    }
+
+    /// The lane fold against the per-byte rule (`A`–`Z` lowered, everything else kept), for every byte value in every
+    /// lane.
+    @Test func asciiLowercasedLanesMatchTheByteRule() {
+        for value in 0...255 {
+            for lane in 0..<16 {
+                var vector = SIMD16<UInt8>(repeating: 0x41 &+ UInt8(lane))
+                vector[lane] = UInt8(value)
+                let folded = ByteLanes(vector).asciiLowercased.vector
+                for index in 0..<16 {
+                    let byte = vector[index]
+                    #expect(folded[index] == (byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte), "\(value) in lane \(lane)")
+                }
+            }
+        }
+    }
+
     @Test(arguments: lengths)
     func bytesEqualFindsADifferenceAnywhere(count: Int) {
         let a = (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }

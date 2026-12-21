@@ -5,8 +5,8 @@ import Disk
 import Foundation
 import NativeArchives
 
-// `cat` and `list` over NativeArchives' contents API (Writeups/Unwrap-Inspect-Plan-2026-12-18.md, "Output" and
-// "Selection"): a catalog, a selection, and reads into a sink writing standard output.
+// `cat` and `list` over NativeArchives' contents API (NativeArchives/ARCHITECTURE.md, "`cat`'s output and integrity"
+// and "Selection"): a catalog, a selection, and reads into a sink writing standard output.
 
 extension Unwrap.Cat {
     func execute() async throws {
@@ -51,7 +51,7 @@ extension Unwrap.Cat {
             sink.abandon()
             // Stopped early (standard output's reader left), what wasn't reached is unknown, not missing.
             for selector in result.stoppedEarly ? [] : result.unmatched {
-                Console.error("unwrap: \(name): no entry “\(selector)”")
+                Console.error("unwrap: \(name): \(selector)")
             }
             return !sink.failed && (result.stoppedEarly || result.unmatched.isEmpty)
         }
@@ -62,7 +62,7 @@ extension Unwrap.Cat {
         let paths = selectors.map { ArchivePath($0) }
         let named = try pathsFrom.map { try Self.names(from: $0, separator: null ? 0 : 0x0A) } ?? []
         guard !paths.isEmpty || !named.isEmpty else { return nil }
-        return EntrySelection(paths: paths, literalPaths: named, scope: .entries)
+        return EntrySelection(paths: paths, literalPaths: named, scope: .entries, caseInsensitive: matching.ignoreCase)
     }
 
     /// The names in `file` (`-`: standard input), one per `separator`-ended line: as given, or a line `base64:…` a
@@ -268,7 +268,7 @@ extension Unwrap.List {
         var options = ArchiveOptions()
         readTuning.apply(to: &options)
         let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options)
-        let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees)
+        let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees, caseInsensitive: matching.ignoreCase)
         let command = self
         try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
             if command.verbosity.verbose { ArchiveRun.printInfo(archive, onStandardError: command.json) }
@@ -385,7 +385,7 @@ extension Unwrap.Test {
         // A link's data is checked where it is (a hard link's data entry, a symbolic link's target), each entry once.
         let result = try await archive.read(ContentRequest(.selection(selection), followsLinks: true), options: options, into: &sink)
         for selector in result.unmatched {
-            Console.error("unwrap: \(name): no entry “\(selector)”")
+            Console.error("unwrap: \(name): \(selector)")
         }
         if verbosity.verbose { Console.error("unwrap: \(name): \(sink.checked) checked, \(sink.unchecked) without a check") }
         return sink.failures == 0 && result.unmatched.isEmpty

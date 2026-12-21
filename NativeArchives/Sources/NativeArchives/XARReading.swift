@@ -62,7 +62,7 @@ extension XARReading {
     /// The TOC's members, as items: each member's place in the TOC its location.
     @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
         var catalog = ArchiveCatalog()
-        catalog.archiveID = options.archiveID
+        catalog.adopt(options)
         archive.forEachEntry { entry in
             let kind: ArchiveItem.Kind = switch entry.kind {
             case .file: .file

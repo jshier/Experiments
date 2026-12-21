@@ -43,7 +43,7 @@ faster for the instructions (the scan is a small part of a head's time, and bran
 
 ## 2026-11-24, E2: the dynamic table's ring on `MaskedTable`; docs (fix plan D9, D10; baselines `fix-E2-before` → `fix-E2-d9-http` → `fix-E2-after`)
 
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` D9: Bytes' `MaskedTable` (Bytes/Benchmarks/RESULTS.md, "E2"), tried on
+Bytes' `MaskedTable` (Bytes/Benchmarks/RESULTS.md, "E2"), tried on
 HPACK's and QPACK's tables, kept where the rows stayed flat.
 
 - **Kept: the dynamic table's ring of entries** (`DynamicFieldTable.entries`, a `MaskedTable<DynamicFieldTableEntry>`;
@@ -66,7 +66,7 @@ coding's highest run as it); `reset()`'s doc and the carry buffer's comment were
 
 ## 2026-11-24, E1: a decoder's limit is its own error (fix plan D3; baselines `fix-E1-before` → `fix-E1-after`)
 
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` D3 (review §3.7). `ContentDecodingStage` told zstd's window limit
+`Writeups/BytesCompression-Review-2026-11-23.md` §3.7. `ContentDecodingStage` told zstd's window limit
 (RFC 9659's 8 MB) from a full output by looking at the output after the decoder threw `insufficientCapacity`: room
 left meant the limit (`tooLarge`), none meant `outOfRoom`. BytesCompression's decoders now throw
 `BytesError.limitExceeded` for the limits a caller sets (a window, a dictionary, a maximum size), and the stage maps the
@@ -81,7 +81,7 @@ was dropped).
 
 ## 2026-11-24, later: the content codings' decoding knowledge in BytesCompression (fix plan D5; baselines `fix-D-before` → `fix-D-after`)
 
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` D5 (review §3.9). What `ContentDecodingStage` knew about the codecs
+`Writeups/BytesCompression-Review-2026-11-23.md` §3.9. What `ContentDecodingStage` knew about the codecs
 moved to BytesCompression, where the other containers' mappings are:
 
 - **`deflate`'s container**, zlib or raw DEFLATE (which some servers send under the name), is decided by
@@ -120,7 +120,7 @@ sources didn't change.
 
 ## 2026-11-24: `:status` below 100, HPACK's skipped literals in a loop, ranges read once (baselines `fix-B-http-before` → `fix-B-http-after`)
 
-Items of `Writeups/BytesCompression-Fix-Plan-2026-11-23.md` (B8), from the review of the unified compression package:
+From the review of the unified compression package (`Writeups/BytesCompression-Review-2026-11-23.md`):
 
 - **`:status` 000–099 refused.** HTTP/2 and HTTP/3 field validation accepted any three digits, while `HTTPStatus(code:)`
   reads 100–999: a client could take `000` for an interim response, and a proxy could forward `HTTP/1.1 000`. The first
@@ -230,7 +230,7 @@ the second member) failed against the old stage and passes now.
 
 ## 2026-11-23: HTTP/1 head parsing (baselines `http1-1`, `http1-2`)
 
-### The design, from three prototypes (PLAN.md, phase 0.5)
+### The design, from three prototypes (phase 0.5)
 
 On the request corpus, per head and per byte (`proc_pid_rusage` instructions and cycles, a throwaway harness):
 
@@ -892,7 +892,7 @@ coding-then-chunking pipeline and `HTTPBodyDecoder`.
 
 ## 2026-12-06: the parsing plan (baselines `pr-1206-before` → `parsing-1206-after`, M3 Ultra, Swift 6.4.4)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B4: QUIC varints from Bytes (`QUICVariableLengthInteger` deleted),
+The 2026-12-06 parsing work, item B4: QUIC varints from Bytes (`QUICVariableLengthInteger` deleted),
 HTTP/2 and HTTP/3 framing through `ifComplete` then `readSectionIfComplete(byteCount:)` (240,000 differential cases
 against the old parsers, no mismatch), `firstByteOffset(where:from:)` at 14 scan sites, the token and URI classes as
 `ASCIISet`s (the six-way `matching` chains: `authorityForm`'s loops 17 → 11 instructions, `isRegisteredName` 25 →

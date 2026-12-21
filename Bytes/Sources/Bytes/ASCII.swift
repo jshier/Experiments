@@ -256,6 +256,18 @@ public extension GenericBytesReader {
 // MARK: - Lanes
 
 public extension ByteLanes {
+    /// The lanes with each ASCII uppercase letter made lowercase, every other byte unchanged (bytes past ASCII
+    /// included): the per-byte rule of folding ASCII names for a case-insensitive match, sixteen at a time, in three
+    /// vector instructions (a subtraction, a comparison, an `orr` of the masked bit).
+    ///
+    /// ```swift
+    /// let folded = ByteLanes(block).asciiLowercased.vector
+    /// ```
+    @inlinable @inline(__always)
+    var asciiLowercased: ByteLanes {
+        ByteLanes(vector | matching(in: 0x41...0x5A)._fullLanes & SIMD16(repeating: 0x20))
+    }
+
     /// Tests which lanes fall in `range`, as unsigned bytes: one subtraction and one vector comparison, with no
     /// per-lane work.
     ///

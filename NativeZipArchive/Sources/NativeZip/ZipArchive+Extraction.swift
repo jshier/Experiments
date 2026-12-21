@@ -643,7 +643,9 @@ public struct ZipExtractor: ~Copyable {
                 guard duplicates == .keepLast else { break policies }
                 exists = true
                 modification = earlier.modification
-            } else if let item = try? destination.existingItem(at: entryPath) {
+            } else if let start = EntryPath.strippedStart(of: entryPath.bytes, components: options.disk.strippedComponents),
+                      let item = try? destination.existingItem(at: EntryPath(validating: entryPath.bytes.extracting(droppingFirst: start))) {
+                // The item at the entry's path less the components Disk strips (none left: the entry isn't made).
                 exists = true
                 modification = item.modification
             }

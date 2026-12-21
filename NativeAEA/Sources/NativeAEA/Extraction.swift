@@ -144,6 +144,12 @@ public struct AEAExtractionOptions: Sendable {
     /// entry ends, so an entry declaring more is refused at its header (``AEAError/invalidArchive(_:)``), before any of
     /// it is read. The default, 256 MiB, is over what Apple's tools carry (`aa archive` and `aa extract` round-trip an
     /// 80,000,000-byte attribute). Listing and verifying hold none: they take any size.
+    ///
+    /// A filtered tar extraction (``filter``) also holds no more than this of the `._NAME` attachments given by path to
+    /// entries not selected (yet), for the entries selected later and the files made for selected hard links to refused
+    /// files: past it, an entry extracted without its attachments is a failure (Disk's `DiskError.refused`, among
+    /// ``AEAStatistics/failures``, or thrown once everything else is extracted when the first failure stops the
+    /// extraction), and the walk fails (``AEAError/invalidArchive(_:)``) once the paths of those not held take as much.
     public var maximumMetadataByteCount = 256 << 20
     /// Which entries to extract (`nil`: every entry), asked once per entry, in the walk's order, on the walking task
     /// (Disk's `EntryFilter`). An entry it refuses isn't planned or counted: its data is decoded (the stream has no
@@ -154,7 +160,19 @@ public struct AEAExtractionOptions: Sendable {
     /// selected names linked to it. A selected tar link to a refused link is linked to the path that one names.
     /// Folders above a selected entry are made as the planner makes any missing folder; statistics count only what's
     /// extracted.
+    ///
+    /// Once the filter is complete (``EntryFilter/isComplete``), an Apple Archive (`.aar`, `.aea`) or `.xip` walk stops
+    /// after the current entry, as if the stream had ended there (decoding stops; nothing is reported cancelled or
+    /// failed), and a second walk stops after its last file; tar and cpio walks read to the end, since a `._NAME` can
+    /// come anywhere. So a stopped extraction succeeds on an archive damaged past what it selected, where a whole walk
+    /// fails (every byte it gave was checked, as a contents read's), and ``AEAStatistics/duplicatesDropped`` counts only
+    /// the duplicates walked. A filtered `.xip` extraction checks the content's SHA-1 only with
+    /// ``authenticatesContent``.
     public var filter: any EntryFilter?
+    /// With a ``filter``: whether a `.xip`'s content SHA-1 (from its TOC) is still checked, beside the walk (reading the
+    /// whole stored content, wherever the walk stops). Off by default: a selection's bytes are vouched for by each pbzx
+    /// block's own check, as a contents read's are. Without a filter, ``AEAReadOptions/verifyChecksums`` alone decides.
+    public var authenticatesContent = false
 
     /// ``disk`` scheduled as Disk schedules it (`ExtractionSettings.scheduled(for:maximumWriters:)`: at least one writer,
     /// no more than `pool` has room for (one buffer each, held through a job: with large blocks the buffer budget cuts
@@ -341,10 +359,11 @@ public enum Extractor {
     /// - Throws: What the walk throws; ``AEAError/invalidArchive(_:)`` if a file's entry isn't found again.
     private nonisolated(nonsending) static func walkAgain(
         _ archive: any RewalkableArchive, format: StreamFormat, files: [FilterState.LateFile], late: LatePool, options: AEAExtractionOptions,
-        compression: inout DiskCompressionCounts, planner: inout Planner<SegmentContents>
+        compression: inout DiskCompressionCounts, planner: inout Planner<SegmentContents>, walkedEntries: inout Int
     ) async throws(AEAError) {
         let source = try archive.extractionSource(options)
-        var sink = LateFileSink(planner, files: files, late: late, options: options, diskCompression: compression)
+        // tar's attachments by path came to the late files from the first walk (``ExtractionSink/applyHeldAttachments()``).
+        var sink = LateFileSink(planner, files: files, late: late, options: options, diskCompression: compression, attachesByPath: format != .tar)
         let failure: AEAError? = await source.withDecoding { _ in
             do throws(AEAError) {
                 try await source.prepare()
@@ -357,6 +376,7 @@ public enum Extractor {
         }
         source.stop(nil)
         compression = sink.diskCompression
+        walkedEntries += sink.walkedEntries
         let isDone = sink.isDone
         planner = sink.finish()
         if let failure { throw failure }
@@ -376,6 +396,8 @@ public enum Extractor {
         let report: ExtractionReport<Never>
         // With a filter: the pool of the second walk, which makes hard links whose file was refused.
         let late = options.filter != nil ? LatePool() : nil
+        // With a filter: entries made without attachments the walk couldn't hold (``FilterState/heldAttachmentLimit``).
+        var attachmentFailures: [EntryFailure<Never>] = []
         do throws(ExtractionError<AEAError, Never>) {
             report = try await Extraction.run(into: destination, source: SegmentContents(pool: pool, late: late), settings: settings) {
                 (planner: inout Planner<SegmentContents>) async throws(AEAError) in
@@ -399,6 +421,7 @@ public enum Extractor {
                     } catch {
                         if failure == nil { failure = error }
                     }
+                    attachmentFailures = sink.attachmentFailures()
                     if failure == nil { lateFiles = sink.takeLateFiles() }
                 }
                 walked = sink.statistics
@@ -408,7 +431,8 @@ public enum Extractor {
                 if let late, !lateFiles.isEmpty {
                     guard let reader else { throw .invalidArchive("hard links whose file was refused, with no archive to walk again") }
                     try await walkAgain(
-                        reader, format: format, files: lateFiles, late: late, options: options, compression: &compression, planner: &planner
+                        reader, format: format, files: lateFiles, late: late, options: options, compression: &compression, planner: &planner,
+                        walkedEntries: &walked.walkedEntries
                     )
                 }
             }
@@ -426,7 +450,10 @@ public enum Extractor {
         statistics.skippedEntries += report.skipped
         statistics.duplicatesDropped = report.duplicatesDropped
         statistics.topLevelNames = report.topLevelNames
-        statistics.failures = report.failures
+        // Recorded as Disk records an entry's failure: thrown once everything else is extracted when the first failure
+        // stops the extraction, else listed.
+        if options.disk.stopsOnFirstFailure, let first = attachmentFailures.first, case let .disk(error) = first.error { throw AEAError(error) }
+        statistics.failures = report.failures + attachmentFailures
         statistics.shortfalls = report.shortfalls
         statistics.phaseSeconds = report.phaseSeconds
         statistics.writerWork = report.writerSeconds
@@ -555,10 +582,29 @@ struct FilterState {
     var nextHeaderOffset = -1
     /// The current entry is a selected hard link made after the walk: its late file, for its blobs.
     var currentLate = -1
-    /// The selected entries' paths (normalized), which `._NAME` attachments given by path may reach.
-    var selectedPaths: Set<[UInt8]> = []
-    /// tar's attachments given by path to an entry not seen yet: added after the walk if it was selected.
+    /// The current entry's name was selected before (a duplicate): as a late file's link, its blobs aren't added to the
+    /// file, since Disk may drop the name (keeping the first) after the file has taken them.
+    var currentIsDuplicate = false
+    /// The selected entries' paths (normalized), which `._NAME` attachments given by path may reach, and the first
+    /// entry's tag at each (for its failure when one was lost).
+    var selectedPaths: [[UInt8]: Int] = [:]
+    /// tar's attachments given by path to an entry that isn't selected (yet): added after the walk to it if it was
+    /// selected, to its late file if it was a refused file that a selected hard link names, or to the selected file a
+    /// refused hard link at it names (the inode they'd share) (``applyHeldAttachments()``).
     var heldAttachments: [(path: [UInt8], attributes: [UInt8], accessControlList: [UInt8])] = []
+    /// What ``heldAttachments`` take (paths, attributes, ACLs), within ``heldAttachmentLimit``.
+    var heldAttachmentBytes = 0
+    /// The most held attachments may take together, and then the most the paths of those not held may take
+    /// (``AEAExtractionOptions/maximumMetadataByteCount``): a tar of many `._NAME` entries for files it doesn't extract
+    /// holds no more.
+    let heldAttachmentLimit: Int
+    /// The paths of attachments not held (past ``heldAttachmentLimit``), and their bytes: an entry extracted there
+    /// lost them (``attachmentLosses``).
+    var lostAttachmentPaths: Set<[UInt8]> = []
+    var lostAttachmentPathBytes = 0
+    /// Entries extracted without attachments given by their path (or their refused file's), which weren't held: each
+    /// path (as planned) and tag, for a failure each.
+    var attachmentLosses: [(path: [UInt8], tag: Int)] = []
     /// Refused files by path (tar) and by hard-link cluster; refused tar links to anything but a refused file, by the
     /// path they name.
     var refusedFiles: [[UInt8]: Refused] = [:]
@@ -570,9 +616,31 @@ struct FilterState {
     /// tar: the late files by their first link's path (normalized), for links to that link.
     var latePaths: [[UInt8]: Int] = [:]
 
-    init(filter: any EntryFilter, linksByPath: Bool) {
+    init(filter: any EntryFilter, linksByPath: Bool, heldAttachmentLimit: Int) {
         self.filter = filter
         self.linksByPath = linksByPath
+        self.heldAttachmentLimit = heldAttachmentLimit
+    }
+
+    /// Holds an attachment given by path to an entry that isn't selected (yet), within ``heldAttachmentLimit``; past
+    /// it, keeps only the path (within the limit again), for the failure of an entry extracted there.
+    ///
+    /// - Throws: ``AEAError/invalidArchive(_:)`` past the limit for the paths too.
+    mutating func hold(_ path: [UInt8], attributes: RawSpan, accessControlList: RawSpan) throws(AEAError) {
+        let size = path.count &+ attributes.byteCount &+ accessControlList.byteCount
+        if size <= heldAttachmentLimit &- heldAttachmentBytes {
+            heldAttachmentBytes += size
+            heldAttachments.append((path, [UInt8](copying: attributes), [UInt8](copying: accessControlList)))
+            return
+        }
+        guard !lostAttachmentPaths.contains(path) else { return }
+        guard path.count <= heldAttachmentLimit &- lostAttachmentPathBytes else {
+            throw .invalidArchive(
+                "more AppleDouble (`._NAME`) entries for entries not extracted (yet) than a filtered extraction holds: \(heldAttachmentLimit) bytes, and as many of their paths"
+            )
+        }
+        lostAttachmentPathBytes += path.count
+        lostAttachmentPaths.insert(path)
     }
 
     /// A path as Disk names it, for comparing paths: no leading `./` or `/`, no trailing `/`.
@@ -661,7 +729,9 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         _ planner: consuming Planner<SegmentContents>, pool: BlockBufferPool, options: AEAExtractionOptions, keepsDirectoryTimes: Bool,
         linksByPath: Bool = false
     ) {
-        if let filter = options.filter { filtering = FilterState(filter: filter, linksByPath: linksByPath) }
+        if let filter = options.filter {
+            filtering = FilterState(filter: filter, linksByPath: linksByPath, heldAttachmentLimit: options.maximumMetadataByteCount)
+        }
         self.planner = planner
         self.pool = pool
         mode = options.diskCompression
@@ -730,6 +800,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         accessControlList = 0..<0
         var isLate = false
         if filtering != nil {
+            statistics.walkedEntries += 1
             switch try filtered(entry, type: type, name: name, header: header) {
             case .plan: break
             case .refused:
@@ -911,13 +982,11 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         guard path.byteCount > 0 else { return }
         if filtering != nil {
             // Only to a selected entry's path (a refused path may name an existing item): one already walked now, as
-            // without a filter; for tar, whose `._NAME` comes before its entry, one not walked yet is held until the
-            // walk ends (``applyHeldAttachments()``).
+            // without a filter; for tar, whose `._NAME` comes before its entry, one not walked yet, or a refused file a
+            // selected hard link walked later may name, is held until the walk ends (``applyHeldAttachments()``).
             let normalized = FilterState.normalized(path)
-            guard filtering!.selectedPaths.contains(normalized) else {
-                if filtering!.linksByPath {
-                    filtering!.heldAttachments.append((normalized, [UInt8](copying: attributes), [UInt8](copying: accessControlList)))
-                }
+            guard filtering!.selectedPaths[normalized] != nil else {
+                if filtering!.linksByPath { try filtering!.hold(normalized, attributes: attributes, accessControlList: accessControlList) }
                 return
             }
         }
@@ -928,6 +997,12 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
 
     mutating func entryStarts(at offset: Int) {
         if filtering != nil { filtering!.nextHeaderOffset = offset }
+    }
+
+    /// The filter's ``EntryFilter/isComplete``: nothing later can be selected (the Apple Archive and `.xip` walks then
+    /// stop; what was walked is planned, and ``finish(walked:)`` sets the progress's totals to it).
+    var isWalkComplete: Bool {
+        filtering?.filter.isComplete ?? false
     }
 
     /// With a filter: asks it about the entry (its path `name`), and takes what it refuses (its data passed over; a
@@ -948,7 +1023,13 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         let ordinal = filtering!.ordinal
         filtering!.ordinal += 1
         let linkTarget = entry.hardLinkTarget.map { FilterState.normalized(header.extracting($0.offset..<($0.offset + $0.count))) }
-        guard filtering!.filter.selects(name, kind: kind, ordinal: ordinal) else {
+        // A symbolic link's target as stored (tar, cpio, and Apple Archive walkers all set it in the header's bytes).
+        let symbolicLinkTarget: RawSpan? = if kind == .symbolicLink, let range = entry.linkTarget {
+            header.extracting(range.offset..<(range.offset + range.count))
+        } else {
+            nil
+        }
+        guard filtering!.filter.selects(name, kind: kind, linkTarget: symbolicLinkTarget, ordinal: ordinal) else {
             // Refused: nothing planned, its data and blobs passed over.
             skipContents = true
             guard type == .regularFile else { return .refused }
@@ -972,7 +1053,14 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             }
             return .refused
         }
-        filtering!.selectedPaths.insert(FilterState.normalized(name))
+        let selectedPath = FilterState.normalized(name)
+        if !filtering!.lostAttachmentPaths.isEmpty, filtering!.lostAttachmentPaths.contains(selectedPath) {
+            // An earlier `._NAME` for it that wasn't held.
+            filtering!.attachmentLosses.append((selectedPath, tag))
+        }
+        let isDuplicate = filtering!.selectedPaths[selectedPath] != nil
+        if !isDuplicate { filtering!.selectedPaths[selectedPath] = tag }
+        filtering!.currentIsDuplicate = isDuplicate
         guard type == .regularFile else { return .plan }
         // A selected hard link whose file was refused: made after the walk, from that file's entry.
         let refused: FilterState.Refused?
@@ -1038,19 +1126,71 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     }
 
     /// With a filter, once the walk ends (or fails, as attachments planned without a filter stay planned): tar's held
-    /// `._NAME` attachments, added to the paths that were selected.
+    /// `._NAME` attachments, added to the paths that were selected, and to the late files of refused files they name
+    /// (by the file's path or a refused link's to it: the inode the full extraction gives them), after the file's own
+    /// blobs and its links', as the full extraction adds attachments by path after the files. Attachments not held
+    /// whose refused file has a late file become that file's loss (``attachmentLosses``).
     ///
     /// - Throws: What planning throws.
     mutating func applyHeldAttachments() throws(AEAError) {
         guard filtering != nil else { return }
         let held = filtering!.heldAttachments
         filtering!.heldAttachments = []
-        for item in held where filtering!.selectedPaths.contains(item.path) {
-            try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
-                try planner.addAttachments(
-                    attributes: item.attributes.span.bytes, accessControlList: item.accessControlList.span.bytes, toPath: EntryPath(validating: item.path.span.bytes)
-                )
+        filtering!.heldAttachmentBytes = 0
+        for item in held {
+            // To the selected entry at its path, else (a refused tar link's path) to the selected entry the link
+            // shares an inode with, as the whole extraction's `._NAME` reaches the link's inode.
+            if let path = selectedPath(at: item.path) {
+                try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
+                    try planner.addAttachments(
+                        attributes: item.attributes.span.bytes, accessControlList: item.accessControlList.span.bytes, toPath: EntryPath(validating: path.span.bytes)
+                    )
+                }
+            } else if let late = lateFile(refusedAt: item.path) {
+                filtering!.lateFiles[late].extendedAttributes.append(contentsOf: item.attributes)
+                filtering!.lateFiles[late].accessControlList.append(contentsOf: item.accessControlList)
             }
+        }
+        var lost = Set<Int>()
+        for path in filtering!.lostAttachmentPaths {
+            if filtering!.selectedPaths[path] == nil, let target = selectedPath(at: path), let tag = filtering!.selectedPaths[target] {
+                // A refused link's, lost: the selected entry it shares an inode with went without it.
+                filtering!.attachmentLosses.append((target, tag))
+                continue
+            }
+            guard let late = lateFile(refusedAt: path), lost.insert(late).inserted else { continue }
+            filtering!.attachmentLosses.append((filtering!.lateFiles[late].path, filtering!.lateFiles[late].tag))
+        }
+        filtering!.lostAttachmentPaths = []
+    }
+
+    /// The selected entry's path an attachment given by `path` reaches: `path` itself if it's selected, or, for a
+    /// refused tar hard link, the selected path its links lead to (``FilterState/refusedLinks``); else `nil`.
+    private func selectedPath(at path: [UInt8]) -> [UInt8]? {
+        if filtering!.selectedPaths[path] != nil { return path }
+        guard let target = filtering!.refusedLinks[path], filtering!.selectedPaths[target] != nil else { return nil }
+        return target
+    }
+
+    /// The late file made of the refused file at `path` (its own, or a refused link's to it), if a selected link made one.
+    private func lateFile(refusedAt path: [UInt8]) -> Int? {
+        guard let refused = filtering!.refusedFiles[path] else { return nil }
+        return filtering!.lateByHeader[refused.headerOffset]
+    }
+
+    /// With a filter, after ``applyHeldAttachments()``: the entries extracted without the attachments their `._NAME`
+    /// gave them, which the walk didn't hold (past ``AEAExtractionOptions/maximumMetadataByteCount``), as failures.
+    func attachmentFailures() -> [EntryFailure<Never>] {
+        guard let filtering else { return [] }
+        let limit = filtering.heldAttachmentLimit
+        // One failure per entry (a late file can lose its file's `._NAME` and its link's).
+        var tags = Set<Int>()
+        return filtering.attachmentLosses.filter { tags.insert($0.tag).inserted }.sorted { $0.tag < $1.tag }.map { loss in
+            let path = String(decoding: loss.path, as: UTF8.self)
+            return EntryFailure(
+                path: path, tag: loss.tag,
+                error: .disk(.refused("the extended attributes and ACL of an AppleDouble (`._NAME`) entry held past \(limit) bytes, for \(path)"))
+            )
         }
     }
 
@@ -1073,7 +1213,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 // A selected hard link made after the walk: its own blobs go to its file.
                 let late = filtering!.currentLate
                 filtering!.currentLate = -1
-                if acceptsBlobs, !blobs.isEmpty {
+                if acceptsBlobs, !blobs.isEmpty, !filtering!.currentIsDuplicate {
                     filtering!.lateFiles[late].extendedAttributes.append(contentsOf: blobs[extendedAttributes])
                     filtering!.lateFiles[late].accessControlList.append(contentsOf: blobs[accessControlList])
                 }
@@ -1103,6 +1243,8 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     var diskCompression: DiskCompressionCounts
     /// Files made so far: the walk stops once it's all of them.
     private(set) var made = 0
+    /// Entries this walk read (``AEAStatistics/walkedEntries``).
+    private(set) var walkedEntries = 0
     private var nextHeaderOffset = -1
     // The current file (-1: an entry passed over):
     private var current = -1
@@ -1117,11 +1259,15 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     /// Each file's own (refused) path, normalized, and its index: for a `._NAME` given by path after it.
     private var byPath: [[UInt8]: Int] = [:]
     private var tokens: [EntryToken]
+    /// Whether a `._NAME` given by path after a file made here is added to it (cpio): tar's, before or after, came with
+    /// the late file from the first walk.
+    private let attachesByPath: Bool
 
     init(
         _ planner: consuming Planner<SegmentContents>, files: [FilterState.LateFile], late: LatePool, options: AEAExtractionOptions,
-        diskCompression: DiskCompressionCounts
+        diskCompression: DiskCompressionCounts, attachesByPath: Bool
     ) {
+        self.attachesByPath = attachesByPath
         self.planner = planner
         self.files = files
         var byHeader: [Int: Int] = [:]
@@ -1139,6 +1285,10 @@ struct LateFileSink: ArchiveSink, ~Copyable {
 
     /// Whether every file was found and planned.
     var isDone: Bool { made == files.count }
+
+    /// After the last file's entry ends: the Apple Archive and `.xip` walks stop there (tar and other cpio walks read on,
+    /// for a `._NAME` after it).
+    var isWalkComplete: Bool { isDone }
 
     /// The walk's pool, once its source is prepared: its buffers are named to the writers through ``LatePool``.
     mutating func attach(_ pool: BlockBufferPool) {
@@ -1163,6 +1313,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         let offset = nextHeaderOffset
         nextHeaderOffset = -1
         current = -1
+        walkedEntries += 1
         guard let index = byHeader[offset] else { return }
         let file = files[index]
         guard entry.type == .regularFile, (entry.data?.count ?? 0) == file.refused.size, let range = entry.path else {
@@ -1262,7 +1413,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
 
     mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError) {
         // A `._NAME` given by path after a file made here (ditto's cpio): to that file.
-        guard let index = byPath[FilterState.normalized(path)], tokens[index] != .none else { return }
+        guard attachesByPath, let index = byPath[FilterState.normalized(path)], tokens[index] != .none else { return }
         let token = tokens[index]
         try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
             if attributes.byteCount > 0 { try planner.addExtendedAttributes(attributes, to: token) }

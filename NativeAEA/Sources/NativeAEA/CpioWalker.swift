@@ -160,7 +160,8 @@ enum CpioPolicy {
 /// Each entry's header and name (and a link's target) are made contiguous, as ``ArchiveWalker`` makes Apple Archive
 /// headers, by copying a partial one into the next buffer's carry region; file contents are never copied. Names of a
 /// hard-linked file that come before its data (newc's) are held, copied, until the name with the data arrives, then
-/// given to the sink after it: so the file is written once and the others linked to it.
+/// given to the sink after it: so the file is written once and the others linked to it. A `.xip`'s walk returns at an
+/// entry's end once the sink wants nothing more (``ArchiveSink/isWalkComplete``), without the trailer.
 enum CpioWalker {
     /// The longest header, name, and link target handled (within the carry region, ``AppleArchive/headerCarryCapacity``).
     static let maximumHeaderAndName = 65_535
@@ -201,6 +202,10 @@ enum CpioWalker {
         var target: [UInt8] = []
         var appleDoubleBytes: [UInt8] = []
         let appleDoubleLimit = min(sink.maximumMetadataByteCount, sink.maximumAppleDoubleByteCount, TarWalker.maximumGathered)
+        // Only a `.xip`'s walk may stop once the sink wants nothing more (``ArchiveSink/isWalkComplete``): its policy
+        // never gathers a `._NAME`, so nothing later belongs to an entry already walked. Another cpio's `._NAME` can come
+        // anywhere after its file.
+        let stopsWhenComplete = policy == .xip
         while let chunk = try await source.nextBlock() {
             let buffer = chunk.buffer.index, segment = chunk.index
             let start = chunk.rawOffset
@@ -325,6 +330,7 @@ enum CpioWalker {
                         current = entry.hardLinkCluster
                     } else {
                         try await sink.endEntry()
+                        if stopsWhenComplete, sink.isWalkComplete { return }
                         continue
                     }
                 }
@@ -352,9 +358,12 @@ enum CpioWalker {
                     continue
                 }
                 try await sink.endEntry()
+                // Before the names held for it: once complete, none of them can be selected.
+                if stopsWhenComplete, sink.isWalkComplete { return }
                 // The names held for this file: linked to it now that it's planned.
                 if let cluster = current, let names = held.removeValue(forKey: cluster) {
                     try await giveHeld(names, into: &sink)
+                    if stopsWhenComplete, sink.isWalkComplete { return }
                 }
                 current = nil
             }

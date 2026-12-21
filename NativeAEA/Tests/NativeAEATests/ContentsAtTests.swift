@@ -274,6 +274,33 @@ enum LocatedArchive {
         #expect(probe.blocksTaken.load(ordering: .relaxed) <= 3)
     }
 
+    /// A walk stopped at its first entry decodes no segment past the window the decoding holds (decoders, extra buffers,
+    /// and the consumer's): no decode starts after the stop, whatever was in flight finishes, and nothing more.
+    @Test func stoppedWalksDecodeAtMostTheirWindow() async throws {
+        let directory = try TemporaryDirectory()
+        let keys = try SharedFixtures.keys.get()
+        let url = try makeAEA(Self.aar("raw", in: directory), keys: keys, in: directory, compression: "lzfse", blockSize: "16k")
+        let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
+        defer { opened.close() }
+        let decoders = 2, extra = 2
+        #expect(opened.segments.count > 30)
+        let counter = ContentReadCounter()
+        var options = AEAReadOptions()
+        options.decodeThreads = decoders
+        options.extraBuffers = extra
+        options.decodeCounter = counter
+        let stopped = try await opened.readContents(
+            options: options, counter: counter, selecting: { _, _ in .stopWalk }, range: nil, verifies: true,
+            begin: { _ in .continue }, piece: { _ in .continue }, end: { _, _ in .continue }
+        )
+        #expect(stopped)
+        let taken = counter.blocksTaken.load(ordering: .relaxed)
+        let decoded = counter.segmentsDecoded.load(ordering: .relaxed)
+        // The first header is in the first segment (or crosses into the second).
+        #expect(taken >= 1 && taken <= 2 && decoded >= taken)
+        #expect(decoded <= 2 + decoders + extra + 1, "\(decoded) segments decoded, \(taken) taken")
+    }
+
     @Test func pbzArchivesDecodeOnlyTheirBlocks() async throws {
         let directory = try TemporaryDirectory()
         let archive = try LocatedArchive.aar(AppleArchiveFile(path: FilePath(Self.aar("lzfse", block: "16k", in: directory).path)))

@@ -113,12 +113,17 @@ extension ArchiveCatalog {
     /// A catalog of `names`, every entry a file (as a walk records them).
     static func make(_ names: Names) -> ArchiveCatalog {
         var catalog = ArchiveCatalog()
+        catalog.append(names)
+        return catalog
+    }
+
+    /// Appends every one of `names`, each a file.
+    mutating func append(_ names: Names) {
         for index in 0..<names.count {
-            catalog.append(
+            append(
                 name: names.name(index), kind: .file, size: 0, storedSize: nil, modificationTime: nil, mode: nil,
                 linkTarget: [UInt8]?.none, isEncrypted: false, location: ArchiveItem.Location(primary: index)
             )
         }
-        return catalog
     }
 }

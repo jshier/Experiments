@@ -1,6 +1,6 @@
 // Each error a damaged AEA root header, AEA prologue, or XAR header produces, exactly, and which one wins when a header
-// has several faults: pinned before the records they come from changed (Writeups/Macros-Plan-2026-11-28.md, review
-// finding 8).
+// has several faults: pinned before the records they come from changed (LESSONS.md, "The record macros' expansions
+// (2026-11-28)").
 import Bytes
 import BytesTestSupport
 import Disk

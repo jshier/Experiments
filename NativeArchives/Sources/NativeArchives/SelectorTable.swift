@@ -107,18 +107,30 @@ final class SelectorTable: @unchecked Sendable {
         unsafe storage.bytes.deallocate()
     }
 
-    /// The hash names are found by: their CRC-32.
+    /// The hash names are found by: their CRC-32 (``CRC32``'s value).
     @inline(__always)
     static func hash(_ buffer: UnsafeRawBufferPointer) -> UInt32 {
         // Unsafe: the name's bytes, read within the call.
-        unsafe CRC32.checksum(RawSpan(_unsafeBytes: buffer))
+        unsafe ~register(~0, buffer.baseAddress, from: 0, to: buffer.count)
     }
 
     /// The hash of `buffer` following bytes whose hash is `hash`: a prefix's hash, continued.
     @inline(__always)
     static func hash(_ buffer: UnsafeRawBufferPointer, continuing hash: UInt32) -> UInt32 {
         // Unsafe: the bytes, read within the call.
-        unsafe CRC32.checksum(RawSpan(_unsafeBytes: buffer), continuing: hash)
+        unsafe ~register(~hash, buffer.baseAddress, from: 0, to: buffer.count)
+    }
+
+    /// The unconditioned CRC-32 register `state` (a hash's complement) continued over bytes `start..<end` of `base`,
+    /// inline (Bytes' `CRC32.updateRegister(_:bytes:)`: two `crc32x` per 16 bytes, then 8, 4, 2, 1). Names are short
+    /// (112 bytes on average), and the subtree walk continues a name's CRC at each held prefix length;
+    /// `CRC32.checksum` is a call each (its folding path chosen at Bytes' build time), about 25 instructions before its
+    /// first byte.
+    @inline(__always)
+    static func register(_ state: UInt32, _ base: UnsafeRawPointer?, from start: Int, to end: Int) -> UInt32 {
+        guard end > start, let base = unsafe base else { return state }
+        // Unsafe: the caller's bytes `start..<end`, read within the call.
+        return unsafe CRC32.updateRegister(state, bytes: RawSpan(_unsafeStart: base + start, byteCount: end &- start))
     }
 
     /// Whether some name is `count` bytes long.

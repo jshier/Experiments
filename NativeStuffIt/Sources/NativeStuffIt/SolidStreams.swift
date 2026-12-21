@@ -103,6 +103,19 @@ import Synchronization
         state.withLock { $0.peakHeld }
     }
 
+    /// The streams decoding or decoded and not yet released: 0 once every file using a shared stream is done (the tests'
+    /// check that a stream goes with its last file, not when the source does).
+    package var heldStreams: Int {
+        state.withLock { state in
+            state.statuses.count { status in
+                switch status {
+                case .decoding, .ready: true
+                case .unshared, .idle: false
+                }
+            }
+        }
+    }
+
     /// Whether `fork` is a slice of a shared stream: decided once, so other forks (every fork of other formats) go
     /// straight to their reader.
     package func isShared(_ fork: StuffItFork) -> Bool {

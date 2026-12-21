@@ -14,7 +14,7 @@ brew "shellcheck"  # linting the Tools
 brew "mise"        # Unwrap's tasks (Unwrap/mise.toml): build, test, archive, bench, icons
 brew "container"   # Apple's Linux containers: Tools/linux (Swift on Linux arm64, swift.org's images)
 
-# Unarchivers and decompressors the archive work compares against (Writeups/Archives-Plan-2026-11-27.md): output
+# Unarchivers and decompressors the archive work compares against (NativeArchives/RESULTS.md): output
 # item by item, then time.
 brew "sevenzip"    # 7zz: 7z, and every other format it reads
 brew "libarchive"  # a current bsdtar and bsdcpio (keg-only: /opt/homebrew/opt/libarchive/bin)

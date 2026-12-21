@@ -11,6 +11,10 @@ package protocol ArchiveReading: Sendable {
     /// The format, as detected (a tar or cpio inside a compressed file is that archive).
     var format: ArchiveFormat { get }
 
+    /// How many entries the archive holds, where opening it read them (a ZIP's central directory, a 7z or RAR header, a
+    /// single compressed or encoded file), else `nil` (the Apple formats and streams list theirs only as they're read).
+    var knownEntryCount: Int? { get }
+
     /// Closes what the reader keeps open (the Apple formats' descriptor). Safe to call more than once.
     func close()
 
@@ -30,6 +34,8 @@ package protocol ArchiveReading: Sendable {
 }
 
 extension ArchiveReading {
+    var knownEntryCount: Int? { nil }
+
     // The formats whose contents API isn't written yet (the plan's phases 1 and 2 replace each).
 
     @concurrent func catalog(options _: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {

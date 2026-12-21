@@ -1426,21 +1426,23 @@ public extension GenericBytesReader {
                     // Unpacked a chunk at a time into a stack buffer, then `body` over the chunk: a plain loop
                     // over contiguous values, which vectorizes together with `body` (taking each value from
                     // the vector instead kept `body` scalar: 2x slower summing). Shorter runs take the plain
-                    // loop below. Unsafe: the buffer is uninitialized stack memory. Safe: `body` only sees
-                    // values unpacked into it first.
+                    // loop below. The buffer is zeroed once, then rewritten per chunk through a span (checked).
                     let chunk = GroupShuffle.chunkVectors
                     let perVector = GroupShuffle.valuesPerVector(T.byteCount)
-                    try withUnsafeTemporaryAllocation(of: T.Integer.self, capacity: chunk &* perVector) { buffer throws(E) in
-                        let lanes = UnsafeMutableRawPointer(buffer.baseAddress!)
+                    try withTemporaryAllocation(of: T.Integer.self, capacity: chunk &* perVector) { storage throws(E) in
+                        storage.append(repeating: 0, count: chunk &* perVector)
+                        var buffer = storage.mutableSpan
                         var done = 0
                         while done < vectors {
                             let unpacked = Swift.min(chunk, vectors &- done)
+                            // Unsafe: raw bytes into typed values. Safe: every bit pattern is an integer.
+                            var lanes = unsafe buffer.mutableBytes
                             for vector in 0..<unpacked {
                                 let values = unsafe GroupShuffle.unpack(T.self, bigEndian: false, vector: done &+ vector, from: span, at: start)
-                                unsafe lanes.storeBytes(of: values, toByteOffset: vector &* 16, as: SIMD16<UInt8>.self)
+                                lanes.storeBytes(of: values, toByteOffset: vector &* 16, as: SIMD16<UInt8>.self)
                             }
                             for slot in 0..<(unpacked &* perVector) {
-                                try body(T(littleEndian: unsafe buffer[slot]))
+                                try body(T(littleEndian: buffer[slot]))
                                 index &+= 1
                             }
                             done &+= unpacked

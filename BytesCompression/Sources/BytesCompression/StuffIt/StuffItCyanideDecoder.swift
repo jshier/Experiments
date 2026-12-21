@@ -469,7 +469,7 @@ public struct StuffItCyanideDecoder: ~Copyable {
         var coder = coder
         coder.position = staging.position
         var state = indices
-        // The list's first 16 bytes after its head in a register (`BZip2Stream.moveToFront`'s layout).
+        // The list's first 16 bytes after its head in a register (`MoveToFront.move`'s layout).
         var front = unsafe tables.list.loadUnaligned(as: SIMD16<UInt8>.self)
         defer {
             self.coder = coder
@@ -593,7 +593,7 @@ public struct StuffItCyanideDecoder: ~Copyable {
                 state.head = byte
             }
         } else {
-            byte = unsafe BZip2Stream.moveToFront(&front, list, index: value &- 1)
+            byte = unsafe MoveToFront.move(&front, list, index: value &- 1)
         }
         state.sinceZero &+= 1
         // Unsafe: a block store. Safe: `count` is below the block's size.

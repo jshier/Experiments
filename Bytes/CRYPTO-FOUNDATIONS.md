@@ -43,8 +43,9 @@ table: their clocks and cores differ, so a ratio across them means nothing. Soft
 CryptoComparison and the listings use Xcode 27.3 with Swift 6.4.4, and the older M3 Ultra log names its own compiler
 (Swift 6.4.2).
 The M3 Ultra's instruction and memory measurements (§8) are the hardware probes of 2026-11-29 (macOS 27.2.1, Xcode 27.3,
-Swift 6.4.4; clock 4.05 GHz, median of three calibrations: 4.043–4.052 GHz).
-<!-- src: Bytes/FOUNDATIONS.md "The machines"; Bytes/Benchmarks/RESULTS.md lines 10–11 (M3 Ultra except the sections marked M1 Max); CryptoComparison/RESULTS.md header (M1 Max); Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (macos 27.2.1 (26B131), xcode 27.3, swift 6.4.4) and insn-clock.tsv (median 4.050 GHz) -->
+Swift 6.4.4; clock 4.05 GHz, median of three calibrations: 4.043–4.052 GHz). The probe set of 2026-12-16 (macOS 27.3,
+Xcode 27.3 (27C47), clock 4.055 GHz) repeats them within noise; where it differs, a figure below says so.
+<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/machine.tsv (macos 27.3 (26C62); xcode 27.3 (27C47); swift 6.4.4) and insn-clock.tsv (median 4.055 GHz); insn.tsv of that set against 2026-11-29 (every instruction row this document quotes within noise; the `aese`+`aesmc` pair reads 2.67 cycles, not 2.70); sysctl 2026-12-20: Apple M3 Ultra, 24 performance and 8 efficiency cores; Bytes/FOUNDATIONS.md "The machines"; Bytes/Benchmarks/RESULTS.md lines 10–11 (M3 Ultra except the sections marked M1 Max); CryptoComparison/RESULTS.md header (M1 Max); Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (macos 27.2.1 (26B131), xcode 27.3, swift 6.4.4) and insn-clock.tsv (median 4.050 GHz) -->
 
 **A note on the listings.** Assembly in this document comes from the release object of BytesCrypto (Xcode 27.3, Swift
 6.4.4, the default build), disassembled with `xcrun objdump -d --no-show-raw-insn --symbolize-operands`, or from small
@@ -294,7 +295,7 @@ public func constantTimeEquals(_ a: RawSpan, _ b: RawSpan) -> Bool {
     guard a.byteCount == b.byteCount else { return false }
     var difference: UInt8 = 0
     for offset in 0..<a.byteCount {
-        difference |= a.load(fromByteOffset: offset, as: UInt8.self) ^ b.load(fromByteOffset: offset, as: UInt8.self)
+        difference |= a.byte(at: offset) ^ b.byte(at: offset)
     }
     return difference == 0
 }
@@ -500,7 +501,7 @@ value's bits.
 Square-and-multiply is also how RSA verification raises a signature to the public exponent. The usual exponent e =
 65537 = 2¹⁶ + 1 is a 1 followed by fifteen 0s and a 1: sixteen squarings and one multiplication (`RSAModulus.power`, which
 may branch on e's bits because e is public).
-<!-- src: Bytes/Sources/BytesCrypto/RSA.swift RSAModulus.power (left to right from bit 62 − leadingZeroBitCount, a square per bit, a multiply where the bit is 1); probes/cf-a/check-model.mjs "65537: 16 squarings, 1 multiplication"; Writeups/Crypto-Performance-Plan-2026-11-28.md "Techniques to try, by gap", RSA bullet ("e = 65537 is 16 squarings and one multiplication") -->
+<!-- src: Bytes/Sources/BytesCrypto/RSA.swift RSAModulus.power (left to right from bit 62 − leadingZeroBitCount, a square per bit, a multiply where the bit is 1); probes/cf-a/check-model.mjs "65537: 16 squarings, 1 multiplication"; CryptoComparison/RESULTS.md "2026-11-28: phase 4, RSA" ("e = 65537 is 16 squarings and one multiplication") -->
 
 ### 2.2 Big integers as limbs
 
@@ -961,7 +962,10 @@ its documentation does not say, and a 128-bit counter would have carried. Near e
 | `bigEndian64` (first half `a0a1a2a3a4a5a6a7`) | `a0a1a2a3a4a5a6a7fffffffffffffffe` | `…a6a7ffffffffffffffff` | `…a6a70000000000000000` |
 | `littleEndian128` (value 2⁶⁴ − 2) | `feffffffffffffff0000000000000000` | `ffffffffffffffff0000000000000000` | `00000000000000000100000000000000` |
 
-Each block's keystream is AES of that block; the ciphertext is the data XORed with it.
+Each block's keystream is AES of that block; the ciphertext is the data XORed with it. The figure animates this as a
+data flow, one block a step: the counter block goes into AES under the key, the keystream block that comes out meets
+sixteen bytes of plaintext at an XOR, and the ciphertext block lands in the output; the counter then advances in the
+layout's way.
 <!-- /viz -->
 <!-- src: probes/cf-a/check-model.mjs "near the wrap" lines (node; the model's nextCounter mirrors AES.Counter.next() and its CTR matches SP 800-38A F.5.1's first two blocks); the nonce is GCM test case 3's -->
 
@@ -1209,7 +1213,10 @@ independent `pmull`s and two dependent ones where they saw a chain.
 | 4 | 4 products and 4 reductions in a chain | 4 independent products, 1 reduction |
 | 8 | 8 products and 8 reductions in a chain: 40 `pmull`s, three of them per step one after another | 8 independent products (24 `pmull`s), 1 reduction (2 more) |
 
-Both give the same Yₙ (the figure checks it on random blocks); aggregation needs the powers H¹ … Hⁿ.
+Both give the same Yₙ (the figure checks it on random blocks); aggregation needs the powers H¹ … Hⁿ. The figure animates
+both as a data flow. Serial: the blocks wait while one running Y passes through n multiply-and-reduce steps, one after
+another. Aggregated: all n blocks enter their own products at once (each against a different power of H), the 256-bit
+products are XORed unreduced, and one reduction gives Yₙ.
 <!-- /viz -->
 
 ### 4.3 AES-GCM assembled
@@ -1893,7 +1900,7 @@ computation different, so one precomputed table cannot attack many passwords. Wi
 iteration whose U fits one block costs two compressions (`PBKDF2.deriveKey` copies `keyed` for every U).
 
 WinZip AES uses PBKDF2-HMAC-SHA1 with 1,000 iterations and 66 bytes of output for AES-256 (an encryption key, a MAC key,
-and a 2-byte verifier), which is four SHA-1 output blocks. <!-- src: Writeups/Crypto-Performance-Plan-2026-11-28.md, review finding 10 ("WinZip AES-256's 66 bytes: 4 SHA-1 blocks"); KeyDerivation.swift, the `PBKDF2` doc comment (1,000 iterations) --> At two compressions an iteration that is
+and a 2-byte verifier), which is four SHA-1 output blocks. <!-- src: CryptoComparison/RESULTS.md "Left open after the 2026-11-28 and 2026-11-29 rounds", PBKDF2 ("WinZip AES-256's 66 bytes: 4 SHA-1 blocks"); KeyDerivation.swift, the `PBKDF2` doc comment (1,000 iterations) --> At two compressions an iteration that is
 8,000 SHA-1 compressions per password (arithmetic on those two numbers).
 
 PBKDF2's weakness is its size. Its state is two hash states and a digest, a few hundred bytes, so a GPU or an ASIC runs
@@ -2265,7 +2272,7 @@ average, from one nonzero digit in w + 2. Every row adds one field inversion at 
 products against the ladder's 3,056 are why deriving a public key and signing are several times cheaper than ECDH.
 `CryptoTiming`'s instruction counts on an idle M1 Max moved in the same direction when the comb and the other curve
 work of the plan's phase 3 went in: public key 817 K → 133 K instructions, signing 890 K → 206 K, ECDH 816 K → 513 K,
-verification 828 K → 572 K. <!-- src: Writeups/Crypto-Performance-Plan-2026-11-28.md, Progress, "Phase 3, done (curves)", the before/after table (CryptoTiming instructions per operation); M1 Max per the plan's "Decisions" item 3 ("one interleaved run, idle M1 Max") and review row 2 ("the machine named (M1 Max)") --> Those changes include the field's own speed-ups, so the ratio is not the
+verification 828 K → 572 K. <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 3, the curves", the CryptoTiming before/after table (instructions per operation); M1 Max per that file's header and "Method" ("one interleaved run, idle M1 Max") --> Those changes include the field's own speed-ups, so the ratio is not the
 comb's alone; [CO §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows) separates them.
 
 <!-- viz: cf-ec-scalar -->
@@ -2746,9 +2753,10 @@ that a lenient verifier accepts but the signer never produced is room for a forg
 more than four length bytes, or a length not in its shortest form; `insufficientData` for an element that runs past its
 parent; and the typed readers add `X509Layout.checkInteger` (at least one byte, no superfluous leading `00` or `FF`), a
 sign check where an unsigned value is expected (`readASN1UnsignedInteger`: RSA's n and e, ECDSA's r and s), whole-byte
-BIT STRINGs for keys (`readASN1BitString`), and `expectASN1End` for bytes left over. Elements are offsets into the input,
-so parsing allocates nothing (`ASN1DER.swift` header).
-<!-- src: Bytes/Sources/BytesCrypto/ASN1DER.swift (header; ASN1Element.parseHeader: identifier & 0x1F != 0x1F, lengthByteCount 1…4, "Shortest form: no leading zero byte, and the long form only from 128"; ASN1ObjectIdentifier.validate); Bytes/Sources/BytesCrypto/DER.swift (readASN1UnsignedInteger: checkInteger then first & 0x80 == 0; readASN1BitString allowingUnusedBits false; expectASN1End); Bytes/Sources/BytesCrypto/X509Certificate.swift X509Layout.checkInteger; X.690 §8.1.2, §8.1.3, §8.3.2, §10.1 -->
+BIT STRINGs for keys (`readASN1BitString`), and `readASN1(_:_:)`, which calls `expectEnd()` and throws `trailingData`
+for bytes left over in an element. Elements are offsets into the input, so parsing allocates nothing (`ASN1DER.swift`
+header).
+<!-- src: Bytes/Sources/BytesCrypto/ASN1DER.swift (header; ASN1Element.parseHeader: identifier & 0x1F != 0x1F, lengthByteCount 1…4, "Shortest form: no leading zero byte, and the long form only from 128"; ASN1ObjectIdentifier.validate); Bytes/Sources/BytesCrypto/DER.swift (readASN1UnsignedInteger: checkInteger then first & 0x80 == 0; readASN1BitString allowingUnusedBits false); Bytes/Sources/BytesCrypto/ASN1DER.swift readASN1(_:_:) (`try contents.expectEnd()`, "``BytesError/trailingData`` if `body` leaves contents unread"); Bytes/Sources/BytesCrypto/X509Certificate.swift X509Layout.checkInteger; X.690 §8.1.2, §8.1.3, §8.3.2, §10.1 -->
 
 **Worked: an ECDSA signature.** ECDSA's signature (section [6.7](#67-ecdsa-and-its-nonces)) is SEQUENCE { INTEGER r,
 INTEGER s }. Wycheproof's `ecdsa_secp256r1_sha256_test.json`, test 1, is:
@@ -3033,7 +3041,7 @@ rounds alone had predicted 1.5× from eight to twelve chains. Once the chains st
 ÷ 4 = 37.5 cycles of issue per 192 bytes, not the 30 the rounds alone would take (LESSONS.md **"Count every vector µop,
 not just the bound you're attacking"**; CRYPTO-OPTIMIZATION
 [§3.1](CRYPTO-OPTIMIZATION.md#31-aes-counter-mode-twelve-chains-in-flight)).
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" paragraph (eight blocks, about 32 cycles a 128-byte group, 4 bytes a cycle or 12.8 GB/s at 3.21 GHz, measured 12 GB/s at 1 MB; M1 Max) and "2026-11-27: AES-CTR with 12 blocks in flight" (BytesCompression baselines ctr12-old-{1,2} → ctr12-new-{1,2}, p25: AES-128-CTR 85 / 84 → 70 / 69 µs, −18%, 15.1 GB/s; AES-256-CTR 120 → 90 µs, −25%; M1 Max); CryptoComparison/RESULTS.md "2026-11-28: the final run" (baseline cmp-final-optimized, M1 Max, p50), Behind table row "AES-CTR 1 MB" (88 / 129 µs, CommonCrypto 78 / 107, 1.13 / 1.21), BoringSSL's 87 µs from the same baseline; 12.5 vector µops a block in all: Writeups/AES-Depth-and-Async-Append-Plan-2026-11-26.md, review finding 7 ("About 12.5 vector µops a block, not 14: … 37–38 cycles per 192 B"; 12 × 12.5 ÷ 4 = 37.5); 3 × 3.7 = 11.1, 3 × 3.95 = 11.85, 8 ÷ 3 = 2.67: probes/cf-c/vectors.mjs -->
+<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" paragraph (eight blocks, about 32 cycles a 128-byte group, 4 bytes a cycle or 12.8 GB/s at 3.21 GHz, measured 12 GB/s at 1 MB; M1 Max) and "2026-11-27: AES-CTR with 12 blocks in flight" (BytesCompression baselines ctr12-old-{1,2} → ctr12-new-{1,2}, p25: AES-128-CTR 85 / 84 → 70 / 69 µs, −18%, 15.1 GB/s; AES-256-CTR 120 → 90 µs, −25%; M1 Max); CryptoComparison/RESULTS.md "2026-11-28: the final run" (baseline cmp-final-optimized, M1 Max, p50), Behind table row "AES-CTR 1 MB" (88 / 129 µs, CommonCrypto 78 / 107, 1.13 / 1.21), BoringSSL's 87 µs from the same baseline; 12.5 vector µops a block in all: Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight" ("about 12.5 vector µops a block in all"; "37–38 cycles per 192 bytes at four vector µops a cycle"; 12 × 12.5 ÷ 4 = 37.5); 3 × 3.7 = 11.1, 3 × 3.95 = 11.85, 8 ÷ 3 = 2.67: probes/cf-c/vectors.mjs -->
 
 <!-- viz: cf-chains -->
 Blocks in flight against fused `aese`+`aesmc` pairs started a cycle (latency 3 cycles, at most 3.7–3.95 a cycle; M1
@@ -3183,7 +3191,7 @@ A C probe with BoringSSL's assignment pinned by
 inline assembly ran 85.1 cycles a block against 93.4 for the same C without it, and no Swift source order changed LLVM's
 choice (LESSONS.md **"A destructive instruction run on a just-copied register costs latency"**; CRYPTO-OPTIMIZATION
 [§3.5](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit)).
-<!-- src: Writeups/Crypto-Performance-Plan-2026-11-28.md, Progress, "Phase 5, measured, nothing to change without assembly (hashes)" (92.8 cycles a block, libraries ~82–83, 100 instructions a block; C probe 85.1 against 93.4; idle M1 Max per the plan's decision 3); listings/sha-instructions.txt (100 instructions); RESULTS.md "What the cores can do" (latencies, throughputs) -->
+<!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 5, the hashes" (92.8 cycles a block, libraries ~82–83, 100 instructions a block; C probe 85.1 against 93.4; idle M1 Max per that file's header); listings/sha-instructions.txt (100 instructions); RESULTS.md "What the cores can do" (latencies, throughputs) -->
 
 SHA-1 has `sha1c`, `sha1p`, and `sha1m` (four rounds each with the choose, parity, and majority functions), `sha1h` (a
 rotation left by 30: `SHA1.compressWithInstructions` applies it to A to get the next group's E), and `sha1su0`/`sha1su1`; its loop is 107 instructions a block. SHA-512 and SHA-384 use `sha512h` and
@@ -3349,7 +3357,11 @@ BytesCrypto has three builds (CRYPTO-OPTIMIZATION
 optimized build uses the instructions above. The two portable builds, the `Portable` trait and the build with default
 traits off, compile the same Swift without them: `CBytesCrypto.h` defines nothing when `BYTES_PORTABLE` is set, and
 with default traits off the C target is not linked at all (`Package.swift`). Each replacement had to be constant time
-too, which rules out the fast table-driven code most textbooks show (section 9).
+too, which rules out the fast table-driven code most textbooks show (section 9). The instructions are also a property of
+the target CPU the compiler is told to build for: Linux's arm64 baseline (`armv8-a`) has no AES, CRC, or dot-product
+instructions, which the Mac's `apple-m1` target has, so the header's feature guards left the wrappers out there until
+the build passed `-Xswiftc -target-cpu -Xswiftc apple-m1 -Xcc -mcpu=apple-m1`.
+<!-- src: LESSONS.md "Swift on Linux in Apple's `container` (2026-12-13)" ("Linux's arm64 baseline (armv8-a) lacks CRC, AES, and DotProd, which arm64 macOS's `apple-m1` has"; the flags quoted; the failure was in `CBytesCRC`'s header, whose `__ARM_FEATURE_CRC32` guard is the same kind as `CBytesCrypto.h`'s `__ARM_FEATURE_AES`) -->
 
 - **AES without `aese`: bitslicing.** A table S-box indexes memory by a secret byte (section [3.2](#32-gf2-another-field-behind-subbytes-and-mixcolumns)).
   **Bitslicing** instead stores bit i of every byte in one word: four blocks' 64 bytes become eight 64-bit "planes", plane
@@ -3514,8 +3526,12 @@ about to be freed or go out of scope is a **dead store**, which the optimizer ma
 own scratch buffer (a scratch buffer the caller passes is the caller's to clear), `SecretBytes`, `withRawRepresentation`'s stack buffer, and HMAC's padded key. Wiping one copy is only as good as
 the copies on the way: a key read from a file is also in the file's bytes and in PEM's decoded DER, and a `String` cannot
 be cleared at all (LESSONS.md **"Wiping one copy is only as good as the copies on the way"**; CRYPTO-OPTIMIZATION
-[§4.6](CRYPTO-OPTIMIZATION.md#46-wiping-secrets)).
-<!-- src: Bytes/Sources/BytesCrypto/Secrets.swift secureZero (memset_s on Darwin, explicit_bzero with glibc or musl); LESSONS.md "Clear with memset_s/explicit_bzero, not a store" (scrypt's scratch, SecretBytes, withRawRepresentation's stack buffer) and "Wiping one copy…"; Bytes/Benchmarks/RESULTS.md "2026-11-28, latest" ("HMAC clears its padded key") -->
+[§4.6](CRYPTO-OPTIMIZATION.md#46-wiping-secrets)). The same holds for a cache of derived keys: binding a cached array
+to a variable and clearing that shares the storage, so `secureZero` copies it, clears the copy, and the write-back frees
+the original uncleared; and removing an entry from an array leaves its bytes in the buffer's tail. BytesCrypto's
+`KeyDerivationCache` therefore wipes through the slot itself (an in-place access), reuses a dropped slot rather than
+shifting the others, and keeps no second copy for waiters.
+<!-- src: Bytes/Sources/BytesCrypto/KeyDerivationCache.swift (header: "wiped with the `wipe` given at `init`, in place"; slots "reused in place, never shifted"; waiters "look them up again"); LESSONS.md "Four small fixes, and the tests that had to fail first (2026-12-13)" (the bullet "Wiping a cached key in place takes care with copy-on-write and arrays"); Bytes/Sources/BytesCrypto/Secrets.swift secureZero (memset_s on Darwin, explicit_bzero with glibc or musl); LESSONS.md "Clear with memset_s/explicit_bzero, not a store" (scrypt's scratch, SecretBytes, withRawRepresentation's stack buffer) and "Wiping one copy…"; Bytes/Benchmarks/RESULTS.md "2026-11-28, latest" ("HMAC clears its padded key") -->
 
 <!-- viz: cf-ct -->
 Branch against mask: one four-limb subtraction with borrow, compiled by Swift 6.4.4 two ways (probe `borrow.swift`),
@@ -3573,7 +3589,7 @@ two runs each). DIT is per thread, so work that moves to other threads must set 
 register's generic name `S3_3_C4_C2_5` so it assembles for any ARM64 target, only for reading the state
 (`DataIndependentTiming.isSet`, used by the tests) and for `CryptoTiming`'s `--dit` flag. Writing it traps on a CPU without FEAT_DIT, which is why `DataIndependentTiming.isAvailable` checks
 `hw.optional.arm.FEAT_DIT` first.
-<!-- src: Bytes/Sources/BytesCrypto/DataIndependentTiming.swift (withDataIndependentTiming: bytes_timingsafe_enable / bytes_timingsafe_restore; "check the CPU, put a speculation barrier after the write, and nest"; "Not from async code"; statesInScopes); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h "MARK: Data-independent timing" (#include <timingsafe.h>, the wrappers; "Swift's Darwin module doesn't export them"; "about 38 ns on an M1 Max, against 20 for the bare msr pair"; the bare register access kept for reading the state and CryptoTiming's --dit); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift dataIndependentTimingIsSetAndNests; Writeups/Crypto-Performance-Round2-2026-11-29.md (review: "an enable/restore pair 37.7 ns, against 20.2 ns for today's inline msr … 30–37% of a 0-byte AEAD"; Progress table row "p256-sign (DIT by timingsafe, 5,000 iterations, two runs each)" 61,638–61,659 → 61,602–61,846 cycles; Step 4; M1 Max, idle); call sites: ECDSASigning.swift (three), ECKeys.swift (key derivation, ECDH); the deployment targets: the Round 2 plan ("Bytes targets macOS 27, iOS 27 (Package.swift)") -->
+<!-- src: Bytes/Sources/BytesCrypto/DataIndependentTiming.swift (withDataIndependentTiming: bytes_timingsafe_enable / bytes_timingsafe_restore; "check the CPU, put a speculation barrier after the write, and nest"; "Not from async code"; statesInScopes); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h "MARK: Data-independent timing" (#include <timingsafe.h>, the wrappers; "Swift's Darwin module doesn't export them"; "about 38 ns on an M1 Max, against 20 for the bare msr pair"; the bare register access kept for reading the state and CryptoTiming's --dit); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift dataIndependentTimingIsSetAndNests; CryptoComparison/RESULTS.md "Round 2 in detail" (step 4: "An enable/restore pair costs 37.7 ns, against 20.2 ns for the old inline `msr` pair … 30–37% of a 0-byte AEAD"; the CryptoTiming table's row "p256-sign (DIT by timingsafe, 5,000 iterations, two runs each)" 61,638–61,659 → 61,602–61,846 cycles; Step 4; M1 Max, idle); call sites: ECDSASigning.swift (three), ECKeys.swift (key derivation, ECDH); the deployment targets: Bytes/Package.swift (`platforms`: `.macOS(.v27)`, `.iOS(.v27)`, …) -->
 
 Two lessons from setting it up. Set DIT around the whole computation that touches secrets, nonce generation and
 conversions included, and check the compiled code for secret arithmetic scheduled after the restore: when DIT was set by

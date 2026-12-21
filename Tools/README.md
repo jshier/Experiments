@@ -226,6 +226,32 @@ Tools/profile --top 3 --top-functions --calltree 2 -- .build/release/driver ARGS
 Tools/profile --top 1 --source 'encodeBlocks' --source-mode disassembly --keep /abs/run.trace -- .build/release/driver ARGS
 ```
 
+**`Tools/frames [--seconds N] [--warmup S] [--source appkit|signpost [--subsystem S]] [--target-ms MS] [--max-hitches N] [--list] [--keep F.trace] -- PROGRAM ARGS`**
+(or `--trace F.trace --process NAME`) — an app's frame timing and hitches, from os_signposts recorded with xctrace's
+`os_signpost` instrument for `--seconds` (default 5; no kperf lock, so it runs beside other recordings; no symbols).
+Prints, one name and value per line: source, frames, seconds, target_ms, fps, p50_ms, p95_ms, p99_ms, max_ms,
+`over_1.5x` (hitches), `over_2x`; frames in the first `--warmup` seconds (default 1) are left out; `--list` adds `==
+hitches` (ms from the first frame, interval ms, target intervals spanned); `--max-hitches N` exits 1 when more than N
+frames are over 1.5× the target. Sources:
+
+- **`appkit`** (default): AppKit's own signpost per update cycle (`com.apple.AppKit`, category `UpdateCycle`, event
+  `UpdateTiming`, message `start=S, deadline=D`), in every AppKit or SwiftUI app with no code added. The target is the
+  median of `deadline − start`, the cycle's budget, about 3% under the refresh interval (16.2 ms at 60 Hz). It times
+  the app's update cycles (main thread and commit), not what the display showed: a frame the GPU or the window server
+  drops after the commit isn't seen.
+- **`signpost`**: the app's own events, name `Frame`, category `FrameTiming` (any subsystem, or `--subsystem`), one per
+  `CADisplayLink` callback, message containing `target_us=M` (`targetTimestamp − timestamp`; Instruments prints it as
+  `8,333`). A display link doesn't fire at all while the display sleeps or the screen is locked (0 callbacks in 2 s,
+  2026-12-19): no frames, exit 2. An event costs about 0.4 µs, recorded or not (200,000 in 78 ms, none dropped).
+
+Measure while the app animates continuously: an idle window draws nothing and its next frame's interval is the whole
+idle time. Example on a SwiftUI `TimelineView(.animation)` window, screen locked (so 60 Hz): 331 frames in 5.5 s, p50
+16.69 ms, max 18.20, no hitches; with a 50 ms main-thread stall each second, 6 hitches of 52–64 ms (3.2× the target).
+**Animation Hitches doesn't help here (2026-12-19, xctrace 27.3, screen locked and display asleep):** launched, its
+`hitches`, `hitches-frame-lifetimes`, `display-vsyncs-interval`, `display-surface-swap`, and
+`displayed-surfaces-interval` tables stay empty even with the stalls (Metal command buffers and run-loop events record);
+recheck with the display awake and unlocked before relying on them.
+
 **`Tools/sample-top [--seconds N] [--delay N] -- PROGRAM`** (or `--pid`, `--file`) — macOS `sample`, self
 samples per thread with kernel waits folded into "(waiting)". No Instruments; attaches to a running process. A
 launched PROGRAM is stopped once sampling ends; a `--pid` process is left running.
@@ -441,7 +467,8 @@ set failed); `fetch SET` also fetches the sets SET's generator reads. Tests that
   AES-CBC, HMAC, HKDF, ECDSA, and ECDH vectors, for BytesCrypto), `rfc8448` (TLS 1.3's example handshake traces, for the key
   schedule and record tests), `rfc9180` (HPKE's test vectors), `c-references` (the lzfse and libzbitmap sources
   BytesCompression's LZFSE, LZVN, and LZBITMAP coders were compared against; not built now:
-  BytesCompression/Benchmarks/RESULTS-lz4-lzfse.md and RESULTS-lzbitmap.md say how to add them back as targets).
+  BytesCompression/Benchmarks/RESULTS-lz4-lzfse.md and RESULTS-lzbitmap.md say how to add them back as targets; and
+  brotli v1.2.1, whose quality 1 BytesCompression's `BrotliFragmentEncoder` ports).
   Repository snapshots (`*.unpack.tar.gz`) are unpacked into a staging directory and swapped in; their `.unpacked`
   marker records every file's SHA-256, and a set that no longer matches it (a file deleted or edited, or left over
   from an older pin) is unpacked again. A download's file name is a path inside its set (`sub/dir/name`, spaces
@@ -653,9 +680,9 @@ builds and passes its fast tests on Linux in all three builds (`Tools/linux swif
 Portable` or `--disable-default-traits` and a `--scratch-path` of their own); tests comparing with Apple-only
 references are skipped there by name (`.appleReference(…)`). All of Bytes builds in release in all three builds, and
 `unwrap` and `nunzip` build and run (`Tools/linux swift NativeArchives build --product unwrap`; Disk's Linux layer:
-`Writeups/Linux-Unwrap-Plan-2026-12-13.md`), extracting the same trees as on macOS. The archive packages' tests and
-benchmarks build there through platform-neutral helpers (`Writeups/Linux-Tests-Benchmarks-Plan-2026-12-13.md`); they
-haven't been run on Linux yet. `swift test` builds every target first, benchmarks included, so one target that
+`Disk/ARCHITECTURE.md` §10), extracting the same trees as on macOS. The archive packages' tests and
+benchmarks build there through platform-neutral helpers (`LESSONS.md`, 2026-12-13); they haven't been run on Linux
+yet. Not done: ECC/RSA fixtures without CryptoKit (BytesCrypto keys and a fixed RSA PEM) so those rows run on Linux. `swift test` builds every target first, benchmarks included, so one target that
 doesn't compile on Linux stops the package's tests. For a module's whole error list at once, add `--disable-index-store
 -Xswiftc -wmo` to the `build` (after one normal build of the dependencies); it writes `.o` files into the repository
 root, to delete after. The full `resolute` image has OpenSSL 3.5.5 and Mozilla's CA bundle, and no `python3`:

@@ -1,3 +1,5 @@
+import BytesTesting
+import BytesTestSupport
 import Clocks
 import ComposableArchitecture
 import ComposableArchitectureTestSupport
@@ -13,6 +15,7 @@ import Unwrap
 
 /// The app feature against a scripted expander and a test clock: no archives, no files.
 @Suite(
+    .ownThreads(timeLimit: .seconds(5)),
     .transformEnvironment {
         $0.archiveExpander = ScriptedExpander()
         $0.continuousClock = TestClock<Duration>()
@@ -76,6 +79,36 @@ struct ArchiverTests {
         // The window appearing and polling never restarts the expansion.
         #expect(expander.starts == [Self.zip: 1])
         #expect(expander.cancelled.isEmpty)
+        await store.dismount()
+    }
+
+    /// A row waiting for others opened with it to make room says so, with no bar and no caption.
+    @Test func `a waiting row says it's waiting`() async {
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+
+        await store.send(.archivesOpened([Self.zip])) {
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(1), archive: Self.zip)]
+        }
+        #expect(await expander.waitForStart(of: Self.zip))
+        expander.setProgress(ExpansionProgress(isWaiting: true), for: UUID(1))
+        await clock.advance(by: Archiver.windowDelay)
+        await store.expect {
+            $0.isProgressWindowVisible = true
+            $0.expansions[0].progress = ExpansionProgress(isWaiting: true)
+            $0.expansions[0].byteSamples = [0]
+        }
+        let row = await Self.row(of: store)
+        #expect(row.bar == nil)
+        #expect(row.title == "Waiting to expand “Photos.zip”…")
+        #expect(row.caption == nil)
+
+        expander.finish(Self.zip, with: .expanded(URL(filePath: "/archives/Photos")))
+        await store.receive(\.expansions, timeout: .seconds(5)) {
+            $0.expansions = []
+            $0.isProgressWindowVisible = false
+        }?.value
         await store.dismount()
     }
 
@@ -347,6 +380,78 @@ struct ArchiverTests {
         await store.dismount()
     }
 
+    // MARK: Choosing archives
+
+    /// The launch window's Choose Archives… button: the panel is asked for its half's action, and what's chosen opens
+    /// for that action, closing the launch window.
+    @Test func `the launch window's button opens what the panel chooses`() async {
+        workspace.setChosen([Self.zip])
+        let store = await TestStoreActor(initialState: Archiver.State(isLaunchWindowVisible: true)) {
+            Archiver()
+        }
+        await store.send(.chooseArchivesButtonTapped(.expand))
+        await store.receive(\.archivesChosen, timeout: .seconds(5)) {
+            $0.isLaunchWindowVisible = false
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(1), archive: Self.zip)]
+        }
+        #expect(workspace.panelsShown == [.expand])
+        #expect(await expander.waitForStart(of: Self.zip))
+        await Self.stop(store)
+    }
+
+    /// File › Expand Archive… (⌘O) and Inspect Archive… (⇧⌘O): the panel for that action; cancelling it changes
+    /// nothing, and the launch window stays up.
+    @Test func `a menu item's panel, cancelled, changes nothing`() async {
+        let store = await TestStoreActor(initialState: Archiver.State(isLaunchWindowVisible: true)) {
+            Archiver()
+        }
+        await store.send(.chooseArchivesMenuItemSelected(.inspect))
+        await store.receive(\.archivesChosen, timeout: .seconds(5))
+        await store.send(.chooseArchivesMenuItemSelected(.expand))
+        await store.receive(\.archivesChosen, timeout: .seconds(5))
+        #expect(workspace.panelsShown == [.inspect, .expand])
+        await store.dismount()
+    }
+
+    @Test func `the File menu's panel expands what it chooses`() async {
+        workspace.setChosen([Self.zip])
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+        await store.send(.chooseArchivesMenuItemSelected(.expand))
+        await store.receive(\.archivesChosen, timeout: .seconds(5)) {
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(1), archive: Self.zip)]
+        }
+        #expect(await expander.waitForStart(of: Self.zip))
+        await Self.stop(store)
+    }
+
+    /// The services (Finder's context menu): their action whatever the setting says, closing the launch window.
+    @Test func `a service opens for its action and closes the launch window`() async {
+        let store = await TestStoreActor(initialState: Archiver.State(isLaunchWindowVisible: true)) {
+            Archiver()
+        }
+        await store.send(.serviceInvoked([Self.zip], .expand)) {
+            $0.isLaunchWindowVisible = false
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(1), archive: Self.zip)]
+        }
+        #expect(await expander.waitForStart(of: Self.zip))
+        await Self.stop(store)
+    }
+
+    /// Stops the one expansion running, as quitting does, and ends the store.
+    private static func stop(_ store: TestStoreActor<Archiver>) async {
+        await store.send(.quitRequested) {
+            $0.expansions[0].isCancelling = true
+        }
+        await store.receive(\.expansions, timeout: .seconds(5)) {
+            $0.expansions = []
+        }
+        await store.dismount()
+    }
+
+    // MARK: Alerts
+
     @Test func `failure shows an alert naming the archive`() async {
         let store = await TestStoreActor(initialState: Archiver.State()) {
             Archiver()
@@ -366,12 +471,12 @@ struct ArchiverTests {
         #expect(await !store.run { $0.state.isIdle })
         #expect(workspace.revealedURLs.isEmpty)
 
-        await store.send(.alertDismissed) {
+        await store.send(.alertOKButtonTapped) {
             $0.alerts = []
         }
         #expect(await store.run { $0.state.isIdle })
         // Nothing left to dismiss: nothing happens.
-        await store.send(.alertDismissed)
+        await store.send(.alertOKButtonTapped)
         await store.dismount()
     }
 
@@ -396,7 +501,7 @@ struct ArchiverTests {
         #expect(title?.english == "“Photos.zip” was expanded with a warning.")
         #expect(workspace.revealedURLs == [URL(filePath: "/archives/Photos")])
         #expect(await !store.run { $0.state.isIdle })
-        await store.send(.alertDismissed) {
+        await store.send(.alertOKButtonTapped) {
             $0.alerts = []
         }
         #expect(await store.run { $0.state.isIdle })
@@ -436,11 +541,11 @@ struct ArchiverTests {
         #expect(await store.run { $0.state.alerts.first?.archive } == Self.xip)
 
         // Dismissing shows the next; the third archive is still running through all of it.
-        await store.send(.alertDismissed) {
+        await store.send(.alertOKButtonTapped) {
             $0.alerts.removeFirst()
         }
         #expect(await store.run { $0.state.alerts.first?.archive } == Self.zip)
-        await store.send(.alertDismissed) {
+        await store.send(.alertOKButtonTapped) {
             $0.alerts = []
         }
         #expect(await !store.run { $0.state.isIdle })
@@ -550,6 +655,17 @@ struct ArchiverTests {
     }
 
     /// What a row shows, read from the store.
+    /// An archive of one large file finishes no entry until its end: its row shows the rate from the first bytes, alone.
+    @Test func `a row shows the rate before the first entry is finished`() {
+        var row = Expansion.State(id: UUID(1), archive: Self.zip)
+        row.progress = ExpansionProgress(bytes: 400_000_000, fraction: 0.4)
+        #expect(row.caption == nil)
+        row.byteSamples = [0, 400_000_000]
+        #expect(row.caption?.english == "1.6 GB/s")
+        row.progress.isPastEntries = true
+        #expect(row.caption == nil)
+    }
+
     static func row(of store: TestStoreActor<Archiver>, at index: Int = 0) async -> (bar: Double?, title: String, caption: String?) {
         await store.run {
             let expansion = $0.state.expansions[index]
@@ -560,6 +676,7 @@ struct ArchiverTests {
 
 /// Archives that need a password or key: the row asks, and the expansion starts again with what was entered.
 @Suite(
+    .ownThreads(timeLimit: .seconds(5)),
     .transformEnvironment {
         $0.archiveExpander = ScriptedExpander()
         $0.continuousClock = TestClock<Duration>()
@@ -988,73 +1105,108 @@ final class ScriptedExpander: ArchiveExpander {
         var started: [URL: Int] = [:]
         var cancelled: [URL] = []
         var credentials: [URL: [ArchiveCredentials]] = [:]
+        var selections: [URL: [ExpansionSelection?]] = [:]
         var outcomes: [URL: AsyncStream<ExpansionOutcome>.Continuation] = [:]
         var progress: [UUID: ExpansionProgress] = [:]
+        /// Whether cancelled expansions wait for ``releaseCancelled(_:)`` before they end.
+        var holdsCancelled = false
+        var released: Set<UUID> = []
     }
 
-    private let script = Mutex(Script())
+    private let script = Watched(Script())
 
-    var cancelled: [URL] { script.withLock { $0.cancelled } }
+    var cancelled: [URL] { script.read { $0.cancelled } }
 
     /// What each start of an archive's expansion was given, in order.
-    var credentials: [URL: [ArchiveCredentials]] { script.withLock { $0.credentials } }
+    var credentials: [URL: [ArchiveCredentials]] { script.read { $0.credentials } }
 
     /// How many times each archive's expansion was started (once, unless something restarted it).
-    var starts: [URL: Int] { script.withLock { $0.started } }
+    var starts: [URL: Int] { script.read { $0.started } }
 
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome {
+    /// What each start of an archive's expansion was asked to expand (`nil`: all of it), in order.
+    var selections: [URL: [ExpansionSelection?]] { script.read { $0.selections } }
+
+    /// From now on, a cancelled expansion ends only when the test releases it: cancelling several at once (quitting)
+    /// ends them in whatever order their tasks resume, which a test can't assert; releasing them one by one can.
+    func holdCancelled() {
+        script.update { $0.holdsCancelled = true }
+    }
+
+    /// Lets the cancelled expansion `id` end.
+    func releaseCancelled(_ id: UUID) {
+        script.update { _ = $0.released.insert(id) }
+    }
+
+    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
         let (outcomes, continuation) = AsyncStream<ExpansionOutcome>.makeStream()
-        script.withLock {
+        script.update {
+            $0.selections[archive, default: []].append(selection)
             $0.credentials[archive, default: []].append(credentials)
             $0.started[archive, default: 0] += 1
             $0.outcomes[archive] = continuation
         }
         // As the live expander: an expansion that isn't running has no progress to read.
-        defer { script.withLock { $0.progress[id] = nil } }
+        defer { script.update { $0.progress[id] = nil } }
         for await outcome in outcomes {
             return outcome
         }
         // The stream ends when the task is cancelled: clean up, as the live expander does.
-        script.withLock { $0.cancelled.append(archive) }
+        await script.until { !$0.holdsCancelled || $0.released.contains(id) }
+        script.update { $0.cancelled.append(archive) }
         return .cancelled
     }
 
     func progress(of id: UUID) -> ExpansionProgress? {
-        script.withLock { $0.progress[id] }
+        script.read { $0.progress[id] }
     }
 
     func setProgress(_ progress: ExpansionProgress, for id: UUID) {
-        script.withLock { $0.progress[id] = progress }
+        script.update { $0.progress[id] = progress }
     }
 
     func finish(_ archive: URL, with outcome: ExpansionOutcome) {
-        script.withLock { $0.outcomes[archive] }?.yield(outcome)
+        script.update { $0.outcomes[archive] }?.yield(outcome)
     }
 
-    /// Whether `archive`'s expansion has started `count` times (waiting up to 5 seconds of real time: this waits for
-    /// the store's task to reach the expander, which no clock of the feature's governs).
+    /// Returns once `archive`'s expansion has started `count` times: the store's task reaches the expander on its own
+    /// schedule. A start that never comes is caught by the suite's time limit.
     func waitForStart(of archive: URL, count: Int = 1) async -> Bool {
-        for _ in 0..<5_000 {
-            if script.withLock({ $0.started[archive, default: 0] >= count }) { return true }
-            try? await Task.sleep(for: .milliseconds(1))
-        }
-        return false
+        await script.until { $0.started[archive, default: 0] >= count }
+        return true
     }
 }
 
-/// A workspace that records reveals.
+/// A workspace that records reveals, and whose open panel chooses what the test says (nothing: cancelled).
 final class MockWorkspace: Workspace {
     let revealsExpandedItems: Bool
+    let openAction: OpenAction
     private let revealed = Mutex<[URL]>([])
+    private let panel = Mutex<(chosen: [URL], asked: [OpenAction])>(([], []))
 
-    init(revealsExpandedItems: Bool) {
+    init(revealsExpandedItems: Bool, openAction: OpenAction = .expand) {
         self.revealsExpandedItems = revealsExpandedItems
+        self.openAction = openAction
     }
 
     var revealedURLs: [URL] { revealed.withLock { $0 } }
 
+    /// The actions the open panel was shown for, in order.
+    var panelsShown: [OpenAction] { panel.withLock { $0.asked } }
+
+    /// What the open panel chooses from now on.
+    func setChosen(_ archives: [URL]) {
+        panel.withLock { $0.chosen = archives }
+    }
+
     func reveal(_ url: URL) async {
         revealed.withLock { $0.append(url) }
+    }
+
+    func chooseArchives(for action: OpenAction) async -> [URL] {
+        panel.withLock {
+            $0.asked.append(action)
+            return $0.chosen
+        }
     }
 }
 

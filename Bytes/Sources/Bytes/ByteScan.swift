@@ -173,6 +173,13 @@ public struct ByteMatches: Sendable {
         let lanes = nibbleMask
         return lanes == 0 ? nil : lanes.trailingZeroBitCount &>> 2
     }
+
+    /// The last matching lane, or `nil` if none matches: from ``nibbleMask``, counting leading zeros.
+    @inlinable @inline(__always)
+    public var lastIndex: Int? {
+        let lanes = nibbleMask
+        return lanes == 0 ? nil : (63 &- lanes.leadingZeroBitCount) &>> 2
+    }
 }
 
 public extension RawSpan {
@@ -380,6 +387,49 @@ public extension RawSpan {
         // Unsafe: an unchecked sub-span. Safe: `0 <= start <= byteCount` (the precondition).
         let rest = unsafe extracting(unchecked: start..<byteCount)
         return rest.firstByteOffset(where: test).map { start &+ $0 }
+    }
+
+    /// The offset of the last byte equal to `byte` in `range`, or `nil`: a backward scan, as a path's last `/` before
+    /// some point.
+    ///
+    /// ```swift
+    /// let parentEnd = path.lastByteOffset(of: 0x2F, in: 1..<end)
+    /// ```
+    ///
+    /// Sixteen bytes a step from the range's end (``ByteLanes/matching(_:)-(UInt8)``, the highest lane:
+    /// ``ByteMatches/lastIndex``); the last step's block ends where the one before began and may start before the
+    /// range (its lanes there cleared), read from the span; a span shorter than 16 bytes is read a byte at a time.
+    ///
+    /// - Parameters:
+    ///   - byte: The byte to look for.
+    ///   - range: Where to look, within the span.
+    /// - Returns: The offset in this span of the last byte in `range` equal to `byte`, or `nil` if none is.
+    /// - Precondition: `range` lies within `0..<byteCount`.
+    @inlinable @inline(__always)
+    func lastByteOffset(of byte: UInt8, in range: Range<Int>) -> Int? {
+        precondition(range.lowerBound >= 0 && range.upperBound <= byteCount, "A search outside the span")
+        let lowest = range.lowerBound
+        var end = range.upperBound
+        while end &- lowest >= 16 {
+            // Unsafe: an unchecked load. Safe: `0 <= lowest <= end - 16` and `end <= byteCount` (the precondition).
+            let block = unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: end &- 16, as: SIMD16<UInt8>.self)
+            if let lane = ByteLanes(block).matching(byte).lastIndex { return end &- 16 &+ lane }
+            end &-= 16
+        }
+        guard end > lowest else { return nil }
+        if end >= 16 {
+            // The 16 bytes ending at `end`, the lanes before `lowest` cleared (`end - lowest` < 16 lanes kept).
+            // Unsafe: an unchecked load. Safe: `16 <= end <= byteCount`.
+            let block = unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: end &- 16, as: SIMD16<UInt8>.self)
+            let lanes = ByteLanes(block).matching(byte).nibbleMask & ~0 &<< UInt64((16 &- (end &- lowest)) &<< 2)
+            return lanes == 0 ? nil : end &- 16 &+ ((63 &- lanes.leadingZeroBitCount) &>> 2)
+        }
+        while end > lowest {
+            end &-= 1
+            // Unsafe: an unchecked byte. Safe: `lowest <= end < byteCount`.
+            if unsafe unsafeLoad(fromUncheckedByteOffset: end, as: UInt8.self) == byte { return end }
+        }
+        return nil
     }
 
     /// The number of bytes that `test` matches: lines (`$0.matching(0x0A)`), a delimiter, bytes that aren't ASCII.

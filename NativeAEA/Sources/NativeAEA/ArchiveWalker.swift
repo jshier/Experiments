@@ -29,11 +29,17 @@ protocol ArchiveSink: ~Copyable {
     /// for entries read in place (not a cpio hard link's names held until its data), for readers that record where
     /// entries are. By default nothing.
     mutating func entryStarts(at offset: Int)
+    /// Whether the sink wants nothing more of the stream: read after each ``endEntry()`` by the walkers whose formats
+    /// can't carry an entry's attributes after it (Apple Archive, a `.xip`'s cpio), which then stop as if the stream had
+    /// ended there (the caller stops the decoding). tar and other cpio walks never ask: a `._NAME` can come anywhere.
+    /// By default `false`.
+    var isWalkComplete: Bool { get }
 }
 
 extension ArchiveSink where Self: ~Copyable {
     var maximumAppleDoubleByteCount: Int { maximumMetadataByteCount }
     @inline(__always) mutating func entryStarts(at offset: Int) {}
+    var isWalkComplete: Bool { false }
 }
 
 /// The blobs an entry may carry besides its contents.
@@ -47,7 +53,8 @@ enum AAMetadataBlob: Sendable {
 /// Walks the Apple Archive stream across segments: headers, then each entry's blobs, routed to a sink.
 ///
 /// Headers that cross a segment's end are made contiguous by copying their first bytes into the next buffer's
-/// carry region; file contents are never copied (the sink gets spans of the buffers).
+/// carry region; file contents are never copied (the sink gets spans of the buffers). Once the sink says it wants
+/// nothing more (``ArchiveSink/isWalkComplete``, asked after each entry ends), the walk returns at that boundary.
 enum ArchiveWalker {
     nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
         let pool = source.pool
@@ -97,6 +104,8 @@ enum ArchiveWalker {
                     position += count
                     if entry.blobByteCount == 0 {
                         try await sink.endEntry()
+                        // At an entry's end: stopped, as at the stream's end (nothing carried, nothing half-read).
+                        if sink.isWalkComplete { return }
                         continue
                     }
                     inHeader = false
@@ -131,6 +140,7 @@ enum ArchiveWalker {
                 position = stop
                 guard position == blobsEnd else { break }
                 try await sink.endEntry()
+                if sink.isWalkComplete { return }
                 inHeader = true
             }
         }

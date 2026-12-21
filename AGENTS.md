@@ -31,7 +31,7 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `NativeStuffIt` | StuffIt: the classic container (StuffIt 1.5–4.5), StuffIt 5, StuffIt X, Windows and Mac self-extractors; every method but StuffIt X's Blend and preprocessing (BytesCompression's StuffIt decoders, method 6 and Darkhorse beyond unar), and classic and StuffIt 5 encryption; forks and Finder info through Disk, compared item by item with unar (`Writeups/StuffIt-Plan-2026-12-12.md`) | `RESULTS.md` |
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `unwrap` (its command in the `UnwrapCommand` library, which the app embeds) | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
-| `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `PLAN.md`, `WRITEUP.md` |
+| `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `WRITEUP.md` |
 | `Unwrap` | macOS app (TCA26, Xcode project; Nunarchiver until 1.1) replacing Archive Utility, embedding the `unwrap` tool (`Contents/Helpers/unwrap`, installed from Settings); build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Unwrap/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `publish`, `bench`, `icons`; notarizing uploads to Apple and publishing makes a public GitHub release on jshier/Unwrap and pushes the casks in jshier/homebrew-tap (`~/Code/Unwrap`, `~/Code/homebrew-tap`): both the user's call; `bench` and any launch of the app pass `--args -RevealsExpandedItems NO`, else a Finder window per archive) | `RESULTS.md`; `COMPARISONS.md` (`mise run compare`: the CLI against the release and every other tool) |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md`, `COMPARISON.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
@@ -188,6 +188,7 @@ One line each; the reference is `Tools/README.md`.
 | `bn` | Binary Ninja's MCP server from the shell; `loop-il` prints loops' IL |
 | `counters` | CPU Counters: bottlenecks, `simd_fp_unit_instructions` (run-time proof of vectorization); some modes record nothing on the M1 Max |
 | `profile [--top-functions] [--calltree PCT] [--source RE] [--hangs]` | Time Profiler symbolicated from a dSYM, inlined frames included; xctrace 27.3 views: inclusive time, the call tree, cost-annotated source or disassembly (`--source-mode disassembly`), an app's hangs with `xctrace triage` |
+| `frames [--source appkit\|signpost] [--max-hitches N] [--list] -- APP` | An app's frame timing from os_signposts (AppKit's update cycles, or the app's `Frame`/`FrameTiming` display-link events): frames, target interval, p50/p95/p99/max, frames over 1.5×/2× the target; exit 1 past `--max-hitches`. Screen locked: 60 Hz, no display link |
 | `sample-top` | macOS `sample`, self samples per thread; attaches to a running process |
 | `runtime-count` | LLDB breakpoints that count (`swift_task_switch`, `swift_allocObject`, `malloc`); `--who SYM=REG`; perturbs timing |
 | `allocations [--history] [--live-only]` | Instruments' Allocations, live callers; `--history` for freed ones (malloc stack logging); `--live-only` records no freed events (long runs) |
@@ -274,8 +275,8 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
 ## Shared designs
 
 Every codec and archive format has the same shape, so the archive layer, the CLIs, and Unwrap take a new one
-without special cases. Plans: `Writeups/Decompressor-Design-Plan-2026-12-10.md`, `Archive-Shared-Plan-2026-12-10.md`
-(their "Decisions after review" sections).
+without special cases. The decisions and their reasons: `BytesCompression/ARCHITECTURE.md` ("Decoder shape") and
+`NativeArchives/ARCHITECTURE.md` ("The shared extractor shape").
 
 - **Decoders share one shape**: limits at `init` (`maximumWindowSize`/`maximumDictionarySize`; a negative one is a
   `precondition`; exceeding one throws `.limitExceeded` before allocating); per-stream parameters in `reset(…)`, whose

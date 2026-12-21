@@ -98,6 +98,15 @@ struct PathClaims: @unchecked Sendable {
     /// A folder known claimed as one: the last entry's parent, or the last entry if a folder (archives list a folder's
     /// entries together, so most entries' parents are this, checked with one compare instead of a lookup).
     private var knownFolder: UnsafeRawBufferPointer?
+    /// The record of ``knownFolder`` (what an entry beneath it hangs from: ``lastParent``), or -1 for the top level.
+    private var knownFolderRecord: Int32 = -1
+    /// What the last ``record(_:kind:)`` claimed or met, for ``ArchiveTree``: the record of the entry's path (new, or
+    /// the earlier claim a duplicate met; -1 when shadowed or empty), and the record the first record it added hangs
+    /// from (-1: the top level). Records it added follow one another, each beneath the one before (folders only
+    /// implied, shallowest first, then the entry's own), except a named fork's, which belongs to its file.
+    private(set) var lastRecord: Int32 = -1
+    private(set) var lastParent: Int32 = -1
+    private(set) var lastIsFork = false
     /// Whether ``record(_:kind:)`` lists the paths it claims in ``recentClaims``.
     var collectsClaims = false
     /// The paths claimed since the caller last emptied this (with ``collectsClaims``).
@@ -254,6 +263,9 @@ struct PathClaims: @unchecked Sendable {
             if !arenas.contains(where: { ObjectIdentifier($0) == arenaID }) { arenas.append(path.arena) }
             lastArena = arenaID
         }
+        lastRecord = -1
+        lastParent = -1
+        lastIsFork = false
         // Unsafe: the name's bytes, in its arena, which `arenas` keeps; or its folded form, in `foldArena`.
         var buffer = unsafe path.buffer
         guard buffer.count > 0 else { return .duplicate }
@@ -268,13 +280,20 @@ struct PathClaims: @unchecked Sendable {
         // A named fork isn't a component: it belongs to its file, and claims only its own name.
         if unsafe Self.isNamedFork(buffer) {
             let crc = unsafe hash(buffer)
-            if unsafe find(buffer, crc: crc) != nil { return .duplicate }
+            lastIsFork = true
+            if let found = unsafe find(buffer, crc: crc) {
+                lastRecord = Int32(truncatingIfNeeded: found)
+                return .duplicate
+            }
             unsafe insert(buffer, crc: crc, entry: index, isFolder: false)
+            lastRecord = Int32(truncatingIfNeeded: records.count - 1)
             if collectsClaims { recentClaims.append(unsafe ArchivePath(arena: isFolded ? foldArena! : path.arena, buffer: buffer)) }
             return .claimant
         }
         var crc: UInt32
         var parent: UnsafeRawBufferPointer?
+        // The record the entry hangs from (the top level: -1).
+        var attach: Int32 = -1
         if let parentEnd = lastSlash {
             // Unsafe: the parent's bytes, a prefix of the name in its arena.
             let prefix = unsafe UnsafeRawBufferPointer(rebasing: buffer[..<parentEnd])
@@ -286,10 +305,14 @@ struct PathClaims: @unchecked Sendable {
             }
             if known {
                 crc = unsafe hash(buffer)
+                lastParent = knownFolderRecord
+                attach = knownFolderRecord
             } else {
                 // The parent is hashed alone only to look it up; the name's CRC continues it.
                 let parentHash = unsafe hash(prefix)
+                let before = records.count
                 guard unsafe claimFolders(of: path, folded: isFolded, buffer, parentEnd: parentEnd, parentHash: parentHash) else { return .shadowed }
+                attach = records.count > before ? Int32(truncatingIfNeeded: records.count - 1) : lastParent
                 if keyed {
                     crc = unsafe Self.keyedHash(buffer)
                 } else {
@@ -302,16 +325,22 @@ struct PathClaims: @unchecked Sendable {
         }
         let position = unsafe probe(buffer, crc: crc)
         if position >= 0 {
+            lastRecord = Int32(truncatingIfNeeded: position)
             guard records[position].entry < 0, kind == .directory else {
-                if records[position].isFolder { unsafe knownFolder = buffer }
+                if records[position].isFolder {
+                    unsafe knownFolder = buffer
+                    knownFolderRecord = lastRecord
+                }
                 return .duplicate
             }
             records[position].entry = Int32(truncatingIfNeeded: index)
         } else {
             unsafe insert(buffer, crc: crc, entry: index, isFolder: kind == .directory, at: slots.isEmpty ? nil : ~position)
+            lastRecord = Int32(truncatingIfNeeded: records.count - 1)
         }
         if collectsClaims { recentClaims.append(unsafe ArchivePath(arena: isFolded ? foldArena! : path.arena, buffer: buffer)) }
         unsafe knownFolder = kind == .directory ? buffer : parent
+        knownFolderRecord = kind == .directory ? lastRecord : attach
         return .claimant
     }
 
@@ -339,6 +368,7 @@ struct PathClaims: @unchecked Sendable {
             let crc = unsafe slash == parentEnd ? parentHash : hash(prefix)
             if let position = unsafe find(prefix, crc: crc) {
                 guard records[position].isFolder else { return false }
+                lastParent = Int32(truncatingIfNeeded: position)
                 break
             }
             if levels < hashes.count { hashes[levels] = crc }
@@ -443,14 +473,10 @@ struct PathClaims: @unchecked Sendable {
         return suffix.withUnsafeBytes { unsafe memcmp(buffer.baseAddress! + (buffer.count - suffix.count), $0.baseAddress!, suffix.count) == 0 }
     }
 
-    /// The last `/` before `end`, past the name's first byte.
+    /// The last `/` before `end`, past the name's first byte (Bytes' backward scan, sixteen bytes a step).
     private static func lastSlash(_ buffer: UnsafeRawBufferPointer, before end: Int) -> Int? {
-        var position = end - 1
-        // Unsafe: bytes of the name, `position` within it.
-        while position > 0, unsafe buffer[position] != 0x2F {
-            position -= 1
-        }
-        return position > 0 ? position : nil
+        // Unsafe: the name's bytes, read within the call.
+        end > 1 ? unsafe RawSpan(_unsafeBytes: buffer).lastByteOffset(of: 0x2F, in: 1..<end) : nil
     }
 
     /// The claim of the path `name` (normalized bytes), looked up without storing the name.
@@ -470,6 +496,39 @@ struct PathClaims: @unchecked Sendable {
         return Claim(entry: Int(records[position].entry), isFolder: records[position].isFolder)
     }
 
+    /// Claims made so far (records, in claim order).
+    var recordCount: Int { records.count }
+
+    /// Where names not in their folded form were folded to (``fold(_:)``), once one was.
+    var foldedNames: NameArena? { foldArena }
+
+    /// Record `index`'s entry (-1 for a folder only implied), and whether it's a folder.
+    func record(at index: Int) -> (entry: Int, isFolder: Bool) {
+        (Int(records[index].entry), records[index].isFolder)
+    }
+
+    /// Record `index`'s bytes (folded), in an arena the claims keep: valid while they are.
+    func recordBytes(at index: Int) -> UnsafeRawBufferPointer {
+        // Unsafe: the record's bytes, in an arena `arenas` keeps.
+        unsafe UnsafeRawBufferPointer(start: records[index].base, count: records[index].count)
+    }
+
+    /// The record of the path at `buffer` (normalized bytes, valid for the call; folded here if they need it), or `nil`.
+    func recordIndex(of buffer: UnsafeRawBufferPointer) -> Int? {
+        guard buffer.count > 0 else { return nil }
+        if let folded = unsafe Self.foldedBytes(buffer) {
+            // Unsafe: the folded bytes, valid within the call.
+            return folded.withUnsafeBytes { unsafe recordIndex(ofFolded: $0) }
+        }
+        return unsafe recordIndex(ofFolded: buffer)
+    }
+
+    /// The record of the path at `buffer` (bytes already in their folded form, as a record's are), or `nil`.
+    func recordIndex(ofFolded buffer: UnsafeRawBufferPointer) -> Int? {
+        guard buffer.count > 0 else { return nil }
+        return unsafe find(buffer, crc: hash(buffer))
+    }
+
     /// The entry claiming `path` (a recorded name), or `nil` (unclaimed, or a folder only implied).
     func claimant(of path: ArchivePath) -> Int? {
         // Unsafe: the name's bytes, which `path` keeps alive for the call.
@@ -477,98 +536,319 @@ struct PathClaims: @unchecked Sendable {
         return claim.entry
     }
 
-    /// Resolves components from `sources` in order (a folder, then a link's target), following links where the file
-    /// system would: at most ``LinkResolver/maximumHops`` (counting `hops` already followed), each target relative,
-    /// at most ``LinkResolver/maximumPathLength`` bytes, as is the path resolved.
+    /// Resolves the components of `folder`, then of `path` (a name, or a link's target with `isTarget`), following links
+    /// where the file system would: at most ``LinkResolver/maximumHops`` (counting `hops` already followed), each target
+    /// relative, at most ``LinkResolver/maximumPathLength`` bytes, as is the path resolved. `folder` and `path` are
+    /// read during the call only.
     ///
-    /// Work is bounded: every source is at most `maximumPathLength` bytes, at most `maximumHops` sources are pushed,
-    /// and the resolved path never grows past `maximumPathLength`, so a name costs at most about 33 × 1,023 component
-    /// bytes, each looked up in a path of at most 1,023.
-    func resolve(_ sources: [[UInt8]], hops startingHops: Int, followingLast: Bool, in catalog: ArchiveCatalog) -> Resolution {
-        var stack: [(bytes: [UInt8], offset: Int)] = sources.reversed().map { ($0, 0) }
-        var resolved: [UInt8] = []
-        resolved.reserveCapacity(256)
-        // Each resolved component's start in `resolved` (where its separator goes): every one is a folder.
-        var starts: [Int] = []
-        var hops = startingHops
-        var found: Claim?
-        while let component = Self.nextComponent(&stack) {
-            if component.count == 1, component.first == 0x2E { continue }
-            if component.count == 2, component.first == 0x2E, component.last == 0x2E {
-                // Past the root fails; what's popped is a folder (anything else fails before a `..` can follow it).
-                guard let start = starts.popLast() else { return .failed }
-                resolved.removeSubrange(start...)
-                found = resolved.isEmpty ? nil : claim(resolved[...])
-                continue
-            }
-            let start = resolved.count
-            if !resolved.isEmpty { resolved.append(0x2F) }
-            resolved.append(contentsOf: component)
-            guard resolved.count <= LinkResolver.maximumPathLength else { return .failed }
-            guard let claim = claim(resolved[...]) else { return .unclaimed(resolved) }
-            found = claim
-            if claim.isFolder {
-                starts.append(start)
-                continue
-            }
-            let last = Self.isExhausted(stack)
-            if catalog.kinds[claim.entry] == .symbolicLink, followingLast || !last {
-                hops += 1
-                guard hops <= LinkResolver.maximumHops, let target = catalog[claim.entry].linkTarget, target.count > 0,
-                      target.count <= LinkResolver.maximumPathLength else { return .failed }
-                // Unsafe: the target's bytes, copied within the call.
-                let bytes = unsafe Self.target(Array(target.buffer))
-                guard bytes.first != 0x2F else { return .failed }
-                resolved.removeSubrange(start...)
-                found = resolved.isEmpty ? nil : self.claim(resolved[...])
-                stack.append((bytes, 0))
-                continue
-            }
-            // Nothing follows what isn't a folder (`ENOTDIR`).
-            guard last else { return .failed }
+    /// Work is bounded: every target is at most `maximumPathLength` bytes, at most `maximumHops` are pushed, and the
+    /// resolved path never grows past `maximumPathLength`, so a name costs at most about 33 × 1,023 component bytes,
+    /// each looked up in a path of at most 1,023. Nothing is allocated but a result's path (`.unclaimed`,
+    /// `.impliedFolder`, and `trace`'s when it records; a name not in its folded form is folded to be looked up):
+    /// sources are views (of the bytes given, and of targets in `links`' storage) on a fixed stack, and the path is
+    /// resolved in a buffer on the stack.
+    func resolve(
+        _ path: UnsafeRawBufferPointer, after folder: UnsafeRawBufferPointer? = nil, isTarget: Bool = false, hops startingHops: Int,
+        followingLast: Bool, in links: some SymbolicLinkTargets
+    ) -> Resolution {
+        var trace = ResolutionTrace(records: false)
+        return unsafe resolve(path, after: folder, isTarget: isTarget, hops: startingHops, followingLast: followingLast, in: links, trace: &trace)
+    }
+
+    /// What a resolution passed: the first symbolic link followed (its path as resolved up to it: the link's own name,
+    /// up to normalization), and for an entry, the path resolved and whether it's a folder.
+    struct ResolutionTrace {
+        /// Whether to record anything: what's recorded is copied out of the path being resolved, allocations a
+        /// resolution that discards its trace shouldn't pay.
+        var records = true
+        var firstLink: [UInt8]?
+        var path: [UInt8] = []
+        var isFolder = false
+    }
+
+    /// A source of components: a view of bytes that outlive the resolution (the folder and path given, or a link's
+    /// target in `links`' storage), the offset of what's left, and whether a `.` follows its bytes: a target ending in
+    /// `/` names a folder, so the resolution passes through a `.` there (a file there fails, `ENOTDIR`, as on disk).
+    /// Only ``hasComponent`` reads the `.`: passing it changes nothing else.
+    @safe
+    private struct Source {
+        var base: UnsafeRawPointer?
+        var count: Int
+        var offset = 0
+        var pendingDot: Bool
+
+        // Unsafe: a view of nothing.
+        static var empty: Source { unsafe Source(UnsafeRawBufferPointer(start: nil, count: 0), isTarget: false) }
+
+        /// A view of `buffer` (whose bytes must outlive the resolution), with a `.` after it if `isTarget` and it ends
+        /// in `/`.
+        init(_ buffer: UnsafeRawBufferPointer, isTarget: Bool) {
+            // Unsafe: the view's start, read only while the bytes live (the caller's promise above).
+            unsafe base = buffer.baseAddress
+            count = buffer.count
+            // Unsafe: the buffer's last byte, within it.
+            pendingDot = unsafe isTarget && buffer.count > 0 && buffer[buffer.count - 1] == 0x2F
         }
-        guard !resolved.isEmpty, let found else { return .failed }
-        return found.entry < 0 ? .impliedFolder(resolved) : .entry(found.entry, followedLink: hops > startingHops)
+
+        /// The bytes viewed, valid while what the source views is.
+        var bytes: UnsafeRawBufferPointer { unsafe UnsafeRawBufferPointer(start: base, count: count) }
+
+        /// Whether a component is left: a byte other than `/`, or the `.`.
+        var hasComponent: Bool {
+            // Unsafe: the bytes left, which outlive the resolution.
+            unsafe pendingDot || bytes[offset...].contains { $0 != 0x2F }
+        }
     }
 
-    /// A link's target as a source: one ending in `/` names a folder, so it gets a `.` the resolution must pass through
-    /// (a file there fails, `ENOTDIR`, as on disk).
-    static func target(_ bytes: [UInt8]) -> [UInt8] {
-        bytes.last == 0x2F ? bytes + [0x2E] : bytes
+    /// The sources, innermost last: the folder and the path, and a target per link followed (``LinkResolver/maximumHops``
+    /// and two).
+    private typealias Sources = InlineArray<34, Source>
+
+    /// ``resolve(_:after:isTarget:hops:followingLast:in:)``, with what it passed in `trace`.
+    func resolve(
+        _ path: UnsafeRawBufferPointer, after folder: UnsafeRawBufferPointer? = nil, isTarget: Bool = false, hops startingHops: Int,
+        followingLast: Bool, in links: some SymbolicLinkTargets, trace: inout ResolutionTrace
+    ) -> Resolution {
+        // The path resolved, in a buffer on the stack: 1,024 bytes, `maximumPathLength` (never passed) and one more,
+        // the most `withUnsafeTemporaryAllocation` keeps off the heap. Nothing of it escapes but copies.
+        withUnsafeTemporaryAllocation(byteCount: LinkResolver.maximumPathLength + 1, alignment: 1) { buffer in
+            let resolved = buffer.baseAddress!
+            // Unsafe: views of the path's and the folder's bytes (the folder on top, read first), which the caller
+            // keeps alive for the call.
+            var stack = Sources(repeating: .empty)
+            unsafe stack[0] = Source(path, isTarget: isTarget)
+            var depth = 1
+            if let folder = unsafe folder, folder.count > 0 {
+                unsafe stack[1] = Source(folder, isTarget: false)
+                depth = 2
+            }
+            var count = 0
+            var hops = startingHops
+            var found: Claim?
+            // Unsafe (every `view`): the buffer's first `count` bytes, set, then read or copied within the closure.
+            while let component = unsafe Self.nextComponent(&stack, depth: &depth) {
+                if component.count == 1, unsafe component[0] == 0x2E { continue }
+                if component.count == 2, unsafe component[0] == 0x2E, unsafe component[1] == 0x2E {
+                    // Past the root fails; what's popped is a folder (anything else fails before a `..` can follow it):
+                    // every component resolved is one, so the last starts at the last `/` (or at the start).
+                    guard count > 0 else { return .failed }
+                    count = unsafe RawSpan(_unsafeBytes: Self.view(resolved, count)).lastByteOffset(of: 0x2F, in: 0..<count) ?? 0
+                    found = unsafe count == 0 ? nil : claim(at: Self.view(resolved, count))
+                    continue
+                }
+                let start = count
+                let separator = count > 0 ? 1 : 0
+                guard count + separator + component.count <= LinkResolver.maximumPathLength else { return .failed }
+                // Unsafe: within the buffer (the guard above); the component's bytes outlive the resolution.
+                if separator > 0 { unsafe resolved.storeBytes(of: 0x2F, toByteOffset: count, as: UInt8.self) }
+                unsafe (resolved + count + separator).copyMemory(from: component.baseAddress!, byteCount: component.count)
+                count += separator + component.count
+                guard let claim = unsafe claim(at: Self.view(resolved, count)) else { return unsafe .unclaimed(Array(Self.view(resolved, count))) }
+                found = claim
+                if claim.isFolder { continue }
+                let last = !Self.hasComponent(stack, depth: depth)
+                if links.isSymbolicLink(claim.entry), followingLast || !last {
+                    hops += 1
+                    if trace.records, trace.firstLink == nil { trace.firstLink = unsafe Array(Self.view(resolved, count)) }
+                    guard hops <= LinkResolver.maximumHops, depth < stack.count, let target = links.target(ofSymbolicLink: claim.entry),
+                          target.count > 0, target.count <= LinkResolver.maximumPathLength, unsafe target.buffer[0] != 0x2F
+                    else { return .failed }
+                    count = start
+                    found = unsafe count == 0 ? nil : self.claim(at: Self.view(resolved, count))
+                    // Unsafe: a view of the target's bytes, which `links` keeps alive past the resolution.
+                    unsafe stack[depth] = Source(target.buffer, isTarget: true)
+                    depth += 1
+                    continue
+                }
+                // Nothing follows what isn't a folder (`ENOTDIR`).
+                guard last else { return .failed }
+            }
+            guard count > 0, let found else { return .failed }
+            if trace.records {
+                trace.path = unsafe Array(Self.view(resolved, count))
+                trace.isFolder = found.isFolder
+            }
+            return unsafe found.entry < 0 ? .impliedFolder(Array(Self.view(resolved, count))) : .entry(found.entry, followedLink: hops > startingHops)
+        }
     }
 
-    /// The next non-empty component of the innermost source, sources that are used up dropped.
-    private static func nextComponent(_ stack: inout [(bytes: [UInt8], offset: Int)]) -> ArraySlice<UInt8>? {
-        while let top = stack.last {
-            var start = top.offset
-            while start < top.bytes.count, top.bytes[start] == 0x2F {
+    /// The first `count` bytes at `base`.
+    @inline(__always)
+    private static func view(_ base: UnsafeMutableRawPointer, _ count: Int) -> UnsafeRawBufferPointer {
+        unsafe UnsafeRawBufferPointer(start: base, count: count)
+    }
+
+    /// The next non-empty component of the innermost source (a view of its bytes), sources used up dropped (a pending
+    /// `.` with them: it resolves to where it is).
+    private static func nextComponent(_ stack: inout Sources, depth: inout Int) -> UnsafeRawBufferPointer? {
+        while depth > 0 {
+            // Unsafe: the source's bytes, which outlive the resolution.
+            let bytes = unsafe stack[depth - 1].bytes
+            var start = stack[depth - 1].offset
+            while start < bytes.count, unsafe bytes[start] == 0x2F {
                 start += 1
             }
-            guard start < top.bytes.count else {
-                stack.removeLast()
+            guard start < bytes.count else {
+                depth -= 1
                 continue
             }
-            let end = top.bytes[start...].firstIndex(of: 0x2F) ?? top.bytes.count
-            stack[stack.count - 1].offset = end
-            return top.bytes[start..<end]
+            let end = unsafe RawSpan(_unsafeBytes: bytes).firstByteOffset(where: { $0.matching(0x2F) }, from: start) ?? bytes.count
+            stack[depth - 1].offset = end
+            return unsafe UnsafeRawBufferPointer(rebasing: bytes[start..<end])
         }
         return nil
     }
 
-    /// Whether no component is left in any source.
-    private static func isExhausted(_ stack: [(bytes: [UInt8], offset: Int)]) -> Bool {
-        stack.allSatisfy { source in source.bytes[source.offset...].allSatisfy { $0 == 0x2F } }
+    /// Whether a component is left in any source.
+    private static func hasComponent(_ stack: borrowing Sources, depth: Int) -> Bool {
+        for index in 0..<depth where stack[index].hasComponent {
+            return true
+        }
+        return false
+    }
+}
+
+/// The symbolic links among recorded entries, and their targets, for resolving paths against ``PathClaims``: a catalog,
+/// or what a stream walk's filter kept (``WalkLinkTargets``).
+protocol SymbolicLinkTargets {
+    /// Whether the entry at `entry` (a claimant) is a symbolic link.
+    func isSymbolicLink(_ entry: Int) -> Bool
+    /// The symbolic link `entry`'s target as stored, or `nil` if it has none: its bytes stay valid as long as `self`
+    /// does (a resolution views them).
+    func target(ofSymbolicLink entry: Int) -> ArchivePath?
+}
+
+extension ArchiveCatalog: SymbolicLinkTargets {
+    func isSymbolicLink(_ entry: Int) -> Bool { kinds[entry] == .symbolicLink }
+    func target(ofSymbolicLink entry: Int) -> ArchivePath? { self[entry].linkTarget }
+}
+
+/// The symbolic links a walk claimed with, kept as it goes (entries in walk order, each target stored as the archive
+/// stores it): what resolving its unmatched selectors after the walk needs, without the walk's catalog.
+struct WalkLinkTargets: SymbolicLinkTargets {
+    /// The links' entry numbers, ascending (the order they were recorded).
+    private var entries: [Int] = []
+    private var targets: [ArchivePath] = []
+
+    /// Keeps the symbolic link recorded as `entry` (above every one kept before).
+    mutating func append(_ entry: Int, target: ArchivePath) {
+        entries.append(entry)
+        targets.append(target)
+    }
+
+    private func position(of entry: Int) -> Int? {
+        var low = 0
+        var high = entries.count
+        while low < high {
+            let middle = (low + high) / 2
+            if entries[middle] < entry { low = middle + 1 } else { high = middle }
+        }
+        return low < entries.count && entries[low] == entry ? low : nil
+    }
+
+    func isSymbolicLink(_ entry: Int) -> Bool { position(of: entry) != nil }
+    func target(ofSymbolicLink entry: Int) -> ArchivePath? { position(of: entry).map { targets[$0] } }
+}
+
+/// A selector that named no entry, and where its path leads through the archive's symbolic links when it passes one:
+/// `extract -- link/file` names nothing (extraction matches stored names), but says the entry is stored as `real/file`.
+public struct UnmatchedSelector: Sendable, Hashable, CustomStringConvertible {
+    /// The selector, as given (normalized).
+    public var selector: ArchivePath
+    /// The name the selector's path resolves to through ``link``: an entry's (``isFolder``: a folder, whose subtree
+    /// it names), or a folder only implied by names beneath it. `nil` when it resolves to no entry. Written as resolved
+    /// (the selector's normalization form), which every selector matches.
+    public var storedPath: ArchivePath?
+    /// The first symbolic link the selector's path passes, as named in the path; `nil` when it passes none (then
+    /// ``storedPath`` and ``missingPath`` are `nil` too).
+    public var link: ArchivePath?
+    /// Whether ``storedPath`` is a folder.
+    public var isFolder = false
+    /// Where the path led through ``link`` when nothing is stored there: the first path no entry claims. (`nil` with a
+    /// ``storedPath``, or when resolving failed otherwise: a link loop, a target leaving the archive.)
+    public var missingPath: ArchivePath?
+
+    public init(selector: ArchivePath, storedPath: ArchivePath? = nil, link: ArchivePath? = nil, isFolder: Bool = false, missingPath: ArchivePath? = nil) {
+        self.selector = selector
+        self.storedPath = storedPath
+        self.link = link
+        self.isFolder = isFolder
+        self.missingPath = missingPath
+    }
+
+    /// The report: `no entry “X”`, and where its path leads through a link (`: “L” is a link; the entry is stored as
+    /// “Y”`, `the entries are stored beneath “Y”` for a folder, or `nothing is stored as “Y”`).
+    public var description: String {
+        var text = "no entry “\(selector)”"
+        guard let link else { return text }
+        text += ": “\(link)” is a link; "
+        if let storedPath {
+            text += isFolder ? "the entries are stored beneath “\(storedPath)”" : "the entry is stored as “\(storedPath)”"
+        } else if let missingPath {
+            text += "nothing is stored as “\(missingPath)”"
+        } else {
+            text += "it doesn’t resolve inside the archive"
+        }
+        return text
+    }
+}
+
+extension PathClaims {
+    /// `selector` (unmatched) with where its literal `forms` lead through symbolic links (``UnmatchedSelector``): the
+    /// first form that passes a link, preferring one that reaches something stored. Link resolution is case-exact.
+    func unmatched(_ selector: ArchivePath, forms: [ArchivePath], links: some SymbolicLinkTargets) -> UnmatchedSelector {
+        var best = UnmatchedSelector(selector: selector)
+        for form in forms where form.count > 0 && form.count <= LinkResolver.maximumPathLength {
+            var trace = ResolutionTrace()
+            // Unsafe: the form's bytes, which `forms` keeps alive for the call.
+            let resolution = unsafe resolve(form.buffer, hops: 0, followingLast: true, in: links, trace: &trace)
+            guard let firstLink = trace.firstLink else { continue }
+            var found = UnmatchedSelector(selector: selector, link: ArchivePath(bytes: firstLink))
+            switch resolution {
+            case .entry:
+                found.storedPath = ArchivePath(bytes: trace.path)
+                found.isFolder = trace.isFolder
+                return found
+            case let .impliedFolder(path):
+                found.storedPath = ArchivePath(bytes: path)
+                found.isFolder = true
+                return found
+            case let .unclaimed(path):
+                found.missingPath = ArchivePath(bytes: path)
+            case .failed:
+                break
+            }
+            if best.link == nil || best.missingPath == nil && found.missingPath != nil { best = found }
+        }
+        return best
     }
 }
 
 extension EntrySelection {
     /// The names a selector stands for as a literal path, to resolve through links: its escapes removed where the
     /// selection took them so (not with `literal`), in each normalization form.
-    func literalForms(of selector: ArchivePath) -> [ArchivePath] {
-        let named = unescapedSelectors.contains(selector) ? Self.unescaped(selector) : selector
+    func literalForms(ofSelector index: Int) -> [ArchivePath] {
         var forms: [ArchivePath] = []
-        Self.appendNormalizationForms(of: named, in: NameArena(chunkSize: 0), to: &forms)
+        Self.appendNormalizationForms(of: namedPath(ofSelector: index), in: NameArena(chunkSize: 0), to: &forms)
         return forms
+    }
+
+    /// ``literalForms(ofSelector:)`` for a selector known by its bytes only (an ``UnmatchedSelector``): its first
+    /// index (the same bytes given as a glob and as a literal path take the first one's reading).
+    func literalForms(of selector: ArchivePath) -> [ArchivePath] {
+        // Searched only for bytes some selector was unescaped for (rare): no scan per selector of a long list.
+        guard unescapedPaths.contains(selector), let index = selectors.firstIndex(of: selector) else {
+            var forms: [ArchivePath] = []
+            Self.appendNormalizationForms(of: selector, in: NameArena(chunkSize: 0), to: &forms)
+            return forms
+        }
+        return literalForms(ofSelector: index)
+    }
+
+    /// The path selector `index` names: escapes removed where the selection took them so (a glob's literal path), else
+    /// the selector as given.
+    func namedPath(ofSelector index: Int) -> ArchivePath {
+        unescapedSelectors.contains(index) ? Self.unescaped(selectors[index]) : selectors[index]
     }
 }
 
@@ -625,18 +905,63 @@ public struct LinkResolver: Sendable {
     /// What `path` leads to (``resolve(_:followingLast:)``, an implied folder included).
     func destination(of path: ArchivePath, followingLast: Bool = true) -> Destination? {
         guard path.count <= Self.maximumPathLength else { return nil }
-        // Unsafe: the name's bytes, copied within the call.
-        return destination(claims.resolve([unsafe Array(path.buffer)], hops: 0, followingLast: followingLast, in: catalog))
+        // Unsafe: the name's bytes, which `path` keeps alive for the call.
+        return unsafe destination(claims.resolve(path.buffer, hops: 0, followingLast: followingLast, in: catalog))
     }
 
     /// What the symbolic link at `position` leads to (``target(ofLink:)``, an implied folder included).
     func destination(ofLink position: Int) -> Destination? {
+        var trace = PathClaims.ResolutionTrace(records: false)
+        guard let resolution = linkResolution(ofLink: position, trace: &trace) else { return nil }
+        return destination(resolution)
+    }
+
+    /// What the target of the symbolic link at `position` resolves to from the link's folder (`nil` for no target, an
+    /// absolute one, or one too long), with what it passed in `trace`.
+    private func linkResolution(ofLink position: Int, trace: inout PathClaims.ResolutionTrace) -> PathClaims.Resolution? {
         guard let target = catalog[position].linkTarget, target.count > 0, target.count <= Self.maximumPathLength else { return nil }
-        // Unsafe: the names' bytes, copied within the call.
-        guard unsafe target.buffer.first != 0x2F else { return nil }
-        let name = unsafe Array(catalog.path(at: position).buffer)
-        let folder = name.lastIndex(of: 0x2F).map { Array(name[..<$0]) } ?? []
-        return unsafe destination(claims.resolve([folder, PathClaims.target(Array(target.buffer))], hops: 1, followingLast: true, in: catalog))
+        // Unsafe: the target's first byte (it has one).
+        guard unsafe target.buffer[0] != 0x2F else { return nil }
+        let name = catalog.path(at: position)
+        let slash = name.bytes.lastByteOffset(of: 0x2F, in: 0..<name.count) ?? 0
+        // Unsafe: the name's bytes up to its last `/` and the target's, kept alive by `name` and `target` for the call.
+        return unsafe claims.resolve(
+            target.buffer, after: UnsafeRawBufferPointer(rebasing: name.buffer[..<slash]), isTarget: true, hops: 1, followingLast: true, in: catalog,
+            trace: &trace
+        )
+    }
+
+    /// What resolving `path` gives and passes, as text: `entry N followed=B PATH[ folder]`, `implied PATH folder`,
+    /// `unclaimed PATH`, or `failed`, then ` link=` and the first link passed (`-` for none). What differential tests
+    /// compare against a reference resolution.
+    package func resolutionDescription(of path: ArchivePath, followingLast: Bool) -> String {
+        var trace = PathClaims.ResolutionTrace()
+        // Unsafe: the name's bytes, which `path` keeps alive for the call.
+        return unsafe Self.describe(claims.resolve(path.buffer, hops: 0, followingLast: followingLast, in: catalog, trace: &trace), trace)
+    }
+
+    /// ``resolutionDescription(of:followingLast:)`` for the target of the symbolic link at `position` from its folder;
+    /// `nil` when it has no target, an absolute one, or one too long.
+    package func resolutionDescription(ofLink position: Int) -> String? {
+        var trace = PathClaims.ResolutionTrace()
+        return linkResolution(ofLink: position, trace: &trace).map { Self.describe($0, trace) }
+    }
+
+    /// The claim of the path `name` (normalized bytes): its entry (`-1` for a folder only implied) and whether it's a
+    /// folder; `nil` if nothing claims it.
+    package func claim(of name: [UInt8]) -> (entry: Int, isFolder: Bool)? {
+        claims.claim(name[...]).map { ($0.entry, $0.isFolder) }
+    }
+
+    private static func describe(_ resolution: PathClaims.Resolution, _ trace: PathClaims.ResolutionTrace) -> String {
+        func text(_ bytes: [UInt8]) -> String { String(decoding: bytes, as: UTF8.self) }
+        let outcome = switch resolution {
+        case let .entry(entry, followedLink): "entry \(entry) followed=\(followedLink) \(text(trace.path))\(trace.isFolder ? " folder" : "")"
+        case let .impliedFolder(path): "implied \(text(path)) folder"
+        case let .unclaimed(path): "unclaimed \(text(path))"
+        case .failed: "failed"
+        }
+        return "\(outcome) link=\(trace.firstLink.map(text) ?? "-")"
     }
 
     private func destination(_ resolution: PathClaims.Resolution) -> Destination? {
@@ -740,8 +1065,8 @@ struct WalkLinkResolution {
     private(set) var outcomes: [Outcome] = []
 
     init(_ selection: EntrySelection) {
-        for (selector, path) in selection.selectors.enumerated() {
-            for form in selection.literalForms(of: path) {
+        for selector in selection.selectors.indices {
+            for form in selection.literalForms(ofSelector: selector) {
                 // Unsafe: the form's bytes, copied within the call.
                 let bytes = unsafe Array(form.buffer)
                 let probe = probes.count
@@ -776,7 +1101,9 @@ struct WalkLinkResolution {
             due += probes
         }
         for probe in due where !matched[probes[probe].selector] && !outcomes.contains(where: { $0.selector == probes[probe].selector }) {
-            switch claims.resolve([probes[probe].form], hops: 0, followingLast: true, in: catalog) {
+            // Unsafe: the form's bytes, read within the call.
+            let resolution = probes[probe].form.withUnsafeBytes { unsafe claims.resolve($0, hops: 0, followingLast: true, in: catalog) }
+            switch resolution {
             case let .entry(position, followedLink):
                 // An alias landing on a hard link gives its data entry's item, as the catalog's resolver does.
                 let arriving = position == entry && !(followedLink && catalog.kinds[position] == .hardLink)
@@ -798,15 +1125,15 @@ struct LinkPlan {
     var names: [Int: [ArchiveItem]] = [:]
     /// Items given without contents (links that don't resolve, folders) or as empty files (empty clusters' names).
     var withoutContents: [(item: ArchiveItem, verification: Verification)] = []
-    /// Selectors no link reaches either.
-    var unmatched: [ArchivePath] = []
+    /// Selectors no link reaches either, with where their paths lead through links.
+    var unmatched: [UnmatchedSelector] = []
     /// Whether something didn't resolve: a catalog of a walk stopped early may lack what it names.
     var hasUnresolved = false
     /// Expected bytes: each data entry's size, once per item given it.
     var expectedBytes = 0
     var itemCount = 0
 
-    init(_ resolver: LinkResolver, deferred: [ArchiveItem], unmatched selectors: [ArchivePath], selection: EntrySelection?, given: Set<Int>) {
+    init(_ resolver: LinkResolver, deferred: [ArchiveItem], unmatched selectors: [UnmatchedSelector], selection: EntrySelection?, given: Set<Int>) {
         let catalog = resolver.catalog
         let subtrees = selection?.scope == .subtrees
         var bare: Set<Int> = []
@@ -871,16 +1198,18 @@ struct LinkPlan {
                 give(data, as: link)
             }
         }
-        for selector in selectors {
+        for unmatchedSelector in selectors {
+            let selector = unmatchedSelector.selector
             // Its literal path (escapes removed where it was compiled so), in whichever normalization form resolves.
             let forms = selection?.literalForms(of: selector) ?? [selector]
             switch forms.lazy.compactMap({ resolver.destination(of: $0) }).first {
             case let .impliedFolder(folder)? where subtrees:
                 giveSubtree(of: folder)
             case nil, .impliedFolder?:
-                // An implied folder has no entry to give (a later one may name it).
+                // An implied folder has no entry to give (a later one may name it). Where the path passed a link, the
+                // report says where resolving it got to (a link leading where nothing is stored, a folder for `cat`).
                 hasUnresolved = true
-                unmatched.append(selector)
+                unmatched.append(resolver.claims.unmatched(selector, forms: forms, links: catalog))
             case let .entry(data)? where catalog.kinds[data] == .directory:
                 giveBare(catalog[data], .unchecked(.noContents))
                 if subtrees { giveSubtree(of: path(of: data)) }

@@ -295,4 +295,19 @@ enum Duplicates {
         #expect(try await !names([(.file("Folder/a"), "a"), (.file("folder/b"), "b")]).isSingle)
         #expect(try await !names([(.file("one"), "a"), (.file("two"), "b")]).isSingle)
     }
+
+    /// With components stripped (`options.disk.strippedComponents`), the names are counted after stripping; an entry
+    /// with none left is neither counted nor made.
+    @Test func topLevelNamesAreCountedAfterStripping() async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zDuplicates")
+        defer { directory.remove() }
+        var options = SevenZipExtractionOptions()
+        options.disk.strippedComponents = 2
+        let items: [(Crafted.Entry, String)] = [(.file("a/short"), "s"), (.file("a/b/c/x"), "x"), (.file("a/b/c/y"), "y")]
+        let archive = try Crafted.open(Crafted.stored(items), named: "strip.7z", in: directory)
+        let (summary, root) = try await Fixtures.extract(archive, into: directory, options: options)
+        #expect(summary.report.topLevelNames.isSingle && summary.report.topLevelNames.first == Array("c".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path(percentEncoded: false)) == ["c"])
+        #expect(summary.report.files == 2 && summary.failures.isEmpty)
+    }
 }

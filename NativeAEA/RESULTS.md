@@ -7,6 +7,84 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-19 peak memory: mapped segments by default, a window of three times the decoders (M3 Ultra 24P+8E, macOS 27.3, `Tools/compare-runs`, 2 interleaved rounds, a lightly loaded machine)
+
+Inspect follow-ups, item 5. The peaks were the configured window,
+not a leak: segments in flight (decoders + `extraBuffers`) × 16 MiB, plus each decoder's read buffer for positioned
+reads. Two changes:
+
+- **Segments mapped by default on internal volumes** (`AEAReadOptions.input` is optional;
+  `resolvedInput(encrypted:mappingCanFault:)`): an unencrypted archive's decoders read the mapping and need no read
+  buffer (32 × 16 MiB). Encrypted archives stay on positioned reads (decrypting needs a writable copy either way), and
+  so do archives on volumes where a mapping can raise `SIGBUS` (Disk's new `InputFile.mappingCanFault`, one
+  `fstatfs`): file systems where a truncated mapping faults (FAT, exFAT; measured 2026-11-23: APFS and HFS+ keep a
+  truncated mapping's bytes), network volumes (`MNT_LOCAL` clear), and removable storage (`MNT_REMOVABLE`: external
+  disks and disk images, whose removal under a mapping faults where positioned reads throw; the app opens archives
+  from anywhere). The 2026-11-22 decision to keep `read` was for that SIGBUS; the volume check answers it without a
+  private copy. `unwrap --read-mode` is optional (unset: the archive's choice).
+- **Readers that write nothing hold three times the decoders, not four** (`resolvedExtraBuffers(held:)`); `cat` stays
+  at twice (NativeArchives' `aeaReadOptions`), an extraction at 8.
+
+Xcode 27.3 RC `.aea` (min wall, peak footprint; `default` the old defaults, `map` the mapping alone, `32:N:map` 32
+decoders, N extra buffers, mapped; the measurement agent's sweep, `~/Scratch/aea-memory.noindex/*.tsv`):
+
+| Command | Old default | Mapped | Mapped, 3× (96) | Mapped, 2× (64) |
+|---|---|---|---|---|
+| `test` | 1.86 s, 3,003 MiB | 1.88 s, 2,587 MiB | 1.87 s, 2,075 MiB | 1.91 s, 1,563 MiB |
+| `list` | 1.89 s, 3,034 MiB | 1.88 s, 2,630 MiB | 1.89 s, 2,121 MiB | 1.92 s, 1,607 MiB |
+| `cat` Info.plist (2×) | 1.76 s, 2,057 MiB | 1.78 s, 1,616 MiB | | |
+| `extract` (8) | 8.03–9.05 s, 1,464–1,477 MiB | 8.20–8.83 s, 1,255–1,258 MiB | | |
+
+Before choosing 3× for every reader, `.xip` verification (where four times was first chosen, 2026-12-05) at four
+times against three, 32 decoders, `unwrap test --extra-buffers 128|96`:
+
+| Archive | 4× (128) | 3× (96) |
+|---|---|---|
+| Xcode 27.2 RC `.xip` | 1.59–1.69 s, 2,739 MiB | 1.57–1.60 s, 2,228 MiB |
+| Xcode 27.3 RC `.xip` | 1.59–1.71 s, 2,741 MiB | 1.59–1.60 s, 2,223 MiB |
+
+No slower, 0.5 GiB less: three times for every format.
+
+**Later the same day: the mapping cost extraction 8.5% until each segment was asked for whole.** The full comparison
+(`Unwrap/COMPARISONS.md`, 2026-12-19) flagged the `.aea` at +24%, then +10% in a re-run with 8 runs. An A/B on one
+binary, `--read-mode read` against the mapped default (`Unwrap/Scripts/compare-cli --old WRAPPER`, 8 runs in two
+passes, interleaved; `~/Scratch/aea-readmode.noindex/`): 8.41 ± 0.63 s read, 9.13 ± 0.33 s mapped, +4.2 s CPU, the
+same instructions within 1%. The sweep above had 2 rounds and missed it. The archive was warm, so the cost was the
+kernel's: 32 decoders faulting through one mapping a page at a time. Two variants against positioned reads (6 runs each,
+one experimental build, a temporary environment switch since removed):
+
+| Mapping | Time | CPU | Peak memory |
+|---|---:|---:|---:|
+| `.sequential` (as above) | +8.5% | +4.2 s | 1,469 → 1,259 MiB |
+| `.random` advice | +7.4% | +1.1 s | 1,494 → 1,256 MiB |
+| `.sequential`, `MADV_WILLNEED` over each segment before it's read | +0.7% (σ 0.48 s) | −0.6 s | 1,443 → 1,254 MiB |
+
+Kept: `AEASegmentStage.storedBytes(of:)` asks for the segment (`MappedFile.willNeed`, one `madvise` per segment, 624
+for Xcode) before handing it to the decoder. Extraction keeps the 190 MiB saving at the speed of positioned reads.
+
+### What a stopped read still decodes (`unwrap cat`, Xcode 27.3 RC `.aea`, same machine, 3 runs each, release build)
+
+`cat` of one entry costs what decoding ran ahead of the walk, not decoding after the stop. Counted with a temporary
+counter (segments started, decoded; removed after): no segment decode starts after `stop` (the engine's `limit` and
+the closed pool), decodes in flight finish (no check inside a segment: a 16 MiB xz segment is one `decompressAll`),
+and the process exits once they have.
+
+| Entry | Wall | Instructions | Peak footprint | Consumer's segment at stop | Started (= finished) | In flight at stop | Stop → decoders done |
+|---|---|---|---|---|---|---|---|
+| `…/Accessibility Inspector.app/Contents/Info.plist` (entry 22) | 0.32–0.34 s | 65.1 G | 1,637 MB | 0 | 97 | 28 | 76 ms |
+| `Xcode.app/Contents/Info.plist` (entry 155,894 of 167,552) | 1.92–1.97 s | 431–466 G | 1,689–1,694 MB | 478 of 624 | 544–571 | 26–28 | 115–238 ms |
+
+The 97 started for the first entry are the whole window: 32 decoders + 64 extra (`cat`'s 2×) + the consumer's;
+segment 0 took 246 ms, so 69 others finished first. For the late entry, the window was 66–93 segments ahead, part of it
+the tail claimed largest first (highest index decoded 610–621): that fill state is the 35 G spread between runs.
+In flight at the stop is at most one segment per decoder; abandoning those would need a stop polled inside the
+decoder (per LZMA2 chunk in BytesCompression's `LZMA2Decoder.decompressAll`, and the engine's `BlockContext` passing
+its `limit`): up to 0.24 s of wall and ~14 segments of CPU here, not done (outside NativeAEA). The rest is the window,
+which is what makes a whole read fast. Kept: `ContentReadCounter.segmentsDecoded` (`AEAReadOptions.decodeCounter`,
+`package`), with `ContentsAtTests.stoppedWalksDecodeAtMostTheirWindow` (16 KiB segments, 2 decoders, 2 extra: a walk
+stopped at its first entry decodes at most 2 + 2 + 2 + 1 segments; broken once by not stopping on `.stopWalk`). (Twice was 1.5–2% slower on the `.aea`; 24 decoders,
+performance cores only, was 14–17% slower listing and verifying, and within the noise extracting.)
+
 ## 2026-12-12 plain XAR (`XARArchive`; baseline `xar`; M3 Ultra 24P+8E, macOS 27.2.1, Xcode 27.3, a lightly loaded machine)
 
 `XARArchive` reads plain `.xar` files (`.pkg` is recognized and refused by NativeArchives). Opening one maps the file,
@@ -48,10 +126,13 @@ bsdtar's `--format xar --options xar:compression=xz` (54.8 MB). Each tool extrac
 - With xz, it is 5× faster in wall time for 6% more instructions: one xz decoder per writer, a window each.
 - Its xz peak (151 MiB) is those writers' windows. bsdtar decodes one member at a time.
 
-Review (`Writeups/XAR-Lzip-Brotli-Plan-2026-12-12.md`, "Step 4's review") checks are in `XARForgeryTests`:
+The review's checks are in `XARForgeryTests`:
 - `failuresAreBounded`: a 26 KB TOC no longer lists 180 MB of failures.
 - `hardLinks`: duplicate ids, links to a symbolic link, links out of order in folders.
 - `tableOfContents`: a TOC size past deflate's ratio.
+
+`.pkg`/`.mpkg` stay unsupported by the user's decision (opening one as plain XAR would be one line); ACLs and
+`FinderCreateTime` aren't restored.
 
 ## 2026-12-11 malloc round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
@@ -178,7 +259,7 @@ unchanged (±4, ±6, SDK ±1%). `thresholds check` passes. (The StreamArchive an
 
 ## 2026-12-10: expected work through Disk (baselines `phasec3-aea-before` → `phasec3-aea-after`, under load)
 
-`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase C3: the walker's planned totals are Disk's `ExpectedWork`;
+`NativeArchives/ARCHITECTURE.md`'s shared shape, phase C3: the walker's planned totals are Disk's `ExpectedWork`;
 `limitExceeded` reads "needs more memory to decompress than allowed"; tests take `.diskLifetimes` from `DiskTesting`.
 M3 Ultra, macOS 27.2.1, load average 18–37: instructions and mallocs only.
 
@@ -361,7 +442,7 @@ file-system permit resumed: 94,360 wakes from `swift_task_enqueueGlobalImpl`, 13
 
 ## 2026-11-28, step 8: record macros, cpio headers by word (baselines `macro-before` → `macro-p2b` … `macro-p6`, M1 Max)
 
-Writeups/Macros-Plan-2026-11-28.md. New rows: "Parse headers: cpio odc 4,000" and "… newc 4,000" (headers alone,
+New rows: "Parse headers: cpio odc 4,000" and "… newc 4,000" (headers alone,
 parsed from memory: the extraction rows are file-system work).
 
 | Row | Before | After | |
@@ -377,7 +458,7 @@ stayed. `HeaderErrorTests` pins every root header, prologue, XAR header, and ent
 
 ## 2026-11-27/28, step 7: an archive's own duplicate names (baselines `step7-before` → `step7-after`, M1 Max, under load)
 
-`Writeups/Leftovers-Plan-2026-11-27.md`, decisions 2 and 6. Disk decides what two entries that are one item do
+Disk decides what two entries that are one item do
 (`ExtractionSettings.duplicates`, folded and confirmed by the volume); NativeAEA's walkers pass every entry on whole,
 and its options carry the policy (`AEAExtractionOptions.disk`). No code here changed for the policy itself;
 `AEAStatistics` gained `duplicatesDropped`, `topLevelNames` (Disk's report: Archive Utility's one-item-or-a-folder
@@ -447,7 +528,7 @@ total (6).
 
 ## 2026-11-27, later: tar, cpio, parallel decoding, the review (M1 Max, idle)
 
-Step 6's rest (`Writeups/Archives-Plan-2026-11-27.md` has every table and the review). `StreamArchive` walks tar and cpio
+Step 6's rest (`NativeArchives/RESULTS.md` has every table and what the review left). `StreamArchive` walks tar and cpio
 (`TarWalker`, `CpioWalker`), plain or compressed; `CompressedFile` and `StreamArchive` decode through
 BytesCompressionAsync's `ParallelStreamSource` (xz blocks, Zstandard frames, bzip2 blocks at once). Through
 `nunarchive -d`, against each format's tools (`hyperfine`, warm cache, output on the same SSD):
@@ -470,7 +551,7 @@ BytesCompressionAsync's `ParallelStreamSource` (xz blocks, Zstandard frames, bzi
 
 ## 2026-11-27: single compressed files (`CompressedFile`; baseline `single-files`, M1 Max)
 
-Step 6 of `Writeups/Archives-Plan-2026-11-27.md`: `.gz`, `.bz2`, `.xz`, `.zst`, and `.lzma` decoded in order by
+Step 6 of the archive layer (`NativeArchives/RESULTS.md`): `.gz`, `.bz2`, `.xz`, `.zst`, and `.lzma` decoded in order by
 BytesCompressionAsync's `StreamBlockSource` (one task, a `ChunkedDecompressor`, copied into 1 MiB pool buffers) and
 written by Disk's writers as one file in pieces (`Planner.beginStreamedFile`: the size is known only when the stream
 ends, so each piece is queued when the next arrives). Through `nunarchive -d`, against each format's tools, `hyperfine`
@@ -512,7 +593,7 @@ for byte first):
 
 ## 2026-11-25: buffer leases and the standard library's `Continuation` (baselines `async-before` → `async-after`, M1 Max)
 
-Open items 6 and 26 (`Writeups/Async-Leases-Plan-2026-11-25.md`): a `DecodedBlock` is noncopyable and holds its buffer
+Open items 6 and 26: a `DecodedBlock` is noncopyable and holds its buffer
 as a `BlockBufferPool.Buffer` lease, released when the block is dropped. The walkers keep the previous chunk as
 `previous: DecodedBlock?` (`previous = consume chunk` releases the one before, as the index's explicit release did);
 `decrypt` lets each block's lease end with its iteration; `prepare`'s peek holds a reference of its own; the runner's
@@ -601,7 +682,7 @@ the `.aea`, 91 MB for the `.xip`), and each extraction first requires `Tools/dis
 
 ## 2026-11-24, latest: `pbz` headers through `PBZ.header`, the carry region ours to size (fix plan D1, D8)
 
-`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` D1 and D8 (review §3.3, §3.12), with BytesCompression's API:
+`Writeups/BytesCompression-Review-2026-11-23.md` §3.3 and §3.12, with BytesCompression's API:
 
 - **One `pbz` header reader.** The three places that read a `pbz` stream's header (the first AEA segment in
   `AEAPayload`, an `.aar` in `AppleArchiveFile.init`, a `.xip`'s content) each detected the magic, checked the length,

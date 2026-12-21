@@ -3,7 +3,8 @@
 # repository root. A fresh clone trusts this file once: `mise trust Unwrap/mise.toml`.
 #
 #   mise run build [--release] [XCODEBUILD_ARG...]   Debug build ("Unwrap Debug.app"), or Release ("Unwrap.app")
-#   mise run test [--release] [XCODEBUILD_ARG...]    the tests
+#   mise run test [--release | --archives | --ui | --all] [XCODEBUILD_ARG...]   the unit tests (Debug: immediate), the
+#                                                    real-archive tests or the UI tests (Release), or all three
 #   mise run version [--bump PART | --set X.Y.Z] [--build N]   print or change the version and build number
 #   mise run archive [--bump PART] [--notarize [--publish]] [--profile NAME] [--xcode APP] [--output DIR]   the
 #                                                    distributable: Release archive, Developer ID export, notarization's
@@ -68,7 +69,7 @@ xcode() {
   log=${LOG:-$PWD/.build/$action-$config.log}
   [ "$action" = test ] && set -- -enableCodeCoverage NO "$@"
   mkdir -p "$PWD/.build" || return 2
-  xcodebuild -scmProvider system -project Unwrap.xcodeproj -scheme Unwrap -configuration "$config" \
+  xcodebuild -scmProvider system -project Unwrap.xcodeproj -scheme "${SCHEME:-Unwrap}" -configuration "$config" \
     -derivedDataPath "$dd" -destination 'platform=macOS' "$@" "$action" > "$log" 2>&1
   rc=$?
   stale=$(stale_modules "$dd" "$config")
@@ -78,7 +79,7 @@ xcode() {
         "$dd/Build/Products/"*.swiftmodule) echo "stale product module, removed: $product"; rm -r "$product" ;;
       esac
     done <<< "$stale"
-    xcodebuild -scmProvider system -project Unwrap.xcodeproj -scheme Unwrap -configuration "$config" \
+    xcodebuild -scmProvider system -project Unwrap.xcodeproj -scheme "${SCHEME:-Unwrap}" -configuration "$config" \
       -derivedDataPath "$dd" -destination 'platform=macOS' "$@" "$action" > "$log" 2>&1
     rc=$?
   fi
@@ -108,21 +109,35 @@ check_app() {
 # (CFBundleVersion, a build number that only goes up), set on each target in the project file. That file is JSON with
 # trailing commas, which jq and yq refuse, so it's read and written by line, its formatting kept.
 PROJECT=Unwrap.xcodeproj/project.xcproj
+# The same version for the `unwrap` tool, both its builds (the package's and the app's embedded copy): literals in
+# UnwrapCommand, written with the project's and checked against them.
+TOOL_VERSION=../NativeArchives/Sources/UnwrapCommand/Version.swift
 
-# project_versions: prints the version and the build number, tab-separated; fails unless every target agrees.
+# project_versions: prints the version and the build number, tab-separated; fails unless every target agrees, and the
+# tool's version file with them.
 project_versions() {
-  perl -ne '
+  local project tool
+  project=$(perl -ne '
     $m{$1}++ if /^\s*"MARKETING_VERSION": "([^"]*)",\s*$/;
     $b{$1}++ if /^\s*"CURRENT_PROJECT_VERSION": "([^"]*)",\s*$/;
     END {
       my @m = sort keys %m;
       my @b = sort keys %b;
       if (@m == 1 && @b == 1) { print "$m[0]\t$b[0]\n" }
-      else { print STDERR "version: the targets disagree: MARKETING_VERSION (@m), CURRENT_PROJECT_VERSION (@b)\n"; $? = 1 }
-    }' "$PROJECT"
+      else { print STDERR "version: the targets disagree: MARKETING_VERSION (@m), CURRENT_PROJECT_VERSION (@b)\n"; exit 1 }
+    }' "$PROJECT") || return 1
+  tool=$(perl -ne '
+    $v = $1 if /^\s*public static let version = "([^"]*)"\s*$/;
+    $b = $1 if /^\s*public static let build = "([^"]*)"\s*$/;
+    END { print "$v\t$b\n" if defined $v && defined $b }' "$TOOL_VERSION") || return 1
+  if [ "$project" != "$tool" ]; then
+    echo "version: the app is ${project/$'\t'/ build } but the unwrap tool ($TOOL_VERSION) is ${tool:+${tool/$'\t'/ build }}${tool:-unreadable}: mise run version --set VERSION --build N sets both" >&2
+    return 1
+  fi
+  echo "$project"
 }
 
-# set_versions VERSION BUILD: sets both on every target.
+# set_versions VERSION BUILD: sets both on every target, and in the tool's version file.
 set_versions() {
   local tmp
   [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version: $1 isn't MAJOR.MINOR.PATCH" >&2; return 2; }
@@ -133,10 +148,20 @@ set_versions() {
       $n += s/^(\s*"CURRENT_PROJECT_VERSION": ")[^"]*(",\s*)$/$1$ENV{BUILD}$2/;
       END { $? = $n >= 2 ? 0 : 1 }' "$PROJECT" > "$tmp"; then
     cat "$tmp" > "$PROJECT" # rewritten in place: the file keeps its mode
-    rm -f "$tmp"
   else
     rm -f "$tmp"
     echo "version: no version settings in $PROJECT" >&2
+    return 1
+  fi
+  if VERSION=$1 BUILD=$2 perl -pe '
+      $n += s/^(\s*public static let version = ")[^"]*("\s*)$/$1$ENV{VERSION}$2/;
+      $n += s/^(\s*public static let build = ")[^"]*("\s*)$/$1$ENV{BUILD}$2/;
+      END { $? = $n == 2 ? 0 : 1 }' "$TOOL_VERSION" > "$tmp"; then
+    cat "$tmp" > "$TOOL_VERSION"
+    rm -f "$tmp"
+  else
+    rm -f "$tmp"
+    echo "version: no version literals in $TOOL_VERSION" >&2
     return 1
   fi
 }
@@ -214,7 +239,8 @@ team_requirement() {
 }
 
 # preflight APP: what the notary service and Gatekeeper require of a Developer ID app, checked here (nothing is sent):
-# the Release bundle, a MAJOR.MINOR.PATCH version and a numeric build, no coverage counters, a signature codesign
+# the Release bundle, a MAJOR.MINOR.PATCH version and a numeric build (the embedded tool's --version the same), no
+# coverage counters, a signature codesign
 # --strict accepts, and every Mach-O signed with a Developer ID Application certificate, a secure timestamp, the
 # team's requirement satisfied (team_requirement), and the Hardened Runtime, without get-task-allow (nor, on Contents/Helpers' tool, a profile's application identifier). Not `syspolicy_check notary-submission`: on macOS 27.2.1 it rejected every
 # export ("Gatekeeper rejected this file"; SecAssessmentCreate returns -50), including 1.0.0 (1), which the notary
@@ -229,6 +255,10 @@ preflight() {
   [ "$id" = com.jonshier.Unwrap ] || { echo "preflight: $id isn't the Release build (com.jonshier.Unwrap)"; failed=1; }
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "preflight: version $version isn't MAJOR.MINOR.PATCH (mise run version)"; failed=1; }
   [[ $build =~ ^[0-9]+$ ]] || { echo "preflight: build $build isn't a number (mise run version)"; failed=1; }
+  # The embedded tool's version is UnwrapCommand's literals, not this Info.plist: the release must say the same.
+  info=$("$app/Contents/Helpers/unwrap" --version 2>&1)
+  [ "$info" = "unwrap $version ($build)" ] ||
+    { echo "preflight: Contents/Helpers/unwrap --version says \"$info\", not \"unwrap $version ($build)\" (mise run version)"; failed=1; }
   check_app "$app" || failed=1
   codesign --verify --deep --strict "$app" 2>&1 || { echo "preflight: codesign --verify --deep --strict failed"; failed=1; }
   while IFS= read -r -d '' file; do
@@ -644,22 +674,69 @@ check_app "$(built_app "$config")"
 '''
 
 [tasks.test]
-description = "Run the app's tests (Debug, or --release)"
+description = "Run the app's tests: the unit tests (Debug, or --release), --archives, --ui, or --all"
 quiet = true
 shell = "bash -c"
 usage = '''
-flag "--release" help="test the Release build"
+flag "--release" help="the unit tests on the Release build"
+flag "--archives" help="the real-archive tests (UnwrapArchiveTests: TestData's archive-coverage set, archives made with the system's tools), on the Release build"
+flag "--ui" help="the UI tests (UnwrapUITests: the Release app driven through XCUIAutomation; takes over the screen)"
+flag "--all" help="the unit tests, then the archive tests, then the UI tests"
 arg "[xcodebuild_arg]..." var=#true help="more xcodebuild arguments (-only-testing:UnwrapTests/SUITE); options after --"
 '''
 run = '''
 {{vars.lib}}
 {% raw %}
-config=Debug
-[ "${usage_release:-}" = true ] && config=Release
+# The three sets: the unit tests (scripted clients, no files: immediate), in Debug; the archive tests and the UI tests
+# in Release (what ships, and the expansions at full speed). Each has its scheme and log: .build/test-SET-CONFIG.log.
 args=()
 eval "args=(${usage_xcodebuild_arg:-})" # mise quotes variadic arguments for the shell
-xcode "$config" test "${args[@]}" || exit
-check_app "$(built_app "$config")"
+run_set() { # run_set SCHEME CONFIG LOG_NAME
+  SCHEME=$1 LOG="$PWD/.build/$3-$2.log" xcode "$2" test "${args[@]}" || return
+  check_app "$(built_app "$2")"
+}
+# The UI tests' runner is sandboxed (it reads anywhere, writes only in its container), and the app may not open what's
+# in another app's container (nor, opened from the runner, what's in the repository): a folder the app works in, made
+# here in the user's temporary directory with clones of the archives the tests open, named to the runner by
+# TEST_RUNNER_UNWRAP_UI_WORK (xcodebuild passes
+# TEST_RUNNER_ variables to the runner without the prefix), removed after the run.
+run_ui() {
+  local work rc
+  # Not in $TMPDIR: the open panel took 13 s to take a file there (its tens of thousands of neighbours).
+  mkdir -p "$HOME/Scratch/unwrap-ui-tests.noindex" || return
+  work=$(mktemp -d "$HOME/Scratch/unwrap-ui-tests.noindex/UnwrapUITests.XXXXXX") || return
+  local name
+  for name in tree-raw.aar tree-ditto.zip tree-p5-none-4m.aea; do
+    if [ -f "../TestData/archive-coverage/$name" ]; then cp -c "../TestData/archive-coverage/$name" "$work/"; fi
+  done
+  # Folders of two, chosen together (every file in one: the panel's Select All).
+  local pair
+  for pair in inspect-pair expand-pair; do
+    mkdir "$work/$pair" || return
+    for name in tree-lzfse-1m.aar tree-zip-y.zip; do
+      if [ -f "../TestData/archive-coverage/$name" ]; then cp -c "../TestData/archive-coverage/$name" "$work/$pair/"; fi
+    done
+  done
+  # One runner process: each would launch the app, closing the one another drives (the suites are serialized within
+  # a process).
+  args+=(-parallel-testing-enabled NO)
+  TEST_RUNNER_UNWRAP_UI_WORK=$work run_set UnwrapUITests Release test-ui
+  rc=$?
+  # The coverage tree's expansion holds user-immutable files and read-only folders (its flags and modes cases).
+  case "$work" in */UnwrapUITests.??????) chflags -R nouchg "$work" && chmod -R u+w "$work" && rm -r "$work" ;; esac
+  return $rc
+}
+unit_config=Debug
+[ "${usage_release:-}" = true ] && unit_config=Release
+if [ "${usage_all:-}" = true ]; then
+  run_set Unwrap "$unit_config" test && run_set UnwrapArchiveTests Release test-archives && run_ui
+elif [ "${usage_archives:-}" = true ]; then
+  run_set UnwrapArchiveTests Release test-archives
+elif [ "${usage_ui:-}" = true ]; then
+  run_ui
+else
+  run_set Unwrap "$unit_config" test
+fi
 {% endraw %}
 '''
 

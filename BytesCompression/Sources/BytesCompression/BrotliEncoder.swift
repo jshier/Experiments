@@ -1227,119 +1227,24 @@ struct BrotliCode<let size: Int> {
     }
 
     /// Google's `BrotliStoreHuffmanTree`: the lengths run-length coded with repeat codes 16 and 17, those
-    /// symbols' own code (at most 5 bits), and its lengths with a fixed code.
+    /// symbols' own code (at most 5 bits, built by the length-limited builder), and its lengths with a fixed code;
+    /// the run lengths and the writing are `HuffmanCodeBuilder`'s, shared with the fragment encoder.
     private func storeComplex(to writer: inout BitWriter) {
-        let lengths = lengths.span
-        var items = InlineArray<720, UInt8>(repeating: 0)
-        var extras = InlineArray<720, UInt8>(repeating: 0)
-        var itemCount = 0
-        var end = size
-        while end > 0 && lengths[end &- 1] == 0 {
-            end &-= 1
-        }
-        // Decide whether runs pay, as Google does.
-        var zeroRuns = 0
-        var zeroRunCount = 1
-        var valueRuns = 0
-        var valueRunCount = 1
-        var index = 0
-        while index < end {
-            let value = lengths[index]
-            var run = 1
-            while index &+ run < end && lengths[index &+ run] == value {
-                run &+= 1
-            }
-            if run >= 3 && value == 0 { zeroRuns &+= run; zeroRunCount &+= 1 }
-            if run >= 4 && value != 0 { valueRuns &+= run; valueRunCount &+= 1 }
-            index &+= run
-        }
-        let runsForValues = size > 50 && valueRuns > valueRunCount &* 2
-        let runsForZeros = size > 50 && zeroRuns > zeroRunCount &* 2
-        func append(_ item: UInt8, _ extra: UInt8 = 0) {
-            items[itemCount] = item
-            extras[itemCount] = extra
-            itemCount &+= 1
-        }
-        /// Appends repeat codes for `count` more of a run (each code multiplies the previous one's count by 4,
-        /// or 8 for zeros, plus its own), most significant first.
-        func appendRepeats(_ code: UInt8, _ count: Int, extraBits: Int) {
-            var repetitions = count &- 3
-            let first = itemCount
-            while true {
-                append(code, UInt8(repetitions & ((1 &<< extraBits) &- 1)))
-                repetitions &>>= extraBits
-                if repetitions == 0 { break }
-                repetitions &-= 1
-            }
-            var low = first
-            var high = itemCount &- 1
-            while low < high {
-                let item = items[low]
-                items[low] = items[high]
-                items[high] = item
-                let extra = extras[low]
-                extras[low] = extras[high]
-                extras[high] = extra
-                low &+= 1
-                high &-= 1
-            }
-        }
-        var previous: UInt8 = 8
-        index = 0
-        while index < end {
-            let value = lengths[index]
-            var run = 1
-            if (value != 0 && runsForValues) || (value == 0 && runsForZeros) {
-                while index &+ run < end && lengths[index &+ run] == value {
-                    run &+= 1
-                }
-            }
-            var remaining = run
-            if value == 0 {
-                if remaining == 11 {
-                    append(0)
-                    remaining &-= 1
-                }
-                if remaining < 3 {
-                    for _ in 0..<remaining {
-                        append(0)
-                    }
-                } else {
-                    appendRepeats(17, remaining, extraBits: 3)
-                }
-            } else {
-                if previous != value {
-                    append(value)
-                    remaining &-= 1
-                }
-                if remaining == 7 {
-                    append(value)
-                    remaining &-= 1
-                }
-                if remaining < 3 {
-                    for _ in 0..<remaining {
-                        append(value)
-                    }
-                } else {
-                    appendRepeats(16, remaining, extraBits: 2)
-                }
-                previous = value
-            }
-            index &+= run
-        }
-        // The code-length code.
-        var counts = InlineArray<18, UInt32>(repeating: 0)
-        for item in 0..<itemCount {
-            counts[Int(items[item])] &+= 1
-        }
+        var items = InlineArray<size, UInt8>(repeating: 0)
+        var extras = InlineArray<size, UInt8>(repeating: 0)
+        var itemSpan = items.mutableSpan
+        var extraSpan = extras.mutableSpan
+        let (itemCount, counts) = HuffmanCodeBuilder.brotliRunLengths(lengths.span, items: &itemSpan, extras: &extraSpan)
+        // The code-length code: the fragment encoder's differs (Google's tree), the rest is shared.
         var used = 0
         var only = 0
         for symbol in 0..<18 where counts[symbol] != 0 {
             used &+= 1
             only = symbol
         }
-        var codeLengths = InlineArray<18, UInt8>(repeating: 0)
-        var codeCodewords = InlineArray<18, UInt32>(repeating: 0)
+        // Literals, not `init(repeating:)`, whose closure stayed out of line.
+        var codeLengths: InlineArray<18, UInt8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var codeCodewords: InlineArray<18, UInt32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         if used == 1 {
             codeLengths[only] = 1 // Sent as length 1; the symbols then take no bits.
         } else {
@@ -1347,34 +1252,11 @@ struct BrotliCode<let size: Int> {
             var codewordSpan = codeCodewords.mutableSpan
             HuffmanCodeBuilder.build(frequencies: counts.span, maximumLength: 5, lengths: &lengthSpan, codewords: &codewordSpan)
         }
-        // Its lengths in the fixed order, with the fixed code (values written least significant bit first).
-        let order = Brotli.codeLengthOrder
-        let fixedCodes: InlineArray<6, UInt8> = [0, 7, 3, 2, 1, 15]
-        let fixedLengths: InlineArray<6, UInt8> = [2, 4, 3, 2, 2, 4]
-        var stored = 18
-        if used > 1 {
-            while stored > 0 && codeLengths[Int(order[stored &- 1])] == 0 {
-                stored &-= 1
-            }
-        }
-        var skip = 0
-        if codeLengths[Int(order[0])] == 0 && codeLengths[Int(order[1])] == 0 {
-            skip = codeLengths[Int(order[2])] == 0 ? 3 : 2
-        }
-        writer.add(UInt64(skip), bitCount: 2)
-        for position in skip..<stored {
-            let length = Int(codeLengths[Int(order[position])])
-            writer.add(UInt64(fixedCodes[length]), bitCount: Int(fixedLengths[length]))
-            if position % 8 == 7 { unsafe writer.unsafeFlush() }
-        }
-        unsafe writer.unsafeFlush()
-        if used == 1 { codeLengths[only] = 0 }
-        for item in 0..<itemCount {
-            let symbol = Int(items[item])
-            writer.add(UInt64(codeCodewords[symbol]), bitCount: Int(codeLengths[symbol]))
-            if symbol == 16 { writer.add(UInt64(extras[item]), bitCount: 2) }
-            if symbol == 17 { writer.add(UInt64(extras[item]), bitCount: 3) }
-            unsafe writer.unsafeFlush()
-        }
+        // Unsafe: unchecked flushes. Safe: the code's description is part of its meta-block's estimate, which fits
+        // the staging buffer (see `storeSimple`).
+        unsafe HuffmanCodeBuilder.writeBrotliTree(
+            items: itemSpan.span.extracting(0..<itemCount), extras: extraSpan.span.extracting(0..<itemCount), codeLengths: codeLengths.span,
+            codewords: codeCodewords.span, to: &writer
+        )
     }
 }

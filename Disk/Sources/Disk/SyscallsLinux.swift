@@ -1,5 +1,5 @@
 // Disk's file system calls on Linux: the same `Sys` as Darwin's (`Syscalls.swift`), counted and failed the same way,
-// with Darwin's path flags made from Linux's calls (Writeups/Linux-Unwrap-Plan-2026-12-13.md).
+// with Darwin's path flags made from Linux's calls (Disk/ARCHITECTURE.md §10).
 //
 // - A path asked to resolve with no symbolic link anywhere (`O_NOFOLLOW_ANY`, `AT_SYMLINK_NOFOLLOW_ANY`,
 //   `RENAME_NOFOLLOW_ANY`) and inside the directory (`*_RESOLVE_BENEATH`) goes through `openat2` with

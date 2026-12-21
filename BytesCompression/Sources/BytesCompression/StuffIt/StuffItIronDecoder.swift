@@ -582,7 +582,7 @@ public struct StuffItIronDecoder: ~Copyable {
         let byte: Int = if parameters.ranking {
             unsafe Self.rank(index: index, runs: state.runs, base)
         } else {
-            Int(unsafe BZip2Stream.moveToFront(&front, list, index: index))
+            Int(unsafe MoveToFront.move(&front, list, index: index))
         }
         state.runs &+= 1
         let short = min(value, 3)

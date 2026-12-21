@@ -19,6 +19,64 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-20: small CRC-32, short-match copies without division, SE-0524 (`ci-w0-before` → `ci-w0-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
+
+Wave 0 of `Writeups/Codec-Improvements-Plan-2026-12-20.md` (items #3, C5, SE-0524). One run each, the machine
+otherwise lightly loaded (load ~3): instructions are exact, times ±5–10%. The CRC rows are 512 Ki checksums of the
+same input per iteration (new rows, added before the baseline), so they measure back-to-back throughput, where
+out-of-order execution overlaps one call's chain with the next.
+
+**#3: CRC-32 of 64–255 bytes folds with four accumulators.** Below the 256-byte threshold `_hardwareUpdate` ran one
+`crc32x` chain (3 cycles a word). Now 64–255 bytes take `_foldShort`: four 16-byte accumulators folded 64 bytes a
+step (`fold512`), combined with `fold128`, the remaining 16-byte blocks folded in, two `crc32x` to reduce, then the last
+0–15 bytes by `crc32x`/`crc32w`/`crc32h`/`crc32b` (no byte loop).
+
+| Row | Instructions | Time | ns per checksum |
+|---|---|---|---|
+| 64 B | 39.0 M → 36.0 M (−7.7%) | 2,290 → 1,694 µs (−26%) | 4.37 → 3.23 |
+| 96 B | (new) 45.0 M | 1,827 µs | 3.48 (single chain: 5.43) |
+| 128 B | 56.0 M → 51.0 M (−8.9%) | 3,396 → 2,087 µs (−39%) | 6.48 → 3.98 |
+| 200 B | 75.0 M → 62.0 M (−17%) | 5,370 → 2,357 µs (−56%) | 10.2 → 4.50 |
+| 255 B | 106 M → 80.0 M (−25%) | 9,273 → 2,595 µs (−72%) | 17.7 → 4.95 |
+| 256 KB | 8.41 M → 8.41 M | 403 → 422 µs (noise: same code) | |
+
+Chosen by measurement over the plan's first form, three interleaved `crc32x` chains merged by `pmull` with
+x^(8m − 33) (correct, every length 0–600 at 17 starts; probe baselines `ci-w0-probe-single`, `-chains`, `-fold`, one
+binary each, rows at 64/72/80/96/128/200/255 B):
+
+| Bytes | single chain | three chains | four-lane fold |
+|---|---|---|---|
+| 64 | 44 M, 2,316 µs | 47 M, 1,749 µs | 36 M, 1,710 µs |
+| 96 | 52 M, 2,849 µs | 57 M, 2,204 µs | 45 M, 1,842 µs |
+| 128 | 61 M, 3,527 µs | 65 M, 2,660 µs | 51 M, 2,109 µs |
+| 255 | 112 M, 9,298 µs | 98 M, 5,276 µs | 80 M, 2,611 µs |
+
+The chains do more instructions than one chain (three address streams, the merge) and stay bound by the one CRC unit
+(a `crc32x` per cycle at best); the fold puts the work on the four vector pipes. The fold already wins at 64 bytes,
+so the crossover is at or below 64: the threshold is 64 (`shortFoldThreshold`; under 64 there aren't four
+accumulators' worth: a two-lane fold for 32–63 is an open lead). Gate: `CRC32\._hardwareUpdate\(` requires
+`vector128,pmull,pmull2,eor3` (the inlined fold loop) besides `crc32x`; no `swift_once`, no calls but `_fold`'s.
+End to end this is small: about 10 ns saved per 200–255-byte checksum (1 ns at 64), against a file's creation in tens
+of microseconds; it shows only in in-memory work over many small records.
+
+**C5: `copyShortMatch` without divisions.** Matches over 32 bytes at distances 1–15 computed `16 − 16 % d` and
+`32 − 32 % d`; both now come from 30 bytes appended to `_shortMatchIndices` (step and start per distance, one `ldrh`).
+Bytes' back-reference rows: 3–32 B −2.9% instructions (137 K → 133 K), 3–258 B flat (35–38 K) with times within
+noise. Those rows pass a loop-invariant distance, so the compiler had hoisted the division out of their loop: the
+gain is in decoders, where the distance changes per match. Gates in `BytesCompression/codegen-gates.tsv` forbid
+`sdiv,udiv` in `InflateStream.decodeSymbols(64)?` and `BrotliStream.decodeCommands(Fast)?`; with a division put back
+both failed (`sdiv` in inflate's loop, `udiv` in Brotli's), so they bite. A Bytes-side gate on the benchmark's
+`copyBackReferences` was dropped: it passed with the division back (hoisted). BytesCompression's own before/after
+is measured in its wave-1 baselines.
+
+**SE-0524: the last two `withUnsafeTemporaryAllocation` sites** (`GroupShuffle.pack`, the staged `forEach` in
+`BytesReader`) now use `withTemporaryAllocation(of:capacity:)`: the output span zeroed once (`append(repeating: 0,
+count:)`), then rewritten per chunk through its `mutableSpan` (checked stores, a raw view for the vector loads and
+stores). Same machine code where it counts: the 36 `vector128` loops of the `forEach`, `groupWorkload`, and
+`groupWriteWorkload` specializations are unchanged instruction for instruction, and every row is +0.0%
+instructions (`forEach(Byte3/Byte6…)` 4.11 M / 2.19 M, `Write: Byte3/Byte6` 1.49 M / 3.93 M, `Bandwidth: Byte3/Byte6`
+4.07 M / 2.10 M), times within noise. Kept.
+
 ## 2026-12-11, mallocs round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
 A1's rows held on the quiet machine: Async append 4x stage 3 → 0, copy stage in 64 KB calls 5 → 0, copy stage in one
@@ -105,14 +163,13 @@ New public API for decoders that keep their bits in registers (`BitRegister<Orde
 incomplete (`HuffmanTable.CanonicalCode<Entry>`, `HuffmanTable.OutOfRangeCodes`). They have no benchmarks of their own:
 their users are measured in `BytesCompression/RESULTS.md`, 2026-12-11 (RAR5 −2.7% to −11.8% in instructions, bzip2
 0.0 to −0.04%), with `Tools/calls` showing nothing of either left as a call in the decode loops.
-`Writeups/Bits-Huffman-Plan-2026-12-10.md` ("Outcome").
 
 ## 2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped
 
 Baselines `m3u-1205-before` (the tree before any change, from a snapshot) → `m3u-1205-after`, each in the three builds
 (`-portable`, `-portable-no-c`); Swift 6.4.4, Xcode 27.3. Other sessions kept the load at 3–28, so instruction counts
-carry the claims; times only from interleaved runs. The plan, findings, and what was deferred:
-`Writeups/Perf-Pass-Plan-2026-12-05.md`; lessons: `LESSONS.md`, 2026-12-05.
+carry the claims; times only from interleaved runs. What was deferred: the list at this section's end (codec items in
+`BytesCompression/RESULTS.md`, 2026-12-05); lessons: `LESSONS.md`, 2026-12-05.
 
 What changed: bounds checks that wrapped near `Int.max` (`BytesWriter.copy(fromDistance:count:allowingOverrun:)`,
 `RawSpan.commonPrefixLength`, bit-field offsets), compared without wrapping; BytesCrypto's partial blocks without byte
@@ -144,6 +201,18 @@ every P-384 operation −15 to −17%), are in `CryptoComparison/RESULTS.md`.
   `@inlinable`/`@usableFromInline` (a 6.5-dev compiler crashes on them under `-enable-testing`: `LESSONS.md`), and with
   the pass's other changes the binaries end at 2,490,884 B (−12.7% from before), 1,425,296 (−19.5%), and 3,556,300
   (−8.5%). Tests pass on both toolchains.
+
+**Deferred by the pass's review, with the reason** (labels are the review's):
+
+- A3: CRC-32 under 256 B by three `crc32x` streams merged with `pmull` (~2× at 128–255 B): new hot code for a size
+  the codecs rarely checksum alone; the `@inlinable` wrappers took the call overhead.
+- A4: `HuffmanTable.build`'s scratch zeroing: under 1%.
+- B1-5: PBKDF2's per-iteration overhead (677 against 214 instructions): a dedicated loop, medium effort. PBKDF2 is
+  ZIP's AES key derivation, 1,000 iterations once per encrypted entry: worth doing for archives of many small
+  encrypted files.
+- B1-8: decrypting TLS records in parallel: a design, not a fix.
+- B2-4: a dedicated P-256 order product (−3–8%): new constant-time code, needing its own review cycle.
+- B2-5: P-384 inversion chains: ~1%.
 
 ## 2026-11-29, M3 Ultra: probes again
 
@@ -278,7 +347,7 @@ signatures, and private keys' raw form have fixed-size or scoped forms (`x963Byt
 
 ## 2026-11-28: hexadecimal fields by word; record macros (M1 Max)
 
-Writeups/Macros-Plan-2026-11-28.md. `read(_:asciiHexDigits:)` validates and combines 8 digits per 8-byte load (as the
+`read(_:asciiHexDigits:)` validates and combines 8 digits per 8-byte load (as the
 octal reader does); `write(_:asciiOctalDigits:)` and `write(_:asciiHexDigits:uppercase:)` are new.
 
 | Row | Instructions | Time |
@@ -292,7 +361,7 @@ BinaryParsingComparison: 199 K → 199 K instructions.
 
 ## 2026-11-27, later: short back-references from registers, Base64's complemented window, CRC-32 with 12 lanes (M1 Max)
 
-Open item 9, the M1 Max notes' "not tried" ideas (plan and review: `Writeups/Item-9-Plan-2026-11-27.md`). Times
+Open item 9, the M1 Max notes' "not tried" ideas. Times
 are minimums from each baseline's histogram (the tables' two digits can't show these), old and new run alternately
 on an idle machine.
 
@@ -339,7 +408,7 @@ from memory the fold is at the load rate, and no client's CRC is its bottleneck.
 
 ## 2026-11-27: AES-CTR with 12 blocks in flight; GCM measured and left; the async append without zeros (M1 Max)
 
-Open items 7 and 8 (plan, review, and what changed: `Writeups/AES-Depth-and-Async-Append-Plan-2026-11-26.md`).
+Open items 7 and 8.
 
 **AES counter mode, 12 blocks in flight** (`counterModeBatches12`; BytesCompression baselines `ctr12-old-{1,2}` →
 `ctr12-new-{1,2}`, old and new built alternately on an idle machine). One straight-line loop per key size and counter
@@ -384,8 +453,7 @@ geometrically (an exact reserve per round reallocated every round); the async st
 
 ## 2026-11-25: Growing `ByteBuffer`, checked `RawStorage`, text helpers, `CancellableError` (M1 Max; baselines `bytesapi-before` → `bytesapi-after`)
 
-Open items 18–21 and 23 (`Writeups/Open-Items-2026-11-25.md`; plan, review, and what changed in
-`Writeups/Bytes-API-Items-Plan-2026-11-25.md`):
+Open items 18–21 and 23:
 
 - `ByteBuffer`: `reserveCapacity(_:)` (keeps the unread bytes; a default compaction threshold stays half),
   `append(copying:)` (compacts only if the bytes don't fit at the end), `availableCapacity`, `withFreeCapacity`.
@@ -430,8 +498,7 @@ cores); its 8-lane row was 1,828 → 1,829 M.
 
 ## 2026-11-25: BytesAsync on the standard library's `Continuation` (M1 Max; baselines `async-before` → `async-after`)
 
-Open items 6 and 22 (`Writeups/Open-Items-2026-11-25.md`; plan, review, and what changed in
-`Writeups/Async-Leases-Plan-2026-11-25.md`): every wait on macOS 27's noncopyable `Continuation` through one helper,
+Open items 6 and 22: every wait on macOS 27's noncopyable `Continuation` through one helper,
 `wait(in:_:)`; `WaiterQueue` a noncopyable ring wrapped by a compare (no `%`), with `removeAll(where:)`;
 `AsyncLimiter.withPermit`; `AsyncIndexPool.acquire()` returning `nil` once `close()`d. New rows (`Async.swift`),
 added before the change; the second `async-after` run (the first ran beside a reviewer's stress probes):
@@ -454,8 +521,7 @@ listing (`NativeAEA/RESULTS.md`).
 
 ## 2026-11-25: Block loads, `cmeq` matching, exact-match search, typed chunks (M1 Max; baselines `scan-before*` → `scan-after*`)
 
-Open items 3–5 and 16–17 (`Writeups/Open-Items-2026-11-25.md`; plan, review, and what changed in
-`Writeups/Scan-Items-Plan-2026-11-25.md`). Baselines: `scan-before` → `scan-after` (optimized; the search rows'
+Open items 3–5 and 16–17. Baselines: `scan-before` → `scan-after` (optimized; the search rows'
 final design is `scan-after-exact`), `scan-before-dense` (four rows added first, below), `scan-before-portable` →
 `scan-after-portable` (search rows: `scan-after-portable-exact`), `scan-before-portable-no-c` →
 `scan-after-portable-no-c`. Instructions are the measure; times are from separate runs (5–10% drift). **`scan-after`'s
@@ -534,8 +600,7 @@ probe's figure for a proposed fix), and BytesCompression's `LZMAWorkspace.reset`
 
 ## 2026-11-24, E2: `MaskedTable`
 
-From the compression fix plan (`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` D9; the safe-access follow-ups' §3
-proposal). `MaskedTable<Element: BitwiseCopyable>` (MaskedTable.swift): a power-of-two count of entries, indexed by any
+From the compression fixes (the safe-access follow-ups' §3 proposal). `MaskedTable<Element: BitwiseCopyable>` (MaskedTable.swift): a power-of-two count of entries, indexed by any
 `Int`, `table[index]` being entry `index & (count − 1)`, so the mask is the bounds check and the one audited `unsafe`
 is inside. Its memory is whole 64-byte lines at a 64-byte boundary, so `fill(_:groupedAs:)` (a `SIMD` group per
 store, its stride a divisor of 64) can't start misaligned or end inside a group, whatever the element type promises:
@@ -564,7 +629,7 @@ two `stp` per iteration); `groupsWithAPaddingLaneTrap` (an exit test) fails with
 
 ## 2026-11-24, later: `BytesError.limitExceeded`
 
-From the compression fix plan (`Writeups/BytesCompression-Fix-Plan-2026-11-23.md` D3, review §3.7): a case for a limit
+From the compression fixes (`Writeups/BytesCompression-Review-2026-11-23.md` §3.7): a case for a limit
 the caller set (a decoder's `maximumSize`, Zstandard's `maximumWindowSize`, LZMA's and xz's `maximumDictionarySize`, in
 BytesCompression), apart from `insufficientCapacity`, the output's room. Clients told the two apart by looking at the
 output (HTTPBytes checked `freeCapacity` after a zstd decoder threw); now the error says which. Listed first, every
@@ -4089,7 +4154,7 @@ session's shell (the same entry's other attribute is restored, so the AppleDoubl
 
 ## The parsing plan: new reads, their adopters, and fixes (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `bpc-1206-after2` → `parsing-1206-after`)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`: fixes for the review's five bugs, new API with adopters in every client,
+The 2026-12-06 parsing work: fixes for the review's five bugs, new API with adopters in every client,
 the macros' gaps, and cleanups; the clients' numbers are in their own RESULTS.md (`pr-1206-before` →
 `parsing-1206-after`). (The `restoresALinksAttributes` failure above was the test's: Disk never restores
 provenance, and only untracked processes took that branch. Fixed in the test.)
@@ -4386,7 +4451,7 @@ Instruction counts, the commit before the work (a worktree of `6f6aee6`) against
 
 ## AES decryption, CBC, and `PBKDF2.Chain` (2026-12-10, M3 Ultra, macOS 27.2.1, Swift 6.4.4; BytesCompression baselines `cbc-before` → `cbc-after`, `cbc-portable`)
 
-Plan and decisions: Writeups/AES-CBC-PBKDF2-Plan-2026-12-10.md. Minimums (instructions; time on a loaded machine):
+Minimums (instructions; time on a loaded machine):
 
 | Row | Bytes | CommonCrypto |
 |---|---:|---:|
@@ -4410,10 +4475,11 @@ Plan and decisions: Writeups/AES-CBC-PBKDF2-Plan-2026-12-10.md. Minimums (instru
 
 ## The archive formats' shared layer, phase A (2026-12-10, M3 Ultra, Swift 6.4.4; baselines `leb-before` → `leb-after`)
 
-`Writeups/Archive-Shared-Plan-2026-12-10.md`, phase A: BytesAsync's `AsyncSegmentBufferPool`, `AsyncOrderedByteBudget`,
-`AsyncByteBudget`, `forEachClaimed`, and `withBackgroundWork` (moved from NativeRar and Native7z, measured when they
-adopt them); Bytes' `LEB128.truncatingOverflow`, `forEachRecord(… stoppingAtIncompleteRecord:)`, `rethrowing(as:_:)`,
-`RawSpan.utf8ValidPrefixByteCount`, and `[UInt8].append(_:as:)`.
+`NativeArchives/ARCHITECTURE.md`, "The shared extractor shape", phase A: BytesAsync's `AsyncSegmentBufferPool`,
+`AsyncOrderedByteBudget`, `AsyncByteBudget`, `forEachClaimed`, and `withBackgroundWork` (moved from NativeRar and
+Native7z, measured when they adopt them); Bytes' `LEB128.truncatingOverflow`,
+`forEachRecord(… stoppingAtIncompleteRecord:)`, `rethrowing(as:_:)`, `RawSpan.utf8ValidPrefixByteCount`, and
+`[UInt8].append(_:as:)`.
 
 The only hot path changed is LEB128's out-of-line decode, which now takes the lenient flag (tested only on a tenth
 byte). The strict reads, p50 instructions, same machine, one run each (times drift between runs):

@@ -33,7 +33,8 @@
 #   c-references          The C codecs BytesCompression's LZFSE, LZVN, and LZBITMAP coders were checked and benchmarked
 #                         against while they were written (lzfse at e634ca5, BSD; libzbitmap at 2fcb080, MIT), as
 #                         source tarballs. Not built by any package now; BytesCompression's RESULTS-lz4-lzfse.md and
-#                         RESULTS-lzbitmap.md have the comparisons and how to build them again.
+#                         RESULTS-lzbitmap.md have the comparisons and how to build them again. Also brotli v1.2.1
+#                         (MIT), whose quality 1 (`compress_fragment_two_pass.c`) BrotliFragmentEncoder ports.
 #   hpack-test-case       http2jp/hpack-test-case (MIT): real header sets ("stories") encoded by nghttp2, go-hpack,
 #                         python-hpack, swift-nio-hpack, and others, with and without Huffman coding, plus the raw
 #                         headers. HTTPBytes' HPACK tests and benchmarks.
@@ -73,7 +74,7 @@
 #                         WinRAR trial's "freely distributable" licence: fetched, never redistributed), at the paths
 #                         they have in the collection rar-samples comes from (zenodo-rar5-solid/…, defcon33/…). All
 #                         CC-BY-4.0 but rarlab-sfx. No large solid RAR4 archive with an open licence exists in what
-#                         the 2026-12-12 search covered (Writeups/RAR4-Plan-2026-12-12.md).
+#                         the 2026-12-12 search covered.
 #   stuffit-samples       465 real StuffIt archives (about 50 MB): classic 1.5–4.5, StuffIt 5, StuffIt X, Mac and Windows
 #                         self-extractors, and BinHex, MacBinary, AppleSingle wrappers, from GitHub projects at pinned
 #                         commits, archive.org, and ftp.funet.fi; listed in Tools/test-data-generators/stuffit-samples/
@@ -265,6 +266,7 @@ wycheproof $WP/rsa_pss_misc_params_test.json 02c876f0170b5fc1251a9221b290667b876
 rfc8448 https://www.rfc-editor.org/rfc/rfc8448.txt 6564d1376d1ec744fc7a9993da15ebc1b9be361908b166091f47ef605c537fba rfc8448.txt
 c-references https://github.com/lzfse/lzfse/archive/e634ca58b4821d9f3d560cdc6df5dec02ffc93fd.tar.gz ca98aa6644d44500e3315858daa747ce15bd06d49e3edb12a5458e5525e8ebdb lzfse-e634ca5.tar.gz
 c-references https://github.com/eafer/libzbitmap/archive/2fcb0809f5879697c6f97df8058e9f7b1df96e0d.tar.gz 6ad591404538f0ea2dfcba9037333da6c890cf0085291d628834347f9acdcc24 libzbitmap-2fcb080.tar.gz
+c-references https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz 98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f brotli-1.2.1.tar.gz
 rfc9180 https://raw.githubusercontent.com/cfrg/draft-irtf-cfrg-hpke/5f503c564da00b0687b3de75f1dfbdfc4079ad31/test-vectors.json 61fc662f01996cd06d713dacf5e133167bd309a1f329442d53f1e21a47b3ede6 test-vectors.json
 hpack-test-case https://github.com/http2jp/hpack-test-case/archive/8a1406e7d14bfcb6c046021f13cc15cfb162726d.tar.gz 53355bf708fb890a235b3a679061d116a020818e92caaadbc243f9c91c4c48eb hpack-test-case-8a1406e.unpack.tar.gz
 qifs https://github.com/qpackers/qifs/archive/da52cd936b3e34dac7ac12aa8066fc57676af106.tar.gz 2c0c04bab6ff5b8c93a6a7ce1a4fdda5f6ef158b2e1ad112e7dbca26125f3f47 qifs-da52cd9.unpack.tar.gz

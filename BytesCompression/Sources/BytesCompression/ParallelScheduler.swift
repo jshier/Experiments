@@ -1,9 +1,6 @@
 internal import Bytes
 internal import Dispatch
 internal import Synchronization
-#if canImport(Glibc)
-internal import Glibc // `sched_yield` (Dispatch brings Darwin's along, not Glibc's)
-#endif
 
 /// One lane of a parallel encoder, as the scheduler drives it: compresses a chunk, then hands its output to
 /// a slot.
@@ -34,6 +31,27 @@ struct ChunkSlot: ~Copyable {
     /// A slot with an uninitialized buffer of `capacity` bytes: a lane writes it before it's read.
     init(capacity: Int) {
         buffer = StagingBuffer(count: capacity)
+    }
+}
+
+/// Hooks into a parallel encoder's scheduler for tests (`package`; the encoders' `schedulerHooks`): called on the
+/// workers where a test holds or perturbs them, read once per call. Empty by default: one `nil` check per chunk, wait,
+/// or wake-up.
+package struct ChunkSchedulerHooks: Sendable {
+    /// Before a worker compresses chunk `chunk`.
+    package var willCompress: (@Sendable (_ chunk: Int) -> Void)?
+    /// After worker `worker` registered as waiting for its slot (the lock released), before it parks.
+    package var didRegister: (@Sendable (_ worker: Int) -> Void)?
+    /// After a delivery cleared worker `worker`'s registration (the lock released), before it's signalled.
+    package var willSignal: (@Sendable (_ worker: Int) -> Void)?
+
+    package init(
+        willCompress: (@Sendable (_ chunk: Int) -> Void)? = nil, didRegister: (@Sendable (_ worker: Int) -> Void)? = nil,
+        willSignal: (@Sendable (_ worker: Int) -> Void)? = nil
+    ) {
+        self.willCompress = willCompress
+        self.didRegister = didRegister
+        self.willSignal = willSignal
     }
 }
 
@@ -102,7 +120,7 @@ final class ChunkScheduler: Sendable {
     /// `concurrentPerform` or by `BytesCompressionAsync`'s task group, and stopped by the batch's ``StopFlag``.
     func batch<Lane: ChunkLane & ~Copyable>(
         _ job: Lane.Job, chunkCount: Int, format: DeflateFormat, lanes: UnsafeLanes<Lane>, slots: UnsafeLanes<ChunkSlot>,
-        input: LentBytes, output: LentMutableBytes, checksum: UInt32
+        input: LentBytes, output: LentMutableBytes, checksum: UInt32, hooks: ChunkSchedulerHooks
     ) -> ChunkBatch {
         unsafe start(checksum: checksum, chunkCount: chunkCount, slots: slots)
         let workers = min(unsafe lanes.buffer.count, chunkCount)
@@ -111,24 +129,24 @@ final class ChunkScheduler: Sendable {
         // Unsafe: lane `w` from worker `w`, slots and output as the protocol in `work` allows; the input and
         // output are lent for as long as the batch runs.
         return ChunkBatch(workerCount: workers, scheduler: self, stop: stop) { w in
-            unsafe self.work(w, job, chunkCount: chunkCount, format: format, lanes: lanes, slots: slots, input: input, output: output, stop: stop)
+            unsafe self.work(w, job, chunkCount: chunkCount, format: format, lanes: lanes, slots: slots, input: input, output: output, stop: stop, hooks: hooks)
         }
     }
 
     /// Runs a call over lent input and output on `concurrentPerform`, which returns when every chunk is
-    /// delivered (or the output is full): ``batch(_:chunkCount:format:lanes:slots:input:output:checksum:)``'s
+    /// delivered (or the output is full): ``batch(_:chunkCount:format:lanes:slots:input:output:checksum:hooks:)``'s
     /// workers called directly, without a ``ChunkBatch`` (whose escaping closure is an allocation per call), and
     /// never stopped.
     func run<Lane: ChunkLane & ~Copyable>(
         _ job: Lane.Job, chunkCount: Int, format: DeflateFormat, lanes: UnsafeLanes<Lane>, slots: UnsafeLanes<ChunkSlot>,
-        input: LentBytes, output: LentMutableBytes, checksum: UInt32
+        input: LentBytes, output: LentMutableBytes, checksum: UInt32, hooks: ChunkSchedulerHooks
     ) -> ChunkDelivery {
         unsafe start(checksum: checksum, chunkCount: chunkCount, slots: slots)
         let workers = min(unsafe lanes.buffer.count, chunkCount)
         precondition(workers <= parkers.count, "More workers than the scheduler was made for")
         // Unsafe: as in `batch`. Safe: `concurrentPerform` returns only once every worker has.
         DispatchQueue.concurrentPerform(iterations: workers) { w in
-            unsafe self.work(w, job, chunkCount: chunkCount, format: format, lanes: lanes, slots: slots, input: input, output: output, stop: nil)
+            unsafe self.work(w, job, chunkCount: chunkCount, format: format, lanes: lanes, slots: slots, input: input, output: output, stop: nil, hooks: hooks)
         }
         return finish(stop: nil)
     }
@@ -154,7 +172,8 @@ final class ChunkScheduler: Sendable {
     /// output bytes are written only by the delivering worker.
     private func work<Lane: ChunkLane & ~Copyable>(
         _ w: Int, _ job: Lane.Job, chunkCount: Int, format: DeflateFormat,
-        lanes: UnsafeLanes<Lane>, slots: UnsafeLanes<ChunkSlot>, input: LentBytes, output: LentMutableBytes, stop: StopFlag?
+        lanes: UnsafeLanes<Lane>, slots: UnsafeLanes<ChunkSlot>, input: LentBytes, output: LentMutableBytes, stop: StopFlag?,
+        hooks: ChunkSchedulerHooks
     ) {
         let slotCount = unsafe slots.buffer.count
         let source = unsafe input.span
@@ -164,43 +183,53 @@ final class ChunkScheduler: Sendable {
         while stop?.isStopped != true {
             let index = next.wrappingAdd(1, ordering: .relaxed).oldValue
             guard index < chunkCount else { break }
+            hooks.willCompress?(index)
             unsafe lanes.buffer[w].compress(source, index: index, job: job)
-            // Wait for the slot: its previous chunk, `index - slotCount`, delivered. Rare with a few spare slots;
-            // meanwhile, deliver what's ready (the chunk this one waits for may be). Most waits end within a few
-            // rounds; past 16 the worker parks (on its own semaphore) until that chunk is delivered (at 24 and 32 lanes a chunk
-            // on an efficiency core held the rest spinning: up to 5,758 `sched_yield` calls per call, review
-            // 2026-12-05). Parked, nothing needs it: every published chunk is delivered by its publisher or the worker
-            // delivering (both under the lock), and the lowest undelivered chunk's worker never waits (its slot's
-            // previous chunk is delivered), so deliveries go on.
+            // Wait for the slot: its previous chunk, `index - slotCount`, delivered. Rare with a few spare slots
+            // (an efficiency core's chunk at 32 lanes). A busy slot parks the worker at once, on its own semaphore,
+            // until that chunk is delivered: 16 rounds of delivering and `sched_yield` first (the earlier policy) made
+            // 1.6–4× the system calls at 32 lanes for the same CPU time and no better wall time, and a bounded spin on
+            // an atomic delivered count, or one round of delivering, measured the same as parking at once (RESULTS,
+            // 2026-12-20). Parked, nothing needs it: every published chunk is delivered by its publisher or the
+            // worker delivering (both under the lock), and the lowest undelivered chunk's worker never waits (its
+            // slot's previous chunk is delivered), so deliveries go on. The slot is confirmed free under the lock (and
+            // the failure re-checked there) before the handover.
             let slot = index % slotCount
+            let awaited = index &- slotCount
             var failed = false
-            var rounds = 0
             while true {
-                let parks = rounds >= 16
                 let free = state.withLock { state in
                     failed = state.failed
-                    let free = state.delivered > index &- slotCount
-                    if parks && !free && !failed {
-                        state.waitingFor[w] = index &- slotCount
+                    let free = state.delivered > awaited
+                    if !free && !failed {
+                        state.waitingFor[w] = awaited
                         state.parked &+= 1
                     }
                     return free
                 }
                 if free || failed { break }
-                if parks {
-                    parkers[w].wait()
-                } else {
-                    unsafe deliverReady(chunkCount: chunkCount, format: format, slots: slots, output: output)
-                    sched_yield()
-                    rounds &+= 1
-                }
+                hooks.didRegister?(w)
+                parkers[w].wait()
             }
             if failed { break }
             unsafe lanes.buffer[w].handOff(into: &slots.buffer[slot])
             unsafe slots.buffer[slot].shift = format.shift(forLength: slots.buffer[slot].inputLength)
             // Published (its index set, under the lock) in the critical section of the first claim.
-            unsafe deliverReady(chunkCount: chunkCount, format: format, slots: slots, output: output, publishing: (slot, index))
+            unsafe deliverReady(
+                chunkCount: chunkCount, format: format, slots: slots, output: output, publishing: (slot, index), hooks: hooks
+            )
         }
+    }
+
+    /// Whether the scheduler is at rest, for tests between calls: no worker registered as waiting, and no semaphore
+    /// keeping a signal (each registration was signalled exactly once). Takes any leftover signal it finds.
+    func isQuiescent() -> Bool {
+        let unregistered = state.withLock { $0.parked == 0 && $0.waitingFor.allSatisfy { $0 < 0 } }
+        var leftover = false
+        for parker in parkers where parker.wait(timeout: .now()) == .success {
+            leftover = true
+        }
+        return unregistered && !leftover
     }
 
     /// Copies chunks to the output in order while the next one is ready and no other worker is copying
@@ -208,11 +237,12 @@ final class ChunkScheduler: Sendable {
     ///
     /// Unsafe: slots and output are shared pointers. Safe: as in `work`.
     private func deliverReady(
-        chunkCount: Int, format: DeflateFormat, slots: UnsafeLanes<ChunkSlot>, output: LentMutableBytes, publishing: (slot: Int, index: Int)? = nil
+        chunkCount: Int, format: DeflateFormat, slots: UnsafeLanes<ChunkSlot>, output: LentMutableBytes, publishing: (slot: Int, index: Int),
+        hooks: ChunkSchedulerHooks
     ) {
         let slotCount = unsafe slots.buffer.count
         state.deliverInOrder { _ in
-            if let publishing { unsafe slots.buffer[publishing.slot].index = publishing.index }
+            unsafe slots.buffer[publishing.slot].index = publishing.index
         } claim: { state -> (index: Int, offset: Int)? in
             let index = state.delivered
             guard !state.failed, index < chunkCount, unsafe slots.buffer[index % slotCount].index == index else { return nil }
@@ -230,27 +260,61 @@ final class ChunkScheduler: Sendable {
                 }
             }
             return unsafe (fits, range.count, slots.buffer[slot].checksum, slots.buffer[slot].inputLength, slots.buffer[slot].shift)
-        } record: { state, claimed, copied in
+        } record: { state, claimed, copied -> Recorded in
             guard copied.fits else {
                 state.failed = true
-                // Every parked worker sees the failure.
-                self.wake(&state) { _ in true }
-                return false
+                // Every parked worker sees the failure. Signalled under the lock: once per failed call, and the
+                // workers to wake are a list (the delivered case below is at most one).
+                self.wakeAll(&state)
+                return .failed
             }
             state.delivered &+= 1
             state.produced &+= copied.length
             state.checksum = format.combine(state.checksum, copied.checksum, shift: copied.shift, secondLength: copied.inputLength)
             // The chunk's slot is free: the worker waiting for it (holding the chunk `slotCount` later) goes on.
-            self.wake(&state) { $0 == claimed.index }
-            return true
+            // Only one can be waiting for it; its registration is cleared here and its signal sent after the lock.
+            return self.unregister(&state, awaiting: claimed.index)
+        } then: { recorded in
+            // After the lock: a woken worker's first act is taking it, which it would otherwise find held (a semaphore
+            // keeps the signal, so its order against the wait doesn't matter).
+            switch recorded {
+            case .delivered: return true
+            case let .woke(worker):
+                hooks.willSignal?(worker)
+                self.parkers[worker].signal()
+                return true
+            case .failed: return false
+            }
         }
     }
 
-    /// Wakes, under the lock, the parked workers whose awaited chunk `matches`.
+    /// What recording a delivery leaves to do after the lock.
+    enum Recorded {
+        /// Delivered; nobody was waiting for the slot.
+        case delivered
+        /// Delivered; `worker`, parked waiting for the slot, is to be signalled.
+        case woke(Int)
+        /// The chunk didn't fit: the call failed (every parked worker already signalled).
+        case failed
+    }
+
+    /// Clears, under the lock, the registration of the parked worker awaiting chunk `index`: that worker to signal,
+    /// or `.delivered` if none was waiting.
     @inline(__always)
-    private func wake(_ state: inout State, where matches: (Int) -> Bool) {
+    private func unregister(_ state: inout State, awaiting index: Int) -> Recorded {
+        guard state.parked > 0 else { return .delivered }
+        for worker in state.waitingFor.indices where state.waitingFor[worker] == index {
+            state.waitingFor[worker] = -1
+            state.parked &-= 1
+            return .woke(worker)
+        }
+        return .delivered
+    }
+
+    /// Wakes, under the lock, every parked worker.
+    private func wakeAll(_ state: inout State) {
         guard state.parked > 0 else { return }
-        for worker in state.waitingFor.indices where state.waitingFor[worker] >= 0 && matches(state.waitingFor[worker]) {
+        for worker in state.waitingFor.indices where state.waitingFor[worker] >= 0 {
             state.waitingFor[worker] = -1
             state.parked &-= 1
             parkers[worker].signal()
@@ -258,7 +322,7 @@ final class ChunkScheduler: Sendable {
     }
 }
 
-/// A parallel call's delivery state, under its lock: what ``Mutex/deliverInOrder(claim:copy:record:)`` needs of it.
+/// A parallel call's delivery state, under its lock: what `Mutex.deliverInOrder(publish:claim:copy:record:then:)` needs of it.
 protocol InOrderDelivery: Sendable {
     /// Whether a worker is copying a piece to the output: one at a time.
     var delivering: Bool { get set }
@@ -277,11 +341,13 @@ extension Mutex where Value: InOrderDelivery {
     ///     (its own piece), in the critical section of its first claim rather than one of its own.
     ///   - claim: Under the lock, with no worker copying: the next piece in order if it's ready to copy, or `nil`.
     ///   - copy: Outside the lock, by the one copying worker: copies the claimed piece; returns what `record` needs.
-    ///   - record: Under the lock, the copy done: records it; returns whether to look for the next piece.
+    ///   - record: Under the lock, the copy done: records it; returns what `then` needs.
+    ///   - then: After the lock, by the copying worker: what's left to do outside it (signalling a worker the record
+    ///     freed); returns whether to look for the next piece.
     @inline(__always)
-    func deliverInOrder<Claim: Sendable, Copied: Sendable>(
+    func deliverInOrder<Claim: Sendable, Copied: Sendable, Recorded: Sendable>(
         publish: (inout Value) -> Void = { _ in }, claim: (inout Value) -> Claim?, copy: (Claim) -> Copied,
-        record: (inout Value, Claim, Copied) -> Bool
+        record: (inout Value, Claim, Copied) -> Recorded, then: (Recorded) -> Bool
     ) {
         var first = true
         while true {
@@ -295,11 +361,11 @@ extension Mutex where Value: InOrderDelivery {
             }
             guard let claimed else { return }
             let copied = copy(claimed)
-            let goesOn = withLock { state in
+            let recorded = withLock { state in
                 state.delivering = false
                 return record(&state, claimed, copied)
             }
-            if !goesOn { return }
+            if !then(recorded) { return }
         }
     }
 }

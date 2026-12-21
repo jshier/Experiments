@@ -7,6 +7,10 @@ public enum CredentialKind: Hashable, Sendable {
     /// The public key of whoever signed an `.aea` that carries no certificate chain (a PEM, or the X9.63 point in hex
     /// or `base64:…`). Not a secret, but the archive can't be verified or read without it.
     case signingPublicKey
+    /// The P-256 private key an `.aea` of profile 3 or 4 is encrypted for, as `aea -recipient-priv` takes it: a PEM
+    /// (SEC1 `EC PRIVATE KEY` or PKCS #8 `PRIVATE KEY`; its line breaks may be spaces or gone, as a one-line field
+    /// leaves a pasted one), or the 32-byte scalar in hex or `base64:…`. A secret, like the symmetric key.
+    case recipientPrivateKey
 }
 
 /// What the user has entered for an archive so far, by kind.

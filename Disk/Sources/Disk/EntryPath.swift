@@ -128,6 +128,29 @@ public struct EntryPath: ~Escapable {
         return true
     }
 
+    // MARK: Stripping
+
+    /// Where a path is left after dropping its first `components` components, as `tar --strip-components` drops them
+    /// (``ExtractionSettings/strippedComponents``): the byte offset of what's left, or `nil` if nothing is (a path of
+    /// `components` components or fewer, the empty path included). 0 for `components` of 0 or less and a non-empty
+    /// path.
+    ///
+    /// - Parameters:
+    ///   - bytes: A valid path (``isValid(_:)``) or a cleaned one (``sanitize(_:into:)``).
+    ///   - components: The leading components to drop.
+    public static func strippedStart(of bytes: RawSpan, components: Int) -> Int? {
+        let count = bytes.byteCount
+        guard count > 0 else { return nil }
+        guard components > 0 else { return 0 }
+        let name = Span<UInt8>(viewing: bytes)
+        var left = components
+        for index in 0..<count where name[index] == 0x2F {
+            left -= 1
+            if left == 0 { return index + 1 < count ? index + 1 : nil }
+        }
+        return nil
+    }
+
     // MARK: Cleaning
 
     /// What ``sanitize(_:into:)`` did.

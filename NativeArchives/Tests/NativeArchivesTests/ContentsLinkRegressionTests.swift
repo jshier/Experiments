@@ -305,7 +305,9 @@ extension ContentsLinkRegressionTests {
         #expect(catalog.count == 2 && !catalog.isComplete, "walked \(catalog.count) of \(members.count)")
         // A selector through a link that leads nowhere walks to the end, and stays unmatched.
         let (_, missing) = try await Self.read(archive, ["d/link/nothing"])
-        #expect(missing.unmatched.map(\.description) == ["d/link/nothing"])
+        #expect(missing.unmatched.map(\.selector.description) == ["d/link/nothing"])
+        // Following links, the report says where the link led: nothing is stored there.
+        #expect(missing.unmatched.first.map { $0.link == ArchivePath("d/link") && $0.storedPath == nil && $0.missingPath != nil } == true)
         #expect(missing.catalog?.isComplete == true)
     }
 }
@@ -313,49 +315,7 @@ extension ContentsLinkRegressionTests {
 // MARK: The first entry of a path claims it, read three ways
 
 extension ContentsLinkRegressionTests {
-    /// An archive member, in order, as hand-made archives hold them (duplicates and entries beneath links included).
-    enum Member {
-        case file(String, String)
-        case folder(String)
-        case link(String, String)
-        case hardLink(String, String)
-    }
-
-    /// A ustar archive of `members`.
-    static func tar(_ members: [Member]) -> [UInt8] {
-        func octal(_ value: Int, width: Int) -> [UInt8] {
-            let digits = String(value, radix: 8)
-            return Array((String(repeating: "0", count: width - digits.count) + digits).utf8) + [0]
-        }
-        var out: [UInt8] = []
-        for member in members {
-            let (name, flag, data, target): (String, UInt8, [UInt8], String) = switch member {
-            case let .file(name, contents): (name, 0x30, Array(contents.utf8), "")
-            case let .folder(name): (name + "/", 0x35, [], "")
-            case let .link(name, target): (name, 0x32, [], target)
-            case let .hardLink(name, target): (name, 0x31, [], target)
-            }
-            var header = [UInt8](repeating: 0, count: 512)
-            func put(_ bytes: [UInt8], at offset: Int) {
-                header.replaceSubrange(offset..<offset + bytes.count, with: bytes)
-            }
-            put(Array(name.utf8), at: 0)
-            put(octal(flag == 0x35 ? 0o755 : 0o644, width: 7), at: 100)
-            put(octal(0, width: 7), at: 108)
-            put(octal(0, width: 7), at: 116)
-            put(octal(data.count, width: 11), at: 124)
-            put(octal(0, width: 11), at: 136)
-            put([UInt8](repeating: 0x20, count: 8), at: 148)
-            header[156] = flag
-            put(Array(target.utf8), at: 157)
-            put(Array("ustar\u{0}00".utf8), at: 257)
-            put(octal(header.reduce(0) { $0 + Int($1) }, width: 6) + [0x20], at: 148)
-            out += header
-            out += data
-            out += [UInt8](repeating: 0, count: (512 - data.count % 512) % 512)
-        }
-        return out + [UInt8](repeating: 0, count: 1024)
-    }
+    typealias Member = ArchiveMember
 
     /// A ZIP of `members` (stored, Unix modes: links are links); hard links aren't ZIP's.
     static func zip(_ members: [Member]) -> [UInt8] {
@@ -364,15 +324,17 @@ extension ContentsLinkRegressionTests {
         var out: [UInt8] = []
         var central: [UInt8] = []
         for member in members {
-            let (name, mode, data): (String, UInt32, [UInt8]) = switch member {
-            case let .file(name, contents): (name, 0o100644, Array(contents.utf8))
-            case let .folder(name): (name + "/", 0o40755, [])
-            case let .link(name, target): (name, 0o120777, Array(target.utf8))
-            case .hardLink: preconditionFailure("ZIP has no hard links")
+            let (nameBytes, type, contents, target) = member.parts
+            let mode: UInt32 = switch type {
+            case 0x35: 0o40755
+            case 0x32: 0o120777
+            case 0x31: preconditionFailure("ZIP has no hard links")
+            default: 0o100644
             }
+            // A link's data is its target.
+            let data = type == 0x32 ? target : contents
             var crc = CRC32()
             crc.update(data.span)
-            let nameBytes = Array(name.utf8)
             // Version 1.0, UTF-8 names, stored, 1980-01-01.
             let common = le16(10) + le16(0x800) + le16(0) + le16(0) + le16(0x21) + le32(crc.value) + le32(UInt32(data.count))
                 + le32(UInt32(data.count)) + le16(nameBytes.count) + le16(0)
@@ -410,12 +372,12 @@ extension ContentsLinkRegressionTests {
             var recorder = Recorder()
             let result = try await archive.read(ContentRequest(.selection(EntrySelection(selectors, scope: scope, literal: literal))), into: &recorder)
             let given = recorder.events.map { "\($0.path)=\(String(decoding: $0.bytes, as: UTF8.self))" }.sorted()
-            let unmatched = result.unmatched.map(\.description).filter { $0 != "no-such-entry-*" }
+            let unmatched = result.unmatched.map(\.selector.description).filter { $0 != "no-such-entry-*" }
             return (Answer(given: given, unmatched: unmatched), result)
         }
-        let (early, result) = try await answer(tar(members), "early.tar", selectors)
+        let (early, result) = try await answer(TarBuilder.tar(members), "early.tar", selectors)
         #expect(early == expected, "stopping walk", sourceLocation: sourceLocation)
-        let (full, _) = try await answer(tar(members), "full.tar", selectors + ["no-such-entry-*"])
+        let (full, _) = try await answer(TarBuilder.tar(members), "full.tar", selectors + ["no-such-entry-*"])
         #expect(full == expected, "whole walk", sourceLocation: sourceLocation)
         if zip {
             let (indexed, _) = try await answer(Self.zip(members), "T.zip", selectors)
@@ -452,7 +414,7 @@ extension ContentsLinkRegressionTests {
         // A glob doesn't give shadowed entries either.
         let directory = try TemporaryDirectory(prefix: "LinkClaims", resolvingSymbolicLinks: true)
         defer { directory.remove() }
-        for (name, bytes) in [("T.tar", Self.tar(members)), ("T.zip", Self.zip(members))] {
+        for (name, bytes) in [("T.tar", TarBuilder.tar(members)), ("T.zip", Self.zip(members))] {
             let url = directory.url.appending(path: name)
             try Data(bytes).write(to: url)
             let archive = try Archive.open(FilePath(url.path(percentEncoded: false)))
@@ -502,7 +464,7 @@ extension ContentsLinkRegressionTests {
         let directory = try TemporaryDirectory(prefix: "LinkClaims", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let members: [Member] = [.file("big", String(repeating: "b", count: 4096)), .file("small", "s")]
-        for (name, bytes) in [("T.tar", Self.tar(members)), ("T.zip", Self.zip(members))] {
+        for (name, bytes) in [("T.tar", TarBuilder.tar(members)), ("T.zip", Self.zip(members))] {
             let url = directory.url.appending(path: name)
             try Data(bytes).write(to: url)
             let archive = try Archive.open(FilePath(url.path(percentEncoded: false)))

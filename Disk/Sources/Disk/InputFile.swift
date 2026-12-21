@@ -123,6 +123,17 @@ public final class InputFile: Sendable {
     /// The descriptor, for ``MappedFile/init(path:access:)``, which maps the file before this object closes it.
     var descriptorForMapping: Int32 { descriptor }
 
+    /// Whether a mapping of this file (``map(access:)``) can fault (`SIGBUS`, ending the process) while it's read, where
+    /// positioned reads would fail with an error instead: true unless the file is on an internal, local APFS or HFS+
+    /// volume (and when the volume can't be asked). Other file systems fault when someone else truncates the file (FAT,
+    /// exFAT); a network volume, an external disk, or a disk image can go away under the mapping (ejected, unplugged,
+    /// its server or its image's volume gone). For readers that can choose positioned reads (NativeAEA's segments);
+    /// one `fstatfs`, asked once per open file.
+    ///
+    /// ``MappedFile/Source/automatic`` asks less (truncation only, ``MappedFile/init(path:access:source:)``): its
+    /// alternative is a private copy of the whole file, too much to make of every archive on an external disk.
+    public var mappingCanFault: Bool { MappedFile.mappingCanFault(descriptor) }
+
     /// Fills `buffer` from `offset`, with as many positioned reads as it takes: memory a caller manages itself (a pool's
     /// buffers), read into without making a span of it first.
     ///

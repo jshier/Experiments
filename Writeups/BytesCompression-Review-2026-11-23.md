@@ -104,7 +104,7 @@ call).
 12. **`BlockBufferPool`'s 64 KiB carry region** is Apple Archive's header limit built into the generic pool: an
     initializer parameter (virtual memory only).
 
-The earlier follow-ups (`Safe-Access-Followups-2026-11-23.md` §3) in the new layout:
+The earlier safe-access follow-ups' §3, in the new layout:
 
 - **`MaskedTable`** still belongs in Bytes (HTTPBytes and BytesCompression), now with three concrete compression
   clients: DeflateCompressor's hash tables (span, count precondition, hand mask at every index), Zstandard's

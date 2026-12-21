@@ -18,8 +18,8 @@ public enum Throughput {
     public static func label(bytesPerSecond: Double, locale: Locale = .current) -> LocalizedStringResource? {
         guard bytesPerSecond >= 1, let bytes = Int64(exactly: bytesPerSecond.rounded()) else { return nil }
         let amount = bytes.formatted(.byteCount(style: .file).locale(locale))
-        return LocalizedStringResource(
-            "\(amount)/s", locale: locale, comment: "A rate: an amount of data (such as “312 MB”) written per second."
-        )
+        var label = LocalizedStringResource.throughput(amount: amount)
+        label.locale = locale
+        return label
     }
 }

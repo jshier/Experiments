@@ -357,10 +357,10 @@ let benchmarks: @Sendable () -> Void = {
         _ = try TestData.file(set: "archive-coverage", name: "tree-ditto.zip") // Says which fetch to run.
     }
 
-    // The sdk-shaped set (`Tools/test-data fetch sdk-shaped`; Writeups/Leftovers-Plan-2026-11-27.md): a fixed part of
-    // the macOS SDK, 6,649 items (5,933 files, 91 MB, 151 symbolic links, 22 levels), zipped by `ditto -c -k
-    // --sequesterRsrc --keepParent` (AppleDouble under `__MACOSX`, merged) and by Info-ZIP's `zip -r -y`. Removed after
-    // each sample.
+    // The sdk-shaped set (`Tools/test-data fetch sdk-shaped`; LESSONS.md, "Names an archive repeats, full and read-only
+    // volumes"): a fixed part of the macOS SDK, 6,649 items (5,933 files, 91 MB, 151 symbolic links, 22 levels), zipped
+    // by `ditto -c -k --sequesterRsrc --keepParent` (AppleDouble under `__MACOSX`, merged) and by Info-ZIP's
+    // `zip -r -y`. Removed after each sample.
     let sdkShaped = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(5), maxIterations: 3)
     for (label, name) in [("ditto", "sdk-ditto.zip"), ("zip -ry", "sdk-zip-ry.zip")] {
         let url = TestData.directory(set: "sdk-shaped").appending(path: name)

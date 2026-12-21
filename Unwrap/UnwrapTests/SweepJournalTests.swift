@@ -16,7 +16,8 @@ import Unwrap
             await ArchiveExpansion.waitForRemovals()
             journal.prune()
             if journal.savedFolders.isEmpty { return true }
-            try? await Task.sleep(for: .milliseconds(10))
+            // A removal started between the wait and the prune: wait for it on the next pass.
+            await Task.yield()
         }
         return false
     }

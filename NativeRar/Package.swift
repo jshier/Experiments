@@ -15,7 +15,7 @@ let testSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
 ]
 
-// RAR archives (Writeups/RAR-Plan-2026-12-09.md, step 3): RAR5's container (RAR 5.0–7.x), volume sets, and extraction
+// RAR archives (RESULTS.md has the record): RAR5's container (RAR 5.0–7.x), volume sets, and extraction
 // through Disk. The decoder is BytesCompression's `RAR5Decoder`; RAR 1.5–4.x archives are detected and refused for
 // now (step 4). All Swift.
 let package = Package(

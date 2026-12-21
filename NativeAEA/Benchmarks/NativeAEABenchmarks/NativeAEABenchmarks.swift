@@ -358,6 +358,39 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // One file of the coverage `.aar` extracted with a complete filter (as `extract -- PATH`): the first file, the walk
+    // stopped after it; the last, the whole walk. Each iteration extracts into its own directory.
+    for (label, last) in [("first", false), ("last", true)] {
+        Benchmark(
+            "Extract selected: coverage tree, \(label) file",
+            configuration: .init(
+                metrics: threadedMetrics,
+                warmupIterations: 1,
+                maxDuration: .seconds(3),
+                maxIterations: 20,
+                setup: {
+                    _ = try await last ? ContentsFixtures.lastFile() : ContentsFixtures.firstFile()
+                    Fixtures.removeOutput()
+                },
+                teardown: { Fixtures.removeOutput() }
+            )
+        ) { (benchmark: Benchmark) async throws in
+            let archive = try AppleArchiveFile(path: FilePath(coverage.path))
+            defer { archive.close() }
+            let path = try await last ? ContentsFixtures.lastFile() : ContentsFixtures.firstFile()
+            let destinations = (0..<benchmark.scaledIterations.count).map {
+                FilePath(Fixtures.output.appending(path: "selected-\($0)-\(UUID().uuidString)").path)
+            }
+            let filters = destinations.map { _ in OneEntryFilter(path) }
+            benchmark.startMeasurement()
+            for index in benchmark.scaledIterations {
+                var options = AEAExtractionOptions()
+                options.filter = filters[index]
+                try await blackHole(archive.extract(to: destinations[index], options: options))
+            }
+        }
+    }
+
     // MARK: Contents reads
 
     // `readContents` of the coverage tree's `.aar` (lzfse, 1 MiB blocks): the first file, the walk stopped after it
@@ -772,9 +805,43 @@ func keep(_ decoder: consuming SegmentDecoder) {
     _ = consume decoder
 }
 
+/// Selects the entry at one path (its first), complete once it's found: an exact selection's filter.
+final class OneEntryFilter: EntryFilter, @unchecked Sendable {
+    let path: [UInt8]
+    private(set) var isComplete = false
+
+    init(_ path: [UInt8]) {
+        self.path = path
+    }
+
+    func selects(_ name: RawSpan, kind _: FilteredEntryKind, linkTarget _: RawSpan?, ordinal _: Int) -> Bool {
+        // (A local: a span can't borrow a class's stored property.)
+        let path = path
+        guard !isComplete, name.bytesEqual(path.span.bytes) else { return false }
+        isComplete = true
+        return true
+    }
+}
+
 /// The contents-read rows' fixture: the coverage `.aar`'s last file's path bytes, found by one walk in setup.
 enum ContentsFixtures {
     private static let found = Mutex<[UInt8]?>(nil)
+    private static let foundFirst = Mutex<[UInt8]?>(nil)
+
+    /// The coverage `.aar`'s first file with data's path bytes.
+    static func firstFile() async throws -> [UInt8] {
+        if let path = foundFirst.withLock({ $0 }) { return path }
+        let url = try TestData.file(set: "archive-coverage", name: "tree-lzfse-1m.aar")
+        let archive = try AppleArchiveFile(path: FilePath(url.path))
+        defer { archive.close() }
+        let first = Mutex<String?>(nil)
+        try await archive.forEachEntry { entry in
+            if entry.header.type == .regularFile, entry.size > 0 { first.withLock { if $0 == nil { $0 = entry.path } } }
+        }
+        let path = Array((first.withLock { $0 } ?? "").utf8)
+        foundFirst.withLock { $0 = path }
+        return path
+    }
 
     static func lastFile() async throws -> [UInt8] {
         if let path = found.withLock({ $0 }) { return path }

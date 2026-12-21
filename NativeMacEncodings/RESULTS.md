@@ -1,6 +1,6 @@
 # NativeMacEncodings: results
 
-The classic Mac encodings Archive Utility opens (Writeups/Archives-Plan-2026-11-27.md, step 6), in Swift on Bytes and
+The classic Mac encodings Archive Utility opens (NativeArchives/RESULTS.md, step 6), in Swift on Bytes and
 Disk: MacBinary I–III, BinHex 4.0, uuencode and `uuencode -m`'s Base64, AppleSingle and AppleDouble. M1 Max, macOS
 27.2, Swift 6.4.4 (Xcode 27.3), 2026-11-27. **Other agents were building throughout: wall times here are provisional;
 instructions and malloc counts are the measurements.**

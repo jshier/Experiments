@@ -75,11 +75,20 @@ final class BrotliEncodeFixture {
     let input: [UInt8]
     var output: [UInt8]
     var encoder: BrotliEncoder
+    var fragment = BrotliFragmentEncoder()
 
     init(_ sample: Fixtures.Sample, quality: Int) {
         input = sample.bytes
         output = [UInt8](repeating: 0, count: BrotliEncoder.maximumCompressedSize(forByteCount: input.count))
         encoder = BrotliEncoder(quality: quality)
+    }
+}
+
+@inline(__always)
+func brotliFragmentEncodeAll(_ encoder: inout BrotliFragmentEncoder, _ input: [UInt8], into output: inout [UInt8]) -> Int {
+    output.withOutputRawSpan { span in
+        try! encoder.compressAll(input.span.bytes, windowBits: 22, into: &span)
+        return span.byteCount
     }
 }
 
@@ -99,6 +108,13 @@ func registerBrotliEncodeBenchmarks() {
             // Google's one-shot API allocates its state per call, as any of its clients would.
             register("Brotli encode q\(quality) \(sample.label): Google", configuration: configuration, fixture, check: roundTrips) { f in
                 GoogleBrotli.compress(f.input, quality: Int32(quality), into: &f.output)
+            }
+            if quality == 1 {
+                // The port of Google's quality 1 (`BrotliFragmentEncoder`), whose output is Google's: option (A) of the
+                // Brotli quality 1 plan, against today's engine above.
+                register("Brotli encode q1 \(sample.label): Bytes, fragment", configuration: configuration, fixture, check: roundTrips) { f in
+                    brotliFragmentEncodeAll(&f.fragment, f.input, into: &f.output)
+                }
             }
             if sample.name == "Main.js" && quality == 5 {
                 let check = { (f: BrotliEncodeFixture, count: Int) in
@@ -422,6 +438,12 @@ func registerCodecAllocationBenchmarks() {
         Fixtures.sizeMatches(count, oneShot: brotliEncodeAll(&f.encoder, f.input, into: &f.output))
     }) { f in
         brotliEncodeStreaming(&f.encoder, f.input, chunk: 16 << 10, into: &f.output)
+    }
+    // The fragment encoder (Google's quality 1) one-shot: setup's checked call sizes its buffers, then nothing.
+    register("Allocations:Brotli_encode_q1_fragment", configuration: configuration, brotli1, check: { f, count in
+        Fixtures.brotliDecodes(f.output[..<count], to: f.input)
+    }) { f in
+        brotliFragmentEncodeAll(&f.fragment, f.input, into: &f.output)
     }
     let brotliStream = Lazy {
         var compressed = [UInt8](repeating: 0, count: content.value.byteCount + 1024)

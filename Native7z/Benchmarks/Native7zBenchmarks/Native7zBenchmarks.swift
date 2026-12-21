@@ -87,9 +87,9 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
-    // The sdk-shaped set's `7zz a -snl` archive (`Tools/test-data fetch sdk-shaped`; Writeups/Leftovers-Plan-2026-11-27.md):
-    // a fixed part of the macOS SDK, 6,649 items (5,933 files, 91 MB, 151 symbolic links, 22 levels) in one solid LZMA2
-    // folder. Threshold: `Thresholds/Native7zBenchmarks.Extract-sdk-shaped`.
+    // The sdk-shaped set's `7zz a -snl` archive (`Tools/test-data fetch sdk-shaped`; LESSONS.md, "Names an archive
+    // repeats, full and read-only volumes"): a fixed part of the macOS SDK, 6,649 items (5,933 files, 91 MB, 151
+    // symbolic links, 22 levels) in one solid LZMA2 folder. Threshold: `Thresholds/Native7zBenchmarks.Extract-sdk-shaped`.
     Benchmark(
         "Extract-sdk-shaped",
         configuration: .init(

@@ -202,6 +202,48 @@ func registerParallelBenchmarks() {
             } setup: { _ = fixture.value }
         }
     }
+    registerParallelWaitBenchmarks()
+}
+
+/// The encoders where workers wait for slots: deflate 1 and Brotli q5 on samba on every core, efficiency cores
+/// included (a slow chunk there holds the rest; the rows above run level 1 and Brotli on at most the performance
+/// cores), synchronously, with system calls and context switches: they count the parking (RESULTS, 2026-12-20: the
+/// yielding wait made 1.6–4× the system calls). Only where every core is more than the performance cores (else the
+/// rows above have these names).
+func registerParallelWaitBenchmarks() {
+    guard allCores > performanceCores, let sample = Fixtures.samples.first(where: { $0.name == "samba" }) else { return }
+    var configuration = parallelConfiguration
+    configuration.metrics = [.wallClock, .cpuTotal, .instructions, .syscalls, .contextSwitches]
+    let chunkSize = 256 << 10
+    let lanes = allCores
+    let deflate = Lazy {
+        let encoder = ParallelDeflateEncoder(format: .raw, level: 1, chunkSize: chunkSize, lanes: lanes)
+        let outputCount = encoder.maximumCompressedSize(forByteCount: sample.byteCount)
+        let fixture = ParallelEncodeFixture(input: sample.bytes, encoder: encoder, outputCount: outputCount)
+        let count = parallelEncodeAll(&fixture.encoder, fixture.input, into: &fixture.output)
+        precondition(Fixtures.inflates(fixture.output[..<count], to: fixture.input), "Parallel deflate: wrong result")
+        return fixture
+    }
+    Benchmark("Parallel deflate 1 \(sample.label): Bytes, \(lanes) lanes, sync", configuration: configuration) { benchmark in
+        let f = deflate.value
+        for _ in benchmark.scaledIterations {
+            blackHole(parallelEncodeAll(&f.encoder, f.input, into: &f.output))
+        }
+    } setup: { _ = deflate.value }
+    let brotli = Lazy {
+        let encoder = ParallelBrotliEncoder(quality: 5, chunkSize: chunkSize, lanes: lanes)
+        let outputCount = encoder.maximumCompressedSize(forByteCount: sample.byteCount)
+        let fixture = ParallelEncodeFixture(input: sample.bytes, encoder: encoder, outputCount: outputCount)
+        let count = parallelBrotliEncodeAll(&fixture.encoder, fixture.input, into: &fixture.output)
+        precondition(Fixtures.brotliDecodes(fixture.output[..<count], to: fixture.input), "Parallel Brotli: wrong result")
+        return fixture
+    }
+    Benchmark("Parallel Brotli q5 \(sample.label): Bytes, \(lanes) lanes, sync", configuration: configuration) { benchmark in
+        let f = brotli.value
+        for _ in benchmark.scaledIterations {
+            blackHole(parallelBrotliEncodeAll(&f.encoder, f.input, into: &f.output))
+        }
+    } setup: { _ = brotli.value }
 }
 
 @inline(__always)

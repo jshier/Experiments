@@ -23,17 +23,20 @@ public struct AEAReadOptions: Sendable {
     public var extraBuffers: Int?
 
     /// ``extraBuffers``, or one chosen by the reader when it's `nil`: 8 for an extraction (writers holding `held`
-    /// buffers), four times the decoders for a reader that writes nothing (verifying, listing, decrypting to a file),
+    /// buffers), three times the decoders for a reader that writes nothing (verifying, listing, decrypting to a file),
     /// within its budget (``resolvedBufferBudget(held:)``). Segments are consumed in order, and one several times slower
     /// than the rest (LZMA's time per byte varies 4x with content) keeps every buffer decoded after it: a short window
     /// stops each decoder that finishes ahead. Twice the decoders took verifying Xcode 27.3 beta 2's `.aea` from 2.60 to
     /// 2.04 s and Xcode 27.2's `.xip` from 2.03 to 1.64 s on 32 cores, for 0.85 GB more; four times left no decoder
-    /// waiting for a buffer behind the first, slowest segments (NativeAEA/RESULTS.md, 2026-12-05). An extraction is
-    /// bound by the file system: there the deeper window changed nothing but the memory.
+    /// waiting for a buffer behind the first, slowest segments (NativeAEA/RESULTS.md, 2026-12-05). Three times matched
+    /// four for 0.5 GiB less: listing and verifying Xcode 27.3 RC's `.aea` (1.89 and 1.87 s against 1.89 and 1.86),
+    /// verifying Xcode 27.2's and 27.3 RC's `.xip` (1.57 and 1.59 s against 1.59 and 1.59), on 32 cores; twice was 2–3%
+    /// slower (2026-12-19). An extraction is bound by the file system: there the deeper window changed nothing but the
+    /// memory.
     package func resolvedExtraBuffers(held: Int) -> Int {
-        // Clamped: `decodeThreads` is the caller's, and four times `Int.max` traps (a window past 16,384 segments is no
+        // Clamped: `decodeThreads` is the caller's, and three times `Int.max` traps (a window past 12,288 segments is no
         // deeper in practice: the budget bounds it).
-        extraBuffers ?? (held > 0 ? 8 : 4 * min(max(1, decodeThreads), 1 << 12))
+        extraBuffers ?? (held > 0 ? 8 : 3 * min(max(1, decodeThreads), 1 << 12))
     }
 
     /// Bytes of buffers decoding may take at once, or `nil` to have the reader choose (``resolvedBufferBudget(held:)``):
@@ -75,11 +78,29 @@ public struct AEAReadOptions: Sendable {
         return max(defaultBufferBudget, min(memory / 8, process.activeProcessorCount &* (100 << 20)))
     }
 
-    public var input = SegmentInput.read
+    /// How segments' stored bytes are read, or `nil` to have the archive choose (``resolvedInput(encrypted:mappingCanFault:)``).
+    public var input: SegmentInput?
+
+    /// ``input``, or, when it's `nil`, a mapping for an archive that isn't encrypted on a volume where a mapping can't
+    /// fault (an internal, local APFS or HFS+ volume: Disk's `InputFile.mappingCanFault`), and positioned reads
+    /// otherwise. Mapped, decoders need no read buffer: 32 × 16 MiB less with Xcode's segments on 32 cores, at the same
+    /// speed (NativeAEA/RESULTS.md, 2026-12-19). A mapping raises `SIGBUS`, which ends the process (the app expands
+    /// several archives at once, from anywhere), when someone else truncates the file on FAT or exFAT
+    /// (Disk/RESULTS.md, 2026-11-23), or when the volume goes away under it (an ejected external disk, a disk image on
+    /// a network share, a network volume); there positioned reads, which fail with an error instead (a private copy, as
+    /// Disk's `MappedFile` makes for truncation, costs the archive's size in time and space, the read buffers less).
+    /// Decrypting needs a writable copy either way: an encrypted archive is read.
+    package func resolvedInput(encrypted: Bool, mappingCanFault: Bool) -> SegmentInput {
+        input ?? (encrypted || mappingCanFault ? .read : .mapped)
+    }
+
     /// Check each segment's MAC (over its stored bytes) before decoding it.
     public var verifyMACs = true
     /// Check each segment's checksum (over its decoded bytes).
     public var verifyChecksums = true
+    /// Tests' count of the segments decoded (``ContentReadCounter/segmentsDecoded``): `nil`, the default, costs a check
+    /// per segment.
+    package var decodeCounter: ContentReadCounter?
 }
 
 /// What a pass over an archive did.
@@ -132,6 +153,9 @@ public struct AEAStatistics: Sendable {
     /// Buffers still referenced after the pass, in every pool the decoding used: 0 unless something leaked (the tests
     /// check).
     public var unreleasedBuffers = 0
+    /// Entries a filtered extraction's walks read (its walk and a second walk's for late files, each up to where it
+    /// stopped): for tests that a complete selection stops reading.
+    package var walkedEntries = 0
     /// Seconds per kind of writer work, summed across writers (Disk's `ExtractionReport.writerSeconds`, with
     /// `collectsTimings` in ``AEAExtractionOptions/disk``).
     public var writerWork: [WriterWork: Double] = [:]

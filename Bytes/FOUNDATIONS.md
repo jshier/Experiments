@@ -25,8 +25,8 @@ place.
 
 **The machines.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24 performance and 8 efficiency
 cores, about 4.05 GHz maximum performance-core clock) or an Apple M1 Max (8 performance and 2 efficiency cores, about
-3.23 GHz), and each number says which. Software: macOS 27.2 (27.2.1 on the M3 Ultra), Xcode 27.3 with Swift 6.4.4, release builds.
-<!-- src: Bytes/OPTIMIZATION.md (2026-11-27) "The machine and the measurements"; Bytes/Benchmarks/RESULTS.md machine table; Writeups/M1-Max-vs-M3-Ultra.md; Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (Mac15,14; macos 27.2.1 (26B131); xcode 27.3 (27C5035i); swift 6.4.4; Apple clang 21.0.0; FEAT_SME 0, FEAT_SME2 0) and insn-clock.tsv (median 4.050 GHz) -->
+3.23 GHz), and each number says which. Software: macOS 27.2 (27.2.1 on the M3 Ultra for the measurements of 2026-11-29 and earlier, 27.3 for the probe set of 2026-12-16), Xcode 27.3 with Swift 6.4.4, release builds.
+<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/machine.tsv (macos 27.3 (26C62); xcode 27.3 (27C47); swift 6.4.4; clang 21.0.0; FEAT_SME 0) and insn-clock.tsv (median 4.055 GHz); sysctl on this machine, 2026-12-20: Apple M3 Ultra, hw.perflevel0.physicalcpu 24, hw.perflevel1.physicalcpu 8; Bytes/OPTIMIZATION.md (2026-11-27) "The machine and the measurements"; Bytes/Benchmarks/RESULTS.md machine table; Writeups/M1-Max-vs-M3-Ultra.md; Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (Mac15,14; macos 27.2.1 (26B131); xcode 27.3 (27C5035i); swift 6.4.4; Apple clang 21.0.0; FEAT_SME 0, FEAT_SME2 0) and insn-clock.tsv (median 4.050 GHz) -->
 
 **A note on the listings.** The repository's records describe machine code in prose but do not contain disassembly. The
 listings here were made for this document in two ways, and each says which: by running `objdump -d --no-show-raw-insn
@@ -179,6 +179,15 @@ performance core, which the M1 Max also has, give the shape:
 The repository's probes agree with the four vector units: a vector `add`, `eor`, `zip1`, or `ext` runs 4 per cycle on both
 the M1 Max and the M3 Ultra, and a scalar `mul` runs 2 per cycle, consistent with only some of the six integer units
 being able to multiply.
+
+The M3 Ultra's own core has been measured the same way, by `Tools/probe core`. Its P core starts 9 instructions per
+cycle (a register `mov` or `nop`, which need no execution unit), runs 8 integer adds, 4 vector adds, about 3 loads
+(2.9) and 2 stores (2.0) per cycle, and 3.6 loads plus stores together. Its window holds about 670 instructions when
+they are free of execution units, 342 when each is an integer add (its integer rename registers) and 393 when each is
+a vector add (its vector rename registers), with 137 loads and 120 stores in flight at once. Those are the limits that
+decide how much independent work can overlap a cache miss.
+<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/core-units.tsv (mov x (register) 8.95 and nop 9.01 per cycle; add x (no chain) 7.96; add.16b 4.00; ldr x (L1) 2.92; str x (L1) 1.98; ldr x + str x 3.60), core-window.tsv (the instructions in flight when one miss is outstanding, by filler: nop above 2048, mov x 670, add x 342, add.16b 393, ldr x 137, str x 120) and summary.tsv ("9.0" dispatch, "670" window, "342", "393", "137", "120"); Tools/probes/README.md "Result sets" (2026-12-16: the first set with the `core` tables; the window "about 665 instructions" there is the mixed-filler row, 670 the register-move row). The filler rows are what one cache miss's window allows for each kind of instruction, so they are lower bounds on a structure's size -->
+
 <!-- src: Dougall Johnson, "Apple Silicon M1: Firestorm" https://dougallj.github.io/applecpu/firestorm.html ("pipeline width of eight instructions per cycle", "Uops per cycle: 8", "Taken branches per cycle: 1"; six integer units, four load/store units (units 7 and 8 stores or load/store, 9 and 10 loads only), four SIMD units; "coalesced retire queue" ~330, "rename retire queue" ~623; in flight branches ~144, loads ~130, stores ~60; fetched 2026-11-27; the page's own figures are measurements of an M1 and some carry its question marks). Bytes/Benchmarks/RESULTS.md "What the cores can do" (vector add 4 per cycle, scalar mul 2 per cycle); Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (add.16b 4.00, zip1 4.00, ext 4.00, mul x (scalar) 2.00 per cycle; the same in M3-Ultra-2026-11-20) and extra/cpu-probe-insn.tsv (eor, eor3, bcax, shl, uzp1, rev32, addp, cmhs, sri: 3.9–4.0 per cycle; umaxv 3 cycles at 4 per cycle; scalar mul 3 cycles at 2). The M3 Ultra's core is a newer design than the M1's; its own widths other than those probe rows are not measured here -->
 
 #### Out of order, and the window
@@ -212,8 +221,10 @@ reorder.
 
 <!-- viz: found-cpu-pipeline -->
 Eight instructions: three loads, each followed by a dependent `add`, and two independent `add`s. The core fetches and
-renames four a cycle (schematic), executes with the measured latencies, and retires in order. The cycle in which each
-instruction issues and retires:
+renames four a cycle (schematic), executes with the measured latencies, and retires in order. In the animated figure each
+instruction is a token that moves through fetch, rename, the scheduler, execute, done, and retire (a dashed arrow joins
+each load to the `add` that waits for it, and lights while the load executes); the toggles switch in-order issue and
+the first load's cache level. The cycle in which each instruction issues and retires:
 
 | Setting | Issue cycle of #0 to #7 | Retire cycle of #0 to #7 | All retired by |
 |---|---|---|---|
@@ -252,6 +263,12 @@ Measuring throughput takes enough independent chains to cover the latency: at 4 
 instructions must be in flight. The first probe used 8 chains, so every 3-cycle instruction read as 8 ÷ 3 = 2.7 per
 cycle, and `fmla` (4 cycles) as 2; with 16 chains, both run 4 per cycle. The same eight-chain probe on an M3 Ultra also read 2.7, and 4 per cycle with 16.
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" (re-measurement note: 8 chains → 2.7; 16 chains → 4); "2026-11-20, M3 Ultra" (8 and 16 chains); Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (udot.4s: 2.66 at 8 chains, 3.99 at 16) -->
+
+Counting matches in a vector loop shows the same rule. Subtracting each block's compare result (all ones in a matching
+lane) from one counter vector makes every `sub.16b` wait 2 cycles for the last: a 16-byte block every 2 cycles, 32 GB/s
+at 4.05 GHz however few instructions the loop has. With four counters per test, one per block of a 64-byte pass, the
+four vector pipes bound it instead: 61 GB/s for two tests, 107 GB/s for one (the L2's read rate there is 114 GB/s).
+<!-- src: Bytes/Benchmarks/RESULTS.md "`RawSpan.countBytes`: counting matches without leaving the vector registers (2026-12-17, M3 Ultra, Swift 6.4.4; no baseline saved, one run)" (the table: 61 and 107 GB/s; "Four counters per test are the point": one counter, each `sub` waits 2 cycles, 32 GB/s at 4.05 GHz); LESSONS.md "Counting in vector lanes, and probing a core that prefetches pointers (2026-12-17)" -->
 
 A **dependency chain** is a sequence of instructions where each needs the previous one's result. A chain runs at the
 speed of its links' latencies, however wide the core is. A loop's longest chain is its **critical path**. So two loops
@@ -426,11 +443,15 @@ touches repeatedly, relative to those capacities. The table shows the cost of cr
 
 #### The latency ladder
 
-The same measurement on both machines, drawn with a bar for each step (the linear scale shows how small L1 is next to
+The same measurement on both machines, drawn below the animation with a bar for each step (the linear scale shows how small L1 is next to
 DRAM; the log scale shows each step):
 
 <!-- viz: found-cpu-latency -->
-Pointer-chase load-to-use latency, one pointer per 128-byte line in random order:
+Pointer-chase load-to-use latency, one pointer per 128-byte line in random order. In the animated figure a load leaves
+the core, asks L1, then (on each miss) L2, the larger shared levels, and DRAM, and the data travels back through the same
+levels; the working set you pick decides which level answers (64 KB: L1; 1 MB: L2; 8 to 64 MB: the larger shared levels;
+256 MB: DRAM). Because each load's address is the previous load's result, the next load starts only when the data is back,
+so the figure's badge is the cost of every pointer followed:
 
 | Working set | M1 Max | M3 Ultra |
 |---|---|---|
@@ -446,14 +467,21 @@ Pointer-chase load-to-use latency, one pointer per 128-byte line in random order
 
 The 16–64 MB rows of the M3 Ultra column are noisy: they are the system-level cache and page walks together, and the two reference sets differ by 10–20% there (16 MB 24.6 ns on 11-20; 32 MB 40.8).
 
-A DRAM load on the M3 Ultra costs about 517 cycles, and the core can start up to 8 instructions in each of them: more than
-4,000 instruction slots, which is what the window and the prefetcher exist to fill. The pointer chase is the worst case
+A DRAM load on the M3 Ultra costs about 519 cycles, and the core can start up to 9 instructions in each of them: more than
+4,600 instruction slots, which is what the window and the prefetcher exist to fill. The pointer chase is the worst case
 by construction, since each load needs the previous one's result, so no two overlap. Independent loads do overlap: the
 core keeps many misses in flight at once (**memory-level parallelism**). One M1 Max core reads 60 GB/s from DRAM at a
 latency of about 123 ns, and 60 GB/s times 123 ns is about 7.4 KB, roughly 58 lines in flight at every moment. A
 dependent walk (a linked list, a tree, a Huffman decode that reads the table entry before knowing the next index) pays the
 ladder on every step; an independent scan pays it once and then streams.
-<!-- src: arithmetic on Bytes/Benchmarks/RESULTS.md "What the cores can do" (60.0 GB/s one thread; DRAM 122–125 ns): 60e9 × 123e-9 = 7.4 KB, ÷ 128 B = 58 lines (Little's law); Tools/probes/results/M3-Ultra-2026-11-29/mem-latency.tsv 517.0 cycles at 256 MB (515.2 on 11-20; 121–130 ns from 128 MB to 1 GB); 517 × 8 = 4,136 slots -->
+<!-- src: arithmetic on Bytes/Benchmarks/RESULTS.md "What the cores can do" (60.0 GB/s one thread; DRAM 122–125 ns): 60e9 × 123e-9 = 7.4 KB, ÷ 128 B = 58 lines (Little's law); Tools/probes/results/M3-Ultra-2026-11-29/mem-latency.tsv 517.0 cycles at 256 MB (515.2 on 11-20; 121–130 ns from 128 MB to 1 GB); M3-Ultra-2026-12-16/mem-latency.tsv 518.6 cycles at 256 MB (127.96 ns; 119–131 ns from 128 MB to 1 GB) and core-units.tsv (9.0 instructions per cycle, a register `mov`); 519 × 9 = 4,671 slots -->
+
+A pointer chase whose stored values look like pointers is not a fair latency probe on the M3: its data memory-dependent
+prefetcher scans loaded lines for values that look like addresses and fetches their targets, so a chase over plain
+pointers overlapped its misses at any filler size until the probe stored the pointers XORed with a key. Latency over
+a random cycle of lines (the ladder above) is not helped by it, because the prefetcher cannot run far enough ahead of
+a random chain to matter.
+<!-- src: LESSONS.md "Counting in vector lanes, and probing a core that prefetches pointers (2026-12-17)" (the M3's data memory-dependent prefetcher chases pointers it finds in memory; latency probes over random chains are unaffected); Tools/probes/README.md "`core`" (the pointer prefetcher item: misses overlapped at any filler count up to 4,096 until the pointers were stored XORed; mem's single latency chase isn't helped by it) -->
 
 A vector load is also a little slower than a scalar one. One third-party instruction-timing suite reads the M1's scalar
 load-to-use latency as three cycles and the vector one as five. The pointer-chase probe's numbers are for scalar loads.
@@ -478,7 +506,7 @@ program asks. On the M3 Ultra one core reads about 78 GB/s from memory (130 GB/s
 and the CPU clusters' links cap at about 31% of it. One core writes about 124 GB/s to a large buffer, more than it reads
 from memory. On the same chip the pointer chase reads 1.0 ns (4 cycles) in L1, 3.7–9.4
 ns (15–36 cycles) in L2 (the low end just past L1's 128 KB), 23–66 ns for 16–64 MB, and 128 ns in DRAM.
-<!-- src: Tools/probes/results/M3-Ultra-2026-11-29/mem-threads.tsv (1 thread 77.9 GB/s, 16 threads 252.9, 20 254.6, 24 254.3, 32 250.6 of 819 = 31%), mem-bandwidth.tsv (read 130.3 GB/s at 32 KB, 78.4 at 256 MB; write 123.9 at 32–256 MB, 124.4 at 256 MB from one thread in extra/cpu-probe-bandwidth.tsv), mem-latency.tsv (L1 1.00 ns, 3.9–4.0 cycles; L2 3.68 ns at 192 KB to 9.40 ns at 12 MB, 14.9–36.4 cycles; 16–64 MB 23.2–66.5 ns; 256 MB 127.9 ns); M3-Ultra-2026-11-20 read 78.5, 252.2 at 16 threads, 132.5 at 32 KB, 127.0 ns: the same within noise -->
+<!-- src: the 2026-12-16 set agrees within noise with every figure below: Tools/probes/results/M3-Ultra-2026-12-16/mem-threads.tsv (1 thread 78.4 GB/s, 16 threads 250.9, 28 254.3, 32 251.2), mem-bandwidth.tsv (read 131.2 GB/s at 32 KB, 79.3 at 256 MB; write 125.1 GB/s at 256 MB) and summary.tsv ("all cores read, memory 254 GB/s (28 threads)"); the 2026-11-29 set: Tools/probes/results/M3-Ultra-2026-11-29/mem-threads.tsv (1 thread 77.9 GB/s, 16 threads 252.9, 20 254.6, 24 254.3, 32 250.6 of 819 = 31%), mem-bandwidth.tsv (read 130.3 GB/s at 32 KB, 78.4 at 256 MB; write 123.9 at 32–256 MB, 124.4 at 256 MB from one thread in extra/cpu-probe-bandwidth.tsv), mem-latency.tsv (L1 1.00 ns, 3.9–4.0 cycles; L2 3.68 ns at 192 KB to 9.40 ns at 12 MB, 14.9–36.4 cycles; 16–64 MB 23.2–66.5 ns; 256 MB 127.9 ns); M3-Ultra-2026-11-20 read 78.5, 252.2 at 16 threads, 132.5 at 32 KB, 127.0 ns: the same within noise -->
 
 `Tools/cpu-probe bandwidth` shows what the caches add: with each thread reading its own 32 KB buffer, one core reads 168 GB/s and 24 threads together 3.6 TB/s (148 GB/s each, one L1 per core); with 1 MB each, 115 GB/s for one and 2.3 TB/s for 24 (95 each, from the L2s). Stores to a 256 MB buffer run 124 GB/s from one core and 241 GB/s from 32.
 <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/extra/cpu-probe-bandwidth.tsv (read, 32768 B per thread: 1 thread 167.9 GB/s, 24 threads 3557.6, 148.2 each; read, 1048576 B: 114.7, 2276.8, 94.9 each; store, 268435456 B: 1 thread 124.4, 32 threads 241.2); a different loop from the probe's mem-bandwidth read, which is why one core reads 130 GB/s from L1 there -->
@@ -513,9 +541,9 @@ fold already ran at the memory rate; a prefetch distance of 8 KB hurt.
 
 A **branch** is an instruction that may change which instruction runs next (`if`, a loop's end, a bounds check). The
 core cannot wait to find out which way it goes, so it predicts and runs ahead (**branch prediction**). A wrong guess
-(a **mispredict**) throws away the work done on the wrong path, about 15 cycles. Predictable branches, such as a
-bounds check that always passes, are nearly free; unpredictable ones are not.
-<!-- src: Bytes/OPTIMIZATION.md (old) §1 "Branches are guesses" (~15 cycles) -->
+(a **mispredict**) throws away the work done on the wrong path, about 15 cycles (the M3 Ultra's P core measures 17.5). Predictable
+branches, such as a bounds check that always passes, are nearly free; unpredictable ones are not.
+<!-- src: Bytes/OPTIMIZATION.md (old) §1 "Branches are guesses" (~15 cycles); Tools/probes/results/M3-Ultra-2026-12-16/core-mispredict.tsv (a `cbz` on random bytes, half zero: 10.75 cycles per branch against 2.00 for all zero, penalty 17.5 cycles per mispredict) -->
 
 #### Why the core must guess
 
@@ -532,13 +560,16 @@ wrong path comes on top.
 <!-- src: https://github.com/ocxtal/insn_bench_aarch64/blob/master/optimization_notes_apple_m1.md ("The branch misprediction penalty is probably 13 or 14 cycles", fetched 2026-11-27); Bytes/OPTIMIZATION.md (old) §1 (~15 cycles); https://dougallj.github.io/applecpu/firestorm.html (branches in flight ~144); 8 × 14 is arithmetic -->
 
 <!-- viz: found-cpu-mispredict -->
-A mispredicted branch, in seven steps:
+A mispredicted branch, in seven steps. In the animated figure each instruction is a token: the front end (fetch, decode,
+rename) feeds the window, the window feeds the execute stage, and retirement is in program order.
 
-1. The front end reaches a branch whose condition is still being computed, and the predictor guesses.
-2. The core runs ahead along the guess, filling its window with younger instructions.
-3. The condition arrives and the guess was wrong: every younger instruction is on the wrong path.
-4. Flush: the wrong-path work is discarded, including results already computed.
-5. The front end restarts at the correct target; nothing is in flight.
+1. The window holds four older instructions. The front end reaches a branch whose condition is still being computed, and
+   the predictor guesses.
+2. The core runs ahead along the guess: guessed instructions stream through fetch, decode, and rename into the window.
+3. The condition arrives at the execute stage and the guess was wrong: every younger instruction is on the wrong path.
+4. Flush: the wrong-path work is discarded, including results already computed; the older instructions and the branch
+   itself were right, so they retire.
+5. A redirect travels back to fetch with the correct target; nothing useful is in flight.
 6. Fetch, decode, and rename refill the pipeline; no correct instruction has reached the execute stage.
 7. About 14 cycles after the branch resolved, correct instructions start to execute.
 
@@ -578,6 +609,12 @@ it. "Discarded" is the share of cycles spent on work that was thrown away, and `
 reports it (section 5).
 <!-- src: Bytes/Benchmarks/RESULTS.md (LZMA decoder table and paragraph: "52% of its cycles discarded (mispredictions) and 32% lost in the front end, against Compression's 34% and 8%, with 67% more branches per byte (13.5 against 8.1)"; "After step 7, seg0 was 27% discarded"); LESSONS.md "Branch mispredictions bound dfast" (dickens level 3: about 40% of cycles discarded, 70% of the mispredictions the match tests themselves); Tools/README.md "counters" (bottlenecks: useful / discarded / delivery / processing) -->
 
+A lookup written as control flow is the same trap. Base64's character lookup as a `switch` over ranges, or as an `if`
+chain (LLVM compiles the two identically), ran 2.4–6.3x slower than a table on random input, with 36–49% of its cycles
+discarded, at the same or fewer instructions; a patterned fixture made the same code 2–3x faster, so a branchy
+version has to be measured on input as random as the real data.
+<!-- src: LESSONS.md "Counting in vector lanes, and probing a core that prefetches pointers (2026-12-17)" ("A lookup written as control flow mispredicts on random data": 2.4–6.3x slower than a table, 36–49% of cycles discarded; patterned fixture 2–3x faster); FastSwiftExamples/RESULTS.md "Side experiment: the lookup as a `switch` or an `if` chain (2026-12-17)" -->
+
 A branch that is not worth removing, a rare error path, should stay a branch and cost nothing when it falls through. A
 branch the data decides, which is a coin flip, is worth turning into arithmetic or a SIMD mask ([section 2.6](#26-comparing-and-reducing-cmeq-cmhs-umaxv)) when the arithmetic is short.
 The M1 also handles only one taken branch per cycle, so code that jumps every few instructions cannot be fetched at the full 8 a cycle even when every jump is predicted.
@@ -616,7 +653,7 @@ recent stores, and it was not probed; a later change showed the guess blamed the
 old distance-2–7 copy took 3x the instructions of the distance-8 copy because it went through an out-of-line variable-width
 fill, and replacing it with one 16-byte load, two `tbl`s, and stores from registers (so no load waits on a store) cut those rows
 from 27.4–34.0 µs to 12.5–12.8 µs on the M1 Max. The machine-to-machine ratio was measured before that change.
-<!-- src: Bytes/OPTIMIZATION.md (old) §15 "What did not help" (1.6–1.85x for the back-references); Bytes/Benchmarks/RESULTS.md "Not done" ("Raw SIMD stores run 62 GB/s on the M1 Max"; M1 Max side) and "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "Write: Raw SIMD store (reference), in cache (4 MB)" 36,639 ns (114 GB/s; was 113 on the M3 in that note), 114/62 = 1.85; forwarding "consistent with ... but no probe was run"); Writeups/M1-Max-vs-M3-Ultra.md "Short copies" ("A guess ... not probed"); correction: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: short back-references from registers" (distances 2–7, 3–32 B: 27.4–34.0 µs → 12.5–12.8 µs, `copyShortMatch`), Writeups/Item-9-Plan-2026-11-27.md 9b ("The note blamed store-to-load forwarding; the instructions say most of it is the path": distances 2–7 312–383 K instructions against 130 K at distance 8), LESSONS.md "A short back-reference is a pattern, not a copy" -->
+<!-- src: Bytes/OPTIMIZATION.md (old) §15 "What did not help" (1.6–1.85x for the back-references); Bytes/Benchmarks/RESULTS.md "Not done" ("Raw SIMD stores run 62 GB/s on the M1 Max"; M1 Max side) and "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "Write: Raw SIMD store (reference), in cache (4 MB)" 36,639 ns (114 GB/s; was 113 on the M3 in that note), 114/62 = 1.85; forwarding "consistent with ... but no probe was run"); Writeups/M1-Max-vs-M3-Ultra.md "Short copies" ("A guess ... not probed"); correction: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: short back-references from registers" (distances 2–7, 3–32 B: 27.4–34.0 µs → 12.5–12.8 µs, `copyShortMatch`), LESSONS.md "A short back-reference is a pattern, not a copy" ("The note blamed store forwarding; the instruction counts (3x a distance-8 copy) said the path") -->
 
 ### 1.7 Performance cores, efficiency cores, and clocks
 
@@ -630,8 +667,8 @@ instead: the parallel codecs are 2.4x apart.
 E cores change how work should be split. On the M1 Max, the two E cores added 3–9% to the parallel DEFLATE encoder,
 whose workers take the next chunk from a queue. They cost the parallel decoder 20–35% while its segments were split
 evenly across lanes (parallel workers; the word also names a SIMD register's slots, [section 2.1](#21-what-simd-is)); since the decoder
-started taking segments from a queue too, they make it 7–12% faster. On the M3 Ultra every core (32 lanes) is now faster than the 24 performance cores alone (level 6 decoding of the Silesia mozilla file: 3.0 ms at 24 lanes, 2.5 ms at 32 in the 2026-11-29 probe set; 3.0 and 2.8 ms on 2026-11-20, whose decode rows run 5–14% slower than the later set's at most lane counts). Part II (["Static splits and efficiency cores"](OPTIMIZATION.md#static-splits-and-efficiency-cores)) has the measurements.
-<!-- src: Tools/probes/results/M3-Ultra-2026-11-29/lanes.tsv (mozilla level 6 decode: 24 lanes 3.0 ms, 32 lanes 2.5; dickens level 6: 0.7 and 0.6) against M3-Ultra-2026-11-20/lanes.tsv (3.0, 2.8; 0.7, 0.7), segments.tsv identical in segment counts; Bytes/Benchmarks/RESULTS.md "Parallel lanes: the efficiency cores help both codecs now" (re-run 2026-11-21); "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (32 lanes up to 23% less time than 24); AGENTS.md "Efficiency cores" lesson and "Speculation must fail locally" -->
+started taking segments from a queue too, they make it 7–12% faster. On the M3 Ultra every core (32 lanes) is now faster than the 24 performance cores alone (level 6 decoding of the Silesia mozilla file: 2.9 ms at 24 lanes, 2.5 ms at 32 in the 2026-12-16 probe set (3.0 and 2.5 on 2026-11-29); 3.0 and 2.8 ms on 2026-11-20, whose decode rows run 5–14% slower than the later sets' at most lane counts). Part II (["Static splits and efficiency cores"](OPTIMIZATION.md#static-splits-and-efficiency-cores)) has the measurements.
+<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/lanes.tsv (mozilla level 6 decode: 24 lanes 2.9 ms, 32 lanes 2.5; dickens level 6: 0.7 and 0.6); Tools/probes/results/M3-Ultra-2026-11-29/lanes.tsv (mozilla level 6 decode: 24 lanes 3.0 ms, 32 lanes 2.5; dickens level 6: 0.7 and 0.6) against M3-Ultra-2026-11-20/lanes.tsv (3.0, 2.8; 0.7, 0.7), segments.tsv identical in segment counts; Bytes/Benchmarks/RESULTS.md "Parallel lanes: the efficiency cores help both codecs now" (re-run 2026-11-21); "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (32 lanes up to 23% less time than 24); AGENTS.md "Efficiency cores" lesson and "Speculation must fail locally" -->
 
 #### What differs between the two kinds
 
@@ -1352,8 +1389,8 @@ all-ones and a dot product against weights that count down (`128, 127, …, 1` f
 `64, …, 1` for a last odd 64-byte block). Moving Adler-32 onto `udot` made it 1.9x faster on the M1 Max (29.6 to
 56.9 GB/s at 1 MB, in a probe), within 10% of libdeflate's 62 GB/s, and on the M3 Ultra it cut the instructions for 1 MB from
 555 K to 271 K (−51%). A later change arranged the sums so that no `udot` waits on the previous step's, and the M3 Ultra
-now runs Adler-32 at 101 GB/s at 1 MB (106 GB/s in the 2026-11-29 probe set, within noise; 102–106 GB/s from 16 KB to 32 MB).
-<!-- src: Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (Adler32 1 MB 106.3 GB/s; 16 KB 105.6; 256 KB 102.0; 4 MB 102.1; 32 MB 102.5); Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_udot comment; Bytes/Sources/Bytes/Adler32.swift `_updateDotProduct` weights `w0`…`w7` (128, 127, …, 1; the last four, `w4` through `w7`, are 64, …, 1, the weights of a single 64-byte block; the header's `bytes_adler_weights` table was replaced by these `Byte16` literals); Bytes/Benchmarks/RESULTS.md "Adler-32 with UDOT: 2x faster" (29 → 55 GB/s in the table; probe re-run 2026-11-21: 29.6 → 56.9 GB/s at 1 MB, libdeflate 62.2); Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" (baselines speed-after → p3-spot, M3 Ultra); "2026-11-20, Adler-32: past `udot`'s latency"; Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2 GB/s) -->
+now runs Adler-32 at 101 GB/s at 1 MB (107 GB/s in the 2026-12-16 probe set, within noise; 102–107 GB/s from 16 KB to 32 MB).
+<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/checksums.tsv (Adler32 1 MB 107.0 GB/s; 16 KB 106.0; 256 KB 102.7; 4 MB 104.0; 32 MB 102.2), which replaces the 2026-11-29 set's 106.3 and 102.0–105.6 below; Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (Adler32 1 MB 106.3 GB/s; 16 KB 105.6; 256 KB 102.0; 4 MB 102.1; 32 MB 102.5); Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_udot comment; Bytes/Sources/Bytes/Adler32.swift `_updateDotProduct` weights `w0`…`w7` (128, 127, …, 1; the last four, `w4` through `w7`, are 64, …, 1, the weights of a single 64-byte block; the header's `bytes_adler_weights` table was replaced by these `Byte16` literals); Bytes/Benchmarks/RESULTS.md "Adler-32 with UDOT: 2x faster" (29 → 55 GB/s in the table; probe re-run 2026-11-21: 29.6 → 56.9 GB/s at 1 MB, libdeflate 62.2); Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" (baselines speed-after → p3-spot, M3 Ultra); "2026-11-20, Adler-32: past `udot`'s latency"; Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2 GB/s) -->
 
 (The weights in the earlier version of this text were `64, 63, …, 1`: the loop then added 64-byte blocks. The current loop takes
 128-byte steps with eight weight vectors; the arithmetic is the same.)
@@ -1474,8 +1511,8 @@ three vector operations (two `pmull` and one `eor3`) for 16 bytes, so a step is 
 for 192 bytes, about 21 bytes a cycle. Eight accumulators (128 bytes a step, 24 operations, 6 cycles) ran at 90% of the
 vector pipes' bound in cache (61 GB/s on the M1 Max), where libdeflate's twelve ran at 98%; twelve took Bytes' fold to about
 98% too: 1 MB took 16.04 µs instead of 18.17 µs (−11%, 65 GB/s), level with libdeflate's 16.0–16.3 µs. From memory the fold
-runs at the load rate, so the gain is for data already in cache. On the M3 Ultra the probe set of 2026-11-29 measured the fold at 84–86 GB/s from 256 KB to 32 MB, 1.09–1.17x the 73–77 GB/s of the set of 2026-11-20, taken before these changes to the fold; at 128 MB it is the memory rate, 75.7 GB/s.
-<!-- src: Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (CRC32 256 KB 85.0, 1 MB 85.6, 4 MB 84.4, 8 MB 85.2, 32 MB 84.3, 128 MB 75.7 GB/s) against M3-Ultra-2026-11-20/checksums.tsv (73.1, 73.4, 75.1, 75.2, 77.0); Tools/probes/README.md "Result sets" (CRC commits since); Bytes/Sources/Bytes/CRC32.swift CRC32._fold ("Twelve accumulators, folded 192 bytes a step. (Eight, 128 bytes a step, ran at 90% of the vector pipes' bound in cache, 61 GB/s, where libdeflate's 12 ran at 98%.)"); Bytes/Benchmarks/RESULTS.md "2026-11-27, later" ("CRC-32's fold has 12 accumulators…: 1 MB 18.17 → 16.04 and 16.33 µs (−11%, level with libdeflate's 16.0–16.3)"; 1,048,576 B / 16.04 µs = 65 GB/s is arithmetic on that row); "CRC-32's pmull fold, looked at and not changed" (24 vector operations, 6 cycles on 4 pipes; the 2026-11-27 note: twelve took the fold from 90% to about 98% of the bound) and "**Not done:**" paragraph ("from memory the fold is at the load rate") -->
+runs at the load rate, so the gain is for data already in cache. On the M3 Ultra the probe set of 2026-12-16 measured the fold at 85–86 GB/s from 256 KB to 32 MB, 1.1–1.2x the 73–77 GB/s of the set of 2026-11-20, taken before these changes to the fold; at 128 MB it is the memory rate, 77.2 GB/s (the 2026-11-29 set read 84–86 and 75.7).
+<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/checksums.tsv (CRC32 256 KB 85.2, 1 MB 85.9, 4 MB 85.4, 8 MB 85.4, 32 MB 84.7, 128 MB 77.2 GB/s; 85.2/73.1 = 1.17, 84.7/77.0 = 1.10); the 2026-11-29 set: Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (CRC32 256 KB 85.0, 1 MB 85.6, 4 MB 84.4, 8 MB 85.2, 32 MB 84.3, 128 MB 75.7 GB/s) against M3-Ultra-2026-11-20/checksums.tsv (73.1, 73.4, 75.1, 75.2, 77.0); Tools/probes/README.md "Result sets" (CRC commits since); Bytes/Sources/Bytes/CRC32.swift CRC32._fold ("Twelve accumulators, folded 192 bytes a step. (Eight, 128 bytes a step, ran at 90% of the vector pipes' bound in cache, 61 GB/s, where libdeflate's 12 ran at 98%.)"); Bytes/Benchmarks/RESULTS.md "2026-11-27, later" ("CRC-32's fold has 12 accumulators…: 1 MB 18.17 → 16.04 and 16.33 µs (−11%, level with libdeflate's 16.0–16.3)"; 1,048,576 B / 16.04 µs = 65 GB/s is arithmetic on that row); "CRC-32's pmull fold, looked at and not changed" (24 vector operations, 6 cycles on 4 pipes; the 2026-11-27 note: twelve took the fold from 90% to about 98% of the bound) and "**Not done:**" paragraph ("from memory the fold is at the load rate") -->
 
 (The earlier version of this text described eight accumulators and "58–62 GB/s on the M1 Max"; the code and its records
 changed on 2026-11-27.)
@@ -2573,7 +2610,7 @@ compiled to machine code
 (static single assignment: every value is defined once, and values joining from different paths are block arguments),
 and it is **typed**: values carry Swift types, and calls carry their generic arguments. The raw SIL of `sum` (`-emit-silgen`):
 
-```text
+```sil
 sil [ossa] @$s5Probe3sumys6UInt32Vs4SpanVys5UInt8VGF : $@convention(thin) (@guaranteed Span<UInt8>) -> UInt32 {
 bb0(%0 : @guaranteed $Span<UInt8>):                       // %0 = s, borrowed: the caller keeps it alive
   %2 = alloc_box ${ var UInt32 }, var, name "total"       // a mutable local is a heap box
@@ -2625,7 +2662,7 @@ a hint.
 
 The result is **canonical SIL**. The probe's canonical `sum` (`-emit-sil -Onone`), trimmed:
 
-```text
+```sil
   %2 = alloc_stack [var_decl] $UInt32, var, name "total"      // the box became a stack slot
   %10 = apply %9<UInt8>(%0)                                   // Span<UInt8>.count.getter
   cond_br %24, bb2, bb1                                       // 0 <= count? bb1 calls _assertionFailure("Range requires …")
@@ -2682,7 +2719,7 @@ copies have no metadata or witness tables in them.
 **Inlining** (`EarlyPerfInliner`) pulled the small specialized callees into the loop. After it, `next()` is a compare
 against the end and an add, and the checks inside it are `cond_fail`s (SIL's trap-if instruction) in the loop body:
 
-```text
+```sil
 bb3:                                                    // after EarlyPerfInliner: next() inlined
   %41 = builtin "cmp_slt_Int64"(%30, %38)
   cond_fail %41, "Index out of bounds"                  // Range subscript checks, inlined from next()
@@ -2702,7 +2739,7 @@ functions with the @_semantics attribute until after all of the data-structure s
 [HighLevelSILOptimizations.rst](https://github.com/swiftlang/swift/blob/main/docs/HighLevelSILOptimizations.rst)). Right after `bcopts` the
 remaining `cond_fail`s test a constant `0`, and the passes after it remove them:
 
-```text
+```sil
 bb3(%29 : $Builtin.Int32, %30 : $Builtin.Int64):        // after BoundsCheckOpts
   cond_fail %26, "Index out of bounds"                  // %26 = integer_literal $Builtin.Int1, 0: cannot fire
   cond_fail %26, "Index out of bounds"
@@ -2714,7 +2751,7 @@ bb3(%29 : $Builtin.Int32, %30 : $Builtin.Int64):        // after BoundsCheckOpts
 work: the probe's `count` getter carries `_semantics "fixed_storage.get_count"` and stays a call until after
 `bcopts`. After the last stage the function has no calls at all (`-emit-sil -O`):
 
-```text
+```sil
 bb0(%0 : $Span<UInt8>):
   %5 = struct_extract %0, #Span._count
   %6 = struct_extract %5, #Int._value
@@ -2974,7 +3011,7 @@ public func totalWords(_ s: Span<UInt16>) -> Int { total(s) }
 
 `-emit-sil -O` shows one generic function and two specializations (`Tg5` again):
 
-```text
+```sil
 sil hidden [noinline] @$s5Probe5totalySis4SpanVyxGs17FixedWidthIntegerRzSURzlF            : <T where T : FixedWidthInteger, T : UnsignedInteger> (@guaranteed Span<T>) -> Int
 sil shared [noinline] @$s5Probe5totalySis4SpanVyxGs17FixedWidthIntegerRzSURzlFs5UInt8V_Tg5  : (@guaranteed Span<UInt8>) -> Int
 sil shared [noinline] @$s5Probe5totalySis4SpanVyxGs17FixedWidthIntegerRzSURzlFs6UInt16V_Tg5 : (@guaranteed Span<UInt16>) -> Int
@@ -3173,7 +3210,7 @@ public func keep(_ n: Node, _ a: inout [Node]) { a.append(n) }
 The optimized SIL of `walk` shows what the optimizer could not remove. `cur` is a variable holding an owned
 reference, and each step stores a new one (`retain_value %21`) and drops the old one (`release_value %8`):
 
-```text
+```sil
 bb2(%11 : $Node):                                  // loop body, %11 = c
   %15 = load %14                                   // c.value        (a plain load: the class is `let`-immutable)
   %21 = load %20                                   // c.next         (a reference)

@@ -3,7 +3,7 @@
 HTTP/1.1, HTTP/2, and HTTP/3 framing, field compression, and content codings, written in Swift on the Bytes package,
 with no allocations per message and vector code where bytes are scanned. This is the summary: what was built, the
 techniques that made it fast, how correctness was established, and the numbers. `RESULTS.md` is the step-by-step record
-(every change and its measurement), `PLAN.md` the plan as reviewed.
+(every change and its measurement).
 
 M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3). All numbers are from the benchmark
 package (`HTTPBytes/Benchmarks`, baseline `final-1`, p50 per iteration) unless a section says it used the cycle harness.
@@ -411,7 +411,7 @@ Every incremental parser now has a test fed a byte at a time with a time limit.
 ## Round 2: the open items, dates, and field values
 
 The second round took this document's open items (all but the connection layer) and the field parsers the plan had
-left out. Its record is in `RESULTS.md` ("round 2" sections) and `PLAN.md` ("Round 2"), reviewed adversarially as round 1
+left out. Its record is in `RESULTS.md` ("round 2" sections), reviewed adversarially as round 1
 was: the plan before any code, then each part's code.
 
 **What didn't work, measured.** cursed-http's skip windows ("maybe a control in the next 256 bytes?") cost HTTP/1
@@ -479,3 +479,4 @@ encoder): a 1 MB body in 1.7 ms against gzip's 11 ms, with nothing allocated onc
 - **Not built from the plan:**
   - the connection layer (HTTP/2 stream states and flow control, HTTP/3 stream rules, as state machines over the codecs);
   - multipart and forms (deferred in the plan).
+- **Also deferred:** HTTP Datagrams and capsules (RFC 9297), h2c upgrade, ORIGIN and ALTSVC frames.

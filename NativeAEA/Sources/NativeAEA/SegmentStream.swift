@@ -4,6 +4,7 @@ import BytesCompression
 import BytesCompressionAsync
 import Disk
 import Foundation
+import Synchronization
 
 // An archive's segments are decoded by BytesCompressionAsync's `ParallelBlockDecoder` (ARCHITECTURE.md §4): decoder
 // tasks, the buffer pool, order, failure, and cancellation are the engine's, shared with `pbz` blocks; what's AEA's is
@@ -15,7 +16,10 @@ public enum SegmentInput: String, Sendable, CaseIterable {
     /// Positioned reads into one buffer per decoder: memory bounded by the decoders.
     case read
     /// The whole archive mapped, decoders reading the mapping: no copy, the kernel pages it in. If another process
-    /// truncates the file while it's read, the process gets SIGBUS (positioned reads would get an error instead).
+    /// truncates the file while it's read, on FAT, exFAT, and network volumes the process gets SIGBUS (positioned reads
+    /// would get an error instead; APFS and HFS+ keep the mapping's bytes), and so it does wherever the volume goes away
+    /// under the mapping (an ejected external disk, a disk image). The default where neither can happen: internal
+    /// volumes (``AEAReadOptions/resolvedInput(encrypted:mappingCanFault:)``).
     case mapped
 }
 
@@ -54,16 +58,28 @@ extension AEAArchive {
         _ options: AEAReadOptions, heldBuffers: Int = 0, consumerBuffers: Int = 1, heldUntilActivated: Int? = nil, segments range: Range<Int>? = nil,
         carryCapacity: Int, stage makeStage: (AEASegmentStage) -> Stage
     ) throws(AEAError) -> ParallelBlockDecoder<Stage> {
-        let stage = try makeStage(AEASegmentStage(archive: self, verifyMACs: options.verifyMACs, verifyChecksums: options.verifyChecksums, input: options.input))
+        let input = segmentInput(options)
+        let stage = try makeStage(
+            AEASegmentStage(
+                archive: self, verifyMACs: options.verifyMACs, verifyChecksums: options.verifyChecksums, input: input, counter: options.decodeCounter
+            )
+        )
         // A decoder's read buffer: for positioned reads, and for decrypting (mapped input too). Only compressed segments
         // use it (a stored one is read, and decrypted, in its output buffer).
-        let scratch = options.input == .read || isEncrypted ? largestCompressedSegment + 64 : nil
+        let scratch = input == .read || isEncrypted ? largestCompressedSegment + 64 : nil
         return ParallelBlockDecoder(
             stage: stage, blocks: range ?? 0..<segments.count, format: DecompressionFormat(aeaSegment: rootHeader.compression),
             blockCapacity: rootHeader.segmentSize, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: heldBuffers),
             heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, heldUntilActivated: heldUntilActivated, scratchCapacity: scratch,
             carryCapacity: carryCapacity, budget: options.resolvedBufferBudget(held: heldBuffers)
         )
+    }
+
+    /// How this archive's segments are read under `options` (``AEAReadOptions/resolvedInput(encrypted:mappingCanFault:)``).
+    func segmentInput(_ options: AEAReadOptions) -> SegmentInput {
+        // The volume is asked only when the options leave it to the archive.
+        if let input = options.input { return input }
+        return options.resolvedInput(encrypted: isEncrypted, mappingCanFault: !isEncrypted && file.mappingCanFault)
     }
 }
 
@@ -80,11 +96,14 @@ public struct AEASegmentStage: IndexedBlockStage, BlockReadingStage {
     let verifyChecksums: Bool
     /// The archive mapped read-only (Disk's `MappedFile`, read front to back), for ``SegmentInput/mapped``.
     let mapping: MappedFile?
+    /// Tests' count of segments decoded (``AEAReadOptions/decodeCounter``).
+    let counter: ContentReadCounter?
 
-    init(archive: AEAArchive, verifyMACs: Bool, verifyChecksums: Bool, input: SegmentInput) throws(AEAError) {
+    init(archive: AEAArchive, verifyMACs: Bool, verifyChecksums: Bool, input: SegmentInput, counter: ContentReadCounter? = nil) throws(AEAError) {
         self.archive = archive
         self.verifyMACs = verifyMACs
         self.verifyChecksums = verifyChecksums
+        self.counter = counter
         if input == .mapped {
             // The whole file: its size is the container's (checked when the archive opened).
             mapping = try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try archive.file.map(access: .sequential) }
@@ -109,6 +128,10 @@ public struct AEASegmentStage: IndexedBlockStage, BlockReadingStage {
     @unsafe
     public func storedBytes(of job: BlockJob) -> UnsafeRawBufferPointer? {
         guard let mapping else { return nil }
+        // The segment asked for as a whole before it's read: without it, 32 decoders faulting through the mapping a page
+        // at a time made Xcode's `.aea` extraction 8.5% slower than positioned reads (4 s more CPU); with it, the same
+        // speed (NativeAEA/RESULTS.md, 2026-12-19).
+        mapping.willNeed(job.fileOffset..<(job.fileOffset + job.storedSize))
         // Unsafe: a buffer into the mapping. Safe: within it (segment offsets are checked against the file's size when
         // the archive opens, and `buffer` checks again); the stage keeps the mapping while decoders run.
         return unsafe mapping.buffer(job.fileOffset..<(job.fileOffset + job.storedSize))
@@ -137,6 +160,7 @@ public struct AEASegmentStage: IndexedBlockStage, BlockReadingStage {
     }
 
     public func verify(_ job: BlockJob, raw: RawSpan) throws(AEAError) {
+        counter?.segmentsDecoded.add(1, ordering: .relaxed)
         if verifyChecksums { try SegmentChecks.verifyChecksum(archive, segment: job.index, raw: raw) }
     }
 }

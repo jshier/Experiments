@@ -1,5 +1,5 @@
 /// The command line split at its first `--` before argument-parser sees it: what precedes goes to `parseAsRoot`, what
-/// follows is the selectors (`Writeups/Unwrap-Inspect-Plan-2026-12-18.md`, "Selectors after `--` in argument-parser").
+/// follows is the selectors (`NativeArchives/ARCHITECTURE.md`, "Inspection: `unwrap`'s command line").
 ///
 /// argument-parser 1.8.2 parses `@Argument(parsing: .postTerminator)` after another positional array in release builds,
 /// but a debug-only validator traps on the shape; until its fix ships, the split follows argument-parser's own rules:

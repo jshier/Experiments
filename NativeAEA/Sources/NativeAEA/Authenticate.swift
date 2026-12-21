@@ -23,7 +23,7 @@ public extension AEAArchive {
         let started = MonotonicClock.now
         // Stored bytes from positioned reads, a chunk of each of a claim's segments at a time into a buffer per task, or
         // from the mapping.
-        let stage = try AEASegmentStage(archive: self, verifyMACs: true, verifyChecksums: false, input: options.input)
+        let stage = try AEASegmentStage(archive: self, verifyMACs: true, verifyChecksums: false, input: segmentInput(options))
         let count = segments.count
         let chunk = min(Self.authenticationChunk, max(1, segments.lazy.map(\.compressedSize).max() ?? 0))
         let checked = RelaxedCounter(), bytes = RelaxedCounter()

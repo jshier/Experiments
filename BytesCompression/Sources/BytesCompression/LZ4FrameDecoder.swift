@@ -38,26 +38,6 @@ struct LZ4FrameDecoder: ~Copyable {
     /// A legacy block's compressed size, at most (`LZ4_COMPRESSBOUND(8 MiB)`): a larger size is the next frame's magic.
     static var legacyBlockBound: Int { (8 << 20) &+ (8 << 20) / 255 &+ 16 }
 
-    /// The frame descriptor's FLG byte.
-    private enum Flags {
-        /// The format's version: 01.
-        static var version: BitField<Int> { BitField(bits: 6...7) }
-        static var independentBlocks: BitFlag { BitFlag(bit: 5) }
-        static var blockChecksums: BitFlag { BitFlag(bit: 4) }
-        static var hasContentSize: BitFlag { BitFlag(bit: 3) }
-        static var contentChecksum: BitFlag { BitFlag(bit: 2) }
-        static var reserved: BitFlag { BitFlag(bit: 1) }
-        static var hasDictionaryID: BitFlag { BitFlag(bit: 0) }
-    }
-
-    /// The frame descriptor's BD byte.
-    private enum BlockDescriptor {
-        static var reservedHigh: BitFlag { BitFlag(bit: 7) }
-        /// The largest block's size code: 4 through 7 (64 KiB to 4 MiB).
-        static var sizeCode: BitField<Int> { BitField(bits: 4...6) }
-        static var reservedLow: BitField<Int> { BitField(bits: 0...3) }
-    }
-
     private enum Stage {
         /// Between frames: a magic next.
         case frameStart
@@ -363,30 +343,17 @@ struct LZ4FrameDecoder: ~Copyable {
     private mutating func readDescriptor(input: UnsafeRawPointer, count: Int, position: inout Int) throws(BytesError) -> Bool {
         // Unsafe: loads within the units asked for.
         guard let (head, _) = unsafe carry.unit(6, input: input, count: count, position: &position) else { return false }
-        let flags = unsafe head.load(fromByteOffset: 4, as: UInt8.self)
-        let blockDescriptor = unsafe head.load(fromByteOffset: 5, as: UInt8.self)
-        let hasSize = flags[Flags.hasContentSize]
-        let hasDictionary = flags[Flags.hasDictionaryID]
-        let descriptorSize = 3 &+ (hasSize ? 8 : 0) &+ (hasDictionary ? 4 : 0)
-        guard let (unit, _) = unsafe carry.unit(4 &+ descriptorSize, input: input, count: count, position: &position) else { return false }
-        // The checksum byte first: damage reads as damage, not as a reserved bit.
-        let checked = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(start: unit + 4, count: descriptorSize &- 1))
-        let checksum = unsafe unit.load(fromByteOffset: 4 &+ descriptorSize &- 1, as: UInt8.self)
-        guard UInt8(truncatingIfNeeded: XXHash32.hash(checked) &>> 8) == checksum else { throw .checksumMismatch }
-        // Version 01; FLG bit 1 and BD's bits 7 and 0–3 reserved; block sizes 4–7 defined.
-        let sizeCode = blockDescriptor[BlockDescriptor.sizeCode]
-        guard flags[Flags.version] == 1, !flags[Flags.reserved], !blockDescriptor[BlockDescriptor.reservedHigh],
-              blockDescriptor[BlockDescriptor.reservedLow] == 0, sizeCode >= 4, !hasDictionary else { throw .unsupported }
-        independent = flags[Flags.independentBlocks]
-        blockChecksums = flags[Flags.blockChecksums]
-        contentChecksums = flags[Flags.contentChecksum]
-        blockMaximum = 1 &<< (2 &* sizeCode &+ 8)
-        if hasSize {
-            let size = UInt64(littleEndian: unsafe unit.loadUnaligned(fromByteOffset: 6, as: UInt64.self))
-            contentSize = size > UInt64(Int.max) ? Int.max : Int(size)
-        } else {
-            contentSize = nil
-        }
+        let size = LZ4FrameDescriptor.size(flags: unsafe head.load(fromByteOffset: 4, as: UInt8.self))
+        guard let (unit, _) = unsafe carry.unit(size, input: input, count: count, position: &position) else { return false }
+        // The checksum byte first, then the version, the reserved bits, and the block size (the parallel source's walk
+        // reads headers through the same parser); a dictionary isn't known here.
+        let descriptor = try unsafe LZ4FrameDescriptor(parsing: RawSpan(_unsafeStart: unit, byteCount: size))
+        guard !descriptor.hasDictionary else { throw .unsupported }
+        independent = descriptor.independentBlocks
+        blockChecksums = descriptor.blockChecksums
+        contentChecksums = descriptor.contentChecksum
+        blockMaximum = descriptor.blockMaximum
+        contentSize = descriptor.contentSize
         decodedInFrame = 0
         if contentChecksums { contentHash = XXHash32() }
         carry.consume(position: &position)

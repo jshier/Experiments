@@ -8,6 +8,7 @@ struct ZipReading: ArchiveReading {
     let password: String?
 
     var format: ArchiveFormat { .zip }
+    var knownEntryCount: Int? { zip.entries.count }
 
     /// A mapping, released with the last copy of the reader: nothing to close.
     func close() {}
@@ -98,7 +99,7 @@ extension ZipReading {
     @concurrent func catalog(options: ContentOptions) async throws(ArchiveError) -> ArchiveCatalog {
         let entries = zip.entries
         var catalog = ArchiveCatalog(reservingCapacity: entries.count)
-        catalog.archiveID = options.archiveID
+        catalog.adopt(options)
         var decoder = ZipDecoder()
         for (index, entry) in entries.enumerated() {
             if index & 0xFFF == 0, Task.isCancelled { throw .cancelled }
@@ -141,7 +142,7 @@ extension ZipReading {
             result.catalog = catalog
         }
         let selected = ContentSelection.indices(for: request, in: catalog)
-        result.unmatched = selected.unmatched
+        result.unmatched = selected.unmatched.map { UnmatchedSelector(selector: $0) }
         let entries = zip.entries
         let progress = options.progress?.slot(0)
         options.progress?.setExpected(
@@ -217,8 +218,9 @@ package extension ArchiveOptions {
 
 package extension ZipArchive {
     /// Whether `error` may be a wrong password rather than damage: traditional encryption checks a password against one
-    /// byte, so 1 wrong password in 256 passes and decrypts garbage, which then fails its decoding or its CRC ("may
-    /// instead be incorrect password", as Info-ZIP says). Only when the failing entry is traditionally encrypted and at
+    /// byte, so 1 wrong password in 256 passes and decrypts garbage, which then fails its decoding, its size (garbage
+    /// deflate can end at once: "expected 2400 bytes, got 1", seen in the app's tests), or its CRC ("may instead be
+    /// incorrect password", as Info-ZIP says). Only when the failing entry is traditionally encrypted and at
     /// most one file's check byte vouches for `password`: two or more passing (1 in 65,536 for a wrong one) make it
     /// damage, reported as such. (AES's verification value and MAC tell a wrong password apart themselves.)
     ///
@@ -229,7 +231,7 @@ package extension ZipArchive {
         let name: String
         switch error {
         case .decoding(.limitExceeded, _): return false
-        case let .crcMismatch(entry, _, _), let .decoding(_, entry): name = entry
+        case let .crcMismatch(entry, _, _), let .sizeMismatch(entry, _, _), let .decoding(_, entry): name = entry
         default: return false
         }
         guard entries.contains(where: { $0.encryption == .traditional && $0.path == name }) else { return false }

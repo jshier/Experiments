@@ -39,12 +39,19 @@ public final class LiveArchiveExpander: ArchiveExpander {
     /// mustn't read the app's defaults).
     private let settings: @Sendable () -> ExpansionSettings
 
+    /// Where expansions wait while others run: the process's for the app (every expansion counted), or `nil` (tests:
+    /// each starts at once, or shares one of its own, never the process's).
+    private let admission: ExpansionAdmission?
+
     public convenience init() {
-        self.init(journal: .shared) { LiveWorkspace.expansionSettings }
+        self.init(journal: .shared, admission: .shared) { LiveWorkspace.expansionSettings }
     }
 
-    public init(journal: SweepJournal?, settings: @escaping @Sendable () -> ExpansionSettings = { ExpansionSettings() }) {
+    public init(
+        journal: SweepJournal?, admission: ExpansionAdmission? = nil, settings: @escaping @Sendable () -> ExpansionSettings = { ExpansionSettings() }
+    ) {
         self.journal = journal
+        self.admission = admission
         self.settings = settings
     }
 
@@ -61,7 +68,7 @@ public final class LiveArchiveExpander: ArchiveExpander {
     /// (approachable concurrency). Its bookkeeping (the journal's write, the activity, the log) then waited on a main
     /// thread busy launching the app: ~46 ms after each archive was published, every expansion of a launch at once.
     @concurrent
-    public func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome {
+    public func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
         let progress = ExtractionProgress()
         let started = ContinuousClock.now
         let path = FilePath(archive.path(percentEncoded: false))
@@ -83,8 +90,17 @@ public final class LiveArchiveExpander: ArchiveExpander {
             do throws(ArchiveError) {
                 var options = ArchiveOptions()
                 options.diskCompression = settings.diskCompression
+                // The inspector's choice: only those entries, re-rooted at their common parent.
+                if let selection {
+                    options.selection = selection.entries
+                    options.disk.strippedComponents = selection.strippedComponents
+                }
                 let result = try await ArchiveExpansion.expand(
-                    path, credentials: credentials, progress: progress, options: options, copiesQuarantine: !settings.ignoresQuarantine
+                    path, credentials: credentials, progress: progress, options: options, copiesQuarantine: !settings.ignoresQuarantine,
+                    // Archives opened together start as the machine and their volumes take them: ones of few entries at once,
+                    // Xcode-sized ones on one volume in turn, the next starting as the last finishes (together they took as
+                    // long or longer: Unwrap/DESIGN.md, "Archives together").
+                    admission: admission
                 )
                 // Every shortfall in the log (hard links copied and flags dropped too); the user is told only of
                 // what they should act on.
@@ -151,14 +167,9 @@ public final class LiveArchiveExpander: ArchiveExpander {
 
     public func progress(of id: UUID) -> ExpansionProgress? {
         guard let expansion = running.withLock({ $0[id] }) else { return nil }
-        // Disk's reading: bytes and entries together, and a fraction that never goes back while the totals change under
-        // a running extraction (an estimate of the bytes, then exact counts once the archive has been walked).
+        // Disk's reading as a row reads it (NativeArchives', shared with `unwrap`'s terminal rows).
         let counted = expansion.progress.read()
-        let reading = ExpansionProgress(
-            entries: counted.entries, bytes: counted.bytes, fraction: counted.fraction,
-            isPastEntries: counted.stage == .finishing || counted.stage == .publishing, finishedBytes: counted.finishedBytes,
-            storedBytes: counted.storedBytes, codecs: counted.codecs
-        )
+        let reading = ExpansionProgress(counted)
         // Debug level: kept only while someone streams it (`log stream --level debug`), to watch the window's polls.
         Self.log.debug(
             "poll: \(counted.entries, privacy: .public) of \(counted.expectedEntries, privacy: .public) entries, \(counted.bytes, privacy: .public) of \(counted.expectedBytes, privacy: .public) bytes, \(counted.fraction ?? -1, format: .fixed(precision: 3), privacy: .public)"

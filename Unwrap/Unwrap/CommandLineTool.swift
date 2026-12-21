@@ -122,13 +122,13 @@ public struct CommandLineTool: Sendable {
         case failed(String)
 
         /// What Settings shows.
-        var message: String {
+        var message: LocalizedStringResource {
             switch self {
-            case .needsAdministrator: "Installing in this folder needs an administrator."
-            case .occupied: "Another program named “unwrap” is there. Unwrap leaves it alone."
-            case .translocated: "Move Unwrap to the Applications folder and open it again first."
-            case .cancelled: "Cancelled."
-            case let .failed(message): message
+            case .needsAdministrator: .commandLineNeedsAdministrator
+            case .occupied: .commandLineOccupied
+            case .translocated: .commandLineTranslocated
+            case .cancelled: .commandLineCancelled
+            case let .failed(message): .commandLineFailure(message: message)
             }
         }
     }

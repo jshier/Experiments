@@ -543,7 +543,7 @@ public struct StuffItArsenicDecoder: ~Copyable {
         var pending = pendingSelector
         var zeroWeight = zeroWeight
         var zeroCount = zeroCount
-        // The list's first 16 bytes in a register (`BZip2Stream.moveToFront`'s layout), stored back on the way out.
+        // The list's first 16 bytes in a register (`MoveToFront.move`'s layout), stored back on the way out.
         var front = unsafe list.loadUnaligned(as: SIMD16<UInt8>.self)
         defer {
             self.coder = coder
@@ -579,7 +579,7 @@ public struct StuffItArsenicDecoder: ~Copyable {
                 if selector == 10 { return true }
                 if selector == 2 {
                     if count >= blockSize { throw .invalidValue }
-                    unsafe block[count] = BZip2Stream.moveToFront(&front, list, index: 1)
+                    unsafe block[count] = MoveToFront.move(&front, list, index: 1)
                     count &+= 1
                     continue
                 }
@@ -600,7 +600,7 @@ public struct StuffItArsenicDecoder: ~Copyable {
             unsafe Self.update(frequencies, totals, model: model, symbol: symbol)
             if count >= blockSize { throw .invalidValue }
             // Unsafe: a block store. Safe: `count` is below its size.
-            unsafe block[count] = BZip2Stream.moveToFront(&front, list, index: (2 &<< (model &- 2)) &+ symbol)
+            unsafe block[count] = MoveToFront.move(&front, list, index: (2 &<< (model &- 2)) &+ symbol)
             count &+= 1
         }
     }

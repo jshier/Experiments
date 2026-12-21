@@ -52,6 +52,32 @@ public enum AEADecryptionKey: Sendable {
         }
         return .recipientPrivateKey(key.withRawRepresentation { SecretBytes(copying: $0) })
     }
+
+    /// A recipient private key from text, for an app's key field or a key file read as text: a PEM (SEC1 `EC PRIVATE
+    /// KEY`, an `EC PARAMETERS` block before it skipped, or PKCS #8 `PRIVATE KEY`), with or without its line breaks
+    /// (as a one-line text field leaves a pasted one), or the raw 32-byte scalar as `aea -key-value` spells a key
+    /// (`hex:…`, `base64:…`, or bare hex).
+    ///
+    /// Malformed text, or a scalar that isn't a P-256 private key, throws ``AEAError/missingKey(_:)`` here; a valid
+    /// key that isn't the archive's recipient's fails opening the archive with ``AEAError/incorrectKey(_:)``.
+    public static func recipientPrivateKey(text: String) throws(AEAError) -> AEADecryptionKey {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("-----BEGIN ") {
+            // BytesCrypto's PEM reader skips whitespace anywhere in a block's Base64 and takes a label up to the next
+            // dashes, so line breaks turned into spaces, or dropped, read as the PEM's own.
+            guard let key = try? P256.PrivateKey(pemRepresentation: trimmed) else { throw .missingKey("a P-256 private key (PEM)") }
+            return .recipientPrivateKey(key.withRawRepresentation { SecretBytes(copying: $0) })
+        }
+        // The same encodings as a symmetric key's.
+        guard case var .symmetric(bytes)? = try? symmetric(text: trimmed) else {
+            throw .missingKey("a P-256 private key: a PEM, or its 32-byte scalar in hex or base64")
+        }
+        defer { secureZero(&bytes) }
+        guard bytes.count == 32, (try? P256.PrivateKey(rawRepresentation: bytes.span.bytes)) != nil else {
+            throw .missingKey("a P-256 private key: a 32-byte scalar below the curve's order")
+        }
+        return .recipientPrivateKey(SecretBytes(clearing: &bytes))
+    }
 }
 
 extension AEAKeys {

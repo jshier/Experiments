@@ -341,5 +341,103 @@
 			</array>
 		</dict>
 	</array>
+	<!--
+	Services: Inspect with Unwrap and Expand with Unwrap in Finder's context menu (and the Services menu) for every
+	document type above, whatever Settings says a double-click does. NSRequiredContext, even empty, is what shows a
+	service without the person turning it on in System Settings > Keyboard > Keyboard Shortcuts > Services ("Otherwise
+	the system registers your service, but does not automatically present it", Services Implementation Guide). The
+	app's delegate provides them (AppDelegate.inspectArchives and expandArchives); the file types are the document
+	types' content types, kept in step by hand. NSPortName is the executable's name, which AppKit registers the provider
+	under: "Unwrap Debug" for Debug builds, where a literal "Unwrap" launched the app but never delivered (2026-12-19).
+	-->
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Inspect with Unwrap</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>inspectArchives</string>
+			<key>NSPortName</key>
+			<string>$(EXECUTABLE_NAME)</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>com.apple.applesingle-archive</string>
+				<string>com.apple.archive</string>
+				<string>com.apple.binhex-archive</string>
+				<string>com.apple.bom-compressed-cpio</string>
+				<string>com.apple.encrypted-archive</string>
+				<string>com.apple.lzfse-archive</string>
+				<string>com.apple.macbinary-archive</string>
+				<string>com.apple.xar-archive</string>
+				<string>com.apple.xip-archive</string>
+				<string>com.facebook.zstandard-archive</string>
+				<string>com.rarlab.rar-archive</string>
+				<string>com.stuffit.archive.sit</string>
+				<string>com.stuffit.archive.sitx</string>
+				<string>org.7-zip.7-zip-archive</string>
+				<string>org.brotli.brotli-compressed-data</string>
+				<string>org.gnu.gnu-zip-archive</string>
+				<string>org.lz4.lz4-archive</string>
+				<string>org.nongnu.lzip-archive</string>
+				<string>org.tukaani.lzma-archive</string>
+				<string>org.tukaani.tar-xz-archive</string>
+				<string>org.tukaani.xz-archive</string>
+				<string>public.bzip2-archive</string>
+				<string>public.cpio-archive</string>
+				<string>public.tar-archive</string>
+				<string>public.uuencoded-archive</string>
+				<string>public.z-archive</string>
+				<string>public.zip-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Expand with Unwrap</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>expandArchives</string>
+			<key>NSPortName</key>
+			<string>$(EXECUTABLE_NAME)</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>com.apple.applesingle-archive</string>
+				<string>com.apple.archive</string>
+				<string>com.apple.binhex-archive</string>
+				<string>com.apple.bom-compressed-cpio</string>
+				<string>com.apple.encrypted-archive</string>
+				<string>com.apple.lzfse-archive</string>
+				<string>com.apple.macbinary-archive</string>
+				<string>com.apple.xar-archive</string>
+				<string>com.apple.xip-archive</string>
+				<string>com.facebook.zstandard-archive</string>
+				<string>com.rarlab.rar-archive</string>
+				<string>com.stuffit.archive.sit</string>
+				<string>com.stuffit.archive.sitx</string>
+				<string>org.7-zip.7-zip-archive</string>
+				<string>org.brotli.brotli-compressed-data</string>
+				<string>org.gnu.gnu-zip-archive</string>
+				<string>org.lz4.lz4-archive</string>
+				<string>org.nongnu.lzip-archive</string>
+				<string>org.tukaani.lzma-archive</string>
+				<string>org.tukaani.tar-xz-archive</string>
+				<string>org.tukaani.xz-archive</string>
+				<string>public.bzip2-archive</string>
+				<string>public.cpio-archive</string>
+				<string>public.tar-archive</string>
+				<string>public.uuencoded-archive</string>
+				<string>public.z-archive</string>
+				<string>public.zip-archive</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

@@ -15,7 +15,7 @@ let testSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
 ]
 
-// The classic Mac encodings Archive Utility opens (Writeups/Archives-Plan-2026-11-27.md, step 6): MacBinary I–III,
+// The classic Mac encodings Archive Utility opens (NativeArchives/RESULTS.md, step 6): MacBinary I–III,
 // BinHex 4.0, uuencode (and `begin-base64`), AppleSingle and AppleDouble, decoded on Bytes and written by Disk.
 let package = Package(
     name: "NativeMacEncodings",

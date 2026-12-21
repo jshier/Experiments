@@ -235,7 +235,11 @@ producer:
   read-buffer reuse, timing, and stored fast path):
   1. A positioned read into the task's read buffer (the stage's `read(at:into:)`: `AEAArchive.readFully`, `pread`), or
      a pointer into the mapping with `--input mapped` (its `storedBytes(of:)`: Disk's `MappedFile`, read `.sequential`,
-     `mmap` with `MADV_SEQUENTIAL`).
+     `mmap` with `MADV_SEQUENTIAL`). Unset, the input is mapped for an unencrypted archive on an internal APFS or HFS+
+     volume and read otherwise (`AEAReadOptions.resolvedInput(encrypted:mappingCanFault:)`; since 2026-12-19): a
+     truncated mapping raises `SIGBUS` on other file systems, and any mapping does when its volume goes away (an
+     ejected external disk, a disk image on a network share), where positioned reads throw (Disk's
+     `InputFile.mappingCanFault`: `MNT_LOCAL`, not `MNT_REMOVABLE`, APFS or HFS+).
   2. `prepare(_:stored:into:)`: `SegmentChecks.verifyMAC` (HMAC-SHA256 under the segment's key), then for encrypted
      profiles AES-CTR decryption, in place in the read buffer (from the mapping, into it).
   3. `BlockContext.decompress` into the pool buffer (the engine's: `Decompressor.decompressAll` to exactly the raw
@@ -347,8 +351,9 @@ the pool's default is none, since 2026-11-24, fix plan D8): decryption to a file
   decoder, one writer, and no extra buffers (or a budget that cuts to them) waited forever (2026-11-24). For Xcode
   that's 32 + 8 + 24 + 1 = **65 buffers of 16 MiB**, about 1.1 GB, most of the peak memory footprint: 1.21 GB
   extracting the xip, 1.37 GB the `.aea` (whose decoders' read buffers can hold 32 large stored segments at once, §4).
-- **`extraBuffers` by reader:** unless the options set it, 8 when writers hold buffers and twice the decoders when
-  nothing does (`AEAReadOptions.resolvedExtraBuffers(held:)`). Segments are consumed in order and vary about 4x in
+- **`extraBuffers` by reader:** unless the options set it, 8 when writers hold buffers and three times the decoders
+  when nothing does (`AEAReadOptions.resolvedExtraBuffers(held:)`; four until 2026-12-19, when three matched it on
+  Xcode's `.aea` and `.xip` for 0.5 GiB less; `cat` asks for twice). Segments are consumed in order and vary about 4x in
   decoding time, so a slow one keeps every buffer decoded after it; listing or verifying, where nothing else limits
   decoding, a window of 8 left 11 of 32 cores idle. With 64: verifying took 2.04 s instead of 2.60 (`.aea`), 1.64
   instead of 2.03 (`.xip`), at 1.93 and 1.67 GB (from 1.06 and 0.82). Extracting, the file system is the limit, and

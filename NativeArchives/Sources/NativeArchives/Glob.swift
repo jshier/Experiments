@@ -1,11 +1,16 @@
 import Bytes
 
-// Shell globs over archive entry names' bytes (Writeups/Unwrap-Inspect-Plan-2026-12-18.md, "Selection"): `*` matches
+// Shell globs over archive entry names' bytes (NativeArchives/ARCHITECTURE.md, "Selection"): `*` matches
 // any bytes but `/`; `**` as a whole component matches zero or more components (a trailing `/**`, one or more:
 // everything beneath, not the directory itself); `?` one scalar but `/`; `[…]` classes with ranges and `!`/`^`
 // negation (a non-ASCII member is a whole scalar); `\` escapes the next byte. On ASCII this is Darwin's `fnmatch(3)`
 // with `FNM_PATHNAME` (a `/` in a class ends the members read), except where POSIX's shell patterns say otherwise and
-// Darwin matches nothing: an unclosed `[` and a trailing `\` are literal. No `[:alpha:]`, `[.x.]`, `[=x=]` forms.
+// Darwin matches nothing: an unclosed `[` and a trailing `\` are literal. An escape inside a class is read as BSD's
+// `rangematch` reads it (`[a\]]` is `a` or `]`), not as Darwin's `fnmatch` does (it loses the members before an
+// escaped `]`: `[ab\]c]` matches only `c` and `]`, and `[a\]]` matches `a]`). `?` and a class match one scalar, not one
+// byte (a byte that doesn't start a whole scalar is one): `?` matches an NFC `é` and `??` an NFD one (two scalars), and
+// `[é]` matches only an NFC `é` (its NFD form, which `EntrySelection` also compiles, is the class `[e\u{301}]`).
+// Wildcards count scalars, as shells do, deliberately: not grapheme clusters. No `[:alpha:]`, `[.x.]`, `[=x=]` forms.
 // Case-sensitive. Patterns are normalized as names are (a leading `./` or `/` and one trailing `/` dropped), on their
 // bytes before escapes are read: write separators unescaped (`*\/` is `*\`, a literal backslash; `\/a` keeps an empty
 // first component); names arrive normalized.
@@ -111,9 +116,10 @@ package struct Glob: Sendable {
         case byte(UInt8), anyScalar, star, slash, charClass(Int)
     }
 
-    /// Compiles `pattern` (normalized first).
-    package init(_ pattern: some Collection<UInt8>) {
-        let source = Self.normalized(Array(pattern))
+    /// Compiles `pattern`, normalized first unless `isNormalized` (a selector's, normalized once as an ``ArchivePath``:
+    /// normalizing again would drop a second trailing `/`, making `*//` the glob `*`).
+    package init(_ pattern: some Collection<UInt8>, isNormalized: Bool = false) {
+        let source = isNormalized ? Array(pattern) : Self.normalized(Array(pattern))
         self.pattern = source
         var classes: [CharClass] = []
         var scalarRanges: [ClosedRange<UInt32>] = []
@@ -423,12 +429,6 @@ package struct Glob: Sendable {
     /// Whether `name` (normalized) matches.
     package func matches(_ name: RawSpan) -> Bool {
         match(name, SIMDSearch.self)
-    }
-
-    /// As ``matches(_:)``, with byte-at-a-time compares and scans: the benchmarks' comparison.
-    @inline(never)
-    package func matchesScalar(_ name: RawSpan) -> Bool {
-        match(name, ScalarSearch.self)
     }
 
     @inline(__always)
@@ -746,76 +746,14 @@ package enum SIMDSearch: GlobSearch {
         name.firstByteOffset(where: { $0.matching(0x2F) }, from: start)
     }
 
-    /// Bytes has no backward scan: 16 bytes at a time from the end, the highest matching lane (a candidate for Bytes'
-    /// `ByteScan`, beside `firstByteOffset(where:)`).
     @inline(__always)
     package static func lastSlash(_ name: RawSpan, before end: Int, notBefore lowest: Int) -> Int? {
-        var end = end
-        let slash = SIMD16<UInt8>(repeating: 0x2F)
-        while end &- lowest >= 16 {
-            let lanes = ByteMatches(name.load(fromByteOffset: end &- 16, as: SIMD16<UInt8>.self) .== slash).nibbleMask
-            if lanes != 0 { return end &- 16 &+ ((63 &- lanes.leadingZeroBitCount) &>> 2) }
-            end &-= 16
-        }
-        guard end > lowest else { return nil }
-        if end >= 16 {
-            // The 16 bytes ending at `end`, lanes below `lowest` cleared (`end - lowest` < 16 lanes kept).
-            var lanes = ByteMatches(name.load(fromByteOffset: end &- 16, as: SIMD16<UInt8>.self) .== slash).nibbleMask
-            lanes &= ~0 &<< UInt64((16 &- (end &- lowest)) &<< 2)
-            return lanes == 0 ? nil : end &- 16 &+ ((63 &- lanes.leadingZeroBitCount) &>> 2)
-        }
-        while end > lowest {
-            end &-= 1
-            if name.byte(at: end) == 0x2F { return end }
-        }
-        return nil
+        end > lowest ? name.lastByteOffset(of: 0x2F, in: lowest..<end) : nil
     }
 
     @inline(__always)
     package static func find(_ needle: RawSpan, in name: RawSpan, from start: Int) -> Int? {
         name.firstByteOffset(of: needle, from: start)
-    }
-}
-
-/// A byte at a time.
-package enum ScalarSearch: GlobSearch {
-    @inline(__always)
-    package static func equal(_ name: RawSpan, at offset: Int, _ literals: RawSpan, prefix: Int, count: Int) -> Bool {
-        for index in 0..<count where name.byte(at: offset &+ index) != literals.byte(at: prefix &+ index) {
-            return false
-        }
-        return true
-    }
-
-    @inline(__always)
-    package static func firstSlash(_ name: RawSpan, from start: Int) -> Int? {
-        var index = start
-        while index < name.byteCount {
-            if name.byte(at: index) == 0x2F { return index }
-            index &+= 1
-        }
-        return nil
-    }
-
-    @inline(__always)
-    package static func lastSlash(_ name: RawSpan, before end: Int, notBefore lowest: Int) -> Int? {
-        var index = end
-        while index > lowest {
-            index &-= 1
-            if name.byte(at: index) == 0x2F { return index }
-        }
-        return nil
-    }
-
-    @inline(__always)
-    package static func find(_ needle: RawSpan, in name: RawSpan, from start: Int) -> Int? {
-        let length = needle.byteCount
-        var offset = start
-        while offset &+ length <= name.byteCount {
-            if equal(name, at: offset, needle, prefix: 0, count: length) { return offset }
-            offset &+= 1
-        }
-        return nil
     }
 }
 
@@ -839,9 +777,10 @@ package struct GlobSet: Sendable {
         Int(((UInt32(penultimate) &<< 8 | UInt32(last)) &* 0x9E37_79B1) &>> UInt32(32 &- bucketBits))
     }
 
-    /// Compiles `patterns`, in order: ``firstMatch(_:)`` answers the lowest index.
-    package init(_ patterns: [[UInt8]]) {
-        globs = patterns.map { Glob($0) }
+    /// Compiles `patterns`, in order: ``firstMatch(_:)`` answers the lowest index. `areNormalized`: as ``Glob``'s
+    /// `isNormalized`.
+    package init(_ patterns: [[UInt8]], areNormalized: Bool = false) {
+        globs = patterns.map { Glob($0, isNormalized: areNormalized) }
         var keys: [Int] = []
         var unkeyed: [Int32] = []
         var counts = [Int32](repeating: 0, count: (1 << Self.bucketBits) + 1)

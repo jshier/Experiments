@@ -585,7 +585,7 @@ own inputs.
 
 ## The parsing plan (2026-12-06, M3 Ultra, Swift 6.4.4; baselines `pr-1206-before` → `parsing-1206-after`)
 
-`Writeups/Bytes-Parsing-Plan-2026-12-06.md`, item B4: MQTT's packets on Bytes' new reads (variable-length integers
+The 2026-12-06 parsing work, item B4: MQTT's packets on Bytes' new reads (variable-length integers
 through the `IntegerEncoding` protocol, `ifComplete` for the fixed header, `ASCIISet`s where they're fewer operations
 than `matching` chains; a set wins from about three members). Instructions, every row that moved more than 1%:
 

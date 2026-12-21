@@ -38,6 +38,19 @@ func registerCRCBenchmarks() {
         }
         return value
     }
+    // Inputs under the 256-byte fold threshold: a small file's or a header's CRC (2026-12-20). 512 Ki checksums per
+    // iteration, as for the 64-byte table row.
+    for byteCount in [64, 96, 128, 200, 255] {
+        let input = Lazy { Array(large.value[..<byteCount]) }
+        register("CRC-32 checksum(_:), \(byteCount) B", input, check: { $1 == reference($0) }) { input in
+            var value: UInt32 = 0
+            for _ in 0..<(repeats << 12) {
+                value = CRC32.checksum(input.span.bytes)
+                blackHole(value)
+            }
+            return value
+        }
+    }
 
     // `forEach(T.self, order)` against `forEach(T.self)` converting in the body: the same loop? Byte3 and Byte6, whose
     // conversions aren't one instruction (Byte2, Byte4, and Byte8 compiled to the same loop both ways: retired

@@ -11,14 +11,14 @@ import Testing
 
     /// A tar of a folder, two text files, a JSON file, a link, a name that isn't UTF-8, and one that JSON must escape.
     static func tree(in directory: URL) throws -> String {
-        let members: [UnwrapExecutable.TarMember] = [
-            .init(name: Array("d/".utf8), type: UInt8(ascii: "5")),
-            .init(name: Array("d/a.txt".utf8), contents: Array("hello\n".utf8)),
-            .init(name: Array("d/b.json".utf8), contents: Array(#"{"k":"v"}"#.utf8)),
-            .init(name: Array("d/c.txt".utf8), contents: Array("0123456789".utf8)),
-            .init(name: Array("d/link".utf8), type: UInt8(ascii: "2"), link: Array("a.txt".utf8)),
-            .init(name: names["nonUTF8"]!, contents: [0, 1, 2]),
-            .init(name: names["quoted"]!, contents: Array("q".utf8)),
+        let members: [ArchiveMember] = [
+            .folder("d"),
+            .file("d/a.txt", "hello\n"),
+            .file("d/b.json", #"{"k":"v"}"#),
+            .file("d/c.txt", "0123456789"),
+            .link("d/link", "a.txt"),
+            .bytes(name: names["nonUTF8"]!, contents: [0, 1, 2]),
+            .bytes(name: names["quoted"]!, contents: Array("q".utf8)),
         ]
         let path = directory.appending(path: "tree.tar")
         try UnwrapExecutable.ustar(members).write(to: path)
@@ -127,7 +127,7 @@ import Testing
     func commandsEndWithTheirEntry() throws {
         let directory = try TemporaryDirectory()
         let big = SampleBytes.random(4 << 20, seed: 11)
-        var whole = [UInt8](UnwrapExecutable.ustar([.init(name: Array("big".utf8), contents: big), .init(name: Array("z".utf8), contents: [1])]))
+        var whole = [UInt8](UnwrapExecutable.ustar([.bytes(name: Array("big".utf8), contents: big), .bytes(name: Array("z".utf8), contents: [1])]))
         // Cut inside `big`'s data: the read throws after part of it was given.
         whole.removeLast(whole.count - (1 << 20))
         let tar = directory.url.appending(path: "cut.tar")
@@ -151,7 +151,7 @@ import Testing
         let directory = try TemporaryDirectory()
         let tar = directory.url.appending(path: "two.tar")
         try UnwrapExecutable.ustar([
-            .init(name: Array("big".utf8), contents: SampleBytes.random(4 << 20, seed: 5)), .init(name: Array("small".utf8), contents: [1]),
+            .bytes(name: Array("big".utf8), contents: SampleBytes.random(4 << 20, seed: 5)), .bytes(name: Array("small".utf8), contents: [1]),
         ]).write(to: tar)
         let rc = directory.url.appending(path: "rc").path(percentEncoded: false)
         let headed = try Self.run(#"{ "$UNWRAP" cat --hold 0 "$T" -- big small; echo $? > "$RC"; } | head -c 10 > /dev/null"#, tar.path(percentEncoded: false), ["RC": rc])
@@ -176,8 +176,8 @@ import Testing
         let directory = try TemporaryDirectory()
         let tar = directory.url.appending(path: "linked.tar")
         try UnwrapExecutable.ustar([
-            .init(name: Array("data".utf8), contents: Array("x".utf8)),
-            .init(name: Array("again".utf8), type: UInt8(ascii: "1"), link: Array("data".utf8)),
+            .file("data", "x"),
+            .hardLink("again", "data"),
         ]).write(to: tar)
         let result = try Self.run(#""$UNWRAP" test -v "$T" -- again"#, tar.path(percentEncoded: false))
         #expect(result.status == 0 && result.errors.contains("1 without a check"), "\(result)")

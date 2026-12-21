@@ -3,6 +3,7 @@ import BytesCompression
 import BytesTesting
 import BytesTestSupport
 import CBZip2
+import Foundation
 import Testing
 
 // MARK: - The reference library
@@ -457,8 +458,105 @@ struct BZip2DecoderTests {
     }
 }
 
+/// Move-to-front indices of every size: random bytes over alphabets of 1 through 256 values make a BWT whose
+/// indices are spread over the whole alphabet, so every index below it comes up hundreds of times. The alphabets
+/// straddle the moves' shapes: within the front register (below 16), the list's first half (below 128: 7 blocks
+/// past the front), and all of it (129 and up: 15 blocks).
+@Suite("bzip2 move-to-front indices")
+struct BZip2MoveToFrontTests {
+    static let alphabetSizes = [1, 2, 15, 16, 17, 31, 32, 33, 64, 127, 128, 129, 130, 200, 255, 256]
+
+    /// Random bytes from `alphabet` values spread over 0–255 (not the first ones: the list's order then isn't the
+    /// values' own).
+    static func data(alphabet: Int, count: Int) -> [UInt8] {
+        var rng = SplitMix64(seed: UInt64(alphabet) &* 0x9E37_79B9)
+        var values = (0...255).map { UInt8($0) }
+        for index in stride(from: 255, to: 0, by: -1) {
+            values.swapAt(index, Int(rng.next() % UInt64(index + 1)))
+        }
+        return (0..<count).map { _ in values[Int(rng.next() % UInt64(alphabet))] }
+    }
+
+    @Test(arguments: alphabetSizes)
+    func decodesEveryIndex(alphabet: Int) {
+        let data = Self.data(alphabet: alphabet, count: 60_000)
+        for level: Int32 in [1, 9] {
+            let compressed = bzip2Compress(data, level: level)
+            #expect(bzip2ReferenceDecompress(compressed, capacity: data.count) == data)
+            #expect(
+                bzip2Decode(compressed, capacity: data.count) == .success(BZip2Decoded(output: data, consumed: compressed.count)),
+                "\(alphabet) values, level \(level)"
+            )
+        }
+    }
+
+    /// A narrow block after a wide one and the other way around, in one stream and across streams with one decoder
+    /// (each block's list and shape are its own).
+    @Test func alternatesNarrowAndWideBlocks() {
+        var decoder = BZip2Decoder()
+        let parts = [256, 20, 129, 128, 3, 256].map { Self.data(alphabet: $0, count: 90_000) }
+        let data = parts.flatMap(\.self)
+        let compressed = bzip2Compress(data, level: 1)
+        #expect(bzip2Decode(compressed, capacity: data.count, decoder: &decoder) == .success(BZip2Decoded(output: data, consumed: compressed.count)))
+        for part in parts {
+            let compressed = bzip2Compress(part, level: 9)
+            #expect(bzip2Decode(compressed, capacity: part.count, decoder: &decoder) == .success(BZip2Decoded(output: part, consumed: compressed.count)))
+        }
+    }
+
+    /// Every index, streamed a byte of input at a time (and a byte of output at a time for a small one): no
+    /// re-decoding from a block's start per call (the time limit catches a quadratic one).
+    @Test(.timeLimit(.minutes(1)))
+    func streamsAByteAtATime() {
+        var decoder = BZip2Decoder()
+        for (alphabet, outputChunk) in [(256, 4096), (129, 1), (40, 4096)] {
+            let data = Self.data(alphabet: alphabet, count: outputChunk == 1 ? 5_000 : 40_000)
+            let compressed = bzip2Compress(data, level: 9)
+            #expect(
+                bzip2DecodeStreaming(compressed, outputChunk: outputChunk, inputChunk: 1, decoder: &decoder)
+                    == .success(BZip2Decoded(output: data, consumed: compressed.count)),
+                "\(alphabet) values, \(outputChunk)-byte output"
+            )
+        }
+    }
+}
+
 /// The large sample at levels 1 and 9, and every corruption trial.
 @Suite(.bulk) struct BZip2BulkTests {
+    /// libbzip2 against the decoder on the corpus's files (`Tools/corpus fetch`), at levels 1 and 9: binary files
+    /// (x-ray, mozilla, samba) move mostly past the list's front, text within it.
+    @Test(.enabled(if: Corpus.file("silesia/x-ray") != nil, "the corpus isn't present (Tools/corpus fetch)"))
+    func agreesWithLibbzip2OnTheCorpus() throws {
+        var decoder = BZip2Decoder()
+        for name in Self.corpusFiles {
+            // Each file's first 16 MiB, read only when the test runs (the trait's check opens nothing).
+            guard let url = Corpus.file(name) else { continue }
+            let handle = try FileHandle(forReadingFrom: url)
+            let data = try [UInt8](handle.read(upToCount: 16 << 20) ?? Data())
+            try handle.close()
+            for level: Int32 in [1, 9] {
+                let compressed = bzip2Compress(data, level: level)
+                #expect(bzip2ReferenceDecompress(compressed, capacity: data.count) == data, "\(name) -\(level)")
+                #expect(
+                    bzip2Decode(compressed, capacity: data.count, decoder: &decoder) == .success(BZip2Decoded(output: data, consumed: compressed.count)),
+                    "\(name) -\(level)"
+                )
+            }
+        }
+    }
+
+    /// The corpus's Silesia files the differential reads.
+    static let corpusFiles = [
+        "silesia/dickens", "silesia/xml", "silesia/x-ray", "silesia/samba", "silesia/mozilla", "silesia/ooffice", "silesia/sao",
+    ]
+
+    @Test(arguments: BZip2MoveToFrontTests.alphabetSizes)
+    func decodesEveryIndexInLargeBlocks(alphabet: Int) {
+        let data = BZip2MoveToFrontTests.data(alphabet: alphabet, count: 2_000_000)
+        let compressed = bzip2Compress(data, level: 9)
+        #expect(bzip2Decode(compressed, capacity: data.count) == .success(BZip2Decoded(output: data, consumed: compressed.count)))
+    }
+
     @Test func roundTripsEveryLevel() {
         BZip2DecoderTests.checkRoundTripsEveryLevel(bzip2Samples().filter { $0.name == "large" || $0.bytes.count > 100_000 }) { data in
             data.count > 1_000_000 ? [1, 9] : [3, 4, 5, 6, 7, 8]

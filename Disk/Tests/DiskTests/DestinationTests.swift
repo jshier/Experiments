@@ -395,6 +395,25 @@ import Testing
         #expect(truncate(file.path, 4_096) == 0)
         #expect(Array(mapped.buffer(0..<mapped.count)) == bytes)
     }
+
+    /// On an APFS disk image, a truncated mapping keeps its bytes (``MappedFile/Source/automatic`` maps the file
+    /// itself), but the image can go away under it (`MNT_REMOVABLE`): ``InputFile/mappingCanFault``. And exFAT's can
+    /// on both counts.
+    @Test(.needs(.diskImages), .timeLimit(.minutes(1))) func mappingsOnDiskImagesCanFault() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        for kind in [TestVolume.FileSystem.apfs, .exFAT] {
+            let volume = try TestVolume(kind, in: directory.url)
+            defer { volume.remove() }
+            let path = volume.path("archive")
+            try Data([1, 2, 3]).write(to: path)
+            let file = try InputFile(FilePath(path.path))
+            defer { file.close() }
+            #expect(file.mappingCanFault, "\(kind)")
+            let mapped = try MappedFile(path: FilePath(path.path))
+            #expect(mapped.isPrivateCopy == (kind == .exFAT), "\(kind)")
+        }
+    }
 }
 
 @Suite(.diskLifetimes) struct TreeRemovalTests {

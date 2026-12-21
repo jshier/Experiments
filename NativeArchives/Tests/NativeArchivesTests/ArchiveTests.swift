@@ -769,6 +769,9 @@ import Testing
         defer { directory.remove() }
         let zip = try ZipArchive(path: Self.archive("One.zip", in: directory.url, password: "sesame", only: "Project/inner/long.txt"))
         #expect(zip.mayBeWrongPassword(.decoding(.invalidValue, "Project/inner/long.txt"), password: "sesame"))
+        #expect(zip.mayBeWrongPassword(.crcMismatch("Project/inner/long.txt", expected: 1, actual: 2), password: "sesame"))
+        // Garbage deflate can end at once: a size mismatch (seen in the app's tests, 1 run in a few hundred).
+        #expect(zip.mayBeWrongPassword(.sizeMismatch("Project/inner/long.txt", expected: 2400, actual: 1), password: "sesame"))
         #expect(!zip.mayBeWrongPassword(.decoding(.limitExceeded, "Project/inner/long.txt"), password: "sesame"))
         #expect(ArchiveError.zip(.decoding(.limitExceeded, "a")).message == "'a' needs more memory to decompress than allowed.")
     }

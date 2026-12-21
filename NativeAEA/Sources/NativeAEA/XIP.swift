@@ -262,7 +262,8 @@ public final class XIPArchive: Sendable {
     /// bytes (`Content`'s stored size without it).
     ///
     /// With ``AEAReadOptions/verifyChecksums``, the content's SHA-1 (from the TOC) is checked by a child task while
-    /// it's decoded; a mismatch throws after extraction (`xip --expand` checks nothing).
+    /// it's decoded; a mismatch throws after extraction (`xip --expand` checks nothing). With a filter, only when
+    /// ``AEAExtractionOptions/authenticatesContent`` asks.
     @concurrent @discardableResult
     public func extract(to destination: FilePath, options: AEAExtractionOptions = .init()) async throws(AEAError) -> AEAStatistics {
         var options = options
@@ -280,7 +281,8 @@ public final class XIPArchive: Sendable {
 
     /// The extraction into a destination opened with the options' policies, with the content's check beside it.
     private nonisolated(nonsending) func extract(opened target: Destination, options: AEAExtractionOptions) async throws(AEAError) -> AEAStatistics {
-        let check = options.read.verifyChecksums ? contentCheck() : nil
+        // A selection skips it unless asked (``AEAExtractionOptions/authenticatesContent``): its walk may stop early.
+        let check = options.read.verifyChecksums && (options.filter == nil || options.authenticatesContent) ? contentCheck() : nil
         // If the extraction throws, leaving the scope cancels the check (and waits for it).
         async let mismatch = check?.run()
         let statistics = try await Extractor.extract(

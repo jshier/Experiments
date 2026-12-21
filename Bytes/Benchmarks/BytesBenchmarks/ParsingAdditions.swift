@@ -2,7 +2,7 @@ import Benchmark
 import Bytes
 import BytesTestSupport
 
-// The parsing additions of 2026-12-06 (Writeups/Bytes-Parsing-Plan-2026-12-06.md), each next to the loop a parser
+// The parsing additions of 2026-12-06 (Bytes/Benchmarks/RESULTS.md, 2026-12-06), each next to the loop a parser
 // wrote before it, on the same 64 KB: QUIC variable-length integers, fixed-size record tables (`readArray(of:count:)`),
 // signed 24-bit samples in bulk, NUL-terminated names, and a substring search with a needle longer than a group.
 // Each pair's setup checks that the two agree.

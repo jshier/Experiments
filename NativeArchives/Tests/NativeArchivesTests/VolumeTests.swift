@@ -7,9 +7,8 @@ import Foundation
 import NativeArchives
 import Testing
 
-// Full and read-only volumes through the archive layer, every format (Writeups/Leftovers-Plan-2026-11-27.md, Tests: "A
-// full volume, bulk", "Read-only, bulk"; what the reference tools do: `~/Scratch/step7-measure.noindex/REPORT.md`,
-// questions 2 and 3).
+// Full and read-only volumes through the archive layer, every format (LESSONS.md, "Names an archive repeats, full and
+// read-only volumes"; what the reference tools do: `~/Scratch/step7-measure.noindex/REPORT.md`, questions 2 and 3).
 
 /// Archives of one tree in every format a test can make here: a folder `Fill` of files (the archives) or one file
 /// `fill.bin` (the single compressed file, the Mac encoding), each file a repeating 4 KiB pattern, so the compressed

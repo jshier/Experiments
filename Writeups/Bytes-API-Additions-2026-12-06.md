@@ -1,6 +1,6 @@
 # Bytes API additions after the parsing plan (2026-12-06)
 
-What the parsing plan's agents asked Bytes for (`Bytes-Parsing-Plan-2026-12-06.md`, "Outcome"), with the adopters
+What the parsing plan's agents asked Bytes for, with the adopters
 that asked, plus the benchmarks the plan left open. Access follows use: public where another package calls it
 (AGENTS.md: there are no outside consumers, so reshape freely).
 

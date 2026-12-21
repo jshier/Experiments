@@ -28,7 +28,19 @@ public struct ArchiveOptions: Sendable {
     /// what's beneath it), never through links; a hard link's data entry is written under a hidden name and linked
     /// from there; folders above a selected entry are made with default metadata. Selectors that matched nothing are in
     /// ``ArchiveSummary/unmatched``. `nil` (the default): everything.
+    ///
+    /// A selector names a path's first entry, under every `disk.duplicates` policy (which governs whole extractions).
+    /// `.aar`, `.aea`, and `.xip` stop reading once exact selectors have each found their entry (no glob, no folder, no
+    /// match beneath a selector): such an extraction of an archive damaged past what it selected succeeds where a whole
+    /// one fails, as `cat` does (every byte extracted was checked), and ``ArchiveSummary/duplicatesDropped`` counts only
+    /// what was read. A `.xip`'s content SHA-1 is skipped unless ``authenticatesContent``. And a later entry beneath a
+    /// selected file isn't reached: an `.aar` entry `X/..namedfork/rsrc` (a resource fork written by name, odd or
+    /// hostile) after the selected file `X` is selected by a whole read, not by one that stopped at `X`.
     public var selection: EntrySelection?
+    /// With a ``selection``: still check a `.xip`'s content SHA-1 (the whole stored content read beside the walk; each
+    /// pbzx block's own check vouches for the bytes extracted either way). Whole extractions check it with `read`'s
+    /// `verifyChecksums`.
+    public var authenticatesContent = false
     /// What happens to an item already where an entry goes: fail (the default, as `aa extract`), replace, or skip.
     /// (ZIP has no failing policy of its own: under `.fail` the entry is skipped, the rest extracted, and then the first
     /// such item is thrown, or each is a failure with `disk.stopsOnFirstFailure` off.)
@@ -67,6 +79,9 @@ public struct ArchiveOptions: Sendable {
 /// What an extraction did, whatever the format.
 public struct ArchiveSummary: Sendable {
     public var entries = 0
+    /// How long it waited for other extractions to make room before anything was made (``Archive/extract(to:quarantine:options:admission:)``
+    /// with an admission): zero otherwise.
+    public var waited: Duration = .zero
     public var files = 0
     public var directories = 0
     public var symbolicLinks = 0
@@ -84,8 +99,10 @@ public struct ArchiveSummary: Sendable {
     /// The archive's top-level names, as Archive Utility counts them to choose one item or a folder; `nil` where the
     /// format doesn't say (the folder is then decided from what's on disk).
     public var topLevelNames: TopLevelNames?
-    /// With ``ArchiveOptions/selection``: the selectors that matched no entry.
-    public var unmatched: [ArchivePath] = []
+    /// With ``ArchiveOptions/selection``: the selectors that matched no entry, each with where its path leads through
+    /// the archive's links (extraction matches stored names: `extract -- link/file` names nothing, and says the entry
+    /// is stored as `real/file`).
+    public var unmatched: [UnmatchedSelector] = []
     public var seconds = 0.0
     /// Disk's time per phase (Disk times every phase, whatever `collectsTimings` says).
     package var phaseSeconds: [ExtractionPhase: Double] = [:]
@@ -155,7 +172,7 @@ public struct Archive: Sendable {
     package let reader: Reader
 
     /// An archive from a reader the caller opened (a tool with keys `open(_:credentials:)` doesn't take: a
-    /// recipient's private key, a key from a server).
+    /// key from a server, a signer's key from a file).
     package init(path: FilePath, reader: Reader) {
         self.path = path
         self.reader = reader
@@ -185,6 +202,10 @@ public struct Archive: Sendable {
 
     public var format: ArchiveFormat { reading.format }
 
+    /// How many entries the archive holds, where opening it read them (ZIP, 7z, RAR, a single compressed or encoded
+    /// file), else `nil` (the Apple formats, tar, cpio, StuffIt: known only once read).
+    public var knownEntryCount: Int? { reading.knownEntryCount }
+
     /// What a single compressed file decodes to, as `gunzip` and Archive Utility name it: its name less its
     /// compression's extension (`notes.txt.gz` → `notes.txt`), a compressed tar's short forms becoming `.tar`
     /// (`site.tgz` → `site.tar`), and a name without a known extension given `.out` (`data` → `data.out`).
@@ -209,8 +230,9 @@ public struct Archive: Sendable {
     /// - RAR: encryption (of headers or data) can't be decrypted yet, so it's ``ArchiveError/unsupported(_:)``, never
     ///   a password to ask for; so are RAR 1.4, RAR 1.5–4.x, and formats newer than RAR5.
     /// - `.aea`: profile 0 (signed, Xcode's) needs nothing, or the signer's public key when there's no certificate
-    ///   chain; profiles 1 and 2 the symmetric key; profile 5 the password. Profiles 3 and 4 (a recipient's private
-    ///   key) are ``ArchiveError/unsupported(_:)`` here (a tool opens them itself: ``init(path:reader:)``).
+    ///   chain; profiles 1 and 2 the symmetric key; profiles 3 and 4 the recipient's private key; profile 5 the
+    ///   password. A wrong key, or text that isn't one, is asked for again; on profiles 2 and 4 a wrong signer's key
+    ///   reads as a wrong key (the main key derives from both).
     /// - `.xip`: its signature checked against its certificate chain.
     public static func open(_ path: FilePath, credentials: ArchiveCredentials = .init()) throws(ArchiveError) -> Archive {
         guard let format = try ArchiveFormat(detecting: path) else {
@@ -279,9 +301,31 @@ public struct Archive: Sendable {
     }
 
     /// Extracts everything into the directory `path` (made if needed), with `quarantine` on everything extracted
-    /// (`nil`: none).
+    /// (`nil`: none). With `admission`, it waits first while other extractions take what the machine and the volume have
+    /// (``ExpansionAdmission/whileAdmitted(_:into:options:progress:_:)``, as Unwrap's expansions wait), counting into
+    /// `options.disk.progress` (one made if none is given).
     @concurrent
-    package func extract(to path: FilePath, quarantine: Quarantine? = nil, options: ArchiveOptions = .init()) async throws(ArchiveError) -> ArchiveSummary {
+    package func extract(
+        to path: FilePath, quarantine: Quarantine? = nil, options: ArchiveOptions = .init(), admission: ExpansionAdmission? = nil
+    ) async throws(ArchiveError) -> ArchiveSummary {
+        guard let admission else { return try await extractNow(to: path, quarantine: quarantine, options: options) }
+        var options = options
+        let progress = options.disk.progress ?? ExtractionProgress()
+        options.disk.progress = progress
+        // The volume it goes to: the directory, or the nearest folder above it that exists (it's made when extracting).
+        var volumeDirectory = path.isEmpty ? FilePath(".") : path
+        while !FileManager.default.fileExists(atPath: volumeDirectory.string), !volumeDirectory.removingLastComponent().isEmpty {
+            volumeDirectory = volumeDirectory.removingLastComponent()
+        }
+        if !FileManager.default.fileExists(atPath: volumeDirectory.string) { volumeDirectory = "." }
+        return try await admission.whileAdmitted(self, into: volumeDirectory, options: options, progress: progress) { waited async throws(ArchiveError) in
+            var summary = try await extractNow(to: path, quarantine: quarantine, options: options)
+            summary.waited = waited
+            return summary
+        }
+    }
+
+    private func extractNow(to path: FilePath, quarantine: Quarantine?, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
         var destinationOptions = DestinationOptions()
         destinationOptions.quarantine = quarantine
         let destination: Destination

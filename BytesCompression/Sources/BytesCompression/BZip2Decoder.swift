@@ -21,8 +21,9 @@ package import Bytes
 ///
 /// 1. Symbols: Huffman codes through a 10-bit lookup table per table (longer codes, and the end of the block,
 ///    from the canonical limits), with each refill's 8 bytes loaded a symbol ahead; the move-to-front list's
-///    first 16 bytes in a register (a `tbl`, an `ext`, and a select per move); RUNA and RUNB against indices
-///    without branches. Out come runs of equal bytes (the BWT, run-length coded) and each byte's count.
+///    first 16 bytes in a register (a `tbl`, an `ext`, and a select per move), moves past them in one fixed
+///    shape (every block of the half or whole list the block uses shifted under a mask); RUNA and RUNB against
+///    indices without branches. Out come runs of equal bytes (the BWT, run-length coded) and each byte's count.
 /// 2. Links: for each position, where its byte's occurrence sorts to (the inverse BWT), written from the runs
 ///    as ramps, 4 entries at a time.
 /// 3. The walk: the links followed from the block's origin, a dependent load per byte from 3.6 MB. Large blocks
@@ -397,60 +398,6 @@ enum BZip2Stream {
         return (state, false)
     }
 
-    /// Moves the byte at `index` (0 through 255) of the move-to-front list to its front: the list's first 16
-    /// bytes in `front`, the rest in memory at `list + 16`.
-    ///
-    /// - Returns: The byte.
-    @inline(__always)
-    static func moveToFront(_ front: inout SIMD16<UInt8>, _ list: UnsafeMutableRawPointer, index: Int) -> UInt8 {
-        // Unsafe: loads and stores within the list. Safe: `index` is below 256, the list's size; 16-byte moves
-        // start at 16 or more and end at `index`.
-        let lanes = SIMD16<UInt8>(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
-        if likely(index < 16) {
-            // The byte picked with a `tbl` (every lane), then lanes 1 through `index` take the lane before them
-            // and lane 0 the byte: an `ext` and a select. All in registers, about 6 cycles from one move to the
-            // next.
-            let picked = ByteLanes(SIMD16<UInt8>(repeating: UInt8(truncatingIfNeeded: index))).lookup(in: front)
-            let shifted = SIMD16<UInt8>(
-                picked[15], front[0], front[1], front[2], front[3], front[4], front[5], front[6],
-                front[7], front[8], front[9], front[10], front[11], front[12], front[13], front[14]
-            )
-            front = front.replacing(with: shifted, where: lanes .<= SIMD16<UInt8>(repeating: UInt8(truncatingIfNeeded: index)))
-            return picked[0]
-        }
-        let byte = unsafe list.load(fromByteOffset: index, as: UInt8.self)
-        let last = front[15]
-        let second = unsafe (list + 16).loadUnaligned(as: SIMD16<UInt8>.self)
-        if index < 32 {
-            // Positions 16 through `index` of the second block take the byte before them.
-            let shifted = SIMD16<UInt8>(
-                last, second[0], second[1], second[2], second[3], second[4], second[5], second[6],
-                second[7], second[8], second[9], second[10], second[11], second[12], second[13], second[14]
-            )
-            let moved = lanes .<= SIMD16<UInt8>(repeating: UInt8(truncatingIfNeeded: index &- 16))
-            unsafe (list + 16).storeBytes(of: second.replacing(with: shifted, where: moved), as: SIMD16<UInt8>.self)
-        } else {
-            // From the top down, 16 bytes at a time (each move reads below what the previous one wrote), then
-            // positions 16 through 31, from the second block loaded before any store.
-            var offset = index &- 16
-            while offset >= 16 {
-                unsafe (list + (offset &+ 1)).storeBytes(of: (list + offset).loadUnaligned(as: SIMD16<UInt8>.self), as: SIMD16<UInt8>.self)
-                offset &-= 16
-            }
-            let shifted = SIMD16<UInt8>(
-                last, second[0], second[1], second[2], second[3], second[4], second[5], second[6],
-                second[7], second[8], second[9], second[10], second[11], second[12], second[13], second[14]
-            )
-            unsafe (list + 16).storeBytes(of: shifted, as: SIMD16<UInt8>.self)
-        }
-        let splat = SIMD16<UInt8>(repeating: byte)
-        front = SIMD16<UInt8>(
-            splat[15], front[0], front[1], front[2], front[3], front[4], front[5], front[6],
-            front[7], front[8], front[9], front[10], front[11], front[12], front[13], front[14]
-        )
-        return byte
-    }
-
     // MARK: Inverse Burrows–Wheeler transform
 
     /// Links the block's positions both ways, from its runs: with the bytes sorted (each byte's occurrences in
@@ -798,6 +745,8 @@ struct BZip2SymbolState {
     let counts: UnsafeMutablePointer<UInt32>
     let list: UnsafeMutableRawPointer
     let endOfBlock: Int
+    /// The bytes the block uses (its alphabet less RUNA and RUNB and the end): move-to-front indices are below it.
+    let usedBytes: Int
     /// Bytes so far, including the current run's.
     var length = 0
     var runCount = 0
@@ -817,6 +766,7 @@ struct BZip2SymbolState {
         unsafe counts.initialize(repeating: 0, count: 256)
         unsafe list = workspace + BZip2Workspace.list
         endOfBlock = header.alphabetSize &- 1
+        usedBytes = header.alphabetSize &- 2
         runByte = UInt32(unsafe list.load(as: UInt8.self))
         front = unsafe list.loadUnaligned(as: SIMD16<UInt8>.self)
     }
@@ -828,9 +778,10 @@ struct BZip2SymbolState {
     mutating func decode(_ table: UnsafeRawPointer) throws(BytesError) -> Bool {
         // Unsafe: the table lookup, the run's store, and the list's move. Safe: primary indices are 10-bit values,
         // below the tables' 1024 entries; symbols are below the alphabet size (the tables hold no others), so
-        // list indices (symbol − 1) are below 256, the list's size; there's at most one run per symbol, and at
-        // most 50 symbols per selector, whose count is at most 18,002: the runs' region holds 900,100; counts are
-        // indexed by bytes.
+        // list indices (symbol − 1) are below the block's byte count (the alphabet less 2): below `usedBytes`,
+        // at most 256 (the list's size, all of it zeroed in the workspace); there's at most one
+        // run per symbol, and at most 50 symbols per selector, whose count is at most 18,002: the runs' region holds
+        // 900,100; counts are indexed by bytes.
         let primary = unsafe table.assumingMemoryBound(to: UInt16.self)
         var entry = Int(unsafe primary[Int(truncatingIfNeeded: bits.bits &>> UInt64(64 &- BZip2Stream.tableBits))])
         if unlikely(entry < 1 &<< 9) {
@@ -861,7 +812,7 @@ struct BZip2SymbolState {
         runLength = isRun ? runLength &+ added : 1
         shift = isRun ? shift &+ 1 : 0
         length &+= added
-        runByte = UInt32(unsafe BZip2Stream.moveToFront(&front, list, index: isRun ? 0 : symbol &- 1))
+        runByte = UInt32(unsafe MoveToFront.moveInFixedShape(&front, list, index: isRun ? 0 : symbol &- 1, usedBytes: usedBytes))
         return false
     }
 }
@@ -1379,7 +1330,7 @@ struct BZip2Workspace: ~Copyable {
     /// Uninitialized but the move-to-front list: making a decoder touches none of the 7.8 MB, and a small block
     /// touches only the pages it uses (it was 516 K instructions to make one, almost all zeroing: RESULTS.md,
     /// 2026-11-24). Every region is written before it's read, each block's own (a block reads nothing an earlier
-    /// one left):
+    /// one left but the list's positions past its own bytes, which it stores back unchanged):
     /// - `tt`: `link` or `linkPadded` writes every row of the block (each byte's rows are the targets of its runs,
     ///   whose lengths are the counts the rows come from), and the walks read only rows: the origin (below the
     ///   length), the segments' starts (`paddedRow` of rows), and links, which name rows. The entries past a run's
@@ -1395,8 +1346,9 @@ struct BZip2Workspace: ~Copyable {
     /// - `selectors`, `frequencies`, `starts`, `lengths`: written for the block before they're read (the
     ///   selectors below the count read, the counts zeroed by `BZip2SymbolState`, the starts from them, the
     ///   lengths of each table before it's built).
-    /// - `list` is zeroed: `BZip2SymbolState` and `moveToFront` load 16 bytes at a time, which reach past the
-    ///   bytes the block's header wrote (bytes never moved to the front: indices are below the symbol count).
+    /// - `list` is zeroed: `BZip2SymbolState` and `MoveToFront.moveInFixedShape` load and store 16 bytes at a
+    ///   time, through position 127 or 255 whatever the index, past the bytes the block's header wrote (bytes
+    ///   never moved to the front, stored back unchanged: indices are below the symbol count).
     let memory: CodecWorkspace
 
     init() {

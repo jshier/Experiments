@@ -365,6 +365,55 @@ import Testing
         #expect(throws: AEAError.self) { _ = try AEADecryptionKey.symmetric(text: "base64:\(base64.dropLast())") }
     }
 
+    /// A recipient's private key as text (what an app's field or a key file read as text holds): SEC1 and PKCS #8 PEMs,
+    /// with their line breaks, as spaces, or gone, and the scalar in hex, `hex:`, and `base64:`, each opening profiles 3
+    /// and 4. Malformed text is `missingKey` at parsing; a valid key that isn't the recipient's is `incorrectKey` at
+    /// opening, what an app asks again on.
+    @Test func recipientPrivateKeyText() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let keys = try Keys(in: directory)
+        let contents = testBytes(100_001, seed: 11, compressible: true)
+        let input = directory.path("contents.bin")
+        try Data(contents).write(to: input)
+        let sec1 = try String(contentsOf: keys.recipientPrivate, encoding: .utf8)
+        let pkcs8 = try String(decoding: ExternalTool.output("/usr/bin/openssl", ["pkcs8", "-topk8", "-nocrypt", "-in", keys.recipientPrivate.path]), as: UTF8.self)
+        #expect(pkcs8.hasPrefix("-----BEGIN PRIVATE KEY-----"))
+        let scalar = try P256.PrivateKey(pemRepresentation: sec1).rawRepresentation
+        let hex = scalar.map { String(format: "%02x", $0) }.joined()
+        let texts = [
+            sec1, pkcs8, sec1.replacing("\n", with: " "), pkcs8.replacing("\n", with: " "), sec1.replacing("\n", with: ""),
+            "  \(sec1)\n\n", hex, "hex:\(hex)", "base64:\(Data(scalar).base64EncodedString())",
+        ]
+        let signer = try AEASigningKey.publicKey(contentsOf: keys.signing.publicKey)
+        for profile in [3, 4] {
+            let url = try encrypt(input, profile: profile, keys: keys, in: directory)
+            let signingKey: AEASigningKey = profile == 4 ? signer : .certificateChain
+            for text in texts {
+                let key = try AEADecryptionKey.recipientPrivateKey(text: text)
+                guard case let .recipientPrivateKey(secret) = key else { Issue.record("not a recipient key: \(text)"); continue }
+                #expect(secret.withBytes { $0.byteCount } == 32)
+                let archive = try AEAArchive(url: url, signingKey: signingKey, decryptionKey: key)
+                defer { archive.close() }
+                let output = directory.path("out.bin")
+                try await archive.decrypt(to: FilePath(output.path), overwrite: true)
+                #expect(try Array(Data(contentsOf: output)) == contents, "p\(profile): \(text)")
+            }
+            // Another valid key: the root header's MAC fails (profile 4: the encrypted signature's first).
+            let wrong = try AEADecryptionKey.recipientPrivateKey(text: P256.PrivateKey().pemRepresentation)
+            let refused = #expect(throws: AEAError.self) { _ = try AEAArchive(url: url, signingKey: signingKey, decryptionKey: wrong) }
+            guard case .incorrectKey? = refused else { Issue.record("p\(profile): \(String(describing: refused))"); continue }
+        }
+        // Malformed: not a PEM or a scalar, a damaged PEM, a short or out-of-range scalar, a public key.
+        let damaged = sec1.replacing("M", with: "*")
+        let order = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+        let publicPEM = try String(contentsOf: keys.recipientPublic, encoding: .utf8)
+        for text in ["", "nonsense", damaged, String(hex.dropLast(2)), order, String(repeating: "0", count: 64), publicPEM] {
+            let error = #expect(throws: AEAError.self) { _ = try AEADecryptionKey.recipientPrivateKey(text: text) }
+            guard case .missingKey? = error else { Issue.record("\(text): \(String(describing: error))"); continue }
+        }
+    }
+
     @Test(arguments: [1, 3, 5])
     func rejectsWrongKeys(_ profile: Int) throws {
         let directory = try TemporaryDirectory()

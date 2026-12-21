@@ -214,3 +214,63 @@ The encoders' word loads are one file, `WordReads.swift`.
   decoder (whose plan, join, and sequential parts run in a child task of their own).
 
 Measured: RESULTS.md, 2026-11-23 (later), and 2026-11-24 (fix plan D).
+
+## 6. Decoder shape
+
+Every decoder has one shape, so containers, the CLIs, and the app take a new one without special cases (decided and
+built 2026-12-10, `RAR5Decoder` first; AGENTS.md's "Decoders share one shape" is the rule's short form). Before it,
+every streaming decoder but RAR5's already had `decompress(_:into:) -> TransformProgress`, `reset()`, `isFinished`,
+`maximumUnitByteCount`, and a `ByteTransform` conformance; clients reached them through `Decompressor` /
+`DecompressionFormat` / `ChunkedDecompressor`, and NativeRar was the only one driving a per-format decoder directly.
+
+**The convention:**
+
+- **Limits at `init`** (`maximumWindowSize`/`maximumDictionarySize`): a negative one is a `precondition`; exceeding one
+  throws `.limitExceeded` before anything is allocated. LZMA/xz default to 4 GiB (`Decompressor.defaultMaximumDictionarySize`,
+  was 256 MiB), and `Decompressor(maximumDictionarySize:)`/`ChunkedDecompressor(maximumDictionarySize:)` pass a
+  caller's: a window keeps dictionary and room, mapped from 9 MiB, so only touched pages cost
+  (`largeWindowCostsWhatItTouches`: a 512 MiB dictionary over 8 MiB of output grows the footprint < 32 MiB).
+- **Per-stream parameters in `reset(…)`**, whose bare `reset()` repeats the last and allocates nothing.
+- **`decompress(_:into:) -> TransformProgress`** (never a byte count as `Int`), with `ByteTransform` +
+  `ResettableByteTransform` (`LZ4FrameDecoder` and `LZWDecoder` gained both).
+- **Progress rule**: a call given input or room makes progress unless it returns `.needsInput` with fewer than
+  `maximumUnitByteCount` bytes unconsumed (and `Decompressor`'s history exception); drivers keep no stall counters.
+  RAR5's crafted-stream tests check it on every call.
+- **The input's end comes as `.finish`** (then `.finished`, `.needsOutput`, or `.insufficientData`, never
+  `.needsInput`). Formats that end themselves (RAR5, raw LZMA2) return `.finished` without it: RAR5 walks the staged
+  block headers to see the last block whole, so `.finish` matters only for empty packed data and truncation.
+- **A size the container states is exact**: past it `.mismatch`, never `.limitExceeded` (zip's LZMA with an end
+  marker: `.lzma(_, uncompressedSize:, endsWithMarker:)`; NativeZip remaps `.mismatch` to `sizeMismatch`). Size hints
+  (`.xz(sizeHint:)`, `.zstd(sizeHint:)`, `.lzma2(sizeHint:)`) only size memory and never throw.
+- **`releaseMemory()`**, where a decoder has it: decoding then throws `.invalidValue` until the next reset with
+  parameters (`Decompressor`, `RAR5Decoder`; `ChunkedDecompressor` until `start`). RAR5: a solid reset after it throws;
+  a fresh decoder's first file may be solid-flagged and starts afresh. It replaced NativeRar's three decoder
+  recreations.
+- **Bounded calls** for cancellation: `RAR5Decoder` stages at most 256 KiB a call; NativeRar feeds 4 MiB slices.
+- New decoders owning memory are `~Copyable` and `@unchecked Sendable`; `BytesError` cases as their docs define them,
+  `- Throws:` on every public call, public decoders in the DocC catalog. Containers reach decoders through
+  `Decompressor`/`DecompressionFormat` and `ContainerFormats.swift`'s mappings (RAR5 through `RAR5Decoder` and
+  `RAR5Parameters`; raw LZMA2 as `DecompressionFormat.lzma2(dictionarySize:sizeHint:)`, which Native7z uses instead of
+  a synthesized xz header). Entry-point changes are checked by instruction counts; hot loops don't change for the
+  shape (RAR5 rows unchanged: VTK 8.425 G → 8.426 G; `Allocations:RAR5_decode_Braid` 0 mallocs, 0 syscalls).
+
+**RAR5 doesn't cut its output at `decodedSize`**: the decoder stays unrar-exact (a filtered block is written whole even
+past the size), and NativeRar gives the overrun after the size's bytes once the checksum covers it
+(`NativeRar/RESULTS.md`, "Overrun: give what the checksum covers").
+
+**Declined, with the reason:**
+
+- RAR5 as a `DecompressionFormat` case (`.rar5(RAR5Parameters, solid:, decodedSize:)` through `Decompressor` and
+  `ChunkedDecompressor`): NativeRar wouldn't use it (it feeds volumes' slices and checks its own checksums), and it
+  adds a case every client's exhaustive switch must handle. `ChunkedDecompressor.streamStep` would also have to send
+  `.finish` once the input ends instead of throwing on `.needsInput`.
+- Enforcing `decodedSize` while streaming in `Decompressor`/`ChunkedDecompressor`: the overrun half is cheap (cap the
+  room at what's left plus one byte, so a stream at exactly its size reads its end-of-block), but the early-end half
+  isn't clean: the concatenating formats (gzip, Zstandard, xz, bzip2, LZ4 frames) return `.finished` at every
+  stream's end, so only the caller knows the end is final; and no client would drop its own count.
+- `releaseMemory()` on `ZstdDecoder`/`BrotliDecoder` and `Sendable` on `DeflateDecoder`/`BrotliDecoder`/
+  `ParallelDeflateDecoder`: no client needs them (`Decompressor` drops and remakes its decoders).
+- Sizing a non-solid RAR5 file's window to its `decodedSize`: the write border is `min(windowSize, 4 MiB)`, so a
+  smaller window changes unrar's write schedule, and with it which filters apply.
+- `PBZError` stays a framing parser's error with block indices, not a decoder's; `ParallelDeflateDecoder` stays
+  one-shot (an engine, no streaming form).

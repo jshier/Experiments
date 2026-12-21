@@ -8,7 +8,7 @@ and PPMd. RAR 1.3's compression (unpack version 13, which RAR 1.4 archives may h
 fails with `RarError.unsupportedMethod`, the later files of its solid stream with `RarError.precedingFailure` (naming
 it, as for any file that breaks a stream), and the archive's other files are read. (unrar decodes damaged data into
 wrong bytes and goes on, so later files of the stream may still extract there; our decoders stop at the damage.) Checksums are Bytes' CRC-32 and CRC16
-and BytesCrypto's BLAKE2sp. Writeups/RAR-Plan-2026-12-09.md is the plan.
+and BytesCrypto's BLAKE2sp. RESULTS.md's "Open items" lists what's left.
 
 ```swift
 import NativeRar
@@ -46,7 +46,7 @@ let summary = try await archive.extract(to: "/tmp/out")      // `unrar x`, with 
   (`AsyncOrderedByteBudget.tryAcquire`, never waiting) and decodes the stream again from its start, and otherwise
   defers the rest of the stream: its files' writers throw Disk's `deferred` (Disk removes what they wrote and parks
   them), and after the first pass the stream is decoded again with the largest model's share while Disk queues the
-  parked files again (`Planner.deferredTags()`, `requeueDeferred(_:)`; `Writeups/RAR4-PPMd-Budget-Plan-2026-12-12.md`).
+  parked files again (`Planner.deferredTags()`, `requeueDeferred(_:)`; `RESULTS.md`, "PPMd budget").
 - **Encryption**: RAR5's AES-256-CBC (PBKDF2-HMAC-SHA256 keys, the password check value, checksums MAC'd with the
   key), RAR 2.9–4.x's AES-128 (unrar's SHA-1 key derivation, its long-password quirk included), and RAR 2.0's, 1.5's,
   and 1.3's ciphers; encrypted headers, across volumes, all on BytesCrypto's primitives. Keys are derived once per

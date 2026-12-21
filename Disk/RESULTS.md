@@ -13,6 +13,34 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-19, later: `VolumeSlots`, slots shared by every extraction on a container (M3 Ultra 24P+8E, macOS 27.3, load 6–9)
+
+What a lone extraction pays for finding its container's pool and taking slots (baselines `followups-after` →
+`vt-slots` → `vt-slots2`, the last with pools found by `f_fsid` instead of a container string per extraction):
+
+| Row | Instructions | Syscalls | Wall |
+|---|---|---|---|
+| One file: 32 KB | 2.28 → 2.33 M (+2.5%) | 17 → 18 (`fstatfs`) | 162 → 174 µs (noise is ±10% here) |
+| Small files: 2,000 × 1–8 KB | 2.35 → 2.27 G | 8,815 → 8,807 | 51 → 51 ms |
+| Small files: 20,000 × 1–8 KB | 25 → 24 G | 84 K → 84 K | 508 → 464 ms (context switches 27 K → 13 K) |
+
+Building a container string per extraction measured 218 µs on the one-file row, but with the same instructions as
+finding the pool by `f_fsid` (2.335 against 2.333 M): mostly noise. The lookup by `f_fsid` stays (no `String` per
+extraction). Extractions together: `ARCHITECTURE.md` §5 ("Slots shared across extractions") and
+`Unwrap/RESULTS.md` ("many archives at once"); the `Workers: … width 8/12/16` rows now get a pool of their width (the shared one would cap them at 6).
+
+## 2026-12-19: `InputFile.mappingCanFault` (M3 Ultra 24P+8E, macOS 27.3)
+
+`mappingFaultsOnTruncation` became `mappingCanFault`: a mapping can't fault only on a local, internal APFS or HFS+
+volume (`fstatfs`'s `MNT_LOCAL` set, `MNT_REMOVABLE` clear), so NativeAEA maps segments there only, and an archive
+on an external disk or a disk image is read (removing the media under a mapping raises `SIGBUS`; positioned reads
+throw). Flags seen here: `/`, the data volume, and `$TMPDIR` local and not removable; an external Thunderbolt APFS
+volume, `/System/Developer`, the simulators' images, and `hdiutil` APFS and exFAT images removable (Foundation:
+`volumeIsInternal` false for the first, `nil` for images; `volumeIsRemovable`/`volumeIsEjectable` false for the
+external disk). The same one `fstatfs` per open file, no other cost. `MappedFile.Source.automatic` keeps the truncation
+rule (its alternative is a whole-file copy). Tests: `InputFileTests.mappingCanFaultByVolume` (every combination),
+`mappingOnTheTemporaryVolumeCantFault`, `MappingBulkTests.mappingsOnDiskImagesCanFault` (APFS and exFAT images).
+
 ## 2026-12-18: the passes' claims spread, and a width of their own (M3 Ultra 24P+8E, macOS 27.3, load 2–7)
 
 **The regression.** Unwrap's `.xip` row went 11.49 → 13.98 s between 1.2.1 and today's tree (Unwrap/RESULTS.md,
@@ -164,7 +192,7 @@ the measured p90 as the M1 Max's range had, still far under the +2,000 a second 
 single-writer ASCII row measures about the same (694–877), so the growth from 84 is the extraction's own, not the
 names'; it predates this change set and isn't attributed here. `thresholds check` passes.
 
-## 2026-12-10, later: the formats' shared pieces and the consistency fixes (phase B of Writeups/Archive-Shared-Plan-2026-12-10.md)
+## 2026-12-10, later: the formats' shared pieces and the consistency fixes (phase B of the shared extractor shape, NativeArchives/ARCHITECTURE.md)
 
 M3 Ultra (24 performance and 8 efficiency cores), macOS 27.2.1, Swift 6.4.4 (Xcode 27.3), load 10–14 (other agents
 building): counts are the numbers, times aren't. Baselines `phaseb-before`/`phaseb-after` (plain) and
@@ -414,8 +442,7 @@ writer none). `thresholds check` passes.
 **Tests:** Disk 148 fast (was 132), the bulk set; NativeZip (81), Native7z (47), NativeAEA (115), NativeMacEncodings
 (32), NativeArchives (29) pass unchanged, and NativeArchives' bulk set; no warnings; Nunarchiver builds clean.
 
-`Writeups/Leftovers-Plan-2026-11-27.md`, Decisions 1–4 and 7 and Disk's part of 2 and 6 (ARCHITECTURE.md §6 has the
-design). Measured inputs: `~/Scratch/step7-measure.noindex/REPORT.md` and the plan review's probes
+ARCHITECTURE.md §6 has the design. Measured inputs: `~/Scratch/step7-measure.noindex/REPORT.md` and the plan review's probes
 (`~/Scratch/step7-review.noindex/probes/`).
 
 **What changed.**
@@ -603,8 +630,7 @@ leaves a link to itself; attributes with empty names are passed over; `AppleDoub
 
 ## 2026-11-27: exFAT, FAT, and what a volume refuses (baselines `vol-old-1` → `vol-new-1`, M1 Max)
 
-The survey's bugs 1–2 and its volume matrix (`Writeups/Extraction-Volumes-Plan-2026-11-27.md`: probes, review, outcome;
-`LESSONS.md`, same date). Probed on `hdiutil` images: exFAT and FAT refuse `link` and `mkfifo` (`ENOTSUP`), every user
+The survey's bugs 1–2 and its volume matrix (`LESSONS.md`, same date). Probed on `hdiutil` images: exFAT and FAT refuse `link` and `mkfifo` (`ENOTSUP`), every user
 flag but `UF_HIDDEN` and `UF_IMMUTABLE` (`EINVAL`), `decmpfs`, and `RENAME_EXCL` (`ENOTSUP`); they keep extended
 attributes in AppleDouble `._` files, one per item.
 
@@ -640,7 +666,7 @@ the app all pass; each fix broken once failed its test.
 
 ## 2026-11-25: waits on the standard library's `Continuation` (baselines `async-before` → `async-after`, M1 Max)
 
-Open items 6 and 22 (`Writeups/Async-Leases-Plan-2026-11-25.md`): the write queue, the large files' turns, and every
+Open items 6 and 22: the write queue, the large files' turns, and every
 BytesAsync primitive Disk uses now wait on macOS 27's noncopyable `Continuation` through `wait(in:_:)`; the writer's
 five file-system sections are `fileSystem.withPermit { … }` (`finishLargeFile`'s, which moves the writer's core out of
 `self` and back, stays an acquire and a release); `freeLargeFiles.acquire()` returns `Int?` (never closed here: a precondition). The

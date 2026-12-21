@@ -151,6 +151,13 @@ public extension Trait where Self == OwnThreads {
     static func ownThreads(_ threads: Int = 8, timeLimit: TimeLimitTrait.Duration) -> Self {
         OwnThreads(threads: max(1, threads), timeLimit: TimeLimitTrait.timeLimit(timeLimit).timeLimit)
     }
+
+    /// The same, with a limit finer than `.timeLimit`'s minutes, for tests that finish in milliseconds: a hang fails
+    /// in seconds rather than holding a run for a minute (`.ownThreads(timeLimit: .seconds(5))`).
+    static func ownThreads(_ threads: Int = 8, timeLimit: Duration) -> Self {
+        precondition(timeLimit > .zero, "A time limit must be positive")
+        return OwnThreads(threads: max(1, threads), timeLimit: timeLimit)
+    }
 }
 
 /// A task executor with threads of its own, for one test case (``OwnThreads``): jobs run in the order enqueued, on

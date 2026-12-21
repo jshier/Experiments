@@ -26,6 +26,9 @@ public struct ExtractionSettings: Sendable {
     /// directories): file system calls with nothing else running, so wider than ``fileSystemWidth``. Independent of
     /// ``fileSystemWidth`` and ``writers``: set it to 1 too for passes that run one item at a time, in order.
     public var passWidth = DiskDefaults.passWidth
+    /// The container's file system slots the lanes take (``VolumeSlots``): `nil`, the process's pool for the destination's
+    /// container, shared with every extraction there.
+    package var volumeSlots: VolumeSlots?
     /// Jobs queued ahead of the writers (back-pressure on the planner): with the source's buffers, it bounds memory.
     package var queueCapacity = 16_384
     /// Bytes of queued jobs' paths.
@@ -49,6 +52,14 @@ public struct ExtractionSettings: Sendable {
     /// What to do when two entries are one item on the destination's volume (one path twice, or names the volume
     /// folds together: case, normalization). See ``DuplicatePolicy``.
     public var duplicates = DuplicatePolicy.keepLast
+    /// Leading components every entry's path loses, as `tar --strip-components` drops them: items deep in an archive
+    /// re-rooted, as Finder extracts a selection (0, the default, keeps every path; less than 0 is 0). Hard-link and
+    /// file-copy targets that name an archive's path lose them too, and so do attachments given by path (an AppleDouble
+    /// `._NAME`'s, which follow their item); a symbolic link's target is left as stored. An entry with nothing left (the
+    /// folders stripped, the archive's root) is skipped: not made, not counted in the report, not a failure; a file
+    /// other names link to is still written, under a hidden name, for its links. ``ExtractionReport/topLevelNames``
+    /// counts the paths after stripping.
+    public var strippedComponents = 0
     /// Where to count entries and bytes as they're written, for a client to poll.
     public var progress: ExtractionProgress?
     /// Measure time per kind of work (``ExtractionReport/phaseSeconds``, ``ExtractionReport/writerSeconds``).
@@ -107,7 +118,8 @@ public enum DuplicatePolicy: Sendable, Hashable {
 }
 
 /// The archive's top-level names as an extraction planned them, Archive Utility's count for publishing one item
-/// unwrapped (``Destination/publishUnwrapped(as:topLevel:)``): each entry's first component, exact bytes (no folding),
+/// unwrapped (``Destination/publishUnwrapped(as:topLevel:)``): each entry's first component (after
+/// ``ExtractionSettings/strippedComponents``), exact bytes (no folding),
 /// the archive's root entry left out, dropped duplicates included. Only the first name is kept.
 public struct TopLevelNames: Sendable, Hashable {
     public init() {}
@@ -632,7 +644,10 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         writerPaths = RawStorage(byteCount: writers * WriterCore.pathCapacity, alignment: RawStorage.small)
         jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1, onWait: options.onJobWait) : nil
         offers = jobStates != nil ? PreparedOffers(writers: writers) : nil
-        lanes = FileSystemLanes(count: max(1, options.fileSystemWidth), destination: destination)
+        lanes = FileSystemLanes(
+            count: max(1, options.fileSystemWidth), destination: destination,
+            slots: options.volumeSlots ?? VolumeSlots.shared(for: destination.root)
+        )
     }
 
     deinit {

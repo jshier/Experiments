@@ -151,7 +151,77 @@ Instructions / cycles per output byte (empty cells: not measured in that round).
 
 ### What's left
 
-- x-ray (and mozilla's binary parts) spend most of their time on move-to-front indices past 15 (59% of x-ray's
-  symbols), whose branches mispredict (`discarded` 34%): ~24 cycles a byte against dickens's 14. A branch-free
-  move for large indices needs the list in more registers than the struct's codegen kept (above).
-- Multi-symbol Huffman entries would shorten the per-symbol chain (lookup, shift) that bounds the symbol loop.
+- ~~x-ray (and mozilla's binary parts) spend most of their time on move-to-front indices past 15~~: done
+  2026-12-20 (below), with the list kept in memory and a fixed shape instead of more registers.
+- Multi-symbol Huffman entries would shorten the per-symbol chain (lookup, shift) that bounds the symbol loop
+  (probed neither 2026-12-20: see below).
+
+## 2026-12-20: move-to-front past the front in one fixed shape (baselines `ci-bz-before` → `ci-bz-after`)
+
+Apple M3 Ultra (24P+8E), macOS 27.3, Swift 6.4.4; other agents building (load 9–21), so the harness's cycles come
+from interleaved A/B runs (best of 3 rounds × 2) and package-benchmark's times are indicative.
+
+**Change**: `MoveToFront.moveInFixedShape` (bzip2's own variant; `move` and its other callers unchanged). Indices
+below 16 stay in the front register. Past it, instead of shifting 16 bytes at a time from `index` down (a loop
+whose trip count is the data's, so its exit mispredicted on every large index), every block of the list is
+loaded, `ext`ed with the block below it, selected against its positions (`cmhi` with the index splat, `bsl`), and
+stored: 7 blocks when the block uses at most 128 bytes, 15 otherwise (`BZip2SymbolState.usedBytes`, fixed for a
+whole block, so that branch is always predicted). Unrolled, no branch on the index. Blocks above the index are
+stored back unchanged; the workspace's list is zeroed, so all 256 bytes are initialized.
+
+Harness (`proc_pid_rusage`, whole decode, per output byte; instructions / cycles), and CPU Counters' bottlenecks
+(`Tools/counters`, share of cycles discarded):
+
+| Input | Before | After | Cycles | Discarded before → after |
+|---|---|---|---|---|
+| x-ray | 75.1 / 24.0 | 94.8 / 18.6 | −23% | 34.2% → 18.4% (useful 33% → 59%) |
+| mozilla | 60.4 / 18.6 | 68.1 / 15.8 | −15% | 31.2% → 24.1% |
+| dickens | 62.6 / 14.3 | 62.5 / 14.3 | 0 | 12.0% → 11.9% |
+| JSON 119 KB | 32.7 / 7.36 | 32.6 / 7.32 | 0 | |
+
+package-benchmark (`Tools/bench-table BytesCompression ci-bz-before ci-bz-after`, p50; times under load):
+
+| Row | Instructions | Wall |
+|---|---|---|
+| x-ray (8.1 MB) | 636 M → 803 M (+26%) | 57 → 43 ms (−25%) |
+| mozilla (48.8 MB) | 3,094 M → 3,487 M (+13%) | 264 → 220 ms (−17%) |
+| samba (20.6 MB) | 1,011 M → 1,073 M (+6%) | 76 → 67 ms (−12%) |
+| dickens (9.7 MB) | 638 M → 637 M | 41 → 40 ms |
+| xml (5.1 MB) | 172 M → 172 M | 11 → 12 ms (noise: same instructions) |
+| JSON (119 KB), (1.6 KB) | −0.5%, +1.2% | −5%, −8% |
+| streaming 1 MiB rows | as the one-call rows | as the one-call rows |
+| StuffIt Arsenic, Cyanide, Iron | unchanged (they call `move`) | within ±3% |
+| `Allocations:BZip2_decode`, `_streaming`, `Allocations:StuffIt*` | 0 mallocs | |
+
+x-ray is 18.6 cycles a byte, short of the plan's 16: the symbol loop now does ~90 instructions for a move past
+15 (15 × load, `ext`, `cmhi`, `bsl`, store), so its remaining cost is throughput, not mispredictions.
+
+Gate (`codegen-gates.tsv`): `BZip2Stream.decodeSymbols`' innermost loop requires `tbl` (the front's pick), `cmhi`
+and `bsl` (the fixed shape), and forbids `bl`/`blr`. The outer loop (per 50-symbol group) keeps its one `bl`, to
+`decodeGroupCarefully` near the input's end, by design (v13 above). The streaming path's
+`BZip2Stream.decodeSymbolsResumably` has the same row; both pass on a release build (`Tools/codegen-gates`).
+
+Tests: `BZip2MoveToFrontTests` (random bytes over alphabets of 1–256 values spread over 0–255, so every index below
+the alphabet comes up hundreds of times; levels 1 and 9; the 128/129 boundary between the shapes; narrow and wide
+blocks alternating in one stream and across streams with one decoder; every index streamed a byte of input at a
+time, and a byte of output at a time, under a time limit). Making the narrow shape cover 129 bytes fails them.
+`BZip2BulkTests.agreesWithLibbzip2OnTheCorpus` (Silesia's dickens, xml, x-ray, samba, mozilla, ooffice, sao, levels
+1 and 9, against libbzip2) and 2 MB blocks of every alphabet, in release.
+
+What didn't:
+
+- **The fixed shape for every index from 16** (no branch at 32): x-ray 18.7, but dickens's indices 16–31 then paid
+  15 blocks (+0.5 instructions a byte); chosen instead: 7 or 15 blocks by the block's byte count, which also
+  covers 16–31 (dickens unchanged).
+- **Tiers by index** (one block below 32, 5 below 96, then 15): each tier is another data-dependent branch; x-ray
+  20.3 cycles a byte against 18.7.
+- **A loop over only the blocks the block's bytes reach** (`(usedBytes + 15) / 16`, a trip count fixed for the
+  block): not unrolled, the loop's bookkeeping cost more than the blocks it skipped: x-ray 99.8 instructions and
+  21.3 cycles a byte.
+- **The front path and the push as `@inline(__always)` helpers shared with `move`**: same instructions ±0.7%, but
+  dickens 14.3 → 17.4 cycles a byte (twice, interleaved); written out in `moveInFixedShape` instead.
+- **Changing `move` itself**: Brotli's `inverse` initializes the list only as far as its highest value, and the
+  StuffIt decoders have no alphabet bound at hand; bzip2 has both. StuffIt could adopt the variant with a zeroed
+  list and a 256-byte bound (not measured).
+- **(b) two-symbol primary entries**: not probed (time box). Two symbols per refill cost +20% before (state
+  spilled); with the move now ~90 instructions on binary data, the lookup→shift chain is no longer x-ray's bound.

@@ -280,20 +280,24 @@ enum GroupShuffle {
         // A chunk of values at a time: computed into a stack buffer by a plain loop, which vectorizes the
         // caller's `value`, then loaded back a vector of lanes at a time and packed. Building lanes from
         // the values directly let LLVM merge the vector's construction into the shuffle: one byte insert
-        // per byte (40 per vector for 3-byte groups), slower than not shuffling. Unsafe: the buffer is
-        // uninitialized stack memory. Safe: each chunk's values are written before they're loaded.
+        // per byte (40 per vector for 3-byte groups), slower than not shuffling. The buffer is zeroed once,
+        // then rewritten per chunk through a span (checked stores).
         let chunk = chunkVectors
-        return withUnsafeTemporaryAllocation(of: T.Integer.self, capacity: chunk &* perVector) { buffer in
-            let base = buffer.baseAddress!
+        return withTemporaryAllocation(of: T.Integer.self, capacity: chunk &* perVector) { storage in
+            storage.append(repeating: 0, count: chunk &* perVector)
+            var buffer = storage.mutableSpan
             var done = 0
             while done < vectors {
                 let packing = Swift.min(chunk, vectors &- done)
                 let first = done &* perVector
                 for index in 0..<(packing &* perVector) {
-                    unsafe (base + index).initialize(to: value(first &+ index))
+                    buffer[index] = value(first &+ index)
                 }
+                // Unsafe: typed values as raw bytes. Safe: integers have no padding.
+                let values = unsafe buffer.span.bytes
                 for index in 0..<packing {
-                    let lanes = unsafe UnsafeRawPointer(base).loadUnaligned(fromByteOffset: index &* 16, as: SIMD16<UInt8>.self)
+                    // Unsafe: an unchecked load. Safe: vector `index` < `packing` ≤ `chunk`, the buffer's vectors.
+                    let lanes = unsafe values.unsafeLoadUnaligned(fromUncheckedByteOffset: index &* 16, as: SIMD16<UInt8>.self)
                     let packed = pack(lanes, byteCount: T.byteCount, bigEndian: bigEndian)
                     unsafe bytes.storeBytes(of: packed, toUncheckedByteOffset: start &+ (done &+ index) &* stride, as: SIMD16<UInt8>.self)
                 }

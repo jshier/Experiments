@@ -1,0 +1,238 @@
+# NativeArchives: the archive layer's design
+
+One archive layer over every format package: what `unwrap`, `nunzip`, and the Unwrap app share. This document holds
+the decisions behind it (made 2026-11-27 to 2026-12-19) and the inspection features' spec as built; numbers are in
+`RESULTS.md` and the format packages' own records.
+
+## 1. The layer
+
+- **`Archive`** opens every format (`ArchiveFormat` detects by magic, then extension), and extracts, lists, verifies,
+  reads contents, and closes. Credentials are asked for before anything is made (`ArchiveError.credential`).
+- **Inside, a closed enum of readers** (`Archive.Reader`), not a public protocol: a fixed set, `Sendable`, no
+  existential at the API. Behaviour sits behind it in a `package` protocol, **`ArchiveReading`**, with one adapter
+  file per format (`ZipReading`, `RarReading`, `SevenZipReading`, `StuffItReading`, `XARReading`,
+  `MacEncodedReading`, `AppleReading`); `Archive.reading` is the only switch over the enum, and opening stays a switch
+  on `ArchiveFormat` (it takes credentials and makes the reader). A new format adds its `Reader` case, its arm in
+  `reading`, its adapter, its `open` arm, its `ArchiveFormat`, and its `ArchiveError` case; the CLIs and the app then
+  need nothing of their own. The existential call is once per archive operation (not measured).
+- **`ArchiveOptions.disk` wins** over a format's own Disk settings; summaries come from
+  `ArchiveSummary.init(report:failures:)`, phase timings with them.
+- **`ArchiveExpansion`** is Archive Utility's flow, shared by the app and `unwrap expand`: detect, open, stage beside
+  the archive with its quarantine (none for `.xip`), extract, publish unwrapped (`NAME 2` when taken), and on failure
+  or cancellation discard. Existing items: `.replace` when expanding, `.fail` by default for `extract -d`.
+- **tar and cpio live in NativeAEA's streaming layer** (its `ChunkSource`, walkers, and `ArchiveSink`), not a
+  `NativeTar` package: planning, pieces, hard links, extended attributes, the deferred pass, and progress come as
+  they are, where a new package would need those public or copied.
+- **Cancellation returns at once; removal is in the background.** Measured before the design (M1 Max, 2026-11-27:
+  `RESULTS.md`): every format stopped within 100 ms, and removing the staged tree was the whole delay (5–7 s for
+  Xcode). So `Destination.discard()` renames the tree aside and removes it on a background queue; staging names carry
+  the Mac, process ID, and start time, and `sweepAbandoned(in:)` removes what a dead process left. The CLIs wait for
+  removals before exiting (a second Ctrl-C skips the wait): gigabytes left behind outweigh the wait.
+
+## 2. The shared extractor shape
+
+Every format's extractor has one shape, so the layer above has no special cases (decided 2026-12-10 after an
+adversarial review; AGENTS.md's "Extractors share one shape" and "Shared primitives" are the rule's short form).
+
+| Piece | Where | Replaced |
+|---|---|---|
+| `AsyncSegmentBufferPool` (chunk buffers handed between decoders and writers) | BytesAsync | NativeRar's and Native7z's identical chunk pools |
+| `forEachClaimed` (workers claiming items) | BytesAsync | RAR's, 7z's, and Zip's claim loops |
+| `withBackgroundWork` (planning beside decoders, with a stop) | BytesAsync | per-format task-group code |
+| `AsyncOrderedByteBudget`, `AsyncByteBudget` (decoder memory) | BytesAsync | `DecoderBudget` (its two modes made two types) |
+| `WriterLocal<Value: ~Copyable>` (per-writer state, a slot per writer index) | Disk | per-writer kits |
+| `Extraction.run(…mappingDisk:)`, `EntryError.flattened(_:)`, `ExpectedWork` (the driver's tail) | Disk | each driver's own tail |
+| `MappedFile.ReadAhead` (its rule a `package` step tested alone) | Disk | — (adopted only where it wins cold) |
+| `Timestamp(windowsFileTime:)` | Disk | RAR's and 7z's conversions (Zip's differ) |
+| `rethrowing(as:)`, `RawSpan.utf8ValidPrefixByteCount`, `.leb128(truncatingOverflow:)`, `[UInt8].append(_:as:)` | Bytes | per-format error mapping, UTF-8 scans, RAR's `FieldReader`, test builders' byte pushing |
+| `.diskLifetimes` | Disk's `DiskTesting` product | six copies in the formats' tests |
+
+Decisions that aren't visible in the names:
+
+- **`forEachClaimed` keeps claiming after cancellation**: each later stream or folder then fails its table, which is
+  what wakes writers waiting in uncancellable waits. Its `body` is `@concurrent`; the single-worker path installs the
+  cancel handler too; items are claimed in the order given (Zip's single worker keeps archive order; RAR and 7z sort
+  largest first themselves).
+- **Pools and budgets**: a `reserve`/`acquire` with a ticket below the next one is a precondition failure (it would
+  hang forever); waits can't be cancelled (`close()` wakes them); every early return passes its ticket. 7z budgets per
+  segment, and writer-decoded folders (PPMd's full model) take budget too. RAR's probe reports the maximum of the
+  workers' budget and the writers' windows.
+- **Options embed `disk: ExtractionSettings`** rather than copying its fields; format-specific options sit beside it.
+  Each driver sets `fileSystemWidth = min(disk.fileSystemWidth, writers)`: Disk doesn't clamp. Zip's
+  `stopOnFirstError` stays `false` by default (nunzip relies on it) and Zip clamps writers to its file count.
+- **Same answers**: verification throws `.cancelled` in every format when cancelled before every item was checked
+  (Zip only when entries went unchecked); owner names are raw bytes capped at 255, as unrar caps them.
+- **`LEB128.truncatingOverflow`** matches unrar's `GetV` (the 10th byte's high bits dropped); a 10th byte announcing an
+  11th still throws, where unrar returns 0.
+- **Dropped**: a generic `ChunkTable<Failure>`; `Timestamp?(unixSeconds:nanoseconds:)`; variable-length tag/length
+  records in `forEachRecord` (an option to stop quietly at an incomplete record instead, for Zip); a `Planner` overload
+  of `rethrowing(as:)`; an MSB-first `BitWriter` (`BytesWriter` already does it); `@BitFields`; modes through Disk's
+  `.umask` for 7z and Zip (kept for RAR).
+
+## 3. Inspection: `unwrap`'s command line
+
+**Subcommands for what to do**: `expand` (the default, so `unwrap X.zip` works as Finder-style use expects),
+`extract -d DIR`, `list [-l] [-j]`, `cat`, `test`, `info [-j]`, `decrypt [-o FILE] [-r RANGE]`. Each subcommand takes
+only its options. Every option has a long name; shorts only for common ones, one meaning everywhere (`-d` directory,
+`-o` output file, `-v`, `-q`, `-l` long, `-r` range, `-a` all, `-j` JSON). Secret material from a file ends in `-file`
+(`-` for standard input); a boolean on by default has a `--no-` form; concurrency is counted by `--decoders`,
+`--writers`, `--file-system-width`, `--pass-width` in a tuning section. Output: results on stdout, notes and errors on
+stderr, exit 0, 1, 64, or 130. Writes go through `write(2)`, looping on short writes and `EINTR`; `EPIPE` (`| head`)
+cancels the work and exits quietly.
+
+The renames from the flat command: modes became subcommands; `--range-offset`/`--range-size` became `-r START:LENGTH`
+(`START:`, `:LENGTH`, K/M/G suffixes); `--overwrite` became `--existing fail|replace|skip`; `--recipient-priv`,
+`--sign-pub`, `--fcs-key`, `--fetch-key` became `--recipient-key-file`, `--signer-key-file`, `--wkms-key-file`,
+`--fetch-wkms-key`; `--untrusted-chain` became `--no-trust-evaluation`; `--decode-threads`/`--writer-threads`/`--input`
+became `--decoders`/`--writers`/`--read-mode`; `extract` exposes `--keep-going`, `--duplicates`, `--owners`,
+`--special-bits`, `--archive-utility`.
+
+**Selectors after `--`** (git's convention): every subcommand takes `ARCHIVE… [-- SELECTOR…]`. argument-parser 1.8.2
+parses `@Argument(parsing: .postTerminator)` after another positional array in release builds, but a debug-only
+validator (`PositionalArgumentsValidator`) traps on that shape, so `unwrap` splits at `--` itself
+(`CommandLineSplit.swift`), following argument-parser's own rules exactly, each a case in a table-driven test:
+
+1. Only `argv[1...]`; no split when `argv[1]` is `---completion`.
+2. The terminator is the first argument that is exactly `--` (`--opt=--`, `-p--`, `---` aren't).
+3. Everything after it is selectors, later `--`s included.
+4. The part before goes to `parseAsRoot`; an option left without its value fails with "Missing value", as natively.
+5. Subcommands without selectors (`expand`, `info`, `decrypt`) take them as more archives, as `.remaining` would.
+6. No `.unconditional`, `.remaining`, `.upToNextOption`, `.captureForPassthrough`, or `.allUnrecognized` parsing
+   anywhere in the tree: the only places the native parse and the split would disagree.
+
+The tail reaches the command through a `@TaskLocal` bound around the parse (validation runs inside it; no
+process-wide state, so tests parse in parallel). The split costs about 140 instructions against argument-parser's
+1.1 M a parse. Help can't show selectors (each subcommand's usage and discussion describe them), and completions don't
+offer them until the native declaration can be used.
+
+**The default subcommand's trap**: an option before the subcommand's name sends everything to `expand`
+(`unwrap -v list X.aea` would expand `list`), so a first archive named like a subcommand, given before `--` without an
+explicit `expand`, is refused with both hints, whether or not the file exists.
+
+## 4. Reading contents
+
+The public contents API (`Contents.swift`) every adapter implements, for `cat`, `list`, `test`, and the app:
+
+- **`Archive.catalog(options:)`** gives an `ArchiveCatalog`: the archive's entries as they are (none made up or
+  merged), so `index` is archive order and final once recorded; struct of arrays, tagged with the archive's identity
+  (a read given another archive's catalog, or an index past it, throws). A derived tree with synthesized folders is
+  `ArchiveTree`, separate.
+- **`Archive.read(_:options:into:)`** into a `ContentSink` (`~Copyable`, synchronous `begin`/`piece`/`end`, each
+  returning Bytes' `ContentFlow`: `.continue`, `.skipEntry`, `.stop`). Nothing throws through the sink: a
+  `throws(E)` requirement isn't devirtualized, and a stop isn't an error. `ContentFlow` is in Bytes so every format
+  package's per-entry loop acts on the same enum. `read` returns a `ContentReadResult` (unmatched selectors, whether
+  it stopped early, the catalog it made). `contents(of:range:limit:)` covers previews without a sink.
+- **The app's pattern**: a value sink in a local variable read from a `@MainActor` model, published after the read
+  returns (a main-actor object can't be the sink: its conformance can't cross into the `@concurrent` read).
+- **`ArchivePath`**: names normalized when stored (no leading `./` or `/`, no trailing `/`), bytes in a `NameArena` of
+  chunks that never move, so a name handed out mid-walk stays valid and nothing is copied (a shared `[UInt8]` arena
+  was copied on every append while a sink kept names: quadratic, ~85 s for Xcode's 170 K entries).
+- **`ContentRequest`**: `.selection(EntrySelection)` or `.items([Int], of: ArchiveCatalog)`; a range within each
+  entry; `.first` or `.all` occurrences; following links or not. Progress is Disk's `ExtractionProgress`.
+- **`Verification`** per entry: `.checked` (every byte given was verified: per segment for `.aea`, per block for
+  `pbz`/pbzx, the whole entry for CRCs), `.unchecked(.noChecksum | .partialRange | .disabled | .noContents |
+  .skipped)`, `.failed(ArchiveError)` for the entry's own check. Damage to the container (a segment's MAC, a broken
+  header) is thrown. `.credential` is thrown only before anything of that entry was given.
+- **One pass per folder or stream**: a format's primitive gets the selected entries sorted by location and decodes
+  each 7z folder, solid RAR stream, and StuffIt X stream once, discarding what isn't selected (entry by entry would
+  re-decode a solid prefix per entry). Pieces are at least 64 KiB where the data allows (tar's 512-byte records are
+  gathered first), so the witness call per piece is negligible.
+- **Per format**: ZIP, 7z, RAR, StuffIt, XAR, and the Mac encodings read from their directory or header (a range is
+  a slice of a stored entry's mapping, else decode, discard to the start, stop after); the Apple formats and
+  tar/cpio walk, recording each entry's location, and stop early once every exact selector matched.
+- **No skipping walker.** Skipping segments under large files would save at most 21% of a walk of Xcode's `.aea`, less
+  in practice (the decoders have claimed a read-ahead window, 128 segments on 32 cores, before the walker sees a
+  header), and would change `ParallelBlockDecoder`'s ordered claims, `ParallelStreamSource`'s gapless filling, and
+  the walkers extraction shares. Instead: stop early, and **go back by location** for a link resolved late or a hard
+  link's target (an `.aea`'s overlapping segments, a pbz/pbzx stream's blocks, `pread` for plain streams, a second walk
+  stopped at the entry for the rest).
+- **Hard links have contents**: a tar hard link reads its target; newc cpio and AAR clusters carry data under their
+  last name; RAR file copies resolve as unrar does.
+- **Names resolve as `expand` would write them**: the first occurrence of a path wins (Archive Utility's rule); an
+  entry beneath a path an earlier file or link claims is shadowed, and the path resolves through the link; a path's
+  NFC and NFD forms are one claim (as on every Mac volume), case isn't folded (`cat` has no volume). Links resolve
+  inside the archive only (no absolute targets, no `..` past the root), at most 40 hops, a loop an error. `extract --
+  NAME` matches stored names and never follows a link (as `tar -x NAME`); `cat` and `test` follow them. Claims use a
+  keyed table after 128-slot runs, so forged colliding names can't make them quadratic.
+
+### Selection (`EntrySelection`, public)
+
+- An exact `PATH` (a leading `./` or `/` ignored) is compiled in its NFC and NFD forms into one byte arena with an
+  open-addressing table built once: a name costs one hash and a few compares however many selectors (`--paths-from`
+  of 150 K paths against 170 K names). A name mixing the two forms in one path matches neither form of a selector;
+  a glob's wildcard steps over the mixed part.
+- A selector with an unescaped `*`, `?`, or `[` is a glob **and** its literal path (a union decided before any walk,
+  so nothing printed is taken back); `\` escapes, and the library's `literal:` makes every selector literal.
+  `--paths-from` paths are literal. Glob semantics (`Glob.swift`'s header has the details): `*` and `?` within a
+  component, `**` across, classes; Darwin's `fnmatch(3)` with `FNM_PATHNAME` on ASCII, wildcards counting scalars.
+  Globs run cheapest test first: literal prefix and suffix in place, minimum length, then components. No allocation and
+  no call per byte.
+- `-i/--ignore-case`: Unicode full case folding for matching only; claims and link resolution stay case-exact.
+- `scope`: `.entries` (`cat`: a directory is an error) or `.subtrees` (`extract`, `list`, `test`).
+- `--paths-from FILE|-` (one a line, `-0` NUL-separated, `base64:` lines for names that aren't UTF-8) takes back what
+  `list -j` gives (`path`, plus `pathBase64` for a name that isn't UTF-8): jq chooses, unwrap reads. With `-` it
+  can't share standard input with `--password-file -`; prompts read `/dev/tty`.
+- No regex, filters, or embedded query language: no pure-Swift jq exists, JMESPath lacks recursive descent and regex,
+  either would duplicate jq on `list -j`, and only exact paths let a stream walk stop early.
+
+### `cat`'s output and integrity
+
+- Each selected entry's bytes, raw, nothing between them, in archive order; each name's first occurrence, `-a` every
+  one. With exact paths only, the walk stops once each has matched. A selector matching nothing is an error (exit 1)
+  after the rest print. No selectors: an archive of one entry prints it.
+- **Bytes go out only once checked, up to `--hold`** (64 MiB by default): such an entry is decoded, checked, then
+  written, and a failed check writes nothing and exits 1 (in `unwrap cat … | jq` the pipeline's status is jq's, so a
+  corrupt entry would otherwise give a plausible wrong answer). Larger entries stream, a failure reported after them.
+  Entries checked before the walker sees them (`.aea` segments, pbzx blocks' xz checks) stream at once. One hold buffer
+  is reused across entries. A wrong password found only at an entry's end is asked for again only if nothing of the
+  entry was written.
+- `--exec CMD`: `/bin/sh -c CMD` per entry, its bytes on standard input (checked first, as above), `UNWRAP_ARCHIVE`,
+  `UNWRAP_PATH`, `UNWRAP_SIZE`, `UNWRAP_KIND` in its environment; started with `posix_spawn` restoring SIGPIPE's
+  default (an ignored signal is inherited across `execve`); a failing command stops the rest unless `--keep-going`;
+  `EPIPE` on a child's pipe ends that entry only. A child that never reads and never exits hangs the run (the help
+  says so).
+- A `.xip`'s whole-content SHA-1 is checked only with `--authenticate` when selecting (each pbzx block's xz check
+  catches corruption by default).
+
+### `extract` with selectors
+
+Decided on the catalog, each format given a subset (a filter in Disk's `Planner` was unsound: drops came after
+folders were made, formats threw for unselected entries before planning, links lost unselected targets, solid streams
+decoded everything):
+
+- **NativeArchives decides** (`ExtractionSelection.swift`): the selection is matched against the catalog with subtree
+  scope, then closed over what selected entries need (a hard link's or file copy's data entry, a cluster's carrier, a
+  `._NAME` attachment): `selected` entries are planned as usual, `sources` are planned hidden with their links made by
+  token.
+- **Each format honours it at planning**, never in the per-byte loops; no selection takes today's path, and each
+  format's extraction benchmarks gate it. Unselected entries aren't checked, planned, or announced; 7z folders and RAR
+  streams with nothing needed are skipped, and a solid stream is decoded up to its last needed entry.
+- Folders above a selected entry are made with default metadata, as `tar -x NAME` does. `ArchiveExpansion` is
+  unchanged.
+- **Stream formats** (`.aar`, `.aea`, `.xip`, tar, cpio) have no catalog without a walk, so their walk asks a Disk
+  `EntryFilter` per entry (NativeArchives' conformance applies the selection and the first-claim rule over the same
+  `PathClaims` the catalog uses). The filter's `isComplete` says when nothing later can be selected, so the walk may
+  stop. A file only a selected hard link needs is written by a second walk (streamed, never held: a 1 GiB file's peak
+  went from 1,083 to 58 MiB).
+
+## 5. Open items
+
+- **`DiskComposedError`** (a Disk protocol the formats' errors conform to, so `ArchiveError` derives `isCancellation`,
+  `diskError`, and `description` from one switch instead of three): not built; worth it only if its value grows. An
+  `init(DiskError)` extension must not be added (it would shadow AEAError's internal mapping); `diskError` would be a
+  requirement. Not performance-related.
+- **Zip (`.z01` … `.zip`) and 7z (`.001` …) volume sets**: only RAR's naming exists (`RarArchive.volumeSet(ofFileNamed:)`,
+  `ArchiveExpansion.volumeSet(of:)`). The plug-in points: a per-format name rule; detection (`.z01` starts with
+  `PK\x07\x08`; a 7z's later pieces have no signature, so by extension and only when `.001` exists); 7z needs a
+  concatenated view over `MappedFile`s (a header can span pieces; today `multiVolumeUnsupported`), Zip disk-numbered
+  offsets; `RarVolumeSetName` moves to a shared `ArchiveVolumeSet` once a second format has one.
+- **The argument-parser fix** (skip `.postTerminator` arrays in the validator's two lookups, refuse two of them; about
+  20 lines with tests, passing the fork's 269 tests in a copy in `~/Scratch/sap-terminator.noindex`): opening the
+  upstream PR is the user's call; once it ships, `unwrap` moves to the native declaration (help, usage, completions).
+- **A cached catalog** (not built): a walk's catalog saved under the user's cache directory, keyed by device, inode,
+  size, mtime and the archive's own identity, each location re-checked against the entry's header before use; a
+  second `cat` on Xcode's `.aea` would decode one segment (~0.1 s) instead of walking. Off unless chosen (it writes
+  entry names to disk). Performance-related.
+- **Later, if wanted**: `--regex`, find-like filters (`--type`, `--size`, `--newer`), nested archives
+  (`outer.zip//inner.tar.gz//file`), a CLI `--literal` flag.
+- **Revisit a skipping walker** only if a probe that models the read-ahead window shows a gain on real archives.

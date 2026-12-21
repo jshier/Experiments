@@ -1,6 +1,7 @@
 import ArchiveCommandLine
 import ArgumentParser
 import Bytes
+import BytesAsync
 import Disk
 import Foundation
 import NativeAEA
@@ -35,13 +36,24 @@ struct ArchiveRun: Sendable {
         self.outputIsProduct = outputIsProduct
     }
 
-    /// Runs `body` with each archive in turn; throws the exit status when any failed.
+    /// Runs `body` with each archive, in turn or, `together`, all at once (each finishing as it does; `body` then decides
+    /// how many run, as `expand` does through ``ExpansionAdmission``); throws the exit status when any failed.
     ///
     /// The work runs in a task of its own at `.userInitiated` (`Interrupts.run`: its child tasks, decoders and writers,
     /// inherit it). Ctrl-C cancels it (a second exits at once). Where standard output is the product, so does its
     /// reader going away, after which the tool ends quietly with the status of the archives before (0 when they all
     /// succeeded). Secrets are read once, before the first archive (standard input can be read only once).
-    func run(_ archives: [String], _ body: @escaping @Sendable (Archive) async throws(ArchiveError) -> Bool) async throws {
+    func run(_ archives: [String], together: Bool = false, _ body: @escaping @Sendable (Archive) async throws(ArchiveError) -> Bool) async throws {
+        try await run(archives, together: together, inTurnsWhereTheyMeet: false) { archive, _ async throws(ArchiveError) in try await body(archive) }
+    }
+
+    /// ``run(_:together:_:)`` for archives extracted together into one directory: `body` gets each archive's turn
+    /// (``ExtractionTurns``; `nil` for one archive), which it waits for before writing, so archives that may make one
+    /// path run in the command line's order.
+    func run(
+        _ archives: [String], together: Bool, inTurnsWhereTheyMeet: Bool,
+        _ body: @escaping @Sendable (Archive, ExtractionTurns.Turn?) async throws(ArchiveError) -> Bool
+    ) async throws {
         let secrets: Secrets
         do throws(ArchiveError) {
             secrets = try Secrets(credentials)
@@ -56,10 +68,28 @@ struct ArchiveRun: Sendable {
         }
         let run = self
         let status = await Interrupts.run { @concurrent () async -> Int32 in
+            if together, archives.count > 1 {
+                let turns = inTurnsWhereTheyMeet ? ExtractionTurns(count: archives.count) : nil
+                return await withTaskGroup(of: Bool.self) { group in
+                    for (index, path) in archives.enumerated() {
+                        let turn = turns.map { ExtractionTurns.Turn(index: index, turns: $0) }
+                        group.addTask {
+                            // However it ends (it never opened, too): those after it that wait on it go on.
+                            defer { turns?.end(index) }
+                            return await run.process(FilePath(path), secrets: secrets) { archive async throws(ArchiveError) in try await body(archive, turn) }
+                        }
+                    }
+                    var status: Int32 = 0
+                    for await succeeded in group where !succeeded {
+                        status = 1
+                    }
+                    return status
+                }
+            }
             var status: Int32 = 0
             for path in archives {
                 if Task.isCancelled { break }
-                if await !run.process(FilePath(path), secrets: secrets, body) { status = 1 }
+                if await !run.process(FilePath(path), secrets: secrets, { archive async throws(ArchiveError) in try await body(archive, nil) }) { status = 1 }
             }
             return status
         } then: {
@@ -86,8 +116,10 @@ struct ArchiveRun: Sendable {
         do throws(ArchiveError) {
             return try await withArchive(path, secrets: secrets, body)
         } catch {
+            // Stopped by Ctrl-C, whatever it failed with (a prompt Ctrl-C ended reads as a missing password): the run says
+            // so with its status.
+            if Interrupts.wasInterrupted { return false }
             if error.isCancellation {
-                if Interrupts.wasInterrupted { return false }
                 // Standard output, the product, lost its reader: not a failure of this archive's (only then is a
                 // cancellation not an interrupt's).
                 if outputIsProduct, Console.outputClosedByReader { return true }
@@ -97,6 +129,7 @@ struct ArchiveRun: Sendable {
             case .credential(CredentialRequest(kind: .password, isRetry: false)): " Give it with --password or --password-file."
             case .credential(CredentialRequest(kind: .key, isRetry: false)): " Give it with --key or --key-file."
             case .credential(CredentialRequest(kind: .signingPublicKey, isRetry: false)): " Give it with --signer-key-file."
+            case .credential(CredentialRequest(kind: .recipientPrivateKey, isRetry: false)): " Give it with --recipient-key-file."
             case .notWritable: " Use `unwrap extract -d DIR` to extract it elsewhere."
             default: ""
             }
@@ -122,7 +155,10 @@ struct ArchiveRun: Sendable {
                 defer { archive.close() }
                 return try await body(archive)
             } catch {
-                guard case let .credential(request) = error, asked < 3, let answer = prompt(for: request, archive: path) else { throw error }
+                // Not once the work is cancelled (an archive opened together with others, after Ctrl-C).
+                guard case let .credential(request) = error, asked < 3, !Task.isCancelled, let answer = await promptInTurn(for: request, archive: path) else {
+                    throw error
+                }
                 asked += 1
                 credentials[request.kind] = answer
             }
@@ -136,8 +172,8 @@ struct ArchiveRun: Sendable {
 
     // MARK: Opening
 
-    /// Opens `path`: through `Archive.open` with `credentials`, or, for what it doesn't take (a recipient's key, WKMS,
-    /// a signer's key from a file, an unevaluated chain, a `.xip` without its signature checked), with the format's
+    /// Opens `path`: through `Archive.open` with `credentials`, or, for what it doesn't take (WKMS, a signer's key
+    /// from a file, an unevaluated chain, a `.xip` without its signature checked), with the format's
     /// reader directly.
     private func open(_ path: FilePath, credentials: ArchiveCredentials, secrets: Secrets) async throws(ArchiveError) -> Archive {
         let format = try ArchiveFormat(detecting: path)
@@ -174,13 +210,11 @@ struct ArchiveRun: Sendable {
     /// The secrets the options name, read once a run, before the first archive: standard input (`-`) can be read only
     /// once, and a file read again per archive could change between them.
     struct Secrets: Sendable {
-        /// The password and symmetric key, from the options or their files (so every subcommand, and every format,
-        /// takes them).
+        /// The password, symmetric key, and recipient's private key, from the options or their files (so every
+        /// subcommand, and every format, takes them).
         var credentials = ArchiveCredentials()
         /// `--signer-key-file`'s bytes, PEM or X9.63.
         var signerKey: [UInt8]?
-        /// `--recipient-key-file -`'s bytes (a named file is left to NativeAEA's own reader, which clears them).
-        var recipientKey: [UInt8]?
         /// `--wkms-key-file`'s PEM.
         var wkmsKey: String?
 
@@ -201,7 +235,17 @@ struct ArchiveRun: Sendable {
                 credentials[.key] = String(hexadecimal: bytes.span.bytes)
             }
             if let file = options.signerKeyFile { signerKey = try Self.contents(of: file) }
-            if options.recipientKeyFile == "-" { recipientKey = try Self.contents(of: "-") }
+            if let file = options.recipientKeyFile {
+                // A PEM as its text; a raw 32-byte scalar as the hex `Archive.open` reads. (Kept as text, like a
+                // password: `ArchiveCredentials` holds strings, which can't be cleared.)
+                let bytes = try Self.contents(of: file)
+                if bytes.count == 32 {
+                    credentials[.recipientPrivateKey] = String(hexadecimal: bytes.span.bytes)
+                } else {
+                    guard let text = String(validating: bytes, as: UTF8.self) else { throw .option("\(file) isn’t a PEM or a 32-byte key") }
+                    credentials[.recipientPrivateKey] = text
+                }
+            }
             if let file = options.wkmsKeyFile { wkmsKey = try Self.text(of: file) }
         }
 
@@ -224,6 +268,18 @@ struct ArchiveRun: Sendable {
         }
     }
 
+    /// Prompts one at a time: archives opened together may each need a password.
+    private static let prompts = AsyncLimiter(1)
+
+    /// ``prompt(for:archive:)`` once no other archive's prompt is under way.
+    private func promptInTurn(for request: CredentialRequest, archive: FilePath) async -> String? {
+        await Self.prompts.acquire()
+        defer { Self.prompts.release() }
+        // Cancelled while another archive's prompt was up.
+        if Task.isCancelled { return nil }
+        return prompt(for: request, archive: archive)
+    }
+
     /// Asks for a password on the terminal (only a password: keys come from options), or `nil` (no terminal, or
     /// nothing entered).
     private func prompt(for request: CredentialRequest, archive: FilePath) -> String? {
@@ -237,13 +293,7 @@ struct ArchiveRun: Sendable {
     /// options only this path takes.
     private func decryptionKey(for path: FilePath, credentials: ArchiveCredentials, secrets: Secrets) async throws -> AEADecryptionKey? {
         if let key = credentials[.key] { return try AEADecryptionKey.symmetric(text: key) }
-        if let file = self.credentials.recipientKeyFile {
-            if let bytes = secrets.recipientKey {
-                // Standard input's key, read once a run, through a pipe NativeAEA reads (its reader takes a path).
-                return try Self.withPipedBytes(bytes) { path throws in try AEADecryptionKey.recipientPrivateKey(contentsOf: path) }
-            }
-            return try AEADecryptionKey.recipientPrivateKey(contentsOf: FilePath(file))
-        }
+        if let key = credentials[.recipientPrivateKey] { return try AEADecryptionKey.recipientPrivateKey(text: key) }
         if let password = credentials[.password] { return .password(Array(password.utf8)) }
         if self.credentials.wkmsKeyFile != nil || self.credentials.fetchWkmsKey {
             guard let request = try WKMS.request(in: AEAArchive.prologue(at: path)) else {

@@ -1289,7 +1289,7 @@ public final class Destination: Sendable {
     /// where the volume compresses), then the options' quarantine, the target's ACL, and its mode, times, owner (as
     /// root), and flags in one `fsetattrlist`, last, so a locked target's copy is locked only when everything is set.
     /// Not `COPYFILE_STAT` or `COPYFILE_SECURITY`: they rewrite the quarantine and lock the copy before it's set
-    /// (probed, Writeups/Extraction-Volumes-Plan-2026-11-27.md). A copy that fails is removed.
+    /// (probed, Disk/RESULTS.md, 2026-11-27). A copy that fails is removed.
     ///
     /// - Returns: ``ItemOutcome/made`` (counted in ``VolumeShortfalls/copiedHardLinks``), or ``ItemOutcome/skipped``
     ///   if something was there and the policy is ``ExistingItemPolicy/skip``.

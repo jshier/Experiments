@@ -15,7 +15,7 @@ let testSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
 ]
 
-// 7z archives (Writeups/Archives-Plan-2026-11-27.md, step 6): the container, every coder 7-Zip writes but the
+// 7z archives (NativeArchives/RESULTS.md, step 6): the container, every coder 7-Zip writes but the
 // experimental ones, and extraction through Disk. All Swift on Bytes' tools (7zAES's AES-256-CBC is BytesCrypto's).
 let package = Package(
     name: "Native7z",

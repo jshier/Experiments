@@ -1,0 +1,1988 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "alertExpandedWithWarning" : {
+      "comment" : "Title of the alert for an archive expanded onto a volume that couldn't hold all of it (a USB drive, a network volume). The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%(archive)@” was expanded with a warning."
+          }
+        }
+      }
+    },
+    "alertUnableToExpand" : {
+      "comment" : "Title of the alert for an archive that couldn't be expanded. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to expand “%(archive)@”."
+          }
+        }
+      }
+    },
+    "commandLineCancelled" : {
+      "comment" : "Settings, Command Line: the administrator prompt was dismissed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancelled."
+          }
+        }
+      }
+    },
+    "commandLineExampleExpand" : {
+      "comment" : "Settings, Command Line: an example's description, beside the command “unwrap Archive.zip”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand beside the archive, as Unwrap does"
+          }
+        }
+      }
+    },
+    "commandLineExampleExtract" : {
+      "comment" : "Settings, Command Line: an example's description, beside the command “unwrap -d Folder Archive.7z”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract into a folder"
+          }
+        }
+      }
+    },
+    "commandLineExampleHelp" : {
+      "comment" : "Settings, Command Line: an example's description, beside the command “unwrap --help”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Every option"
+          }
+        }
+      }
+    },
+    "commandLineExampleList" : {
+      "comment" : "Settings, Command Line: an example's description, beside the command “unwrap -l Archive.rar”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "List the contents"
+          }
+        }
+      }
+    },
+    "commandLineExamples" : {
+      "comment" : "Settings, Command Line: heading of the example commands.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Examples"
+          }
+        }
+      }
+    },
+    "commandLineFailure" : {
+      "comment" : "Settings, Command Line: a failure the system described. The variable is its description, untranslated.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(message)@"
+          }
+        }
+      }
+    },
+    "commandLineFooter" : {
+      "comment" : "Settings, Command Line footer. The variable is a folder's path, such as /usr/local/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A link in %(folder)@ to the copy inside Unwrap, so it updates with the app. Installing may ask for an administrator's password."
+          }
+        }
+      }
+    },
+    "commandLineInstall" : {
+      "comment" : "Settings, Command Line: button that links the unwrap command into the command folder.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install"
+          }
+        }
+      }
+    },
+    "commandLineInstalled" : {
+      "comment" : "Settings, Command Line status. The variable is a folder, such as /usr/local/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed in %(folder)@."
+          }
+        }
+      }
+    },
+    "commandLineInstalledAlsoHomebrew" : {
+      "comment" : "Settings, Command Line status. The first variable is a folder, such as /usr/local/bin; the second Homebrew's, such as /opt/homebrew/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed in %1$(folder)@. Homebrew also links it in %2$(homebrew)@."
+          }
+        }
+      }
+    },
+    "commandLineInstalledByHomebrew" : {
+      "comment" : "Settings, Command Line status. The variable is Homebrew's folder, such as /opt/homebrew/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed by Homebrew in %(homebrew)@."
+          }
+        }
+      }
+    },
+    "commandLineLabel" : {
+      "comment" : "Settings, Command Line: row's label. “unwrap” is the command's name; don't translate it.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "unwrap command"
+          }
+        }
+      }
+    },
+    "commandLineNeedsAdministrator" : {
+      "comment" : "Settings, Command Line: why installing the unwrap command failed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing in this folder needs an administrator."
+          }
+        }
+      }
+    },
+    "commandLineNotIncluded" : {
+      "comment" : "Settings, Command Line status: this build of the app has no unwrap command.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not included in this build."
+          }
+        }
+      }
+    },
+    "commandLineNotInstalled" : {
+      "comment" : "Settings, Command Line status.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not installed."
+          }
+        }
+      }
+    },
+    "commandLineOccupied" : {
+      "comment" : "Settings, Command Line: why installing the unwrap command failed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Another program named “unwrap” is there. Unwrap leaves it alone."
+          }
+        }
+      }
+    },
+    "commandLineOtherCopy" : {
+      "comment" : "Settings, Command Line status. The variable is a folder, such as /usr/local/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed in %(folder)@, linked to another copy of Unwrap."
+          }
+        }
+      }
+    },
+    "commandLineOtherCopyAlsoHomebrew" : {
+      "comment" : "Settings, Command Line status. The first variable is a folder, such as /usr/local/bin; the second Homebrew's, such as /opt/homebrew/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed in %1$(folder)@, linked to another copy of Unwrap. Homebrew also links it in %2$(homebrew)@."
+          }
+        }
+      }
+    },
+    "commandLineOtherProgram" : {
+      "comment" : "Settings, Command Line status. The variable is a folder, such as /usr/local/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(folder)@/unwrap is another program."
+          }
+        }
+      }
+    },
+    "commandLineOtherProgramAlsoHomebrew" : {
+      "comment" : "Settings, Command Line status. The first variable is a folder, such as /usr/local/bin; the second Homebrew's, such as /opt/homebrew/bin.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$(folder)@/unwrap is another program. Homebrew also links it in %2$(homebrew)@."
+          }
+        }
+      }
+    },
+    "commandLineTranslocated" : {
+      "comment" : "Settings, Command Line: why installing the unwrap command failed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move Unwrap to the Applications folder and open it again first."
+          }
+        }
+      }
+    },
+    "commandLineUninstall" : {
+      "comment" : "Settings, Command Line: button that removes the unwrap command's link.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uninstall"
+          }
+        }
+      }
+    },
+    "commandLineUpdate" : {
+      "comment" : "Settings, Command Line: button that links the command to this copy of the app.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update"
+          }
+        }
+      }
+    },
+    "commandLineUpdateHelp" : {
+      "comment" : "Help tag of the Update button in Settings, Command Line.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Link to this copy of Unwrap instead."
+          }
+        }
+      }
+    },
+    "compressionAsArchived" : {
+      "comment" : "Settings, Compression: compress expanded files as the archive's own records say.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "As the archive asks"
+          }
+        }
+      }
+    },
+    "compressionLzbitmap" : {
+      "comment" : "Settings, Compression: a compression method's name (not translated) and its trait.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LZBITMAP (fast)"
+          }
+        }
+      }
+    },
+    "compressionLzfse" : {
+      "comment" : "Settings, Compression: a compression method's name (not translated) and its trait.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LZFSE (smaller)"
+          }
+        }
+      }
+    },
+    "compressionLzvn" : {
+      "comment" : "Settings, Compression: a compression method's name (not translated).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LZVN"
+          }
+        }
+      }
+    },
+    "compressionNone" : {
+      "comment" : "Settings, Compression: write expanded files uncompressed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Don't compress (fastest)"
+          }
+        }
+      }
+    },
+    "compressionZlibLevel" : {
+      "comment" : "Settings, Compression: a compression method's name (not translated) and its level, a number.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zlib %(level)lld"
+          }
+        }
+      }
+    },
+    "compressionZlibSmallest" : {
+      "comment" : "Settings, Compression: a compression method's name (not translated) and its trait.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zlib (smallest)"
+          }
+        }
+      }
+    },
+    "credentialCancel" : {
+      "comment" : "Credential prompt's button: stops expanding or inspecting the archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel"
+          }
+        }
+      }
+    },
+    "credentialExpandButton" : {
+      "comment" : "Credential prompt's default button: tries the entered password or key and expands the archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand"
+          }
+        }
+      }
+    },
+    "credentialKeyPlaceholder" : {
+      "comment" : "Placeholder of the credential prompt's key field. “hex” and “base64:” name encodings; keep “base64:” as written.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Key (hex or base64:…)"
+          }
+        }
+      }
+    },
+    "credentialKeyTitle" : {
+      "comment" : "Credential prompt's title for an archive encrypted with a symmetric key. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%(archive)@” needs its encryption key."
+          }
+        }
+      }
+    },
+    "credentialPasswordPlaceholder" : {
+      "comment" : "Placeholder of the credential prompt's password field.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password"
+          }
+        }
+      }
+    },
+    "credentialPasswordTitle" : {
+      "comment" : "Credential prompt's title. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%(archive)@” needs a password."
+          }
+        }
+      }
+    },
+    "credentialPrivateKeyPlaceholder" : {
+      "comment" : "Placeholder of the credential prompt's private-key field. “PEM”, “hex” and “base64:” name encodings; keep “base64:” as written.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Private key (PEM, hex, or base64:…)"
+          }
+        }
+      }
+    },
+    "credentialPrivateKeyTitle" : {
+      "comment" : "Credential prompt's title for an archive encrypted for a recipient's private key. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%(archive)@” is encrypted for a private key."
+          }
+        }
+      }
+    },
+    "credentialSignerUnknownNote" : {
+      "comment" : "Credential prompt's note: the archive carries a signature but not the signer's public key.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The archive is signed but doesn’t say by whom."
+          }
+        }
+      }
+    },
+    "credentialSigningKeyPlaceholder" : {
+      "comment" : "Placeholder of the credential prompt's public-key field. “PEM”, “hex” and “base64:” name encodings; keep “base64:” as written.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Public key (PEM, hex, or base64:…)"
+          }
+        }
+      }
+    },
+    "credentialSigningKeyTitle" : {
+      "comment" : "Credential prompt's title for a signed archive that needs the signer's public key to verify. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%(archive)@” needs its signer’s public key."
+          }
+        }
+      }
+    },
+    "credentialWrongKey" : {
+      "comment" : "Credential prompt's note after a wrong encryption key.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "That key didn’t open the archive. Try again."
+          }
+        }
+      }
+    },
+    "credentialWrongPassword" : {
+      "comment" : "Credential prompt's note after a wrong password.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "That password didn’t open the archive. Try again."
+          }
+        }
+      }
+    },
+    "credentialWrongSigningKey" : {
+      "comment" : "Credential prompt's note after a public key that doesn't match the archive's signature.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "That key didn’t sign the archive. Try again."
+          }
+        }
+      }
+    },
+    "expandPanelButton" : {
+      "comment" : "Default button of the panel for choosing archives to expand.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand"
+          }
+        }
+      }
+    },
+    "expandPanelTitle" : {
+      "comment" : "Title of the panel for choosing archives to expand.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand Archive"
+          }
+        }
+      }
+    },
+    "extract" : {
+      "comment" : "Inspector context menu: expands the chosen items beside the archive.\nVoiceOver action on a file in the map: expands it beside the archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract"
+          }
+        }
+      }
+    },
+    "failureAlertOK" : {
+      "comment" : "Button that dismisses a failure alert.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        }
+      }
+    },
+    "inspectPanelButton" : {
+      "comment" : "Default button of the panel for choosing archives to open in the inspector.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inspect"
+          }
+        }
+      }
+    },
+    "inspectPanelTitle" : {
+      "comment" : "Title of the panel for choosing archives to open in the inspector.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inspect Archive"
+          }
+        }
+      }
+    },
+    "inspectorColorBy" : {
+      "comment" : "Inspector toolbar: label of the picker choosing what the map's colors show.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Color by"
+          }
+        }
+      }
+    },
+    "inspectorColorByCompression" : {
+      "comment" : "Inspector toolbar: color the map by how well each file compressed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compression"
+          }
+        }
+      }
+    },
+    "inspectorColorByHelp" : {
+      "comment" : "Help tag of the inspector's color picker.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "What the map’s colors show"
+          }
+        }
+      }
+    },
+    "inspectorColorByKind" : {
+      "comment" : "Inspector toolbar: color the map by file kind.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kind"
+          }
+        }
+      }
+    },
+    "inspectorCredentialButton" : {
+      "comment" : "Credential prompt's default button in the inspector: tries the entered password or key and reads the archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inspect"
+          }
+        }
+      }
+    },
+    "inspectorEnclosingFolder" : {
+      "comment" : "Inspector toolbar button: shows the folder the map opened at.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enclosing Folder"
+          }
+        }
+      }
+    },
+    "inspectorEnclosingFolderHelp" : {
+      "comment" : "Help tag of the inspector's button that zooms back out.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Back to where the map opened"
+          }
+        }
+      }
+    },
+    "inspectorExtractAll" : {
+      "comment" : "Inspector toolbar button with nothing selected: expands the whole archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract All"
+          }
+        }
+      }
+    },
+    "inspectorExtractHelp" : {
+      "comment" : "Help tag of the inspector's Extract button.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand beside the archive"
+          }
+        }
+      }
+    },
+    "inspectorExtractItem" : {
+      "comment" : "Inspector toolbar button with one item selected: expands it beside the archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract Item"
+          }
+        }
+      }
+    },
+    "inspectorExtractItems" : {
+      "comment" : "Inspector toolbar button with several items selected. The variable is how many.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract %(count)lld Items"
+          }
+        }
+      }
+    },
+    "inspectorExtractUnavailableHelp" : {
+      "comment" : "Help tag of the inspector's Extract button while the archive is still being read.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Available once the whole archive has been read"
+          }
+        }
+      }
+    },
+    "inspectorFind" : {
+      "comment" : "Inspector command (⌘F): moves to the search field.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Find"
+          }
+        }
+      }
+    },
+    "inspectorGroupedItems" : {
+      "comment" : "Inspector status line: how many entries are drawn merged into “N smaller items” rectangles.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(count)lld smaller items grouped"
+          }
+        }
+      }
+    },
+    "inspectorItemsOfTotal" : {
+      "comment" : "Inspector status line while reading an archive whose total size is known: items so far, their size, then the whole archive's size.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%#@items@, %2$(size)@ of %3$(total)@"
+          },
+          "substitutions" : {
+            "items" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg item"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "inspectorItemsSize" : {
+      "comment" : "Inspector status line: how many items, and their total size.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%#@items@, %2$(size)@"
+          },
+          "substitutions" : {
+            "items" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg item"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "inspectorMatches" : {
+      "comment" : "Inspector status line while searching: how many items' names contain the search text.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%(count)lld match"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%(count)lld matches"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "inspectorOutline" : {
+      "comment" : "Inspector toolbar toggle: shows the archive's folders and files as an outline beside the map.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Outline"
+          }
+        }
+      }
+    },
+    "inspectorOutlineHelp" : {
+      "comment" : "Help tag of the inspector's outline toggle.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show the archive as an outline"
+          }
+        }
+      }
+    },
+    "inspectorPath" : {
+      "comment" : "VoiceOver label of the inspector's breadcrumb of folders.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Path"
+          }
+        }
+      }
+    },
+    "inspectorSearchPrompt" : {
+      "comment" : "Inspector search field's placeholder: it finds items whose names contain the text.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search names"
+          }
+        }
+      }
+    },
+    "launchChooseArchives" : {
+      "comment" : "Launch window: button that opens a panel for choosing archives to expand, or to inspect (several open as tabs of one window).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose Archives…"
+          }
+        }
+      }
+    },
+    "launchExpandExplanation" : {
+      "comment" : "Launch window: explanation under “Expand”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop archives here to expand them beside themselves."
+          }
+        }
+      }
+    },
+    "launchExpandHeading" : {
+      "comment" : "Launch window: heading of the half that expands archives.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand"
+          }
+        }
+      }
+    },
+    "launchInspectExplanation" : {
+      "comment" : "Launch window: explanation under “Inspect”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop an archive here to see what’s inside and take out what you need."
+          }
+        }
+      }
+    },
+    "launchInspectHeading" : {
+      "comment" : "Launch window: heading of the half that opens archives in the inspector.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inspect"
+          }
+        }
+      }
+    },
+    "launchWindowTitle" : {
+      "comment" : "Title of the launch window: the app's name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unwrap"
+          }
+        }
+      }
+    },
+    "legendArchives" : {
+      "comment" : "Inspector legend: archives and disk images inside the archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archives"
+          }
+        }
+      }
+    },
+    "legendCode" : {
+      "comment" : "Inspector legend: source code and headers.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Code"
+          }
+        }
+      }
+    },
+    "legendCompressionRange" : {
+      "comment" : "Inspector legend, colored by compression: files stored at between the first and second percentages of their size.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$(low)lld–%2$(high)lld%% of size"
+          }
+        }
+      }
+    },
+    "legendData" : {
+      "comment" : "Inspector legend: property lists, JSON, databases, assets.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Data"
+          }
+        }
+      }
+    },
+    "legendDocuments" : {
+      "comment" : "Inspector legend: text, PDFs, web pages, documentation.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Documents"
+          }
+        }
+      }
+    },
+    "legendImages" : {
+      "comment" : "Inspector legend: pictures and icons.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Images"
+          }
+        }
+      }
+    },
+    "legendIsolateHelp" : {
+      "comment" : "Help tag of a legend entry: isolates that kind of file on the map.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show only these on the map"
+          }
+        }
+      }
+    },
+    "legendMedia" : {
+      "comment" : "Inspector legend: sound and movie files.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio & Video"
+          }
+        }
+      }
+    },
+    "legendOther" : {
+      "comment" : "Inspector legend: files of no recognized kind.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Other"
+          }
+        }
+      }
+    },
+    "legendPrograms" : {
+      "comment" : "Inspector legend: executables, libraries, frameworks' binaries.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programs & Libraries"
+          }
+        }
+      }
+    },
+    "legendStored" : {
+      "comment" : "Inspector legend, colored by compression: files stored at 95% or more of their size.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stored (95% or more)"
+          }
+        }
+      }
+    },
+    "legendUnknownCompression" : {
+      "comment" : "Inspector legend, colored by compression: files whose stored size the format doesn't give.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unknown"
+          }
+        }
+      }
+    },
+    "mapAccessibilityLabel" : {
+      "comment" : "VoiceOver label of the inspector's map. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Map of “%(archive)@”"
+          }
+        }
+      }
+    },
+    "mapExtractItemsSize" : {
+      "comment" : "Map context menu: expands every selected item beside the archive. The variables are how many items, then their total size (such as “1.2 GB”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract %1$(count)lld Items (%2$(size)@)"
+          }
+        }
+      }
+    },
+    "mapExtractNamed" : {
+      "comment" : "Map context menu: expands the item under the pointer beside the archive. The variable is its name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract “%(name)@”"
+          }
+        }
+      }
+    },
+    "mapExtractSelected" : {
+      "comment" : "Map context menu: expands every selected item beside the archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract Selected Items"
+          }
+        }
+      }
+    },
+    "mapHoverMore" : {
+      "comment" : "Map hover tag over many small items, below the largest few: how many others there are.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "and %(count)lld more"
+          }
+        }
+      }
+    },
+    "mapHoverSizeShare" : {
+      "comment" : "Map hover tag's second line: the item's size, then its share of the folder shown.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$(size)@ — %2$(share)@"
+          }
+        }
+      }
+    },
+    "mapItemAccessibilityValue" : {
+      "comment" : "VoiceOver value of a map item: its size, then its share of the folder shown.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$(size)@, %2$(share)@"
+          }
+        }
+      }
+    },
+    "mapNotReadYet" : {
+      "comment" : "Map hover tag over the region standing for the part of the archive still to be read.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not read yet"
+          }
+        }
+      }
+    },
+    "mapShowInOutline" : {
+      "comment" : "Map context menu: opens the outline beside the map with the item under the pointer selected in it.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show in Outline"
+          }
+        }
+      }
+    },
+    "mapSmallerItems" : {
+      "comment" : "Map: a rectangle standing for many items too small to draw. The variable is how many.\nMap hover tag over a rectangle standing for many small items. The variable is how many.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(count)lld smaller items"
+          }
+        }
+      }
+    },
+    "mapZoomIn" : {
+      "comment" : "Map context menu: shows the folder under the pointer on its own.\nVoiceOver action on a folder in the map: shows it on its own.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zoom In"
+          }
+        }
+      }
+    },
+    "menuExpandArchive" : {
+      "comment" : "File menu item: opens a panel for choosing archives to expand.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand Archive…"
+          }
+        }
+      }
+    },
+    "menuInspectArchive" : {
+      "comment" : "File menu item: opens a panel for choosing archives to open in the inspector.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inspect Archive…"
+          }
+        }
+      }
+    },
+    "outlineCollapse" : {
+      "comment" : "VoiceOver label of an outline folder's chevron while it's open.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Collapse"
+          }
+        }
+      }
+    },
+    "outlineExpand" : {
+      "comment" : "VoiceOver label of an outline folder's chevron while it's closed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expand"
+          }
+        }
+      }
+    },
+    "outlineMoreItems" : {
+      "comment" : "Outline row standing for a folder's items past the ones listed. The variable is how many; clicking it shows the folder on the map.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%(count)lld more item"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%(count)lld more items"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "outlineShowFolderOnMap" : {
+      "comment" : "Help tag of an outline row standing for a folder's items past the ones listed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show the folder on the map"
+          }
+        }
+      }
+    },
+    "outlineShowOnMap" : {
+      "comment" : "Outline context menu: zooms the map into the chosen folder.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show on Map"
+          }
+        }
+      }
+    },
+    "rowAccessibilityValue" : {
+      "comment" : "VoiceOver value of a row: the percent done, then the counts.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$(percent)@, %2$(counts)@"
+          }
+        }
+      }
+    },
+    "rowExpanding" : {
+      "comment" : "Row title while an archive is expanded. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expanding “%(archive)@”"
+          }
+        }
+      }
+    },
+    "rowExpandingItem" : {
+      "comment" : "Row title while one item chosen in the inspector is expanded. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expanding an item from “%(archive)@”"
+          }
+        }
+      }
+    },
+    "rowExpandingItems" : {
+      "comment" : "Row title while items chosen in the inspector are expanded. The variables are how many items, then the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expanding %1$(count)lld items from “%2$(archive)@”"
+          }
+        }
+      }
+    },
+    "rowFinishing" : {
+      "comment" : "Row title once everything is written and only the last steps remain. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finishing “%(archive)@”…"
+          }
+        }
+      }
+    },
+    "rowItems" : {
+      "comment" : "Row caption: how many files, folders, and links have been written.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%(count)lld item"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%(count)lld items"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "rowItemsRate" : {
+      "comment" : "Row caption: how many files, folders, and links have been written, then the rate they're written at (such as “312 MB/s”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%#@items@ — %2$(rate)@"
+          },
+          "substitutions" : {
+            "items" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg item"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "rowItemsRateSaving" : {
+      "comment" : "Row caption: how many files, folders, and links have been written, the rate they're written at (such as “312 MB/s”), then the space compression saved (such as “6.5 GB saved (61%, LZFSE)”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%#@items@ — %2$(rate)@ — %3$(saving)@"
+          },
+          "substitutions" : {
+            "items" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg item"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "rowItemsSaving" : {
+      "comment" : "Row caption: how many files, folders, and links have been written, then the space compression saved (such as “6.5 GB saved (61%, LZFSE)”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%#@items@ — %2$(saving)@"
+          },
+          "substitutions" : {
+            "items" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg item"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "rowStop" : {
+      "comment" : "Accessibility name of a progress row's stop button (shown as an icon).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop"
+          }
+        }
+      }
+    },
+    "rowStopHelp" : {
+      "comment" : "Help tag of a row's stop button. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop expanding “%(archive)@”"
+          }
+        }
+      }
+    },
+    "rowStopping" : {
+      "comment" : "Row title while an expansion is being cancelled. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopping “%(archive)@”…"
+          }
+        }
+      }
+    },
+    "rowWaiting" : {
+      "comment" : "Row title while an archive waits for others opened with it to make room. The variable is the archive's file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting to expand “%(archive)@”…"
+          }
+        }
+      }
+    },
+    "scrollKeyCommand" : {
+      "comment" : "Settings, General: the Command key, a choice of the key that switches what scrolling over the map does.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⌘ Command"
+          }
+        }
+      }
+    },
+    "scrollKeyControl" : {
+      "comment" : "Settings, General: the Control key, a choice of the key that switches what scrolling over the map does.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⌃ Control"
+          }
+        }
+      }
+    },
+    "scrollKeyOption" : {
+      "comment" : "Settings, General: the Option key, a choice of the key that switches what scrolling over the map does.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⌥ Option"
+          }
+        }
+      }
+    },
+    "scrollKeyShift" : {
+      "comment" : "Settings, General: the Shift key, a choice of the key that switches what scrolling over the map does.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⇧ Shift"
+          }
+        }
+      }
+    },
+    "serviceNoArchivesSelected" : {
+      "comment" : "Error a Finder service reports when it was sent no files.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No archives were selected."
+          }
+        }
+      }
+    },
+    "settingsCommandLineTab" : {
+      "comment" : "Settings tab: installing the unwrap command-line tool.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Command Line"
+          }
+        }
+      }
+    },
+    "settingsCompress" : {
+      "comment" : "Settings, Compression: picker's label (APFS file compression of what's expanded).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compress expanded files"
+          }
+        }
+      }
+    },
+    "settingsCompressExplanation" : {
+      "comment" : "Settings, Compression: explanation under “Compress expanded files”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple's archives only. Smaller takes longer to expand."
+          }
+        }
+      }
+    },
+    "settingsCompressionTab" : {
+      "comment" : "Settings tab: how expanded files are compressed on disk.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compression"
+          }
+        }
+      }
+    },
+    "settingsControlKeyNote" : {
+      "comment" : "Settings, General: note under the key for scrolling over the map, when it's Control. Accessibility's zoom is the system's screen magnifier (System Settings, Accessibility, Zoom).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If Accessibility’s zoom uses Control with scrolling, it takes the scroll first."
+          }
+        }
+      }
+    },
+    "settingsGeneralTab" : {
+      "comment" : "Settings tab: general options.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "General"
+          }
+        }
+      }
+    },
+    "settingsHighDynamicRange" : {
+      "comment" : "Settings, General: toggle's label. HDR is high dynamic range: colors brighter than white on displays that can show them.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use HDR colors in the inspector’s map"
+          }
+        }
+      }
+    },
+    "settingsHighDynamicRangeExplanation" : {
+      "comment" : "Settings, General: explanation under “Use HDR colors in the inspector’s map”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brighter colors on displays that can show them."
+          }
+        }
+      }
+    },
+    "settingsMoveKey" : {
+      "comment" : "Settings, General: picker's label, for the key that makes scrolling over the map move it instead of zooming. The picker's choices are keys (such as “⌘ Command”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To move the map, scroll holding"
+          }
+        }
+      }
+    },
+    "settingsNoQuarantine" : {
+      "comment" : "Settings, General: toggle's label. Quarantine is macOS's mark on downloaded files that makes Gatekeeper check them.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Don't quarantine expanded items"
+          }
+        }
+      }
+    },
+    "settingsNoQuarantineExplanation" : {
+      "comment" : "Settings, General: explanation under “Don't quarantine expanded items”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The system won't check apps from downloaded archives."
+          }
+        }
+      }
+    },
+    "settingsOpening" : {
+      "comment" : "Settings, General: picker's label, for what double-clicking an archive in the Finder does.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Opening an archive"
+          }
+        }
+      }
+    },
+    "settingsOpeningExpands" : {
+      "comment" : "Settings, General: choice for what opening an archive from the Finder does: expand it beside itself.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expands it"
+          }
+        }
+      }
+    },
+    "settingsOpeningExplanation" : {
+      "comment" : "Settings, General: explanation under “Opening an archive”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Double-clicking one in the Finder, or dropping it on Unwrap’s icon."
+          }
+        }
+      }
+    },
+    "settingsOpeningInspects" : {
+      "comment" : "Settings, General: choice for what opening an archive from the Finder does: show what's inside it in an inspector window.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Opens it in the inspector"
+          }
+        }
+      }
+    },
+    "settingsReveal" : {
+      "comment" : "Settings, General: toggle's label.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reveal expanded items in the Finder"
+          }
+        }
+      }
+    },
+    "settingsRevealExplanation" : {
+      "comment" : "Settings, General: explanation under “Reveal expanded items in the Finder”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selects what each archive expanded to."
+          }
+        }
+      }
+    },
+    "settingsScrolling" : {
+      "comment" : "Settings, General: picker's label, for what scrolling over the map does with no key held.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scrolling over the inspector’s map"
+          }
+        }
+      }
+    },
+    "settingsScrollingExplanation" : {
+      "comment" : "Settings, General: explanation under “Scrolling over the inspector’s map”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pinching always zooms, and dragging always moves the map."
+          }
+        }
+      }
+    },
+    "settingsScrollingMoves" : {
+      "comment" : "Settings, General: choice for what scrolling over the inspector's map does: move the map, as dragging it does.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moves the map"
+          }
+        }
+      }
+    },
+    "settingsScrollingZooms" : {
+      "comment" : "Settings, General: choice for what scrolling over the inspector's map does: zoom in or out at the pointer.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zooms"
+          }
+        }
+      }
+    },
+    "settingsZoomKey" : {
+      "comment" : "Settings, General: picker's label, for the key that makes scrolling over the map zoom instead of moving it. The picker's choices are keys (such as “⌘ Command”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To zoom, scroll holding"
+          }
+        }
+      }
+    },
+    "spaceSaved" : {
+      "comment" : "Row caption: the space APFS compression saved (such as “6.5 GB”), the percent of the files' size, and the compression method (such as “LZFSE”).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$(amount)@ saved (%2$(percent)@, %3$(codecs)@)"
+          }
+        }
+      }
+    },
+    "throughput" : {
+      "comment" : "A rate: an amount of data (such as “312 MB”) written per second.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(amount)@/s"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

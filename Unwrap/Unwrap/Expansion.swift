@@ -27,6 +27,8 @@ import NativeArchives
         public var credentials = ArchiveCredentials()
         public var isCancelling = false
         public var progress = ExpansionProgress()
+        /// Only part of the archive, chosen in the inspector; `nil` expands all of it.
+        public var selection: ExpansionSelection?
         /// Cancels the expansion, as the cancel button does: for the parent, when the app quits.
         @Trigger public var cancel
         @StoreTaskID public var expansion
@@ -108,10 +110,11 @@ import NativeArchives
         let archive = state.archive
         let credentials = state.credentials
         let id = state.id
+        let selection = state.selection
         // Explicitly user-initiated: the user opened it and is waiting. Inherited priority isn't enough (the live
         // expander also raises its own work and holds an activity against App Nap).
         store.addTask(id: state.expansion, priority: .userInitiated) {
-            switch await archiveExpander.expand(archive, id: id, credentials: credentials) {
+            switch await archiveExpander.expand(archive, id: id, credentials: credentials, selection: selection) {
             case let .needsCredential(request):
                 try store.send(.credentialRequested(request))
             case let outcome:
@@ -122,17 +125,18 @@ import NativeArchives
 }
 
 public extension Expansion.State {
-    /// A row for `archive`, before anything has happened. (In an extension, so the memberwise initializer stays.)
-    init(id: UUID, archive: URL) {
-        self.init(id: id, archive: archive, byteSamples: [])
+    /// A row for `archive` (or `selection` of it), before anything has happened. (In an extension, so the memberwise
+    /// initializer stays.)
+    init(id: UUID, archive: URL, selection: ExpansionSelection? = nil) {
+        self.init(id: id, archive: archive, byteSamples: [], selection: selection)
     }
 }
 
 public extension Expansion.State.DebugSnapshot {
     /// A new row's snapshot, for tests' expectations. (The snapshot macro gives the struct only its memberwise
     /// initializer, which is internal.)
-    init(id: UUID, archive: URL) {
-        self.init(id: id, archive: archive, byteSamples: [])
+    init(id: UUID, archive: URL, selection: ExpansionSelection? = nil) {
+        self.init(id: id, archive: archive, byteSamples: [], selection: selection)
     }
 }
 
@@ -142,49 +146,35 @@ public extension Expansion.State {
     /// What's happening to the archive.
     var title: LocalizedStringResource {
         if isCancelling {
-            LocalizedStringResource("Stopping “\(name)”…", comment: "Row title while an expansion is being cancelled. The variable is the archive's file name.")
+            .rowStopping(archive: name)
+        } else if progress.isWaiting {
+            .rowWaiting(archive: name)
         } else if progress.isFinishing {
-            LocalizedStringResource("Finishing “\(name)”…", comment: "Row title once everything is written and only the last steps remain. The variable is the archive's file name.")
+            .rowFinishing(archive: name)
+        } else if let selection, selection.itemCount == 1 {
+            .rowExpandingItem(archive: name)
+        } else if let selection {
+            .rowExpandingItems(count: selection.itemCount, archive: name)
         } else {
-            LocalizedStringResource("Expanding “\(name)”", comment: "Row title while an archive is expanded. The variable is the archive's file name.")
+            .rowExpanding(archive: name)
         }
     }
 
     /// Items written; how fast, bytes written to disk per second (see ``Throughput``), left out while nothing is being
     /// written; and the space APFS compression has saved so far (see ``SpaceSaving``), when it has. `nil` until anything
-    /// is counted.
+    /// is counted. Before the first entry is finished (an archive of one large file finishes none until its end), the
+    /// rate alone.
     var caption: LocalizedStringResource? {
-        guard progress.entries > 0 else { return nil }
-        let items = itemCount
-        let rate = !progress.isFinishing && !isCancelling ? bytesPerSecond.flatMap { Throughput.label(bytesPerSecond: $0) } : nil
-        return switch (rate, progress.saving) {
-        case let (rate?, saving?):
-            LocalizedStringResource(
-                "\(items) — \(rate) — \(saving)",
-                comment: "Row caption: how many items have been written (such as “1,234 items”), the rate they're written at (such as “312 MB/s”), then the space compression saved (such as “6.5 GB saved (61%, LZFSE)”)."
-            )
-        case let (rate?, nil):
-            LocalizedStringResource(
-                "\(items) — \(rate)",
-                comment: "Row caption: how many items have been written (such as “1,234 items”), then the rate they're written at (such as “312 MB/s”)."
-            )
-        case let (nil, saving?):
-            LocalizedStringResource(
-                "\(items) — \(saving)",
-                comment: "Row caption: how many items have been written (such as “1,234 items”), then the space compression saved (such as “6.5 GB saved (61%, LZFSE)”)."
-            )
-        case (nil, nil):
-            items
-        }
-    }
-
-    /// "1 item", "1,234 items". Two keys, so English is right with no String Catalog; in one, "%lld items" takes each
-    /// language's plural variations. (Automatic grammar agreement, `^[…](inflect: true)`, isn't applied by
-    /// `String(localized:)` here, which VoiceOver's value and the tests read: the markup came out as written.)
-    private var itemCount: LocalizedStringResource {
+        let rate = progress.showsRate && !isCancelling ? bytesPerSecond.flatMap { Throughput.label(bytesPerSecond: $0) } : nil
+        guard progress.entries > 0 else { return progress.bytes > 0 ? rate : nil }
+        // The count stays a number in each pattern (a plural variation), not a string made here: it's formatted when
+        // the caption is, in the caption's locale. The rate and the saving are already formatted for theirs.
         let items = progress.entries
-        return items == 1
-            ? LocalizedStringResource("1 item", comment: "Row caption: exactly one file, folder, or link has been written.")
-            : LocalizedStringResource("\(items) items", comment: "Row caption: how many files, folders, and links have been written.")
+        return switch (rate, progress.saving) {
+        case let (rate?, saving?): .rowItemsRateSaving(items: items, rate: String(localized: rate), saving: String(localized: saving))
+        case let (rate?, nil): .rowItemsRate(items: items, rate: String(localized: rate))
+        case let (nil, saving?): .rowItemsSaving(items: items, saving: String(localized: saving))
+        case (nil, nil): .rowItems(count: items)
+        }
     }
 }

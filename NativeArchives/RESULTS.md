@@ -10,6 +10,98 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../Tools/slim-baselines . && ../Tools/bench-table . selection-before selection-after
 ```
 
+## The inspector's tree and catalog feed (2026-12-19, inspector)
+
+`ArchiveTree` (built on `PathClaims`: nodes are claim records plus links and totals) and `CatalogFeed` (batches of
+1,024 rows published from `ArchiveCatalog.append`), for Unwrap's inspector (`Unwrap/DESIGN.md`, "The inspector: data,
+extraction, outline, search"). One run, Apple M3 Ultra, other agents building (load 2–6): instructions and mallocs firm, times rough.
+
+| Benchmark | Instructions | Mallocs | Wall (p50) |
+|---|---:|---:|---:|
+| Catalog append 170K | 1,120 M | 510 K | 45 ms |
+| Catalog append 170K feed | 1,211 M (+8%) | 512 K (+166 batches' arrays) | 52 ms |
+| Tree build 170K | 542 M | 78 | 58 ms |
+| Tree append 170K in 1,024-row batches | 544 M | 258 | 62 ms |
+
+- The 170 K names make 297,808 nodes (1.75 a name: Xcode's tree implies many folders; 11,584 names repeat and are
+  counted as duplicates). Memory: 54 bytes a node in the tree's arrays (links, child count, kind, mode, five totals) plus
+  the claims' 16-byte record and their table's 8-byte slots (reserved at 4 × entries: about 28 bytes a node here), about
+  98 bytes a node, 29 MB for Xcode: twice the plan's 12–15 MB estimate (which counted one node per entry and no table).
+- Allocations don't grow per entry: arrays double (78 for the whole catalog; 258 appending batches, whose arrays aren't
+  reserved up front). Both are gated at 600 mallocs.
+- A feed costs 91 M instructions (535 a row: each row copied into its batch once) and a lock per 1,024 rows; with
+  `feed` nil it's one nil check per row. Not yet A/B'd: `Catalog append 170K` reads 1,120 M and 510 K mallocs here
+  against 781 M and 170 K in "Link claims" below (an older tree, other changes since); whether the nil check, the
+  `feeder` field, or the fixture's `append(_ names:)` refactor moved it needs an interleaved old/new run.
+- The tree costs 3,190 instructions an entry; claims alone are 157 M (`LinkResolver init 170K`), so the tree's own work
+  (node arrays, links, totals up the parent chain, O(depth) an entry) is 385 M, the larger part. Not optimized yet.
+
+## One file out of Xcode: 8,315 allocations for the whole process (2026-12-19, last)
+
+Followups item 17. `unwrap extract -d DIR Xcode_27.3_Release_Candidate.aea -- '…/MacOSX.sdk/SDKSettings.json'`
+(167,552 entries; release build), under `Tools/allocations` on an idle machine: 8,315 heap allocations made in the
+whole run, 1,942 live at exit, 1.12 GB allocated (the segment buffers: decoders' outputs and the window). Nothing scales
+with the entries walked: about 1,500 are swift-argument-parser's (`ArgumentDefinition`, `(Name, Int)` arrays,
+`String` arrays), the rest runtime metadata, tasks, and the extraction's fixed structures. The selector table and the
+walk's claims allocate nothing per entry (`Selection: a table of exact names`, below; NativeAEA's walker reuses its
+buffers).
+
+## Bytes' primitives instead of local copies; overlapped selectors (2026-12-19, later)
+
+Baselines `bytes14-before` → `bytes14-after` (M3 Ultra 24P+8E, macOS 27.3, one agent building between runs).
+`SelectorTable.register` is Bytes' new `CRC32.updateRegister(_:bytes:)` (two `crc32x` per 16 bytes, then
+`crc32x`/`w`/`h`/`b`; the ACLE import gone, other CPUs take Bytes' own fallback); `SIMDSearch.lastSlash`, the
+subtree walk's deep-ancestor scan, and `PathClaims.lastSlash` are Bytes' `RawSpan.lastByteOffset(of:in:)`;
+`CaseFolding.lowercaseASCII` is `ByteLanes.asciiLowercased`; `ScalarSearch` (the glob matcher's byte-at-a-time
+comparison) is gone, the hard-case tests checking against `SelectorReference` as before. The subtree walk's CRC loop is
+the same 8 instructions per 16 bytes (`ldp`, two `crc32x`; `Tools/loops … 'EntrySelection\.exactMatchInSubtrees'
+--require crc32x` passes); the `-i` fold loop is 5 instructions, `vector128`.
+
+| Benchmark | Instructions before | after | Mallocs |
+|---|---:|---:|---:|
+| Match exact 1 | 20.0 M | 20.0 M | 0 |
+| Match exact 10K | 38.0 M | 38.0 M | 0 |
+| Match exact 150K | 50.0 M | 50.0 M | 0 |
+| Match exact 10K -i | 74.0 M | 71.0 M | 0 |
+| Match subtrees 10 folders | 97.0 M | 96.0 M | 0 |
+| Match subtrees 10K exact | 137 M | 137 M | 0 |
+| Match subtrees 10K exact -i | 162 M | 160 M | 0 |
+| Match glob \*\*/\*.json | 34.0 M | 34.0 M | 0 |
+| Match glob 100 mixed | 142 M | 142 M | 0 |
+| LinkResolver init 170K | 160 M | 157 M | 4 |
+| LinkResolver resolve 10K | 181 M | 181 M | 90,000 |
+
+No row rose. Also: a selector whose every match another selector took first (`c*` after `caf*`; `d` after `d/sub`
+where `d` has no entry) is no longer reported unmatched (`EntrySelection.creditOverlaps(_:names:)`): after the walk,
+only when something is unmatched and there's more than one selector, the unmatched selectors are compiled alone and
+the names taken matched against them; nothing changes per entry but a stream walk's filter keeping the selected names
+(an `ArchivePath` each, with two or more selectors). The `Match` rows don't reach it.
+
+### Link resolution without allocations (2026-12-19, later)
+
+Baselines `resolve-before` → `resolve-after` (M3 Ultra, other agents building). `PathClaims.resolve` took its sources as
+`[[UInt8]]` (the caller's copy of the path in an outer and an inner array, a link's folder copied too), copied them
+again into a stack of `(bytes, offset)`, built the path in an array (`reserveCapacity(256)`) with an array of component
+starts, and copied every link's target (plus `bytes + [0x2E]` for a trailing `/`): 8 mallocs per resolve. Now its
+sources are views (the path given, the link's folder as a prefix of its name, targets in the catalog's or
+`WalkLinkTargets`' storage, which outlive the call) on an `InlineArray<34, Source>` (`maximumHops` + 2), a trailing
+`/` target's `.` a flag only the "anything left?" check reads, the path resolved in a 1,024-byte
+`withUnsafeTemporaryAllocation` (`maximumPathLength` + 1, on the stack), and `..` finds the last component's start
+with Bytes' `RawSpan.lastByteOffset(of:in:)` instead of a starts array (every component resolved is a folder). Only
+`.unclaimed`/`.impliedFolder` results and a recording trace (unmatched selectors' hints) copy the path out.
+`Tools/calls --target NativeArchives NativeArchives resolve --callee swift_allocObject` shows only those copies.
+
+| Benchmark | Instructions before | after | Mallocs before | after | Time before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| LinkResolver resolve 10K | 167 M | 53.0 M | 80,000 | 0 | 9.36 ms | 3.55 ms |
+| LinkResolver init 170K | 157 M | 157 M | 4 | 4 | 11.6 ms | 11.3 ms |
+
+Every `Match` row unchanged (instructions and zero mallocs). `LinkResolver resolve 10K` now carries the zero-malloc
+threshold. `LinkResolutionDifferentialTests` checks the outcome and trace of every query against the replaced
+algorithm (kept in the test): 100 random catalogs with `..`, `.`, empty components, trailing-`/` and absolute targets,
+loops, chains of 28–36 links, targets around 1,023 bytes, NFC/NFD names; it fails when the trailing-`/` flag is
+dropped.
+
 ## Selection: a table of exact names (2026-12-18)
 
 `EntrySelection` held exact selectors in a `[ArchivePath: Int]`, hashing each name with SipHash (about 880
@@ -115,3 +207,164 @@ The 4 mallocs are the slots, the records, the records' one growth for this fixtu
 Still 6 M over the name index's 171 M: the claims do work the index didn't (each unclaimed folder is claimed; a missed
 parent is a second lookup with a `memcmp`; an append per claim). Left: Robin Hood placement would allow a load of 0.75
 (fewer slots) under the keyed-fallback threshold.
+
+## Subtree matching in one pass; CRC inline (2026-12-19)
+
+Inspect follow-ups, items 2 and 3. Baselines
+`links-match-before` and `links-match-after`, one run each, other agents building throughout (instructions and
+mallocs are the figures; times a sanity check).
+
+**Where it went.** Every hash in `SelectorTable` and `PathClaims` was a `CRC32.checksum` call: `_update`, then
+`_hardwareUpdate`'s `BytesReader` and its fold threshold, about 25 instructions before the first byte, paid per name,
+per parent, per unclaimed folder, and (subtrees) per held prefix. The subtree walk also called `SIMDSearch.firstSlash`
+once per component (13 a name here).
+
+**Now.**
+
+- `SelectorTable.register(_:_:from:to:)`: the CRC-32 register continued inline with the CRC32 instructions, 16 bytes a
+  step (two `crc32x` on one `ldp`), then `crc32x`/`w`/`h`/`b` for the tail; the same values as `CRC32` (hashes are
+  unchanged). Bytes has no inlinable word step (its `updateRegister(_:byte:)` is per byte), so this is the consumer's
+  prototype on the ACLE intrinsics (`import _Builtin_intrinsics.arm.acle`, one instruction each); proposed for Bytes
+  as `CRC32.updateRegister(_:word:)`.
+- Subtrees: one pass, sixteen bytes a load (the last overlapping, slashes already seen masked off), gives every `/`
+  as a nibble mask (`ByteLanes.matching(_:).nibbleMask`, one bit kept per byte); at each `/` whose prefix length an
+  exact name has (the length bitmap), the CRC is continued from the last such prefix and the table probed once.
+  Without globs the deepest hit is the answer (nothing kept per ancestor, no 32-ancestor limit); with globs
+  (`globMatchInSubtrees`, out of line) the ancestors are kept for the deepest-first walk as before.
+- `LinkResolver.init` needed nothing else: the inline CRC alone takes it under the name index's 171 M.
+
+**Model (instructions a name, 112 bytes, 13 slashes).** The catalog loop alone is ~118 (`Match exact 1`). The pass:
+7 loads × ~15 (load, `cmeq`, `shrn`, mask, loop) ≈ 105; each `/` ~10 (`rbit`/`clz`, clear, the length bit) ≈ 130;
+each held prefix a CRC catch-up (~1 instruction a byte-pair plus a 3-step tail) and one probe (~20). 10 folders (≈ 1–2
+held prefixes, ~115 bytes deep): ≈ 118 + 105 + 130 + 150 ≈ 500 → target ≤ 90 M. 10 K exact (nearly every prefix
+length held, ~12 probes): ≈ 118 + 105 + 130 + 100 (CRC) + 12 × 20 + 60 (whole name) ≈ 750 → target ≤ 130 M. (The
+plan's "half" assumed the probes were the cost; the slash pass and per-slash bookkeeping are now most of it. The model
+written before implementing said 365 and 685: it priced a held prefix's CRC catch-up at its `crc32x` alone, without
+the loop and tail, and under-counted the held prefixes of the 10 folders' lengths.)
+
+| Benchmark | Instructions before | after | Mallocs before | after | Time before (µs) | after | Instr./name after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Match exact 1 | 21 M | 20 M | 0 | 0 | 897 | 918 | 118 |
+| Match exact 10K | 45 M | 38 M | 0 | 0 | 4,400 | 4,500 | 224 |
+| Match exact 150K | 56 M | 50 M | 0 | 0 | 4,440 | 4,340 | 294 |
+| Match subtrees 10 folders | 140 M | 97 M | 0 | 0 | 14,500 | 6,460 | 571 |
+| Match subtrees 10K exact | 205 M | 137 M | 0 | 0 | 18,800 | 11,500 | 806 |
+| Match glob **/*.json | 35 M | 34 M | 0 | 0 | 1,330 | 1,360 | 200 |
+| Match glob 100 mixed | 145 M | 142 M | 0 | 0 | 8,880 | 9,550 | 835 |
+| LinkResolver init 170K | 177 M | 160 M | 4 | 4 | 12,000 | 11,900 | |
+| LinkResolver resolve 10K | 170 M | 167 M | 80,000 | 80,000 | 8,710 | 9,310 | |
+
+Match counts unchanged (2,235 and 20,692 names for the subtree rows). Subtrees: −31% and −33% instructions, short of
+the model by ~70 and ~55 instructions a name (the model's per-load and per-slash figures are estimates; not profiled
+further here). `LinkResolver init` 160 M (target ≤ 171 M); memory per entry unchanged (57 B: slots and records as
+before); its 4 mallocs unchanged (records still grow once for this fixture's 0.7 folders an entry; presizing them to
+1.7 × entries would raise memory per entry for archives whose folders are entries, so they stay at 1 ×).
+
+Checks: `Tools/loops` on `exactMatchInSubtrees`: the pass's loop is `vector128` (`cmeq.16b`, `shrn.8b`), the CRC
+catch-up `crc32x` 16 bytes a step. `Tools/calls` on the match path (`selectorInSubtrees`, `matchInSubtrees`,
+`exactMatchInSubtrees`, `matchMatchingSelector`): only `memcmp`, `GlobSet.firstMatch`, and the split walks; no
+`swift_retain`, `swift_beginAccess`, or allocation (a first version with a nested `visit` function capturing the
+pass's state had three `swift_beginAccess` calls a name). Tests: `ContentsTests.subtreeWalkAtLaneEdges` (names of
+2–65 bytes with slashes at every lane edge, 40 components, NFC/NFD, with and without globs, against a reference walk
+over prefixes matched as entries) fails with the mask's lane 15 dropped.
+
+Left: Robin Hood dropped (plan); the per-slash length check could become a mask per load (the bitmap's 16-bit
+window) if the slash bookkeeping proves the remaining cost; `ScalarSearch`/`SIMDSearch.firstSlash` keep their other
+users (item 14 moves slash search to Bytes).
+
+## Step 6's timings: every format against the system's and Homebrew's tools (2026-11-27, M1 Max)
+
+The archive layer's first whole-archive comparison, when `nunarchive` (now `unwrap`) gained single compressed files,
+tar, cpio, the Mac encodings, and 7z. M1 Max, idle (Spotlight quiet first), after the step's review fixes; `hyperfine`
+means of 2–3 runs (± σ where it's over 5%), warm cache, every output into a fresh directory on the same SSD (driver
+`~/Scratch/archives-measure.noindex/time-all.sh`). Corpora: A (many files, a few GB), B (100 MB of text), C (1 GB,
+half text, half random). **Every format beat every system tool and every Homebrew tool, on every row.**
+
+| Single files | nunarchive | Others |
+|---|---:|---|
+| `big.bin.xz` (`xz -T0`, multi-block) | **277 ms** | `xz -dc` 963, `compression_tool` 2,386 |
+| `text.txt.xz` | **63** | `xz -dc` 121 |
+| `big.bin.bz2` (`bzip2 -9`) | **1.95 s** | `pbzip2 -dc` 29.4, `bzip2 -dc` 30.8 |
+| `big.bin.pbzip2.bz2` | **2.67 s** | `pbzip2 -dc` 3.70 |
+| `big.bin.pzstd.zst` (pzstd's frames) | **189 ms** | `pzstd -dc` 242, `zstd -dc` 798 |
+| `big.bin.gz` | **762** | `libdeflate-gunzip` 871, `gzip -dc` 1,144 |
+
+| 7z (`7zz x`) | nunarchive | `7zz` |
+|---|---:|---:|
+| A solid / non-solid | **1.05 s** / **1.22 s** | 2.22 / 3.96 |
+| B solid / non-solid | **94 ms** ± 14% / **75** | 153 / 277 |
+| C solid / non-solid | **256** / **263** | 368 / 366 |
+
+| tar | nunarchive | `/usr/bin/tar` | `gtar` | Homebrew's `bsdtar` |
+|---|---:|---:|---:|---:|
+| A `.tar` / `.gz` / `.xz` / `.zst` / `.bz2` | **0.99 / 0.94 / 1.05 / 0.94 / 1.22 s** | 9.9 / 10.1 / 11.5 / 10.2 / 14.2 | 3.2 / 3.3 / 3.2 / 3.7 / 6.0 | 5.0 / 5.3 / 6.6 / 5.5 / 9.0 |
+| B `.tar` / `.gz` / `.xz` / `.zst` / `.bz2` | **57 / 249 / 124 / 249 / 624 ms** | 231 / 379 / 848 / 342 / 9,466 | 228 / 423 / 313 / 360 / 9,401 | 86 / 354 / 879 / 298 / 9,403 |
+| C `.tar` / `.gz` / `.xz` / `.zst` / `.bz2` | **174 / 764 / 267 / 768 ms / 2.02 s** | 728 / 1,153 / 2,480 / 1,056 / 29,752 | 706 / 1,262 / 887 / 1,097 / 30,113 | 249 / 1,085 / 2,613 / 913 / 29,741 |
+
+| cpio | nunarchive | `cpio -i` | `ditto -x` (`.cpgz`) |
+|---|---:|---:|---:|
+| A `.cpio` / `.cpgz` | **1.01 s** / **1.02 s** | 1.85 | 11.6 |
+| B `.cpio` / `.cpgz` | **56 ms** / **252** | 96 | 320 |
+| C `.cpio` / `.cpgz` | **159** / **764** | 289 | 985 |
+
+- Disk writing one file's pieces in order (APFS serializes one file's writes; racing for them cost 40%) took the
+  multi-block `.xz` from 400 to 277 ms, the pzstd-made `.zst` from 247 ± 43 to 189 ± 3.5 (it had tied `pzstd`; 275 ±
+  40 → 197 ± 7.5 in an earlier run), and plain tars' large files (C `.tar` 204 ± 66 → 174 ± 10; a 1 GB file from a tar
+  266 ± 69 → 162).
+- The closest rows: B and C `.tar.zst` against `bsdtar` (1.2x), C `.tar.gz` and `.cpgz` (1.3–1.4x: deflate on one
+  core, since a gzip stream has no independent units), `libdeflate-gunzip` on one gzip file (1.14x).
+- Mallocs per extraction are flat in size (`CompressedFile-*`, `StreamArchive-*`, 7z's and the parallel sources'
+  thresholds): tar 308 and 316, cpio 302 and 308 per extraction of 1,000 and 4,000 files; the bz2 and xz single-file
+  thresholds re-taken for the parallel source (278 and 137, from 129 and 130: each decoder's state, made once).
+- What step 6 added: `.Z` (LZW), `.lz4` (LZ4 frames, XXH32), Apple's framed LZ4 and LZFSE streaming; parallel decoding
+  of multi-unit streams (`ParallelStreamSource`: xz blocks from the index, Zstandard frames by their headers, bzip2
+  blocks by a scan for the magic at every bit, the in-order decoder for anything irregular); tar (ustar, pax with
+  SCHILY and LIBARCHIVE xattrs and creation times, GNU long names) and cpio (odc, newc, crc) with AppleDouble `._`
+  entries merged and hard links through Disk, matched against `bsdtar`, `bsdcpio`, and `ditto` with `diff -r` on
+  corpus A; the Mac encodings; 7z. The layer: `ArchiveFormat` and `Archive` open all of them, `nunarchive` lists,
+  tests, and extracts them, and the app has document types for each (imported where the system lacks them:
+  Zstandard, LZMA, LZ4, LZFSE, 7z).
+
+Left from step 6's review (29 findings, 25 fixed): a path named twice links its last state; a hard link to a symbolic
+link; gzip's trailing garbage is an error; cpio `crc` sums unchecked (`LESSONS.md`, "tar and cpio"); links pointing
+outside the destination are made as stored, as for every format (nothing is written through one); xz slots sized from
+the index's claims (counted in the budget, uninitialized memory).
+
+## Step 1's measurements: cancellation and the first formats against every tool (2026-11-27, M1 Max)
+
+**Cancellation** (a driver extracting into a staging directory, cancelled after a delay; release build): stopping was
+already within 100 ms everywhere, and **removing the staged tree was the whole delay**, which made the background
+discard the fix (`ARCHITECTURE.md`, "The layer").
+
+| Archive | Cancelled at | Returned in | `discard()` took |
+|---|---|---|---|
+| Xcode 27.3 beta 2 `.xip` | 4 s: 41,227 entries, 1.2 GB | 82.7 ms | 5,042 ms |
+| the same | 9 s: 71,232 entries, 3.9 GB | 87.4 ms | 7,280 ms |
+| Xcode 27.3 beta 2 `.aea` | 4 s: 53,326 entries, 1.7 GB | 81.5 ms | 4,743 ms |
+| the same | 0.3 s: 139 entries | 53.1 ms | 16.0 ms |
+| 1 GB entry, deflate (zip) | 0.7 s: 971 MB | 26.2 ms | 4.5 ms |
+| 1 GB entry, LZMA (zip) | 0.7 s: 70 MB | 6.2 ms | 0.2 ms |
+
+**zip and `.aar` against every tool** (`hyperfine`, 3 runs after a warm-up, mean wall, output on the same SSD;
+corpora: A, the SDK's `usr` (19,734 items, 266 MB); B, six large files (text and random, 470 MB); C, one 1 GB file,
+half text, half random; zip by Info-ZIP at `-6` with links, `.aar` by `aa archive`; 7-Zip with `-snld`, without which
+it refuses links leading out of the destination):
+
+| zip | A | B | C |
+|---|---:|---:|---:|
+| **nunzip** | **1.023 s** | **213 ms** | **779 ms** |
+| `ditto -x -k` | 4.695 s | 370 ms | 1,111 ms |
+| `tar` (macOS, bsdtar 3.7) | 2.436 s | 504 ms | 1,397 ms |
+| `bsdtar` (Homebrew) | 2.538 s | 407 ms | 1,213 ms |
+| `unar` | 3.013 s | 453 ms | 1,411 ms |
+| `7zz` | 2.858 s | 845 ms | 2,583 ms |
+| `ouch` | 3.169 s | 669 ms | 1,884 ms |
+| `unzip` (macOS) | 3.951 s | 2,231 ms | 7,058 ms |
+| `unzip` 6.0 (Homebrew) | 3.646 s | 1,989 ms | 6,263 ms |
+
+| `.aar` | A | B | C |
+|---|---:|---:|---:|
+| **nunarchiver** | **1.550 s** | **84 ms** | **488 ms** (±67) |
+| `aa extract` | 1.950 s | 179 ms | 519 ms |
+
+The narrowest lead was C as `.aar` (6%, within the spread): one large file is one writer.

@@ -1,4 +1,5 @@
 import AppKit
+import ComposableArchitecture
 import SwiftUI
 
 /// Unwrap: Archive Utility's job on the repository's native expanders.
@@ -11,14 +12,18 @@ struct UnwrapApp: App {
 
     var body: some Scene {
         Settings {
-            SettingsView()
+            SettingsView(commandLine: appDelegate.commandLineStore)
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Expand Archive…") {
-                    appDelegate.chooseArchives()
+                Button(.menuExpandArchive) {
+                    appDelegate.store.send(.chooseArchivesMenuItemSelected(.expand))
                 }
                 .keyboardShortcut("o")
+                Button(.menuInspectArchive) {
+                    appDelegate.store.send(.chooseArchivesMenuItemSelected(.inspect))
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
             }
         }
     }

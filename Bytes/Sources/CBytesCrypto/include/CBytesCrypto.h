@@ -211,7 +211,7 @@ BYTES_CRYPTO_INLINE bytes_crypto_u64x2 bytes_pmull_high(bytes_crypto_u64x2 a, by
 // `timingsafe_enable_if_supported()` and `timingsafe_restore_if_supported(_:)` (macOS 15.2, iOS 18.2; Bytes targets
 // 27), which set DIT only where the CPU has it, follow the write with a speculation barrier, and restore per thread.
 // Swift's `Darwin` module doesn't export them, hence the wrappers. (An enable and restore cost about 38 ns on an M1
-// Max, against 20 for the bare `msr` pair below: Writeups/Crypto-Performance-Round2-2026-11-29.md.)
+// Max, against 20 for the bare `msr` pair below: CryptoComparison/RESULTS.md, "Round 2 in detail".)
 //
 // The bare register access below stays for reading the state (tests, CryptoTiming's `--dit`): one `mrs` and one `msr`,
 // composed in Swift (`DataIndependentTiming`). Written by the register's generic name, S3_3_C4_C2_5, so it assembles
